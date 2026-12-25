@@ -759,22 +759,60 @@ BindlessMaterialCbAuditSample BindlessRegistry::SnapshotMaterialCbAudit() const 
         }
         const auto& e = material_table_.EntryAt(slot);
         ++out.total_materials;
+        const u32 bkt = e.flags & 0xFFu;
+        if (bkt == static_cast<u32>(GbufPsoBucket::Opaque1Layer)) {
+            ++out.mats_1l;
+        } else if (bkt == static_cast<u32>(GbufPsoBucket::Opaque2LayerAlb)) {
+            ++out.mats_2l_alb;
+        } else if (bkt == static_cast<u32>(GbufPsoBucket::Opaque2LayerFull)) {
+            ++out.mats_2l_full;
+        } else if (bkt == static_cast<u32>(GbufPsoBucket::AlphaCutout1L)) {
+            ++out.mats_cutout;
+        }
         if (e.tex_slots[kMatTexLightmapDol1] != kBindlessTexFallbackBlack) {
             ++out.mats_with_dol1;
         }
         if (e.tex_slots[kMatTexLightmapDol2] != kBindlessTexFallbackBlack) {
             ++out.mats_with_dol2;
         }
+        const bool has_mask_scale = (e.extra_params[1] != 0.0f);
+        if (has_mask_scale) {
+            ++out.mats_with_mask_scale_nz;
+        }
+        const bool has_nonid_uv =
+            (e.uv_scale01[0] != 1.0f || e.uv_scale01[1] != 1.0f ||
+             e.uv_scale01[2] != 1.0f || e.uv_scale01[3] != 1.0f ||
+             e.uv_scale23[0] != 1.0f || e.uv_scale23[1] != 1.0f ||
+             e.uv_scale23[2] != 1.0f || e.uv_scale23[3] != 1.0f);
         const bool nontrivial =
             (e.albedo_scale[0] != 1.0f || e.albedo_scale[1] != 1.0f ||
              e.albedo_scale[2] != 1.0f || e.spec_rough_params[3] != 0.0f ||
-             e.extra_params[1] != 0.0f || e.uv_scale01[0] != 1.0f);
+             has_mask_scale || has_nonid_uv);
         if (nontrivial) {
             ++out.mats_with_nontrivial_cb;
         }
-        if (!out.has_sample || (nontrivial && out.sample_entry.spec_rough_params[3] == 0.0f)) {
-            out.sample_entry = e;
-            out.has_sample = true;
+        if (bkt == static_cast<u32>(GbufPsoBucket::Opaque1Layer)) {
+            const bool better =
+                !out.has_sample_1l ||
+                (nontrivial && out.sample_1l.spec_rough_params[3] == 0.0f);
+            if (better) {
+                out.sample_1l = e;
+                out.has_sample_1l = true;
+            }
+        } else if (bkt == static_cast<u32>(GbufPsoBucket::Opaque2LayerAlb)) {
+            const bool prev_has_mask = (out.sample_2l_alb.extra_params[1] != 0.0f);
+            const bool prev_has_uv =
+                (out.sample_2l_alb.uv_scale01[0] != 1.0f ||
+                 out.sample_2l_alb.uv_scale01[2] != 1.0f ||
+                 out.sample_2l_alb.uv_scale23[2] != 1.0f);
+            const bool better =
+                !out.has_sample_2l_alb ||
+                (has_mask_scale && !prev_has_mask) ||
+                (has_mask_scale == prev_has_mask && has_nonid_uv && !prev_has_uv);
+            if (better) {
+                out.sample_2l_alb = e;
+                out.has_sample_2l_alb = true;
+            }
         }
     }
     return out;
@@ -1087,6 +1125,14 @@ void BindlessRegistry::MaterializePendingTextures(VideoCore::TextureCache& textu
         if (runtime.Transit(&img, vk::ImageLayout::eShaderReadOnlyOptimal, kShaderStages,
                             vk::AccessFlagBits2::eShaderRead)) {
             any_transit = true;
+        }
+        // Promote materialized static world/DOL asset textures to `DirectImmutable` (identical
+        // to `DirectUploadTextureSubresource`) so `TrackImage` never leaves small DOL lightmaps
+        // or textures marked `SharedHotPage` / non-immutable, preserving 100% Tier-1/Tier-2
+        // `BindDirectTextures` fast-path hits (~0.30 ms BindTex) on legacy draws.
+        if (VideoCore::False(img.flags & VideoCore::ImageFlagBits::GpuModified) &&
+            !img.info.props.is_depth && !img.binding.is_target) {
+            texture_cache.MarkDirectImmutableAsset(image_id, &desc.view_info);
         }
         ++materialized_now;
         outcomes.push_back(MaterializeOutcome{item.key, view.BindlessTextureSlot(), false});

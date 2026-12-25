@@ -1293,7 +1293,7 @@ static inline void extractEntityGbufColdData(const uint8_t* d30,
     hdr.lm_tint[0] = 1.0f;
     hdr.lm_tint[1] = 1.0f;
     hdr.lm_tint[2] = 1.0f;
-    hdr.amb_w = 1.0f;
+    hdr.amb_w = 0.0f; // Sealed `kModelDrawParam160Defaults[0x158/4] == 0.0f` (`game_engine_adhoc_gx.cpp:6041`)
     hdr.inst_alpha = 1.0f;
     hdr.mat_id_u8 = 0u;
     hdr.entity_dol_srgb_mask = 0u;
@@ -1336,7 +1336,7 @@ static inline void extractEntityGbufColdData(const uint8_t* d30,
                         const uint32_t dfmt = static_cast<uint32_t>((q0 >> 52u) & 0x3Fu);
                         const uint32_t nfmt = static_cast<uint32_t>((q0 >> 58u) & 0xFu);
                         const bool isSrgb =
-                            (nfmt == 9u) && (dfmt == 1u || dfmt == 3u || dfmt == 10u ||
+                            (nfmt == 9u) && (dfmt == 1u || dfmt == 4u || dfmt == 10u ||
                                              dfmt == 35u || dfmt == 36u || dfmt == 37u || dfmt == 41u);
                         hdr.entity_dol_addrs[idx] = va;
                         hdr.entity_gbuf_flags |= static_cast<uint8_t>(1u << idx);
@@ -1390,54 +1390,42 @@ static inline void extractEntityGbufColdData(const uint8_t* d30,
         if (std::isfinite(aw)) {
             hdr.amb_w = aw;
         }
+        // Sealed (`0x224df10:6602`, `0x224f120:6149`, `0x2253970:3144`):
+        // On the live entity (`draw_param_src = ent+0xa0 / ent+0xd0`), `+0x100` is unpopulated
+        // (it is only filled per-draw on the temporary `param_buf` via `LightEnvTable_FindOrInsert`
+        // from `+0x108`). Always resolve `mat_id` directly from `EnvProbeMap` using `pkey = *(itemEnv+0x108)`.
         const uint8_t* lightMgr =
             *reinterpret_cast<const uint8_t* const*>(GX_VMA(gx_csm::kVmaPtrLightMgrSingleton));
         if (isSaneGuestPtr(lightMgr)) {
-            if (lightMgr[gx_csm::kLightMgrUseEnvTableFlagOffset] != 0u) {
-                const uint64_t k =
-                    *reinterpret_cast<const uint64_t*>(itemEnv + gx_csm::kDrawParamLightEnvKeyOffset);
-                const uint32_t lo = static_cast<uint32_t>(k);
-                const uint32_t hi = static_cast<uint32_t>(k >> 32u);
-                if (lo < 16u && hi < 65536u) {
-                    const uint8_t* tbl = *reinterpret_cast<const uint8_t* const*>(
-                        lightMgr + gx_csm::kLightMgrEnvTableBaseOffset + static_cast<size_t>(lo) * 8u);
-                    if (isSaneGuestPtr(tbl)) {
-                        hdr.mat_id_u8 =
-                            *reinterpret_cast<const uint32_t*>(tbl + static_cast<size_t>(hi) * 48u + 4u) &
-                            0xFFu;
+            const uint8_t* host =
+                *reinterpret_cast<const uint8_t* const*>(lightMgr + gx_csm::kLightMgrEnvHostPtrOffset);
+            if (isSaneGuestPtr(host)) {
+                const uint8_t* probeMap = *reinterpret_cast<const uint8_t* const*>(
+                    host + gx_csm::kEnvHostProbeMapPtrOffset);
+                if (isSaneGuestPtr(probeMap)) {
+                    const uint64_t pkey =
+                        *reinterpret_cast<const uint64_t*>(itemEnv + gx_csm::kDrawParamProbeKeyOffset);
+                    const uint8_t* mb = probeMap + 0x10u;
+                    const uint8_t* node = dinkumBucketFindU64Safe(mb, pkey, dinkumHashU64(pkey));
+                    if (!node) {
+                        node = dinkumBucketFindU64Safe(mb, 0x0000000100000001ULL,
+                                                       dinkumHashU64(0x0000000100000001ULL));
                     }
-                }
-            } else {
-                const uint8_t* host =
-                    *reinterpret_cast<const uint8_t* const*>(lightMgr + gx_csm::kLightMgrEnvHostPtrOffset);
-                if (isSaneGuestPtr(host)) {
-                    const uint8_t* probeMap = *reinterpret_cast<const uint8_t* const*>(
-                        host + gx_csm::kEnvHostProbeMapPtrOffset);
-                    if (isSaneGuestPtr(probeMap)) {
-                        const uint64_t pkey =
-                            *reinterpret_cast<const uint64_t*>(itemEnv + gx_csm::kDrawParamProbeKeyOffset);
-                        const uint8_t* mb = probeMap + 0x10u;
-                        const uint8_t* node = dinkumBucketFindU64Safe(mb, pkey, dinkumHashU64(pkey));
-                        if (!node) {
-                            node = dinkumBucketFindU64Safe(mb, 0x0000000100000001ULL,
-                                                           dinkumHashU64(0x0000000100000001ULL));
+                    if (!node) {
+                        node = dinkumBucketFindU64Safe(mb, 0xffffffffffffffffULL,
+                                                       dinkumHashU64(0xffffffffffffffffULL));
+                    }
+                    const uint8_t* probe = nullptr;
+                    if (isSaneGuestPtr(node)) {
+                        probe = *reinterpret_cast<const uint8_t* const*>(node + 0x18u);
+                    } else {
+                        const uint8_t* head = *reinterpret_cast<const uint8_t* const*>(mb);
+                        if (isSaneGuestPtr(head)) {
+                            probe = *reinterpret_cast<const uint8_t* const*>(head + 0x18u);
                         }
-                        if (!node) {
-                            node = dinkumBucketFindU64Safe(mb, 0xffffffffffffffffULL,
-                                                           dinkumHashU64(0xffffffffffffffffULL));
-                        }
-                        const uint8_t* probe = nullptr;
-                        if (isSaneGuestPtr(node)) {
-                            probe = *reinterpret_cast<const uint8_t* const*>(node + 0x18u);
-                        } else {
-                            const uint8_t* head = *reinterpret_cast<const uint8_t* const*>(mb);
-                            if (isSaneGuestPtr(head)) {
-                                probe = *reinterpret_cast<const uint8_t* const*>(head + 0x18u);
-                            }
-                        }
-                        if (isSaneGuestPtr(probe)) {
-                            hdr.mat_id_u8 = *reinterpret_cast<const uint32_t*>(probe + 0x08u) & 0xFFu;
-                        }
+                    }
+                    if (isSaneGuestPtr(probe)) {
+                        hdr.mat_id_u8 = *reinterpret_cast<const uint32_t*>(probe + 0x08u) & 0xFFu;
                     }
                 }
             }
@@ -3625,6 +3613,7 @@ struct FastBvhTraverseCtx {
     bool     disableFrustum;
     bool     disableDrawEmit;
     bool     filterLocalBit0;
+    bool     syncGbufMdi;
     float    localLightPos[3];
     float    localCullScaleSq;
     bool     xrayOn;
@@ -3633,6 +3622,44 @@ struct FastBvhTraverseCtx {
     uintptr_t imgBase;
     LocalShadowCollectBuf* localCollect;
 };
+
+// Fast Main-Scene (`passId == 0x3e, viewIdx == 0`) static `<Map` / stationary rigid `<Obj` sync:
+// ensures distant, non-shadow, and cached static architecture is registered into `StaticMeshRegistry`
+// and keeps `EntityLiveState` (active + main-camera `resolved_lod`) up to date for `gbuf_cull.comp`.
+static inline void syncStaticEntityForGbufMainPass(uint8_t* entity, uint32_t curFrame) noexcept {
+    if (!isSaneGuestPtr(entity)) {
+        return;
+    }
+    const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(entity);
+    const uintptr_t dispVtbl = GX_VMA(gx_csm::kVmaVtblSprjModelDispEntity);
+    const uintptr_t clusBVtbl = GX_VMA(gx_csm::kVmaVtblMapClusterB);
+    if (vtbl != dispVtbl && vtbl != clusBVtbl) {
+        return;
+    }
+    uint64_t mapLo = 0ULL, mapHi = 0ULL, objLo = 0ULL, objHi = 0ULL;
+    if (!resolveStaticCategoryMasks(mapLo, mapHi, objLo, objHi)) {
+        return;
+    }
+    if (vtbl == clusBVtbl) {
+        uint64_t lo = 0ULL, hi = 0ULL;
+        std::memcpy(&lo, entity + gx_csm::kMapClusterCategoryMaskOffset, 8u);
+        std::memcpy(&hi, entity + gx_csm::kMapClusterCategoryMaskOffset + 8u, 8u);
+        if (lo == mapLo && hi == mapHi) {
+            (void)syncStaticEntityForMdi(entity);
+        }
+        return;
+    }
+    uint64_t catLo = 0ULL, catHi = 0ULL;
+    std::memcpy(&catLo, entity + gx_csm::kModelDispCategoryMaskOffset, 8u);
+    std::memcpy(&catHi, entity + gx_csm::kModelDispCategoryMaskOffset + 8u, 8u);
+    if (catLo == mapLo && catHi == mapHi) {
+        (void)syncStaticEntityForMdi(entity);
+    } else if (catLo == objLo && catHi == objHi) {
+        if (classifyCsmCasterNode(entity, curFrame).inStaticSet) {
+            (void)syncStaticEntityForMdi(entity);
+        }
+    }
+}
 
 static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* entity,
                                             bool insideFrustum) noexcept {
@@ -3651,6 +3678,10 @@ static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* ent
                 return;
             }
         }
+    }
+
+    if (tc.syncGbufMdi) {
+        syncStaticEntityForGbufMainPass(entity, tc.curFrame);
     }
 
     GxMdiSyncResult mdiRes{};
@@ -3890,7 +3921,13 @@ static inline FastBvhTraverseCtx makeFastBvhTraverseCtx(uint8_t* visBytes, uint3
     tc.bvhAVtbl = GX_VMA(gx_csm::kVmaVtblBvhTreeA);
     tc.csmFilterMode = csmFilterMode;
     tc.csmCascadeIdx = csmCascadeIdx;
-    tc.curFrame = (csmFilterMode != gx_csm::kCsmFilterFull)
+    tc.syncGbufMdi =
+        (csmFilterMode == gx_csm::kCsmFilterFull) &&
+        (gx_direct_vk::GpuGbufMdiMode() != 0u) &&
+        isSaneGuestPtr(tc.passCtx) &&
+        (*reinterpret_cast<const uint32_t*>(tc.passCtx + 0x114) == 0x3eu) &&
+        (*reinterpret_cast<const uint32_t*>(tc.passCtx + 0x110) == 0u);
+    tc.curFrame = (csmFilterMode != gx_csm::kCsmFilterFull || tc.syncGbufMdi)
         ? __atomic_load_n(&g_csm_static_frame, __ATOMIC_RELAXED)
         : 0u;
     tc.workerSlot = workerSlot;
@@ -4129,6 +4166,18 @@ static void executeFlatListenerRange(const DeferredListenerJob* job, void* pVisi
     float localCullScaleSq = 0.0f;
     const bool filterLocalBit0 =
         isLocalShadowBit0Pass(visBytes, visMask, localLightPos, localCullScaleSq);
+    const uint8_t* flatPassCtx =
+        (origVtbl == GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor))
+            ? *reinterpret_cast<const uint8_t* const*>(visBytes + 0x80)
+            : nullptr;
+    const bool syncGbufMdi =
+        (csmFilterMode == gx_csm::kCsmFilterFull) &&
+        (gx_direct_vk::GpuGbufMdiMode() != 0u) &&
+        isSaneGuestPtr(flatPassCtx) &&
+        (*reinterpret_cast<const uint32_t*>(flatPassCtx + 0x114) == 0x3eu) &&
+        (*reinterpret_cast<const uint32_t*>(flatPassCtx + 0x110) == 0u);
+    const uint32_t gbufCurFrame =
+        syncGbufMdi ? __atomic_load_n(&g_csm_static_frame, __ATOMIC_RELAXED) : 0u;
     for (uint32_t i = job->rangeStart; i < stop; ++i) {
         uint8_t* ent = static_cast<uint8_t*>(base[i]);
         const uint64_t m = *reinterpret_cast<const uint64_t*>(ent + 0x20) & visMask;
@@ -4136,6 +4185,9 @@ static void executeFlatListenerRange(const DeferredListenerJob* job, void* pVisi
             if (filterLocalBit0 &&
                 !isLocalShadowSolidCasterEntity(ent, localLightPos, localCullScaleSq)) {
                 continue;
+            }
+            if (syncGbufMdi) {
+                syncStaticEntityForGbufMainPass(ent, gbufCurFrame);
             }
             auto* eVtbl = *reinterpret_cast<void** const*>(ent);
             reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(eVtbl[0x18 / 8])(ent, pVisitor);
@@ -6403,7 +6455,33 @@ void sub_22956b0(void* pSelf) {
                     : (static_cast<uint64_t>(vt_addr) & 0x00FFFFFFFFFFFFFFULL);
             xray_visit_tag = (0xF3ULL << 56u) | vt_off;
         }
-        invokeBvhListenerWithCsmFilter(pTarget08, pArg10, csmFilterMode, csmCascadeIdx);
+        bool handledGbufFull = false;
+        if (csmFilterMode == gx_csm::kCsmFilterFull && gx_direct_vk::GpuGbufMdiMode() != 0u &&
+            pTarget08 != nullptr && pArg10 != nullptr &&
+            *reinterpret_cast<const uintptr_t*>(pArg10) ==
+                GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor)) {
+            const uint8_t* jobPassCtx =
+                *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(pArg10) + 0x80);
+            if (isSaneGuestPtr(jobPassCtx) &&
+                *reinterpret_cast<const uint32_t*>(jobPassCtx + 0x114) == 0x3eu &&
+                *reinterpret_cast<const uint32_t*>(jobPassCtx + 0x110) == 0u) {
+                const uintptr_t tVtbl = *reinterpret_cast<const uintptr_t*>(pTarget08);
+                if (tVtbl == GX_VMA(gx_csm::kVmaVtblSceneBvhListener)) {
+                    handledGbufFull =
+                        executeLocalShadowBvhSync(pTarget08, static_cast<uint8_t*>(pArg10));
+                } else if (tVtbl == GX_VMA(gx_csm::kVmaVtblFlatListener)) {
+                    DeferredListenerJob syncJob{};
+                    syncJob.pTarget = pTarget08;
+                    syncJob.rangeStart = 0u;
+                    syncJob.rangeEnd = 0xFFFFFFFFu;
+                    executeFlatListenerRange(&syncJob, pArg10);
+                    handledGbufFull = true;
+                }
+            }
+        }
+        if (!handledGbufFull) {
+            invokeBvhListenerWithCsmFilter(pTarget08, pArg10, csmFilterMode, csmCascadeIdx);
+        }
     }
     const uint64_t t2 = xray_on ? gx_adhoc_opt::ReadTsc() : 0ULL;
 
@@ -6541,14 +6619,20 @@ void sub_2295500(void* pSelf, void* pContext) {
         // clear per-passId RT MixedMdi skip state before any draws of this pass run.
         emitShadowMdiSkipEndPacket(visitorPassCtx, 0u, 4u, /*clearPass=*/true);
     }
-    // Tier 2 Static G-Buffer MDI (Step 3.1 Phase A): when BB_GPU_GBUF_MDI != 0, emit a serial
-    // Render-Thread callback on Main Scene `passId == 0x3e, viewIdx == 0` at `(subPass=4, phase=1)`
-    // — strictly AFTER `(4, 0)` SetRenderTargets + ApplyPassState and BEFORE `(4, 5)` geometry draws.
-    if (isSceneVisitor && isSaneGuestPtr(visitorPassCtx) && passId == 0x3eu &&
-        gx_direct_vk::GpuGbufMdiMode() != 0u) {
-        const uint32_t viewIdx = *reinterpret_cast<const uint32_t*>(visitorPassCtx + 0x110);
-        if (viewIdx == 0u) {
-            static uint32_t s_gbuf_mdi_frame_seq = 0u;
+    // Tier 2 Static G-Buffer MDI (Step 3.1 Phase A): when BB_GPU_GBUF_MDI != 0, emit strictly
+    // ONE serial Render-Thread callback per main-scene frame on `passId == 0x3e, viewIdx == 0`
+    // at `(subPass=4, phase=1)` — strictly AFTER `(3, 3)` `OMSetRenderTargets` and BEFORE `(4, 5)` draws.
+    const bool isMainSceneGbufSync =
+        isSceneVisitor && isSaneGuestPtr(visitorPassCtx) && passId == 0x3eu &&
+        (*reinterpret_cast<const uint32_t*>(visitorPassCtx + 0x110) == 0u) &&
+        gx_direct_vk::GpuGbufMdiMode() != 0u;
+    if (isMainSceneGbufSync) {
+        static uint32_t s_gbuf_mdi_frame_seq = 0u;
+        static uint32_t s_gbuf_mdi_last_main_frame = 0u;
+        const uint32_t curMainFrame =
+            __atomic_load_n(&gx_csm::g_rt_mixed_cur_frame, __ATOMIC_ACQUIRE);
+        if (__atomic_exchange_n(&s_gbuf_mdi_last_main_frame, curMainFrame, __ATOMIC_ACQ_REL) !=
+            curMainFrame) {
             uint32_t fid = __atomic_add_fetch(&s_gbuf_mdi_frame_seq, 1u, __ATOMIC_RELAXED);
             if (fid == 0u) {
                 fid = __atomic_add_fetch(&s_gbuf_mdi_frame_seq, 1u, __ATOMIC_RELAXED);
@@ -6967,7 +7051,8 @@ void sub_2295500(void* pSelf, void* pContext) {
                     const uint32_t count = (endPtr > base) ? static_cast<uint32_t>(endPtr - base) : 0u;
                     if (count == 0u) {
                         dispatched = true;
-                    } else if (count >= 24u || (isLocalShadowPass && (visMask & 0x3ULL) != 0ULL)) {
+                    } else if (count >= 24u || (isLocalShadowPass && (visMask & 0x3ULL) != 0ULL) ||
+                               isMainSceneGbufSync) {
                         uint32_t numJobs = (count + 15u) / 16u;
                         if (numJobs > kMaxFlatSplitJobs) {
                             numJobs = kMaxFlatSplitJobs;
@@ -7057,12 +7142,12 @@ void sub_2295500(void* pSelf, void* pContext) {
             // traversers here so Enhanced local shadows (drawMask 0x7 / 0x6) ALWAYS apply wind-foliage
             // exclusion, solid-mesh filtering, and tiny-prop angular culling!
             bool handledLocalShadowSync = false;
-            if (isLocalShadowPass && pContext != nullptr &&
+            if ((isLocalShadowPass || isMainSceneGbufSync) && pContext != nullptr &&
                 *reinterpret_cast<const uintptr_t*>(pContext) ==
                     GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor)) {
                 auto* visBytes = static_cast<uint8_t*>(pContext);
                 const uint64_t visMask = *reinterpret_cast<const uint64_t*>(visBytes + 0x08);
-                if ((visMask & 0x3ULL) != 0ULL) {
+                if (isMainSceneGbufSync || (visMask & 0x3ULL) != 0ULL) {
                     if (isBvhListener) {
                         handledLocalShadowSync = executeLocalShadowBvhSync(pListener, visBytes);
                     } else if (isFlatListener) {

@@ -198,17 +198,6 @@ bool VkGbufMdiPass::ExecutePhaseACullAndAudit(u32 frame_id,
         return false;
     }
 
-    if (target_audit.valid && target_audit.color_count >= 6u && target_audit.has_depth) {
-        ++stats_.target_ok;
-    } else {
-        ++stats_.target_misses;
-    }
-    stats_.last_mrt_mask = target_audit.mrt_mask;
-    stats_.last_width = target_audit.target_width;
-    stats_.last_height = target_audit.target_height;
-    stats_.last_proxy_active = target_audit.proxy_active;
-    stats_.last_motion_mrt = target_audit.motion_mrt_active;
-
     GbufMdiFrameSubmit frame{};
     if (!registry.TryFetchGbufFrame(frame_id, frame)) {
         ++stats_.frame_fetch_misses;
@@ -220,6 +209,19 @@ bool VkGbufMdiPass::ExecutePhaseACullAndAudit(u32 frame_id,
         MaybeLogPeriodicStats();
         return false;
     }
+
+    // Account target audit strictly on live scene frames (skipping title/loading screens with 0
+    // static instances so `tgt_ok + tgt_miss == frames_culled`).
+    if (target_audit.valid && target_audit.color_count >= 6u && target_audit.has_depth) {
+        ++stats_.target_ok;
+    } else {
+        ++stats_.target_misses;
+    }
+    stats_.last_mrt_mask = target_audit.mrt_mask;
+    stats_.last_width = target_audit.target_width;
+    stats_.last_height = target_audit.target_height;
+    stats_.last_proxy_active = target_audit.proxy_active;
+    stats_.last_motion_mrt = target_audit.motion_mrt_active;
 
     GbufMdiRingSlot ring{};
     u32 inst_count = 0u;
@@ -346,7 +348,8 @@ void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
     cb_audit_logged_ = true;
 
     const auto& sc = ec.sample_cold;
-    const auto& sm = mc.sample_entry;
+    const auto& s1 = mc.sample_1l;
+    const auto& s2 = mc.sample_2l_alb;
     std::fprintf(
         stderr,
         "[VkGbufMdiPass][cb_audit] pass=0x%x view=%u eye=(%.2f,%.2f,%.2f) screen=%.0fx%.0f "
@@ -356,9 +359,11 @@ void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
         "entity_cold(valid=%u dol1=%u/%u dol2=%u/%u pending_dol=%u tint=%u nonid_lmuv=%u "
         "mat_id_nz=%u) sample{lmuv=(%.3f,%.3f,%.3f,%.3f) tint=(%.2f,%.2f,%.2f) amb_w=%.2f "
         "alpha=%.2f mat_id=%u dol=(%u,%u)} | "
-        "materials(tot=%u dol1=%u dol2=%u cb_nz=%u) sample{diff=(%.2f,%.2f,%.2f,ap=%.1f) "
-        "spec=(%.2f,%.2f,%.2f,gloss=%.4f) uv01=(%.2f,%.2f,%.2f,%.2f) uv23=(%.2f,%.2f,%.2f,%.2f) "
-        "extra=(ss=%.2f msk=%.2f/%.2f dth=%.2f) aref=%.2f}\n",
+        "materials(tot=%u [1L=%u 2LAlb=%u 2LFull=%u Cut=%u] dol1=%u dol2=%u cb_nz=%u msk_nz=%u) "
+        "sample_1L(ok=%u){diff=(%.2f,%.2f,%.2f,ap=%.1f) spec=(%.2f,%.2f,%.2f,gloss=%.4f) "
+        "uv01=(%.2f,%.2f,%.2f,%.2f) uv23=(%.2f,%.2f,%.2f,%.2f) extra=(ss=%.2f msk=%.2f/%.2f dth=%.2f) aref=%.2f} "
+        "sample_2LAlb(ok=%u){diff=(%.2f,%.2f,%.2f,ap=%.1f) spec=(%.2f,%.2f,%.2f,gloss=%.4f) "
+        "uv01=(%.2f,%.2f,%.2f,%.2f) uv23=(%.2f,%.2f,%.2f,%.2f) extra=(ss=%.2f msk=%.2f/%.2f dth=%.2f) aref=%.2f}\n",
         frame.pass_id, frame.view_idx, frame.cull.eye_xyz_near_sq[0],
         frame.cull.eye_xyz_near_sq[1], frame.cull.eye_xyz_near_sq[2], frame.screen_size[0],
         frame.screen_size[1], target_audit.target_width, target_audit.target_height,
@@ -373,13 +378,22 @@ void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
         sc.lm_uv_scale_off[2], sc.lm_uv_scale_off[3], sc.lm_tint_amb[0], sc.lm_tint_amb[1],
         sc.lm_tint_amb[2], sc.lm_tint_amb[3], sc.inst_alpha, sc.mat_id_u8,
         static_cast<unsigned>(sc.dol1_slot), static_cast<unsigned>(sc.dol2_slot),
-        mc.total_materials, mc.mats_with_dol1, mc.mats_with_dol2, mc.mats_with_nontrivial_cb,
-        sm.albedo_scale[0], sm.albedo_scale[1], sm.albedo_scale[2], sm.albedo_scale[3],
-        sm.spec_rough_params[0], sm.spec_rough_params[1], sm.spec_rough_params[2],
-        sm.spec_rough_params[3], sm.uv_scale01[0], sm.uv_scale01[1], sm.uv_scale01[2],
-        sm.uv_scale01[3], sm.uv_scale23[0], sm.uv_scale23[1], sm.uv_scale23[2], sm.uv_scale23[3],
-        sm.extra_params[0], sm.extra_params[1], sm.extra_params[2], sm.extra_params[3],
-        sm.alpha_cutoff);
+        mc.total_materials, mc.mats_1l, mc.mats_2l_alb, mc.mats_2l_full, mc.mats_cutout,
+        mc.mats_with_dol1, mc.mats_with_dol2, mc.mats_with_nontrivial_cb, mc.mats_with_mask_scale_nz,
+        mc.has_sample_1l ? 1u : 0u,
+        s1.albedo_scale[0], s1.albedo_scale[1], s1.albedo_scale[2], s1.albedo_scale[3],
+        s1.spec_rough_params[0], s1.spec_rough_params[1], s1.spec_rough_params[2],
+        s1.spec_rough_params[3], s1.uv_scale01[0], s1.uv_scale01[1], s1.uv_scale01[2],
+        s1.uv_scale01[3], s1.uv_scale23[0], s1.uv_scale23[1], s1.uv_scale23[2], s1.uv_scale23[3],
+        s1.extra_params[0], s1.extra_params[1], s1.extra_params[2], s1.extra_params[3],
+        s1.alpha_cutoff,
+        mc.has_sample_2l_alb ? 1u : 0u,
+        s2.albedo_scale[0], s2.albedo_scale[1], s2.albedo_scale[2], s2.albedo_scale[3],
+        s2.spec_rough_params[0], s2.spec_rough_params[1], s2.spec_rough_params[2],
+        s2.spec_rough_params[3], s2.uv_scale01[0], s2.uv_scale01[1], s2.uv_scale01[2],
+        s2.uv_scale01[3], s2.uv_scale23[0], s2.uv_scale23[1], s2.uv_scale23[2], s2.uv_scale23[3],
+        s2.extra_params[0], s2.extra_params[1], s2.extra_params[2], s2.extra_params[3],
+        s2.alpha_cutoff);
     std::fflush(stderr);
 }
 

@@ -369,18 +369,26 @@ constexpr size_t kCbStateRegCountOffset         = 0x18u;
 // Extracted from eboot.bin `0x22d32d0`, `0x22d45e0`, `0x0edccc0`, `0x2253650`, `0x2253970`,
 // `0x1d6f9d0`, `0x1d245f0`, `0x0e573d0`, and native SPIR-V shaders (`ps_bb10e440`/`ps_8aba0ecd`/`ps_1c3953c6`):
 constexpr size_t kPassCtxCameraCbOffset         = 0x15d0u; // 0x360 B (216 floats) -> VS/PS CB8
-constexpr size_t kPassCtxGparamCbOffset         = 0x1930u; // 0x0b4 B (45 floats)  -> PS CB9
+constexpr size_t kPassCtxExtraCb2b8Offset       = 0x1930u; // 0x0b4 B -> cb_table+0x2b8 (NOT PS CB9!)
+// True PS CB9 (`pEnvCBuffer = *(pSubMgr6070 + 0x290)`): uploaded once per frame in
+// `GXFeedBackBlurRenderPass.cpp:634` (`lightEnvCBufferData[12]` & `[40..43]`).
 constexpr uint32_t kCamCbScreenSizeDw           = 4u;      // dw 4..5: width, height
 constexpr uint32_t kCamCbInvProjDw              = 20u;     // dw 20..35: 4x4 row-major inv_proj
 constexpr uint32_t kCamCbEyeXDw                 = 183u;    // +0x18ac: camera world X
 constexpr uint32_t kCamCbEyeYDw                 = 187u;    // +0x18bc: camera world Y
 constexpr uint32_t kCamCbEyeZDw                 = 191u;    // +0x18cc: camera world Z
 constexpr uint32_t kCamCbViewProjDw             = 200u;    // dw 200..215: camera-relative ViewProj (incl. TAA jitter)
-constexpr uint32_t kGparamCbGlobalSpecScaleDw   = 12u;     // dw 12: global_spec_scale
-constexpr uint32_t kGparamCbLmPowMinDw          = 40u;     // dw 40: lm_spec_pow_min
-constexpr uint32_t kGparamCbLmDirBiasDw         = 41u;     // dw 41: lm_dir_bias
-constexpr uint32_t kGparamCbLmPowExpDw          = 42u;     // dw 42: lm_spec_pow_exp
-constexpr uint32_t kGparamCbLmIntScaleDw        = 43u;     // dw 43: lm_intensity_scale
+constexpr uint32_t kGparamCbGlobalSpecScaleDw   = 12u;     // dw 12: global_spec_scale (lightEnvCBufferData[12])
+constexpr uint32_t kGparamCbLmPowMinDw          = 40u;     // dw 40: lm_spec_pow_min (cbOut[0])
+constexpr uint32_t kGparamCbLmDirBiasDw         = 41u;     // dw 41: lm_dir_bias (cbOut[1])
+constexpr uint32_t kGparamCbLmPowExpDw          = 42u;     // dw 42: lm_spec_pow_exp (cbOut[2])
+constexpr uint32_t kGparamCbLmIntScaleDw        = 43u;     // dw 43: lm_intensity_scale (cbOut[3])
+
+// Sealed GNM Output Merger cache & pipeline state shadow offsets inside `gnmx_ctx_wrapper`
+// (`CGShaderResourceBinderGnm.cpp:2498`, `CGContextStateShadowGnm.cpp:38`, `0x26d2790`):
+constexpr uint64_t kVmaCgOmCacheBindRtAndDepth  = 0x026d2790ULL; // CGOutputMergerCacheGnm_BindRenderTargetsAndDepth
+constexpr size_t kGnmCtxOmCacheOffset           = 0xb558u;       // CGOutputMergerCacheGnm*
+constexpr size_t kGnmCtxPipelineStateOffset     = 0xb758u;       // &CGContextStateShadowGnm::input_layout (+0x4e0 = rtvs[8], +0x520 = dsv)
 
 constexpr uint64_t kVmaPtrLightMgrSingleton     = 0x05540dd8ULL; // Global GXLightManager*
 constexpr size_t kLightMgrEnvHostPtrOffset      = 0x5880u; // -> +0x978 = EnvProbeMap*
@@ -661,6 +669,66 @@ inline bool LookupRtMixedSkipLockFree(const void* modelRes,
         }
     }
     return false;
+}
+
+// Lock-free seqlock snapshot of true PS CB9 (`lightEnvCBufferData[12]` & `[40..43]`),
+// published once per frame in `GXFeedBackBlurRenderPass.cpp:634` right when uploading
+// `pEnvCBuffer = *(pSubMgr6070 + 0x290)` and read in `bb_gx_emit_gbuf_mdi_draw`.
+struct GparamCb9Cache {
+    uint32_t seq;
+    uint32_t valid;
+    float    global_spec_scale;
+    float    lm_pow_min;
+    float    lm_dir_bias;
+    float    lm_pow_exp;
+    float    lm_int_scale;
+    uint32_t pad0;
+};
+
+__attribute__((visibility("hidden"))) extern GparamCb9Cache g_last_gparam_cb9;
+
+static inline void PublishGparamCb9(float globalSpecScale, float lmPowMin, float lmDirBias,
+                                    float lmPowExp, float lmIntScale) noexcept {
+    const uint32_t s = __atomic_load_n(&g_last_gparam_cb9.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_last_gparam_cb9.seq, s + 1u, __ATOMIC_RELEASE);
+    g_last_gparam_cb9.global_spec_scale = globalSpecScale;
+    g_last_gparam_cb9.lm_pow_min = lmPowMin;
+    g_last_gparam_cb9.lm_dir_bias = lmDirBias;
+    g_last_gparam_cb9.lm_pow_exp = lmPowExp;
+    g_last_gparam_cb9.lm_int_scale = lmIntScale;
+    __atomic_store_n(&g_last_gparam_cb9.valid, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_last_gparam_cb9.seq, s + 2u, __ATOMIC_RELEASE);
+}
+
+static inline void ReadGparamCb9(float& outSpecScale, float outLm[4]) noexcept {
+    outSpecScale = 1.0f;
+    outLm[0] = 0.5f;
+    outLm[1] = 0.0f;
+    outLm[2] = 1.25f;
+    outLm[3] = 1.0f;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint32_t s0 = __atomic_load_n(&g_last_gparam_cb9.seq, __ATOMIC_ACQUIRE);
+        if ((s0 & 1u) != 0u) {
+            continue;
+        }
+        if (__atomic_load_n(&g_last_gparam_cb9.valid, __ATOMIC_RELAXED) == 0u) {
+            return;
+        }
+        const float ss = g_last_gparam_cb9.global_spec_scale;
+        const float l0 = g_last_gparam_cb9.lm_pow_min;
+        const float l1 = g_last_gparam_cb9.lm_dir_bias;
+        const float l2 = g_last_gparam_cb9.lm_pow_exp;
+        const float l3 = g_last_gparam_cb9.lm_int_scale;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_last_gparam_cb9.seq, __ATOMIC_RELAXED) == s0) {
+            outSpecScale = ss;
+            outLm[0] = l0;
+            outLm[1] = l1;
+            outLm[2] = l2;
+            outLm[3] = l3;
+            return;
+        }
+    }
 }
 
 } // namespace gx_csm

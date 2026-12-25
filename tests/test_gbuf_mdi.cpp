@@ -97,7 +97,7 @@ static void TestSealedStructContracts() {
     GpuStaticEntityGbufCold ec{};
     assert(ec.lm_uv_scale_off[0] == 1.0f && ec.lm_uv_scale_off[1] == 1.0f);
     assert(ec.lm_uv_scale_off[2] == 0.0f && ec.lm_uv_scale_off[3] == 0.0f);
-    assert(ec.lm_tint_amb[0] == 1.0f && ec.lm_tint_amb[3] == 1.0f);
+    assert(ec.lm_tint_amb[0] == 1.0f && ec.lm_tint_amb[3] == 0.0f);
     assert(ec.dol1_slot == 0xFFFFu && ec.dol2_slot == 0xFFFFu);
     assert(ec.inst_alpha == 1.0f);
     assert(ec.mat_id_u8 == 0u);

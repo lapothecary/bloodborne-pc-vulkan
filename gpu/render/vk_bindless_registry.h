@@ -45,11 +45,18 @@ class Scheduler;
 
 struct BindlessMaterialCbAuditSample {
     u32 total_materials = 0;
+    u32 mats_1l = 0;
+    u32 mats_2l_alb = 0;
+    u32 mats_2l_full = 0;
+    u32 mats_cutout = 0;
     u32 mats_with_dol1 = 0;
     u32 mats_with_dol2 = 0;
     u32 mats_with_nontrivial_cb = 0;
-    GpuMaterialEntry sample_entry{};
-    bool has_sample = false;
+    u32 mats_with_mask_scale_nz = 0;
+    GpuMaterialEntry sample_1l{};
+    GpuMaterialEntry sample_2l_alb{};
+    bool has_sample_1l = false;
+    bool has_sample_2l_alb = false;
 };
 
 struct BindlessRegistrySnapshot {

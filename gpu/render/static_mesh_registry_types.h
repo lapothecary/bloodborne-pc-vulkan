@@ -363,7 +363,7 @@ inline constexpr uint32_t kEntityGbufFlagValid = 1u << 3;
 
 struct alignas(16) GpuStaticEntityGbufCold {
     float lm_uv_scale_off[4]{1.0f, 1.0f, 0.0f, 0.0f}; // +0x00 (16 B): vs_9da6aacb ssbo_8[d7+12..15]
-    float lm_tint_amb[4]{1.0f, 1.0f, 1.0f, 1.0f};     // +0x10 (16 B): xyz=DOL tint (PS CB0), w=amb_w (RT5.w)
+    float lm_tint_amb[4]{1.0f, 1.0f, 1.0f, 0.0f};     // +0x10 (16 B): xyz=DOL tint (PS CB0), w=amb_w (0.0f default per kModelDrawParam160Defaults)
     uint16_t dol1_slot{0xFFFFu};                      // +0x20 (2 B): Set 2 tex slot (0xFFFF = use material slot 10)
     uint16_t dol2_slot{0xFFFFu};                      // +0x22 (2 B): Set 2 tex slot (0xFFFF = use material slot 11)
     uint32_t mat_id_u8{0u};                           // +0x24 (4 B): G-Buffer RT3.w lighting/probe ID [0..255]

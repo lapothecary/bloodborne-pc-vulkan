@@ -39,6 +39,11 @@
 #include <immintrin.h>
 
 #include "gx_direct_vulkan.h"
+#include "gx_csm_shadow_layout.h"
+
+namespace gx_csm {
+__attribute__((visibility("hidden"))) GparamCb9Cache g_last_gparam_cb9{};
+} // namespace gx_csm
 
 extern "C" {
 
@@ -631,6 +636,9 @@ void sub_22af630(
     pSubMgr6070 = *reinterpret_cast<uint8_t**>(pMgr + 0x6070);
     void* pEnvCBuffer = *reinterpret_cast<void**>(pSubMgr6070 + 0x290);
     pDrawImpl = *reinterpret_cast<uint8_t**>(pDrawCtx + 0x8);
+    gx_csm::PublishGparamCb9(lightEnvCBufferData[12], lightEnvCBufferData[40],
+                             lightEnvCBufferData[41], lightEnvCBufferData[42],
+                             lightEnvCBufferData[43]);
     sub_2168a20(pDrawImpl, pDrawImpl + 0xb730, pEnvCBuffer, 0, 0, lightEnvCBufferData, 0, 0);
 
     // Update GPU timestamp query if frame counter advanced

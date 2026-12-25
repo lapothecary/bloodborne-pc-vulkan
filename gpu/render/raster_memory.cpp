@@ -2890,8 +2890,15 @@ void Rasterizer::DirectGbufMdiDraw(const BbCp::DirectVk::GbufMdiDrawArgs& args) 
         audit.target_width = audit.base_width;
         audit.target_height = audit.base_height;
     }
+    // Exact Motion Vectors 7th-MRT predicate (matches `pipeline_cache.cpp:3929-3931` and
+    // `raster_targets.cpp:1556`): FXAA + RCAS sets `EffectiveUpscaler() == UpscalerOff` even when
+    // `upscaler->Enabled()` is true, so never report `motion=1` (`0xBF`) under FXAA!
+    const bool motion_upscaler_active =
+        (upscaler && upscaler->Enabled() &&
+         BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff &&
+         BbSettings::Get().object_motion && Shader::MotionVectors::positions_address != 0u);
     audit.motion_mrt_active =
-        (upscaler && upscaler->Enabled()) || (camera_motion && camera_motion->DebugOverlay());
+        motion_upscaler_active || (camera_motion && camera_motion->DebugOverlay());
     if (audit.motion_mrt_active) {
         audit.mrt_mask |= (1u << 7u); // 0xBF when 7th MotionVectors attachment is active
     }
@@ -2900,15 +2907,13 @@ void Rasterizer::DirectGbufMdiDraw(const BbCp::DirectVk::GbufMdiDrawArgs& args) 
          audit.target_height > 0u);
 
     if (gbuf_mdi_pass->ExecutePhaseACullAndAudit(args.frame_id, audit)) {
-        begin_memo.valid = false;
+        // Phase A only runs `gbuf_cull.comp` (compute bind point) outside any RenderPass without
+        // touching graphics pipelines or `Gcn::Regs` dynamic state: preserve `bound_graphics_epoch`
+        // and `bound_bucket_pipeline` so legacy G-Buffer draws incur zero extra CPU 3 state churn.
         native_stage_a_pass.valid = false;
-        native_stage_a_pass.has_dyn = false;
         if (native_consumer) {
-            native_consumer->InvalidatePass();
+            native_consumer->InvalidatePassKeepDyn();
         }
-        bound_graphics_epoch = 0;
-        bound_bucket_pipeline.fill(nullptr);
-        bound_bucket_epoch.fill(0);
     }
 }
 

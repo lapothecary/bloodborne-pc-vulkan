@@ -238,9 +238,9 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     };
 
     // Sealed contract: `RenderPassCtx_ApplyPassState` (`0x22d32d0`) already copied the live
-    // Camera CB (`+0x15d0`, 216 floats) and GPARAM Lighting CB (`+0x1930`, 45 floats) onto pRenderCtx.
+    // Camera CB (`+0x15d0`, 216 floats) onto pRenderCtx, while true PS CB9 (`pEnvCBuffer`) is
+    // published each frame by `GXFeedBackBlurRenderPass.cpp:634` into `gx_csm::g_last_gparam_cb9`.
     const auto* camCb = reinterpret_cast<const float*>(renderBytes + gx_csm::kPassCtxCameraCbOffset);
-    const auto* gpCb  = reinterpret_cast<const float*>(renderBytes + gx_csm::kPassCtxGparamCbOffset);
 
     gx_csm::GxGbufMdiFrameSubmit fsub{};
     const float eyeX = camCb[gx_csm::kCamCbEyeXDw];
@@ -286,15 +286,13 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     fsub.cull.max_draws_per_bucket = 1024u;
     fsub.cull.bucket_enable_mask = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
 
-    fsub.gparam_lm[0] = gpCb[gx_csm::kGparamCbLmPowMinDw];
-    fsub.gparam_lm[1] = gpCb[gx_csm::kGparamCbLmDirBiasDw];
-    fsub.gparam_lm[2] = gpCb[gx_csm::kGparamCbLmPowExpDw];
-    fsub.gparam_lm[3] = gpCb[gx_csm::kGparamCbLmIntScaleDw];
+    float gparamSpecScale = 1.0f;
+    gx_csm::ReadGparamCb9(gparamSpecScale, fsub.gparam_lm);
 
     fsub.default_lm_tint_spec[0] = 1.0f;
     fsub.default_lm_tint_spec[1] = 1.0f;
     fsub.default_lm_tint_spec[2] = 1.0f;
-    fsub.default_lm_tint_spec[3] = gpCb[gx_csm::kGparamCbGlobalSpecScaleDw];
+    fsub.default_lm_tint_spec[3] = gparamSpecScale;
 
     // Sealed default lightmap tint CB (`0x2253650`: `light_mgr + 0x5a38` -> `[+0x00]` -> `cb_res + 0x20`).
     const uint8_t* lightMgr = *reinterpret_cast<const uint8_t* const*>(GX_VMA(gx_csm::kVmaPtrLightMgrSingleton));
@@ -328,6 +326,18 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     if (!gx_direct_vk::GbufMdiSubmitFrame(&fsub)) {
         return;
     }
+    // Sealed (`sub_22a0a30` 0x22a1c28 + `CGShaderResourceBinderGnm.cpp:2498`):
+    // `(passId=0x3e, subPass=3, phase=3)` calls `OMSetRenderTargets(6, gbuf_rtvs, gbuf_dsv)`
+    // into `CGContextStateShadowGnm` (`+0xb758`) and marks `CGOutputMergerCacheGnm` (`+0xb558`)
+    // pending without emitting PM4/DirectVk `SetRenderTarget` until the first draw. Flush the
+    // pending RTV/DSV bank right now (idempotent, clears `pending_rtv_count = 0` so the first
+    // legacy draw does zero duplicate work) so CPU 3 sees all 6 live MRTs + D32SfloatS8Uint!
+    reinterpret_cast<void (*)(void*, void*, const void*)>(
+        GX_VMA(gx_csm::kVmaCgOmCacheBindRtAndDepth))(
+        gnmx_ctx_wrapper + gx_csm::kGnmCtxOmCacheOffset,
+        gnmx_ctx_wrapper,
+        gnmx_ctx_wrapper + gx_csm::kGnmCtxPipelineStateOffset);
+
     gx_direct_vk::GbufMdiDrawArgs args{};
     args.frame_id = frameId;
     args.flags = fsub.flags;

@@ -1949,7 +1949,12 @@ EntityGbufColdAuditSample StaticMeshRegistry::SnapshotEntityGbufColdAudit() cons
              ec.lm_uv_scale_off[2] != 0.0f || ec.lm_uv_scale_off[3] != 0.0f);
         if (nonid_uv) ++out.with_nonid_lmuv;
         if (ec.mat_id_u8 != 0u) ++out.with_nonzero_mat_id;
-        if (!out.has_sample || (nonid_uv && out.sample_cold.dol1_slot == 0xFFFFu)) {
+        const bool has_dol1 = (ec.dol1_slot != 0xFFFFu);
+        const bool cur_rich = has_dol1 && nonid_uv && (ec.mat_id_u8 != 0u);
+        const bool prev_rich = (out.sample_cold.dol1_slot != 0xFFFFu) &&
+                               (out.sample_cold.mat_id_u8 != 0u);
+        if (!out.has_sample || (cur_rich && !prev_rich) ||
+            (nonid_uv && has_dol1 && out.sample_cold.dol1_slot == 0xFFFFu)) {
             out.sample_cold = ec;
             out.has_sample = true;
         }
