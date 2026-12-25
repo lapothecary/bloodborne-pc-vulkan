@@ -104,7 +104,8 @@ enum class BindlessMode : uint32_t {
 }
 
 /// Resolves effective Bindless mode: honors explicit `BB_GPU_BINDLESS` when set; when unset/empty,
-/// automatically enables Bindless if `BB_GPU_GBUF_MDI` is non-zero (`=2` -> DryRunAudit, `=1` -> Active).
+/// tracks `BB_GPU_GBUF_MDI` (which defaults to `Active (1)` on `beta`: `0` -> Off, `2` -> DryRunAudit,
+/// unset or `1` -> Active).
 [[nodiscard]] inline BindlessMode ResolveEffectiveBindlessMode(const char* bindless_env,
                                                                const char* gbuf_mdi_env) noexcept {
     if (bindless_env && bindless_env[0]) {
@@ -112,14 +113,15 @@ enum class BindlessMode : uint32_t {
     }
     if (gbuf_mdi_env && gbuf_mdi_env[0]) {
         const int gv = std::atoi(gbuf_mdi_env);
+        if (gv == 0) {
+            return BindlessMode::Off;
+        }
         if (gv == 2) {
             return BindlessMode::DryRunAudit;
         }
-        if (gv == 1) {
-            return BindlessMode::Active;
-        }
+        return BindlessMode::Active;
     }
-    return BindlessMode::Off;
+    return BindlessMode::Active;
 }
 
 [[nodiscard]] inline BindlessMode GetBindlessMode() noexcept {

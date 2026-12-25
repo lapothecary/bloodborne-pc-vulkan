@@ -150,18 +150,19 @@ void main() {
     // Precompute all UV derivatives in uniform control flow before any divergent sampler/DOL branch.
     // Layer 1 `norm1/spec1/shin1` share `uv_diff1` (validated in `classifyFlverGbufMaterial`:
     // rare materials with distinct Layer 1 scales fall back to Legacy).
+    const float lod_scale = (frame_ubo.screen_size_pad.z > 0.0) ? frame_ubo.screen_size_pad.z : 1.0;
     const vec2 uv_mask_x = xform_uv(mat.uv_scale23.zw, in_uv_mask);
     const vec2 uv_norm0 = xform_uv(mat.uv_scale23.xy, uv0);
     const vec2 uv_diff0 = xform_uv(mat.uv_scale01.xy, uv0);
     const vec2 uv_diff1 = xform_uv(mat.uv_scale01.zw, in_uv1);
-    const vec2 ddx_mask = dFdx(uv_mask_x);
-    const vec2 ddy_mask = dFdy(uv_mask_x);
-    const vec2 ddx_norm0 = dFdx(uv_norm0);
-    const vec2 ddy_norm0 = dFdy(uv_norm0);
-    const vec2 ddx_diff0 = dFdx(uv_diff0);
-    const vec2 ddy_diff0 = dFdy(uv_diff0);
-    const vec2 ddx_diff1 = dFdx(uv_diff1);
-    const vec2 ddy_diff1 = dFdy(uv_diff1);
+    const vec2 ddx_mask = dFdx(uv_mask_x) * lod_scale;
+    const vec2 ddy_mask = dFdy(uv_mask_x) * lod_scale;
+    const vec2 ddx_norm0 = dFdx(uv_norm0) * lod_scale;
+    const vec2 ddy_norm0 = dFdy(uv_norm0) * lod_scale;
+    const vec2 ddx_diff0 = dFdx(uv_diff0) * lod_scale;
+    const vec2 ddy_diff0 = dFdy(uv_diff0) * lod_scale;
+    const vec2 ddx_diff1 = dFdx(uv_diff1) * lod_scale;
+    const vec2 ddy_diff1 = dFdy(uv_diff1) * lod_scale;
     const vec2 ddx_lm = dFdx(uv_lm);
     const vec2 ddy_lm = dFdy(uv_lm);
 

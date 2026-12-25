@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -252,9 +253,9 @@ bool VkGbufMdiPass::EnsurePipelines() {
 }
 
 bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& color_formats,
-                                            vk::Format depth_format) {
+                                            vk::Format depth_format, bool motion_mrt) {
     if (gfx_pipelines_ready_ && cached_color_formats_ == color_formats &&
-        cached_depth_format_ == depth_format) {
+        cached_depth_format_ == depth_format && cached_motion_mrt_ == motion_mrt) {
         return true;
     }
     if (!EnsurePipelines() || mode_ != GbufMdiMode::Active) {
@@ -288,9 +289,19 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
                               depth_format == vk::Format::eD24UnormS8Uint ||
                               depth_format == vk::Format::eD16UnormS8Uint);
 
+    std::array<u32, 6> base_fmts_raw{};
+    for (u32 i = 0u; i < 6u; ++i) {
+        base_fmts_raw[i] = static_cast<u32>(color_formats[i]);
+    }
+    const auto layout_spec = BuildGbufMdiAttachmentLayout(
+        base_fmts_raw, motion_mrt, static_cast<u32>(vk::Format::eR32G32Uint));
+    std::array<vk::Format, 8> rendering_fmts{};
+    for (u32 i = 0u; i < layout_spec.color_attachment_count; ++i) {
+        rendering_fmts[i] = static_cast<vk::Format>(layout_spec.color_formats_raw[i]);
+    }
     const vk::PipelineRenderingCreateInfo rendering_ci{
-        .colorAttachmentCount = 6u,
-        .pColorAttachmentFormats = color_formats.data(),
+        .colorAttachmentCount = layout_spec.color_attachment_count,
+        .pColorAttachmentFormats = rendering_fmts.data(),
         .depthAttachmentFormat = depth_format,
         .stencilAttachmentFormat = has_stencil ? depth_format : vk::Format::eUndefined,
     };
@@ -326,16 +337,21 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
         .front = stencil_op,
         .back = stencil_op,
     };
-    std::array<vk::PipelineColorBlendAttachmentState, 6> blend_atts{};
-    for (auto& att : blend_atts) {
-        att = {
+    std::array<vk::PipelineColorBlendAttachmentState, 8> blend_atts{};
+    for (u32 i = 0u; i < layout_spec.color_attachment_count; ++i) {
+        const u8 mask = layout_spec.color_write_masks[i];
+        vk::ColorComponentFlags vk_mask{};
+        if (mask & 1u) vk_mask |= vk::ColorComponentFlagBits::eR;
+        if (mask & 2u) vk_mask |= vk::ColorComponentFlagBits::eG;
+        if (mask & 4u) vk_mask |= vk::ColorComponentFlagBits::eB;
+        if (mask & 8u) vk_mask |= vk::ColorComponentFlagBits::eA;
+        blend_atts[i] = {
             .blendEnable = VK_FALSE,
-            .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                              vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+            .colorWriteMask = vk_mask,
         };
     }
     const vk::PipelineColorBlendStateCreateInfo cb{
-        .attachmentCount = static_cast<u32>(blend_atts.size()),
+        .attachmentCount = layout_spec.color_attachment_count,
         .pAttachments = blend_atts.data(),
     };
     const std::array<vk::DynamicState, 5> dyn_states{
@@ -466,11 +482,13 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
     gfx_pipe_cutout_1l_none_ = std::move(pcn);
     cached_color_formats_ = color_formats;
     cached_depth_format_ = depth_format;
+    cached_motion_mrt_ = motion_mrt;
     gfx_pipelines_ready_ = true;
 
     std::fprintf(stderr,
-                 "[VkGbufMdiPass] Compiled 8 native 6-MRT G-Buffer MDI PSOs "
+                 "[VkGbufMdiPass] Compiled 8 native %s G-Buffer MDI PSOs "
                  "(1L/2LAlb/2LFull/Cutout1L x CullBack/CullNone | depth_fmt=%u stencil=%u | Early-Z <16m)\n",
+                 motion_mrt ? "7-MRT Motion (0xBF)" : "6-MRT (0x3F)",
                  static_cast<unsigned>(depth_format), has_stencil ? 1u : 0u);
     std::fflush(stderr);
     return true;
@@ -536,21 +554,20 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         (mode_ == GbufMdiMode::Active) &&
         ((frame.flags & kGbufFrameFlagActiveRender) != 0u) &&
         render_targets != nullptr && render_targets->ready &&
-        target_ok_now && !target_audit.motion_mrt_active && !target_audit.proxy_active;
+        target_ok_now;
 
     bool can_render_active = false;
     if (want_render_active) {
-        can_render_active =
-            EnsureGraphicsPipelines(render_targets->color_formats, render_targets->depth_format);
+        can_render_active = EnsureGraphicsPipelines(
+            render_targets->color_formats, render_targets->depth_format, render_targets->motion_mrt);
     }
     stats_.last_rendered_active = can_render_active;
 
-    // Wave 1 Step 3.3a: In Active mode, when ForceLegacy A/B, 7-MRT MotionVectors, or Proxy
+    // Wave 1 Step 3.3b: In Active mode, when ForceLegacy A/B or an unexpected target fallback
     // blocks rendering, skip `AcquireGbufCullRingSlot` + `gbuf_cull.comp` + readback completely
     // (0 idle GPU compute work). Keep `DryRunAudit` (`=2`) culling and readback intact.
     if (mode_ == GbufMdiMode::Active && !can_render_active) {
-        if (!target_ok_now && ((frame.flags & kGbufFrameFlagActiveRender) != 0u) &&
-            !target_audit.motion_mrt_active && !target_audit.proxy_active) {
+        if (!target_ok_now && ((frame.flags & kGbufFrameFlagActiveRender) != 0u)) {
             ++stats_.target_misses;
         }
         MaybeLogPeriodicStats();
@@ -597,9 +614,13 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         ubo.eye_xyz_pad[3] = 0.0f;
         std::memcpy(ubo.gparam_lm, frame.gparam_lm, 16u);
         std::memcpy(ubo.default_lm_tint_spec, frame.default_lm_tint_spec, 16u);
-        ubo.screen_size_pad[0] = frame.screen_size[0];
-        ubo.screen_size_pad[1] = frame.screen_size[1];
-        ubo.screen_size_pad[2] = 0.0f;
+        const float mip_bias = render_targets ? render_targets->mip_lod_bias : 0.0f;
+        const float lod_grad_scale = (mip_bias != 0.0f) ? std::exp2(mip_bias) : 1.0f;
+        ubo.screen_size_pad[0] =
+            render_targets ? static_cast<float>(render_targets->width) : frame.screen_size[0];
+        ubo.screen_size_pad[1] =
+            render_targets ? static_cast<float>(render_targets->height) : frame.screen_size[1];
+        ubo.screen_size_pad[2] = lod_grad_scale;
         ubo.screen_size_pad[3] = 0.0f;
         *ring.frame_ubo_mapped = ubo;
         registry.FlushGbufFrameUboBuffer(ring.ring_idx);
@@ -818,6 +839,8 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         const vk::Pipeline p_cutout_1l_none = *gfx_pipe_cutout_1l_none_;
         const u32 w = render_targets->width;
         const u32 h = render_targets->height;
+        const float jitter_x = render_targets->jitter[0];
+        const float jitter_y = render_targets->jitter[1];
         const u32 s_ref = render_targets->stencil_ref;
         const u32 s_cmask = render_targets->stencil_compare_mask;
         const u32 s_wmask = render_targets->stencil_write_mask;
@@ -832,9 +855,10 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
 
         scheduler.BeginRendering(render_targets->render_state);
         scheduler.Record([=](vk::CommandBuffer cmdbuf) {
-            // Exact PS4 GCN Y-flipped viewport (`height = -h`, paired with `FrontFace::eCounterClockwise`).
-            const vk::Viewport vp{0.0f, static_cast<float>(h), static_cast<float>(w),
-                                  -static_cast<float>(h), 0.0f, 1.0f};
+            // Exact PS4 GCN Y-flipped viewport (`height = -h`, paired with `FrontFace::eCounterClockwise`)
+            // plus exact temporal-upscaler sub-pixel jitter (matches `raster_state.cpp:285-288`).
+            const vk::Viewport vp{jitter_x, static_cast<float>(h) + jitter_y,
+                                  static_cast<float>(w), -static_cast<float>(h), 0.0f, 1.0f};
             const vk::Rect2D sc{{0, 0}, {w, h}};
             cmdbuf.setViewport(0u, 1u, &vp);
             cmdbuf.setScissor(0u, 1u, &sc);

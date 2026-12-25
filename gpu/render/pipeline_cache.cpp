@@ -50,6 +50,7 @@
 #include "render/gcn_to_vk.h"
 #include "render/native_cmd_stream.h"
 #include "render/pipeline_cache.h"
+#include "upscale/vk_object_motion.h"
 #include "render/vk_mt_direct_recorder.h"
 #include "render/pipeline_store.h"
 #include "render/presenter.h"
@@ -3926,9 +3927,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     // Only potentially animated G-buffer draws may use the extra motion attachment. The
     // ordinary stage variant is needed first to inspect the vertex shader's resources.
     const bool motion_possible =
-        Shader::MotionVectors::positions_address != 0 &&
-        BbSettings::Get().object_motion &&
-        BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff &&
+        ObjectMotion::IsRuntimeActive(nullptr, nullptr) &&
         num_bound >= 5 &&
         !regs.color_buffers[Shader::MotionVectors::Output] && db.DepthValid() &&
         db.NumSamples() == 1 && !regs.IsClipDisabled() &&

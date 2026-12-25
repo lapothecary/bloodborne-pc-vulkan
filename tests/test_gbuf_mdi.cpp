@@ -28,21 +28,34 @@
 using namespace Vulkan;
 
 static void TestGbufEnvAndAutoBindless() {
-    assert(ParseGbufMdiModeEnv(nullptr) == GbufMdiMode::Off);
-    assert(ParseGbufMdiModeEnv("") == GbufMdiMode::Off);
+    // Wave 1 Step 3.3b (beta): BB_GPU_GBUF_MDI defaults to Active (1); explicit 0 disables it cleanly.
+    assert(ParseGbufMdiModeEnv(nullptr) == GbufMdiMode::Active);
+    assert(ParseGbufMdiModeEnv("") == GbufMdiMode::Active);
     assert(ParseGbufMdiModeEnv("0") == GbufMdiMode::Off);
     assert(ParseGbufMdiModeEnv("1") == GbufMdiMode::Active);
     assert(ParseGbufMdiModeEnv("2") == GbufMdiMode::DryRunAudit);
-    assert(ParseGbufMdiModeEnv("7") == GbufMdiMode::Off);
+    assert(ParseGbufMdiModeEnv("7") == GbufMdiMode::Active);
 
-    // Auto-Bindless gating: 0 B when both Off, auto-enable when BB_GPU_BINDLESS unset & GBUF != 0.
-    assert(ResolveEffectiveBindlessMode(nullptr, nullptr) == BindlessMode::Off);
-    assert(ResolveEffectiveBindlessMode("", "") == BindlessMode::Off);
+    // ResolveEffectiveGbufMdiMode respects explicit BB_GPU_GBUF_MDI and explicit BB_GPU_BINDLESS=0.
+    assert(ResolveEffectiveGbufMdiMode(nullptr, nullptr) == GbufMdiMode::Active);
+    assert(ResolveEffectiveGbufMdiMode("", "") == GbufMdiMode::Active);
+    assert(ResolveEffectiveGbufMdiMode("0", nullptr) == GbufMdiMode::Off);
+    assert(ResolveEffectiveGbufMdiMode("0", "1") == GbufMdiMode::Off);
+    assert(ResolveEffectiveGbufMdiMode("2", nullptr) == GbufMdiMode::DryRunAudit);
+    assert(ResolveEffectiveGbufMdiMode(nullptr, "0") == GbufMdiMode::Off);
+    assert(ResolveEffectiveGbufMdiMode("", "0") == GbufMdiMode::Off);
+    assert(ResolveEffectiveGbufMdiMode("1", "0") == GbufMdiMode::Active);
+
+    // Auto-Bindless gating: tracks BB_GPU_GBUF_MDI default Active; explicit BB_GPU_GBUF_MDI=0 -> Off.
+    assert(ResolveEffectiveBindlessMode(nullptr, nullptr) == BindlessMode::Active);
+    assert(ResolveEffectiveBindlessMode("", "") == BindlessMode::Active);
     assert(ResolveEffectiveBindlessMode(nullptr, "0") == BindlessMode::Off);
+    assert(ResolveEffectiveBindlessMode("", "0") == BindlessMode::Off);
     assert(ResolveEffectiveBindlessMode(nullptr, "1") == BindlessMode::Active);
     assert(ResolveEffectiveBindlessMode(nullptr, "2") == BindlessMode::DryRunAudit);
     assert(ResolveEffectiveBindlessMode("", "2") == BindlessMode::DryRunAudit);
     // Explicit BB_GPU_BINDLESS always wins.
+    assert(ResolveEffectiveBindlessMode("0", nullptr) == BindlessMode::Off);
     assert(ResolveEffectiveBindlessMode("0", "1") == BindlessMode::Off);
     assert(ResolveEffectiveBindlessMode("0", "2") == BindlessMode::Off);
     assert(ResolveEffectiveBindlessMode("1", "2") == BindlessMode::Active);
@@ -1134,6 +1147,53 @@ static void TestStep33aActiveMaskAndGbufPureAllDecoupling() {
                0x4000ULL, 0x5000ULL, 0x6000ULL, 0x7000ULL, 0x8000ULL, 0x9999ULL) != h0);
 }
 
+static void TestStep33bObjectMotionAndAttachmentLayout() {
+    // 1. Canonical ObjectMotion::IsRuntimeActive pure predicate:
+    //    - FXAA Native (`effective_upscaler_on=false`, even when `upscaler_enabled=true`) -> false (0x3F)
+    static_assert(!IsObjectMotionRuntimeActive(true, true, false, true, false));
+    //    - TAA / DLAA / FSR / DLSS active (`positions_ready && setting && effective_upscaler && enabled`) -> true (0xBF)
+    static_assert(IsObjectMotionRuntimeActive(true, true, true, true, false));
+    //    - `BB_OBJECT_MOTION=0` or unallocated positions buffer -> ALWAYS false (even with debug overlay)
+    static_assert(!IsObjectMotionRuntimeActive(true, false, true, true, false));
+    static_assert(!IsObjectMotionRuntimeActive(true, false, false, true, true));
+    static_assert(!IsObjectMotionRuntimeActive(false, true, true, true, false));
+    static_assert(!IsObjectMotionRuntimeActive(false, true, false, true, true));
+    //    - `BB_UPSCALER=none` (`upscaler_enabled=false`) without debug overlay -> false
+    static_assert(!IsObjectMotionRuntimeActive(true, true, true, false, false));
+    //    - `BB_DEBUG_MOTION=1` (`camera_debug_overlay=true`) with positions ready + object_motion=1 -> true
+    static_assert(IsObjectMotionRuntimeActive(true, true, false, true, true));
+    static_assert(IsObjectMotionRuntimeActive(true, true, false, false, true));
+
+    // 2. Dynamic-rendering attachment layout for 6-MRT (`0x3F`) vs 7-MRT Motion (`0xBF`):
+    constexpr std::array<uint32_t, 6> kBaseFmts = {97u, 37u, 37u, 37u, 122u, 37u};
+    constexpr uint32_t kVkFmtUndefined = 0u;
+    constexpr uint32_t kVkFmtR32G32Uint = 104u;
+
+    constexpr auto layout_6mrt =
+        BuildGbufMdiAttachmentLayout(kBaseFmts, /*motion_mrt=*/false, kVkFmtR32G32Uint);
+    static_assert(layout_6mrt.color_attachment_count == 6u);
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        assert(layout_6mrt.color_formats_raw[i] == kBaseFmts[i]);
+        assert(layout_6mrt.color_write_masks[i] == 0xFu);
+    }
+    static_assert(layout_6mrt.color_formats_raw[6] == kVkFmtUndefined);
+    static_assert(layout_6mrt.color_formats_raw[7] == kVkFmtUndefined);
+    static_assert(layout_6mrt.color_write_masks[6] == 0u);
+    static_assert(layout_6mrt.color_write_masks[7] == 0u);
+
+    constexpr auto layout_0xbf =
+        BuildGbufMdiAttachmentLayout(kBaseFmts, /*motion_mrt=*/true, kVkFmtR32G32Uint);
+    static_assert(layout_0xbf.color_attachment_count == 8u);
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        assert(layout_0xbf.color_formats_raw[i] == kBaseFmts[i]);
+        assert(layout_0xbf.color_write_masks[i] == 0xFu);
+    }
+    static_assert(layout_0xbf.color_formats_raw[6] == kVkFmtUndefined);
+    static_assert(layout_0xbf.color_write_masks[6] == 0u);
+    static_assert(layout_0xbf.color_formats_raw[7] == kVkFmtR32G32Uint);
+    static_assert(layout_0xbf.color_write_masks[7] == 0u);
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -1156,6 +1216,7 @@ int main() {
     TestBucketOverflowClampAndMaterialZeroGuard();
     TestAttachmentViewFormatAliasingSelection();
     TestStep33aActiveMaskAndGbufPureAllDecoupling();
+    TestStep33bObjectMotionAndAttachmentLayout();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

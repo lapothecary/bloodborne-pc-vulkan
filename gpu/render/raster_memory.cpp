@@ -8,6 +8,7 @@
 // the CPU does it in decode order.
 
 #include "bbport_settings.h"
+#include "bbport_toggles.h"
 #include "render/native_stream_consumer.h"
 #include "render/raster_internal.h"
 #include "render/vk_bilateral_blur.h"
@@ -18,6 +19,7 @@
 #include "render/vk_ssr_spd.h"
 #include "render/vk_vsm_blur_batcher.h"
 #include "textures/direct_textures.h"
+#include "upscale/vk_object_motion.h"
 #include "vulkan/shader_module.h"
 #include "bbgpu/shaders/light_cmb_albedo_comp.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
@@ -2976,27 +2978,23 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
         audit.base_width = regs.screen_scissor.bottom_right_x;
         audit.base_height = regs.screen_scissor.bottom_right_y;
     }
-    if (scene_targets && upscaler && upscaler->RasterScaling() &&
+    if (scene_targets && upscaler && upscaler->RasterScaling() && scene_targets->Reduced() &&
         pipeline->GetGraphicsKey().num_samples == 1) {
         const auto sz = scene_targets->Size();
         audit.proxy_active = (sz.width > 0u && sz.height > 0u);
         audit.target_width = audit.proxy_active ? sz.width : audit.base_width;
         audit.target_height = audit.proxy_active ? sz.height : audit.base_height;
     } else {
+        audit.proxy_active = false;
         audit.target_width = audit.base_width;
         audit.target_height = audit.base_height;
     }
-    // Exact Motion Vectors 7th-MRT predicate (matches `pipeline_cache.cpp:3929-3931` and
-    // `raster_targets.cpp:1556`): FXAA + RCAS sets `EffectiveUpscaler() == UpscalerOff` even when
-    // `upscaler->Enabled()` is true, so never report `motion=1` (`0xBF`) under FXAA!
-    const bool motion_upscaler_active =
-        (upscaler && upscaler->Enabled() &&
-         BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff &&
-         BbSettings::Get().object_motion && Shader::MotionVectors::positions_address != 0u);
+    // Canonical 7th-MRT (`0xBF`) Object Motion Vectors predicate (shared across PipelineCache,
+    // BeginRenderingFull, and GbufMdi so 6-MRT vs 8-attachment decisions never disagree).
     audit.motion_mrt_active =
-        motion_upscaler_active || (camera_motion && camera_motion->DebugOverlay());
+        ObjectMotion::IsRuntimeActive(upscaler.get(), camera_motion.get());
     if (audit.motion_mrt_active) {
-        audit.mrt_mask |= (1u << 7u); // 0xBF when 7th MotionVectors attachment is active
+        audit.mrt_mask |= (1u << Shader::MotionVectors::Output); // 0xBF
     }
     audit.live_stencil_op_val = regs.stencil_ref_front.stencil_op_val;
     audit.live_stencil_mask = regs.stencil_ref_front.stencil_mask;
@@ -3015,16 +3013,10 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
         (audit.color_count >= 6u && audit.has_depth && audit.target_width > 0u &&
          audit.target_height > 0u);
 
-    // Publish live motion/proxy status to CPU 1 (`dantelion_gx`) so Temporal Upscaler (`0xBF`)
-    // or `SceneTargets` raster-scaling proxy automatically falls back to legacy in Step 3.2.
-    StaticMeshRegistry::SetGbufMotionOrProxyBlockedGlobal(audit.motion_mrt_active ||
-                                                          audit.proxy_active);
-
     const bool force_legacy =
         BbSettings::Get().dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed);
     const bool want_active_render =
         (gbuf_mdi_pass->Mode() == GbufMdiMode::Active) && !force_legacy && audit.valid &&
-        !audit.motion_mrt_active && !audit.proxy_active &&
         (static_mesh_registry && static_mesh_registry->LiveInstanceCount() > 0u) &&
         (bindless_registry && bindless_registry->IsAvailable());
 
@@ -3041,24 +3033,26 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
     VAddr touched_htile_addr = 0;
     u32 touched_htile_slice = 0;
     bool touched_htile_was_clear = false;
+    bool motion_attached_clear = false;
+    u32 motion_attached_w = 0u;
+    u32 motion_attached_h = 0u;
 
     if (want_active_render) {
         // Ensure we are strictly outside any active RenderPass before issuing layout transitions.
         scheduler.EndRendering();
 
-        RenderState rs{};
-        rs.width = static_cast<u16>(audit.target_width);
-        rs.height = static_cast<u16>(audit.target_height);
-        rs.num_layers = 1u;
-        rs.num_color_attachments = 6u;
-        rs.secondary_contents = 0u;
-
+        // Stage 1: Resolve all 6 color images + depth image BEFORE mutating metadata/layouts so
+        // SceneTargets proxy eligibility can be decided cleanly across all 6+1 targets atomically.
+        std::array<VideoCore::ImageId, 6> col_ids{};
+        std::array<std::optional<VideoCore::TextureCache::ImageDesc>, 6> col_descs{};
+        std::array<vk::ImageView, 6> col_views{};
+        std::array<VideoCore::ImageViewInfo, 6> col_view_infos{};
         bool all_ok = true;
         for (u32 cb = 0u; cb < 6u; ++cb) {
             const auto& col_buf = regs.color_buffers[cb];
             const auto& hint = CbExtent(cb);
-            VideoCore::TextureCache::ImageDesc desc(col_buf, hint);
-            const VideoCore::ImageId img_id = texture_cache.FindImage(desc);
+            col_descs[cb].emplace(col_buf, hint);
+            const VideoCore::ImageId img_id = texture_cache.FindImage(*col_descs[cb]);
             if (!img_id) {
                 all_ok = false;
                 break;
@@ -3068,68 +3062,27 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
             if (VideoCore::True(image.flags & VideoCore::ImageFlagBits::DirectImmutable)) {
                 texture_cache.DemoteDirectImmutable(img_id);
             }
-            const auto& view = texture_cache.FindRenderTarget(img_id, desc);
+            const auto& view = texture_cache.FindRenderTarget(img_id, *col_descs[cb]);
             if (!view.image_view) {
                 all_ok = false;
                 break;
             }
-            const u32 slice = view.info.range.base.layer;
-            const u32 mip = view.info.range.base.level;
-            const VAddr cmask_addr = col_buf.CmaskAddress();
-            bool is_clear = texture_cache.IsMetaCleared(cmask_addr, slice);
-            if (is_clear) {
-                touched_cmask_addrs[cb] = cmask_addr;
-                touched_cmask_slices[cb] = slice;
-                touched_cmask_was_clear[cb] = true;
-            }
-            texture_cache.TouchMeta(cmask_addr, slice, false);
-            vk::ClearValue clear_value =
-                is_clear ? GcnToVk::ColorBufferClearValue(col_buf) : vk::ClearValue{};
-            if (image.backing &&
-                image.backing->pending_clear.kind ==
-                    VideoCore::Image::BackingImage::PendingClear::Kind::Color &&
-                image.backing->pending_clear.base_level == mip &&
-                image.backing->pending_clear.base_layer == slice &&
-                image.backing->pending_clear.level_count == 1u &&
-                image.backing->pending_clear.layer_count == 1u &&
-                view.info.range.extent.levels == 1u && view.info.range.extent.layers == 1u) {
-                saved_color_clears[cb] = image.backing->pending_clear;
-                folded_color_clears[cb] = true;
-                clear_value.color.uint32 = image.backing->pending_clear.color;
-                is_clear = true;
-                image.backing->pending_clear = {};
-            }
-            runtime.Transit(&image, vk::ImageLayout::eColorAttachmentOptimal,
-                            vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                            vk::AccessFlagBits2::eColorAttachmentWrite |
-                                vk::AccessFlagBits2::eColorAttachmentRead,
-                            desc.view_info.range);
-            image.usage.render_target = 1u;
+            col_ids[cb] = img_id;
             resolved_color_imgs[cb] = &image;
-            rs.width = std::min<u16>(
-                rs.width, static_cast<u16>(std::max(image.info.size.width >> mip, 1u)));
-            rs.height = std::min<u16>(
-                rs.height, static_cast<u16>(std::max(image.info.size.height >> mip, 1u)));
-            rs.color_attachments[cb].image_view = *view.image_view;
-            rs.color_attachments[cb].image_layout = image.backing->state.layout;
-            rs.color_attachments[cb].clear_value = clear_value.color.uint32;
-            rs.color_attachments[cb].is_clear = is_clear ? 1u : 0u;
-            // Match exact `VkImageView` format (image_view.cpp:187) so aliased RT views
-            // (e.g. RT4 `B10G11R11_UFLOAT_PACK32` on a 32-bit `R8G8B8A8_UNORM` backing image)
-            // never violate VUID-vkCmdDrawIndexedIndirectCount-dynamicRenderingUnusedAttachments-08911.
-            const vk::Format raw_view_fmt = static_cast<vk::Format>(
-                SelectAttachmentViewFormatRaw(static_cast<u32>(view.info.format),
-                                              static_cast<u32>(image.info.pixel_format)));
-            render_targets.color_formats[cb] =
-                instance.GetSupportedFormat(raw_view_fmt, image.format_features);
+            col_views[cb] = *view.image_view;
+            col_view_infos[cb] = view.info;
         }
 
+        const VAddr htile_address = regs.depth_htile_data_base.GetAddress();
+        VideoCore::ImageId d_id{};
+        std::optional<VideoCore::TextureCache::ImageDesc> ddesc{};
+        vk::ImageView dview_handle{};
+        VideoCore::ImageViewInfo dview_info{};
         if (all_ok) {
-            const VAddr htile_address = regs.depth_htile_data_base.GetAddress();
-            VideoCore::TextureCache::ImageDesc ddesc(regs.depth_buffer, regs.depth_view,
-                                                     regs.depth_control, htile_address, DbExtent());
-            ddesc.view_info.is_storage = true;
-            const VideoCore::ImageId d_id = texture_cache.FindImage(ddesc);
+            ddesc.emplace(regs.depth_buffer, regs.depth_view, regs.depth_control, htile_address,
+                          DbExtent());
+            ddesc->view_info.is_storage = true;
+            d_id = texture_cache.FindImage(*ddesc);
             if (!d_id) {
                 all_ok = false;
             } else {
@@ -3138,81 +3091,275 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
                 if (VideoCore::True(dimg.flags & VideoCore::ImageFlagBits::DirectImmutable)) {
                     texture_cache.DemoteDirectImmutable(d_id);
                 }
-                const auto& dview = texture_cache.FindDepthTarget(d_id, ddesc);
+                const auto& dview = texture_cache.FindDepthTarget(d_id, *ddesc);
                 if (!dview.image_view) {
                     all_ok = false;
                 } else {
-                    const u32 dslice = dview.info.range.base.layer;
-                    bool is_depth_clear = texture_cache.IsMetaCleared(htile_address, dslice);
-                    if (is_depth_clear) {
-                        touched_htile_addr = htile_address;
-                        touched_htile_slice = dslice;
-                        touched_htile_was_clear = true;
-                    }
-                    bool is_stencil_clear = false;
-                    float depth_clear_val = regs.depth_clear;
-                    u32 stencil_clear_val = regs.stencil_clear;
-                    texture_cache.TouchMeta(htile_address, dslice, false);
-                    if (dimg.backing &&
-                        dimg.backing->pending_clear.kind ==
-                            VideoCore::Image::BackingImage::PendingClear::Kind::DepthStencil &&
-                        dimg.backing->pending_clear.base_level == 0u &&
-                        dimg.backing->pending_clear.base_layer == dslice &&
-                        dimg.backing->pending_clear.level_count == 1u &&
-                        dimg.backing->pending_clear.layer_count == 1u &&
-                        dview.info.range.extent.layers == 1u) {
-                        const auto& pc = dimg.backing->pending_clear;
-                        const bool want_d = (pc.ds_aspect_mask & 1u) != 0u;
-                        const bool want_s = (pc.ds_aspect_mask & 2u) != 0u;
-                        if ((!want_d || regs.depth_buffer.DepthValid()) &&
-                            (!want_s || regs.depth_buffer.StencilValid())) {
-                            saved_depth_clear = pc;
-                            folded_depth_clear = true;
-                            if (want_d && !is_depth_clear) {
-                                is_depth_clear = true;
-                                depth_clear_val = pc.depth;
-                            }
-                            if (want_s) {
-                                is_stencil_clear = true;
-                                stencil_clear_val = pc.stencil;
-                            }
-                            dimg.backing->pending_clear = {};
-                        }
-                    }
-                    const bool has_stencil = dimg.info.props.has_stencil;
-                    const vk::ImageLayout dlayout =
-                        has_stencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
-                                    : vk::ImageLayout::eDepthAttachmentOptimal;
-                    runtime.Transit(&dimg, dlayout,
-                                    vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-                                        vk::PipelineStageFlagBits2::eLateFragmentTests,
-                                    vk::AccessFlagBits2::eDepthStencilAttachmentRead |
-                                        vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
-                                    ddesc.view_info.range);
-                    dimg.usage.render_target = 1u;
                     resolved_depth_img = &dimg;
-                    rs.width = std::min<u16>(rs.width, static_cast<u16>(dimg.info.size.width));
-                    rs.height = std::min<u16>(rs.height, static_cast<u16>(dimg.info.size.height));
-                    rs.depth_stencil_attachment.image_view = *dview.image_view;
-                    rs.depth_stencil_attachment.image_layout = dlayout;
+                    dview_handle = *dview.image_view;
+                    dview_info = dview.info;
+                }
+            }
+        }
+
+        // Stage 2: SceneTargets reduced-proxy eligibility (1:1 with BeginRenderingFull + ReducedPass).
+        bool use_reduced_proxy = false;
+        SceneResolution::Size proxy_size{};
+        if (all_ok && scene_targets && upscaler && upscaler->RasterScaling() &&
+            scene_targets->Reduced() && pipeline->GetGraphicsKey().num_samples == 1) {
+            if (scene_targets->EligibleScene(*resolved_depth_img)) {
+                scene_started = true;
+                ui_pass_started = false;
+            }
+            if (scene_started) {
+                std::optional<SceneResolution::Size> pass_size;
+                const auto same_size = [&](const VideoCore::Image& img, u32 level) {
+                    const auto p = scene_targets->ProxySize(img, level);
+                    if (!pass_size) {
+                        pass_size = p;
+                    }
+                    return *pass_size == p;
+                };
+                bool eligible = true;
+                for (u32 cb = 0u; cb < 6u; ++cb) {
+                    const auto& img = *resolved_color_imgs[cb];
+                    const auto& range = col_descs[cb]->view_info.range;
+                    if (!scene_targets->Eligible(img) || img.binding.is_bound ||
+                        img.binding.needs_rebind || range.base.layer != 0u ||
+                        !same_size(img, range.base.level)) {
+                        eligible = false;
+                        break;
+                    }
+                }
+                if (eligible && (!scene_targets->Eligible(*resolved_depth_img) ||
+                                 !same_size(*resolved_depth_img, 0u))) {
+                    eligible = false;
+                }
+                if (eligible) {
+                    use_reduced_proxy = true;
+                    proxy_size = pass_size.value_or(scene_targets->Size());
+                } else {
+                    // Reduced pass could not proxy all 6+1 targets: cleanly fall back to Legacy
+                    // on this frame rather than rasterizing MDI at native size into a reduced pass.
+                    all_ok = false;
+                }
+            }
+        }
+        audit.proxy_active = use_reduced_proxy;
+
+        RenderState rs{};
+        rs.width = static_cast<u16>(use_reduced_proxy ? proxy_size.width : audit.base_width);
+        rs.height = static_cast<u16>(use_reduced_proxy ? proxy_size.height : audit.base_height);
+        rs.num_layers = 1u;
+        rs.num_color_attachments = 6u;
+        rs.secondary_contents = 0u;
+
+        // Stage 3: Bind 6 color targets + depth target (either reduced SceneTargets proxies or
+        // native images), preserving exact VkImageView formats (0 VUID-08911) and full rollback.
+        if (all_ok) {
+            for (u32 cb = 0u; cb < 6u; ++cb) {
+                const auto& col_buf = regs.color_buffers[cb];
+                auto& image = *resolved_color_imgs[cb];
+                const u32 slice = col_view_infos[cb].range.base.layer;
+                const u32 mip = col_view_infos[cb].range.base.level;
+                const VAddr cmask_addr = col_buf.CmaskAddress();
+                bool is_clear = texture_cache.IsMetaCleared(cmask_addr, slice);
+                if (is_clear) {
+                    touched_cmask_addrs[cb] = cmask_addr;
+                    touched_cmask_slices[cb] = slice;
+                    touched_cmask_was_clear[cb] = true;
+                }
+                texture_cache.TouchMeta(cmask_addr, slice, false);
+                vk::ClearValue clear_value =
+                    is_clear ? GcnToVk::ColorBufferClearValue(col_buf) : vk::ClearValue{};
+                if (use_reduced_proxy) {
+                    // 1:1 with BindColorAttachments (`!reduced` gates native pending_clear folding
+                    // and native Transit; SceneTargets::Attachment manages proxy coherence/layout).
+                    const auto target =
+                        scene_targets->Attachment(col_ids[cb], col_descs[cb]->view_info, is_clear);
+                    const vk::Format proxy_fmt = col_descs[cb]->view_info.format;
+                    if (!target.view || proxy_fmt == vk::Format::eUndefined) {
+                        all_ok = false;
+                        break;
+                    }
+                    image.usage.render_target = 1u;
+                    rs.color_attachments[cb].image_view = target.view;
+                    rs.color_attachments[cb].image_layout = target.layout;
+                    rs.color_attachments[cb].clear_value = clear_value.color.uint32;
+                    rs.color_attachments[cb].is_clear = is_clear ? 1u : 0u;
+                    // Exact format passed to vkCreateImageView in SceneTargets::View (line 689).
+                    render_targets.color_formats[cb] = proxy_fmt;
+                } else {
+                    if (image.backing &&
+                        image.backing->pending_clear.kind ==
+                            VideoCore::Image::BackingImage::PendingClear::Kind::Color &&
+                        image.backing->pending_clear.base_level == mip &&
+                        image.backing->pending_clear.base_layer == slice &&
+                        image.backing->pending_clear.level_count == 1u &&
+                        image.backing->pending_clear.layer_count == 1u &&
+                        col_view_infos[cb].range.extent.levels == 1u &&
+                        col_view_infos[cb].range.extent.layers == 1u) {
+                        saved_color_clears[cb] = image.backing->pending_clear;
+                        folded_color_clears[cb] = true;
+                        clear_value.color.uint32 = image.backing->pending_clear.color;
+                        is_clear = true;
+                        image.backing->pending_clear = {};
+                    }
+                    runtime.Transit(&image, vk::ImageLayout::eColorAttachmentOptimal,
+                                    vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                    vk::AccessFlagBits2::eColorAttachmentWrite |
+                                        vk::AccessFlagBits2::eColorAttachmentRead,
+                                    col_descs[cb]->view_info.range);
+                    image.usage.render_target = 1u;
+                    rs.width = std::min<u16>(
+                        rs.width, static_cast<u16>(std::max(image.info.size.width >> mip, 1u)));
+                    rs.height = std::min<u16>(
+                        rs.height, static_cast<u16>(std::max(image.info.size.height >> mip, 1u)));
+                    rs.color_attachments[cb].image_view = col_views[cb];
+                    rs.color_attachments[cb].image_layout = image.backing->state.layout;
+                    rs.color_attachments[cb].clear_value = clear_value.color.uint32;
+                    rs.color_attachments[cb].is_clear = is_clear ? 1u : 0u;
+                    // Match exact `VkImageView` format (image_view.cpp:187) so aliased RT views
+                    // (e.g. RT4 `B10G11R11_UFLOAT_PACK32` on a 32-bit `R8G8B8A8_UNORM` backing image)
+                    // never violate VUID-vkCmdDrawIndexedIndirectCount-dynamicRenderingUnusedAttachments-08911.
+                    const vk::Format raw_view_fmt = static_cast<vk::Format>(
+                        SelectAttachmentViewFormatRaw(static_cast<u32>(col_view_infos[cb].format),
+                                                      static_cast<u32>(image.info.pixel_format)));
+                    render_targets.color_formats[cb] =
+                        instance.GetSupportedFormat(raw_view_fmt, image.format_features);
+                }
+            }
+        }
+
+        if (all_ok) {
+            auto& dimg = *resolved_depth_img;
+            const u32 dslice = dview_info.range.base.layer;
+            bool is_depth_clear = texture_cache.IsMetaCleared(htile_address, dslice);
+            if (is_depth_clear) {
+                touched_htile_addr = htile_address;
+                touched_htile_slice = dslice;
+                touched_htile_was_clear = true;
+            }
+            bool is_stencil_clear = false;
+            float depth_clear_val = regs.depth_clear;
+            u32 stencil_clear_val = regs.stencil_clear;
+            texture_cache.TouchMeta(htile_address, dslice, false);
+            const bool has_stencil = dimg.info.props.has_stencil;
+            if (use_reduced_proxy) {
+                const bool discard_depth = is_depth_clear && (!has_stencil || is_stencil_clear);
+                const auto target = scene_targets->Attachment(d_id, ddesc->view_info, discard_depth,
+                                                              /*readonly_depth=*/false);
+                const vk::Format proxy_dfmt =
+                    dimg.backing ? dimg.backing->image.image_ci.format : vk::Format::eUndefined;
+                if (!target.view || proxy_dfmt == vk::Format::eUndefined) {
+                    all_ok = false;
+                } else {
+                    dimg.usage.depth_target = true;
+                    rs.width = static_cast<u16>(proxy_size.width);
+                    rs.height = static_cast<u16>(proxy_size.height);
+                    rs.depth_stencil_attachment.image_view = target.view;
+                    rs.depth_stencil_attachment.image_layout = target.layout;
                     rs.depth_stencil_attachment.clear_value[0] = std::bit_cast<u32>(depth_clear_val);
                     rs.depth_stencil_attachment.clear_value[1] = stencil_clear_val;
                     rs.depth_stencil_attachment.has_depth = true;
                     rs.depth_stencil_attachment.depth_clear = is_depth_clear;
                     rs.depth_stencil_attachment.has_stencil = has_stencil;
                     rs.depth_stencil_attachment.stencil_clear = is_stencil_clear;
-                    render_targets.depth_format =
-                        instance.GetSupportedFormat(dimg.info.pixel_format, dimg.format_features);
+                    // Exact format passed to vkCreateImageView in SceneTargets::View (line 689).
+                    render_targets.depth_format = proxy_dfmt;
+                }
+            } else {
+                if (dimg.backing &&
+                    dimg.backing->pending_clear.kind ==
+                        VideoCore::Image::BackingImage::PendingClear::Kind::DepthStencil &&
+                    dimg.backing->pending_clear.base_level == 0u &&
+                    dimg.backing->pending_clear.base_layer == dslice &&
+                    dimg.backing->pending_clear.level_count == 1u &&
+                    dimg.backing->pending_clear.layer_count == 1u &&
+                    dview_info.range.extent.layers == 1u) {
+                    const auto& pc = dimg.backing->pending_clear;
+                    const bool want_d = (pc.ds_aspect_mask & 1u) != 0u;
+                    const bool want_s = (pc.ds_aspect_mask & 2u) != 0u;
+                    if ((!want_d || regs.depth_buffer.DepthValid()) &&
+                        (!want_s || regs.depth_buffer.StencilValid())) {
+                        saved_depth_clear = pc;
+                        folded_depth_clear = true;
+                        if (want_d && !is_depth_clear) {
+                            is_depth_clear = true;
+                            depth_clear_val = pc.depth;
+                        }
+                        if (want_s) {
+                            is_stencil_clear = true;
+                            stencil_clear_val = pc.stencil;
+                        }
+                        dimg.backing->pending_clear = {};
+                    }
+                }
+                const vk::ImageLayout dlayout =
+                    has_stencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                                : vk::ImageLayout::eDepthAttachmentOptimal;
+                runtime.Transit(&dimg, dlayout,
+                                vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                    vk::PipelineStageFlagBits2::eLateFragmentTests,
+                                vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                    vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                                ddesc->view_info.range);
+                dimg.usage.depth_target = true;
+                rs.width = std::min<u16>(rs.width, static_cast<u16>(dimg.info.size.width));
+                rs.height = std::min<u16>(rs.height, static_cast<u16>(dimg.info.size.height));
+                rs.depth_stencil_attachment.image_view = dview_handle;
+                rs.depth_stencil_attachment.image_layout = dlayout;
+                rs.depth_stencil_attachment.clear_value[0] = std::bit_cast<u32>(depth_clear_val);
+                rs.depth_stencil_attachment.clear_value[1] = stencil_clear_val;
+                rs.depth_stencil_attachment.has_depth = true;
+                rs.depth_stencil_attachment.depth_clear = is_depth_clear;
+                rs.depth_stencil_attachment.has_stencil = has_stencil;
+                rs.depth_stencil_attachment.stencil_clear = is_stencil_clear;
+                render_targets.depth_format =
+                    instance.GetSupportedFormat(dimg.info.pixel_format, dimg.format_features);
+            }
+        }
+
+        // Stage 4: Flush native barriers, optionally attach 7-MRT RG32UI Object Motion Vectors
+        // (`0xBF`, slot 7), and populate viewport jitter + `SceneMipBias`.
+        if (all_ok && rs.width > 0u && rs.height > 0u) {
+            if (!use_reduced_proxy) {
+                runtime.FlushImageBarriers();
+            }
+            if (audit.motion_mrt_active) {
+                if (object_motion && object_motion->Enabled()) {
+                    // GbufMdi runs strictly before the first legacy draw of Main Scene pass 0x3e:
+                    // Attach() transitions the (rs.width x rs.height) RG32UI motion image (native
+                    // or reduced proxy) to eColorAttachmentOptimal, clears once per frame to
+                    // {0u, 0xBF800000u} (`obj_depth = -1.0f` -> analytical CameraMotion), leaves
+                    // slot 6 unused (VK_NULL_HANDLE / eUndefined), and binds slot 7 (`num=8`).
+                    // Even if a prior dynamic pass had written slot 7, camera_motion.comp depth-
+                    // tests `abs(obj_depth - depth) < depth_threshold` against GbufMdi's written Z.
+                    object_motion->Attach(rs, rs.width, rs.height);
+                    motion_attached_clear =
+                        (rs.color_attachments[Shader::MotionVectors::Output].is_clear != 0u);
+                    motion_attached_w = rs.width;
+                    motion_attached_h = rs.height;
+                    render_targets.motion_mrt = true;
+                } else {
+                    all_ok = false;
                 }
             }
         }
 
         if (all_ok && rs.width > 0u && rs.height > 0u) {
-            runtime.FlushImageBarriers();
+            audit.target_width = rs.width;
+            audit.target_height = rs.height;
             render_targets.ready = true;
             render_targets.render_state = rs;
             render_targets.width = rs.width;
             render_targets.height = rs.height;
+            if (upscaler && upscaler->Enabled()) {
+                render_targets.jitter = upscaler->Jitter();
+                if (!BbToggle::Disabled(BbToggle::SceneMipBias)) {
+                    render_targets.mip_lod_bias = upscaler->SceneMipBias();
+                }
+            }
             // Sealed (`0x0e573d0` game_engine_adhoc_gx.cpp:4689-4699 + `0x225279e`/`0x2252963` +
             // `0x22b2df4`): Main Scene 0x3e opaque G-Buffer (passMode=0x0f) MUST write stencil 0x09
             // (0x08=G-Buffer geometry tested by deferred lighting ps_d92266b9 | 0x01=shadow receiver)
@@ -3233,12 +3380,16 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
         }
     }
 
+    // Wave 1 Step 3.3b: Both 7-MRT Motion Vectors (`0xBF`) and `SceneTargets` reduced proxies are
+    // natively supported; only flag blocked fallback if an Active frame failed target/proxy setup.
+    StaticMeshRegistry::SetGbufMotionOrProxyBlockedGlobal(want_active_render &&
+                                                          !render_targets.ready);
+
     const bool executed =
         gbuf_mdi_pass->ExecuteFrame(frame_id, audit, render_targets.ready ? &render_targets : nullptr);
 
-    // If pending clears or CMASK/HTILE clear flags were consumed in anticipation of Phase B
-    // rendering, but Phase B did not execute (e.g. Force-Legacy flip or frame fetch miss),
-    // restore both pending_clear and CMASK/HTILE metadata so nothing is ever lost.
+    // If pending clears, CMASK/HTILE clear flags, or ObjectMotion first-clear were armed in
+    // anticipation of Phase B rendering, but Phase B did not execute, restore them atomically.
     if (!executed || !gbuf_mdi_pass->Stats().last_rendered_active) {
         for (u32 cb = 0u; cb < 6u; ++cb) {
             if (touched_cmask_was_clear[cb]) {
@@ -3254,6 +3405,9 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
         }
         if (folded_depth_clear && resolved_depth_img && resolved_depth_img->backing) {
             resolved_depth_img->backing->pending_clear = saved_depth_clear;
+        }
+        if (motion_attached_clear && object_motion) {
+            object_motion->RollbackUnrenderedClear(motion_attached_w, motion_attached_h);
         }
     }
 

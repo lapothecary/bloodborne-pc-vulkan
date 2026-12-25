@@ -7,14 +7,13 @@
 //   - Set 1: Empty layout reserved for Character Motion Vectors 16 B UBO (never repurposed).
 //   - Set 2: BindlessRegistry (`texture2D[]`, `sampler[]`, `GpuMaterialEntry[]`).
 //
-// Wave 1 Step 3.3a (Phase B — Active 1L + 2LAlb + 2LFull + Cutout1L + Near Early-Z < 16 m):
+// Wave 1 Step 3.3b (Phase B — Active 1L + 2LAlb + 2LFull + Cutout1L + Near Early-Z < 16 m):
 //   - Runs `gbuf_cull.comp` into the 8-slot ring + zero-stall readback of all 17 buckets
-//     (skipped cleanly with 0 idle GPU work in Active mode when ForceLegacy / MotionMRT / Proxy).
-//   - When `BB_GPU_GBUF_MDI == 1` (and not Force-Legacy A/B, not 7-MRT MotionVectors `0xBF`, not
-//     `SceneTargets` proxy): renders all 17 buckets (`16` Near `< 16 m`, `0..7` u16, `8..15` u32)
-//     in strict Early-Z order (`1L` -> `2LAlb` -> `2LFull` -> `Cutout1L` LAST) directly into the
-//     live 6-MRT G-Buffer + D32S8 Depth/Stencil via 8 lazy Graphics PSOs.
-//   - Strictly `0 B` VRAM and `0.000 ms` CPU when `BB_GPU_GBUF_MDI=0` (default).
+//     (skipped cleanly with 0 idle GPU work in Active mode when ForceLegacy blocks rendering).
+//   - Supports Native 6-MRT (`0x3F`), 7-MRT RG32UI Object Motion Vectors (`0xBF`, slot 6 unused,
+//     slot 7 `colorWriteMask = {}` preserving `{0, -1.0f}` camera motion), and reduced-resolution
+//     `SceneTargets` proxies (with sub-pixel viewport jitter + `SceneMipBias` gradient scaling).
+//   - Default `Active (1)` on `beta`; explicit `BB_GPU_GBUF_MDI=0` uses `0 B` VRAM / `0.000 ms` CPU.
 #pragma once
 
 #include <array>
@@ -65,6 +64,9 @@ struct GbufMdiRenderTargets {
     u32 stencil_ref{0x09u};
     u32 stencil_compare_mask{0xFFu};
     u32 stencil_write_mask{0xFFu};
+    bool motion_mrt{false};
+    std::array<float, 2> jitter{};
+    float mip_lod_bias{0.0f};
     std::array<vk::Format, 6> color_formats{};
     vk::Format depth_format{vk::Format::eUndefined};
 };
@@ -127,7 +129,7 @@ public:
 private:
     bool EnsurePipelines();
     bool EnsureGraphicsPipelines(const std::array<vk::Format, 6>& color_formats,
-                                 vk::Format depth_format);
+                                 vk::Format depth_format, bool motion_mrt);
     void MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
                              const GbufMdiTargetAudit& target_audit);
     void LogCbAuditLine(const char* tag, const GbufMdiFrameSubmit& frame,
@@ -173,6 +175,7 @@ private:
     // Lazy Phase B Graphics PSOs (allocated ONLY when BB_GPU_GBUF_MDI == 1; 0 B in Off / Audit).
     std::array<vk::Format, 6> cached_color_formats_{};
     vk::Format cached_depth_format_{vk::Format::eUndefined};
+    bool cached_motion_mrt_{false};
     vk::UniquePipeline gfx_pipe_1l_back_;
     vk::UniquePipeline gfx_pipe_1l_none_;
     vk::UniquePipeline gfx_pipe_2l_alb_back_;

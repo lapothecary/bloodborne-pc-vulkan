@@ -1106,6 +1106,24 @@ int main() {
         assert(BbSettings::EffectiveDynamicShadowsMode() == 2);
     }
 
+    // Wave 1 Step 3.3b: `auto_hud_log_15s` (`dbg_auto_hud_log_15s`) persists across restarts.
+    {
+        assert(s.dbg_auto_hud_log_15s.load());
+        s.dbg_auto_hud_log_15s.store(false);
+        BbSettings::Save();
+        assert(Read(path).find("auto_hud_log_15s=0\n") != std::string::npos);
+        s.dbg_auto_hud_log_15s.store(true);
+        BbSettings::Load();
+        assert(!s.dbg_auto_hud_log_15s.load());
+
+        s.dbg_auto_hud_log_15s.store(true);
+        BbSettings::Save();
+        assert(Read(path).find("auto_hud_log_15s=1\n") != std::string::npos);
+        s.dbg_auto_hud_log_15s.store(false);
+        BbSettings::Load();
+        assert(s.dbg_auto_hud_log_15s.load());
+    }
+
     // Background INI watcher lifecycle: starts cleanly, stays quiet on unchanged file, stops cleanly.
     assert(!BbSettings::ConsumeExternalIniDirty());
     BbSettings::StartExternalWatcher();

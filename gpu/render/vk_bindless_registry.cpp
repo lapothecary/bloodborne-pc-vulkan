@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "bb_golden_engine.h"
 #include "bbport_settings.h"
 #include "buffers/buffer.h"
 #include "core/memory.h"
@@ -76,6 +77,7 @@ BindlessRegistry::BindlessRegistry(const Instance& instance, Scheduler& schedule
                      static_cast<u32>(mode_), instance_.MaxBindlessSampledImages(),
                      instance_.MaxBindlessSamplers());
         std::fflush(stderr);
+        BbGoldenEngine::DisableGpuGbufMdi();
         return;
     }
 
@@ -83,6 +85,7 @@ BindlessRegistry::BindlessRegistry(const Instance& instance, Scheduler& schedule
         std::fprintf(stderr,
                      "[VkBindlessRegistry] Failed to initialize Set 2 resources; falling back to Off\n");
         std::fflush(stderr);
+        BbGoldenEngine::DisableGpuGbufMdi();
         return;
     }
 

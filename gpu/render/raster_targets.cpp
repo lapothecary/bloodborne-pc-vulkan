@@ -1553,7 +1553,9 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         const auto* depth = db_desc.first ? &texture_cache.GetImage(db_desc.first).info : nullptr;
         FrameCapture::BeginPass(colors.data(), state.num_color_attachments, depth);
     }
-    if (key.motion_vectors && (upscaler->Enabled() || camera_motion->DebugOverlay())) {
+    if (key.motion_vectors &&
+        (ObjectMotion::IsRuntimeActive(upscaler.get(), camera_motion.get()) ||
+         (object_motion && object_motion->Enabled()))) {
         object_motion->Attach(state, state.width, state.height); // the G-buffer's motion target
     }
     return state;

@@ -234,6 +234,9 @@ public:
     [[nodiscard]] bool IsAvailable() const noexcept {
         return supported_ && mode_ != BindlessMode::Off && initialized_;
     }
+    [[nodiscard]] static bool IsAvailableGlobal() noexcept {
+        return s_active_instance_.load(std::memory_order_acquire) != nullptr;
+    }
     [[nodiscard]] BindlessMode Mode() const noexcept { return mode_; }
     [[nodiscard]] vk::DescriptorSetLayout SetLayout() const noexcept { return *set_layout_; }
     [[nodiscard]] vk::DescriptorSet DescriptorSet() const noexcept { return set2_; }

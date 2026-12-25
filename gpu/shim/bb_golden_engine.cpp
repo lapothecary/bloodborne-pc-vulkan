@@ -652,9 +652,10 @@ int GX_SYSV_ABI bb_direct_vk_shadow_mdi_skip_enabled() noexcept {
 int GX_SYSV_ABI bb_direct_vk_gbuf_mdi_skip_enabled() noexcept {
     const auto& s = BbSettings::Get();
     const bool force_legacy = s.dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed);
-    // Step 3.2 scope: 6-MRT native pass only (7th-MRT Motion Vectors `0xBF` + Temporal Upscaler
-    // `SceneTargets` proxy stay cleanly on legacy until Step 3.3).
-    const bool blocked = (BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff) ||
+    // Wave 1 Step 3.3b: Native 6-MRT (`0x3F`), 7-MRT RG32UI Motion Vectors (`0xBF`), and
+    // `SceneTargets` reduced proxies are all supported natively; only fall back if Bindless is
+    // unavailable on this GPU or if target/proxy setup failed on the current frame.
+    const bool blocked = !Vulkan::BindlessRegistry::IsAvailableGlobal() ||
                          Vulkan::StaticMeshRegistry::IsGbufMotionOrProxyBlockedGlobal();
     return Vulkan::IsGbufMdiSkipEffective(Vulkan::GetGbufMdiMode(), force_legacy, blocked) ? 1 : 0;
 }

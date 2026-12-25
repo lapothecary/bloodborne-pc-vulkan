@@ -145,16 +145,19 @@ __attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_runtime_flags_init() n
             }
         }
 
-        f.gpu_gbuf_mdi_mode = 0u;
+        f.gpu_gbuf_mdi_mode = 1u;
         if (const char* env_gbuf = std::getenv("BB_GPU_GBUF_MDI"); env_gbuf && env_gbuf[0] != '\0') {
             const long v = std::strtol(env_gbuf, nullptr, 10);
-            if (v == 1L) {
-                f.gpu_gbuf_mdi_mode = 1u;
+            if (v == 0L) {
+                f.gpu_gbuf_mdi_mode = 0u;
             } else if (v == 2L) {
                 f.gpu_gbuf_mdi_mode = 2u;
             } else {
-                f.gpu_gbuf_mdi_mode = 0u;
+                f.gpu_gbuf_mdi_mode = 1u;
             }
+        } else if (const char* env_bl = std::getenv("BB_GPU_BINDLESS");
+                   env_bl && env_bl[0] != '\0' && std::strtol(env_bl, nullptr, 10) == 0L) {
+            f.gpu_gbuf_mdi_mode = 0u;
         }
 
         if (const char* env_mt = std::getenv("BB_MT_DIRECT_VK"); env_mt && env_mt[0] != '\0') {

@@ -735,6 +735,12 @@ StaticMeshRegistry::StaticMeshRegistry(const Instance& instance_, Scheduler& sch
         gbuf_mode_ = GbufMdiMode::Off;
         BbGoldenEngine::DisableGpuShadowMdi();
         BbGoldenEngine::DisableGpuGbufMdi();
+    } else if (gbuf_mode_ != GbufMdiMode::Off && !instance_.IsBindlessSupported()) {
+        std::fprintf(stderr,
+                     "[GpuStaticMeshRegistry] Static G-Buffer MDI disabled: Vulkan device lacks "
+                     "required Set 2 Bindless descriptor indexing (auto-fallback to legacy G-Buffer)\n");
+        gbuf_mode_ = GbufMdiMode::Off;
+        BbGoldenEngine::DisableGpuGbufMdi();
     }
     if (IsAvailable()) {
         auto& b = Bridge();

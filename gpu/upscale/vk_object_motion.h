@@ -20,11 +20,19 @@ namespace Vulkan {
 class Instance;
 class Scheduler;
 struct RenderState;
+class TemporalUpscaler;
+class CameraMotion;
 
 class ObjectMotion {
 public:
     ObjectMotion(const Instance& instance, Scheduler& scheduler);
     ~ObjectMotion();
+
+    /// Canonical runtime predicate for 7-MRT (`0xBF`) Object Motion Vectors shared across
+    /// `PipelineCache`, `Rasterizer::BeginRenderingFull`, and `VkGbufMdiPass` so 6-MRT vs 8-MRT
+    /// attachment selection never disagrees across FXAA, TAA, DLAA, FSR, DLSS, or Debug Overlay.
+    [[nodiscard]] static bool IsRuntimeActive(const TemporalUpscaler* upscaler,
+                                              const CameraMotion* camera_motion) noexcept;
 
     [[nodiscard]] bool Enabled() const noexcept {
         return enabled;
@@ -54,6 +62,9 @@ public:
 
     /// Rendering of a motion pipeline: the motion attachment (render-target size).
     void Attach(RenderState& state, u32 width, u32 height);
+    /// Restores `target.written = false` if `Attach()` armed the frame's first clear for a pass
+    /// whose `BeginRendering` was subsequently skipped (so the next pass still clears slot 7).
+    void RollbackUnrenderedClear(u32 width, u32 height) noexcept;
 
     /// Start of a frame (display pass).
     void OnFrameStart();

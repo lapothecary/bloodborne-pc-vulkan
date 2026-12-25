@@ -10,6 +10,8 @@
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
 #include "shader/runtime_info.h"
+#include "render/static_mesh_registry_types.h"
+#include "upscale/vk_camera_motion.h"
 #include "upscale/vk_temporal_upscaler.h"
 #include "vulkan/instance.h"
 #include "render/scheduler.h"
@@ -50,6 +52,26 @@ bool CreateBuffer(const Instance& instance, vk::DeviceSize size, bool host, vk::
 }
 
 } // namespace
+
+bool ObjectMotion::IsRuntimeActive(const TemporalUpscaler* upscaler,
+                                   const CameraMotion* camera_motion) noexcept {
+    static const bool env_upscaler_allowed = [] {
+        const char* env = std::getenv("BB_UPSCALER");
+        return !(env && std::strcmp(env, "none") == 0);
+    }();
+    static const bool env_debug_motion = [] {
+        const char* env = std::getenv("BB_DEBUG_MOTION");
+        return env && env[0] == '1';
+    }();
+    const bool upscaler_enabled = upscaler ? upscaler->Enabled() : env_upscaler_allowed;
+    const bool debug_overlay = camera_motion ? camera_motion->DebugOverlay() : env_debug_motion;
+    return IsObjectMotionRuntimeActive(
+        Shader::MotionVectors::positions_address != 0u,
+        BbSettings::Get().object_motion.load(std::memory_order_relaxed),
+        BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff,
+        upscaler_enabled,
+        debug_overlay);
+}
 
 ObjectMotion::ObjectMotion(const Instance& instance_, Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_} {
@@ -388,6 +410,15 @@ void ObjectMotion::Attach(RenderState& state, u32 width, u32 height) {
         target.written = true;
     }
     state.num_color_attachments = std::max<u16>(state.num_color_attachments, slot + 1);
+}
+
+void ObjectMotion::RollbackUnrenderedClear(u32 width, u32 height) noexcept {
+    for (auto& target : targets) {
+        if (target.image && target.width == width && target.height == height) {
+            target.written = false;
+            return;
+        }
+    }
 }
 
 vk::ImageView ObjectMotion::PrepareRead(u32 width, u32 height, bool& valid) {

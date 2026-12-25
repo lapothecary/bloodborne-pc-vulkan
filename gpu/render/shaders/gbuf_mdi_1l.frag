@@ -138,12 +138,15 @@ void main() {
     const vec2 uv_lm = in_uv0_lm.zw;
 
     // Precompute all UV derivatives in uniform control flow before any divergent sampler/DOL branch.
+    // Scale material gradients by `exp2(SceneMipBias)` (`screen_size_pad.z`, 1.0 at native) because
+    // explicit `textureGrad` ignores `VkSamplerCreateInfo::mipLodBias` (Vulkan Spec §16.8.7).
+    const float lod_scale = (frame_ubo.screen_size_pad.z > 0.0) ? frame_ubo.screen_size_pad.z : 1.0;
     const vec2 uv_norm0 = xform_uv(mat.uv_scale23.xy, uv0);
     const vec2 uv_diff0 = xform_uv(mat.uv_scale01.xy, uv0);
-    const vec2 ddx_norm0 = dFdx(uv_norm0);
-    const vec2 ddy_norm0 = dFdy(uv_norm0);
-    const vec2 ddx_diff0 = dFdx(uv_diff0);
-    const vec2 ddy_diff0 = dFdy(uv_diff0);
+    const vec2 ddx_norm0 = dFdx(uv_norm0) * lod_scale;
+    const vec2 ddy_norm0 = dFdy(uv_norm0) * lod_scale;
+    const vec2 ddx_diff0 = dFdx(uv_diff0) * lod_scale;
+    const vec2 ddy_diff0 = dFdy(uv_diff0) * lod_scale;
     const vec2 ddx_lm = dFdx(uv_lm);
     const vec2 ddy_lm = dFdy(uv_lm);
 

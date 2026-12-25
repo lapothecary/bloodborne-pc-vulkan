@@ -422,6 +422,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.show_fps = i != 0;
     } else if (key == "show_additional_debug") {
         v.show_additional_debug = i != 0;
+    } else if (key == "auto_hud_log_15s") {
+        v.dbg_auto_hud_log_15s.store(i != 0, std::memory_order_relaxed);
     } else if (key == "menu_pos") {
         float x = -1.0f, y = -1.0f;
         if (std::sscanf(value.c_str(), "%f,%f", &x, &y) == 2 && x >= -0.45f && x <= 1.0f && y >= -0.45f &&
@@ -1817,6 +1819,7 @@ void Save() {
     put("debug_view", std::to_string(v.debug_view.load()));
     put("show_fps", flag(v.show_fps));
     put("show_additional_debug", flag(v.show_additional_debug));
+    put("auto_hud_log_15s", flag(v.dbg_auto_hud_log_15s.load(std::memory_order_relaxed)));
     put("fsr4_auto_exposure", flag(v.fsr4_auto_exposure));
     put("fsr4_invert_jitter", flag(v.fsr4_invert_jitter));
     // Read by patches.py at start.

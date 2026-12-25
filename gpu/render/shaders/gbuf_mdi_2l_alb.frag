@@ -142,18 +142,19 @@ void main() {
     const vec2 uv_lm = in_uv0_lm.zw;
 
     // Precompute all UV derivatives in uniform control flow before any divergent sampler/DOL branch.
+    const float lod_scale = (frame_ubo.screen_size_pad.z > 0.0) ? frame_ubo.screen_size_pad.z : 1.0;
     const vec2 uv_mask_x = xform_uv(mat.uv_scale23.zw, in_uv_mask);
     const vec2 uv_norm0 = xform_uv(mat.uv_scale23.xy, uv0);
     const vec2 uv_diff0 = xform_uv(mat.uv_scale01.xy, uv0);
     const vec2 uv_diff1 = xform_uv(mat.uv_scale01.zw, uv0);
-    const vec2 ddx_mask = dFdx(uv_mask_x);
-    const vec2 ddy_mask = dFdy(uv_mask_x);
-    const vec2 ddx_norm0 = dFdx(uv_norm0);
-    const vec2 ddy_norm0 = dFdy(uv_norm0);
-    const vec2 ddx_diff0 = dFdx(uv_diff0);
-    const vec2 ddy_diff0 = dFdy(uv_diff0);
-    const vec2 ddx_diff1 = dFdx(uv_diff1);
-    const vec2 ddy_diff1 = dFdy(uv_diff1);
+    const vec2 ddx_mask = dFdx(uv_mask_x) * lod_scale;
+    const vec2 ddy_mask = dFdy(uv_mask_x) * lod_scale;
+    const vec2 ddx_norm0 = dFdx(uv_norm0) * lod_scale;
+    const vec2 ddy_norm0 = dFdy(uv_norm0) * lod_scale;
+    const vec2 ddx_diff0 = dFdx(uv_diff0) * lod_scale;
+    const vec2 ddy_diff0 = dFdy(uv_diff0) * lod_scale;
+    const vec2 ddx_diff1 = dFdx(uv_diff1) * lod_scale;
+    const vec2 ddy_diff1 = dFdy(uv_diff1) * lod_scale;
     const vec2 ddx_lm = dFdx(uv_lm);
     const vec2 ddy_lm = dFdy(uv_lm);
 

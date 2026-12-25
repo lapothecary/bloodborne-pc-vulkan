@@ -5157,11 +5157,11 @@ void DrawSettingsTabBody(bool& keep_open) {
                 ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_GBUF_MDI=2 Dry-Run)",
                                                                "(BB_GPU_GBUF_MDI=2 аудит)"));
             } else if (Vulkan::StaticMeshRegistry::IsGbufMotionOrProxyBlockedGlobal() ||
-                       BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff) {
+                       !Vulkan::BindlessRegistry::IsAvailableGlobal()) {
                 ImGui::SameLine();
                 ImGui::TextDisabled(
-                    "%s", BbSettings::MenuText("(Auto-fallback: Upscaler/Motion MRT active)",
-                                               "(Авто-фоллбэк: активен Upscaler/Motion MRT)"));
+                    "%s", BbSettings::MenuText("(Auto-fallback: G-Buffer target/Bindless unavailable)",
+                                               "(Авто-фоллбэк: цель G-Buffer/Bindless недоступна)"));
             }
 
             bool auto_hud_log = s.dbg_auto_hud_log_15s.load(std::memory_order_relaxed);
@@ -5169,6 +5169,7 @@ void DrawSettingsTabBody(bool& keep_open) {
                                                      "Авто-лог HUD каждые 15с"),
                                 &auto_hud_log)) {
                 s.dbg_auto_hud_log_15s.store(auto_hud_log, std::memory_order_relaxed);
+                BbSettings::Save();
             }
 
             int ab_state = 0;
@@ -10481,7 +10482,8 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         }
         const std::uint64_t d_sk1 = d64(gb.skip.cpu1_skipped, ga.skip.cpu1_skipped);
         const std::uint64_t d_skr = d64(gb.skip.rt_skipped, ga.skip.rt_skipped);
-        const double rend_d_pf = (d_fr > 0u && d_rb > 0u) ? double(d_1l + d_2la) / f_rb : 0.0;
+        const double rend_d_pf =
+            (d_fr > 0u && d_rb > 0u) ? double(d_1l + d_2la + d_2lf + d_cut) / f_rb : 0.0;
         AppendLogFmt(
             out,
             "[GbufMDI] frames=%llu (rend=%llu rb=%llu) tgt_ok=%llu tgt_miss=%llu fetch_miss=%llu "

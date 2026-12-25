@@ -72,7 +72,8 @@ inline ShadowMdiMode GetShadowMdiMode() noexcept {
 }
 
 /// GPU-Driven Tier 2 (Module 3): Static G-Buffer MDI execution mode (`BB_GPU_GBUF_MDI`).
-/// Default is `Off` (0) during Tier 2 development so non-testers spend 0 B VRAM and 0.000 ms CPU.
+/// Default on `beta` (Wave 1 Step 3.3b) is `Active` (1); explicit `BB_GPU_GBUF_MDI=0` disables it
+/// cleanly (`0 B` VRAM / `0.000 ms` CPU), and `=2` selects Dry-Run Audit.
 enum class GbufMdiMode : uint32_t {
     Off = 0u,
     Active = 1u,
@@ -81,21 +82,75 @@ enum class GbufMdiMode : uint32_t {
 
 [[nodiscard]] inline GbufMdiMode ParseGbufMdiModeEnv(const char* env) noexcept {
     if (!env || !env[0]) {
-        return GbufMdiMode::Off;
+        return GbufMdiMode::Active;
     }
     const int v = std::atoi(env);
-    if (v == 1) {
-        return GbufMdiMode::Active;
+    if (v == 0) {
+        return GbufMdiMode::Off;
     }
     if (v == 2) {
         return GbufMdiMode::DryRunAudit;
     }
-    return GbufMdiMode::Off;
+    return GbufMdiMode::Active;
+}
+
+/// Resolves effective G-Buffer MDI mode: honors explicit `BB_GPU_GBUF_MDI` when set; when unset,
+/// defaults to `Active` unless the user explicitly opted out via `BB_GPU_BINDLESS=0`.
+[[nodiscard]] inline GbufMdiMode ResolveEffectiveGbufMdiMode(
+    const char* gbuf_mdi_env, const char* bindless_env = nullptr) noexcept {
+    if (gbuf_mdi_env && gbuf_mdi_env[0]) {
+        return ParseGbufMdiModeEnv(gbuf_mdi_env);
+    }
+    if (bindless_env && bindless_env[0] && std::atoi(bindless_env) == 0) {
+        return GbufMdiMode::Off;
+    }
+    return GbufMdiMode::Active;
 }
 
 [[nodiscard]] inline GbufMdiMode GetGbufMdiMode() noexcept {
-    static const GbufMdiMode mode = ParseGbufMdiModeEnv(std::getenv("BB_GPU_GBUF_MDI"));
+    static const GbufMdiMode mode =
+        ResolveEffectiveGbufMdiMode(std::getenv("BB_GPU_GBUF_MDI"), std::getenv("BB_GPU_BINDLESS"));
     return mode;
+}
+
+/// Pure canonical runtime predicate for 7-MRT (`0xBF`) Object Motion Vectors.
+/// Shared by `ObjectMotion::IsRuntimeActive`, `PipelineCache`, `Rasterizer::BeginRenderingFull`,
+/// and `Rasterizer::TryExecutePendingGbufMdiForCurrentDraw` so 6-MRT (`0x3F`) vs 8-attachment
+/// (`0xBF`) decisions never diverge across FXAA, TAA, DLAA, FSR, DLSS, and Debug Velocity Map.
+[[nodiscard]] constexpr bool IsObjectMotionRuntimeActive(
+    bool positions_ready, bool setting_object_motion, bool effective_upscaler_on,
+    bool upscaler_enabled, bool camera_debug_overlay) noexcept {
+    if (!positions_ready || !setting_object_motion) {
+        return false;
+    }
+    return (effective_upscaler_on && upscaler_enabled) || camera_debug_overlay;
+}
+
+/// Pure attachment layout descriptor for `VkGbufMdiPass` dynamic rendering pipelines:
+///   - `motion_mrt == false`: 6 color attachments (`0x3F`: RT0..5, RGBA write mask).
+///   - `motion_mrt == true`:  8 color attachments (`0xBF`: RT0..5 RGBA, slot 6 `VK_FORMAT_UNDEFINED`
+///     unused, slot 7 `VK_FORMAT_R32G32_UINT` with `colorWriteMask = 0` so static world geometry
+///     preserves the `{0u, -1.0f}` clear value and uses exact analytical camera motion).
+struct GbufMdiAttachmentLayoutSpec {
+    uint32_t color_attachment_count{6u};
+    std::array<uint32_t, 8> color_formats_raw{};
+    std::array<uint8_t, 8> color_write_masks{};
+};
+
+[[nodiscard]] constexpr GbufMdiAttachmentLayoutSpec BuildGbufMdiAttachmentLayout(
+    const std::array<uint32_t, 6>& base_color_formats_raw, bool motion_mrt,
+    uint32_t motion_format_raw) noexcept {
+    GbufMdiAttachmentLayoutSpec spec{};
+    spec.color_attachment_count = motion_mrt ? 8u : 6u;
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        spec.color_formats_raw[i] = base_color_formats_raw[i];
+        spec.color_write_masks[i] = 0xFu;
+    }
+    spec.color_formats_raw[6] = 0u; // VK_FORMAT_UNDEFINED (unused slot 6)
+    spec.color_write_masks[6] = 0u;
+    spec.color_formats_raw[7] = motion_mrt ? motion_format_raw : 0u;
+    spec.color_write_masks[7] = 0u;
+    return spec;
 }
 
 /// Pure A/B gate helper for GPU-Driven Tier 1 Shadow MDI live Force-Legacy toggle.
