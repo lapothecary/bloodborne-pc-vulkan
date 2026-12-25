@@ -376,6 +376,7 @@ inline constexpr uint32_t kEntityGbufFlagHasDol2 = 1u << 1;
 inline constexpr uint32_t kEntityGbufFlagHasLmTint = 1u << 2;
 inline constexpr uint32_t kEntityGbufFlagValid = 1u << 3;
 inline constexpr uint32_t kEntityGbufFlagPureStep32 = 1u << 4;
+inline constexpr uint32_t kEntityGbufFlagPureAll = kEntityGbufFlagPureStep32;
 inline constexpr uint32_t kEntityGbufFlagInRtGbufTable = 1u << 5;
 
 struct alignas(16) GpuStaticEntityGbufCold {
@@ -413,13 +414,18 @@ static_assert(offsetof(GpuGbufCullView, active_draw_group) == 0x70u);
 static_assert(offsetof(GpuGbufCullView, vis_mask64) == 0x90u);
 static_assert(offsetof(GpuGbufCullView, bucket_enable_mask) == 0xa0u);
 
-inline constexpr uint32_t kGbufMdiStep32BucketMask = (1u << 1u) | (1u << 2u); // Opaque1Layer | Opaque2LayerAlb
-inline constexpr uint32_t kGbufMdiAllAuditBucketMask =
-    (1u << 1u) | (1u << 2u) | (1u << 3u) | (1u << 4u);
+inline constexpr uint32_t kGbufMdiActiveBucketMask =
+    (1u << 1u) | (1u << 2u) | (1u << 3u) | (1u << 4u); // 1L | 2LAlb | 2LFull | Cutout1L
+inline constexpr uint32_t kGbufMdiStep32BucketMask = (1u << 1u) | (1u << 2u); // Legacy Step 3.2 mask
+inline constexpr uint32_t kGbufMdiAllAuditBucketMask = kGbufMdiActiveBucketMask;
 
 // `GbufMdiFrameSubmit::flags` bits.
 inline constexpr uint32_t kGbufFrameFlagDryRunAudit = 1u << 0;
 inline constexpr uint32_t kGbufFrameFlagActiveRender = 1u << 1;
+
+[[nodiscard]] constexpr bool IsGbufActiveRenderBucket(uint8_t pso_bucket_id) noexcept {
+    return pso_bucket_id >= 1u && pso_bucket_id <= 4u;
+}
 
 [[nodiscard]] constexpr bool IsGbufStep32RenderBucket(uint8_t pso_bucket_id) noexcept {
     return pso_bucket_id == 1u || pso_bucket_id == 2u;

@@ -1211,6 +1211,40 @@ BindlessMaterialCbAuditSample BindlessRegistry::SnapshotMaterialCbAudit() const 
                 out.sample_2l_slot0_meta = fetch_meta(e.tex_slots[0]);
                 out.has_sample_2l_alb = true;
             }
+        } else if (bkt == static_cast<u32>(GbufPsoBucket::Opaque2LayerFull)) {
+            const bool prev_distinct =
+                out.has_sample_2l_full &&
+                (out.sample_2l_full.tex_slots[0] != out.sample_2l_full.tex_slots[1] &&
+                 out.sample_2l_full.tex_slots[0] >= kBindlessReservedTextureSlots &&
+                 out.sample_2l_full.tex_slots[1] >= kBindlessReservedTextureSlots);
+            const bool has_l2_norm = (e.tex_slots[kMatTexNormal1] >= kBindlessReservedTextureSlots);
+            const bool prev_l2_norm =
+                out.has_sample_2l_full &&
+                (out.sample_2l_full.tex_slots[kMatTexNormal1] >= kBindlessReservedTextureSlots);
+            const bool better =
+                !out.has_sample_2l_full || (distinct_dn && !prev_distinct) ||
+                (distinct_dn == prev_distinct && has_l2_norm && !prev_l2_norm);
+            if (better) {
+                out.sample_2l_full = e;
+                out.sample_2l_full_key = material_table_.KeyAt(slot);
+                out.has_sample_2l_full = true;
+            }
+        } else if (bkt == static_cast<u32>(GbufPsoBucket::AlphaCutout1L)) {
+            const bool prev_distinct =
+                out.has_sample_cutout &&
+                (out.sample_cutout.tex_slots[0] != out.sample_cutout.tex_slots[1] &&
+                 out.sample_cutout.tex_slots[0] >= kBindlessReservedTextureSlots &&
+                 out.sample_cutout.tex_slots[1] >= kBindlessReservedTextureSlots);
+            const bool has_dth = (e.extra_params[3] != 0.0f);
+            const bool prev_dth = out.has_sample_cutout && (out.sample_cutout.extra_params[3] != 0.0f);
+            const bool better =
+                !out.has_sample_cutout || (distinct_dn && !prev_distinct) ||
+                (distinct_dn == prev_distinct && has_dth && !prev_dth);
+            if (better) {
+                out.sample_cutout = e;
+                out.sample_cutout_key = material_table_.KeyAt(slot);
+                out.has_sample_cutout = true;
+            }
         }
     }
     return out;

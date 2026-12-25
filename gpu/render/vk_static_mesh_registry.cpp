@@ -2780,11 +2780,14 @@ GbufMdiBisectInfo StaticMeshRegistry::BuildGbufMdiBisectInfo(
 
     const auto minsp = bindless.InspectMaterialSlots(cold.material_id);
     if (minsp.valid) {
-        static constexpr std::array<u32, 6> kMap = {
+        info.alpha_cutoff = minsp.entry.alpha_cutoff;
+        info.dither_scale = minsp.entry.extra_params[3];
+        static constexpr std::array<u32, 9> kMap = {
             kMatTexDiffuse0, kMatTexNormal0, kMatTexSpec0,
-            kMatTexShininess0, kMatTexDiffuse1, kMatTexBlendMask,
+            kMatTexShininess0, kMatTexDiffuse1, kMatTexNormal1,
+            kMatTexSpec1, kMatTexShininess1, kMatTexBlendMask,
         };
-        for (u32 i = 0u; i < 6u; ++i) {
+        for (u32 i = 0u; i < 9u; ++i) {
             const u32 ti = kMap[i];
             info.mat_tex[i] =
                 fill_tex(minsp.entry.tex_slots[ti], minsp.slot_meta[ti], minsp.key.tex_guest_addrs[ti]);

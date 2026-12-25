@@ -176,10 +176,12 @@ struct GbufMdiBisectInfo {
     u32 lset_ucnt{0u};
     u16 dol1_slot{0xFFFFu};
     u16 dol2_slot{0xFFFFu};
+    float alpha_cutoff{0.0f};
+    float dither_scale{0.0f};
     GbufMdiBisectTexInfo dol1_tex{};
     GbufMdiBisectTexInfo dol2_tex{};
-    // [0]=Diff0, [1]=Norm0, [2]=Spec0, [3]=Shin0, [4]=Diff1, [5]=Mask
-    std::array<GbufMdiBisectTexInfo, 6> mat_tex{};
+    // [0]=Diff0, [1]=Norm0, [2]=Spec0, [3]=Shin0, [4]=Diff1, [5]=Norm1, [6]=Spec1, [7]=Shin1, [8]=Mask
+    std::array<GbufMdiBisectTexInfo, 9> mat_tex{};
 };
 
 inline constexpr u32 kMaxGbufMdiBisectRangeDraws = 64u;

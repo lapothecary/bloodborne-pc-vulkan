@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // GPU-Driven Tier 2 (Module 3): Static G-Buffer MDI Vertex Shader.
 // Pulls vertices directly from `DirectImmutableBuf` via BDA (`0 B` extra VB VRAM), matching
-// `vs_9da6aacb_gbuf.vert` (1-layer) and `vs_7620368b_gbuf_uv2.vert` (2-layer DirtMask) 1:1.
+// `vs_9da6aacb_gbuf.vert` (1L / Cutout1L), `vs_7620368b_gbuf_uv2.vert` (2LAlb DirtMask), and
+// `vs_c829ee58` (2LFull MulMaskDOL) 1:1.
 //
 // Descriptor Set Contract (strictly preserved across Tier 2 and Stage 2 RT):
 //   - Set 0: VkGbufMdiPass push descriptors (MeshesHot, MeshesCold, Instances, VisibleInstIds,
@@ -15,7 +16,8 @@
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_ARB_shader_draw_parameters : require
 
-layout(constant_id = 0) const uint kHasUvMask = 0u;
+// kVertexMode: 0 = 1L / Cutout1L, 1 = 2LAlb (DirtMask), 2 = 2LFull (MulMaskDOL + Tan1 + 4 UV pairs)
+layout(constant_id = 0) const uint kVertexMode = 0u;
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Vec3Ptr {
     vec3 v;
@@ -126,6 +128,8 @@ layout(location = 3) out vec4 out_uv0_lm;
 layout(location = 4) out vec3 out_cam_rel;
 layout(location = 5) out vec2 out_uv_mask;
 layout(location = 6) flat out uvec2 out_mat_ent;
+layout(location = 7) out vec4 out_tangent1;
+layout(location = 8) out vec2 out_uv1;
 
 vec4 unpack_u8x4(uint w) {
     return vec4(
@@ -184,19 +188,36 @@ void main() {
         col_in = unpack_u8x4(UintPtr(vbase + uint64_t(col_off)).v) * (1.0 / 255.0);
     }
 
-    // 4. UV0 + Lightmap UV (DXGI_FORMAT_R16G16B16A16_SINT = 14 packs uv0.xy + uv_lm.xy;
-    //    DXGI_FORMAT_R16G16_SINT = 38 packs uv0.xy only)
+    // 4. UV unpacking:
+    //    - Mode 0/1 (1L, Cutout1L, 2LAlb): uv0_off (fmt=14) = {uv0.xy, uv_lm.xy} (or fmt=38 uv0 only);
+    //      uv1_off (mode 1) = {uv_mask.xy}.
+    //    - Mode 2 (2LFull MulMaskDOL, sealed from `vs_c829ee58`):
+    //      uv0_off (fmt=14, 8 B) = {uv0.xy, uv1.xy}; uv1_off (fmt=14, 8 B) = {uv_lm.xy, uv_mask.xy}.
     const vec2 uv0 = unpack_s16x2_uv(UintPtr(vbase + uint64_t(uv0_off)).v);
     vec2 uv_lm_raw = vec2(0.0);
-    if (uv0_fmt == 14u) {
-        uv_lm_raw = unpack_s16x2_uv(UintPtr(vbase + uint64_t(uv0_off + 4u)).v);
+    vec2 uv_mask = uv0;
+    vec2 uv1 = uv0;
+    vec4 t1_in = vec4(1.0, 0.0, 0.0, 1.0);
+    if (kVertexMode == 2u) {
+        uv1 = unpack_s16x2_uv(UintPtr(vbase + uint64_t(uv0_off + 4u)).v);
+        if (uv1_off != 0xFFFFu) {
+            uv_lm_raw = unpack_s16x2_uv(UintPtr(vbase + uint64_t(uv1_off)).v);
+            uv_mask = unpack_s16x2_uv(UintPtr(vbase + uint64_t(uv1_off + 4u)).v);
+        }
+        const uint tan1_off = (mc.reserved_lo >> 8u) & 0xFFFFu;
+        if (tan1_off != 0xFFFFu) {
+            const vec4 tan1_u = unpack_u8x4(UintPtr(vbase + uint64_t(tan1_off)).v);
+            t1_in = (tan1_u - 127.0) * 0.00787401572;
+        }
+    } else {
+        if (uv0_fmt == 14u) {
+            uv_lm_raw = unpack_s16x2_uv(UintPtr(vbase + uint64_t(uv0_off + 4u)).v);
+        }
+        if (kVertexMode == 1u && uv1_off != 0xFFFFu) {
+            uv_mask = unpack_s16x2_uv(UintPtr(vbase + uint64_t(uv1_off)).v);
+        }
     }
     const vec2 uv_lm = fma(uv_lm_raw, ec.lm_uv_scale_off.xy, ec.lm_uv_scale_off.zw);
-
-    vec2 uv_mask = uv0;
-    if (kHasUvMask != 0u && uv1_off != 0xFFFFu) {
-        uv_mask = unpack_s16x2_uv(UintPtr(vbase + uint64_t(uv1_off)).v);
-    }
 
     // 5. World transform (row-major 3x4)
     const vec4 m0 = inst.world_row0;
@@ -216,6 +237,15 @@ void main() {
         fma(t_in.x, m0.x, fma(t_in.y, m0.y, t_in.z * m0.z)),
         fma(t_in.x, m1.x, fma(t_in.y, m1.y, t_in.z * m1.z)),
         fma(t_in.x, m2.x, fma(t_in.y, m2.y, t_in.z * m2.z)));
+
+    vec4 t1_world = vec4(1.0, 0.0, 0.0, 1.0);
+    if (kVertexMode == 2u) {
+        t1_world = vec4(
+            fma(t1_in.x, m0.x, fma(t1_in.y, m0.y, t1_in.z * m0.z)),
+            fma(t1_in.x, m1.x, fma(t1_in.y, m1.y, t1_in.z * m1.z)),
+            fma(t1_in.x, m2.x, fma(t1_in.y, m2.y, t1_in.z * m2.z)),
+            t1_in.w);
+    }
 
     // 6. Camera-relative ViewProj (exact parity with vs_9da6aacb_gbuf.vert:74-83, incl. TAA jitter)
     const float rx = wx - frame_ubo.eye_xyz_pad.x;
@@ -240,5 +270,7 @@ void main() {
     out_cam_rel = vec3(rx, ry, rz);
     out_uv_mask = uv_mask;
     out_mat_ent = uvec2(mc.material_id, (entity_slot & 0xFFFFu) | ((resolved_mat_id & 0xFFu) << 16u));
+    out_tangent1 = t1_world;
+    out_uv1 = uv1;
     gl_Position = clip_pos;
 }

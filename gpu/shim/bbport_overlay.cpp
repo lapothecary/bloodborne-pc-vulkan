@@ -5316,18 +5316,32 @@ void DrawSettingsTabBody(bool& keep_open) {
                             : (binfo.is_pure_gbuf ? "pure"
                                                   : (binfo.in_rt_gbuf_tbl ? "rt" : "none"));
                     ImGui::Text("MDI #%u/%u: inst=%u eslot=%u mesh=%u bkt=%u idx=%u mat=%u "
-                                "lset=%u(st=%u src=%s ucnt=%u) skip=%s dol=(%u,%u)",
+                                "lset=%u(st=%u src=%s ucnt=%u) skip=%s dol=(%u,%u)%s",
                                 binfo.selected_ordinal, binfo.total_visible, binfo.inst_id,
                                 binfo.entity_slot, binfo.mesh_id, binfo.pso_bucket,
                                 binfo.index_count, binfo.mat_id, binfo.live_mat_id_u8,
                                 binfo.static_mat_id_u8, src_str, binfo.lset_ucnt, skip_str,
                                 static_cast<unsigned>(binfo.dol1_slot),
-                                static_cast<unsigned>(binfo.dol2_slot));
-                    static constexpr const char* kTexNames[6] = {
-                        "Diff0", "Norm0", "Spec0", "Shin0", "Diff1", "Mask",
+                                static_cast<unsigned>(binfo.dol2_slot),
+                                (binfo.pso_bucket == 4u) ? " [Cutout1L]" : "");
+                    if (binfo.pso_bucket == 4u) {
+                        ImGui::TextDisabled("  Cutout: aref=%.3f dth=%.3f", binfo.alpha_cutoff,
+                                            binfo.dither_scale);
+                    }
+                    static constexpr const char* kTexNames[9] = {
+                        "Diff0", "Norm0", "Spec0", "Shin0", "Diff1",
+                        "Norm1", "Spec1", "Shin1", "Mask",
                     };
-                    const int tex_count = (binfo.pso_bucket == 2u) ? 6 : 4;
-                    for (int ti = 0; ti < tex_count; ++ti) {
+                    auto show_tex_slot = [](u32 bkt, int ti) noexcept -> bool {
+                        if (ti < 4) return true;
+                        if (bkt == 2u) return ti == 4 || ti == 8;
+                        if (bkt == 3u) return true;
+                        return false;
+                    };
+                    for (int ti = 0; ti < 9; ++ti) {
+                        if (!show_tex_slot(binfo.pso_bucket, ti)) {
+                            continue;
+                        }
                         const auto& t = binfo.mat_tex[ti];
                         ImGui::TextDisabled("  %-5s: slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
                                             kTexNames[ti], static_cast<unsigned>(t.slot),
@@ -5368,7 +5382,16 @@ void DrawSettingsTabBody(bool& keep_open) {
                             static_cast<unsigned>(binfo.dol1_slot),
                             static_cast<unsigned>(binfo.dol2_slot));
                         out += line;
-                        for (int ti = 0; ti < tex_count; ++ti) {
+                        if (binfo.pso_bucket == 4u) {
+                            std::snprintf(line, sizeof(line),
+                                          "  [GbufMdiBisect] Cutout aref=%.3f dth=%.3f\n",
+                                          binfo.alpha_cutoff, binfo.dither_scale);
+                            out += line;
+                        }
+                        for (int ti = 0; ti < 9; ++ti) {
+                            if (!show_tex_slot(binfo.pso_bucket, ti)) {
+                                continue;
+                            }
                             const auto& t = binfo.mat_tex[ti];
                             std::snprintf(
                                 line, sizeof(line),
@@ -5435,8 +5458,15 @@ void DrawSettingsTabBody(bool& keep_open) {
                         auto format_mdi_bisect_range_report = [&]() {
                             static constexpr const char* kLsetSrcNames[4] = {
                                 "dir", "ex", "k0", "miss"};
-                            static constexpr const char* kTexNames[6] = {
-                                "Diff0", "Norm0", "Spec0", "Shin0", "Diff1", "Mask"};
+                            static constexpr const char* kTexNames[9] = {
+                                "Diff0", "Norm0", "Spec0", "Shin0", "Diff1",
+                                "Norm1", "Spec1", "Shin1", "Mask"};
+                            auto show_tex_slot = [](u32 bkt, int ti) noexcept -> bool {
+                                if (ti < 4) return true;
+                                if (bkt == 2u) return ti == 4 || ti == 8;
+                                if (bkt == 3u) return true;
+                                return false;
+                            };
                             std::string out;
                             out.reserve(brange.draws.size() * 384u + 1024u);
                             char line[512];
@@ -5488,11 +5518,20 @@ void DrawSettingsTabBody(bool& keep_open) {
                                     continue;
                                 }
                                 seen_mats.push_back(d.mat_id);
-                                const int tc = (d.pso_bucket == 2u) ? 6 : 4;
-                                std::snprintf(line, sizeof(line), "  mat=%u (bkt=%u):\n",
-                                              d.mat_id, d.pso_bucket);
+                                if (d.pso_bucket == 4u) {
+                                    std::snprintf(line, sizeof(line),
+                                                  "  mat=%u (bkt=%u aref=%.3f dth=%.3f):\n",
+                                                  d.mat_id, d.pso_bucket, d.alpha_cutoff,
+                                                  d.dither_scale);
+                                } else {
+                                    std::snprintf(line, sizeof(line), "  mat=%u (bkt=%u):\n",
+                                                  d.mat_id, d.pso_bucket);
+                                }
                                 out += line;
-                                for (int ti = 0; ti < tc; ++ti) {
+                                for (int ti = 0; ti < 9; ++ti) {
+                                    if (!show_tex_slot(d.pso_bucket, ti)) {
+                                        continue;
+                                    }
                                     const auto& t = d.mat_tex[ti];
                                     std::snprintf(
                                         line, sizeof(line),

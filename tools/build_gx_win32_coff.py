@@ -44,6 +44,7 @@ SYSV_LIBC_REWRITES = {
     "memcmp": "__gx_sysv_memcmp",
     "bcmp": "__gx_sysv_memcmp",
     "strcmp": "__gx_sysv_strcmp",
+    "strlen": "__gx_sysv_strlen",
     "getenv": "__gx_sysv_getenv",
     "strtoul": "__gx_sysv_strtoul",
     "__isoc23_strtoul": "__gx_sysv_strtoul",
@@ -425,9 +426,20 @@ def main() -> int:
     )
     for s in final_ext:
         print(f"  U {s}")
-    bad_libc = [s for s in final_ext if s.startswith(("__isoc23_", "_ZNSt", "_ZNKSt"))]
+    allowed_host_prefixes = (
+        "BbGoldenEngine_",
+        "CGMemoryGnm_",
+        "_ZN19GXGraphicsFramework",
+        "__gx_sysv_",
+        "bb_direct_vk_",
+    )
+    bad_libc = [s for s in final_ext if not s.startswith(allowed_host_prefixes)]
     if bad_libc:
-        print(f"ERROR: unrewritten glibc/libstdc++ symbols in Windows archive: {bad_libc}", file=sys.stderr)
+        print(
+            f"ERROR: unrewritten host/CRT/libc symbols in Windows SysV archive "
+            f"(add __gx_sysv_* bridge in bb_golden_engine.cpp + SYSV_LIBC_REWRITES): {bad_libc}",
+            file=sys.stderr,
+        )
         return 1
     return 0
 

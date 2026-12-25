@@ -322,55 +322,98 @@ static void TestRtGbufSkipUnreadyAndPlaceholderSafety() {
 }
 
 static void TestFlverSpxDolClassification() {
-    auto classify = [](const char16_t* spx, bool valid2L, bool cutout) {
+    auto classify = [](const char16_t* spx, bool valid2LAlb, bool valid2LFull, bool cutout) {
         size_t len = 0u;
         while (spx[len] != u'\0') {
             ++len;
         }
         uint8_t bkt = 0xFFu, fb = 0xFFu, extra = 0xFFu;
-        gx_csm::ClassifyFlverSpxGbufBucket(spx, len, valid2L, valid2L ? 28u : 0xFFFFu, cutout, bkt,
-                                           fb, extra);
+        gx_csm::ClassifyFlverSpxGbufBucket(
+            spx, len, valid2LAlb, valid2LFull, (valid2LAlb || valid2LFull) ? 36u : 0xFFFFu,
+            cutout, bkt, fb, extra);
         return std::tuple<uint8_t, uint8_t, uint8_t>{bkt, fb, extra};
     };
 
-    // Strict DOL-contract shaders pass into their exact buckets.
+    // Strict DOL-contract shaders pass into their exact 4 active buckets.
     {
-        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpDOL", true, false);
+        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpDOL", true, true, false);
         assert(b == 1u && f == 0u && (e & 1u) != 0u);
     }
     {
-        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpDOL", true, true);
+        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpDOL", false, false, true);
         assert(b == 4u && f == 0u && (e & 1u) != 0u);
     }
     {
-        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpDirtMaskDOL", true, false);
+        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpDirtMaskDOL", true, false, false);
         assert(b == 2u && f == 0u && (e & 5u) == 5u);
     }
     {
-        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpDirtMaskDOL", false, false);
-        assert(b == 0u && f == 5u); // MissingAttrs
+        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpDirtMaskDOL", false, false, false);
+        assert(b == 0u && f == 5u); // MissingAttrs (invalid UV1)
     }
     {
-        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpMulDOL", true, false);
+        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpMulMaskDOL", true, true, false);
         assert(b == 3u && f == 0u && (e & 5u) == 5u);
     }
+    {
+        // Missing/invalid Tan1 or non-fmt14 UV0/UV1 MUST reject 2LFull with MissingAttrs (5).
+        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpMulMaskDOL", true, false, false);
+        assert(b == 0u && f == 5u);
+    }
+    {
+        // Non-Mask `ColDifSpcBumpMulDOL` (stride=40, uv1Fmt=38, no blend mask) MUST stay Legacy (fb=1).
+        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpMulDOL", true, true, false);
+        assert(b == 0u && f == 1u);
+    }
+    {
+        // Cutout on 2-layer opaque shaders (`DirtMaskDOL`/`MulMaskDOL`) MUST reject (`fb=2`, AlphaOrTranslucent).
+        const auto [b1, f1, e1] = classify(u"GXFlver_ColDifSpcBumpDirtMaskDOL", true, true, true);
+        const auto [b2, f2, e2] = classify(u"GXFlver_ColDifSpcBumpMulMaskDOL", true, true, true);
+        assert(b1 == 0u && f1 == 2u);
+        assert(b2 == 0u && f2 == 2u);
+        (void)e1;
+        (void)e2;
+    }
 
-    // `Ibl` (`ps_e21e283a`), `Detail`, `GI`, `Env`, and non-`DOL` materials MUST fall back (`b=0, f=1`).
+    // `Ibl` (`ps_e21e283a`), `Detail`, `GI`, `Env`, `FRPG_`, and non-`DOL` materials MUST fall
+    // back (`b=0, f=1`) for BOTH opaque and cutout (`isCutout = false/true`).
     for (const char16_t* reject : {
              u"GXFlver_ColDifSpcBumpIbl",
              u"GXFlver_ColDifSpcBumpDetailDOL",
              u"GXFlver_ColDifSpcBumpDetailIbl",
              u"GXFlver_ColDifSpcBumpGI",
              u"GXFlver_ColDifSpcBumpEnvDOL",
+             u"GXFlver_ColDifSpcBumpMulMaskEnvDOL",
+             u"GXFlver_ColDifSpcPomMulMaskDOL",
+             u"GXFlver_ColDifSpcBumpMulMaskDOL_Snow",
              u"GXFlver_ColDifSpcBump",
              u"GXFlver_ColDifSpcBumpDirtMask",
              u"GXFlver_ColDifSpcBumpDirtMaskIbl",
              u"GXFlver_ColDifSpcBumpMulIbl",
+             u"FRPG_Phn_ColDifSpcBmp",
          }) {
-        const auto [b, f, e] = classify(reject, true, false);
-        assert(b == 0u && f == 1u);
-        (void)e;
+        const auto [bo, fo, eo] = classify(reject, true, true, false);
+        const auto [bc, fc, ec] = classify(reject, true, true, true);
+        assert(bo == 0u && fo == 1u);
+        assert(bc == 0u && fc == 1u);
+        (void)eo;
+        (void)ec;
     }
+
+    // Strict cutout & opaque-or-cutout material-flag gate: NEVER admit matFlags == 2 (alpha-blend).
+    auto is_cutout_mat = [](uint32_t matFlags, uint32_t info8c) noexcept {
+        return (matFlags == 4u) || (matFlags == 1u && info8c != 0u);
+    };
+    auto is_opaque_or_cutout = [](uint32_t matFlags) noexcept {
+        return (matFlags == 1u) || (matFlags == 4u);
+    };
+    assert(!is_cutout_mat(1u, 0u) && is_opaque_or_cutout(1u));
+    assert(is_cutout_mat(1u, 1u) && is_opaque_or_cutout(1u));
+    assert(is_cutout_mat(4u, 0u) && is_opaque_or_cutout(4u));
+    assert(is_cutout_mat(4u, 1u) && is_opaque_or_cutout(4u));
+    assert(!is_cutout_mat(2u, 0u) && !is_opaque_or_cutout(2u));
+    assert(!is_cutout_mat(2u, 1u) && !is_opaque_or_cutout(2u)); // alpha-blend even with info8c != 0!
+    assert(!is_cutout_mat(8u, 0u) && !is_opaque_or_cutout(8u));
 }
 
 static void TestGbufTexVaHashSwapDetection() {
@@ -1038,6 +1081,59 @@ static void TestAttachmentViewFormatAliasingSelection() {
                   kVkFmtR8G8B8A8Unorm);
 }
 
+static void TestStep33aActiveMaskAndGbufPureAllDecoupling() {
+    // 1. Step 3.3a active bucket mask covers all 4 static G-Buffer MDI buckets `{1..4}` = 0x1E.
+    static_assert(kGbufMdiActiveBucketMask == 0x1Eu);
+    static_assert(!IsGbufActiveRenderBucket(0u));
+    static_assert(IsGbufActiveRenderBucket(1u));
+    static_assert(IsGbufActiveRenderBucket(2u));
+    static_assert(IsGbufActiveRenderBucket(3u));
+    static_assert(IsGbufActiveRenderBucket(4u));
+    static_assert(!IsGbufActiveRenderBucket(5u));
+
+    // 2. Decoupled `gbufPureAll` contract (`gx_csm::ComputeEntityGbufPureAll`):
+    //    - 1L + Cutout1L static `<Map` entity is Mixed (`cls == 2`) for ShadowMDI (cutout shadows
+    //      stay Legacy), yet has 0 G-Buffer fallbacks -> `gbufPureAll == true` (CPU 1 early-skip!).
+    assert(gx_csm::ComputeEntityGbufPureAll(
+        /*hasPlaceholderTex=*/false, /*isObj=*/false, /*dispModelCnt=*/1u,
+        /*gbufFallbackSubCount=*/0u, /*gbufMaskLo=*/0x3ULL, /*gbufMaskHi=*/0ULL,
+        /*gbufBucketMask=*/static_cast<uint8_t>((1u << 1u) | (1u << 4u))));
+
+    //    - Pure Cutout1L static `<Map` entity (e.g. ivy/grate/foliage, Shadow `cls == 3` Fallback)
+    //      still earns `gbufPureAll == true` for G-Buffer pass 0x3e!
+    assert(gx_csm::ComputeEntityGbufPureAll(
+        false, false, 1u, 0u, 0x1ULL, 0ULL, static_cast<uint8_t>(1u << 4u)));
+
+    //    - Full 4-bucket static `<Map` building (`1L + 2LAlb + 2LFull + Cutout1L`) -> `gbufPureAll == true`.
+    assert(gx_csm::ComputeEntityGbufPureAll(
+        false, false, 1u, 0u, 0xFULL, 0ULL, 0x1Eu));
+
+    //    - ANY real G-Buffer fallback (e.g., `Ibl`, `matFlags==2` alpha-blend, or non-shadow
+    //      `matFlags==0x08/0x40` submesh) -> `gbufPureAll == false` (never hide uncovered submeshes!).
+    assert(!gx_csm::ComputeEntityGbufPureAll(
+        false, false, 1u, 1u, 0x3ULL, 0ULL, static_cast<uint8_t>((1u << 1u) | (1u << 4u))));
+
+    //    - Placeholder textures, `<Obj` props, empty mask, or unknown bucket bits -> `gbufPureAll == false`.
+    assert(!gx_csm::ComputeEntityGbufPureAll(true, false, 1u, 0u, 0x1ULL, 0ULL, 0x02u));
+    assert(!gx_csm::ComputeEntityGbufPureAll(false, true, 1u, 0u, 0x1ULL, 0ULL, 0x02u));
+    assert(!gx_csm::ComputeEntityGbufPureAll(false, false, 1u, 0u, 0ULL, 0ULL, 0x02u));
+    assert(!gx_csm::ComputeEntityGbufPureAll(false, false, 1u, 0u, 0x1ULL, 0ULL, 0x22u));
+
+    // 3. Layer-1 (`2LFull`) texture VA hash swap sensitivity (`norm1`, `spec1`, `shin1`).
+    const uint64_t h0 = gx_csm::MixGbufTexVaHashStep(
+        gx_csm::kModelTexVaHashSeed, 0u, 0x1000ULL, 0x2000ULL, 0x3000ULL,
+        0x4000ULL, 0x5000ULL, 0x6000ULL, 0x7000ULL, 0x8000ULL, 0x9000ULL);
+    assert(gx_csm::MixGbufTexVaHashStep(
+               gx_csm::kModelTexVaHashSeed, 0u, 0x1000ULL, 0x2000ULL, 0x3000ULL,
+               0x4000ULL, 0x5000ULL, 0x6000ULL, 0x7777ULL, 0x8000ULL, 0x9000ULL) != h0);
+    assert(gx_csm::MixGbufTexVaHashStep(
+               gx_csm::kModelTexVaHashSeed, 0u, 0x1000ULL, 0x2000ULL, 0x3000ULL,
+               0x4000ULL, 0x5000ULL, 0x6000ULL, 0x7000ULL, 0x8888ULL, 0x9000ULL) != h0);
+    assert(gx_csm::MixGbufTexVaHashStep(
+               gx_csm::kModelTexVaHashSeed, 0u, 0x1000ULL, 0x2000ULL, 0x3000ULL,
+               0x4000ULL, 0x5000ULL, 0x6000ULL, 0x7000ULL, 0x8000ULL, 0x9999ULL) != h0);
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -1059,6 +1155,7 @@ int main() {
     TestDirtyPageBitsetCoalescingAndBudget();
     TestBucketOverflowClampAndMaterialZeroGuard();
     TestAttachmentViewFormatAliasingSelection();
+    TestStep33aActiveMaskAndGbufPureAllDecoupling();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

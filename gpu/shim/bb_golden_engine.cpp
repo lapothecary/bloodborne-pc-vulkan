@@ -168,6 +168,9 @@ int GX_SYSV_ABI __gx_sysv_memcmp(const void* s1, const void* s2, std::size_t n) 
 int GX_SYSV_ABI __gx_sysv_strcmp(const char* s1, const char* s2) noexcept {
     return std::strcmp(s1, s2);
 }
+std::size_t GX_SYSV_ABI __gx_sysv_strlen(const char* s) noexcept {
+    return s ? std::strlen(s) : 0;
+}
 char* GX_SYSV_ABI __gx_sysv_getenv(const char* name) noexcept {
     return std::getenv(name);
 }

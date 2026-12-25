@@ -292,9 +292,9 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     fsub.cull.vis_mask64 = visMask64;
     fsub.cull.view_flags = ((dgFlag != 0u) ? 1u : 0u) | (1u << 1) | (1u << 2);
     fsub.cull.max_draws_per_bucket = 0u; // Filled on CPU 3 from `ring.max_draws_per_bucket` (P1-9)
+    // Wave 1 Step 3.3a: all 4 static G-Buffer MDI buckets `{1L, 2LAlb, 2LFull, Cutout1L}` active.
     fsub.cull.bucket_enable_mask =
-        (gbufMode == 1u) ? ((1u << 1u) | (1u << 2u))
-                         : ((1u << 1u) | (1u << 2u) | (1u << 3u) | (1u << 4u));
+        (1u << 1u) | (1u << 2u) | (1u << 3u) | (1u << 4u);
 
     float gparamSpecScale = 1.0f;
     gx_csm::ReadGparamCb9(gparamSpecScale, fsub.gparam_lm);

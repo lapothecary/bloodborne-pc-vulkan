@@ -430,7 +430,8 @@ constexpr uint64_t kVmaGlobalLightEnvUniqueCount   = 0x056c3d44ULL; // uint32_t 
 constexpr uint32_t kLightEnvEntryStride            = 0x30u;         // 48 B per worker/unique entry
 constexpr uint32_t kLightEnvMaxUnique              = 224u;          // 0xe0 hard hardware/CB cap
 
-constexpr uint8_t kEntityGbufFlagPureStep32    = 1u << 4; // Entity is 100% covered by Step 3.2 {1L,2LAlb} (CPU 1 early-skip)
+constexpr uint8_t kEntityGbufFlagPureStep32    = 1u << 4; // Entity is 100% covered by active G-Buffer MDI buckets {1L,2LAlb,2LFull,Cutout1L} (CPU 1 early-skip)
+constexpr uint8_t kEntityGbufFlagPureAll       = kEntityGbufFlagPureStep32;
 constexpr uint8_t kEntityGbufFlagInRtGbufTable = 1u << 5; // Entity is registered in Render-Thread g_rt_gbuf_skip_table
 
 constexpr uint8_t kLsetSrcDirect = 0u; // Direct per-frame hit from workerTbl[wid][hi]+0x04
@@ -1413,13 +1414,18 @@ static inline bool U16ContainsAscii(const char16_t* s, size_t len, const char* n
 }
 
 // Classifies a FLVER2 `.spx` shader stem into a Tier 2 Static G-Buffer MDI PSO bucket:
-//   - `1` (`Opaque1Layer`): strictly `ColDifSpcBump` + `DOL` (matches `ps_bb10e440_gbuf`)
-//   - `2` (`Opaque2LayerAlb`): strictly `ColDifSpcBump` + `DirtMask` + `DOL` + valid UV1 (`ps_8aba0ecd_gbuf`)
-//   - `3` (`Opaque2LayerFull`): `ColDifSpcBump` + `Mul` + `DOL` (deferred to Step 3.3)
-//   - `4` (`AlphaCutout1L`): `ColDifSpcBump` + `DOL` + cutout flag (deferred to Step 3.3)
-// Strictly rejects `Ibl` (`ps_e21e283a`), `Detail`, `GI`, `Env`, and non-`DOL` materials (`fb=1`).
+//   - `1` (`Opaque1Layer`): strictly `ColDifSpcBump` + `DOL` + !cutout (`ps_bb10e440_gbuf`)
+//   - `2` (`Opaque2LayerAlb`): strictly `ColDifSpcBump` + `DirtMask` + `DOL` + !cutout + valid UV1 (`ps_8aba0ecd_gbuf`)
+//   - `3` (`Opaque2LayerFull`): strictly `ColDifSpcBump` + `MulMask` + `DOL` + !cutout + valid UV0/UV1/Tan1 (`ps_dbb222eb` / `vs_c829ee58`)
+//   - `4` (`AlphaCutout1L`): strictly `ColDifSpcBump` + `DOL` + cutout (`ps_1c3953c6_gbuf`)
+// Non-Mask `ColDifSpcBumpMulDOL` (stride=40, uv1Fmt=38, vertex-alpha blend without blend mask)
+// and `Ibl`, `Detail`, `GI`, `Env`, `FRPG_`, or non-`DOL` materials fall back cleanly (`fb=1`).
+// Cutout on 2-layer `DirtMask`/`MulMask` falls back (`fb=2`, AlphaOrTranslucent) because 2L PSOs
+// enable `early_fragment_tests` without discard.
 static inline void ClassifyFlverSpxGbufBucket(const char16_t* spx, size_t slen,
-                                              bool attrsValidFor2LAlb, uint16_t uv1Offset,
+                                              bool attrsValidFor2LAlb,
+                                              bool attrsValidFor2LFull,
+                                              uint16_t uv1Offset,
                                               bool isCutout, uint8_t& outBucket,
                                               uint8_t& outFbReason,
                                               uint8_t& outFlagsExtra) noexcept {
@@ -1455,6 +1461,8 @@ static inline void ClassifyFlverSpxGbufBucket(const char16_t* spx, size_t slen,
     if (U16ContainsAscii(spx, slen, "DirtMask")) {
         if (!hasDol) {
             outFbReason = 1u; // UnsupportedSpx (2LAlb MDI implements DOL contract)
+        } else if (isCutout) {
+            outFbReason = 2u; // AlphaOrTranslucent (2LAlb PSO uses early_fragment_tests)
         } else if (attrsValidFor2LAlb) {
             outFlagsExtra |= 4u; // TwoLayer
             outBucket = 2u;      // GbufPsoBucket::Opaque2LayerAlb
@@ -1463,12 +1471,18 @@ static inline void ClassifyFlverSpxGbufBucket(const char16_t* spx, size_t slen,
             outFbReason = 5u; // MissingAttrs (requires packed s16 UV1)
         }
     } else if (U16ContainsAscii(spx, slen, "Mul")) {
-        if (!hasDol) {
+        if (!hasDol || !U16ContainsAscii(spx, slen, "MulMask")) {
+            // Strictly restrict bucket 3 to `ColDifSpcBumpMulMaskDOL` (`ps_dbb222eb` / `vs_c829ee58`);
+            // non-Mask `ColDifSpcBumpMulDOL` uses stride=40 / uv1Fmt=38 with no blend mask texture.
             outFbReason = 1u; // UnsupportedSpx
-        } else {
+        } else if (isCutout) {
+            outFbReason = 2u; // AlphaOrTranslucent (2LFull PSO uses early_fragment_tests)
+        } else if (attrsValidFor2LFull) {
             outFlagsExtra |= 4u; // TwoLayer
             outBucket = 3u;      // GbufPsoBucket::Opaque2LayerFull
             outFbReason = 0u;
+        } else {
+            outFbReason = 5u; // MissingAttrs (requires fmt=14 UV0/UV1 + fmt=30 Tan1)
         }
     } else if (!hasDol) {
         outFbReason = 1u; // UnsupportedSpx (1L/Cutout1L MDI implements DOL contract)
@@ -1478,12 +1492,28 @@ static inline void ClassifyFlverSpxGbufBucket(const char16_t* spx, size_t slen,
     }
 }
 
+// Decouples Tier 2 G-Buffer CPU 1 early-skip purity (`gbufPureAll`) from Tier 1 ShadowMDI purity
+// (`cls == 1`): static `<Map` entities composed 100% of `{1L, 2LAlb, 2LFull, Cutout1L}` submeshes
+// (e.g., foliage/grate walls with `Cutout1L` that stay `Mixed`/`Fallback` for ShadowMDI) still get
+// full CPU 1 early-skip in pass `0x3e` whenever `gbufFallbackSubCount == 0`.
+[[nodiscard]] static inline bool ComputeEntityGbufPureAll(
+    bool hasPlaceholderTex, bool isObj, uint32_t dispModelCnt,
+    uint32_t gbufFallbackSubCount, uint64_t gbufMaskLo, uint64_t gbufMaskHi,
+    uint8_t gbufBucketMask) noexcept {
+    (void)dispModelCnt;
+    return !hasPlaceholderTex && !isObj &&
+           (gbufFallbackSubCount == 0u) &&
+           ((gbufMaskLo | gbufMaskHi) != 0ULL) &&
+           ((gbufBucketMask & static_cast<uint8_t>(~0x1Eu)) == 0u);
+}
+
 static constexpr uint64_t kModelTexVaHashSeed = 0xcbf29ce484222325ULL;
 
 static inline uint64_t MixGbufTexVaHashStep(uint64_t h, uint32_t subIdx, uint64_t diff0Va,
                                             uint64_t norm0Va, uint64_t diff1Va = 0ULL,
                                             uint64_t spec0Va = 0ULL, uint64_t shin0Va = 0ULL,
-                                            uint64_t maskVa = 0ULL) noexcept {
+                                            uint64_t maskVa = 0ULL, uint64_t norm1Va = 0ULL,
+                                            uint64_t spec1Va = 0ULL, uint64_t shin1Va = 0ULL) noexcept {
     auto mix = [](uint64_t v) noexcept -> uint64_t {
         v ^= v >> 30u;
         v *= 0xbf58476d1ce4e5b9ULL;
@@ -1500,6 +1530,11 @@ static inline uint64_t MixGbufTexVaHashStep(uint64_t h, uint32_t subIdx, uint64_
         h = (h * 0x100000001b3ULL) ^ mix(spec0Va);
         h = (h * 0x100000001b3ULL) ^ mix(shin0Va);
         h = (h * 0x100000001b3ULL) ^ mix(maskVa);
+    }
+    if (norm1Va != 0ULL || spec1Va != 0ULL || shin1Va != 0ULL) {
+        h = (h * 0x100000001b3ULL) ^ mix(norm1Va);
+        h = (h * 0x100000001b3ULL) ^ mix(spec1Va);
+        h = (h * 0x100000001b3ULL) ^ mix(shin1Va);
     }
     return (h != 0ULL) ? h : 1ULL;
 }

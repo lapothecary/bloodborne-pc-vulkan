@@ -2964,15 +2964,16 @@ uint32_t sub_21cfb30(
         //   1. rtViewIdx == 0 && rtPassId == 0x3e (Primary main camera G-Buffer ONLY).
         //   2. passMode == 0x0f (r8d == 5 = main deferred G-Buffer; excludes Shadows, Z-Prepass,
         //      Forward, Reflections, Cubemaps, Velocity, Decals).
-        //   3. (ctxMask40 & 1) != 0 (opaque layer bit 0 ONLY: 0x01 or 0x05; excludes alpha-only 0x04 & 0x08).
+        //   3. (ctxMask40 & 5) != 0 (0x01 Opaque + 0x04 Alpha-Cutout in subPass 4; strictly
+        //      excludes 0x02 alpha-blend and 0x08/0x40 special layers).
         //   4. g_rt_gbuf_mdi_skip_armed != 0 (strictly when BB_GPU_GBUF_MDI=1 & !ForceLegacy & !Motion/Proxy).
-        //   5. LookupRtGbufSkipLockFree covers strictly Step 3.2 buckets {Opaque1Layer, Opaque2LayerAlb}.
+        //   5. LookupRtGbufSkipLockFree covers all 4 active Step 3.3a buckets {1L, 2LAlb, 2LFull, Cutout1L}.
         const bool diagOn =
             (__atomic_load_n(&gx_csm::g_rt_gbuf_mdi_diag_enabled, __ATOMIC_RELAXED) != 0u);
         if (!diagOn) [[likely]] {
             // Fast path (normal gameplay): skip pointer-chasing & all 8 atomic diagnostic
-            // counters for non-G-Buffer / non-opaque draws (~118 fewer LOCK XADD/frame).
-            if (passMode == 0x0fu && (ctxMask40 & 1u) != 0u) {
+            // counters for non-G-Buffer / non-opaque-or-cutout draws (~118 fewer LOCK XADD/frame).
+            if (passMode == 0x0fu && (ctxMask40 & 5u) != 0u) {
                 const auto* p08 = *reinterpret_cast<const uint8_t* const*>(ctx + 0x08);
                 const auto* pf8 = *reinterpret_cast<const uint8_t* const*>(ctx + 0xf8);
                 if (p08 != nullptr && pf8 == p08 + 0x2e0u) {
@@ -2999,11 +3000,11 @@ uint32_t sub_21cfb30(
                 const uint32_t rtPassId  = *reinterpret_cast<const uint32_t*>(pRenderCtx + 0x114u);
                 if (rtViewIdx == 0u && rtPassId == 0x3eu) {
                     if (passMode != 0x0fu) {
-                        if ((ctxMask40 & 1u) != 0u) {
+                        if ((ctxMask40 & 5u) != 0u) {
                             __atomic_fetch_add(&gx_csm::g_rt_gbuf_skip_diag[5], 1ULL,
                                                __ATOMIC_RELAXED);
                         }
-                    } else if ((ctxMask40 & 1u) == 0u) {
+                    } else if ((ctxMask40 & 5u) == 0u) {
                         __atomic_fetch_add(&gx_csm::g_rt_gbuf_skip_diag[6], 1ULL, __ATOMIC_RELAXED);
                     } else {
                         uint32_t diagReason = 1u;
@@ -3018,7 +3019,7 @@ uint32_t sub_21cfb30(
                         }
                     }
                 }
-            } else if (passMode == 0x0fu && (ctxMask40 & 1u) != 0u) {
+            } else if (passMode == 0x0fu && (ctxMask40 & 5u) != 0u) {
                 __atomic_fetch_add(&gx_csm::g_rt_gbuf_skip_diag[7], 1ULL, __ATOMIC_RELAXED);
             }
         }

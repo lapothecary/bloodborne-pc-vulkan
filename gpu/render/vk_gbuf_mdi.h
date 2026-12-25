@@ -7,12 +7,13 @@
 //   - Set 1: Empty layout reserved for Character Motion Vectors 16 B UBO (never repurposed).
 //   - Set 2: BindlessRegistry (`texture2D[]`, `sampler[]`, `GpuMaterialEntry[]`).
 //
-// Step 3.2 (Phase B — Active 1L + 2LAlb + Near Early-Z < 16 m):
-//   - Runs `gbuf_cull.comp` into the 8-slot ring + zero-stall readback of all 17 buckets.
+// Wave 1 Step 3.3a (Phase B — Active 1L + 2LAlb + 2LFull + Cutout1L + Near Early-Z < 16 m):
+//   - Runs `gbuf_cull.comp` into the 8-slot ring + zero-stall readback of all 17 buckets
+//     (skipped cleanly with 0 idle GPU work in Active mode when ForceLegacy / MotionMRT / Proxy).
 //   - When `BB_GPU_GBUF_MDI == 1` (and not Force-Legacy A/B, not 7-MRT MotionVectors `0xBF`, not
-//     `SceneTargets` proxy): renders buckets `{16 (Near < 16m), 0, 1, 2, 3}` (u16 MegaIB) and
-//     `{8, 9, 10, 11}` (u32 MegaIB) directly into the live 6-MRT G-Buffer + D32S8 Depth/Stencil
-//     via up to 9 `vkCmdDrawIndexedIndirectCount` calls using 4 lazy Graphics PSOs.
+//     `SceneTargets` proxy): renders all 17 buckets (`16` Near `< 16 m`, `0..7` u16, `8..15` u32)
+//     in strict Early-Z order (`1L` -> `2LAlb` -> `2LFull` -> `Cutout1L` LAST) directly into the
+//     live 6-MRT G-Buffer + D32S8 Depth/Stencil via 8 lazy Graphics PSOs.
 //   - Strictly `0 B` VRAM and `0.000 ms` CPU when `BB_GPU_GBUF_MDI=0` (default).
 #pragma once
 
@@ -176,6 +177,10 @@ private:
     vk::UniquePipeline gfx_pipe_1l_none_;
     vk::UniquePipeline gfx_pipe_2l_alb_back_;
     vk::UniquePipeline gfx_pipe_2l_alb_none_;
+    vk::UniquePipeline gfx_pipe_2l_full_back_;
+    vk::UniquePipeline gfx_pipe_2l_full_none_;
+    vk::UniquePipeline gfx_pipe_cutout_1l_back_;
+    vk::UniquePipeline gfx_pipe_cutout_1l_none_;
 
     GbufMdiPassStats stats_{};
     u64 last_log_ns_{0};

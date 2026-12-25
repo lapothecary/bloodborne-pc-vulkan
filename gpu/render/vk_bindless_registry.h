@@ -58,12 +58,18 @@ struct BindlessMaterialCbAuditSample {
     u32 mats_same_diff_norm = 0;
     GpuMaterialEntry sample_1l{};
     GpuMaterialEntry sample_2l_alb{};
+    GpuMaterialEntry sample_2l_full{};
+    GpuMaterialEntry sample_cutout{};
     BindlessMaterialKey sample_1l_key{};
     BindlessMaterialKey sample_2l_alb_key{};
+    BindlessMaterialKey sample_2l_full_key{};
+    BindlessMaterialKey sample_cutout_key{};
     BindlessTexSlotMeta sample_1l_slot0_meta{};
     BindlessTexSlotMeta sample_2l_slot0_meta{};
     bool has_sample_1l = false;
     bool has_sample_2l_alb = false;
+    bool has_sample_2l_full = false;
+    bool has_sample_cutout = false;
 };
 
 struct BindlessMaterialInspectInfo {
