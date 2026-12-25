@@ -167,6 +167,36 @@ bool VkGbufMdiPass::EnsurePipelines() {
         gfx_set0_dsl_ = std::move(dsl0);
         gfx_set1_empty_dsl_ = std::move(dsl1);
 
+        // Allocate one persistent empty Set 1 descriptor set (0 bindings, 0 bytes) so Set 0 ->
+        // Set 1 -> Set 2 bind strictly in ascending order per Vulkan Spec §14.2.2 (zero disturb).
+        // Minimal 1-descriptor pool size satisfies VUID-VkDescriptorPoolCreateInfo-poolSizeCount-arraylength.
+        const vk::DescriptorPoolSize empty_pool_size{
+            .type = vk::DescriptorType::eUniformBuffer,
+            .descriptorCount = 1u,
+        };
+        auto [rpool, empty_pool] = dev.createDescriptorPoolUnique(vk::DescriptorPoolCreateInfo{
+            .maxSets = 1u,
+            .poolSizeCount = 1u,
+            .pPoolSizes = &empty_pool_size,
+        });
+        if (rpool != vk::Result::eSuccess) {
+            return false;
+        }
+        gfx_set1_empty_pool_ = std::move(empty_pool);
+        const vk::DescriptorSetLayout set1_dsl = *gfx_set1_empty_dsl_;
+        const vk::DescriptorSetAllocateInfo set1_alloc_info{
+            .descriptorPool = *gfx_set1_empty_pool_,
+            .descriptorSetCount = 1u,
+            .pSetLayouts = &set1_dsl,
+        };
+        vk::DescriptorSet set1_handle{};
+        const vk::Result ralloc = dev.allocateDescriptorSets(&set1_alloc_info, &set1_handle);
+        if (ralloc != vk::Result::eSuccess || !set1_handle) {
+            return false;
+        }
+        gfx_set1_empty_set_ = set1_handle;
+        Vulkan::SetObjectName(dev, gfx_set1_empty_set_, "GbufMdiEmptySet1_ReservedCharMV");
+
         const std::array<vk::DescriptorSetLayout, 3> set_layouts = {
             *gfx_set0_dsl_,
             *gfx_set1_empty_dsl_,
@@ -565,11 +595,13 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
     });
 
     // Phase B: Active 6-MRT G-Buffer MDI Rendering (`Opaque1Layer` + `Opaque2LayerAlb` + Near < 16 m).
-    if (can_render_active && entity_cold_buf && ring.frame_ubo_buf && bindless.DescriptorSet()) {
+    if (can_render_active && entity_cold_buf && ring.frame_ubo_buf && bindless.DescriptorSet() &&
+        gfx_set1_empty_set_) {
         const vk::Buffer mega_u16 = registry.IndexMegaBufferU16();
         const vk::Buffer mega_u32 = registry.IndexMegaBufferU32();
         const bool has_u32 = registry.HasU32Meshes() && static_cast<bool>(mega_u32);
         const vk::PipelineLayout gfx_layout = *gfx_pipe_layout_;
+        const vk::DescriptorSet gfx_set1_empty_set = gfx_set1_empty_set_;
         const vk::DescriptorSet bindless_set2 = bindless.DescriptorSet();
         const vk::Pipeline p_1l_back = *gfx_pipe_1l_back_;
         const vk::Pipeline p_1l_none = *gfx_pipe_1l_none_;
@@ -600,10 +632,9 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             cmdbuf.setStencilWriteMask(vk::StencilFaceFlagBits::eFrontAndBack, s_wmask);
             cmdbuf.setStencilReference(vk::StencilFaceFlagBits::eFrontAndBack, s_ref);
 
-            // Bind Set 2 (BindlessRegistry); Set 1 stays untouched (reserved for Character MV).
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, gfx_layout,
-                                      kBindlessDescriptorSetIndex, 1u, &bindless_set2, 0u, nullptr);
-
+            // Strictly bind descriptors in ascending set order 0 -> 1 -> 2 per Vulkan Spec §14.2.2:
+            // pushing Set 0 with a new incompatible `gfx_layout` disturbs higher sets, so Set 0
+            // MUST be pushed BEFORE binding Set 1 (reserved empty CharMV) + Set 2 (Bindless).
             const std::array<vk::DescriptorBufferInfo, 6> gfx_bufs{{
                 {mesh_hot_buf, 0u, VK_WHOLE_SIZE},
                 {mesh_cold_buf, 0u, VK_WHOLE_SIZE},
@@ -624,6 +655,8 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             }
             cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, gfx_layout, 0u,
                                         gfx_writes);
+            const std::array<vk::DescriptorSet, 2> sets12 = {gfx_set1_empty_set, bindless_set2};
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, gfx_layout, 1u, sets12, {});
 
             const GbufDrawPushConstants dpc{0u, 0u, 0u, 0u};
             cmdbuf.pushConstants(
@@ -703,9 +736,11 @@ void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
         "mat_id_nz=%u) sample{lmuv=(%.3f,%.3f,%.3f,%.3f) tint=(%.2f,%.2f,%.2f) amb_w=%.2f "
         "alpha=%.2f mat_id=%u dol=(%u,%u)} | "
         "materials(tot=%u [1L=%u 2LAlb=%u 2LFull=%u Cut=%u] dol1=%u dol2=%u cb_nz=%u msk_nz=%u zero_diff=%u) "
-        "sample_1L(ok=%u){diff=(%.2f,%.2f,%.2f,ap=%.1f) spec=(%.2f,%.2f,%.2f,gloss=%.4f) "
-        "uv01=(%.2f,%.2f,%.2f,%.2f) uv23=(%.2f,%.2f,%.2f,%.2f) extra=(ss=%.2f msk=%.2f/%.2f dth=%.2f) aref=%.2f} "
-        "sample_2LAlb(ok=%u){diff=(%.2f,%.2f,%.2f,ap=%.1f) spec=(%.2f,%.2f,%.2f,gloss=%.4f) "
+        "sample_1L(ok=%u){tex=(%u,%u,%u,%u) smp=(%u,%u,%u,%u) diff=(%.2f,%.2f,%.2f,ap=%.1f) "
+        "spec=(%.2f,%.2f,%.2f,gloss=%.4f) uv01=(%.2f,%.2f,%.2f,%.2f) uv23=(%.2f,%.2f,%.2f,%.2f) "
+        "extra=(ss=%.2f msk=%.2f/%.2f dth=%.2f) aref=%.2f} "
+        "sample_2LAlb(ok=%u){tex=(%u,%u,%u,%u) l2=(%u,%u) smp=(%u,%u,%u,%u) "
+        "diff=(%.2f,%.2f,%.2f,ap=%.1f) spec=(%.2f,%.2f,%.2f,gloss=%.4f) "
         "uv01=(%.2f,%.2f,%.2f,%.2f) uv23=(%.2f,%.2f,%.2f,%.2f) extra=(ss=%.2f msk=%.2f/%.2f dth=%.2f) aref=%.2f}\n",
         frame.pass_id, frame.view_idx, frame.cull.eye_xyz_near_sq[0],
         frame.cull.eye_xyz_near_sq[1], frame.cull.eye_xyz_near_sq[2], frame.screen_size[0],
@@ -728,6 +763,10 @@ void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
         mc.mats_with_dol1, mc.mats_with_dol2, mc.mats_with_nontrivial_cb, mc.mats_with_mask_scale_nz,
         mc.zero_diff_mats,
         mc.has_sample_1l ? 1u : 0u,
+        static_cast<unsigned>(s1.tex_slots[0]), static_cast<unsigned>(s1.tex_slots[1]),
+        static_cast<unsigned>(s1.tex_slots[2]), static_cast<unsigned>(s1.tex_slots[3]),
+        static_cast<unsigned>(s1.sampler_slots[0]), static_cast<unsigned>(s1.sampler_slots[1]),
+        static_cast<unsigned>(s1.sampler_slots[2]), static_cast<unsigned>(s1.sampler_slots[3]),
         s1.albedo_scale[0], s1.albedo_scale[1], s1.albedo_scale[2], s1.albedo_scale[3],
         s1.spec_rough_params[0], s1.spec_rough_params[1], s1.spec_rough_params[2],
         s1.spec_rough_params[3], s1.uv_scale01[0], s1.uv_scale01[1], s1.uv_scale01[2],
@@ -735,6 +774,11 @@ void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
         s1.extra_params[0], s1.extra_params[1], s1.extra_params[2], s1.extra_params[3],
         s1.alpha_cutoff,
         mc.has_sample_2l_alb ? 1u : 0u,
+        static_cast<unsigned>(s2.tex_slots[0]), static_cast<unsigned>(s2.tex_slots[1]),
+        static_cast<unsigned>(s2.tex_slots[2]), static_cast<unsigned>(s2.tex_slots[3]),
+        static_cast<unsigned>(s2.tex_slots[4]), static_cast<unsigned>(s2.tex_slots[8]),
+        static_cast<unsigned>(s2.sampler_slots[0]), static_cast<unsigned>(s2.sampler_slots[1]),
+        static_cast<unsigned>(s2.sampler_slots[2]), static_cast<unsigned>(s2.sampler_slots[3]),
         s2.albedo_scale[0], s2.albedo_scale[1], s2.albedo_scale[2], s2.albedo_scale[3],
         s2.spec_rough_params[0], s2.spec_rough_params[1], s2.spec_rough_params[2],
         s2.spec_rough_params[3], s2.uv_scale01[0], s2.uv_scale01[1], s2.uv_scale01[2],

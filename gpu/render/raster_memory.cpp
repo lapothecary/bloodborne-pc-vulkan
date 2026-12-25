@@ -3183,6 +3183,7 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
         bound_graphics_pipeline = nullptr;
         bound_bucket_pipeline.fill(nullptr);
         bound_bucket_epoch.fill(0);
+        scheduler.BumpDescriptorStateEpoch();
         scheduler.GetDynamicState().Invalidate();
         if (native_consumer) {
             native_consumer->InvalidatePassKeepDyn();

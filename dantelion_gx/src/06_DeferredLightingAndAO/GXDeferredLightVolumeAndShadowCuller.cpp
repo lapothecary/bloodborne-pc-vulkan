@@ -986,7 +986,7 @@ static inline bool isEligibleCutoutGbufMaterial(const uint8_t* flverMat,
         u16ContainsAscii(spx, slen, "Bloody") || u16ContainsAscii(spx, slen, "Ghost") ||
         u16ContainsAscii(spx, slen, "Eye") || u16ContainsAscii(spx, slen, "SSS") ||
         u16ContainsAscii(spx, slen, "Skin") || u16ContainsAscii(spx, slen, "TrIbl") ||
-        u16ContainsAscii(spx, slen, "FRPG_");
+        u16ContainsAscii(spx, slen, "Env") || u16ContainsAscii(spx, slen, "FRPG_");
     return !isSpecial && u16ContainsAscii(spx, slen, "ColDifSpcBump") &&
            !u16ContainsAscii(spx, slen, "DirtMask") && !u16ContainsAscii(spx, slen, "Mul");
 }
@@ -1307,7 +1307,7 @@ static inline void classifyFlverGbufMaterial(
                 u16ContainsAscii(spx, slen, "Bloody") || u16ContainsAscii(spx, slen, "Ghost") ||
                 u16ContainsAscii(spx, slen, "Eye") || u16ContainsAscii(spx, slen, "SSS") ||
                 u16ContainsAscii(spx, slen, "Skin") || u16ContainsAscii(spx, slen, "TrIbl") ||
-                u16ContainsAscii(spx, slen, "FRPG_");
+                u16ContainsAscii(spx, slen, "Env") || u16ContainsAscii(spx, slen, "FRPG_");
             if (isSpecial || !u16ContainsAscii(spx, slen, "ColDifSpcBump")) {
                 outFbReason = 1u; // UnsupportedSpx
             } else {

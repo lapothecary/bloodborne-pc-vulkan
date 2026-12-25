@@ -1086,6 +1086,7 @@ bool StaticMeshRegistry::UploadDirtySsboRanges(u64 submit_tick) {
                 .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
                 .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
                                 vk::PipelineStageFlagBits2::eVertexShader |
+                                vk::PipelineStageFlagBits2::eFragmentShader |
                                 vk::PipelineStageFlagBits2::eIndexInput,
                 .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
                                  vk::AccessFlagBits2::eShaderRead |
@@ -1357,6 +1358,7 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
                     .ib_first_idx = sm.ib_first_idx,
                     .index_count = sm.index_count,
                     .vertex_offset = sm.vertex_offset,
+                    .mat_key_hash = sm.mat_key_hash,
                     .vb_stride = sm.vb_stride,
                     .lod_level = sm.lod_level,
                     .bucket_id = bucket_id,

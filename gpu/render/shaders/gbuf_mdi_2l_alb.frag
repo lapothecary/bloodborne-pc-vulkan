@@ -102,6 +102,21 @@ vec2 xform_uv(vec2 s, vec2 uv) {
     return fma(uv, s, (vec2(1.0) - s) * 0.5);
 }
 
+// Constant-index sampler dispatch over the 4 immutable Aniso16x wrap samplers (0=RR, 1=CC, 2=CR,
+// 3=RC): keeps `nonuniformEXT` strictly on `g_bindless_textures` and eliminates the second Ada/SM89
+// waterfall loop on every texture tap.
+vec4 sample_bindless(uint tex_slot, uint samp_idx, vec2 uv) {
+    if (samp_idx == 0u) {
+        return texture(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[0]), uv);
+    } else if (samp_idx == 1u) {
+        return texture(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[1]), uv);
+    } else if (samp_idx == 2u) {
+        return texture(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[2]), uv);
+    } else {
+        return texture(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[3]), uv);
+    }
+}
+
 void main() {
     const GpuMaterialEntry mat = materials[in_mat_ent.x];
     const GpuStaticEntityGbufCold ec = entity_cold[in_mat_ent.y];
@@ -125,10 +140,8 @@ void main() {
     const vec2 uv_lm = in_uv0_lm.zw;
 
     // Stage 1: DirtMask smoothstep blend + Normal map -> TBN -> N (exact parity with ps_8aba0ecd_gbuf.frag:84-99)
-    const mediump float tex0_x = texture(
-        sampler2D(g_bindless_textures[nonuniformEXT(mask_slot)],
-                  g_bindless_samplers[nonuniformEXT(samp_l2)]),
-        xform_uv(mat.uv_scale23.zw, in_uv_mask)).x;
+    const mediump float tex0_x =
+        sample_bindless(mask_slot, samp_l2, xform_uv(mat.uv_scale23.zw, in_uv_mask)).x;
     const mediump float mask_bias = mat.extra_params.y * tex0_x + mat.extra_params.z;
     const mediump float mask_lin = clamp(
         (0.0 < mask_bias) ? (mask_bias * in_color.w + in_color.w)
@@ -136,10 +149,7 @@ void main() {
         0.0, 1.0);
     const mediump float blend_w = (mask_lin * mask_lin) * (3.0 - 2.0 * mask_lin);
 
-    const vec4 tex1 = texture(
-        sampler2D(g_bindless_textures[nonuniformEXT(norm0_slot)],
-                  g_bindless_samplers[nonuniformEXT(samp_base)]),
-        xform_uv(mat.uv_scale23.xy, uv0));
+    const vec4 tex1 = sample_bindless(norm0_slot, samp_base, xform_uv(mat.uv_scale23.xy, uv0));
     const vec3 n_unit = safe_norm(in_normal);
     const vec3 N_vert = gl_FrontFacing ? n_unit : -n_unit;
     const vec3 T_vert = safe_norm(in_tangent.xyz);
@@ -152,15 +162,9 @@ void main() {
 
     // Stage 2: Lightmap direction (`dol2_slot` = PS T# slot 27 = `g_DOLTexture2`, sealed from
     // `GXFlver_ColDifSpcBumpDirtMaskDOL_Gbuf.ppo` `s_load_dwordx16 off=0xd0`) + Gloss (`ps_8aba0ecd_gbuf.frag:102-129`)
-    const vec4 tex2 = (dol2_slot != 2u)
-        ? texture(sampler2D(g_bindless_textures[nonuniformEXT(dol2_slot)],
-                            g_bindless_samplers[nonuniformEXT(samp_lm)]),
-                  uv_lm)
-        : vec4(0.0);
-    const mediump float tex4_x = texture(
-        sampler2D(g_bindless_textures[nonuniformEXT(shin0_slot)],
-                  g_bindless_samplers[nonuniformEXT(samp_base)]),
-        xform_uv(mat.uv_scale01.xy, uv0)).x;
+    const vec4 tex2 = (dol2_slot != 2u) ? sample_bindless(dol2_slot, samp_lm, uv_lm) : vec4(0.0);
+    const mediump float tex4_x =
+        sample_bindless(shin0_slot, samp_base, xform_uv(mat.uv_scale01.xy, uv0)).x;
     const mediump float gloss_scale = mat.spec_rough_params.w;
     const mediump float gloss = tex4_x * gloss_scale;
 
@@ -193,23 +197,14 @@ void main() {
 
     // Stage 3: Lightmap color + AO (`dol1_slot` = PS T# slot 26 = `g_DOLTexture1`, sealed from
     // `GXFlver_ColDifSpcBumpDirtMaskDOL_Gbuf.ppo`) + Specular + 2-Layer Albedo (`ps_8aba0ecd_gbuf.frag:132-156`)
-    const mediump vec4 tex3 = (dol1_slot != 2u)
-        ? texture(sampler2D(g_bindless_textures[nonuniformEXT(dol1_slot)],
-                            g_bindless_samplers[nonuniformEXT(samp_lm)]),
-                  uv_lm)
-        : vec4(0.0, 0.0, 0.0, 1.0);
-    const mediump vec3 tex5_rgb = texture(
-        sampler2D(g_bindless_textures[nonuniformEXT(spec0_slot)],
-                  g_bindless_samplers[nonuniformEXT(samp_base)]),
-        xform_uv(mat.uv_scale01.xy, uv0)).rgb;
-    const mediump vec4 tex6 = texture(
-        sampler2D(g_bindless_textures[nonuniformEXT(diff0_slot)],
-                  g_bindless_samplers[nonuniformEXT(samp_base)]),
-        xform_uv(mat.uv_scale01.xy, uv0));
-    const mediump vec4 tex7 = texture(
-        sampler2D(g_bindless_textures[nonuniformEXT(diff1_slot)],
-                  g_bindless_samplers[nonuniformEXT(samp_l2)]),
-        xform_uv(mat.uv_scale01.zw, uv0));
+    const mediump vec4 tex3 =
+        (dol1_slot != 2u) ? sample_bindless(dol1_slot, samp_lm, uv_lm) : vec4(0.0, 0.0, 0.0, 1.0);
+    const mediump vec3 tex5_rgb =
+        sample_bindless(spec0_slot, samp_base, xform_uv(mat.uv_scale01.xy, uv0)).rgb;
+    const mediump vec4 tex6 =
+        sample_bindless(diff0_slot, samp_base, xform_uv(mat.uv_scale01.xy, uv0));
+    const mediump vec4 tex7 =
+        sample_bindless(diff1_slot, samp_l2, xform_uv(mat.uv_scale01.zw, uv0));
 
     const bool mono_spec = (tex5_rgb.z == 0.0) && (tex5_rgb.y == 0.0);
     const mediump vec3 spec = mono_spec ? vec3(tex5_rgb.x) : tex5_rgb;

@@ -317,6 +317,7 @@ private:
         u32 ib_first_idx{0};
         u32 index_count{0};
         s32 vertex_offset{0};
+        u32 mat_key_hash{0};
         u16 vb_stride{0};
         u8 lod_level{0};
         u8 bucket_id{0};
@@ -332,7 +333,8 @@ private:
             h ^= (static_cast<u64>(k.ib_first_idx) << 32u) | k.index_count;
             h ^= (static_cast<u64>(static_cast<u32>(k.vertex_offset)) << 16u) ^
                  (static_cast<u64>(k.vb_stride) << 8u) ^ (static_cast<u64>(k.lod_level) << 2u) ^
-                 k.bucket_id ^ (static_cast<u64>(k.gbuf_key_tag) << 24u);
+                 k.bucket_id ^ (static_cast<u64>(k.gbuf_key_tag) << 24u) ^
+                 (static_cast<u64>(k.mat_key_hash) * 0x94d049bb133111ebULL);
             h ^= h >> 30u;
             h *= 0xbf58476d1ce4e5b9ULL;
             h ^= h >> 27u;

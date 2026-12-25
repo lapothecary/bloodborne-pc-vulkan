@@ -134,8 +134,11 @@ private:
 
     // Graphics Pipeline Layout Contract (strictly preserved across Tier 2 and Stage 2 RT):
     //   Set 0 = GbufMdi push descriptors, Set 1 = Empty (Character Motion Vectors), Set 2 = Bindless.
+    // Declaration order guarantees pipelines -> layout -> empty pool -> DSLs destruction sequence.
     vk::UniqueDescriptorSetLayout gfx_set0_dsl_;
     vk::UniqueDescriptorSetLayout gfx_set1_empty_dsl_;
+    vk::UniqueDescriptorPool gfx_set1_empty_pool_;
+    vk::DescriptorSet gfx_set1_empty_set_{};
     vk::UniquePipelineLayout gfx_pipe_layout_;
 
     // Lazy Phase B Graphics PSOs (allocated ONLY when BB_GPU_GBUF_MDI == 1; 0 B in Off / Audit).

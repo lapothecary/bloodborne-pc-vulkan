@@ -102,6 +102,21 @@ vec2 xform_uv(vec2 s, vec2 uv) {
     return fma(uv, s, (vec2(1.0) - s) * 0.5);
 }
 
+// Constant-index sampler dispatch over the 4 immutable Aniso16x wrap samplers (0=RR, 1=CC, 2=CR,
+// 3=RC): keeps `nonuniformEXT` strictly on `g_bindless_textures` and eliminates the second Ada/SM89
+// waterfall loop on every texture tap.
+vec4 sample_bindless(uint tex_slot, uint samp_idx, vec2 uv) {
+    if (samp_idx == 0u) {
+        return texture(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[0]), uv);
+    } else if (samp_idx == 1u) {
+        return texture(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[1]), uv);
+    } else if (samp_idx == 2u) {
+        return texture(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[2]), uv);
+    } else {
+        return texture(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[3]), uv);
+    }
+}
+
 void main() {
     const GpuMaterialEntry mat = materials[in_mat_ent.x];
     const GpuStaticEntityGbufCold ec = entity_cold[in_mat_ent.y];
@@ -122,10 +137,7 @@ void main() {
     const vec2 uv_lm = in_uv0_lm.zw;
 
     // Stage 1: Normal map -> TBN -> N (exact parity with ps_bb10e440_gbuf.frag:80-89)
-    const vec4 tex0 = texture(
-        sampler2D(g_bindless_textures[nonuniformEXT(norm0_slot)],
-                  g_bindless_samplers[nonuniformEXT(samp_base)]),
-        xform_uv(mat.uv_scale23.xy, uv0));
+    const vec4 tex0 = sample_bindless(norm0_slot, samp_base, xform_uv(mat.uv_scale23.xy, uv0));
     const vec3 n_unit = safe_norm(in_normal);
     const vec3 N_vert = gl_FrontFacing ? n_unit : -n_unit;
     const vec3 T_vert = safe_norm(in_tangent.xyz);
@@ -138,15 +150,8 @@ void main() {
 
     // Stage 2: Lightmap direction (`dol2_slot` = PS T# slot 27 = `g_DOLTexture2`, sealed from
     // `GXFlver_ColDifSpcBumpDOL_Gbuf.ppo` `s_load_dwordx16 off=0xd0`) + Gloss (`ps_bb10e440_gbuf.frag:92-119`)
-    const vec4 tex1 = (dol2_slot != 2u)
-        ? texture(sampler2D(g_bindless_textures[nonuniformEXT(dol2_slot)],
-                            g_bindless_samplers[nonuniformEXT(samp_lm)]),
-                  uv_lm)
-        : vec4(0.0);
-    const mediump float tex3_x = texture(
-        sampler2D(g_bindless_textures[nonuniformEXT(shin0_slot)],
-                  g_bindless_samplers[nonuniformEXT(samp_base)]),
-        xform_uv(mat.uv_scale01.xy, uv0)).x;
+    const vec4 tex1 = (dol2_slot != 2u) ? sample_bindless(dol2_slot, samp_lm, uv_lm) : vec4(0.0);
+    const mediump float tex3_x = sample_bindless(shin0_slot, samp_base, xform_uv(mat.uv_scale01.xy, uv0)).x;
     const mediump float gloss_scale = mat.spec_rough_params.w;
     const mediump float gloss = tex3_x * gloss_scale;
 
@@ -179,19 +184,12 @@ void main() {
 
     // Stage 3: Lightmap color + AO (`dol1_slot` = PS T# slot 26 = `g_DOLTexture1`, sealed from
     // `GXFlver_ColDifSpcBumpDOL_Gbuf.ppo`) + Specular + Albedo -> 6-MRT export (`ps_bb10e440_gbuf.frag:122-144`)
-    const mediump vec4 tex2 = (dol1_slot != 2u)
-        ? texture(sampler2D(g_bindless_textures[nonuniformEXT(dol1_slot)],
-                            g_bindless_samplers[nonuniformEXT(samp_lm)]),
-                  uv_lm)
-        : vec4(0.0, 0.0, 0.0, 1.0);
-    const mediump vec3 tex4_rgb = texture(
-        sampler2D(g_bindless_textures[nonuniformEXT(spec0_slot)],
-                  g_bindless_samplers[nonuniformEXT(samp_base)]),
-        xform_uv(mat.uv_scale01.xy, uv0)).rgb;
-    const mediump vec4 tex5 = texture(
-        sampler2D(g_bindless_textures[nonuniformEXT(diff0_slot)],
-                  g_bindless_samplers[nonuniformEXT(samp_base)]),
-        xform_uv(mat.uv_scale01.xy, uv0));
+    const mediump vec4 tex2 =
+        (dol1_slot != 2u) ? sample_bindless(dol1_slot, samp_lm, uv_lm) : vec4(0.0, 0.0, 0.0, 1.0);
+    const mediump vec3 tex4_rgb =
+        sample_bindless(spec0_slot, samp_base, xform_uv(mat.uv_scale01.xy, uv0)).rgb;
+    const mediump vec4 tex5 =
+        sample_bindless(diff0_slot, samp_base, xform_uv(mat.uv_scale01.xy, uv0));
 
     const bool mono_spec = (tex4_rgb.z == 0.0) && (tex4_rgb.y == 0.0);
     const mediump vec3 spec = mono_spec ? vec3(tex4_rgb.x) : tex4_rgb;
