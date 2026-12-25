@@ -355,6 +355,8 @@ constexpr size_t kMatTexEntrySemNameOffset      = 0x20u;  // const char16_t* sem
 constexpr uint64_t kVmaVtblCgShaderResourceView = 0x0535f460ULL; // Sealed from 0x2166ad8 GXDevice::CreateShaderResourceView (0x21669a0, bindFlags&0x08)
 constexpr uint64_t kVmaVtblCgUnorderedAccessView = 0x0535f480ULL; // Sealed from 0x2166c99 GXDevice::CreateUnorderedAccessView (0x2166b60, bindFlags&0x80)
 constexpr size_t kCgSrvTSharpOffset             = 0x10u;  // 8-dword GCN T# inside CGShaderResourceView (0x2166afb / CGShaderResourceBinderGnm:1635)
+constexpr uint64_t kVmaPtrGxDeviceSingleton     = 0x055406c8ULL; // GXDevice* singleton (eboot 0x2256547 / GXDeviceSingletonAndCameraFrustum.cpp)
+constexpr size_t kGxDeviceDefaultTexObjOffset   = 0x248u; // Global default placeholder slotObj (vtbl 0x535fe40 -> 1x1 white pTex0)
 constexpr size_t kFlverMatSpxStrDataOffset      = 0x58u;  // inline char16_t[8] or const char16_t* if cap >= 8
 constexpr size_t kFlverMatSpxStrLenOffset       = 0x68u;  // uint64_t
 constexpr size_t kFlverMatSpxStrCapOffset       = 0x70u;  // uint64_t
@@ -652,6 +654,10 @@ __attribute__((visibility("hidden"))) extern uint64_t g_rt_gbuf_submeshes_skippe
 // Diagnostic breakdown for `sub_21cfb30` Tier 2 G-Buffer RT skip (passId == 0x3e, viewIdx == 0):
 //   [0]=hit, [1]=miss, [2]=poison, [3]=notReady, [4]=stale, [5]=badPassMode, [6]=badMask, [7]=badPtr
 __attribute__((visibility("hidden"))) extern uint64_t g_rt_gbuf_skip_diag[8];
+// TPF placeholder-texture tracking & re-sync counters for Tier 2 G-Buffer MDI:
+__attribute__((visibility("hidden"))) extern uint64_t g_gbuf_placeholder_ents_active;
+__attribute__((visibility("hidden"))) extern uint64_t g_gbuf_placeholder_ents_total;
+__attribute__((visibility("hidden"))) extern uint64_t g_gbuf_placeholder_resynced;
 
 inline bool LookupRtSkipTableLockFree(const GxRtMixedSkipEntry* table,
                                       const void* modelRes,

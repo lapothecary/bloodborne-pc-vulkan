@@ -43,6 +43,17 @@ class Instance;
 class Runtime;
 class Scheduler;
 
+struct BindlessTexSlotMeta {
+    u64 guest_addr = 0;
+    u32 width = 0;
+    u32 height = 0;
+    u32 vk_format = 0;
+    u8 is_srgb = 0;
+    u8 is_gpu_rt = 0;
+    u8 lookup_eligible = 0;
+    u8 live = 0;
+};
+
 struct BindlessMaterialCbAuditSample {
     u32 total_materials = 0;
     u32 mats_1l = 0;
@@ -54,8 +65,13 @@ struct BindlessMaterialCbAuditSample {
     u32 mats_with_nontrivial_cb = 0;
     u32 mats_with_mask_scale_nz = 0;
     u32 zero_diff_mats = 0;
+    u32 mats_same_diff_norm = 0;
     GpuMaterialEntry sample_1l{};
     GpuMaterialEntry sample_2l_alb{};
+    BindlessMaterialKey sample_1l_key{};
+    BindlessMaterialKey sample_2l_alb_key{};
+    BindlessTexSlotMeta sample_1l_slot0_meta{};
+    BindlessTexSlotMeta sample_2l_slot0_meta{};
     bool has_sample_1l = false;
     bool has_sample_2l_alb = false;
 };
@@ -101,7 +117,10 @@ public:
     /// `GpuMaterialEntry::tex_slots[]` referencing that texture.
     [[nodiscard]] static u32 RegisterSampledImageViewGlobal(vk::ImageView view, VAddr guest_addr,
                                                             bool is_srgb, bool lookup_eligible,
-                                                            u8 lookup_priority) noexcept;
+                                                            u8 lookup_priority,
+                                                            u32 width = 0u, u32 height = 0u,
+                                                            u32 vk_format = 0u,
+                                                            bool is_gpu_rt = false) noexcept;
 
     /// Immediately overwrites `slot` with fallback slot 0, repatches any affected materials to
     /// remaining live views (or fallback), and quarantines `slot` until `gpu_timeline` completes.
@@ -190,7 +209,8 @@ private:
                                          u32 active_slot) noexcept;
 
     u32 RegisterSampledImageView(vk::ImageView view, VAddr guest_addr, bool is_srgb,
-                                 bool lookup_eligible, u8 lookup_priority) noexcept;
+                                 bool lookup_eligible, u8 lookup_priority, u32 width, u32 height,
+                                 u32 vk_format, bool is_gpu_rt) noexcept;
     void UnregisterSampledImageView(u32 slot, VAddr guest_addr, bool is_srgb) noexcept;
     u32 RegisterSampler(u64 sampler_key, vk::Sampler sampler) noexcept;
     void UnregisterSampler(u64 sampler_key, vk::Sampler sampler) noexcept;
@@ -232,6 +252,7 @@ private:
     BindlessSamplerTable sampler_table_;
     BindlessMaterialTable material_table_;
     BindlessTextureLookupIndex tex_lookup_;
+    std::vector<BindlessTexSlotMeta> tex_slot_meta_;
     BindlessGbufAuditStats gbuf_audit_;
 
     // Reverse subscription map: `(guest_addr, is_srgb) -> list of (mat_id, tex_idx)` for automatic

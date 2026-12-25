@@ -172,12 +172,41 @@ public:
         u64 rt_skipped{0};
         // [0]=hit, [1]=miss, [2]=poison, [3]=notReady, [4]=stale, [5]=badPassMode, [6]=badMask, [7]=badPtr
         std::array<u64, 8> rt_diag{};
+        u64 placeholder_active{0};
+        u64 placeholder_total{0};
+        u64 placeholder_resynced{0};
+    };
+
+    /// One-shot diagnostic snapshot from `GameEngine_Material_BindTextures[Ovr]` (`pass_kind == 0xf`).
+    struct LegacyGbufTexProbeSnapshot {
+        u64 ovr_calls{0};
+        u64 plain_calls{0};
+        bool has_plain_probe{false};
+        u64 plain_diff0_va{0};
+        u64 plain_norm0_va{0};
+        u32 plain_flags{0}; // bit0=diff0_srgb, bit1=norm0_srgb, bit2=slot_hit_default
+        bool has_ovr_probe{false};
+        u64 ovr_diff0_va{0};
+        u64 ovr_norm0_va{0};
+        u64 ovr_slot_diff0_va{0};
+        u64 ovr_slot_norm0_va{0};
+        u32 ovr_flags{0}; // bit0=ovr_used_diff0, bit1=ovr_used_norm0, bit2=slot_hit_default
     };
 
     /// Records split Tier 2 Static G-Buffer legacy skip counts (CPU 1 pure + RT mixed) & diag.
     static void NoteGbufLegacySkippedGlobal(u64 cpu1_skipped, u64 rt_skipped,
                                             const u64* diag8 = nullptr) noexcept;
+    static void NoteGbufPlaceholderStatsGlobal(u64 active_ents, u64 total_ents,
+                                               u64 resynced_ents) noexcept;
     [[nodiscard]] static GbufLegacySkipStats SnapshotGbufLegacySkipStatsGlobal() noexcept;
+
+    /// Lightweight counters & one-shot probe from `MaterialBindTexturesImpl` (`pass_kind == 0xf`).
+    static void NoteLegacyGbufTexBindGlobal(bool used_ovr) noexcept;
+    static void RecordLegacyGbufPlainProbeGlobal(u64 diff0_va, u64 norm0_va, u32 flags) noexcept;
+    static void RecordLegacyGbufOvrProbeGlobal(u64 ovr_diff0_va, u64 ovr_norm0_va,
+                                               u64 slot_diff0_va, u64 slot_norm0_va,
+                                               u32 flags) noexcept;
+    [[nodiscard]] static LegacyGbufTexProbeSnapshot SnapshotLegacyGbufTexProbeGlobal() noexcept;
 
     /// Runtime CPU 3 -> CPU 1 safety gate: blocks G-Buffer legacy skip whenever 7th-MRT Motion
     /// Vectors (`0xBF`) or `SceneTargets` raster-scaling proxy is active (deferred to Step 3.3).

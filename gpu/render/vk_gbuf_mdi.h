@@ -51,6 +51,8 @@ struct GbufMdiTargetAudit {
     bool live_stencil_enable{false};
     u32 live_depth_func{0};
     bool live_depth_enable{false};
+    u32 trig_ps_hash{0};
+    bool trig_stencil_bad{false};
 };
 
 struct GbufMdiRenderTargets {
@@ -77,6 +79,8 @@ struct GbufMdiPassStats {
     bool last_proxy_active{false};
     bool last_motion_mrt{false};
     bool last_rendered_active{false};
+    u64 trig_st_bad{0};
+    u32 last_trig_st_bad_ps_hash{0};
 };
 
 class VkGbufMdiPass {
@@ -112,6 +116,9 @@ private:
                                  vk::Format depth_format);
     void MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
                              const GbufMdiTargetAudit& target_audit);
+    void LogCbAuditLine(const char* tag, const GbufMdiFrameSubmit& frame,
+                        const GbufMdiTargetAudit& target_audit);
+    void MaybeLogLegacyTexProbeOnce();
     void MaybeLogPeriodicStats();
     void LogSummary(const char* reason);
 
@@ -125,7 +132,10 @@ private:
     bool pipelines_ready_{false};
     bool gfx_pipelines_ready_{false};
     bool cb_audit_logged_{false};
+    bool cb_audit_post_resync_logged_{false};
+    bool tex_probe_logged_{false};
     bool bindless_warned_{false};
+    u64 first_resync_seen_frame_{0};
 
     // Compute culling pipeline (Set 0 push descriptors: 9 SSBOs + 16 B push constants).
     vk::UniqueDescriptorSetLayout cull_dsl_;

@@ -78,7 +78,14 @@ struct GlobalRegistryBridge {
     std::atomic<u64> gbuf_legacy_cpu1_skipped{0};
     std::atomic<u64> gbuf_legacy_rt_skipped{0};
     std::array<std::atomic<u64>, 8> gbuf_rt_skip_diag{};
+    std::atomic<u64> gbuf_placeholder_active{0};
+    std::atomic<u64> gbuf_placeholder_total{0};
+    std::atomic<u64> gbuf_placeholder_resynced{0};
     std::atomic<bool> gbuf_motion_or_proxy_blocked{false};
+    std::atomic<u64> legacy_gbuf_tex_bind_ovr{0};
+    std::atomic<u64> legacy_gbuf_tex_bind_plain{0};
+    std::mutex legacy_tex_probe_mutex;
+    StaticMeshRegistry::LegacyGbufTexProbeSnapshot legacy_tex_probe{};
     std::array<std::atomic<u64>, 10> fallback_reasons{};
     std::array<std::atomic<u64>, 8> tex_extract_diag{};
 
@@ -342,6 +349,14 @@ void StaticMeshRegistry::NoteGbufLegacySkippedGlobal(u64 cpu1_skipped, u64 rt_sk
     }
 }
 
+void StaticMeshRegistry::NoteGbufPlaceholderStatsGlobal(u64 active_ents, u64 total_ents,
+                                                        u64 resynced_ents) noexcept {
+    auto& b = Bridge();
+    b.gbuf_placeholder_active.store(active_ents, std::memory_order_relaxed);
+    b.gbuf_placeholder_total.store(total_ents, std::memory_order_relaxed);
+    b.gbuf_placeholder_resynced.store(resynced_ents, std::memory_order_relaxed);
+}
+
 StaticMeshRegistry::GbufLegacySkipStats
 StaticMeshRegistry::SnapshotGbufLegacySkipStatsGlobal() noexcept {
     auto& b = Bridge();
@@ -351,7 +366,73 @@ StaticMeshRegistry::SnapshotGbufLegacySkipStatsGlobal() noexcept {
     for (size_t i = 0; i < 8u; ++i) {
         out.rt_diag[i] = b.gbuf_rt_skip_diag[i].load(std::memory_order_relaxed);
     }
+    out.placeholder_active = b.gbuf_placeholder_active.load(std::memory_order_relaxed);
+    out.placeholder_total = b.gbuf_placeholder_total.load(std::memory_order_relaxed);
+    out.placeholder_resynced = b.gbuf_placeholder_resynced.load(std::memory_order_relaxed);
     return out;
+}
+
+void StaticMeshRegistry::NoteLegacyGbufTexBindGlobal(bool used_ovr) noexcept {
+    auto& b = Bridge();
+    if (used_ovr) {
+        b.legacy_gbuf_tex_bind_ovr.fetch_add(1u, std::memory_order_relaxed);
+    } else {
+        b.legacy_gbuf_tex_bind_plain.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
+void StaticMeshRegistry::RecordLegacyGbufPlainProbeGlobal(u64 diff0_va, u64 norm0_va,
+                                                          u32 flags) noexcept {
+    auto& b = Bridge();
+    std::scoped_lock lk{b.legacy_tex_probe_mutex};
+    if (!b.legacy_tex_probe.has_plain_probe) {
+        b.legacy_tex_probe.has_plain_probe = true;
+        b.legacy_tex_probe.plain_diff0_va = diff0_va;
+        b.legacy_tex_probe.plain_norm0_va = norm0_va;
+        b.legacy_tex_probe.plain_flags = flags;
+    }
+}
+
+void StaticMeshRegistry::RecordLegacyGbufOvrProbeGlobal(u64 ovr_diff0_va, u64 ovr_norm0_va,
+                                                        u64 slot_diff0_va, u64 slot_norm0_va,
+                                                        u32 flags) noexcept {
+    auto& b = Bridge();
+    std::scoped_lock lk{b.legacy_tex_probe_mutex};
+    if (!b.legacy_tex_probe.has_ovr_probe) {
+        b.legacy_tex_probe.has_ovr_probe = true;
+        b.legacy_tex_probe.ovr_diff0_va = ovr_diff0_va;
+        b.legacy_tex_probe.ovr_norm0_va = ovr_norm0_va;
+        b.legacy_tex_probe.ovr_slot_diff0_va = slot_diff0_va;
+        b.legacy_tex_probe.ovr_slot_norm0_va = slot_norm0_va;
+        b.legacy_tex_probe.ovr_flags = flags;
+    }
+}
+
+StaticMeshRegistry::LegacyGbufTexProbeSnapshot
+StaticMeshRegistry::SnapshotLegacyGbufTexProbeGlobal() noexcept {
+    auto& b = Bridge();
+    LegacyGbufTexProbeSnapshot out{};
+    {
+        std::scoped_lock lk{b.legacy_tex_probe_mutex};
+        out = b.legacy_tex_probe;
+    }
+    out.ovr_calls = b.legacy_gbuf_tex_bind_ovr.load(std::memory_order_relaxed);
+    out.plain_calls = b.legacy_gbuf_tex_bind_plain.load(std::memory_order_relaxed);
+    return out;
+}
+
+void NoteLegacyGbufTexBind(bool used_ovr) noexcept {
+    StaticMeshRegistry::NoteLegacyGbufTexBindGlobal(used_ovr);
+}
+
+void RecordLegacyGbufPlainProbe(u64 diff0_va, u64 norm0_va, u32 flags) noexcept {
+    StaticMeshRegistry::RecordLegacyGbufPlainProbeGlobal(diff0_va, norm0_va, flags);
+}
+
+void RecordLegacyGbufOvrProbe(u64 ovr_diff0_va, u64 ovr_norm0_va, u64 slot_diff0_va,
+                              u64 slot_norm0_va, u32 flags) noexcept {
+    StaticMeshRegistry::RecordLegacyGbufOvrProbeGlobal(ovr_diff0_va, ovr_norm0_va, slot_diff0_va,
+                                                       slot_norm0_va, flags);
 }
 
 void StaticMeshRegistry::SetGbufMotionOrProxyBlockedGlobal(bool blocked) noexcept {

@@ -234,7 +234,9 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         const u8 lookup_priority = is_full_mip ? u8{2u} : u8{1u};
 
         bindless_tex_slot = Vulkan::BindlessRegistry::RegisterSampledImageViewGlobal(
-            *image_view, image.info.guest_address, is_srgb, lookup_eligible, lookup_priority);
+            *image_view, image.info.guest_address, is_srgb, lookup_eligible, lookup_priority,
+            image.info.size.width, image.info.size.height, static_cast<u32>(create_info.format),
+            is_gpu_rt);
         if (bindless_tex_slot != Vulkan::kInvalidBindlessSlot) {
             bindless_guest_addr = lookup_eligible ? image.info.guest_address : 0;
             bindless_is_srgb = is_srgb;

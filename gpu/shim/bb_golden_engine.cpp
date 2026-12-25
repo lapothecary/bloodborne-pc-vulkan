@@ -650,6 +650,13 @@ void GX_SYSV_ABI bb_direct_vk_gbuf_mdi_note_skipped(std::uint64_t cpu1_skipped,
     Vulkan::StaticMeshRegistry::NoteGbufLegacySkippedGlobal(cpu1_skipped, rt_skipped, diag8);
 }
 
+void GX_SYSV_ABI bb_direct_vk_gbuf_mdi_note_placeholder_stats(std::uint64_t active_ents,
+                                                              std::uint64_t total_ents,
+                                                              std::uint64_t resynced_ents) noexcept {
+    Vulkan::StaticMeshRegistry::NoteGbufPlaceholderStatsGlobal(active_ents, total_ents,
+                                                               resynced_ents);
+}
+
 int GX_SYSV_ABI bb_direct_vk_static_mesh_is_ready(std::uint32_t entity_slot,
                                                   std::uint32_t expected_gen) noexcept {
     return Vulkan::StaticMeshRegistry::IsEntityGpuReadyGlobal(entity_slot, expected_gen) ? 1 : 0;

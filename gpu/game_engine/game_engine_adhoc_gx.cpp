@@ -24,6 +24,13 @@
 
 #include "game_engine/game_engine_runtime.h"
 
+namespace Vulkan {
+void NoteLegacyGbufTexBind(bool used_ovr) noexcept;
+void RecordLegacyGbufPlainProbe(u64 diff0_va, u64 norm0_va, u32 flags) noexcept;
+void RecordLegacyGbufOvrProbe(u64 ovr_diff0_va, u64 ovr_norm0_va, u64 slot_diff0_va,
+                              u64 slot_norm0_va, u32 flags) noexcept;
+} // namespace Vulkan
+
 namespace BbGameEngine {
 namespace {
 
@@ -4124,9 +4131,62 @@ namespace {
     return false;
 }
 
+inline std::atomic<bool> g_legacy_gbuf_plain_probe_done{false};
+inline std::atomic<bool> g_legacy_gbuf_ovr_probe_done{false};
+inline std::atomic<std::uint64_t> g_legacy_gbuf_plain_seen{0u};
+
+inline std::uint64_t ProbeExtractSrvVa(const void* srv, bool& out_is_srgb) noexcept {
+    out_is_srgb = false;
+    if (!srv) {
+        return 0ULL;
+    }
+    const auto* bytes = static_cast<const std::uint8_t*>(srv);
+    const std::uintptr_t expected_vtbl =
+        reinterpret_cast<std::uintptr_t>(GuestPtr<const void>(0x0535f460ULL));
+    if (*reinterpret_cast<const std::uintptr_t*>(bytes) != expected_vtbl) {
+        return 0ULL;
+    }
+    const std::uint64_t q0 = *reinterpret_cast<const std::uint64_t*>(bytes + 0x10u);
+    const std::uint64_t q1 = *reinterpret_cast<const std::uint64_t*>(bytes + 0x18u);
+    if (((q1 >> 60u) & 0xFu) != 9u) {
+        return 0ULL;
+    }
+    const std::uint32_t dfmt = static_cast<std::uint32_t>((q0 >> 52u) & 0x3Fu);
+    const std::uint32_t nfmt = static_cast<std::uint32_t>((q0 >> 58u) & 0xFu);
+    out_is_srgb = (nfmt == 9u) && (dfmt == 1u || dfmt == 3u || dfmt == 10u || dfmt == 35u ||
+                                   dfmt == 36u || dfmt == 37u || dfmt == 41u);
+    return (q0 & ((1ULL << 38u) - 1ULL)) << 8u;
+}
+
 template <bool kHasOverride>
 [[gnu::always_inline]] inline std::uint8_t MaterialBindTexturesImpl(u8* tex_list, u8* draw_ctx,
                                                                     u8* ovr) noexcept {
+    const std::uint32_t pass_kind_dbg = *reinterpret_cast<const std::uint32_t*>(draw_ctx + 0x1cu);
+    bool want_tex_probe = false;
+    if (pass_kind_dbg == 0x0fu) {
+        Vulkan::NoteLegacyGbufTexBind(kHasOverride);
+        if constexpr (kHasOverride) {
+            want_tex_probe = !g_legacy_gbuf_ovr_probe_done.load(std::memory_order_relaxed);
+        } else {
+            if (!g_legacy_gbuf_plain_probe_done.load(std::memory_order_relaxed)) [[unlikely]] {
+                if (g_legacy_gbuf_plain_seen.fetch_add(1u, std::memory_order_relaxed) >= 200u) {
+                    want_tex_probe = true;
+                }
+            }
+        }
+    }
+    const void* probe_default_obj = nullptr;
+    if (want_tex_probe) [[unlikely]] {
+        if (u8* const dev = *GuestPtr<u8*>(0x055406c8ULL)) {
+            probe_default_obj = *reinterpret_cast<void* const*>(dev + 0x248u);
+        }
+    }
+    std::uint64_t probe_diff0_va = 0ULL;
+    std::uint64_t probe_norm0_va = 0ULL;
+    std::uint64_t probe_slot_diff0_va = 0ULL;
+    std::uint64_t probe_slot_norm0_va = 0ULL;
+    std::uint32_t probe_flags = 0u;
+
     u8* const cmd_ctx = *reinterpret_cast<u8**>(*reinterpret_cast<void**>(draw_ctx + 0x08));
     u8* const base0 = *reinterpret_cast<u8**>(tex_list + 0x08);
     u8* const end0 = *reinterpret_cast<u8**>(tex_list + 0x10);
@@ -4146,19 +4206,30 @@ template <bool kHasOverride>
             const std::int32_t slot = *reinterpret_cast<const std::int32_t*>(entry + 0x00);
 
             u8* tex_wrap = nullptr;
+            bool probe_used_ovr = false;
+            u8* probe_slot_obj = nullptr;
             if constexpr (kHasOverride) {
                 const std::uint32_t ovr_key = *reinterpret_cast<const std::uint32_t*>(entry + 0x28);
                 auto* ovt = *reinterpret_cast<void** const*>(ovr);
                 tex_wrap = reinterpret_cast<GetTexOvrFn>(ovt[0x18 / 8])(ovr, ovr_key);
-                if (tex_wrap == nullptr) {
+                if (tex_wrap != nullptr) {
+                    probe_used_ovr = true;
+                    if (want_tex_probe) [[unlikely]] {
+                        u8* const cur_entry = *reinterpret_cast<u8**>(tex_list + 0x08) +
+                                              static_cast<std::size_t>(i) * 0x38u;
+                        probe_slot_obj = *reinterpret_cast<u8**>(cur_entry + 0x08);
+                    }
+                } else {
                     u8* const cur_entry =
                         *reinterpret_cast<u8**>(tex_list + 0x08) + static_cast<std::size_t>(i) * 0x38u;
                     u8* slot_obj = *reinterpret_cast<u8**>(cur_entry + 0x08);
+                    probe_slot_obj = slot_obj;
                     auto* svt = *reinterpret_cast<void** const*>(slot_obj);
                     tex_wrap = reinterpret_cast<GetTexObjFn>(svt[0x18 / 8])(slot_obj);
                 }
             } else {
                 u8* slot_obj = *reinterpret_cast<u8**>(entry + 0x08);
+                probe_slot_obj = slot_obj;
                 auto* svt = *reinterpret_cast<void** const*>(slot_obj);
                 tex_wrap = reinterpret_cast<GetTexObjFn>(svt[0x18 / 8])(slot_obj);
             }
@@ -4171,6 +4242,47 @@ template <bool kHasOverride>
 
             auto* wvt = *reinterpret_cast<void** const*>(tex_wrap);
             void* const srv = reinterpret_cast<GetSrvFn>(wvt[0x18 / 8])(tex_wrap);
+
+            if (want_tex_probe && (tex_type == 1u || tex_type == 5u)) [[unlikely]] {
+                bool is_srgb = false;
+                const std::uint64_t va = ProbeExtractSrvVa(srv, is_srgb);
+                if (probe_default_obj != nullptr && probe_slot_obj == probe_default_obj) {
+                    probe_flags |= 4u;
+                }
+                if (tex_type == 1u && probe_diff0_va == 0ULL && va != 0ULL) {
+                    probe_diff0_va = va;
+                    if constexpr (kHasOverride) {
+                        if (probe_used_ovr) probe_flags |= 1u;
+                        if (probe_slot_obj) {
+                            auto* svt2 = *reinterpret_cast<void** const*>(probe_slot_obj);
+                            if (u8* tw2 = reinterpret_cast<GetTexObjFn>(svt2[0x18 / 8])(probe_slot_obj)) {
+                                auto* wvt2 = *reinterpret_cast<void** const*>(tw2);
+                                bool s2 = false;
+                                probe_slot_diff0_va =
+                                    ProbeExtractSrvVa(reinterpret_cast<GetSrvFn>(wvt2[0x18 / 8])(tw2), s2);
+                            }
+                        }
+                    } else {
+                        if (is_srgb) probe_flags |= 1u;
+                    }
+                } else if (tex_type == 5u && probe_norm0_va == 0ULL && va != 0ULL) {
+                    probe_norm0_va = va;
+                    if constexpr (kHasOverride) {
+                        if (probe_used_ovr) probe_flags |= 2u;
+                        if (probe_slot_obj) {
+                            auto* svt2 = *reinterpret_cast<void** const*>(probe_slot_obj);
+                            if (u8* tw2 = reinterpret_cast<GetTexObjFn>(svt2[0x18 / 8])(probe_slot_obj)) {
+                                auto* wvt2 = *reinterpret_cast<void** const*>(tw2);
+                                bool s2 = false;
+                                probe_slot_norm0_va =
+                                    ProbeExtractSrvVa(reinterpret_cast<GetSrvFn>(wvt2[0x18 / 8])(tw2), s2);
+                            }
+                        }
+                    } else {
+                        if (is_srgb) probe_flags |= 2u;
+                    }
+                }
+            }
 
             const std::uint32_t uslot = static_cast<std::uint32_t>(slot);
             const std::uint32_t uslot_end = uslot + 1u;
@@ -4225,6 +4337,20 @@ template <bool kHasOverride>
                     uv_cb[uv_idx][2] = off_u;
                     uv_cb[uv_idx][3] = off_v;
                 }
+            }
+        }
+    }
+
+    if (want_tex_probe && (probe_diff0_va != 0ULL || probe_norm0_va != 0ULL)) [[unlikely]] {
+        if constexpr (kHasOverride) {
+            if (!g_legacy_gbuf_ovr_probe_done.exchange(true, std::memory_order_acq_rel)) {
+                Vulkan::RecordLegacyGbufOvrProbe(probe_diff0_va, probe_norm0_va,
+                                                 probe_slot_diff0_va, probe_slot_norm0_va,
+                                                 probe_flags);
+            }
+        } else if (probe_diff0_va != 0ULL && probe_norm0_va != 0ULL) {
+            if (!g_legacy_gbuf_plain_probe_done.exchange(true, std::memory_order_acq_rel)) {
+                Vulkan::RecordLegacyGbufPlainProbe(probe_diff0_va, probe_norm0_va, probe_flags);
             }
         }
     }

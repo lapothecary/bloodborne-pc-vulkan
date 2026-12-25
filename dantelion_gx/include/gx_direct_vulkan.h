@@ -173,6 +173,9 @@ GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_skip_enabled() noexcept;
 GX_HOST_IMPORT void bb_direct_vk_gbuf_mdi_note_skipped(uint64_t cpu1_skipped,
                                                        uint64_t rt_skipped,
                                                        const uint64_t* diag8) noexcept;
+GX_HOST_IMPORT void bb_direct_vk_gbuf_mdi_note_placeholder_stats(uint64_t active_ents,
+                                                                 uint64_t total_ents,
+                                                                 uint64_t resynced_ents) noexcept;
 }
 
 namespace gx_direct_vk {
@@ -405,6 +408,13 @@ inline void StaticMeshNoteGbufLegacySkipped(uint64_t cpu1_skipped, uint64_t rt_s
     if (bb_direct_vk_gbuf_mdi_note_skipped &&
         (cpu1_skipped != 0ULL || rt_skipped != 0ULL || diag8 != nullptr)) {
         bb_direct_vk_gbuf_mdi_note_skipped(cpu1_skipped, rt_skipped, diag8);
+    }
+}
+
+inline void StaticMeshNoteGbufPlaceholderStats(uint64_t active_ents, uint64_t total_ents,
+                                               uint64_t resynced_ents) noexcept {
+    if (bb_direct_vk_gbuf_mdi_note_placeholder_stats) {
+        bb_direct_vk_gbuf_mdi_note_placeholder_stats(active_ents, total_ents, resynced_ents);
     }
 }
 

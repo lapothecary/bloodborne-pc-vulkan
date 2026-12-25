@@ -446,6 +446,12 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
     stats_.last_height = target_audit.target_height;
     stats_.last_proxy_active = target_audit.proxy_active;
     stats_.last_motion_mrt = target_audit.motion_mrt_active;
+    if (target_audit.trig_stencil_bad) {
+        ++stats_.trig_st_bad;
+        if (target_audit.trig_ps_hash != 0u) {
+            stats_.last_trig_st_bad_ps_hash = target_audit.trig_ps_hash;
+        }
+    }
 
     const bool want_render_active =
         (mode_ == GbufMdiMode::Active) &&
@@ -706,43 +712,48 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
     ++stats_.frames_culled;
 
     MaybeLogCbAuditOnce(frame, target_audit);
+    MaybeLogLegacyTexProbeOnce();
     MaybeLogPeriodicStats();
     return true;
 }
 
-void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
-                                        const GbufMdiTargetAudit& target_audit) {
-    if (cb_audit_logged_ || stats_.frames_culled < 30u) {
-        return;
-    }
+void VkGbufMdiPass::LogCbAuditLine(const char* tag, const GbufMdiFrameSubmit& frame,
+                                   const GbufMdiTargetAudit& target_audit) {
     const auto ec = registry.SnapshotEntityGbufColdAudit();
     const auto mc = bindless.SnapshotMaterialCbAudit();
-    if (ec.valid_entities == 0u || mc.total_materials == 0u) {
-        return;
-    }
-    cb_audit_logged_ = true;
+    const auto skip_stats = StaticMeshRegistry::SnapshotGbufLegacySkipStatsGlobal();
+    const auto tex_probe = StaticMeshRegistry::SnapshotLegacyGbufTexProbeGlobal();
 
     const auto& sc = ec.sample_cold;
     const auto& s1 = mc.sample_1l;
     const auto& s2 = mc.sample_2l_alb;
+    const auto& k1 = mc.sample_1l_key;
+    const auto& k2 = mc.sample_2l_alb_key;
+    const auto& m1 = mc.sample_1l_slot0_meta;
+    const auto& m2 = mc.sample_2l_slot0_meta;
     std::fprintf(
         stderr,
-        "[VkGbufMdiPass][cb_audit] pass=0x%x view=%u eye=(%.2f,%.2f,%.2f) screen=%.0fx%.0f "
+        "[VkGbufMdiPass][%s] pass=0x%x view=%u eye=(%.2f,%.2f,%.2f) screen=%.0fx%.0f "
         "tgt=%ux%u(base=%ux%u proxy=%u mrt=0x%x motion=%u depth=%d stencil=%d) "
         "z_func=%u(en=%u) stencil(fsub=0x%02x live_op=0x%02x mask=0x%02x wmask=0x%02x en=%u) | "
         "gparam: spec_scale=%.3f lm=(powMin=%.3f dirBias=%.3f powExp=%.3f intScale=%.3f) "
         "def_tint=(%.3f,%.3f,%.3f) | "
+        "placeholder_ents=%llu(tot=%llu) resynced_ents=%llu legacy_gbuf_ovr_vs_plain=(%llu/%llu) | "
         "entity_cold(valid=%u dol1=%u/%u dol2=%u/%u pending_dol=%u tint=%u nonid_lmuv=%u "
         "mat_id_nz=%u) sample{lmuv=(%.3f,%.3f,%.3f,%.3f) tint=(%.2f,%.2f,%.2f) amb_w=%.2f "
         "alpha=%.2f mat_id=%u dol=(%u,%u)} | "
-        "materials(tot=%u [1L=%u 2LAlb=%u 2LFull=%u Cut=%u] dol1=%u dol2=%u cb_nz=%u msk_nz=%u zero_diff=%u) "
-        "sample_1L(ok=%u){tex=(%u,%u,%u,%u) smp=(%u,%u,%u,%u) diff=(%.2f,%.2f,%.2f,ap=%.1f) "
-        "spec=(%.2f,%.2f,%.2f,gloss=%.4f) uv01=(%.2f,%.2f,%.2f,%.2f) uv23=(%.2f,%.2f,%.2f,%.2f) "
-        "extra=(ss=%.2f msk=%.2f/%.2f dth=%.2f) aref=%.2f} "
-        "sample_2LAlb(ok=%u){tex=(%u,%u,%u,%u) l2=(%u,%u) smp=(%u,%u,%u,%u) "
+        "materials(tot=%u [1L=%u 2LAlb=%u 2LFull=%u Cut=%u] dol1=%u dol2=%u cb_nz=%u msk_nz=%u "
+        "zero_diff=%u same_dn=%u) "
+        "sample_1L(ok=%u){tex=(%u,%u,%u,%u) va=(0x%llx,0x%llx,0x%llx,0x%llx) srgb=0x%x "
+        "slot0_info(va=0x%llx %ux%u fmt=%u srgb=%u rt=%u) smp=(%u,%u,%u,%u) "
         "diff=(%.2f,%.2f,%.2f,ap=%.1f) spec=(%.2f,%.2f,%.2f,gloss=%.4f) "
+        "uv01=(%.2f,%.2f,%.2f,%.2f) uv23=(%.2f,%.2f,%.2f,%.2f) "
+        "extra=(ss=%.2f msk=%.2f/%.2f dth=%.2f) aref=%.2f} "
+        "sample_2LAlb(ok=%u){tex=(%u,%u,%u,%u) l2=(%u,%u) va=(0x%llx,0x%llx,0x%llx,0x%llx) "
+        "l2_va=(0x%llx,0x%llx) srgb=0x%x slot0_info(va=0x%llx %ux%u fmt=%u srgb=%u rt=%u) "
+        "smp=(%u,%u,%u,%u) diff=(%.2f,%.2f,%.2f,ap=%.1f) spec=(%.2f,%.2f,%.2f,gloss=%.4f) "
         "uv01=(%.2f,%.2f,%.2f,%.2f) uv23=(%.2f,%.2f,%.2f,%.2f) extra=(ss=%.2f msk=%.2f/%.2f dth=%.2f) aref=%.2f}\n",
-        frame.pass_id, frame.view_idx, frame.cull.eye_xyz_near_sq[0],
+        tag ? tag : "cb_audit", frame.pass_id, frame.view_idx, frame.cull.eye_xyz_near_sq[0],
         frame.cull.eye_xyz_near_sq[1], frame.cull.eye_xyz_near_sq[2], frame.screen_size[0],
         frame.screen_size[1], target_audit.target_width, target_audit.target_height,
         target_audit.base_width, target_audit.base_height, target_audit.proxy_active ? 1u : 0u,
@@ -753,7 +764,13 @@ void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
         target_audit.live_stencil_write_mask, target_audit.live_stencil_enable ? 1u : 0u,
         frame.default_lm_tint_spec[3], frame.gparam_lm[0], frame.gparam_lm[1], frame.gparam_lm[2],
         frame.gparam_lm[3], frame.default_lm_tint_spec[0], frame.default_lm_tint_spec[1],
-        frame.default_lm_tint_spec[2], ec.valid_entities, ec.with_resolved_dol1, ec.with_entity_dol1,
+        frame.default_lm_tint_spec[2],
+        static_cast<unsigned long long>(skip_stats.placeholder_active),
+        static_cast<unsigned long long>(skip_stats.placeholder_total),
+        static_cast<unsigned long long>(skip_stats.placeholder_resynced),
+        static_cast<unsigned long long>(tex_probe.ovr_calls),
+        static_cast<unsigned long long>(tex_probe.plain_calls),
+        ec.valid_entities, ec.with_resolved_dol1, ec.with_entity_dol1,
         ec.with_resolved_dol2, ec.with_entity_dol2, ec.pending_dol_entities, ec.with_entity_tint,
         ec.with_nonid_lmuv, ec.with_nonzero_mat_id, sc.lm_uv_scale_off[0], sc.lm_uv_scale_off[1],
         sc.lm_uv_scale_off[2], sc.lm_uv_scale_off[3], sc.lm_tint_amb[0], sc.lm_tint_amb[1],
@@ -761,10 +778,17 @@ void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
         static_cast<unsigned>(sc.dol1_slot), static_cast<unsigned>(sc.dol2_slot),
         mc.total_materials, mc.mats_1l, mc.mats_2l_alb, mc.mats_2l_full, mc.mats_cutout,
         mc.mats_with_dol1, mc.mats_with_dol2, mc.mats_with_nontrivial_cb, mc.mats_with_mask_scale_nz,
-        mc.zero_diff_mats,
+        mc.zero_diff_mats, mc.mats_same_diff_norm,
         mc.has_sample_1l ? 1u : 0u,
         static_cast<unsigned>(s1.tex_slots[0]), static_cast<unsigned>(s1.tex_slots[1]),
         static_cast<unsigned>(s1.tex_slots[2]), static_cast<unsigned>(s1.tex_slots[3]),
+        static_cast<unsigned long long>(k1.tex_guest_addrs[0]),
+        static_cast<unsigned long long>(k1.tex_guest_addrs[1]),
+        static_cast<unsigned long long>(k1.tex_guest_addrs[2]),
+        static_cast<unsigned long long>(k1.tex_guest_addrs[3]),
+        static_cast<unsigned>(k1.tex_srgb_mask),
+        static_cast<unsigned long long>(m1.guest_addr), m1.width, m1.height, m1.vk_format,
+        static_cast<unsigned>(m1.is_srgb), static_cast<unsigned>(m1.is_gpu_rt),
         static_cast<unsigned>(s1.sampler_slots[0]), static_cast<unsigned>(s1.sampler_slots[1]),
         static_cast<unsigned>(s1.sampler_slots[2]), static_cast<unsigned>(s1.sampler_slots[3]),
         s1.albedo_scale[0], s1.albedo_scale[1], s1.albedo_scale[2], s1.albedo_scale[3],
@@ -777,6 +801,15 @@ void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
         static_cast<unsigned>(s2.tex_slots[0]), static_cast<unsigned>(s2.tex_slots[1]),
         static_cast<unsigned>(s2.tex_slots[2]), static_cast<unsigned>(s2.tex_slots[3]),
         static_cast<unsigned>(s2.tex_slots[4]), static_cast<unsigned>(s2.tex_slots[8]),
+        static_cast<unsigned long long>(k2.tex_guest_addrs[0]),
+        static_cast<unsigned long long>(k2.tex_guest_addrs[1]),
+        static_cast<unsigned long long>(k2.tex_guest_addrs[2]),
+        static_cast<unsigned long long>(k2.tex_guest_addrs[3]),
+        static_cast<unsigned long long>(k2.tex_guest_addrs[4]),
+        static_cast<unsigned long long>(k2.tex_guest_addrs[8]),
+        static_cast<unsigned>(k2.tex_srgb_mask),
+        static_cast<unsigned long long>(m2.guest_addr), m2.width, m2.height, m2.vk_format,
+        static_cast<unsigned>(m2.is_srgb), static_cast<unsigned>(m2.is_gpu_rt),
         static_cast<unsigned>(s2.sampler_slots[0]), static_cast<unsigned>(s2.sampler_slots[1]),
         static_cast<unsigned>(s2.sampler_slots[2]), static_cast<unsigned>(s2.sampler_slots[3]),
         s2.albedo_scale[0], s2.albedo_scale[1], s2.albedo_scale[2], s2.albedo_scale[3],
@@ -785,6 +818,66 @@ void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
         s2.uv_scale01[3], s2.uv_scale23[0], s2.uv_scale23[1], s2.uv_scale23[2], s2.uv_scale23[3],
         s2.extra_params[0], s2.extra_params[1], s2.extra_params[2], s2.extra_params[3],
         s2.alpha_cutoff);
+    std::fflush(stderr);
+}
+
+void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
+                                        const GbufMdiTargetAudit& target_audit) {
+    if (!cb_audit_logged_) {
+        if (stats_.frames_culled < 30u) {
+            return;
+        }
+        const auto ec = registry.SnapshotEntityGbufColdAudit();
+        const auto mc = bindless.SnapshotMaterialCbAudit();
+        if (ec.valid_entities == 0u || (mc.total_materials == 0u && stats_.frames_culled < 90u)) {
+            return;
+        }
+        cb_audit_logged_ = true;
+        LogCbAuditLine("cb_audit", frame, target_audit);
+        return;
+    }
+
+    if (!cb_audit_post_resync_logged_) {
+        const auto skip_stats = StaticMeshRegistry::SnapshotGbufLegacySkipStatsGlobal();
+        if (skip_stats.placeholder_resynced == 0u) {
+            return;
+        }
+        if (first_resync_seen_frame_ == 0u) {
+            first_resync_seen_frame_ = stats_.frames_culled;
+        }
+        if (skip_stats.placeholder_active == 0u ||
+            (stats_.frames_culled - first_resync_seen_frame_) >= 45u) {
+            cb_audit_post_resync_logged_ = true;
+            LogCbAuditLine("cb_audit_post_resync", frame, target_audit);
+        }
+    }
+}
+
+void VkGbufMdiPass::MaybeLogLegacyTexProbeOnce() {
+    if (tex_probe_logged_ || stats_.frames_culled < 45u) {
+        return;
+    }
+    const auto p = StaticMeshRegistry::SnapshotLegacyGbufTexProbeGlobal();
+    if (!p.has_plain_probe && !p.has_ovr_probe && stats_.frames_culled < 120u) {
+        return;
+    }
+    tex_probe_logged_ = true;
+    std::fprintf(
+        stderr,
+        "[VkGbufMdiPass][tex_probe] legacy_gbuf_ovr_vs_plain=(%llu/%llu) | "
+        "plain(ok=%u diff0=0x%llx norm0=0x%llx flags=0x%x) | "
+        "ovr(ok=%u ovr_diff0=0x%llx ovr_norm0=0x%llx slot_diff0=0x%llx slot_norm0=0x%llx "
+        "flags=0x%x)\n",
+        static_cast<unsigned long long>(p.ovr_calls),
+        static_cast<unsigned long long>(p.plain_calls),
+        p.has_plain_probe ? 1u : 0u,
+        static_cast<unsigned long long>(p.plain_diff0_va),
+        static_cast<unsigned long long>(p.plain_norm0_va), p.plain_flags,
+        p.has_ovr_probe ? 1u : 0u,
+        static_cast<unsigned long long>(p.ovr_diff0_va),
+        static_cast<unsigned long long>(p.ovr_norm0_va),
+        static_cast<unsigned long long>(p.ovr_slot_diff0_va),
+        static_cast<unsigned long long>(p.ovr_slot_norm0_va), p.ovr_flags);
     std::fflush(stderr);
 }
 
@@ -834,20 +927,21 @@ void VkGbufMdiPass::LogSummary(const char* reason) {
     std::fprintf(
         stderr,
         "[VkGbufMdiPass][%s] frames=%llu (rend=%llu rb=%llu active=%u) tgt_ok=%llu tgt_miss=%llu "
-        "fetch_miss=%llu | proxy=%ux%u(on=%u) mrt=0x%x(mv=%u) | "
+        "fetch_miss=%llu trig_st_bad=%llu(ps=0x%08x) | proxy=%ux%u(on=%u) mrt=0x%x(mv=%u) | "
         "culled/f=%.1fd (%.1fkIdx) rendered_draws/f=%.1f skip_cpu1/f=%.1f skip_rt/f=%.1f "
         "(skip_tot=%.1f) [1L=%.1f(near=%.1f/%.0fkIdx) 2LAlb=%.1f 2LFull=%.1f Cutout=%.1f | "
         "u16=%.1f u32=%.1f] | rt_diag(hit=%llu miss=%llu pois=%llu nrdy=%llu stl=%llu pm=%llu "
-        "msk=%llu ptr=%llu) | max_bkt=%u ring_waits=%llu\n",
+        "msk=%llu ptr=%llu) | ph_ents=%llu(tot=%llu resync=%llu) | max_bkt=%u ring_waits=%llu\n",
         reason ? reason : "5s", static_cast<unsigned long long>(stats_.frames_culled),
         static_cast<unsigned long long>(stats_.frames_rendered),
         static_cast<unsigned long long>(rb.frames_readback),
         stats_.last_rendered_active ? 1u : 0u,
         static_cast<unsigned long long>(stats_.target_ok),
         static_cast<unsigned long long>(stats_.target_misses),
-        static_cast<unsigned long long>(stats_.frame_fetch_misses), stats_.last_width,
-        stats_.last_height, stats_.last_proxy_active ? 1u : 0u, stats_.last_mrt_mask,
-        stats_.last_motion_mrt ? 1u : 0u, static_cast<double>(tot_draws) / f,
+        static_cast<unsigned long long>(stats_.frame_fetch_misses),
+        static_cast<unsigned long long>(stats_.trig_st_bad), stats_.last_trig_st_bad_ps_hash,
+        stats_.last_width, stats_.last_height, stats_.last_proxy_active ? 1u : 0u,
+        stats_.last_mrt_mask, stats_.last_motion_mrt ? 1u : 0u, static_cast<double>(tot_draws) / f,
         static_cast<double>(tot_idx) / (f * 1000.0),
         (stats_.frames_rendered > 0u) ? (static_cast<double>(rendered_draws) / f) : 0.0,
         static_cast<double>(skip_stats.cpu1_skipped) / f_tot,
@@ -864,7 +958,10 @@ void VkGbufMdiPass::LogSummary(const char* reason) {
         static_cast<unsigned long long>(skip_stats.rt_diag[4]),
         static_cast<unsigned long long>(skip_stats.rt_diag[5]),
         static_cast<unsigned long long>(skip_stats.rt_diag[6]),
-        static_cast<unsigned long long>(skip_stats.rt_diag[7]), rb.max_bucket_draws,
+        static_cast<unsigned long long>(skip_stats.rt_diag[7]),
+        static_cast<unsigned long long>(skip_stats.placeholder_active),
+        static_cast<unsigned long long>(skip_stats.placeholder_total),
+        static_cast<unsigned long long>(skip_stats.placeholder_resynced), rb.max_bucket_draws,
         static_cast<unsigned long long>(rb.cull_ring_waits));
     std::fflush(stderr);
 }

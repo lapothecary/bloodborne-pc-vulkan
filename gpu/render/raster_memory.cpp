@@ -2966,6 +2966,13 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
     audit.live_stencil_enable = regs.depth_control.stencil_enable != 0u;
     audit.live_depth_func = static_cast<u32>(regs.depth_control.depth_func);
     audit.live_depth_enable = regs.depth_control.depth_enable != 0u;
+    audit.trig_stencil_bad =
+        (!audit.live_stencil_enable || audit.live_stencil_write_mask != 0xFFu);
+    {
+        const auto& stages = pipeline->GetStages();
+        const auto* ps_stage = stages[static_cast<size_t>(Shader::SwStage::Fragment)];
+        audit.trig_ps_hash = ps_stage ? static_cast<u32>(ps_stage->pgm_hash) : 0u;
+    }
     audit.valid =
         (audit.color_count >= 6u && audit.has_depth && audit.target_width > 0u &&
          audit.target_height > 0u);
@@ -3144,14 +3151,22 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
             render_targets.width = rs.width;
             render_targets.height = rs.height;
             // Sealed (`0x0e573d0` game_engine_adhoc_gx.cpp:4689-4699 + `0x225279e`/`0x2252963` +
-            // `0x22b2df4`): Main Scene 0x3e opaque G-Buffer (passMode=0x0f) writes stencil 0x09
-            // (0x08=G-Buffer geometry tested by DSS 0x65b8 | 0x01=shadow receiver). Materials with
-            // `flverMat[0x90]!=0` (0x08) or `mat[0x25/0x29]!=0` stay on legacy, so MDI always
-            // writes 0x09 (never inherit 0x08 from an arbitrary triggering draw).
-            render_targets.stencil_ref = regs.depth_control.stencil_enable ? 0x09u : 0u;
-            render_targets.stencil_compare_mask = regs.stencil_ref_front.stencil_mask;
-            render_targets.stencil_write_mask =
-                regs.depth_control.stencil_enable ? regs.stencil_ref_front.stencil_write_mask : 0u;
+            // `0x22b2df4`): Main Scene 0x3e opaque G-Buffer (passMode=0x0f) MUST write stencil 0x09
+            // (0x08=G-Buffer geometry tested by deferred lighting ps_d92266b9 | 0x01=shadow receiver)
+            // with full 0xFF compare/write masks. NEVER inherit stencil_enable / mask / write_mask
+            // from an arbitrary first 6-MRT worker draw (which may have stencil_enable=0 or wmask=0
+            // and silently zero stencil -> black/flickering walls in deferred lighting!).
+            const bool has_stencil_target =
+                audit.has_stencil || (resolved_depth_img && resolved_depth_img->info.props.has_stencil);
+            if (has_stencil_target) {
+                render_targets.stencil_ref = 0x09u;
+                render_targets.stencil_compare_mask = 0xFFu;
+                render_targets.stencil_write_mask = 0xFFu;
+            } else {
+                render_targets.stencil_ref = 0u;
+                render_targets.stencil_compare_mask = 0xFFu;
+                render_targets.stencil_write_mask = 0u;
+            }
         }
     }
 

@@ -114,6 +114,7 @@ BindlessRegistry::~BindlessRegistry() {
     diag_pending_state_.clear();
     sem_miss_samples_.clear();
     tex_lookup_.Clear();
+    tex_slot_meta_.clear();
     for (auto& s : material_staging_ring_) {
         s.buf.reset();
     }
@@ -147,6 +148,19 @@ bool BindlessRegistry::InitVulkanResources() {
     }
 
     tex_alloc_.Reset(max_textures_, kBindlessReservedTextureSlots);
+    tex_slot_meta_.assign(max_textures_, BindlessTexSlotMeta{});
+    for (u32 i = 0; i < kBindlessReservedTextureSlots; ++i) {
+        tex_slot_meta_[i] = BindlessTexSlotMeta{
+            .guest_addr = 0u,
+            .width = 1u,
+            .height = 1u,
+            .vk_format = static_cast<u32>(vk::Format::eR8G8B8A8Unorm),
+            .is_srgb = 0u,
+            .is_gpu_rt = 0u,
+            .lookup_eligible = 0u,
+            .live = 1u,
+        };
+    }
     sampler_table_.Reset(max_samplers_, kBindlessReservedSamplerSlots);
     material_table_.Reset(max_materials_);
     material_staging_tracker_.Reset();
@@ -560,13 +574,14 @@ void BindlessRegistry::RepatchMaterialsForTexKeyLocked(const BindlessTexLookupKe
 
 u32 BindlessRegistry::RegisterSampledImageViewGlobal(vk::ImageView view, VAddr guest_addr,
                                                      bool is_srgb, bool lookup_eligible,
-                                                     u8 lookup_priority) noexcept {
+                                                     u8 lookup_priority, u32 width, u32 height,
+                                                     u32 vk_format, bool is_gpu_rt) noexcept {
     BindlessRegistry* inst = s_active_instance_.load(std::memory_order_acquire);
     if (!inst || !view) {
         return kInvalidBindlessSlot;
     }
     return inst->RegisterSampledImageView(view, guest_addr, is_srgb, lookup_eligible,
-                                          lookup_priority);
+                                          lookup_priority, width, height, vk_format, is_gpu_rt);
 }
 
 void BindlessRegistry::UnregisterSampledImageViewGlobal(u32 slot, VAddr guest_addr,
@@ -657,8 +672,8 @@ bool BindlessRegistry::NoteSemMissNameGlobal(const char* name, u32 tex_type, s32
 }
 
 u32 BindlessRegistry::RegisterSampledImageView(vk::ImageView view, VAddr guest_addr, bool is_srgb,
-                                               bool lookup_eligible,
-                                               u8 lookup_priority) noexcept {
+                                               bool lookup_eligible, u8 lookup_priority, u32 width,
+                                               u32 height, u32 vk_format, bool is_gpu_rt) noexcept {
     std::scoped_lock lk{mutex_};
     if (!initialized_) {
         return kInvalidBindlessSlot;
@@ -668,6 +683,18 @@ u32 BindlessRegistry::RegisterSampledImageView(vk::ImageView view, VAddr guest_a
         return kInvalidBindlessSlot;
     }
     WriteTextureDescriptorLocked(slot, view);
+    if (slot < tex_slot_meta_.size()) {
+        tex_slot_meta_[slot] = BindlessTexSlotMeta{
+            .guest_addr = guest_addr,
+            .width = width,
+            .height = height,
+            .vk_format = vk_format,
+            .is_srgb = is_srgb ? u8{1u} : u8{0u},
+            .is_gpu_rt = is_gpu_rt ? u8{1u} : u8{0u},
+            .lookup_eligible = lookup_eligible ? u8{1u} : u8{0u},
+            .live = 1u,
+        };
+    }
     if (lookup_eligible && guest_addr != 0u) {
         u32 active_slot = kInvalidBindlessSlot;
         if (tex_lookup_.Insert(guest_addr, is_srgb, slot, lookup_priority, active_slot)) {
@@ -682,6 +709,9 @@ void BindlessRegistry::UnregisterSampledImageView(u32 slot, VAddr guest_addr,
     std::scoped_lock lk{mutex_};
     if (!initialized_) {
         return;
+    }
+    if (slot < tex_slot_meta_.size() && !tex_alloc_.IsSlotReserved(slot)) {
+        tex_slot_meta_[slot] = BindlessTexSlotMeta{};
     }
     if (guest_addr != 0u) {
         u32 fallback_slot = kInvalidBindlessSlot;
@@ -842,15 +872,41 @@ BindlessMaterialCbAuditSample BindlessRegistry::SnapshotMaterialCbAudit() const 
         if (nontrivial) {
             ++out.mats_with_nontrivial_cb;
         }
+        const bool same_dn =
+            (e.tex_slots[0] == e.tex_slots[1] && e.tex_slots[0] >= kBindlessReservedTextureSlots);
+        if (same_dn && bkt >= static_cast<u32>(GbufPsoBucket::Opaque1Layer) &&
+            bkt <= static_cast<u32>(GbufPsoBucket::AlphaCutout1L)) {
+            ++out.mats_same_diff_norm;
+        }
+        const bool distinct_dn = (e.tex_slots[0] != e.tex_slots[1] &&
+                                  e.tex_slots[0] >= kBindlessReservedTextureSlots &&
+                                  e.tex_slots[1] >= kBindlessReservedTextureSlots);
+        auto fetch_meta = [&](u16 s) noexcept -> BindlessTexSlotMeta {
+            return (s < tex_slot_meta_.size()) ? tex_slot_meta_[s] : BindlessTexSlotMeta{};
+        };
         if (bkt == static_cast<u32>(GbufPsoBucket::Opaque1Layer)) {
+            const bool prev_distinct =
+                out.has_sample_1l &&
+                (out.sample_1l.tex_slots[0] != out.sample_1l.tex_slots[1] &&
+                 out.sample_1l.tex_slots[0] >= kBindlessReservedTextureSlots &&
+                 out.sample_1l.tex_slots[1] >= kBindlessReservedTextureSlots);
             const bool better =
                 !out.has_sample_1l ||
-                (has_nz_diff && nontrivial && out.sample_1l.spec_rough_params[3] == 0.0f);
+                (distinct_dn && !prev_distinct) ||
+                (distinct_dn == prev_distinct && has_nz_diff && nontrivial &&
+                 out.sample_1l.spec_rough_params[3] == 0.0f);
             if (better) {
                 out.sample_1l = e;
+                out.sample_1l_key = material_table_.KeyAt(slot);
+                out.sample_1l_slot0_meta = fetch_meta(e.tex_slots[0]);
                 out.has_sample_1l = true;
             }
         } else if (bkt == static_cast<u32>(GbufPsoBucket::Opaque2LayerAlb)) {
+            const bool prev_distinct =
+                out.has_sample_2l_alb &&
+                (out.sample_2l_alb.tex_slots[0] != out.sample_2l_alb.tex_slots[1] &&
+                 out.sample_2l_alb.tex_slots[0] >= kBindlessReservedTextureSlots &&
+                 out.sample_2l_alb.tex_slots[1] >= kBindlessReservedTextureSlots);
             const bool prev_has_mask = (out.sample_2l_alb.extra_params[1] != 0.0f);
             const bool prev_has_nz_diff =
                 (out.sample_2l_alb.albedo_scale[0] != 0.0f ||
@@ -862,11 +918,15 @@ BindlessMaterialCbAuditSample BindlessRegistry::SnapshotMaterialCbAudit() const 
                  out.sample_2l_alb.uv_scale23[2] != 1.0f);
             const bool better =
                 !out.has_sample_2l_alb ||
-                (has_mask_scale && has_nz_diff && !(prev_has_mask && prev_has_nz_diff)) ||
-                (has_mask_scale == prev_has_mask && has_nz_diff == prev_has_nz_diff &&
-                 has_nonid_uv && !prev_has_uv);
+                (distinct_dn && !prev_distinct) ||
+                (distinct_dn == prev_distinct &&
+                 ((has_mask_scale && has_nz_diff && !(prev_has_mask && prev_has_nz_diff)) ||
+                  (has_mask_scale == prev_has_mask && has_nz_diff == prev_has_nz_diff &&
+                   has_nonid_uv && !prev_has_uv)));
             if (better) {
                 out.sample_2l_alb = e;
+                out.sample_2l_alb_key = material_table_.KeyAt(slot);
+                out.sample_2l_slot0_meta = fetch_meta(e.tex_slots[0]);
                 out.has_sample_2l_alb = true;
             }
         }

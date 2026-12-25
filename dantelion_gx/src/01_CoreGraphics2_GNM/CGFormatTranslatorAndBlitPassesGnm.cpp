@@ -359,6 +359,10 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
         gx_direct_vk::StaticMeshNoteGbufLegacySkipped(cpu1SkippedDelta, rtSkippedDelta,
                                                       anyDiag ? diagDelta : nullptr);
     }
+    gx_direct_vk::StaticMeshNoteGbufPlaceholderStats(
+        __atomic_load_n(&gx_csm::g_gbuf_placeholder_ents_active, __ATOMIC_RELAXED),
+        __atomic_load_n(&gx_csm::g_gbuf_placeholder_ents_total, __ATOMIC_RELAXED),
+        __atomic_load_n(&gx_csm::g_gbuf_placeholder_resynced, __ATOMIC_RELAXED));
 }
 
 namespace Bloodborne::CoreGraphics2::Gnm {
