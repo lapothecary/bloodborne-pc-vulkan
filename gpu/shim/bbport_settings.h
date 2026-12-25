@@ -532,6 +532,8 @@ struct Values {
     std::atomic<bool> dbg_draw_bisect{false};
     std::atomic<bool> dbg_draw_skip_shadow_mdi{false};
     std::atomic<bool> dbg_draw_force_legacy_shadows{false};
+    // Tier 2 Static G-Buffer MDI live A/B toggle (Insert -> Developer Debug when BB_GPU_GBUF_MDI=1).
+    std::atomic<bool> dbg_gbuf_mdi_force_legacy{false};
     // Live Point-Light Inspector (Insert -> Developer Debug only; 0 overhead when OFF).
     std::atomic<bool> dbg_light_inspect{false};
     std::atomic<std::uint64_t> dbg_light_mute_key{0};

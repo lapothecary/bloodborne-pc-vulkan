@@ -634,7 +634,15 @@ __attribute__((visibility("hidden"))) extern uint32_t g_rt_pass_mdi_max_subpass[
 __attribute__((visibility("hidden"))) extern uint32_t g_rt_mixed_cur_frame;
 __attribute__((visibility("hidden"))) extern uint64_t g_rt_mixed_submeshes_skipped;
 
-inline bool LookupRtMixedSkipLockFree(const void* modelRes,
+// Render-Thread Tier 2 Static G-Buffer MDI (`passId == 0x3e, viewIdx == 0, passMode == 0`)
+// per-submesh skip table strictly for Step 3.2 buckets `{Opaque1Layer (1), Opaque2LayerAlb (2)}`
+// on `<Map` entities that have remaining non-Step-3.2 submeshes (never `<Obj`/`<Chr`).
+__attribute__((visibility("hidden"))) extern GxRtMixedSkipEntry g_rt_gbuf_skip_table[kRtMixedSkipSlots];
+__attribute__((visibility("hidden"))) extern uint32_t g_rt_gbuf_mdi_skip_armed;
+__attribute__((visibility("hidden"))) extern uint64_t g_rt_gbuf_submeshes_skipped;
+
+inline bool LookupRtSkipTableLockFree(const GxRtMixedSkipEntry* table,
+                                      const void* modelRes,
                                       uint64_t& outMaskLo,
                                       uint64_t& outMaskHi) noexcept {
     const uintptr_t key = reinterpret_cast<uintptr_t>(modelRes);
@@ -651,7 +659,7 @@ inline bool LookupRtMixedSkipLockFree(const void* modelRes,
     constexpr uint32_t mask = kRtMixedSkipSlots - 1u;
     const uint32_t base = static_cast<uint32_t>(h) & mask;
     for (uint32_t probe = 0u; probe < 32u; ++probe) {
-        const auto& e = g_rt_mixed_skip_table[(base + probe) & mask];
+        const auto& e = table[(base + probe) & mask];
         const uintptr_t cur = __atomic_load_n(&e.modelResPtr, __ATOMIC_ACQUIRE);
         if (cur == 0u) {
             return false;
@@ -679,6 +687,18 @@ inline bool LookupRtMixedSkipLockFree(const void* modelRes,
         }
     }
     return false;
+}
+
+inline bool LookupRtMixedSkipLockFree(const void* modelRes,
+                                      uint64_t& outMaskLo,
+                                      uint64_t& outMaskHi) noexcept {
+    return LookupRtSkipTableLockFree(g_rt_mixed_skip_table, modelRes, outMaskLo, outMaskHi);
+}
+
+inline bool LookupRtGbufSkipLockFree(const void* modelRes,
+                                     uint64_t& outMaskLo,
+                                     uint64_t& outMaskHi) noexcept {
+    return LookupRtSkipTableLockFree(g_rt_gbuf_skip_table, modelRes, outMaskLo, outMaskHi);
 }
 
 // Lock-free seqlock snapshot of true PS CB9 (`lightEnvCBufferData[12]` & `[40..43]`),

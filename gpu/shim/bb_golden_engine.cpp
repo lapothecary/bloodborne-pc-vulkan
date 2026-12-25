@@ -625,6 +625,29 @@ int GX_SYSV_ABI bb_direct_vk_gbuf_mdi_submit_frame(const void* frame_pod) noexce
                : 0;
 }
 
+int GX_SYSV_ABI bb_direct_vk_gbuf_mdi_skip_enabled() noexcept {
+    if (Vulkan::GetGbufMdiMode() != Vulkan::GbufMdiMode::Active) {
+        return 0;
+    }
+    const auto& s = BbSettings::Get();
+    if (s.dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    // Step 3.2 scope: 6-MRT native pass only (7th-MRT Motion Vectors `0xBF` + Temporal Upscaler
+    // `SceneTargets` proxy stay cleanly on legacy until Step 3.3).
+    if (BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff) {
+        return 0;
+    }
+    if (Vulkan::StaticMeshRegistry::IsGbufMotionOrProxyBlockedGlobal()) {
+        return 0;
+    }
+    return 1;
+}
+
+void GX_SYSV_ABI bb_direct_vk_gbuf_mdi_note_skipped(std::uint64_t skipped_draws) noexcept {
+    Vulkan::StaticMeshRegistry::NoteGbufLegacySkippedGlobal(skipped_draws);
+}
+
 int GX_SYSV_ABI bb_direct_vk_static_mesh_is_ready(std::uint32_t entity_slot,
                                                   std::uint32_t expected_gen) noexcept {
     return Vulkan::StaticMeshRegistry::IsEntityGpuReadyGlobal(entity_slot, expected_gen) ? 1 : 0;

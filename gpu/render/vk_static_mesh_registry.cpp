@@ -75,6 +75,8 @@ struct GlobalRegistryBridge {
     std::atomic<u64> submeshes_fb_cutout{0};
     std::atomic<u64> submeshes_fb_bone_obj{0};
     std::atomic<u64> rt_mixed_submeshes_skipped{0};
+    std::atomic<u64> gbuf_legacy_draws_skipped{0};
+    std::atomic<bool> gbuf_motion_or_proxy_blocked{false};
     std::array<std::atomic<u64>, 10> fallback_reasons{};
     std::array<std::atomic<u64>, 8> tex_extract_diag{};
 
@@ -318,6 +320,24 @@ void StaticMeshRegistry::NoteRtMixedSkippedGlobal(u64 skipped_submeshes) noexcep
     if (skipped_submeshes != 0u) {
         Bridge().rt_mixed_submeshes_skipped.fetch_add(skipped_submeshes, std::memory_order_relaxed);
     }
+}
+
+void StaticMeshRegistry::NoteGbufLegacySkippedGlobal(u64 skipped_draws) noexcept {
+    if (skipped_draws != 0u) {
+        Bridge().gbuf_legacy_draws_skipped.fetch_add(skipped_draws, std::memory_order_relaxed);
+    }
+}
+
+u64 StaticMeshRegistry::SnapshotGbufLegacySkippedGlobal() noexcept {
+    return Bridge().gbuf_legacy_draws_skipped.load(std::memory_order_relaxed);
+}
+
+void StaticMeshRegistry::SetGbufMotionOrProxyBlockedGlobal(bool blocked) noexcept {
+    Bridge().gbuf_motion_or_proxy_blocked.store(blocked, std::memory_order_release);
+}
+
+bool StaticMeshRegistry::IsGbufMotionOrProxyBlockedGlobal() noexcept {
+    return Bridge().gbuf_motion_or_proxy_blocked.load(std::memory_order_acquire);
 }
 
 void StaticMeshRegistry::NoteEntityLiveStateGlobal(u32 entity_slot, u32 expected_gen,
@@ -642,6 +662,9 @@ bool StaticMeshRegistry::EnsureGbufGpuResources() {
             instance, 0, state_bytes, VideoCore::MemoryType::HostUncached, "GbufMdiEntityState");
         r.cull_view_buf = std::make_unique<VideoCore::Buffer>(
             instance, 0, view_bytes, VideoCore::MemoryType::HostUncached, "GbufMdiCullView");
+        r.frame_ubo_buf = std::make_unique<VideoCore::Buffer>(
+            instance, 0, sizeof(GpuGbufFrameUbo), VideoCore::MemoryType::HostUncached,
+            "GbufMdiFrameUbo");
         r.indirect_cmd_buf = std::make_unique<VideoCore::Buffer>(
             instance, 0, indirect_bytes, VideoCore::MemoryType::DeviceLocal, "GbufMdiIndirectCmds");
         r.visible_inst_buf = std::make_unique<VideoCore::Buffer>(
@@ -1884,6 +1907,7 @@ bool StaticMeshRegistry::AcquireGbufCullRingSlot(GbufMdiRingSlot& out_slot,
     const u64 slot_count_bytes = static_cast<u64>(kNumGbufMdiBuckets) * 2u * sizeof(u32);
     out_slot.entity_state_buf = slot.entity_state_buf->Handle();
     out_slot.cull_view_buf = slot.cull_view_buf->Handle();
+    out_slot.frame_ubo_buf = slot.frame_ubo_buf ? slot.frame_ubo_buf->Handle() : vk::Buffer{};
     out_slot.indirect_cmd_buf = slot.indirect_cmd_buf->Handle();
     out_slot.visible_inst_buf = slot.visible_inst_buf->Handle();
     out_slot.draw_count_buf = slot.draw_count_buf->Handle();
@@ -1895,6 +1919,10 @@ bool StaticMeshRegistry::AcquireGbufCullRingSlot(GbufMdiRingSlot& out_slot,
         slot.cull_view_buf->mapped_data.empty()
             ? nullptr
             : reinterpret_cast<GpuGbufCullView*>(slot.cull_view_buf->mapped_data.data());
+    out_slot.frame_ubo_mapped =
+        (!slot.frame_ubo_buf || slot.frame_ubo_buf->mapped_data.empty())
+            ? nullptr
+            : reinterpret_cast<GpuGbufFrameUbo*>(slot.frame_ubo_buf->mapped_data.data());
     out_slot.ring_idx = chosen;
     out_slot.max_draws_per_bucket = gbuf_max_draws_per_bucket_;
     out_instance_count = instance_high_water_;
@@ -1908,6 +1936,16 @@ void StaticMeshRegistry::FlushGbufCullViewBuffer(u32 ring_idx) noexcept {
     auto& buf = gbuf_ring_[ring_idx].cull_view_buf;
     if (buf) {
         buf->Flush(0u, std::min<u64>(buf->SizeBytes(), sizeof(GpuGbufCullView)));
+    }
+}
+
+void StaticMeshRegistry::FlushGbufFrameUboBuffer(u32 ring_idx) noexcept {
+    if (ring_idx >= kGbufMdiCullRingSlots) {
+        return;
+    }
+    auto& buf = gbuf_ring_[ring_idx].frame_ubo_buf;
+    if (buf) {
+        buf->Flush(0u, std::min<u64>(buf->SizeBytes(), sizeof(GpuGbufFrameUbo)));
     }
 }
 

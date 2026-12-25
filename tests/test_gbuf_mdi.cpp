@@ -161,11 +161,99 @@ static void TestReverseZCameraRelativeFrustumExtraction() {
     assert(!pointInside(25.0f, 20.0f, 40.0f));
 }
 
+static void TestStep32SkipMaskAndPacking() {
+    // 1. GpuGbufFrameUbo sealed contract (192 B = 12 x vec4, std140)
+    static_assert(sizeof(GpuGbufFrameUbo) == 192u);
+    static_assert(offsetof(GpuGbufFrameUbo, inv_proj_row0) == 0x40u);
+    static_assert(offsetof(GpuGbufFrameUbo, eye_xyz_pad) == 0x80u);
+    static_assert(offsetof(GpuGbufFrameUbo, gparam_lm) == 0x90u);
+    static_assert(offsetof(GpuGbufFrameUbo, default_lm_tint_spec) == 0xA0u);
+
+    // 2. Step 3.2 active bucket mask covers strictly {Opaque1Layer (1), Opaque2LayerAlb (2)};
+    //    NEVER skips Opaque2LayerFull (3), AlphaCutout1L (4), or Fallback (0).
+    static_assert(kGbufMdiStep32BucketMask == ((1u << 1u) | (1u << 2u)));
+    static_assert(kGbufMdiAllAuditBucketMask ==
+                  ((1u << 1u) | (1u << 2u) | (1u << 3u) | (1u << 4u)));
+    assert(!IsGbufStep32RenderBucket(0u));
+    assert(IsGbufStep32RenderBucket(1u));
+    assert(IsGbufStep32RenderBucket(2u));
+    assert(!IsGbufStep32RenderBucket(3u));
+    assert(!IsGbufStep32RenderBucket(4u));
+    assert(!IsGbufStep32RenderBucket(5u));
+
+    // Verify per-submesh skip mask & pure-entity check across multi-LOD entities:
+    //   - Submesh 0 (1L, 2 LODs) + Submesh 1 (2LAlb, 1 LOD) -> pure Step 3.2 (skip all)
+    //   - Submesh 0 (1L) + Submesh 1 (2LFull) -> mixed (skip submesh 0 only, never skip all)
+    const uint8_t pure_buckets[2] = {1u, 2u};
+    uint64_t op_mask = 0ULL, gbuf_mask = 0ULL;
+    uint8_t bkt_mask = 0u;
+    for (uint32_t m = 0; m < 2u; ++m) {
+        op_mask |= (1ULL << m);
+        bkt_mask |= static_cast<uint8_t>(1u << pure_buckets[m]);
+        if (IsGbufStep32RenderBucket(pure_buckets[m])) {
+            gbuf_mask |= (1ULL << m);
+        }
+    }
+    assert(gbuf_mask == op_mask && (bkt_mask & ~0x06u) == 0u);
+
+    const uint8_t mixed_buckets[3] = {1u, 3u, 4u};
+    op_mask = 0ULL;
+    gbuf_mask = 0ULL;
+    bkt_mask = 0u;
+    for (uint32_t m = 0; m < 3u; ++m) {
+        op_mask |= (1ULL << m);
+        bkt_mask |= static_cast<uint8_t>(1u << mixed_buckets[m]);
+        if (IsGbufStep32RenderBucket(mixed_buckets[m])) {
+            gbuf_mask |= (1ULL << m);
+        }
+    }
+    assert(gbuf_mask == 0x1ULL); // ONLY submesh 0 (1L); never 2LFull(1) or Cutout(2)
+    assert(gbuf_mask != op_mask && (bkt_mask & ~0x06u) != 0u);
+
+    // 3. Frame-coherent A/B toggle flags must be mutually independent bit positions.
+    static_assert((kGbufFrameFlagDryRunAudit & kGbufFrameFlagActiveRender) == 0u);
+    auto compute_frame_flags = [](GbufMdiMode mode, bool force_legacy, bool motion_or_proxy) {
+        uint32_t f = (mode == GbufMdiMode::DryRunAudit) ? kGbufFrameFlagDryRunAudit : 0u;
+        if (mode == GbufMdiMode::Active && !force_legacy && !motion_or_proxy) {
+            f |= kGbufFrameFlagActiveRender;
+        }
+        return f;
+    };
+    assert((compute_frame_flags(GbufMdiMode::Active, false, false) & kGbufFrameFlagActiveRender) != 0u);
+    assert((compute_frame_flags(GbufMdiMode::Active, true, false) & kGbufFrameFlagActiveRender) == 0u);
+    assert((compute_frame_flags(GbufMdiMode::Active, false, true) & kGbufFrameFlagActiveRender) == 0u);
+    assert((compute_frame_flags(GbufMdiMode::DryRunAudit, false, false) & kGbufFrameFlagActiveRender) == 0u);
+    assert((compute_frame_flags(GbufMdiMode::DryRunAudit, false, false) & kGbufFrameFlagDryRunAudit) != 0u);
+
+    // 4. Verify pure uint32 bit-unpacking of `GpuMaterialEntry::tex_slots[12]` / `sampler_slots[4]`
+    //    matches GLSL `mat_tex_slot()` / `mat_sampler_slot()` in `gbuf_mdi_{1l,2l_alb}.frag`.
+    GpuMaterialEntry mat{};
+    for (uint16_t i = 0; i < 12u; ++i) {
+        mat.tex_slots[i] = static_cast<uint16_t>(100u + i * 37u);
+    }
+    for (uint16_t i = 0; i < 4u; ++i) {
+        mat.sampler_slots[i] = static_cast<uint16_t>(i);
+    }
+    uint32_t tex_p[6]{};
+    uint32_t samp_p[2]{};
+    std::memcpy(tex_p, mat.tex_slots, sizeof(tex_p));
+    std::memcpy(samp_p, mat.sampler_slots, sizeof(samp_p));
+    for (uint32_t i = 0; i < 12u; ++i) {
+        const uint32_t unpacked = (tex_p[i >> 1u] >> ((i & 1u) * 16u)) & 0xFFFFu;
+        assert(unpacked == mat.tex_slots[i]);
+    }
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const uint32_t unpacked = (samp_p[i >> 1u] >> ((i & 1u) * 16u)) & 0xFFFFu;
+        assert(unpacked == mat.sampler_slots[i]);
+    }
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
     TestSealedStructContracts();
     TestReverseZCameraRelativeFrustumExtraction();
+    TestStep32SkipMaskAndPacking();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

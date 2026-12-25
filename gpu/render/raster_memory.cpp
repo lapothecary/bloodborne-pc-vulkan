@@ -11,6 +11,7 @@
 #include "render/native_stream_consumer.h"
 #include "render/raster_internal.h"
 #include "render/vk_bilateral_blur.h"
+#include "render/vk_bindless_registry.h"
 #include "render/vk_gbuf_mdi.h"
 #include "render/vk_native_postfx.h"
 #include "render/vk_shadow_mdi.h"
@@ -2959,16 +2960,227 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
     if (audit.motion_mrt_active) {
         audit.mrt_mask |= (1u << 7u); // 0xBF when 7th MotionVectors attachment is active
     }
+    audit.live_stencil_op_val = regs.stencil_ref_front.stencil_op_val;
+    audit.live_stencil_mask = regs.stencil_ref_front.stencil_mask;
+    audit.live_stencil_write_mask = regs.stencil_ref_front.stencil_write_mask;
+    audit.live_stencil_enable = regs.depth_control.stencil_enable != 0u;
     audit.valid =
         (audit.color_count >= 6u && audit.has_depth && audit.target_width > 0u &&
          audit.target_height > 0u);
 
-    if (gbuf_mdi_pass->ExecutePhaseACullAndAudit(frame_id, audit)) {
-        // ExecutePhaseACullAndAudit calls `scheduler.EndRendering()` before dispatching
-        // `gbuf_cull.comp`: ALWAYS invalidate `begin_memo` so the following RenderPass never
-        // reuses a stale RenderState (prevents HDR 2-MRT corruption / PSO-SYNC hitches).
+    // Publish live motion/proxy status to CPU 1 (`dantelion_gx`) so Temporal Upscaler (`0xBF`)
+    // or `SceneTargets` raster-scaling proxy automatically falls back to legacy in Step 3.2.
+    StaticMeshRegistry::SetGbufMotionOrProxyBlockedGlobal(audit.motion_mrt_active ||
+                                                          audit.proxy_active);
+
+    const bool force_legacy =
+        BbSettings::Get().dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed);
+    const bool want_active_render =
+        (gbuf_mdi_pass->Mode() == GbufMdiMode::Active) && !force_legacy && audit.valid &&
+        !audit.motion_mrt_active && !audit.proxy_active &&
+        (static_mesh_registry && static_mesh_registry->LiveInstanceCount() > 0u) &&
+        (bindless_registry && bindless_registry->IsAvailable());
+
+    GbufMdiRenderTargets render_targets{};
+    std::array<VideoCore::Image*, 6> resolved_color_imgs{};
+    std::array<VideoCore::Image::BackingImage::PendingClear, 6> saved_color_clears{};
+    std::array<bool, 6> folded_color_clears{};
+    VideoCore::Image* resolved_depth_img = nullptr;
+    VideoCore::Image::BackingImage::PendingClear saved_depth_clear{};
+    bool folded_depth_clear = false;
+
+    if (want_active_render) {
+        // Ensure we are strictly outside any active RenderPass before issuing layout transitions.
+        scheduler.EndRendering();
+
+        RenderState rs{};
+        rs.width = static_cast<u16>(audit.target_width);
+        rs.height = static_cast<u16>(audit.target_height);
+        rs.num_layers = 1u;
+        rs.num_color_attachments = 6u;
+        rs.secondary_contents = 0u;
+
+        bool all_ok = true;
+        for (u32 cb = 0u; cb < 6u; ++cb) {
+            const auto& col_buf = regs.color_buffers[cb];
+            const auto& hint = CbExtent(cb);
+            VideoCore::TextureCache::ImageDesc desc(col_buf, hint);
+            const VideoCore::ImageId img_id = texture_cache.FindImage(desc);
+            if (!img_id) {
+                all_ok = false;
+                break;
+            }
+            texture_cache.UpdateImage(img_id);
+            auto& image = texture_cache.GetImage(img_id);
+            if (VideoCore::True(image.flags & VideoCore::ImageFlagBits::DirectImmutable)) {
+                texture_cache.DemoteDirectImmutable(img_id);
+            }
+            const auto& view = texture_cache.FindRenderTarget(img_id, desc);
+            if (!view.image_view) {
+                all_ok = false;
+                break;
+            }
+            const u32 slice = view.info.range.base.layer;
+            const u32 mip = view.info.range.base.level;
+            bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
+            texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
+            vk::ClearValue clear_value =
+                is_clear ? GcnToVk::ColorBufferClearValue(col_buf) : vk::ClearValue{};
+            if (image.backing &&
+                image.backing->pending_clear.kind ==
+                    VideoCore::Image::BackingImage::PendingClear::Kind::Color &&
+                image.backing->pending_clear.base_level == mip &&
+                image.backing->pending_clear.base_layer == slice &&
+                image.backing->pending_clear.level_count == 1u &&
+                image.backing->pending_clear.layer_count == 1u &&
+                view.info.range.extent.levels == 1u && view.info.range.extent.layers == 1u) {
+                saved_color_clears[cb] = image.backing->pending_clear;
+                folded_color_clears[cb] = true;
+                clear_value.color.uint32 = image.backing->pending_clear.color;
+                is_clear = true;
+                image.backing->pending_clear = {};
+            }
+            runtime.Transit(&image, vk::ImageLayout::eColorAttachmentOptimal,
+                            vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                            vk::AccessFlagBits2::eColorAttachmentWrite |
+                                vk::AccessFlagBits2::eColorAttachmentRead,
+                            desc.view_info.range);
+            image.usage.render_target = 1u;
+            resolved_color_imgs[cb] = &image;
+            rs.width = std::min<u16>(
+                rs.width, static_cast<u16>(std::max(image.info.size.width >> mip, 1u)));
+            rs.height = std::min<u16>(
+                rs.height, static_cast<u16>(std::max(image.info.size.height >> mip, 1u)));
+            rs.color_attachments[cb].image_view = *view.image_view;
+            rs.color_attachments[cb].image_layout = image.backing->state.layout;
+            rs.color_attachments[cb].clear_value = clear_value.color.uint32;
+            rs.color_attachments[cb].is_clear = is_clear ? 1u : 0u;
+            render_targets.color_formats[cb] = image.info.pixel_format;
+        }
+
+        if (all_ok) {
+            const VAddr htile_address = regs.depth_htile_data_base.GetAddress();
+            VideoCore::TextureCache::ImageDesc ddesc(regs.depth_buffer, regs.depth_view,
+                                                     regs.depth_control, htile_address, DbExtent());
+            ddesc.view_info.is_storage = true;
+            const VideoCore::ImageId d_id = texture_cache.FindImage(ddesc);
+            if (!d_id) {
+                all_ok = false;
+            } else {
+                texture_cache.UpdateImage(d_id);
+                auto& dimg = texture_cache.GetImage(d_id);
+                if (VideoCore::True(dimg.flags & VideoCore::ImageFlagBits::DirectImmutable)) {
+                    texture_cache.DemoteDirectImmutable(d_id);
+                }
+                const auto& dview = texture_cache.FindDepthTarget(d_id, ddesc);
+                if (!dview.image_view) {
+                    all_ok = false;
+                } else {
+                    const u32 dslice = dview.info.range.base.layer;
+                    bool is_depth_clear = texture_cache.IsMetaCleared(htile_address, dslice);
+                    bool is_stencil_clear = false;
+                    float depth_clear_val = regs.depth_clear;
+                    u32 stencil_clear_val = regs.stencil_clear;
+                    texture_cache.TouchMeta(htile_address, dslice, false);
+                    if (dimg.backing &&
+                        dimg.backing->pending_clear.kind ==
+                            VideoCore::Image::BackingImage::PendingClear::Kind::DepthStencil &&
+                        dimg.backing->pending_clear.base_level == 0u &&
+                        dimg.backing->pending_clear.base_layer == dslice &&
+                        dimg.backing->pending_clear.level_count == 1u &&
+                        dimg.backing->pending_clear.layer_count == 1u &&
+                        dview.info.range.extent.layers == 1u) {
+                        const auto& pc = dimg.backing->pending_clear;
+                        const bool want_d = (pc.ds_aspect_mask & 1u) != 0u;
+                        const bool want_s = (pc.ds_aspect_mask & 2u) != 0u;
+                        if ((!want_d || regs.depth_buffer.DepthValid()) &&
+                            (!want_s || regs.depth_buffer.StencilValid())) {
+                            saved_depth_clear = pc;
+                            folded_depth_clear = true;
+                            if (want_d && !is_depth_clear) {
+                                is_depth_clear = true;
+                                depth_clear_val = pc.depth;
+                            }
+                            if (want_s) {
+                                is_stencil_clear = true;
+                                stencil_clear_val = pc.stencil;
+                            }
+                            dimg.backing->pending_clear = {};
+                        }
+                    }
+                    const bool has_stencil = dimg.info.props.has_stencil;
+                    const vk::ImageLayout dlayout =
+                        has_stencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                                    : vk::ImageLayout::eDepthAttachmentOptimal;
+                    runtime.Transit(&dimg, dlayout,
+                                    vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                        vk::PipelineStageFlagBits2::eLateFragmentTests,
+                                    vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                        vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                                    ddesc.view_info.range);
+                    dimg.usage.render_target = 1u;
+                    resolved_depth_img = &dimg;
+                    rs.width = std::min<u16>(rs.width, static_cast<u16>(dimg.info.size.width));
+                    rs.height = std::min<u16>(rs.height, static_cast<u16>(dimg.info.size.height));
+                    rs.depth_stencil_attachment.image_view = *dview.image_view;
+                    rs.depth_stencil_attachment.image_layout = dlayout;
+                    rs.depth_stencil_attachment.clear_value[0] = std::bit_cast<u32>(depth_clear_val);
+                    rs.depth_stencil_attachment.clear_value[1] = stencil_clear_val;
+                    rs.depth_stencil_attachment.has_depth = true;
+                    rs.depth_stencil_attachment.depth_clear = is_depth_clear;
+                    rs.depth_stencil_attachment.has_stencil = has_stencil;
+                    rs.depth_stencil_attachment.stencil_clear = is_stencil_clear;
+                    render_targets.depth_format = dimg.info.pixel_format;
+                }
+            }
+        }
+
+        if (all_ok && rs.width > 0u && rs.height > 0u) {
+            runtime.FlushImageBarriers();
+            render_targets.ready = true;
+            render_targets.render_state = rs;
+            render_targets.width = rs.width;
+            render_targets.height = rs.height;
+            // Preserve pass-level stencil bits (bit0=recv_shadow, bit3=pass_kind) while masking
+            // off per-material bits 1..2 in case the triggering legacy draw was a character mesh.
+            render_targets.stencil_ref = regs.depth_control.stencil_enable
+                                             ? (regs.stencil_ref_front.stencil_op_val & 0xF9u)
+                                             : 0u;
+            render_targets.stencil_compare_mask = regs.stencil_ref_front.stencil_mask;
+            render_targets.stencil_write_mask =
+                regs.depth_control.stencil_enable ? regs.stencil_ref_front.stencil_write_mask : 0u;
+        }
+    }
+
+    const bool executed =
+        gbuf_mdi_pass->ExecuteFrame(frame_id, audit, render_targets.ready ? &render_targets : nullptr);
+
+    // If pending clears were folded in anticipation of Phase B rendering, but Phase B did not
+    // execute (e.g. Force-Legacy flip or frame fetch miss), restore them so nothing is ever lost.
+    if (!executed || !gbuf_mdi_pass->Stats().last_rendered_active) {
+        for (u32 cb = 0u; cb < 6u; ++cb) {
+            if (folded_color_clears[cb] && resolved_color_imgs[cb] &&
+                resolved_color_imgs[cb]->backing) {
+                resolved_color_imgs[cb]->backing->pending_clear = saved_color_clears[cb];
+            }
+        }
+        if (folded_depth_clear && resolved_depth_img && resolved_depth_img->backing) {
+            resolved_depth_img->backing->pending_clear = saved_depth_clear;
+        }
+    }
+
+    if (executed) {
+        // ExecuteFrame calls `scheduler.EndRendering()` (and in Active mode binds native 6-MRT
+        // G-Buffer pipelines/dynamic state/Set 2): invalidate ALL cached pass, pipeline, and
+        // dynamic-state memos so the following legacy draw rebinds cleanly with zero corruption.
         begin_memo.valid = false;
+        prepared_pass.valid = false;
         native_stage_a_pass.valid = false;
+        bound_graphics_epoch = 0;
+        bound_graphics_pipeline = nullptr;
+        bound_bucket_pipeline.fill(nullptr);
+        bound_bucket_epoch.fill(0);
+        scheduler.GetDynamicState().Invalidate();
         if (native_consumer) {
             native_consumer->InvalidatePassKeepDyn();
         }

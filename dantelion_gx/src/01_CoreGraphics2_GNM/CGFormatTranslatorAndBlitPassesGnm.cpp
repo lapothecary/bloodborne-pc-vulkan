@@ -228,7 +228,9 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     }
 
     const uint32_t frameId = static_cast<uint32_t>(packedFrameFlags & 0xFFFFFFFFULL);
+    const bool activeRender = (gbufMode == 1u) && (((packedFrameFlags >> 33u) & 1ULL) != 0ULL);
     if (frameId == 0u) {
+        __atomic_store_n(&gx_csm::g_rt_gbuf_mdi_skip_armed, 0u, __ATOMIC_RELEASE);
         return;
     }
 
@@ -284,7 +286,9 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     fsub.cull.vis_mask64 = visMask64;
     fsub.cull.view_flags = ((dgFlag != 0u) ? 1u : 0u) | (1u << 1) | (1u << 2);
     fsub.cull.max_draws_per_bucket = 1024u;
-    fsub.cull.bucket_enable_mask = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
+    fsub.cull.bucket_enable_mask =
+        (gbufMode == 1u) ? ((1u << 1u) | (1u << 2u))
+                         : ((1u << 1u) | (1u << 2u) | (1u << 3u) | (1u << 4u));
 
     float gparamSpecScale = 1.0f;
     gx_csm::ReadGparamCb9(gparamSpecScale, fsub.gparam_lm);
@@ -321,9 +325,10 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     fsub.stencil_ref = gx_csm::kGbufStencilRefDefault;
     fsub.pass_id = rtPassId;
     fsub.view_idx = rtViewIdx;
-    fsub.flags = (gbufMode == 2u) ? 1u : 0u;
+    fsub.flags = ((gbufMode == 2u) ? 1u : 0u) | (activeRender ? 2u : 0u);
 
     if (!gx_direct_vk::GbufMdiSubmitFrame(&fsub)) {
+        __atomic_store_n(&gx_csm::g_rt_gbuf_mdi_skip_armed, 0u, __ATOMIC_RELEASE);
         return;
     }
 
@@ -334,7 +339,14 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     gx_direct_vk::GbufMdiDrawArgs args{};
     args.frame_id = frameId;
     args.flags = fsub.flags;
-    gx_direct_vk::EmitGbufMdiDraw(gnmx_ctx_wrapper + 0x10, args);
+    const bool emitted = gx_direct_vk::EmitGbufMdiDraw(gnmx_ctx_wrapper + 0x10, args);
+    __atomic_store_n(&gx_csm::g_rt_gbuf_mdi_skip_armed, (emitted && activeRender) ? 1u : 0u,
+                     __ATOMIC_RELEASE);
+    const uint64_t gbufSkippedDelta =
+        __atomic_exchange_n(&gx_csm::g_rt_gbuf_submeshes_skipped, 0ULL, __ATOMIC_ACQ_REL);
+    if (gbufSkippedDelta != 0ULL) {
+        gx_direct_vk::StaticMeshNoteGbufLegacySkipped(gbufSkippedDelta);
+    }
 }
 
 namespace Bloodborne::CoreGraphics2::Gnm {

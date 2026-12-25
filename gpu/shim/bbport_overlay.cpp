@@ -57,6 +57,7 @@ extern "C" void runtime_wait_report(double frames);
 #include "game_engine/game_engine_menu.h"
 #include "game_engine/game_engine_movemap.h"
 #include "game_engine/game_engine_registry.h"
+#include "render/vk_static_mesh_registry.h"
 #include "shader/backend/spirv/native_shaders.h"
 
 namespace Vulkan {
@@ -5097,6 +5098,24 @@ void DrawSettingsTabBody(bool& keep_open) {
             }
         }
         ImGui::Spacing();
+        if (Vulkan::GetGbufMdiMode() == Vulkan::GbufMdiMode::Active) {
+            ImGui::SeparatorText(BbSettings::MenuText("Tier 2 Static G-Buffer MDI (A/B)",
+                                                      "Tier 2 Static G-Buffer MDI (A/B)"));
+            bool force_legacy_gbuf = s.dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed);
+            if (ImGui::Checkbox(BbSettings::MenuText("G-Buffer MDI: Force Legacy (A/B)",
+                                                     "G-Buffer MDI: Принуд. Legacy (A/B)"),
+                                &force_legacy_gbuf)) {
+                s.dbg_gbuf_mdi_force_legacy.store(force_legacy_gbuf, std::memory_order_relaxed);
+            }
+            if (Vulkan::StaticMeshRegistry::IsGbufMotionOrProxyBlockedGlobal() ||
+                BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff) {
+                ImGui::SameLine();
+                ImGui::TextDisabled(
+                    "%s", BbSettings::MenuText("(Auto-fallback: Upscaler/Motion MRT active)",
+                                               "(Авто-фоллбэк: активен Upscaler/Motion MRT)"));
+            }
+            ImGui::Spacing();
+        }
         ImGui::SeparatorText(BbSettings::MenuText("Draw Call Bisector & Shadow Inspector (Dev)",
                                                   "Бисекция дроуколов и проверка теней (Dev)"));
         {

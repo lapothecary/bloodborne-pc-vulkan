@@ -29,6 +29,9 @@ __attribute__((visibility("hidden"))) constinit GxRtMixedSkipEntry g_rt_mixed_sk
 __attribute__((visibility("hidden"))) constinit uint32_t g_rt_pass_mdi_max_subpass[64] = {};
 __attribute__((visibility("hidden"))) constinit uint32_t g_rt_mixed_cur_frame = 1u;
 __attribute__((visibility("hidden"))) constinit uint64_t g_rt_mixed_submeshes_skipped = 0ULL;
+__attribute__((visibility("hidden"))) constinit GxRtMixedSkipEntry g_rt_gbuf_skip_table[kRtMixedSkipSlots] = {};
+__attribute__((visibility("hidden"))) constinit uint32_t g_rt_gbuf_mdi_skip_armed = 0u;
+__attribute__((visibility("hidden"))) constinit uint64_t g_rt_gbuf_submeshes_skipped = 0ULL;
 } // namespace gx_csm
 
 namespace {
@@ -198,6 +201,10 @@ struct GxMdiEntityRecord {
     uint8_t   lastActive;
     uint8_t   everReady;
     uint8_t   rtReadyPublished;
+    uint8_t   rtGbufReadyPublished;
+    uint8_t   inRtGbufTable;
+    uint8_t   gbufPureStep32;   // 1 iff 100% of entity submeshes are Step 3.2 buckets {1L, 2LAlb}
+    uint8_t   gbufStep32Subs;   // Count of Step 3.2 submeshes (telemetry on early entity skip)
     uint8_t   isObj;
     uint8_t   nodeKind;         // 1=DispEntity, 2=MapClusterB, 3=MapClusterA
     uint8_t   visibleModelMask; // Bitmask (bits 0..3) of visible ModelIns slots at registration
@@ -205,7 +212,9 @@ struct GxMdiEntityRecord {
 };
 
 struct GxMdiSyncResult {
-    uint8_t     action;     // 0=Legacy, 1=SkipAll(PureOpaqueMdi), 2=MixedMdiReady(RT skip)
+    uint8_t     action;         // 0=Legacy, 1=SkipAll(PureOpaqueMdi), 2=MixedMdiReady(RT skip)
+    uint8_t     gbufSkipAll;    // 1 iff pure Step 3.2 entity is ready+visible for early 0x3e skip
+    uint16_t    gbufStep32Subs; // Submesh count for skipped_legacy telemetry
     const void* modelRes;
     uint64_t    skipMaskLo;
     uint64_t    skipMaskHi;
@@ -219,6 +228,7 @@ __attribute__((visibility("hidden"))) static uint64_t g_mdi_map_cluster_a_seen =
 __attribute__((visibility("hidden"))) static uint32_t g_mdi_area_dg_or[2][8] = {};
 __attribute__((visibility("hidden"))) static uint32_t g_mdi_area_dg_bank = 0u;
 __attribute__((visibility("hidden"))) static uint8_t  g_shadow_bisect_force_legacy = 0u;
+__attribute__((visibility("hidden"))) static uint8_t  g_gbuf_mdi_frame_skip_active = 0u;
 
 static inline void noteLiveAreaDrawGroupMask(const uint32_t* mask8) noexcept {
     const uint32_t bank = __atomic_load_n(&g_mdi_area_dg_bank, __ATOMIC_RELAXED) & 1u;
@@ -303,12 +313,14 @@ static inline uint32_t fillActiveShadowDrawGroup(uint32_t outDg[8]) noexcept {
     return 0u;
 }
 
-// Render-Thread MixedMdi skip table writers (ALWAYS called under `lockMdiTable()`).
+// Render-Thread skip table writers (shared by Shadow MixedMdi and G-Buffer MDI tables;
+// ALWAYS called under `lockMdiTable()`).
 static inline uint32_t packRtMixedState(uint32_t total, uint32_t ready, uint32_t poisoned) noexcept {
     return (total & 0x7FFFu) | ((ready & 0x7FFFu) << 15u) | ((poisoned & 1u) << 30u);
 }
 
-static void rtMixedSkipOnRegisterLocked(uintptr_t key, uint64_t maskLo, uint64_t maskHi,
+static void rtSkipTableOnRegisterLocked(gx_csm::GxRtMixedSkipEntry* table,
+                                        uintptr_t key, uint64_t maskLo, uint64_t maskHi,
                                         uint32_t curFrame) noexcept {
     if (key <= 1u || (maskLo | maskHi) == 0ULL) {
         return;
@@ -319,7 +331,7 @@ static void rtMixedSkipOnRegisterLocked(uintptr_t key, uint64_t maskLo, uint64_t
     int staleSlot = -1;
     for (uint32_t probe = 0u; probe < 32u; ++probe) {
         const uint32_t idx = (base + probe) & mask;
-        auto& e = gx_csm::g_rt_mixed_skip_table[idx];
+        auto& e = table[idx];
         if (e.modelResPtr == key) {
             const uint32_t st = e.state;
             uint32_t total = st & 0x7FFFu;
@@ -367,7 +379,7 @@ static void rtMixedSkipOnRegisterLocked(uintptr_t key, uint64_t maskLo, uint64_t
     if (ins < 0) {
         return;
     }
-    auto& e = gx_csm::g_rt_mixed_skip_table[ins];
+    auto& e = table[ins];
     __atomic_store_n(&e.state, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&e.modelResPtr, static_cast<uintptr_t>(1u), __ATOMIC_RELEASE);
     __atomic_store_n(&e.skipMaskLo, maskLo, __ATOMIC_RELAXED);
@@ -377,14 +389,15 @@ static void rtMixedSkipOnRegisterLocked(uintptr_t key, uint64_t maskLo, uint64_t
     __atomic_store_n(&e.modelResPtr, key, __ATOMIC_RELEASE);
 }
 
-static void rtMixedSkipOnReadyLocked(uintptr_t key, uint32_t curFrame) noexcept {
+static void rtSkipTableOnReadyLocked(gx_csm::GxRtMixedSkipEntry* table,
+                                     uintptr_t key, uint32_t curFrame) noexcept {
     if (key <= 1u) {
         return;
     }
     constexpr uint32_t mask = gx_csm::kRtMixedSkipSlots - 1u;
     const uint32_t base = static_cast<uint32_t>(mixPtr64(key)) & mask;
     for (uint32_t probe = 0u; probe < 32u; ++probe) {
-        auto& e = gx_csm::g_rt_mixed_skip_table[(base + probe) & mask];
+        auto& e = table[(base + probe) & mask];
         if (e.modelResPtr == 0u) {
             return;
         }
@@ -403,14 +416,15 @@ static void rtMixedSkipOnReadyLocked(uintptr_t key, uint32_t curFrame) noexcept 
     }
 }
 
-static void rtMixedSkipTouchFrameLocked(uintptr_t key, uint32_t curFrame) noexcept {
+static void rtSkipTableTouchFrameLocked(gx_csm::GxRtMixedSkipEntry* table,
+                                        uintptr_t key, uint32_t curFrame) noexcept {
     if (key <= 1u) {
         return;
     }
     constexpr uint32_t mask = gx_csm::kRtMixedSkipSlots - 1u;
     const uint32_t base = static_cast<uint32_t>(mixPtr64(key)) & mask;
     for (uint32_t probe = 0u; probe < 32u; ++probe) {
-        auto& e = gx_csm::g_rt_mixed_skip_table[(base + probe) & mask];
+        auto& e = table[(base + probe) & mask];
         if (e.modelResPtr == 0u) {
             return;
         }
@@ -421,14 +435,15 @@ static void rtMixedSkipTouchFrameLocked(uintptr_t key, uint32_t curFrame) noexce
     }
 }
 
-static void rtMixedSkipOnRetireLocked(uintptr_t key, bool wasReadyPublished) noexcept {
+static void rtSkipTableOnRetireLocked(gx_csm::GxRtMixedSkipEntry* table,
+                                      uintptr_t key, bool wasReadyPublished) noexcept {
     if (key <= 1u) {
         return;
     }
     constexpr uint32_t mask = gx_csm::kRtMixedSkipSlots - 1u;
     const uint32_t base = static_cast<uint32_t>(mixPtr64(key)) & mask;
     for (uint32_t probe = 0u; probe < 32u; ++probe) {
-        auto& e = gx_csm::g_rt_mixed_skip_table[(base + probe) & mask];
+        auto& e = table[(base + probe) & mask];
         if (e.modelResPtr == 0u) {
             return;
         }
@@ -457,14 +472,15 @@ static void rtMixedSkipOnRetireLocked(uintptr_t key, bool wasReadyPublished) noe
     }
 }
 
-static void rtMixedSkipPoisonIfPresentLocked(uintptr_t key) noexcept {
+static void rtSkipTablePoisonIfPresentLocked(gx_csm::GxRtMixedSkipEntry* table,
+                                             uintptr_t key) noexcept {
     if (key <= 1u) {
         return;
     }
     constexpr uint32_t mask = gx_csm::kRtMixedSkipSlots - 1u;
     const uint32_t base = static_cast<uint32_t>(mixPtr64(key)) & mask;
     for (uint32_t probe = 0u; probe < 32u; ++probe) {
-        auto& e = gx_csm::g_rt_mixed_skip_table[(base + probe) & mask];
+        auto& e = table[(base + probe) & mask];
         if (e.modelResPtr == 0u) {
             return;
         }
@@ -474,6 +490,39 @@ static void rtMixedSkipPoisonIfPresentLocked(uintptr_t key) noexcept {
             return;
         }
     }
+}
+
+static inline void rtMixedSkipOnRegisterLocked(uintptr_t key, uint64_t maskLo, uint64_t maskHi,
+                                               uint32_t curFrame) noexcept {
+    rtSkipTableOnRegisterLocked(gx_csm::g_rt_mixed_skip_table, key, maskLo, maskHi, curFrame);
+}
+static inline void rtMixedSkipOnReadyLocked(uintptr_t key, uint32_t curFrame) noexcept {
+    rtSkipTableOnReadyLocked(gx_csm::g_rt_mixed_skip_table, key, curFrame);
+}
+static inline void rtMixedSkipTouchFrameLocked(uintptr_t key, uint32_t curFrame) noexcept {
+    rtSkipTableTouchFrameLocked(gx_csm::g_rt_mixed_skip_table, key, curFrame);
+}
+static inline void rtMixedSkipOnRetireLocked(uintptr_t key, bool wasReadyPublished) noexcept {
+    rtSkipTableOnRetireLocked(gx_csm::g_rt_mixed_skip_table, key, wasReadyPublished);
+}
+static inline void rtMixedSkipPoisonIfPresentLocked(uintptr_t key) noexcept {
+    rtSkipTablePoisonIfPresentLocked(gx_csm::g_rt_mixed_skip_table, key);
+}
+static inline void rtGbufSkipOnRegisterLocked(uintptr_t key, uint64_t maskLo, uint64_t maskHi,
+                                              uint32_t curFrame) noexcept {
+    rtSkipTableOnRegisterLocked(gx_csm::g_rt_gbuf_skip_table, key, maskLo, maskHi, curFrame);
+}
+static inline void rtGbufSkipOnReadyLocked(uintptr_t key, uint32_t curFrame) noexcept {
+    rtSkipTableOnReadyLocked(gx_csm::g_rt_gbuf_skip_table, key, curFrame);
+}
+static inline void rtGbufSkipTouchFrameLocked(uintptr_t key, uint32_t curFrame) noexcept {
+    rtSkipTableTouchFrameLocked(gx_csm::g_rt_gbuf_skip_table, key, curFrame);
+}
+static inline void rtGbufSkipOnRetireLocked(uintptr_t key, bool wasReadyPublished) noexcept {
+    rtSkipTableOnRetireLocked(gx_csm::g_rt_gbuf_skip_table, key, wasReadyPublished);
+}
+static inline void rtGbufSkipPoisonIfPresentLocked(uintptr_t key) noexcept {
+    rtSkipTablePoisonIfPresentLocked(gx_csm::g_rt_gbuf_skip_table, key);
 }
 
 static inline void lockMdiTable() noexcept {
@@ -535,6 +584,9 @@ static void deactivateMdiTrackedEntity(const void* pNode) noexcept {
         if (rec.nodePtr == key) {
             if (rec.isObj == 0u && rec.entityClass == 2u) {
                 rtMixedSkipOnRetireLocked(rec.modelResPtr, rec.rtReadyPublished != 0u);
+            }
+            if (rec.inRtGbufTable != 0u) {
+                rtGbufSkipOnRetireLocked(rec.modelResPtr, rec.rtGbufReadyPublished != 0u);
             }
             if (rec.entitySlot != 0xFFFFFFFFu && rec.entityGen != 0u) {
                 gx_direct_vk::StaticMeshReleaseSlot(rec.entitySlot, rec.entityGen);
@@ -948,7 +1000,10 @@ static inline void classifyFlverGbufMaterial(
     uint32_t info8c,
     uint16_t numVbs,
     bool hasNormal,
+    bool hasTangent,
     bool hasUv0,
+    bool attrsValidFor1L,
+    bool attrsValidFor2LAlb,
     uint16_t uv1Offset,
     const uint64_t texAddrs[12],
     uint16_t texSrgbMask,
@@ -1068,8 +1123,23 @@ static inline void classifyFlverGbufMaterial(
                                     evalCb[regIdx * 4u + 3u] = 1.0f;
                                 }
                             } else if (vfn10 == vfnDispatch) {
-                                const uintptr_t applyFn = *reinterpret_cast<const uintptr_t*>(
+                                uintptr_t applyFn = *reinterpret_cast<const uintptr_t*>(
                                     param + gx_csm::kMatParamApplyCbFnPtrOffset);
+                                if ((applyFn & 1u) != 0u) {
+                                    // Virtual member-function pointer (Itanium C++ ABI, eboot 0x0e4c458).
+                                    const ptrdiff_t thisAdj = *reinterpret_cast<const ptrdiff_t*>(
+                                        param + gx_csm::kMatParamApplyCbFnPtrOffset + 8u);
+                                    const auto* adjObj = param + thisAdj;
+                                    if (isSaneGuestPtr(adjObj)) {
+                                        const auto* adjVtbl =
+                                            *reinterpret_cast<const uintptr_t* const*>(adjObj);
+                                        if (isSaneGuestPtr(adjVtbl)) {
+                                            applyFn = *reinterpret_cast<const uintptr_t*>(
+                                                reinterpret_cast<const uint8_t*>(adjVtbl) +
+                                                (applyFn - 1u));
+                                        }
+                                    }
+                                }
                                 if (applyFn == fnApplyBasic) {
                                     const uint32_t regIdx = *reinterpret_cast<const uint32_t*>(
                                         param + gx_csm::kMatParamRegIndexOffset);
@@ -1149,10 +1219,14 @@ static inline void classifyFlverGbufMaterial(
     }
     mixFloat(outAlphaRef);
 
+    const bool specialStencilMat =
+        isSaneGuestPtr(resolvedMat) && (resolvedMat[0x25u] != 0u || resolvedMat[0x29u] != 0u);
     if (numVbs > 1u) {
         outFbReason = 4u; // MultiVbStream
-    } else if (!hasNormal || !hasUv0) {
+    } else if (!hasNormal || !hasUv0 || !hasTangent || !attrsValidFor1L) {
         outFbReason = 5u; // MissingAttrs
+    } else if (specialStencilMat) {
+        outFbReason = 7u; // Special per-material stencil bits (stay on legacy)
     } else if (!isSaneGuestPtr(flverMat)) {
         outFbReason = 1u; // UnsupportedSpx
     } else {
@@ -1192,9 +1266,13 @@ static inline void classifyFlverGbufMaterial(
                 if (u16ContainsAscii(spx, slen, "Env")) outFlagsExtra |= 2u; // HasEnvMap
                 if (uv1Offset != 0xFFFFu) outFlagsExtra |= 8u;               // HasUV1/Detail
                 if (u16ContainsAscii(spx, slen, "DirtMask")) {
-                    outFlagsExtra |= 4u; // TwoLayer
-                    outBucket = 2u;      // GbufPsoBucket::Opaque2LayerAlb
-                    outFbReason = 0u;
+                    if (attrsValidFor2LAlb) {
+                        outFlagsExtra |= 4u; // TwoLayer
+                        outBucket = 2u;      // GbufPsoBucket::Opaque2LayerAlb
+                        outFbReason = 0u;
+                    } else {
+                        outFbReason = 5u; // MissingAttrs (requires packed s16 UV1)
+                    }
                 } else if (u16ContainsAscii(spx, slen, "Mul")) {
                     outFlagsExtra |= 4u; // TwoLayer
                     outBucket = 3u;      // GbufPsoBucket::Opaque2LayerFull
@@ -1525,6 +1603,7 @@ static bool extractSubmeshesFromModelRes(
     uint64_t& outGbufSkipMaskLo,
     uint64_t& outGbufSkipMaskHi,
     uint8_t& outGbufBucketMask,
+    uint32_t& outGbufStep32SubCount,
     GxExtractFailCounts& outFails) noexcept {
     if (!isSaneGuestPtr(model)) {
         return false;
@@ -1719,7 +1798,12 @@ static bool extractSubmeshesFromModelRes(
         uint8_t attrColOff = 0xFFu;
         uint8_t attrNrmFmt = 0u;
         uint8_t attrUvFmt = 0u;
+        uint8_t attrPosFmt = 0u;
+        uint8_t attrTanFmt = 0u;
+        uint8_t attrColFmt = 0u;
+        uint8_t attrUv1Fmt = 0u;
         bool hasNormal = false;
+        bool hasTangent = false;
         bool hasUv0 = false;
         if (isSaneGuestPtr(layoutTable) && vbLayoutIdx < layoutCount && layoutCount <= 256u) {
             const uint8_t* ble =
@@ -1746,26 +1830,47 @@ static bool extractSubmeshesFromModelRes(
                     }
                     if (sem == 0u && sidx == 0u) {
                         attrPosOff = static_cast<uint16_t>(boff);
+                        attrPosFmt = static_cast<uint8_t>(fmt & 0xFFu);
                     } else if (sem == 3u && sidx == 0u) {
                         attrNrmOff = static_cast<uint16_t>(boff);
                         attrNrmFmt = static_cast<uint8_t>(fmt & 0xFFu);
                         hasNormal = true;
                     } else if (sem == 6u && sidx == 0u) {
                         attrTanOff = static_cast<uint16_t>(boff);
+                        attrTanFmt = static_cast<uint8_t>(fmt & 0xFFu);
+                        hasTangent = true;
                     } else if (sem == 6u && sidx == 1u) {
                         attrTan1Off = static_cast<uint16_t>(boff);
                     } else if (sem == 9u && (attrColOff == 0xFFu || sidx == 1u)) {
                         attrColOff = static_cast<uint8_t>(boff & 0xFFu);
+                        attrColFmt = static_cast<uint8_t>(fmt & 0xFFu);
                     } else if (sem == 5u && sidx == 0u) {
                         attrUv0Off = static_cast<uint16_t>(boff);
                         attrUvFmt = static_cast<uint8_t>(fmt & 0xFFu);
                         hasUv0 = true;
                     } else if (sem == 5u && sidx == 1u) {
                         attrUv1Off = static_cast<uint16_t>(boff);
+                        attrUv1Fmt = static_cast<uint8_t>(fmt & 0xFFu);
                     }
                 }
             }
         }
+        // Sealed DXGI_FORMAT values from eboot.bin `sub_e4faa0` table (file 0x472ea80):
+        //   Pos=6 (R32G32B32_FLOAT), Nrm/Tan=30 (R8G8B8A8_UINT), Col=28 (R8G8B8A8_UNORM),
+        //   UV=14 (R16G16B16A16_SINT) or 38 (R16G16_SINT). All BDA pulls require 4-byte alignment.
+        const bool attrsValidFor1L =
+            ((vbStride & 3u) == 0u) &&
+            (attrPosFmt == 6u && (attrPosOff & 3u) == 0u && attrPosOff + 12u <= vbStride) &&
+            (attrNrmFmt == 30u && (attrNrmOff & 3u) == 0u && attrNrmOff + 4u <= vbStride) &&
+            (attrTanFmt == 30u && (attrTanOff & 3u) == 0u && attrTanOff + 4u <= vbStride) &&
+            ((attrUvFmt == 14u && (attrUv0Off & 3u) == 0u && attrUv0Off + 8u <= vbStride) ||
+             (attrUvFmt == 38u && (attrUv0Off & 3u) == 0u && attrUv0Off + 4u <= vbStride)) &&
+            (attrColOff == 0xFFu ||
+             (attrColFmt == 28u && (attrColOff & 3u) == 0u && static_cast<uint32_t>(attrColOff) + 4u <= vbStride));
+        const bool attrsValidFor2LAlb =
+            attrsValidFor1L && (attrUv1Off != 0xFFFFu) &&
+            (attrUv1Fmt == 38u || attrUv1Fmt == 14u) &&
+            ((attrUv1Off & 3u) == 0u) && (attrUv1Off + 4u <= vbStride);
         uint64_t matTexAddrs[12]{};
         uint16_t matTexSrgbMask = 0u;
         uint16_t matTexPresentMask = 0u;
@@ -1783,11 +1888,11 @@ static bool extractSubmeshesFromModelRes(
         float matCbReg1[4]{1.0f, 1.0f, 1.0f, 0.0f};
         float matExtraParams[4]{0.0f, 0.0f, 0.0f, 0.0f};
         float matAlphaRef = 0.0f;
-        classifyFlverGbufMaterial(mat, flverMat, matFlags, info8c, numVbs, hasNormal, hasUv0,
-                                  attrUv1Off, matTexAddrs, matTexSrgbMask, matSamplerWrapPack,
-                                  matUvScale01, matUvScale23, gbufBucket, gbufFbReason,
-                                  matFlagsExtra, matKeyHash, matCbReg0, matCbReg1,
-                                  matExtraParams, matAlphaRef);
+        classifyFlverGbufMaterial(mat, flverMat, matFlags, info8c, numVbs, hasNormal, hasTangent,
+                                  hasUv0, attrsValidFor1L, attrsValidFor2LAlb, attrUv1Off,
+                                  matTexAddrs, matTexSrgbMask, matSamplerWrapPack, matUvScale01,
+                                  matUvScale23, gbufBucket, gbufFbReason, matFlagsExtra, matKeyHash,
+                                  matCbReg0, matCbReg1, matExtraParams, matAlphaRef);
         if (isCutoutGbufOnly && gbufBucket != 4u) {
             continue;
         }
@@ -1957,11 +2062,16 @@ static bool extractSubmeshesFromModelRes(
             }
             if (gbufBucket >= 1u && gbufBucket <= 4u) {
                 outGbufBucketMask |= static_cast<uint8_t>(1u << gbufBucket);
+            }
+            // Step 3.2 active legacy skip covers strictly `{Opaque1Layer (1), Opaque2LayerAlb (2)}`.
+            // NEVER skip `Opaque2LayerFull (3)`, `AlphaCutout1L (4)`, or `Fallback (0)`.
+            if (gbufBucket == 1u || gbufBucket == 2u) {
                 if (m < 64) {
                     outGbufSkipMaskLo |= (1ULL << static_cast<uint32_t>(m));
                 } else {
                     outGbufSkipMaskHi |= (1ULL << static_cast<uint32_t>(m - 64));
                 }
+                ++outGbufStep32SubCount;
             }
         }
     }
@@ -2070,6 +2180,9 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
                 if (rec.isObj == 0u && rec.entityClass == 2u) {
                     rtMixedSkipOnRetireLocked(rec.modelResPtr, rec.rtReadyPublished != 0u);
                 }
+                if (rec.inRtGbufTable != 0u) {
+                    rtGbufSkipOnRetireLocked(rec.modelResPtr, rec.rtGbufReadyPublished != 0u);
+                }
                 rec = {};
                 rec.nodePtr = 1u;
                 rec.entitySlot = 0xFFFFFFFFu;
@@ -2092,17 +2205,22 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
         const uintptr_t mres = rec.modelResPtr;
         const uint64_t smLo  = rec.skipMaskLo;
         const uint64_t smHi  = rec.skipMaskHi;
+        const uint8_t gbufPure = rec.gbufPureStep32;
+        const uint16_t gbufSubCnt = rec.gbufStep32Subs;
         const bool ready = gx_direct_vk::StaticMeshIsReady(eslot, egen);
+        bool gbufReadyGraced = false;
         if (ready) {
             if (rec.everReady == 0u) {
                 rec.everReady = 1u;
                 rec.readySinceFrame = curFrame;
             }
+            const bool graced = (static_cast<uint32_t>(curFrame - rec.readySinceFrame) >= 1u);
+            gbufReadyGraced = graced;
             if (rec.isObj == 0u && ecls == 2u) {
                 if (rec.rtReadyPublished == 0u) {
                     // 1-frame grace ensures Render Thread playing back frame F-1 cannot skip
                     // opaque submeshes before GPU MDI actually includes this entity.
-                    if (static_cast<uint32_t>(curFrame - rec.readySinceFrame) >= 1u) {
+                    if (graced) {
                         rec.rtReadyPublished = 1u;
                         rtMixedSkipOnReadyLocked(mres, curFrame);
                     }
@@ -2110,11 +2228,24 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
                     rtMixedSkipTouchFrameLocked(mres, curFrame);
                 }
             }
+            if (rec.inRtGbufTable != 0u) {
+                if (rec.rtGbufReadyPublished == 0u) {
+                    if (graced) {
+                        rec.rtGbufReadyPublished = 1u;
+                        rtGbufSkipOnReadyLocked(mres, curFrame);
+                    }
+                } else {
+                    rtGbufSkipTouchFrameLocked(mres, curFrame);
+                }
+            }
         } else if (rec.everReady != 0u) {
             // Buffer retired on GPU (map unload/reload at same address): place tombstone so
             // open-addressed probe chains remain intact and re-register next pass.
             if (rec.isObj == 0u && ecls == 2u) {
                 rtMixedSkipOnRetireLocked(mres, rec.rtReadyPublished != 0u);
+            }
+            if (rec.inRtGbufTable != 0u) {
+                rtGbufSkipOnRetireLocked(mres, rec.rtGbufReadyPublished != 0u);
             }
             rec = {};
             rec.nodePtr = 1u;
@@ -2131,15 +2262,18 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
         if (stateChanged) {
             gx_direct_vk::StaticMeshNoteLiveState(eslot, egen, visible, curLod);
         }
+        const uint8_t gbufSkipAll =
+            (gbufMode == 1u && gbufReadyGraced && visible && gbufPure != 0u) ? 1u : 0u;
         if (mdiMode == 1u && ready && visible) {
             if (ecls == 1u) {
-                return GxMdiSyncResult{1u, nullptr, 0ULL, 0ULL};
+                return GxMdiSyncResult{1u, gbufSkipAll, gbufSubCnt, nullptr, 0ULL, 0ULL};
             }
             if (ecls == 2u && mres != 0u && (smLo | smHi) != 0ULL) {
-                return GxMdiSyncResult{2u, reinterpret_cast<const void*>(mres), smLo, smHi};
+                return GxMdiSyncResult{2u, gbufSkipAll, gbufSubCnt,
+                                       reinterpret_cast<const void*>(mres), smLo, smHi};
             }
         }
-        return {};
+        return GxMdiSyncResult{0u, gbufSkipAll, gbufSubCnt, nullptr, 0ULL, 0ULL};
     }
     if (emptySlot < 0) {
         unlockMdiTable();
@@ -2160,6 +2294,8 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
     uint64_t gbufMaskLo = 0ULL;
     uint64_t gbufMaskHi = 0ULL;
     uint8_t gbufBucketMask = 0u;
+    uint32_t gbufStep32SubCount = 0u;
+    uint32_t dispModelCnt = 0u;
     uintptr_t modelResAddr = 0u;
     uint32_t lodBitmask = 1u;
     uint8_t initLod = 0u;
@@ -2216,6 +2352,7 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
             fbRec.nodeKind = 2u;
             lockMdiTable();
             rtMixedSkipPoisonIfPresentLocked(mresAddr);
+            rtGbufSkipPoisonIfPresentLocked(mresAddr);
             const bool inserted = insertMdiTableRecordLocked(key, hidx, fbRec);
             unlockMdiTable();
             if (inserted) {
@@ -2226,7 +2363,8 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
         if (!extractSubmeshesFromModelRes(modelRes, nullptr, 1u, 0u, ~0ULL, ~0ULL, subs, 64u,
                                           totalSubsOut, opaqueCnt, fallbackCnt, windOrSkinCnt,
                                           totalShadowCnt, opaqueMaskLo, opaqueMaskHi,
-                                          gbufMaskLo, gbufMaskHi, gbufBucketMask, failCounts)) {
+                                          gbufMaskLo, gbufMaskHi, gbufBucketMask,
+                                          gbufStep32SubCount, failCounts)) {
             return {}; // GPU buffers not ready yet -> retry next frame
         }
         modelResAddr = reinterpret_cast<uintptr_t>(modelRes);
@@ -2341,7 +2479,7 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
                                               totalSubsOut, opaqueCnt, fallbackCnt, windOrSkinCnt,
                                               totalShadowCnt, opaqueMaskLo, opaqueMaskHi,
                                               gbufMaskLo, gbufMaskHi, gbufBucketMask,
-                                              failCounts)) {
+                                              gbufStep32SubCount, failCounts)) {
                 return {}; // GPU buffers not ready yet
             }
             if (chosenMat == nullptr) {
@@ -2353,6 +2491,7 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
                 regDispMaskHi = curDispHi;
             }
         }
+        dispModelCnt = modelCnt;
         if (pCur != pHead) {
             ++fallbackCnt; // More than 4 ModelIns on one entity -> stay Fallback
         }
@@ -2369,6 +2508,7 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
             gbufMaskLo = 0ULL;
             gbufMaskHi = 0ULL;
             gbufBucketMask = 0u;
+            gbufStep32SubCount = 0u;
         }
         if (chosenMat == nullptr) {
             if (fallbackCnt > 0u) {
@@ -2431,6 +2571,7 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
         lockMdiTable();
         if (modelResAddr != 0u) {
             rtMixedSkipPoisonIfPresentLocked(modelResAddr);
+            rtGbufSkipPoisonIfPresentLocked(modelResAddr);
         }
         const bool inserted = insertMdiTableRecordLocked(key, hidx, fbRec);
         unlockMdiTable();
@@ -2462,6 +2603,27 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
     if (eslot == 0xFFFFFFFFu || egen == 0u) {
         return {};
     }
+
+    // Step 3.2 purity check: 100% of submeshes belong strictly to `{Opaque1Layer (1), Opaque2LayerAlb (2)}`
+    // (zero fallback/alpha/wind/2LFull/Cutout submeshes). Mixed `<Obj` or multi-ModelIns entities that
+    // are not 100% pure Step 3.2 keep Tier 1 Shadow MDI intact, but clear `pso_bucket_id` to 0 in
+    // Active G-Buffer mode so they stay cleanly on legacy G-Buffer with zero double-drawing.
+    const bool gbufPureStep32 =
+        (cls == 1u) && (opaqueCnt > 0u) && (gbufMaskLo == opaqueMaskLo) &&
+        (gbufMaskHi == opaqueMaskHi) && ((gbufMaskLo | gbufMaskHi) != 0ULL) &&
+        ((gbufBucketMask & ~0x06u) == 0u);
+    if (gbufMode == 1u && (isObj || dispModelCnt > 1u) && !gbufPureStep32) {
+        for (uint32_t si = 0u; si < totalSubsOut; ++si) {
+            subs[si].pso_bucket_id = 0u;
+        }
+        gbufMaskLo = 0ULL;
+        gbufMaskHi = 0ULL;
+        gbufBucketMask = 0u;
+        gbufStep32SubCount = 0u;
+    }
+    const bool registerInRtGbufTable =
+        (!isObj && dispModelCnt <= 1u && !gbufPureStep32 &&
+         modelResAddr != 0u && (gbufMaskLo | gbufMaskHi) != 0ULL);
 
     if (cls == 2u) {
         hdr.entity_flags |= (1u << 3); // kInstFlagMixedEntity
@@ -2498,6 +2660,10 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
     liveRec.entityClass = cls;
     liveRec.lastLod = initLod;
     liveRec.lastActive = 1u;
+    liveRec.inRtGbufTable = registerInRtGbufTable ? 1u : 0u;
+    liveRec.gbufPureStep32 = gbufPureStep32 ? 1u : 0u;
+    liveRec.gbufStep32Subs =
+        static_cast<uint8_t>((gbufStep32SubCount < 255u) ? gbufStep32SubCount : 255u);
     liveRec.isObj = static_cast<uint8_t>(isObj ? 1u : 0u);
     liveRec.nodeKind = nodeKind;
     liveRec.visibleModelMask = regVisModelMask;
@@ -2508,11 +2674,19 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
         if (isObj) {
             if (modelResAddr != 0u) {
                 rtMixedSkipPoisonIfPresentLocked(modelResAddr);
+                rtGbufSkipPoisonIfPresentLocked(modelResAddr);
             }
-        } else if (cls == 2u) {
-            rtMixedSkipOnRegisterLocked(modelResAddr, opaqueMaskLo, opaqueMaskHi, curFrame);
-        } else if (cls == 3u && modelResAddr != 0u) {
-            rtMixedSkipPoisonIfPresentLocked(modelResAddr);
+        } else {
+            if (cls == 2u) {
+                rtMixedSkipOnRegisterLocked(modelResAddr, opaqueMaskLo, opaqueMaskHi, curFrame);
+            } else if (cls == 3u && modelResAddr != 0u) {
+                rtMixedSkipPoisonIfPresentLocked(modelResAddr);
+            }
+            if (registerInRtGbufTable) {
+                rtGbufSkipOnRegisterLocked(modelResAddr, gbufMaskLo, gbufMaskHi, curFrame);
+            } else if (!gbufPureStep32 && modelResAddr != 0u) {
+                rtGbufSkipPoisonIfPresentLocked(modelResAddr);
+            }
         }
     }
     unlockMdiTable();
@@ -3698,39 +3872,60 @@ struct FastBvhTraverseCtx {
 // Fast Main-Scene (`passId == 0x3e, viewIdx == 0`) static `<Map` / stationary rigid `<Obj` sync:
 // ensures distant, non-shadow, and cached static architecture is registered into `StaticMeshRegistry`
 // and keeps `EntityLiveState` (active + main-camera `resolved_lod`) up to date for `gbuf_cull.comp`.
-static inline void syncStaticEntityForGbufMainPass(uint8_t* entity, uint32_t curFrame) noexcept {
+// Returns true iff this entity is 100% covered by Step 3.2 `{1L, 2LAlb}` GPU MDI and may skip
+// legacy `EmitToPass` early on CPU 1 (saving `sub_21c3f60` / CB upload / command packing).
+static inline bool syncStaticEntityForGbufMainPass(uint8_t* entity, uint32_t curFrame) noexcept {
     if (!isSaneGuestPtr(entity)) {
-        return;
+        return false;
     }
     const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(entity);
     const uintptr_t dispVtbl = GX_VMA(gx_csm::kVmaVtblSprjModelDispEntity);
     const uintptr_t clusBVtbl = GX_VMA(gx_csm::kVmaVtblMapClusterB);
     if (vtbl != dispVtbl && vtbl != clusBVtbl) {
-        return;
+        return false;
     }
     uint64_t mapLo = 0ULL, mapHi = 0ULL, objLo = 0ULL, objHi = 0ULL;
     if (!resolveStaticCategoryMasks(mapLo, mapHi, objLo, objHi)) {
-        return;
+        return false;
     }
+    const bool allowSkip =
+        (__atomic_load_n(&g_gbuf_mdi_frame_skip_active, __ATOMIC_ACQUIRE) != 0u);
     if (vtbl == clusBVtbl) {
         uint64_t lo = 0ULL, hi = 0ULL;
         std::memcpy(&lo, entity + gx_csm::kMapClusterCategoryMaskOffset, 8u);
         std::memcpy(&hi, entity + gx_csm::kMapClusterCategoryMaskOffset + 8u, 8u);
         if (lo == mapLo && hi == mapHi) {
-            (void)syncStaticEntityForMdi(entity);
+            const GxMdiSyncResult res = syncStaticEntityForMdi(entity);
+            if (allowSkip && res.gbufSkipAll != 0u) {
+                __atomic_fetch_add(&gx_csm::g_rt_gbuf_submeshes_skipped,
+                                   static_cast<uint64_t>(res.gbufStep32Subs), __ATOMIC_RELAXED);
+                return true;
+            }
         }
-        return;
+        return false;
     }
     uint64_t catLo = 0ULL, catHi = 0ULL;
     std::memcpy(&catLo, entity + gx_csm::kModelDispCategoryMaskOffset, 8u);
     std::memcpy(&catHi, entity + gx_csm::kModelDispCategoryMaskOffset + 8u, 8u);
     if (catLo == mapLo && catHi == mapHi) {
-        (void)syncStaticEntityForMdi(entity);
+        const GxMdiSyncResult res = syncStaticEntityForMdi(entity);
+        if (allowSkip && res.gbufSkipAll != 0u) {
+            __atomic_fetch_add(&gx_csm::g_rt_gbuf_submeshes_skipped,
+                               static_cast<uint64_t>(res.gbufStep32Subs), __ATOMIC_RELAXED);
+            return true;
+        }
     } else if (catLo == objLo && catHi == objHi) {
-        if (classifyCsmCasterNode(entity, curFrame).inStaticSet) {
-            (void)syncStaticEntityForMdi(entity);
+        const CsmNodeClass cls = classifyCsmCasterNode(entity, curFrame);
+        if (cls.inStaticSet) {
+            const GxMdiSyncResult res = syncStaticEntityForMdi(entity);
+            if (allowSkip && cls.skipDraw && res.gbufSkipAll != 0u) {
+                __atomic_fetch_add(&gx_csm::g_rt_gbuf_submeshes_skipped,
+                                   static_cast<uint64_t>(res.gbufStep32Subs), __ATOMIC_RELAXED);
+                return true;
+            }
         }
     }
+    return false;
 }
 
 static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* entity,
@@ -3753,7 +3948,9 @@ static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* ent
     }
 
     if (tc.syncGbufMdi) {
-        syncStaticEntityForGbufMainPass(entity, tc.curFrame);
+        if (syncStaticEntityForGbufMainPass(entity, tc.curFrame)) {
+            return;
+        }
     }
 
     GxMdiSyncResult mdiRes{};
@@ -4259,7 +4456,9 @@ static void executeFlatListenerRange(const DeferredListenerJob* job, void* pVisi
                 continue;
             }
             if (syncGbufMdi) {
-                syncStaticEntityForGbufMainPass(ent, gbufCurFrame);
+                if (syncStaticEntityForGbufMainPass(ent, gbufCurFrame)) {
+                    continue;
+                }
             }
             auto* eVtbl = *reinterpret_cast<void** const*>(ent);
             reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(eVtbl[0x18 / 8])(ent, pVisitor);
@@ -4538,7 +4737,7 @@ static inline void emitShadowMdiDrawPacket(uint8_t* passCtx, uint32_t subPass, u
 }
 
 static inline void emitGbufMdiDrawPacket(uint8_t* passCtx, uint32_t subPass, uint32_t phase,
-                                         uint64_t visMask64, uint32_t frameId) noexcept {
+                                         uint64_t visMask64, uint64_t packedFrameFlags) noexcept {
     using FnAllocPkt  = void* (GX_SYSV_ABI *)(void*, uint32_t, uint32_t, uint32_t);
     using FnCommitHdr = void (GX_SYSV_ABI *)(void*, const void*);
     auto* fnAlloc  = reinterpret_cast<FnAllocPkt>(GX_VMA(0x2289bb0ULL));
@@ -4574,7 +4773,7 @@ static inline void emitGbufMdiDrawPacket(uint8_t* passCtx, uint32_t subPass, uin
         *reinterpret_cast<uint64_t*>(pSlot + 0x00) =
             reinterpret_cast<uintptr_t>(&bb_gx_emit_gbuf_mdi_draw);
         *reinterpret_cast<uint64_t*>(pSlot + 0x08) = visMask64;
-        *reinterpret_cast<uint64_t*>(pSlot + 0x10) = static_cast<uint64_t>(frameId);
+        *reinterpret_cast<uint64_t*>(pSlot + 0x10) = packedFrameFlags;
         passCtx[0x400] = 0u;
         passCtx[0x403] = 0u;
         passCtx[0x402] = 0u;
@@ -6709,10 +6908,15 @@ void sub_2295500(void* pSelf, void* pContext) {
             if (fid == 0u) {
                 fid = __atomic_add_fetch(&s_gbuf_mdi_frame_seq, 1u, __ATOMIC_RELAXED);
             }
+            const bool gbufActiveNow = (gx_direct_vk::GpuGbufMdiMode() == 1u) &&
+                                       gx_direct_vk::IsGbufMdiSkipAllowed();
+            __atomic_store_n(&g_gbuf_mdi_frame_skip_active, gbufActiveNow ? 1u : 0u, __ATOMIC_RELEASE);
             const uint64_t gbufVisMask =
                 *reinterpret_cast<const uint64_t*>(static_cast<const uint8_t*>(pContext) + 0x08);
             if (gbufVisMask != 0ULL) {
-                emitGbufMdiDrawPacket(visitorPassCtx, 4u, 1u, gbufVisMask, fid);
+                const uint64_t packedFrameFlags =
+                    static_cast<uint64_t>(fid) | (gbufActiveNow ? (1ULL << 33u) : 0ULL);
+                emitGbufMdiDrawPacket(visitorPassCtx, 4u, 1u, gbufVisMask, packedFrameFlags);
             }
         }
     }

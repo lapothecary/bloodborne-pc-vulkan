@@ -2,21 +2,24 @@
 // GPU-Driven Tier 2 (Module 3): Static G-Buffer Compute Culler & Multi-Draw Indirect Executor.
 //
 // Descriptor Set Contract (strictly preserved across Tier 2 and Stage 2 RT):
-//   - Set 0: VkGbufMdiPass push descriptors (mesh/instance/entity-cold/cull SSBOs).
+//   - Set 0: VkGbufMdiPass push descriptors (MeshesHot, MeshesCold, Instances, VisibleInstIds,
+//            EntityGbufCold, GbufMdiFrameUbo).
 //   - Set 1: Empty layout reserved for Character Motion Vectors 16 B UBO (never repurposed).
 //   - Set 2: BindlessRegistry (`texture2D[]`, `sampler[]`, `GpuMaterialEntry[]`).
 //
-// Step 3.1 (Phase A):
-//   - Executes `gbuf_cull.comp` into the 4-slot ring + zero-stall host readback of all 17 buckets.
-//   - Verifies live G-Buffer 6 MRT + Depth/Stencil + SceneTargets proxy dimensions + MotionVectors
-//     attachment (`0x3F` vs `0xBF`) + Global Camera/GPARAM/Material/Entity DOL CB contract.
-//   - Never writes to G-Buffer attachments and never skips legacy draws in Step 3.1.
+// Step 3.2 (Phase B — Active 1L + 2LAlb + Near Early-Z < 16 m):
+//   - Runs `gbuf_cull.comp` into the 4-slot ring + zero-stall readback of all 17 buckets.
+//   - When `BB_GPU_GBUF_MDI == 1` (and not Force-Legacy A/B, not 7-MRT MotionVectors `0xBF`, not
+//     `SceneTargets` proxy): renders buckets `{16 (Near < 16m), 0, 1, 2, 3}` (u16 MegaIB) and
+//     `{8, 9, 10, 11}` (u32 MegaIB) directly into the live 6-MRT G-Buffer + D32S8 Depth/Stencil
+//     via up to 9 `vkCmdDrawIndexedIndirectCount` calls using 4 lazy Graphics PSOs.
 //   - Strictly `0 B` VRAM and `0.000 ms` CPU when `BB_GPU_GBUF_MDI=0` (default).
 #pragma once
 
 #include <array>
 
 #include "common/types.h"
+#include "render/scheduler.h"
 #include "render/static_mesh_registry_types.h"
 #include "render/vk_static_mesh_registry.h"
 #include "vulkan/vk_common.h"
@@ -42,10 +45,27 @@ struct GbufMdiTargetAudit {
     u32 base_height{0};
     std::array<vk::Format, 6> color_formats{};
     vk::Format depth_format{vk::Format::eUndefined};
+    u32 live_stencil_op_val{0};
+    u32 live_stencil_mask{0xFFu};
+    u32 live_stencil_write_mask{0xFFu};
+    bool live_stencil_enable{false};
+};
+
+struct GbufMdiRenderTargets {
+    bool ready{false};
+    RenderState render_state{};
+    u32 width{0};
+    u32 height{0};
+    u32 stencil_ref{0x09u};
+    u32 stencil_compare_mask{0xFFu};
+    u32 stencil_write_mask{0xFFu};
+    std::array<vk::Format, 6> color_formats{};
+    vk::Format depth_format{vk::Format::eUndefined};
 };
 
 struct GbufMdiPassStats {
     u64 frames_culled{0};
+    u64 frames_rendered{0};
     u64 target_ok{0};
     u64 target_misses{0};
     u64 frame_fetch_misses{0};
@@ -54,6 +74,7 @@ struct GbufMdiPassStats {
     u32 last_height{0};
     bool last_proxy_active{false};
     bool last_motion_mrt{false};
+    bool last_rendered_active{false};
 };
 
 class VkGbufMdiPass {
@@ -65,10 +86,11 @@ public:
     VkGbufMdiPass(const VkGbufMdiPass&) = delete;
     VkGbufMdiPass& operator=(const VkGbufMdiPass&) = delete;
 
-    /// Step 3.1 (Phase A): runs main-scene `gbuf_cull.comp` outside RenderPass, records zero-stall
-    /// readback of all 17 buckets, and audits live G-Buffer target/proxy/MRT/CB readiness.
-    [[nodiscard]] bool ExecutePhaseACullAndAudit(u32 frame_id,
-                                                 const GbufMdiTargetAudit& target_audit);
+    /// Executes main-scene `gbuf_cull.comp` outside RenderPass + zero-stall readback; when
+    /// `BB_GPU_GBUF_MDI == 1`, `frame.flags` enables ActiveRender, and `render_targets` is ready,
+    /// executes Phase B 6-MRT G-Buffer MDI (`1L` + `2LAlb` + Near Early-Z `< 16 m`).
+    [[nodiscard]] bool ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_audit,
+                                    const GbufMdiRenderTargets* render_targets = nullptr);
 
     [[nodiscard]] bool IsEnabled() const noexcept {
         return mode_ != GbufMdiMode::Off && registry.IsGbufAvailable();
@@ -84,6 +106,8 @@ public:
 
 private:
     bool EnsurePipelines();
+    bool EnsureGraphicsPipelines(const std::array<vk::Format, 6>& color_formats,
+                                 vk::Format depth_format);
     void MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
                              const GbufMdiTargetAudit& target_audit);
     void MaybeLogPeriodicStats();
@@ -97,6 +121,7 @@ private:
 
     GbufMdiMode mode_{GbufMdiMode::Off};
     bool pipelines_ready_{false};
+    bool gfx_pipelines_ready_{false};
     bool cb_audit_logged_{false};
     bool bindless_warned_{false};
 
@@ -105,11 +130,19 @@ private:
     vk::UniquePipelineLayout cull_pipe_layout_;
     vk::UniquePipeline cull_pipeline_;
 
-    // Reserved Step 3.2 Graphics Pipeline Layout Contract:
+    // Graphics Pipeline Layout Contract (strictly preserved across Tier 2 and Stage 2 RT):
     //   Set 0 = GbufMdi push descriptors, Set 1 = Empty (Character Motion Vectors), Set 2 = Bindless.
     vk::UniqueDescriptorSetLayout gfx_set0_dsl_;
     vk::UniqueDescriptorSetLayout gfx_set1_empty_dsl_;
     vk::UniquePipelineLayout gfx_pipe_layout_;
+
+    // Lazy Phase B Graphics PSOs (allocated ONLY when BB_GPU_GBUF_MDI == 1; 0 B in Off / Audit).
+    std::array<vk::Format, 6> cached_color_formats_{};
+    vk::Format cached_depth_format_{vk::Format::eUndefined};
+    vk::UniquePipeline gfx_pipe_1l_back_;
+    vk::UniquePipeline gfx_pipe_1l_none_;
+    vk::UniquePipeline gfx_pipe_2l_alb_back_;
+    vk::UniquePipeline gfx_pipe_2l_alb_none_;
 
     GbufMdiPassStats stats_{};
     u64 last_log_ns_{0};

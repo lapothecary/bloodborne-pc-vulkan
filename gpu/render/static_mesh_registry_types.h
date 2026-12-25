@@ -396,6 +396,40 @@ static_assert(offsetof(GpuGbufCullView, active_draw_group) == 0x70u);
 static_assert(offsetof(GpuGbufCullView, vis_mask64) == 0x90u);
 static_assert(offsetof(GpuGbufCullView, bucket_enable_mask) == 0xa0u);
 
+inline constexpr uint32_t kGbufMdiStep32BucketMask = (1u << 1u) | (1u << 2u); // Opaque1Layer | Opaque2LayerAlb
+inline constexpr uint32_t kGbufMdiAllAuditBucketMask =
+    (1u << 1u) | (1u << 2u) | (1u << 3u) | (1u << 4u);
+
+// `GbufMdiFrameSubmit::flags` bits.
+inline constexpr uint32_t kGbufFrameFlagDryRunAudit = 1u << 0;
+inline constexpr uint32_t kGbufFrameFlagActiveRender = 1u << 1;
+
+[[nodiscard]] constexpr bool IsGbufStep32RenderBucket(uint8_t pso_bucket_id) noexcept {
+    return pso_bucket_id == 1u || pso_bucket_id == 2u;
+}
+
+/// Per-frame GPU UBO (`Set 0, binding 5`, `std140`, 192 B) read by `gbuf_mdi.vert` &
+/// `gbuf_mdi_{1l,2l_alb}.frag`. Ring-buffered across `kGbufMdiCullRingSlots` (zero CPU/GPU race).
+struct alignas(16) GpuGbufFrameUbo {
+    float vp_row0[4]{};                        // +0x00 (16 B)
+    float vp_row1[4]{};                        // +0x10 (16 B)
+    float vp_row2[4]{};                        // +0x20 (16 B)
+    float vp_row3[4]{};                        // +0x30 (16 B)
+    float inv_proj_row0[4]{};                  // +0x40 (16 B)
+    float inv_proj_row1[4]{};                  // +0x50 (16 B)
+    float inv_proj_row2[4]{};                  // +0x60 (16 B)
+    float inv_proj_row3[4]{};                  // +0x70 (16 B)
+    float eye_xyz_pad[4]{};                    // +0x80 (16 B): xyz = camera world pos
+    float gparam_lm[4]{};                      // +0x90 (16 B): {pow_min, dir_bias, pow_exp, int_scale}
+    float default_lm_tint_spec[4]{1, 1, 1, 1}; // +0xA0 (16 B): {def_tint.rgb, global_spec_scale}
+    float screen_size_pad[4]{1920, 1080, 0, 0};// +0xB0 (16 B)
+};
+static_assert(sizeof(GpuGbufFrameUbo) == 192u, "GpuGbufFrameUbo must be exactly 192 bytes");
+static_assert(offsetof(GpuGbufFrameUbo, inv_proj_row0) == 0x40u);
+static_assert(offsetof(GpuGbufFrameUbo, eye_xyz_pad) == 0x80u);
+static_assert(offsetof(GpuGbufFrameUbo, gparam_lm) == 0x90u);
+static_assert(offsetof(GpuGbufFrameUbo, default_lm_tint_spec) == 0xA0u);
+
 /// CPU 1 (`passId == 0x3e`) -> CPU 3 (`VkGbufMdiPass`) main-scene frame submission POD (368 B).
 struct alignas(16) GbufMdiFrameSubmit {
     GpuGbufCullView cull{};                    // +0x000 (176 B)

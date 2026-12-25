@@ -9,6 +9,9 @@
 #include <fmt/format.h>
 
 #include "bbgpu/shaders/gbuf_cull_comp.h"
+#include "bbgpu/shaders/gbuf_mdi_1l_frag.h"
+#include "bbgpu/shaders/gbuf_mdi_2l_alb_frag.h"
+#include "bbgpu/shaders/gbuf_mdi_vert.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_bindless_registry.h"
@@ -28,6 +31,14 @@ struct GbufCullPushConstants {
     u32 pad1;
 };
 static_assert(sizeof(GbufCullPushConstants) == 16u);
+
+struct GbufDrawPushConstants {
+    u32 bucket_flags;
+    u32 pad0;
+    u32 pad1;
+    u32 pad2;
+};
+static_assert(sizeof(GbufDrawPushConstants) == 16u);
 
 } // namespace
 
@@ -126,7 +137,7 @@ bool VkGbufMdiPass::EnsurePipelines() {
 
     // 2. Seal Step 3.2 Graphics Pipeline Layout Contract:
     //    Set 0 = GbufMdi push descriptors (MeshesHot, MeshesCold, Instances, VisibleInstIds,
-    //            EntityGbufCold, FrameUbo)
+    //            EntityGbufCold, GbufMdiFrameUbo)
     //    Set 1 = Empty reserved layout (Character Motion Vectors 16 B UBO — never repurposed!)
     //    Set 2 = BindlessRegistry::SetLayout() (`texture2D[]`, `sampler[]`, `GpuMaterialEntry[]`)
     {
@@ -164,7 +175,7 @@ bool VkGbufMdiPass::EnsurePipelines() {
         const vk::PushConstantRange gfx_pc{
             .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
             .offset = 0u,
-            .size = 16u,
+            .size = sizeof(GbufDrawPushConstants),
         };
         auto [rpl, pl] = dev.createPipelineLayoutUnique(vk::PipelineLayoutCreateInfo{
             .setLayoutCount = static_cast<u32>(set_layouts.size()),
@@ -181,7 +192,7 @@ bool VkGbufMdiPass::EnsurePipelines() {
 
     pipelines_ready_ = true;
     std::fprintf(stderr,
-                 "[VkGbufMdiPass] Initialized Phase A (mode=%u [1=Active(PhaseA),2=DryRunAudit] | "
+                 "[VkGbufMdiPass] Initialized (mode=%u [1=Active(1L+2LAlb),2=DryRunAudit] | "
                  "buckets=%u [incl. NearEarlyZ<16m] | Set0=PushDesc Set1=ReservedCharMV "
                  "Set2=Bindless)\n",
                  static_cast<unsigned>(mode_), kNumGbufMdiBuckets);
@@ -189,8 +200,189 @@ bool VkGbufMdiPass::EnsurePipelines() {
     return true;
 }
 
-bool VkGbufMdiPass::ExecutePhaseACullAndAudit(u32 frame_id,
-                                              const GbufMdiTargetAudit& target_audit) {
+bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& color_formats,
+                                            vk::Format depth_format) {
+    if (gfx_pipelines_ready_ && cached_color_formats_ == color_formats &&
+        cached_depth_format_ == depth_format) {
+        return true;
+    }
+    if (!EnsurePipelines() || mode_ != GbufMdiMode::Active) {
+        return false;
+    }
+    for (u32 i = 0; i < 6u; ++i) {
+        if (color_formats[i] == vk::Format::eUndefined) {
+            return false;
+        }
+    }
+    if (depth_format == vk::Format::eUndefined) {
+        return false;
+    }
+
+    const vk::Device dev = instance.GetDevice();
+    const vk::ShaderModule vs_mod = CompileSPV(GBUF_MDI_VERT, dev);
+    const vk::ShaderModule fs_1l_mod = CompileSPV(GBUF_MDI_1L_FRAG, dev);
+    const vk::ShaderModule fs_2l_mod = CompileSPV(GBUF_MDI_2L_ALB_FRAG, dev);
+    if (!vs_mod || !fs_1l_mod || !fs_2l_mod) {
+        if (vs_mod) dev.destroyShaderModule(vs_mod);
+        if (fs_1l_mod) dev.destroyShaderModule(fs_1l_mod);
+        if (fs_2l_mod) dev.destroyShaderModule(fs_2l_mod);
+        return false;
+    }
+
+    const bool has_stencil = (depth_format == vk::Format::eD32SfloatS8Uint ||
+                              depth_format == vk::Format::eD24UnormS8Uint ||
+                              depth_format == vk::Format::eD16UnormS8Uint);
+
+    const vk::PipelineRenderingCreateInfo rendering_ci{
+        .colorAttachmentCount = 6u,
+        .pColorAttachmentFormats = color_formats.data(),
+        .depthAttachmentFormat = depth_format,
+        .stencilAttachmentFormat = has_stencil ? depth_format : vk::Format::eUndefined,
+    };
+
+    const vk::PipelineVertexInputStateCreateInfo vi{}; // Pure BDA vertex pulling (0 bindings)
+    const vk::PipelineInputAssemblyStateCreateInfo ia{
+        .topology = vk::PrimitiveTopology::eTriangleList,
+    };
+    const vk::PipelineViewportStateCreateInfo vp{
+        .viewportCount = 1u,
+        .scissorCount = 1u,
+    };
+    const vk::PipelineMultisampleStateCreateInfo ms{
+        .rasterizationSamples = vk::SampleCountFlagBits::e1,
+    };
+    const vk::StencilOpState stencil_op{
+        .failOp = vk::StencilOp::eKeep,
+        .passOp = vk::StencilOp::eReplace,
+        .depthFailOp = vk::StencilOp::eKeep,
+        .compareOp = vk::CompareOp::eAlways,
+        .compareMask = 0xFFu,
+        .writeMask = 0xFFu,
+        .reference = 0x09u,
+    };
+    const vk::PipelineDepthStencilStateCreateInfo ds{
+        .depthTestEnable = VK_TRUE,
+        .depthWriteEnable = VK_TRUE,
+        .depthCompareOp = vk::CompareOp::eGreaterOrEqual, // Bloodborne Main Scene Reverse-Z
+        .depthBoundsTestEnable = VK_FALSE,
+        .stencilTestEnable = has_stencil ? VK_TRUE : VK_FALSE,
+        .front = stencil_op,
+        .back = stencil_op,
+    };
+    std::array<vk::PipelineColorBlendAttachmentState, 6> blend_atts{};
+    for (auto& att : blend_atts) {
+        att = {
+            .blendEnable = VK_FALSE,
+            .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                              vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+        };
+    }
+    const vk::PipelineColorBlendStateCreateInfo cb{
+        .attachmentCount = static_cast<u32>(blend_atts.size()),
+        .pAttachments = blend_atts.data(),
+    };
+    const std::array<vk::DynamicState, 5> dyn_states{
+        vk::DynamicState::eViewport,
+        vk::DynamicState::eScissor,
+        vk::DynamicState::eStencilCompareMask,
+        vk::DynamicState::eStencilWriteMask,
+        vk::DynamicState::eStencilReference,
+    };
+    const vk::PipelineDynamicStateCreateInfo dyn{
+        .dynamicStateCount = static_cast<u32>(dyn_states.size()),
+        .pDynamicStates = dyn_states.data(),
+    };
+
+    auto build_one = [&](bool is_2l, bool cull_none, const char* dbg_name) -> vk::UniquePipeline {
+        const u32 has_uv_mask = is_2l ? 1u : 0u;
+        const vk::SpecializationMapEntry spec_entry{
+            .constantID = 0u,
+            .offset = 0u,
+            .size = sizeof(u32),
+        };
+        const vk::SpecializationInfo spec_info{
+            .mapEntryCount = 1u,
+            .pMapEntries = &spec_entry,
+            .dataSize = sizeof(u32),
+            .pData = &has_uv_mask,
+        };
+        const std::array<vk::PipelineShaderStageCreateInfo, 2> stages{{
+            {
+                .stage = vk::ShaderStageFlagBits::eVertex,
+                .module = vs_mod,
+                .pName = "main",
+                .pSpecializationInfo = &spec_info,
+            },
+            {
+                .stage = vk::ShaderStageFlagBits::eFragment,
+                .module = is_2l ? fs_2l_mod : fs_1l_mod,
+                .pName = "main",
+            },
+        }};
+        const vk::PipelineRasterizationStateCreateInfo rs{
+            .depthClampEnable = VK_FALSE,
+            .rasterizerDiscardEnable = VK_FALSE,
+            .polygonMode = vk::PolygonMode::eFill,
+            .cullMode = cull_none ? vk::CullModeFlagBits::eNone : vk::CullModeFlagBits::eBack,
+            .frontFace = vk::FrontFace::eCounterClockwise, // Sealed with Y-flipped viewport
+            .depthBiasEnable = VK_FALSE,
+            .lineWidth = 1.0f,
+        };
+        vk::GraphicsPipelineCreateInfo ci{
+            .pNext = &rendering_ci,
+            .stageCount = static_cast<u32>(stages.size()),
+            .pStages = stages.data(),
+            .pVertexInputState = &vi,
+            .pInputAssemblyState = &ia,
+            .pViewportState = &vp,
+            .pRasterizationState = &rs,
+            .pMultisampleState = &ms,
+            .pDepthStencilState = &ds,
+            .pColorBlendState = &cb,
+            .pDynamicState = &dyn,
+            .layout = *gfx_pipe_layout_,
+        };
+        auto [res, pipe] = dev.createGraphicsPipelineUnique({}, ci);
+        if (res != vk::Result::eSuccess) {
+            return {};
+        }
+        Vulkan::SetObjectName(dev, *pipe, dbg_name);
+        return std::move(pipe);
+    };
+
+    auto p1b = build_one(false, false, "GbufMdiPipe_1L_CullBack");
+    auto p1n = build_one(false, true, "GbufMdiPipe_1L_CullNone");
+    auto p2b = build_one(true, false, "GbufMdiPipe_2LAlb_CullBack");
+    auto p2n = build_one(true, true, "GbufMdiPipe_2LAlb_CullNone");
+
+    dev.destroyShaderModule(vs_mod);
+    dev.destroyShaderModule(fs_1l_mod);
+    dev.destroyShaderModule(fs_2l_mod);
+
+    if (!p1b || !p1n || !p2b || !p2n) {
+        std::fprintf(stderr, "[VkGbufMdiPass][ERR] Failed to compile 6-MRT G-Buffer MDI PSOs!\n");
+        std::fflush(stderr);
+        return false;
+    }
+
+    gfx_pipe_1l_back_ = std::move(p1b);
+    gfx_pipe_1l_none_ = std::move(p1n);
+    gfx_pipe_2l_alb_back_ = std::move(p2b);
+    gfx_pipe_2l_alb_none_ = std::move(p2n);
+    cached_color_formats_ = color_formats;
+    cached_depth_format_ = depth_format;
+    gfx_pipelines_ready_ = true;
+
+    std::fprintf(stderr,
+                 "[VkGbufMdiPass] Compiled 4 native 6-MRT G-Buffer MDI PSOs "
+                 "(1L/2LAlb x CullBack/CullNone | depth_fmt=%u stencil=%u | Early-Z <16m)\n",
+                 static_cast<unsigned>(depth_format), has_stencil ? 1u : 0u);
+    std::fflush(stderr);
+    return true;
+}
+
+bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_audit,
+                                 const GbufMdiRenderTargets* render_targets) {
     if (!IsEnabled()) {
         return false;
     }
@@ -223,6 +415,19 @@ bool VkGbufMdiPass::ExecutePhaseACullAndAudit(u32 frame_id,
     stats_.last_proxy_active = target_audit.proxy_active;
     stats_.last_motion_mrt = target_audit.motion_mrt_active;
 
+    const bool want_render_active =
+        (mode_ == GbufMdiMode::Active) &&
+        ((frame.flags & kGbufFrameFlagActiveRender) != 0u) &&
+        render_targets != nullptr && render_targets->ready &&
+        target_audit.valid && !target_audit.motion_mrt_active && !target_audit.proxy_active;
+
+    bool can_render_active = false;
+    if (want_render_active) {
+        can_render_active =
+            EnsureGraphicsPipelines(render_targets->color_formats, render_targets->depth_format);
+    }
+    stats_.last_rendered_active = can_render_active;
+
     GbufMdiRingSlot ring{};
     u32 inst_count = 0u;
     if (!registry.AcquireGbufCullRingSlot(ring, inst_count) || inst_count == 0u ||
@@ -233,13 +438,42 @@ bool VkGbufMdiPass::ExecutePhaseACullAndAudit(u32 frame_id,
 
     GpuGbufCullView cv = frame.cull;
     cv.max_draws_per_bucket = ring.max_draws_per_bucket;
+    // In Active Step 3.2 mode, cull strictly `{Opaque1Layer, Opaque2LayerAlb}` (matches legacy
+    // skip mask 1:1); in DryRunAudit (`=2`), cull all 4 buckets `{1..4}` for complete telemetry.
+    cv.bucket_enable_mask =
+        (mode_ == GbufMdiMode::Active) ? kGbufMdiStep32BucketMask : kGbufMdiAllAuditBucketMask;
     *ring.cull_view_mapped = cv;
     registry.FlushGbufCullViewBuffer(ring.ring_idx);
+
+    if (can_render_active && ring.frame_ubo_mapped) {
+        GpuGbufFrameUbo ubo{};
+        std::memcpy(ubo.vp_row0, frame.vp_row0, 16u);
+        std::memcpy(ubo.vp_row1, frame.vp_row1, 16u);
+        std::memcpy(ubo.vp_row2, frame.vp_row2, 16u);
+        std::memcpy(ubo.vp_row3, frame.vp_row3, 16u);
+        std::memcpy(ubo.inv_proj_row0, frame.inv_proj_row0, 16u);
+        std::memcpy(ubo.inv_proj_row1, frame.inv_proj_row1, 16u);
+        std::memcpy(ubo.inv_proj_row2, frame.inv_proj_row2, 16u);
+        std::memcpy(ubo.inv_proj_row3, frame.inv_proj_row3, 16u);
+        ubo.eye_xyz_pad[0] = frame.cull.eye_xyz_near_sq[0];
+        ubo.eye_xyz_pad[1] = frame.cull.eye_xyz_near_sq[1];
+        ubo.eye_xyz_pad[2] = frame.cull.eye_xyz_near_sq[2];
+        ubo.eye_xyz_pad[3] = 0.0f;
+        std::memcpy(ubo.gparam_lm, frame.gparam_lm, 16u);
+        std::memcpy(ubo.default_lm_tint_spec, frame.default_lm_tint_spec, 16u);
+        ubo.screen_size_pad[0] = frame.screen_size[0];
+        ubo.screen_size_pad[1] = frame.screen_size[1];
+        ubo.screen_size_pad[2] = 0.0f;
+        ubo.screen_size_pad[3] = 0.0f;
+        *ring.frame_ubo_mapped = ubo;
+        registry.FlushGbufFrameUboBuffer(ring.ring_idx);
+    }
 
     const vk::Buffer mesh_hot_buf = registry.MeshHotBuffer();
     const vk::Buffer mesh_cold_buf = registry.MeshColdBuffer();
     const vk::Buffer inst_buf = registry.InstanceBuffer();
     const vk::Buffer dg_buf = registry.DrawGroupBuffer();
+    const vk::Buffer entity_cold_buf = registry.EntityGbufColdBuffer();
     if (!mesh_hot_buf || !mesh_cold_buf || !inst_buf || !dg_buf) {
         return false;
     }
@@ -253,7 +487,7 @@ bool VkGbufMdiPass::ExecutePhaseACullAndAudit(u32 frame_id,
     const u32 groups_x = (inst_count + 63u) / 64u;
     const u64 count_bytes = static_cast<u64>(kNumGbufMdiBuckets) * 2u * sizeof(u32);
 
-    // Phase A compute cull strictly outside any RenderPass (zero writes to G-Buffer attachments).
+    // Phase A compute cull strictly outside any RenderPass.
     scheduler.EndRendering();
     GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_GBuf_WorldAndChr);
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
@@ -308,6 +542,7 @@ bool VkGbufMdiPass::ExecutePhaseACullAndAudit(u32 frame_id,
             .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
             .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
                             vk::PipelineStageFlagBits2::eVertexShader |
+                            vk::PipelineStageFlagBits2::eFragmentShader |
                             vk::PipelineStageFlagBits2::eTransfer,
             .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
                              vk::AccessFlagBits2::eShaderStorageRead |
@@ -326,6 +561,111 @@ bool VkGbufMdiPass::ExecutePhaseACullAndAudit(u32 frame_id,
             cmdbuf.copyBuffer(ring.draw_count_buf, ring.draw_count_readback_buf, 1u, &rb_copy);
         }
     });
+
+    // Phase B: Active 6-MRT G-Buffer MDI Rendering (`Opaque1Layer` + `Opaque2LayerAlb` + Near < 16 m).
+    if (can_render_active && entity_cold_buf && ring.frame_ubo_buf && bindless.DescriptorSet()) {
+        const vk::Buffer mega_u16 = registry.IndexMegaBufferU16();
+        const vk::Buffer mega_u32 = registry.IndexMegaBufferU32();
+        const bool has_u32 = registry.HasU32Meshes() && static_cast<bool>(mega_u32);
+        const vk::PipelineLayout gfx_layout = *gfx_pipe_layout_;
+        const vk::DescriptorSet bindless_set2 = bindless.DescriptorSet();
+        const vk::Pipeline p_1l_back = *gfx_pipe_1l_back_;
+        const vk::Pipeline p_1l_none = *gfx_pipe_1l_none_;
+        const vk::Pipeline p_2l_back = *gfx_pipe_2l_alb_back_;
+        const vk::Pipeline p_2l_none = *gfx_pipe_2l_alb_none_;
+        const u32 w = render_targets->width;
+        const u32 h = render_targets->height;
+        const u32 s_ref = render_targets->stencil_ref;
+        const u32 s_cmask = render_targets->stencil_compare_mask;
+        const u32 s_wmask = render_targets->stencil_write_mask;
+        const u32 max_draws = ring.max_draws_per_bucket;
+
+        GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_GBuf_WorldAndChr);
+        if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
+            prof->Mark(0x9A720B02ULL,
+                       [] { return std::string{"GbufMdi:Draw (1L+2LAlb) [VULKAN-NATIVE]"}; });
+        }
+
+        scheduler.BeginRendering(render_targets->render_state);
+        scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+            // Exact PS4 GCN Y-flipped viewport (`height = -h`, paired with `FrontFace::eCounterClockwise`).
+            const vk::Viewport vp{0.0f, static_cast<float>(h), static_cast<float>(w),
+                                  -static_cast<float>(h), 0.0f, 1.0f};
+            const vk::Rect2D sc{{0, 0}, {w, h}};
+            cmdbuf.setViewport(0u, 1u, &vp);
+            cmdbuf.setScissor(0u, 1u, &sc);
+            cmdbuf.setStencilCompareMask(vk::StencilFaceFlagBits::eFrontAndBack, s_cmask);
+            cmdbuf.setStencilWriteMask(vk::StencilFaceFlagBits::eFrontAndBack, s_wmask);
+            cmdbuf.setStencilReference(vk::StencilFaceFlagBits::eFrontAndBack, s_ref);
+
+            // Bind Set 2 (BindlessRegistry); Set 1 stays untouched (reserved for Character MV).
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, gfx_layout,
+                                      kBindlessDescriptorSetIndex, 1u, &bindless_set2, 0u, nullptr);
+
+            const std::array<vk::DescriptorBufferInfo, 6> gfx_bufs{{
+                {mesh_hot_buf, 0u, VK_WHOLE_SIZE},
+                {mesh_cold_buf, 0u, VK_WHOLE_SIZE},
+                {inst_buf, 0u, VK_WHOLE_SIZE},
+                {ring.visible_inst_buf, 0u, VK_WHOLE_SIZE},
+                {entity_cold_buf, 0u, VK_WHOLE_SIZE},
+                {ring.frame_ubo_buf, 0u, sizeof(GpuGbufFrameUbo)},
+            }};
+            std::array<vk::WriteDescriptorSet, 6> gfx_writes{};
+            for (u32 i = 0; i < 6u; ++i) {
+                gfx_writes[i] = {
+                    .dstBinding = i,
+                    .descriptorCount = 1u,
+                    .descriptorType = (i == 5u) ? vk::DescriptorType::eUniformBuffer
+                                                : vk::DescriptorType::eStorageBuffer,
+                    .pBufferInfo = &gfx_bufs[i],
+                };
+            }
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, gfx_layout, 0u,
+                                        gfx_writes);
+
+            const GbufDrawPushConstants dpc{0u, 0u, 0u, 0u};
+            cmdbuf.pushConstants(
+                gfx_layout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+                0u, sizeof(dpc), &dpc);
+
+            auto issue_bucket = [&](u32 bucket_id) {
+                const u64 cmd_off =
+                    static_cast<u64>(bucket_id) * max_draws * sizeof(GpuIndirectDrawCmd);
+                const u64 cnt_off = static_cast<u64>(bucket_id) * sizeof(u32);
+                cmdbuf.drawIndexedIndirectCount(ring.indirect_cmd_buf, cmd_off, ring.draw_count_buf,
+                                                cnt_off, max_draws, sizeof(GpuIndirectDrawCmd));
+            };
+
+            // 1. u16 MegaIB: Near Early-Z (< 16 m) 1L CullBack FIRST -> Far 1L -> 2LAlb
+            if (mega_u16) {
+                cmdbuf.bindIndexBuffer(mega_u16, 0u, vk::IndexType::eUint16);
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_1l_back);
+                issue_bucket(16u); // Near < 16 m Early-Z occluders first!
+                issue_bucket(0u);  // Far u16 1L CullBack
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_1l_none);
+                issue_bucket(1u);  // u16 1L CullNone
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_back);
+                issue_bucket(2u);  // u16 2LAlb CullBack
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_none);
+                issue_bucket(3u);  // u16 2LAlb CullNone
+            }
+
+            // 2. u32 MegaIB: 1L -> 2LAlb (skipped completely when 0 u32 meshes are loaded)
+            if (has_u32) {
+                cmdbuf.bindIndexBuffer(mega_u32, 0u, vk::IndexType::eUint32);
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_1l_back);
+                issue_bucket(8u);  // u32 1L CullBack
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_1l_none);
+                issue_bucket(9u);  // u32 1L CullNone
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_back);
+                issue_bucket(10u); // u32 2LAlb CullBack
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_none);
+                issue_bucket(11u); // u32 2LAlb CullNone
+            }
+        });
+        scheduler.EndRendering();
+        ++stats_.frames_rendered;
+    }
 
     registry.MarkGbufCullRingSlotUsed(ring.ring_idx, scheduler.CurrentTick());
     ++stats_.frames_culled;
@@ -353,7 +693,8 @@ void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
     std::fprintf(
         stderr,
         "[VkGbufMdiPass][cb_audit] pass=0x%x view=%u eye=(%.2f,%.2f,%.2f) screen=%.0fx%.0f "
-        "tgt=%ux%u(base=%ux%u proxy=%u mrt=0x%x motion=%u depth=%d stencil=%d) stencil_ref=0x%02x | "
+        "tgt=%ux%u(base=%ux%u proxy=%u mrt=0x%x motion=%u depth=%d stencil=%d) "
+        "stencil(fsub=0x%02x live_op=0x%02x mask=0x%02x wmask=0x%02x en=%u) | "
         "gparam: spec_scale=%.3f lm=(powMin=%.3f dirBias=%.3f powExp=%.3f intScale=%.3f) "
         "def_tint=(%.3f,%.3f,%.3f) | "
         "entity_cold(valid=%u dol1=%u/%u dol2=%u/%u pending_dol=%u tint=%u nonid_lmuv=%u "
@@ -370,6 +711,8 @@ void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
         target_audit.base_width, target_audit.base_height, target_audit.proxy_active ? 1u : 0u,
         target_audit.mrt_mask, target_audit.motion_mrt_active ? 1u : 0u,
         target_audit.has_depth ? 1 : 0, target_audit.has_stencil ? 1 : 0, frame.stencil_ref,
+        target_audit.live_stencil_op_val, target_audit.live_stencil_mask,
+        target_audit.live_stencil_write_mask, target_audit.live_stencil_enable ? 1u : 0u,
         frame.default_lm_tint_spec[3], frame.gparam_lm[0], frame.gparam_lm[1], frame.gparam_lm[2],
         frame.gparam_lm[3], frame.default_lm_tint_spec[0], frame.default_lm_tint_spec[1],
         frame.default_lm_tint_spec[2], ec.valid_entities, ec.with_resolved_dol1, ec.with_entity_dol1,
@@ -401,6 +744,7 @@ void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
 void VkGbufMdiPass::LogSummary(const char* reason) {
     const auto rb = registry.SnapshotGbufCullReadbackStats();
     const double f = static_cast<double>(std::max<u64>(1u, rb.frames_readback));
+    const double f_tot = static_cast<double>(std::max<u64>(1u, stats_.frames_culled));
 
     u64 tot_draws = 0u, tot_idx = 0u;
     u64 b1l_draws = 0u, b1l_idx = 0u;
@@ -436,20 +780,28 @@ void VkGbufMdiPass::LogSummary(const char* reason) {
         }
     }
 
+    const u64 rendered_draws = b1l_draws + b2a_draws;
+    const u64 skipped_legacy = StaticMeshRegistry::SnapshotGbufLegacySkippedGlobal();
+
     std::fprintf(
         stderr,
-        "[VkGbufMdiPass][%s] frames=%llu (rb=%llu) tgt_ok=%llu tgt_miss=%llu fetch_miss=%llu | "
-        "proxy=%ux%u(on=%u) mrt=0x%x(mv=%u) | "
-        "culled/f=%.1fd (%.1fkIdx) [1L=%.1f(near=%.1f/%.0fkIdx) 2LAlb=%.1f 2LFull=%.1f "
-        "Cutout=%.1f | u16=%.1f u32=%.1f] | max_bkt=%u ring_waits=%llu\n",
+        "[VkGbufMdiPass][%s] frames=%llu (rend=%llu rb=%llu active=%u) tgt_ok=%llu tgt_miss=%llu "
+        "fetch_miss=%llu | proxy=%ux%u(on=%u) mrt=0x%x(mv=%u) | "
+        "culled/f=%.1fd (%.1fkIdx) rendered_draws/f=%.1f skipped_legacy/f=%.1f "
+        "[1L=%.1f(near=%.1f/%.0fkIdx) 2LAlb=%.1f 2LFull=%.1f Cutout=%.1f | u16=%.1f u32=%.1f] | "
+        "max_bkt=%u ring_waits=%llu\n",
         reason ? reason : "5s", static_cast<unsigned long long>(stats_.frames_culled),
+        static_cast<unsigned long long>(stats_.frames_rendered),
         static_cast<unsigned long long>(rb.frames_readback),
+        stats_.last_rendered_active ? 1u : 0u,
         static_cast<unsigned long long>(stats_.target_ok),
         static_cast<unsigned long long>(stats_.target_misses),
         static_cast<unsigned long long>(stats_.frame_fetch_misses), stats_.last_width,
         stats_.last_height, stats_.last_proxy_active ? 1u : 0u, stats_.last_mrt_mask,
         stats_.last_motion_mrt ? 1u : 0u, static_cast<double>(tot_draws) / f,
-        static_cast<double>(tot_idx) / (f * 1000.0), static_cast<double>(b1l_draws) / f,
+        static_cast<double>(tot_idx) / (f * 1000.0),
+        (stats_.frames_rendered > 0u) ? (static_cast<double>(rendered_draws) / f) : 0.0,
+        static_cast<double>(skipped_legacy) / f_tot, static_cast<double>(b1l_draws) / f,
         static_cast<double>(near_draws) / f, static_cast<double>(near_idx) / (f * 1000.0),
         static_cast<double>(b2a_draws) / f, static_cast<double>(b2f_draws) / f,
         static_cast<double>(bcut_draws) / f, static_cast<double>(u16_draws) / f,

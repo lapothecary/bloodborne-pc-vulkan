@@ -97,6 +97,7 @@ struct ShadowMdiRingSlot {
 struct GbufMdiRingSlot {
     vk::Buffer entity_state_buf{};
     vk::Buffer cull_view_buf{};
+    vk::Buffer frame_ubo_buf{};
     vk::Buffer indirect_cmd_buf{};
     vk::Buffer visible_inst_buf{};
     vk::Buffer draw_count_buf{};
@@ -104,6 +105,7 @@ struct GbufMdiRingSlot {
     u64 draw_count_readback_offset{0};
     u32* entity_state_mapped{nullptr};
     GpuGbufCullView* cull_view_mapped{nullptr};
+    GpuGbufFrameUbo* frame_ubo_mapped{nullptr};
     u32 ring_idx{0};
     u32 max_draws_per_bucket{0};
 };
@@ -165,6 +167,15 @@ public:
     /// Records count of MixedMdi opaque submeshes skipped on Render Thread (`sub_21cfb30`).
     static void NoteRtMixedSkippedGlobal(u64 skipped_submeshes) noexcept;
 
+    /// Records count of Tier 2 Static G-Buffer legacy submeshes/entities skipped on CPU 1 / RT.
+    static void NoteGbufLegacySkippedGlobal(u64 skipped_draws) noexcept;
+    [[nodiscard]] static u64 SnapshotGbufLegacySkippedGlobal() noexcept;
+
+    /// Runtime CPU 3 -> CPU 1 safety gate: blocks G-Buffer legacy skip whenever 7th-MRT Motion
+    /// Vectors (`0xBF`) or `SceneTargets` raster-scaling proxy is active (deferred to Step 3.3).
+    static void SetGbufMotionOrProxyBlockedGlobal(bool blocked) noexcept;
+    [[nodiscard]] static bool IsGbufMotionOrProxyBlockedGlobal() noexcept;
+
     /// Lock-free hot-path update of per-entity live state (single-LOD + active bit) from CPU 1.
     static void NoteEntityLiveStateGlobal(u32 entity_slot, u32 expected_gen, bool is_active,
                                           u8 resolved_lod) noexcept;
@@ -201,6 +212,7 @@ public:
     /// buffer handles for single-view `gbuf_cull.comp` + readback.
     [[nodiscard]] bool AcquireGbufCullRingSlot(GbufMdiRingSlot& out_slot, u32& out_instance_count);
     void FlushGbufCullViewBuffer(u32 ring_idx) noexcept;
+    void FlushGbufFrameUboBuffer(u32 ring_idx) noexcept;
     void MarkGbufCullRingSlotUsed(u32 ring_idx, u64 submit_tick) noexcept;
     [[nodiscard]] GbufMdiCullReadbackStats SnapshotGbufCullReadbackStats() noexcept;
     [[nodiscard]] EntityGbufColdAuditSample SnapshotEntityGbufColdAudit() const noexcept;
@@ -258,6 +270,9 @@ public:
     [[nodiscard]] vk::Buffer IndexMegaBufferU32() const noexcept;
     [[nodiscard]] u32 LiveInstanceHighWater() const noexcept {
         return instance_high_water_;
+    }
+    [[nodiscard]] bool HasU32Meshes() const noexcept {
+        return u32_mesh_count_ > 0u;
     }
     [[nodiscard]] u32 LiveInstanceCount() const noexcept {
         return live_instances_;
@@ -358,6 +373,7 @@ private:
         ~GbufRingFrameBuffers();
         std::unique_ptr<VideoCore::Buffer> entity_state_buf;
         std::unique_ptr<VideoCore::Buffer> cull_view_buf;
+        std::unique_ptr<VideoCore::Buffer> frame_ubo_buf;
         std::unique_ptr<VideoCore::Buffer> indirect_cmd_buf;
         std::unique_ptr<VideoCore::Buffer> visible_inst_buf;
         std::unique_ptr<VideoCore::Buffer> draw_count_buf;
