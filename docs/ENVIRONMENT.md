@@ -247,6 +247,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GPU_SHADOW_MDI` | =0 / 1 / 2: GPU-Driven Tier 1 batched shadow culling and MDI (0=off, 1=active [default], 2=dry-run audit) |
 | `BB_GPU_BINDLESS` | =0 / 1 / 2: GPU-Driven Tier 2 Set 2 Bindless Textures & Materials registry (auto-follows BB_GPU_GBUF_MDI [default 1=active], 0=off, 1=active, 2=dry-run audit) |
 | `BB_GPU_GBUF_MDI` | =0 / 1 / 2: GPU-Driven Tier 2 Static G-Buffer compute culling and MDI (0=off, 1=active [default], 2=dry-run audit) |
+| `BB_GPU_GBUF_HIZ` | =0 / 1: Two-Phase Forward-Z Max-Z Hi-Z GPU occlusion culling for Static G-Buffer MDI (1=on [default], 0=off) |
 | `BB_LOCAL_SHADOW_TIMESLICE` | =0 / 1: staggered ~60 Hz time-slicing + color-only FullFaceCache for distant (>4.5 m) local lights at high FPS (default 1) |
 | `BB_GPU_SPIN_US` | =N: microseconds the GPU thread spins before sleeping (default 200 with 12+ threads) |
 | `BB_GPU_TIMESTAMPS` | =0: timestamps written by the CPU instead of the GPU |

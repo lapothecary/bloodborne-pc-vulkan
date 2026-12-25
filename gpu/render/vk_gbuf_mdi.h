@@ -22,6 +22,7 @@
 #include "render/scheduler.h"
 #include "render/static_mesh_registry_types.h"
 #include "render/vk_static_mesh_registry.h"
+#include "textures/image.h"
 #include "vulkan/vk_common.h"
 
 namespace Vulkan {
@@ -69,6 +70,11 @@ struct GbufMdiRenderTargets {
     float mip_lod_bias{0.0f};
     std::array<vk::Format, 6> color_formats{};
     vk::Format depth_format{vk::Format::eUndefined};
+    vk::Image depth_image{};
+    vk::ImageView depth_sampled_view{};
+    vk::ImageLayout depth_layout{vk::ImageLayout::eUndefined};
+    vk::ImageAspectFlags depth_aspect_mask{vk::ImageAspectFlagBits::eDepth};
+    u32 depth_base_layer{0};
 };
 
 struct GbufMdiPassStats {
@@ -83,6 +89,9 @@ struct GbufMdiPassStats {
     bool last_proxy_active{false};
     bool last_motion_mrt{false};
     bool last_rendered_active{false};
+    bool last_hiz_active{false};
+    u32 last_hiz_mip0_w{0};
+    u32 last_hiz_mip0_h{0};
     u64 trig_st_bad{0};
     u32 last_trig_st_bad_ps_hash{0};
 };
@@ -128,6 +137,12 @@ public:
 
 private:
     bool EnsurePipelines();
+    bool EnsureHiZPyramid(u32 src_w, u32 src_h);
+    void DestroyHiZResourcesImmediate();
+    void RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sampled_view,
+                        vk::ImageLayout depth_layout, vk::ImageAspectFlags depth_aspect_mask,
+                        u32 depth_base_layer, u32 src_w, u32 src_h, u64 prof_key,
+                        const char* prof_label);
     bool EnsureGraphicsPipelines(const std::array<vk::Format, 6>& color_formats,
                                  vk::Format depth_format, bool motion_mrt);
     void MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
@@ -158,10 +173,33 @@ private:
     std::unique_ptr<u8[]> scratch_live_mat_srcs_; // Lazy 16 KiB scratch (0 B when GbufMdi Off)
     GbufLiveMatIdAudit last_lset_audit_{};
 
-    // Compute culling pipeline (Set 0 push descriptors: 9 SSBOs + 16 B push constants).
+    // Compute culling pipeline (Set 0 push descriptors: 10 SSBOs + 1 sampled Hi-Z image + 24 B PC).
     vk::UniqueDescriptorSetLayout cull_dsl_;
     vk::UniquePipelineLayout cull_pipe_layout_;
     vk::UniquePipeline cull_pipeline_;
+
+    // Wave 2 Step 4.1: Autonomous Forward-Z Max-Z Hi-Z pyramid builder (`gbuf_hiz_build.comp`).
+    vk::UniqueDescriptorSetLayout hiz_build_dsl_;
+    vk::UniquePipelineLayout hiz_build_pipe_layout_;
+    vk::UniquePipeline hiz_build_pipeline_;
+    VideoCore::HostImage hiz_dummy_image_;
+    vk::UniqueImageView hiz_dummy_view_;
+    bool hiz_dummy_initialized_{false};
+    bool hiz_r32f_storage_supported_{false};
+    VideoCore::HostImage hiz_pyramid_;
+    vk::ImageView hiz_full_view_{};
+    std::array<vk::ImageView, 12> hiz_mip_views_{};
+    HiZPyramidDims hiz_dims_{};
+    bool hiz_pyramid_in_read_layout_{false};
+    bool prev_hiz_valid_{false};
+    std::array<float, 4> prev_vp_row0_{};
+    std::array<float, 4> prev_vp_row1_{};
+    std::array<float, 4> prev_vp_row2_{};
+    std::array<float, 4> prev_vp_row3_{};
+    std::array<float, 3> prev_eye_xyz_{};
+    u32 prev_hiz_src_w_{0};
+    u32 prev_hiz_src_h_{0};
+    bool prev_hiz_proxy_active_{false};
 
     // Graphics Pipeline Layout Contract (strictly preserved across Tier 2 and Stage 2 RT):
     //   Set 0 = GbufMdi push descriptors, Set 1 = Empty (Character Motion Vectors), Set 2 = Bindless.

@@ -1,19 +1,32 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// GPU-Driven Tier 2 (Module 3): Main-Scene Static G-Buffer Compute Culler (`gbuf_cull.comp`).
+// GPU-Driven Tier 2 (Modules 3 & 4 Step 4.1): Two-Phase Hi-Z Main-Scene Static G-Buffer Culler.
 //
-// Culls all live `GpuStaticInstance[]` against the main scene (`passId == 0x3e`) camera frustum,
-// strict single-LOD exclusivity + 0-frame deactivation (`entity_states[]`), dual-32-bit `vis_mask64`,
-// 256-bit Map DrawGroup mask, and Tier 2 `GbufPsoBucket` eligibility (`meshes_cold[].pso_bucket_id`
-// and `material_id`), emitting compacted `VkDrawIndexedIndirectCommand[]` into 17 buckets:
-//   - Buckets 0..7:   u16 (`1L/2LAlb/2LFull/Cutout1L` x `CullBack/CullNone`)
-//   - Buckets 8..15:  u32 (`1L/2LAlb/2LFull/Cutout1L` x `CullBack/CullNone`)
-//   - Bucket 16:      u16 `Opaque1Layer` `CullBack` Near (`< 16 m` closest-point Early-Z priority)
+// Modes (`pc.phase`):
+//   - `0` (Phase 1): Culls all live `GpuStaticInstance[]` against camera frustum, single-LOD + gen
+//     `entity_states[]`, dual-32-bit `vis_mask64`, 256-bit DrawGroup mask, PSO bucket eligibility,
+//     and previous-frame Forward-Z Max-Z Hi-Z pyramid (`hiz_tex`). Visible instances emit into
+//     Phase 1 `indirect_cmds[]` (`draw_counts[0..16]`); Hi-Z-occluded instances are appended to
+//     `phase2_candidates[]` (`draw_counts[75]`) for zero-popping disocclusion re-testing in Phase 2.
+//   - `2` (Setup P2 Dispatch): 1-thread setup writing `VkDispatchIndirectCommand` at
+//     `draw_counts[72..74]` (`x = ceil(min(cand_count, max_candidates) / 64), y = 1, z = 1`).
+//   - `1` (Phase 2, dispatched via `vkCmdDispatchIndirect`): Re-tests only `phase2_candidates[]`
+//     against the freshly built current-frame Hi-Z pyramid (`cur_vp`, `cur_eye`). Rescued instances
+//     emit into Phase 2 `indirect_cmds[]` (`draw_counts[34..50]`); still-occluded instances stay
+//     permanently culled (0 GPU vertices).
 //
-// `draw_counts[0..16]`  = emitted draw counts per bucket
-// `draw_counts[17..33]` = emitted total index counts per bucket (for zero-stall telemetry readback)
+// `draw_counts[]` layout (80 x u32 = 320 B):
+//   [0..16]   Phase 1 emitted draw counts per bucket
+//   [17..33]  Phase 1 emitted index counts per bucket
+//   [34..50]  Phase 2 emitted draw counts per bucket
+//   [51..67]  Phase 2 emitted index counts per bucket
+//   [68..69]  Phase 1 Hi-Z occluded draws / indices pushed to candidates
+//   [70..71]  Phase 2 Hi-Z rescued draws / indices
+//   [72..74]  VkDispatchIndirectCommand {x, y, z} for Phase 2
+//   [75]      Clamped Phase 2 candidate count
 #version 450
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_samplerless_texture_functions : require
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -81,6 +94,12 @@ struct GpuGbufCullView {
     uint pad0;
     uint pad1;
     uint pad2;
+    vec4 hiz_vp_row0;
+    vec4 hiz_vp_row1;
+    vec4 hiz_vp_row2;
+    vec4 hiz_vp_row3;
+    vec4 hiz_eye_xyz_valid; // xyz = Hi-Z camera world pos, w = 1.0 active / 0.0 bypass
+    uvec4 hiz_dims_mips;    // x = mip0_w, y = mip0_h, z = max_mip, w = phase_flags
 };
 
 struct GpuIndirectDrawCmd {
@@ -96,6 +115,8 @@ layout(push_constant) uniform GbufCullPush {
     uint max_draws_per_bucket;
     uint bisect_min_inst; // 0xFFFFFFFFu = disabled
     uint bisect_max_inst;
+    uint phase;           // 0 = Phase 1, 1 = Phase 2, 2 = Setup P2 indirect dispatch
+    uint max_candidates;
 } pc;
 
 layout(set = 0, binding = 0, scalar) readonly buffer MeshesHotBuf {
@@ -134,6 +155,12 @@ layout(set = 0, binding = 8, scalar) buffer DrawCountsBuf {
     uint draw_counts[];
 };
 
+layout(set = 0, binding = 9, scalar) buffer Phase2CandidatesBuf {
+    uint phase2_candidates[];
+};
+
+layout(set = 0, binding = 10) uniform texture2D hiz_tex;
+
 const uint kInstFlagActive        = 1u << 0;
 const uint kMeshFlagIndexU32      = 1u << 0;
 const uint kMeshFlagCullNone      = 1u << 1;
@@ -143,9 +170,171 @@ const uint kMeshFlagAlive         = 1u << 7;
 const uint kGbufCullFlagHasDrawGroup = 1u << 0;
 const uint kGbufCullFlagNearEarlyZ   = 1u << 1;
 
-const uint kNumGbufBuckets = 17u;
+const uint kNumGbufBuckets   = 17u;
+const uint kOffP1Draws       = 0u;
+const uint kOffP1Indices     = 17u;
+const uint kOffP2Draws       = 34u;
+const uint kOffP2Indices     = 51u;
+const uint kOffP1OccDraws    = 68u;
+const uint kOffP1OccIndices  = 69u;
+const uint kOffP2RescDraws   = 70u;
+const uint kOffP2RescIndices = 71u;
+const uint kOffP2DispX       = 72u;
+const uint kOffP2DispY       = 73u;
+const uint kOffP2DispZ       = 74u;
+const uint kOffP2CandCount   = 75u;
+
+uint ComputeGbufBucket(uint mflags, uint pso_bkt, vec3 bmin, vec3 bmax) {
+    const bool is_u32 = (mflags & kMeshFlagIndexU32) != 0u;
+    const bool is_cull_none = (mflags & kMeshFlagCullNone) != 0u;
+    uint bucket = (is_u32 ? 8u : 0u) + (pso_bkt - 1u) * 2u + (is_cull_none ? 1u : 0u);
+    if (!is_u32 && pso_bkt == 1u && !is_cull_none &&
+        (view.view_flags & kGbufCullFlagNearEarlyZ) != 0u && view.eye_xyz_near_sq.w > 0.0) {
+        const vec3 closest = clamp(view.eye_xyz_near_sq.xyz, bmin, bmax);
+        const vec3 cd = closest - view.eye_xyz_near_sq.xyz;
+        if (dot(cd, cd) < view.eye_xyz_near_sq.w) {
+            bucket = 16u;
+        }
+    }
+    return bucket;
+}
+
+bool IsAabbOccludedByHiZ(vec3 bmin, vec3 bmax) {
+    if (view.hiz_eye_xyz_valid.w <= 0.5 ||
+        view.hiz_dims_mips.x == 0u || view.hiz_dims_mips.y == 0u ||
+        any(greaterThan(bmin, bmax))) {
+        return false;
+    }
+
+    const vec3 eye = view.hiz_eye_xyz_valid.xyz;
+    vec2 uv_min = vec2(1e30);
+    vec2 uv_max = vec2(-1e30);
+    float box_min_z = 1.0;
+
+    // Project all 8 world-space AABB corners with camera-relative ViewProj (1:1 with gbuf_mdi.vert).
+    for (int i = 0; i < 8; ++i) {
+        const vec3 corner = vec3(
+            ((i & 1) != 0) ? bmax.x : bmin.x,
+            ((i & 2) != 0) ? bmax.y : bmin.y,
+            ((i & 4) != 0) ? bmax.z : bmin.z);
+        const vec3 r = corner - eye;
+        const float cw = fma(r.x, view.hiz_vp_row3.x,
+                             fma(r.y, view.hiz_vp_row3.y,
+                                 fma(r.z, view.hiz_vp_row3.z, view.hiz_vp_row3.w)));
+        // Near-plane safety: any corner intersecting or behind camera plane -> conservatively VISIBLE!
+        if (cw <= 0.001) {
+            return false;
+        }
+        const float cx = fma(r.x, view.hiz_vp_row0.x,
+                             fma(r.y, view.hiz_vp_row0.y,
+                                 fma(r.z, view.hiz_vp_row0.z, view.hiz_vp_row0.w)));
+        const float cy = fma(r.x, view.hiz_vp_row1.x,
+                             fma(r.y, view.hiz_vp_row1.y,
+                                 fma(r.z, view.hiz_vp_row1.z, view.hiz_vp_row1.w)));
+        const float cz = fma(r.x, view.hiz_vp_row2.x,
+                             fma(r.y, view.hiz_vp_row2.y,
+                                 fma(r.z, view.hiz_vp_row2.z, view.hiz_vp_row2.w)));
+        const float inv_w = 1.0 / cw;
+        const float ndc_x = cx * inv_w;
+        const float ndc_y = cy * inv_w;
+        const float ndc_z = cz * inv_w;
+        // Y-flipped PS4 GCN viewport (`height = -h`): uv.y = 0.5 - 0.5 * ndc.y.
+        const vec2 uv = vec2(ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5);
+        uv_min = min(uv_min, uv);
+        uv_max = max(uv_max, uv);
+        box_min_z = min(box_min_z, ndc_z);
+    }
+
+    // Off-screen in previous camera (rapid rotation) or touching near plane -> conservatively VISIBLE.
+    if (uv_max.x < 0.0 || uv_min.x > 1.0 || uv_max.y < 0.0 || uv_min.y > 1.0 || box_min_z <= 0.0) {
+        return false;
+    }
+
+    const ivec2 mip0_sz = ivec2(view.hiz_dims_mips.xy);
+    const int max_mip = int(view.hiz_dims_mips.z);
+    const vec2 fmin = clamp(uv_min, vec2(0.0), vec2(1.0)) * vec2(mip0_sz);
+    const vec2 fmax = clamp(uv_max, vec2(0.0), vec2(1.0)) * vec2(mip0_sz);
+    // Conservative half-mip0-texel margin absorbs TAA/FSR sub-pixel jitter and edge rounding.
+    const ivec2 p0_min = clamp(ivec2(floor(fmin - 0.5)), ivec2(0), mip0_sz - ivec2(1));
+    const ivec2 p0_max = clamp(ivec2(floor(fmax + 0.5)), ivec2(0), mip0_sz - ivec2(1));
+
+    // Exact smallest PoT mip where 2x2 fetch covers 100% of [p0_min..p0_max] (at most +1 bump).
+    const int span = max(p0_max.x - p0_min.x, p0_max.y - p0_min.y);
+    int mip = clamp((span > 0) ? findMSB(span) : 0, 0, max_mip);
+    if (mip < max_mip &&
+        (((p0_max.x >> mip) - (p0_min.x >> mip)) > 1 ||
+         ((p0_max.y >> mip) - (p0_min.y >> mip)) > 1)) {
+        mip += 1;
+    }
+
+    const ivec2 mip_max = max((mip0_sz >> mip) - ivec2(1), ivec2(0));
+    const ivec2 tmin = clamp(p0_min >> mip, ivec2(0), mip_max);
+    const ivec2 tmax = clamp(p0_max >> mip, ivec2(0), mip_max);
+
+    const float d00 = texelFetch(hiz_tex, ivec2(tmin.x, tmin.y), mip).r;
+    const float d10 = texelFetch(hiz_tex, ivec2(tmax.x, tmin.y), mip).r;
+    const float d01 = texelFetch(hiz_tex, ivec2(tmin.x, tmax.y), mip).r;
+    const float d11 = texelFetch(hiz_tex, ivec2(tmax.x, tmax.y), mip).r;
+    const float hiz_max = max(max(d00, d10), max(d01, d11));
+
+    // Forward-Z (`eLessOrEqual`, 0 = near, 1 = far/sky): occluded iff closest AABB depth is
+    // strictly behind the farthest occluder pixel in the covered Max-Z footprint.
+    return (box_min_z > hiz_max + 1e-6);
+}
+
+void EmitDraw(uint bucket, uint count_base, uint idx_base, GpuStaticMeshHot mesh, uint packed_vis) {
+    const uint draw_idx = atomicAdd(draw_counts[count_base + bucket], 1u);
+    if (draw_idx >= view.max_draws_per_bucket) {
+        return;
+    }
+    const uint out_slot = bucket * pc.max_draws_per_bucket + draw_idx;
+    GpuIndirectDrawCmd cmd;
+    cmd.index_count = mesh.index_count;
+    cmd.instance_count = 1u;
+    cmd.first_index = mesh.mega_ib_first_idx;
+    cmd.vertex_offset = mesh.vertex_offset;
+    cmd.first_instance = out_slot;
+    indirect_cmds[out_slot] = cmd;
+    visible_inst_ids[out_slot] = packed_vis;
+    atomicAdd(draw_counts[idx_base + bucket], mesh.index_count);
+}
 
 void main() {
+    // Mode 2: 1-thread setup of VkDispatchIndirectCommand for Phase 2 (0 CPU stalls).
+    if (pc.phase == 2u) {
+        if (gl_GlobalInvocationID.x == 0u) {
+            const uint n = min(draw_counts[kOffP2CandCount], pc.max_candidates);
+            draw_counts[kOffP2DispX] = (n + 63u) >> 6u;
+            draw_counts[kOffP2DispY] = 1u;
+            draw_counts[kOffP2DispZ] = 1u;
+            draw_counts[kOffP2CandCount] = n;
+        }
+        return;
+    }
+
+    // Mode 1: Phase 2 disocclusion re-test of Phase-1 Hi-Z-rejected candidates against cur_hiz.
+    if (pc.phase == 1u) {
+        const uint cid = gl_GlobalInvocationID.x;
+        if (cid >= draw_counts[kOffP2CandCount]) {
+            return;
+        }
+        const uint packed_vis = phase2_candidates[cid];
+        const uint inst_id = packed_vis & 0x00FFFFFFu;
+        const GpuStaticInstance inst = instances[inst_id];
+        if (IsAabbOccludedByHiZ(inst.aabb_min, inst.aabb_max)) {
+            return;
+        }
+        const GpuStaticMeshHot mesh = meshes_hot[inst.mesh_id];
+        const GpuStaticMeshCold cold = meshes_cold[inst.mesh_id];
+        const uint mflags = mesh.flags_lod_bucket & 0xFFFFu;
+        const uint bucket = ComputeGbufBucket(mflags, cold.pso_bucket_id, inst.aabb_min, inst.aabb_max);
+        EmitDraw(bucket, kOffP2Draws, kOffP2Indices, mesh, packed_vis);
+        atomicAdd(draw_counts[kOffP2RescDraws], 1u);
+        atomicAdd(draw_counts[kOffP2RescIndices], mesh.index_count);
+        return;
+    }
+
+    // Mode 0: Phase 1 full frustum/LOD/DrawGroup/PSO cull + prev_hiz occlusion test.
     const uint inst_id = gl_GlobalInvocationID.x;
     if (inst_id >= pc.instance_count) {
         return;
@@ -215,36 +404,24 @@ void main() {
         return;
     }
 
-    const bool is_u32 = (mflags & kMeshFlagIndexU32) != 0u;
-    const bool is_cull_none = (mflags & kMeshFlagCullNone) != 0u;
-    uint bucket = (is_u32 ? 8u : 0u) + (pso_bkt - 1u) * 2u + (is_cull_none ? 1u : 0u);
-    if (!is_u32 && pso_bkt == 1u && !is_cull_none &&
-        (view.view_flags & kGbufCullFlagNearEarlyZ) != 0u && view.eye_xyz_near_sq.w > 0.0) {
-        const vec3 closest = clamp(view.eye_xyz_near_sq.xyz, bmin, bmax);
-        const vec3 cd = closest - view.eye_xyz_near_sq.xyz;
-        if (dot(cd, cd) < view.eye_xyz_near_sq.w) {
-            bucket = 16u;
-        }
-    }
-
-    const uint draw_idx = atomicAdd(draw_counts[bucket], 1u);
-    if (draw_idx >= view.max_draws_per_bucket) {
-        return;
-    }
-
-    const uint out_slot = bucket * pc.max_draws_per_bucket + draw_idx;
     // Tail of `entity_states` starting at index 16384 stores 4 packed per-entity live LightEnvTable
-    // `mat_id` bytes (`0..223`, `0xFF` = static EnvProbeMap fallback). Pack into upper byte of
-    // `visible_inst_ids` (`inst_id < 65536`, upper byte is completely free).
+    // `mat_id` bytes (`0..223`, `0xFF` = static EnvProbeMap fallback).
     const uint packed_mid = entity_states[16384u + (inst.entity_slot >> 2u)];
     const uint live_mid = (packed_mid >> ((inst.entity_slot & 3u) * 8u)) & 0xFFu;
-    GpuIndirectDrawCmd cmd;
-    cmd.index_count = mesh.index_count;
-    cmd.instance_count = 1u;
-    cmd.first_index = mesh.mega_ib_first_idx;
-    cmd.vertex_offset = mesh.vertex_offset;
-    cmd.first_instance = out_slot;
-    indirect_cmds[out_slot] = cmd;
-    visible_inst_ids[out_slot] = (inst_id & 0x00FFFFFFu) | (live_mid << 24u);
-    atomicAdd(draw_counts[kNumGbufBuckets + bucket], mesh.index_count);
+    const uint packed_vis = (inst_id & 0x00FFFFFFu) | (live_mid << 24u);
+
+    // Phase 1 Hi-Z occlusion test against previous frame's Max-Z pyramid.
+    if (IsAabbOccludedByHiZ(bmin, bmax)) {
+        const uint cand_idx = atomicAdd(draw_counts[kOffP2CandCount], 1u);
+        if (cand_idx < pc.max_candidates) {
+            phase2_candidates[cand_idx] = packed_vis;
+            atomicAdd(draw_counts[kOffP1OccDraws], 1u);
+            atomicAdd(draw_counts[kOffP1OccIndices], mesh.index_count);
+            return;
+        }
+        // Candidate buffer overflow safety fallback: emit directly into Phase 1 so geometry is never dropped.
+    }
+
+    const uint bucket = ComputeGbufBucket(mflags, pso_bkt, bmin, bmax);
+    EmitDraw(bucket, kOffP1Draws, kOffP1Indices, mesh, packed_vis);
 }

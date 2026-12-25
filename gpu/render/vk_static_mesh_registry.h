@@ -105,13 +105,17 @@ struct GbufMdiRingSlot {
     vk::Buffer indirect_cmd_buf{};
     vk::Buffer visible_inst_buf{};
     vk::Buffer draw_count_buf{};
+    vk::Buffer phase2_candidates_buf{};
     vk::Buffer draw_count_readback_buf{};
     u64 draw_count_readback_offset{0};
+    u64 cull_view_p2_offset{kGbufMdiCullViewSlotStride};
     u32* entity_state_mapped{nullptr};
     GpuGbufCullView* cull_view_mapped{nullptr};
+    GpuGbufCullView* cull_view_p2_mapped{nullptr};
     GpuGbufFrameUbo* frame_ubo_mapped{nullptr};
     u32 ring_idx{0};
     u32 max_draws_per_bucket{0};
+    u32 max_phase2_candidates{kMaxStaticInstances};
 };
 
 struct GbufMdiCullReadbackStats {
@@ -121,6 +125,14 @@ struct GbufMdiCullReadbackStats {
     u32 max_bucket_draws{0};
     u64 bucket_overflows{0};
     u64 cull_ring_waits{0};
+    // Module 4 Step 4.1: Two-Phase Hi-Z occlusion telemetry (zero-stall readback).
+    u64 hiz_frames_readback{0};
+    u64 p1_draws_sum{0};
+    u64 p2_draws_sum{0};
+    u64 p1_occluded_draws_sum{0};
+    u64 p1_occluded_indices_sum{0};
+    u64 p2_rescued_draws_sum{0};
+    u64 p2_rescued_indices_sum{0};
 };
 
 struct GbufLiveMatIdAudit {
@@ -335,7 +347,7 @@ public:
                                                u32 live_mat_count = 0u);
     void FlushGbufCullViewBuffer(u32 ring_idx) noexcept;
     void FlushGbufFrameUboBuffer(u32 ring_idx) noexcept;
-    void MarkGbufCullRingSlotUsed(u32 ring_idx, u64 submit_tick) noexcept;
+    void MarkGbufCullRingSlotUsed(u32 ring_idx, u64 submit_tick, bool hiz_active = false) noexcept;
     /// Drains any evicted/rebound texture slot events from `BindlessRegistry` and updates
     /// `cpu_entity_gbuf_cold_[eslot].dol{1,2}_slot` (resetting evicted slots to `0xFFFFu` so an
     /// entity never samples a reclaimed slot of another texture). Optionally flushes dirty SSBO
@@ -531,8 +543,10 @@ private:
         std::unique_ptr<VideoCore::Buffer> indirect_cmd_buf;
         std::unique_ptr<VideoCore::Buffer> visible_inst_buf;
         std::unique_ptr<VideoCore::Buffer> draw_count_buf;
+        std::unique_ptr<VideoCore::Buffer> phase2_candidates_buf;
         u64 last_used_tick{0};
         bool has_pending_readback{false};
+        bool last_hiz_active{false};
     };
 
     struct UploadStagingSlot {

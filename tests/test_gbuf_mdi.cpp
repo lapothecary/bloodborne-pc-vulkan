@@ -113,8 +113,13 @@ static void TestSealedStructContracts() {
     static_assert(sizeof(GpuStaticInstance) == 128u);
     static_assert(sizeof(GpuMaterialEntry) == 128u);
     static_assert(sizeof(GpuStaticEntityGbufCold) == 48u);
-    static_assert(sizeof(GpuGbufCullView) == 176u);
-    static_assert(sizeof(GbufMdiFrameSubmit) == 368u);
+    static_assert(sizeof(GpuGbufCullView) == 272u);
+    static_assert(sizeof(GbufMdiFrameSubmit) == 464u);
+    static_assert(sizeof(gx_csm::GxGbufCullViewPod) == sizeof(GpuGbufCullView));
+    static_assert(sizeof(gx_csm::GxGbufMdiFrameSubmit) == sizeof(GbufMdiFrameSubmit));
+    static_assert(sizeof(GpuGbufFrameUbo) == 192u);
+    static_assert(kGbufMdiDrawCountWords == 80u);
+    static_assert(kGbufMdiCullViewSlotStride == 512u);
 
     GpuStaticEntityGbufCold ec{};
     assert(ec.lm_uv_scale_off[0] == 1.0f && ec.lm_uv_scale_off[1] == 1.0f);
@@ -1194,6 +1199,158 @@ static void TestStep33bObjectMotionAndAttachmentLayout() {
     static_assert(layout_0xbf.color_write_masks[7] == 0u);
 }
 
+static void TestStep41HiZPyramidAndOcclusionMath() {
+    // 1. BB_GPU_GBUF_HIZ env var parser (default ON, explicit "0" -> OFF).
+    assert(ParseGbufHiZEnv(nullptr) == true);
+    assert(ParseGbufHiZEnv("") == true);
+    assert(ParseGbufHiZEnv("1") == true);
+    assert(ParseGbufHiZEnv("0") == false);
+    assert(ParseGbufHiZEnv("01") == true);
+
+    // 2. Conservative non-PoT Hi-Z Mip 0 sizing + mip count (`prev_pow2` clamped to [64..1024] x [64..512]).
+    {
+        constexpr auto d1440 = ComputeHiZMip0Size(2560u, 1440u);
+        static_assert(d1440.mip0_w == 1024u && d1440.mip0_h == 512u && d1440.mip_count == 11u);
+        constexpr auto d1080 = ComputeHiZMip0Size(1920u, 1080u);
+        static_assert(d1080.mip0_w == 1024u && d1080.mip0_h == 512u && d1080.mip_count == 11u);
+        constexpr auto d960 = ComputeHiZMip0Size(1707u, 960u);
+        static_assert(d960.mip0_w == 1024u && d960.mip0_h == 512u && d960.mip_count == 11u);
+        constexpr auto d480 = ComputeHiZMip0Size(854u, 480u);
+        static_assert(d480.mip0_w == 512u && d480.mip0_h == 256u && d480.mip_count == 10u);
+        constexpr auto d_small = ComputeHiZMip0Size(32u, 32u);
+        static_assert(d_small.mip0_w == 64u && d_small.mip0_h == 64u && d_small.mip_count == 7u);
+    }
+
+    // 3. Forward-Z (`eLessOrEqual`, 0 = near, 1 = far/sky) Max-Z occlusion + Y-flipped GCN UV math.
+    //    Camera at origin looking down +Z, 90 deg FOV, Forward-Z near=1, far=100:
+    //      clip.x = x, clip.y = y, clip.w = z
+    //      clip.z = (far / (far - near)) * z - (far * near / (far - near))  -> ndc_z in [0, 1]
+    const float nearZ = 1.0f;
+    const float farZ = 100.0f;
+    const float r0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    const float r1[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+    const float r2[4] = {0.0f, 0.0f, farZ / (farZ - nearZ), -(farZ * nearZ) / (farZ - nearZ)};
+    const float r3[4] = {0.0f, 0.0f, 1.0f, 0.0f};
+    const float eye[3] = {0.0f, 0.0f, 0.0f};
+    constexpr uint32_t kW = 1024u, kH = 512u, kMaxMip = 10u;
+
+    // 3a. Box behind occluder at z=10..12 (`box_min_z` at z=10 ~= 0.90909) vs wall at z=5 (`hiz_max` ~= 0.80808):
+    //     Forward-Z occluded (`box_min_z > hiz_max + 1e-6`).
+    {
+        const float bmin[3] = {-0.5f, 1.0f, 10.0f};
+        const float bmax[3] = {0.5f, 2.0f, 12.0f};
+        const float wall_z5 = (farZ * (5.0f - nearZ)) / ((farZ - nearZ) * 5.0f);
+        uint32_t sampled_mip = 99u;
+        int sampled_y0 = -1;
+        const bool occ = EvaluateGbufHiZOcclusionCpu(
+            bmin, bmax, r0, r1, r2, r3, eye, kW, kH, kMaxMip,
+            [&](int /*x*/, int y, uint32_t mip) -> float {
+                sampled_mip = mip;
+                if (sampled_y0 < 0 || y < sampled_y0) {
+                    sampled_y0 = y;
+                }
+                return wall_z5;
+            });
+        assert(occ == true);
+        // Y-flip invariant: box has +Y (y in [1..2] -> ndc_y > 0 -> uv.y = 0.5 - 0.5*ndc_y < 0.5)!
+        const int mip_h = std::max<int>(1, static_cast<int>(kH >> sampled_mip));
+        assert(sampled_y0 < mip_h / 2);
+    }
+
+    // 3b. Same box in front of wall at z=20 (`hiz_max` ~= 0.9596 > `box_min_z` ~= 0.9091): VISIBLE!
+    {
+        const float bmin[3] = {-0.5f, -0.5f, 10.0f};
+        const float bmax[3] = {0.5f, 0.5f, 12.0f};
+        const float wall_z20 = (farZ * (20.0f - nearZ)) / ((farZ - nearZ) * 20.0f);
+        const bool occ = EvaluateGbufHiZOcclusionCpu(
+            bmin, bmax, r0, r1, r2, r3, eye, kW, kH, kMaxMip,
+            [&](int, int, uint32_t) -> float { return wall_z20; });
+        assert(occ == false);
+    }
+
+    // 3c. Near-plane crossing (`cw <= 0.001`) MUST ALWAYS be conservatively VISIBLE even vs z=0 wall!
+    {
+        const float bmin[3] = {-1.0f, -1.0f, -0.5f};
+        const float bmax[3] = {1.0f, 1.0f, 10.0f};
+        const bool occ = EvaluateGbufHiZOcclusionCpu(
+            bmin, bmax, r0, r1, r2, r3, eye, kW, kH, kMaxMip,
+            [&](int, int, uint32_t) -> float { return 0.0f; });
+        assert(occ == false);
+    }
+
+    // 3d. Completely off-screen box (`uv.x > 1.0`) MUST be conservatively VISIBLE!
+    {
+        const float bmin[3] = {50.0f, -1.0f, 10.0f};
+        const float bmax[3] = {55.0f, 1.0f, 12.0f};
+        const bool occ = EvaluateGbufHiZOcclusionCpu(
+            bmin, bmax, r0, r1, r2, r3, eye, kW, kH, kMaxMip,
+            [&](int, int, uint32_t) -> float { return 0.0f; });
+        assert(occ == false);
+    }
+
+    // 3e. Non-uniform Hi-Z (1 sky texel = 1.0 inside 2x2 footprint of a boundary-straddling box):
+    //     MUST conservatively take max(2x2) = 1.0 -> VISIBLE!
+    {
+        const float bmin[3] = {-0.02f, -0.02f, 10.0f};
+        const float bmax[3] = {0.02f, 0.02f, 12.0f};
+        uint32_t hit_count = 0u;
+        const bool occ = EvaluateGbufHiZOcclusionCpu(
+            bmin, bmax, r0, r1, r2, r3, eye, kW, kH, kMaxMip,
+            [&](int /*x*/, int /*y*/, uint32_t /*mip*/) -> float {
+                ++hit_count;
+                return (hit_count == 4u) ? 1.0f : 0.2f;
+            });
+        assert(hit_count == 4u);
+        assert(occ == false);
+    }
+
+    // 4. MakeGbufMdiPhase2RenderState strips ALL clears (slots 0..7 incl. 0xBF ObjectMotion + D/S)!
+    {
+        struct FakeColorAttachment {
+            uint64_t image_view;
+            std::array<uint32_t, 4> clear_value;
+            uint32_t is_clear;
+        };
+        struct FakeDepthAttachment {
+            uint64_t image_view;
+            std::array<uint32_t, 2> clear_value;
+            bool has_depth;
+            bool depth_clear;
+            bool has_stencil;
+            bool stencil_clear;
+        };
+        struct FakeRenderState {
+            std::array<FakeColorAttachment, 8> color_attachments;
+            FakeDepthAttachment depth_stencil_attachment;
+            uint16_t width;
+            uint16_t height;
+            uint8_t num_color_attachments;
+        };
+        FakeRenderState rs{};
+        rs.width = 2560u;
+        rs.height = 1440u;
+        rs.num_color_attachments = 8u;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            rs.color_attachments[i] = {0x1000ULL + i, {1u, 2u, 3u, 4u}, 1u};
+        }
+        rs.depth_stencil_attachment = {0x9000ULL, {0x3F800000u, 0x09u}, true, true, true, true};
+
+        const FakeRenderState p2 = MakeGbufMdiPhase2RenderState(rs);
+        assert(p2.width == 2560u && p2.height == 1440u && p2.num_color_attachments == 8u);
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            assert(p2.color_attachments[i].image_view == 0x1000ULL + i);
+            assert(p2.color_attachments[i].is_clear == 0u);
+            assert(p2.color_attachments[i].clear_value[0] == 0u);
+        }
+        assert(p2.depth_stencil_attachment.image_view == 0x9000ULL);
+        assert(p2.depth_stencil_attachment.has_depth == true);
+        assert(p2.depth_stencil_attachment.depth_clear == false);
+        assert(p2.depth_stencil_attachment.has_stencil == true);
+        assert(p2.depth_stencil_attachment.stencil_clear == false);
+        assert(p2.depth_stencil_attachment.clear_value[0] == 0u);
+    }
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -1217,6 +1374,7 @@ int main() {
     TestAttachmentViewFormatAliasingSelection();
     TestStep33aActiveMaskAndGbufPureAllDecoupling();
     TestStep33bObjectMotionAndAttachmentLayout();
+    TestStep41HiZPyramidAndOcclusionMath();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

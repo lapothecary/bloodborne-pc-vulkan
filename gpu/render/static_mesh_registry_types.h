@@ -113,6 +113,175 @@ enum class GbufMdiMode : uint32_t {
     return mode;
 }
 
+/// GPU-Driven Tier 2 (Module 4 Step 4.1): Two-Phase Forward-Z Max-Z Hi-Z Occlusion Culling env
+/// (`BB_GPU_GBUF_HIZ`: default `1` = ON on `beta`; explicit `0` = Off, 0 B Hi-Z pyramid VRAM).
+[[nodiscard]] inline bool ParseGbufHiZEnv(const char* env) noexcept {
+    if (!env || !env[0]) {
+        return true;
+    }
+    return std::atoi(env) != 0;
+}
+
+[[nodiscard]] inline bool GetGbufHiZEnvEnabled() noexcept {
+    static const bool enabled = ParseGbufHiZEnv(std::getenv("BB_GPU_GBUF_HIZ"));
+    return enabled;
+}
+
+inline constexpr uint32_t kGbufMdiDrawCountWords = 80u;      // 320 B: P1/P2 counts+idx, Hi-Z stats, P2 VkDispatchIndirectCommand
+inline constexpr uint32_t kGbufMdiCullViewSlotStride = 512u; // >= max minStorageBufferOffsetAlignment (256 B); [0]=P1, [1]=P2
+
+/// Conservative power-of-2 Hi-Z pyramid dimensions (`prev_pow2` clamped to `[64..1024] x [64..512]`).
+struct HiZPyramidDims {
+    uint32_t mip0_w{0u};
+    uint32_t mip0_h{0u};
+    uint32_t mip_count{0u};
+    uint32_t max_mip{0u};
+};
+
+[[nodiscard]] constexpr uint32_t PrevPow2U32(uint32_t v) noexcept {
+    if (v <= 1u) {
+        return 1u;
+    }
+    uint32_t p = 1u;
+    while ((p << 1u) <= v && (p << 1u) != 0u) {
+        p <<= 1u;
+    }
+    return p;
+}
+
+[[nodiscard]] constexpr HiZPyramidDims ComputeHiZMip0Size(uint32_t src_w, uint32_t src_h) noexcept {
+    const uint32_t w0 = std::clamp(PrevPow2U32(src_w), 64u, 1024u);
+    const uint32_t h0 = std::clamp(PrevPow2U32(src_h), 64u, 512u);
+    uint32_t max_dim = (w0 > h0) ? w0 : h0;
+    uint32_t mips = 1u;
+    while (max_dim > 1u) {
+        max_dim >>= 1u;
+        ++mips;
+    }
+    return {w0, h0, mips, mips - 1u};
+}
+
+/// Pure CPU reference of `gbuf_cull.comp::IsAabbOccludedByHiZ` for standalone unit testing:
+/// Forward-Z (`eLessOrEqual`, 0 = near, 1 = far/sky), Y-flipped GCN viewport (`uv.y = 0.5 - 0.5*ndc.y`),
+/// near-plane safety (`cw <= 0.001` -> visible), off-screen safety -> visible, and exact conservative
+/// 2x2 PoT mip lookup (`sample_hiz(tx, ty, mip)` returns max-Z in `[0, 1]`).
+template <typename SampleHiZFn>
+[[nodiscard]] inline bool EvaluateGbufHiZOcclusionCpu(
+    const float (&bmin)[3], const float (&bmax)[3], const float (&vp_row0)[4],
+    const float (&vp_row1)[4], const float (&vp_row2)[4], const float (&vp_row3)[4],
+    const float (&eye)[3], uint32_t mip0_w, uint32_t mip0_h, uint32_t max_mip,
+    SampleHiZFn&& sample_hiz, uint32_t* out_mip = nullptr, float* out_box_min_z = nullptr,
+    float* out_uv_min_y = nullptr, float* out_uv_max_y = nullptr) noexcept {
+    if (mip0_w == 0u || mip0_h == 0u || bmin[0] > bmax[0] || bmin[1] > bmax[1] ||
+        bmin[2] > bmax[2]) {
+        return false;
+    }
+    float uv_min_x = 1e30f, uv_min_y = 1e30f;
+    float uv_max_x = -1e30f, uv_max_y = -1e30f;
+    float box_min_z = 1.0f;
+
+    for (int i = 0; i < 8; ++i) {
+        const float rx = ((i & 1) ? bmax[0] : bmin[0]) - eye[0];
+        const float ry = ((i & 2) ? bmax[1] : bmin[1]) - eye[1];
+        const float rz = ((i & 4) ? bmax[2] : bmin[2]) - eye[2];
+        const float cw = rx * vp_row3[0] + ry * vp_row3[1] + rz * vp_row3[2] + vp_row3[3];
+        if (cw <= 0.001f) {
+            return false; // Near-plane intersection / behind camera -> conservatively VISIBLE
+        }
+        const float cx = rx * vp_row0[0] + ry * vp_row0[1] + rz * vp_row0[2] + vp_row0[3];
+        const float cy = rx * vp_row1[0] + ry * vp_row1[1] + rz * vp_row1[2] + vp_row1[3];
+        const float cz = rx * vp_row2[0] + ry * vp_row2[1] + rz * vp_row2[2] + vp_row2[3];
+        const float inv_w = 1.0f / cw;
+        const float ndc_x = cx * inv_w;
+        const float ndc_y = cy * inv_w;
+        const float ndc_z = cz * inv_w;
+        const float u = ndc_x * 0.5f + 0.5f;
+        const float v = 0.5f - ndc_y * 0.5f; // Y-flipped PS4 GCN viewport (`height = -h`)
+        uv_min_x = std::min(uv_min_x, u);
+        uv_max_x = std::max(uv_max_x, u);
+        uv_min_y = std::min(uv_min_y, v);
+        uv_max_y = std::max(uv_max_y, v);
+        box_min_z = std::min(box_min_z, ndc_z);
+    }
+    if (out_box_min_z) {
+        *out_box_min_z = box_min_z;
+    }
+    if (out_uv_min_y) {
+        *out_uv_min_y = uv_min_y;
+    }
+    if (out_uv_max_y) {
+        *out_uv_max_y = uv_max_y;
+    }
+    if (uv_max_x < 0.0f || uv_min_x > 1.0f || uv_max_y < 0.0f || uv_min_y > 1.0f ||
+        box_min_z <= 0.0f) {
+        return false;
+    }
+
+    const float fmin_x = std::clamp(uv_min_x, 0.0f, 1.0f) * static_cast<float>(mip0_w);
+    const float fmin_y = std::clamp(uv_min_y, 0.0f, 1.0f) * static_cast<float>(mip0_h);
+    const float fmax_x = std::clamp(uv_max_x, 0.0f, 1.0f) * static_cast<float>(mip0_w);
+    const float fmax_y = std::clamp(uv_max_y, 0.0f, 1.0f) * static_cast<float>(mip0_h);
+    const int p0_min_x = std::clamp(static_cast<int>(std::floor(fmin_x - 0.5f)), 0,
+                                    static_cast<int>(mip0_w) - 1);
+    const int p0_min_y = std::clamp(static_cast<int>(std::floor(fmin_y - 0.5f)), 0,
+                                    static_cast<int>(mip0_h) - 1);
+    const int p0_max_x = std::clamp(static_cast<int>(std::floor(fmax_x + 0.5f)), 0,
+                                    static_cast<int>(mip0_w) - 1);
+    const int p0_max_y = std::clamp(static_cast<int>(std::floor(fmax_y + 0.5f)), 0,
+                                    static_cast<int>(mip0_h) - 1);
+
+    const uint32_t span = static_cast<uint32_t>(std::max(p0_max_x - p0_min_x, p0_max_y - p0_min_y));
+    uint32_t mip = 0u;
+    if (span > 0u) {
+        uint32_t s = span;
+        while (s > 1u) {
+            s >>= 1u;
+            ++mip;
+        }
+    }
+    if (mip > max_mip) {
+        mip = max_mip;
+    }
+    if (mip < max_mip &&
+        (((p0_max_x >> mip) - (p0_min_x >> mip)) > 1 ||
+         ((p0_max_y >> mip) - (p0_min_y >> mip)) > 1)) {
+        ++mip;
+    }
+    if (out_mip) {
+        *out_mip = mip;
+    }
+
+    const int mip_max_x = std::max(static_cast<int>(mip0_w >> mip) - 1, 0);
+    const int mip_max_y = std::max(static_cast<int>(mip0_h >> mip) - 1, 0);
+    const uint32_t tx0 = static_cast<uint32_t>(std::clamp(p0_min_x >> mip, 0, mip_max_x));
+    const uint32_t tx1 = static_cast<uint32_t>(std::clamp(p0_max_x >> mip, 0, mip_max_x));
+    const uint32_t ty0 = static_cast<uint32_t>(std::clamp(p0_min_y >> mip, 0, mip_max_y));
+    const uint32_t ty1 = static_cast<uint32_t>(std::clamp(p0_max_y >> mip, 0, mip_max_y));
+
+    const float d00 = sample_hiz(tx0, ty0, mip);
+    const float d10 = sample_hiz(tx1, ty0, mip);
+    const float d01 = sample_hiz(tx0, ty1, mip);
+    const float d11 = sample_hiz(tx1, ty1, mip);
+    const float hiz_max = std::max(std::max(d00, d10), std::max(d01, d11));
+    return box_min_z > (hiz_max + 1e-6f);
+}
+
+/// Strips ALL attachment clear flags from a copy of a render state (color slots 0..7 incl. 0xBF
+/// ObjectMotion, plus depth & stencil) so Phase 2 draws strictly with `loadOp = LOAD`.
+template <typename RenderStateLike>
+[[nodiscard]] inline RenderStateLike MakeGbufMdiPhase2RenderState(
+    const RenderStateLike& phase1_state) noexcept {
+    RenderStateLike rs = phase1_state;
+    for (auto& color : rs.color_attachments) {
+        color.is_clear = 0u;
+        color.clear_value = {};
+    }
+    rs.depth_stencil_attachment.depth_clear = false;
+    rs.depth_stencil_attachment.stencil_clear = false;
+    rs.depth_stencil_attachment.clear_value = {};
+    return rs;
+}
+
 /// Pure canonical runtime predicate for 7-MRT (`0xBF`) Object Motion Vectors.
 /// Shared by `ObjectMotion::IsRuntimeActive`, `PipelineCache`, `Rasterizer::BeginRenderingFull`,
 /// and `Rasterizer::TryExecutePendingGbufMdiForCurrentDraw` so 6-MRT (`0x3F`) vs 8-attachment
@@ -452,7 +621,7 @@ static_assert(offsetof(GpuStaticEntityGbufCold, mat_id_u8) == 0x24u);
 static_assert(offsetof(GpuStaticEntityGbufCold, inst_alpha) == 0x28u);
 static_assert(offsetof(GpuStaticEntityGbufCold, flags) == 0x2cu);
 
-/// Single-view main-camera culling input for `gbuf_cull.comp` (176 B, scalarBlockLayout).
+/// Single-view main-camera culling input for `gbuf_cull.comp` (272 B, scalarBlockLayout).
 struct alignas(16) GpuGbufCullView {
     float frustum_planes[6][4]{};      // +0x00 (96 B): 6 inward-pointing world frustum planes
     float eye_xyz_near_sq[4]{};        // +0x60 (16 B): xyz = camera world pos, w = Early-Z near dist^2 (256.0)
@@ -462,12 +631,22 @@ struct alignas(16) GpuGbufCullView {
     uint32_t max_draws_per_bucket{0};  // +0x9c (4 B):  Per-bucket draw capacity clamp
     uint32_t bucket_enable_mask{0};    // +0xa0 (4 B):  Bitmask of enabled `GbufPsoBucket` (bits 1..4)
     uint32_t pad_a4[3]{};              // +0xa4 (12 B)
+    // Module 4 Step 4.1: Two-Phase Forward-Z Max-Z Hi-Z culling parameters (filled by VkGbufMdiPass).
+    float hiz_vp_row0[4]{};            // +0xb0 (16 B)
+    float hiz_vp_row1[4]{};            // +0xc0 (16 B)
+    float hiz_vp_row2[4]{};            // +0xd0 (16 B)
+    float hiz_vp_row3[4]{};            // +0xe0 (16 B)
+    float hiz_eye_xyz_valid[4]{};      // +0xf0 (16 B): xyz = Hi-Z camera world pos, w = 1.0 active / 0.0 skip
+    uint32_t hiz_dims_mips[4]{};       // +0x100 (16 B): mip0_w, mip0_h, max_mip, phase_flags
 };
-static_assert(sizeof(GpuGbufCullView) == 176u, "GpuGbufCullView must be exactly 176 bytes");
+static_assert(sizeof(GpuGbufCullView) == 272u, "GpuGbufCullView must be exactly 272 bytes");
 static_assert(offsetof(GpuGbufCullView, eye_xyz_near_sq) == 0x60u);
 static_assert(offsetof(GpuGbufCullView, active_draw_group) == 0x70u);
 static_assert(offsetof(GpuGbufCullView, vis_mask64) == 0x90u);
 static_assert(offsetof(GpuGbufCullView, bucket_enable_mask) == 0xa0u);
+static_assert(offsetof(GpuGbufCullView, hiz_vp_row0) == 0xb0u);
+static_assert(offsetof(GpuGbufCullView, hiz_eye_xyz_valid) == 0xf0u);
+static_assert(offsetof(GpuGbufCullView, hiz_dims_mips) == 0x100u);
 
 inline constexpr uint32_t kGbufMdiActiveBucketMask =
     (1u << 1u) | (1u << 2u) | (1u << 3u) | (1u << 4u); // 1L | 2LAlb | 2LFull | Cutout1L
@@ -508,31 +687,31 @@ static_assert(offsetof(GpuGbufFrameUbo, eye_xyz_pad) == 0x80u);
 static_assert(offsetof(GpuGbufFrameUbo, gparam_lm) == 0x90u);
 static_assert(offsetof(GpuGbufFrameUbo, default_lm_tint_spec) == 0xA0u);
 
-/// CPU 1 (`passId == 0x3e`) -> CPU 3 (`VkGbufMdiPass`) main-scene frame submission POD (368 B).
+/// CPU 1 (`passId == 0x3e`) -> CPU 3 (`VkGbufMdiPass`) main-scene frame submission POD (464 B).
 struct alignas(16) GbufMdiFrameSubmit {
-    GpuGbufCullView cull{};                    // +0x000 (176 B)
-    float vp_row0[4]{};                        // +0x0B0 (16 B): camera-relative ViewProj (incl. TAA jitter)
-    float vp_row1[4]{};                        // +0x0C0 (16 B)
-    float vp_row2[4]{};                        // +0x0D0 (16 B)
-    float vp_row3[4]{};                        // +0x0E0 (16 B)
-    float inv_proj_row0[4]{};                  // +0x0F0 (16 B): pass_ctx+0x15d0 dw 20..35
-    float inv_proj_row1[4]{};                  // +0x100 (16 B)
-    float inv_proj_row2[4]{};                  // +0x110 (16 B)
-    float inv_proj_row3[4]{};                  // +0x120 (16 B)
-    float gparam_lm[4]{};                      // +0x130 (16 B): {lm_spec_pow_min, lm_dir_bias, lm_spec_pow_exp, lm_intensity_scale}
-    float default_lm_tint_spec[4]{1, 1, 1, 1}; // +0x140 (16 B): {def_tint.rgb, global_spec_scale}
-    float screen_size[2]{1920.0f, 1080.0f};    // +0x150 (8 B):  pass_ctx+0x15d0 dw 4..5
-    uint32_t frame_id{0u};                     // +0x158 (4 B)
-    uint32_t stencil_ref{0x09u};               // +0x15c (4 B):  G-Buffer stencil reference (default 0x09)
-    uint32_t pass_id{0x3eu};                   // +0x160 (4 B)
-    uint32_t view_idx{0u};                     // +0x164 (4 B)
-    uint32_t flags{0u};                        // +0x168 (4 B)
-    uint32_t pad_16c{0u};                      // +0x16c (4 B)
+    GpuGbufCullView cull{};                    // +0x000 (272 B)
+    float vp_row0[4]{};                        // +0x110 (16 B): camera-relative ViewProj (incl. TAA jitter)
+    float vp_row1[4]{};                        // +0x120 (16 B)
+    float vp_row2[4]{};                        // +0x130 (16 B)
+    float vp_row3[4]{};                        // +0x140 (16 B)
+    float inv_proj_row0[4]{};                  // +0x150 (16 B): pass_ctx+0x15d0 dw 20..35
+    float inv_proj_row1[4]{};                  // +0x160 (16 B)
+    float inv_proj_row2[4]{};                  // +0x170 (16 B)
+    float inv_proj_row3[4]{};                  // +0x180 (16 B)
+    float gparam_lm[4]{};                      // +0x190 (16 B): {lm_spec_pow_min, lm_dir_bias, lm_spec_pow_exp, lm_intensity_scale}
+    float default_lm_tint_spec[4]{1, 1, 1, 1}; // +0x1A0 (16 B): {def_tint.rgb, global_spec_scale}
+    float screen_size[2]{1920.0f, 1080.0f};    // +0x1B0 (8 B):  pass_ctx+0x15d0 dw 4..5
+    uint32_t frame_id{0u};                     // +0x1B8 (4 B)
+    uint32_t stencil_ref{0x09u};               // +0x1Bc (4 B):  G-Buffer stencil reference (default 0x09)
+    uint32_t pass_id{0x3eu};                   // +0x1C0 (4 B)
+    uint32_t view_idx{0u};                     // +0x1C4 (4 B)
+    uint32_t flags{0u};                        // +0x1C8 (4 B)
+    uint32_t pad_1cc{0u};                      // +0x1Cc (4 B)
 };
-static_assert(sizeof(GbufMdiFrameSubmit) == 368u, "GbufMdiFrameSubmit must be exactly 368 bytes");
-static_assert(offsetof(GbufMdiFrameSubmit, vp_row0) == 0x0B0u);
-static_assert(offsetof(GbufMdiFrameSubmit, gparam_lm) == 0x130u);
-static_assert(offsetof(GbufMdiFrameSubmit, frame_id) == 0x158u);
+static_assert(sizeof(GbufMdiFrameSubmit) == 464u, "GbufMdiFrameSubmit must be exactly 464 bytes");
+static_assert(offsetof(GbufMdiFrameSubmit, vp_row0) == 0x110u);
+static_assert(offsetof(GbufMdiFrameSubmit, gparam_lm) == 0x190u);
+static_assert(offsetof(GbufMdiFrameSubmit, frame_id) == 0x1B8u);
 
 // ============================================================================
 // CPU 1 (`dantelion_gx`) -> CPU 3 (`GpuStaticMeshRegistry`) Registration PODs

@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// GPU-Driven Tier 2 (Module 4 Step 4.1): Conservative Forward-Z Max-Z Hi-Z Pyramid Builder.
+//
+// Bloodborne uses Forward-Z (`depthCompareOp = eLessOrEqual`, 0.0 = near, 1.0 = far/sky).
+// Conservative occlusion culling therefore REQUIRES a MAX-Z pyramid (`box_min_z > hiz_max_z`),
+// built autonomously inside `VkGbufMdiPass` (independent of Native SSR's Min-Z pyramid):
+//   - Pass A (`pc.mode == 0`): Conservative non-PoT box-max from live native/proxy Depth-only
+//     view (`eDepth` aspect) into `Mip 0` (`prev_pow2` clamped to `[64..1024] x [64..512]`),
+//     followed by LDS SPD reduction across `Mip 1..4` (5 mips in 1 dispatch).
+//   - Pass B (`pc.mode == 1`): Single `1x1x1` workgroup reducing `Mip 4` (`<= 64x32`) through
+//     `Mip 5..10` down to `1x1` in 1 tiny dispatch (exact for any PoT aspect ratio).
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D src_tex;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D dst_mip0;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D dst_mip1;
+layout(set = 0, binding = 3, r32f) uniform writeonly image2D dst_mip2;
+layout(set = 0, binding = 4, r32f) uniform writeonly image2D dst_mip3;
+layout(set = 0, binding = 5, r32f) uniform writeonly image2D dst_mip4;
+layout(set = 0, binding = 6, r32f) uniform writeonly image2D dst_mip5;
+
+layout(push_constant) uniform GbufHiZBuildPush {
+    uvec2 src_size;   // Pass A: live depth WxH; Pass B: Mip 4 WxH
+    uvec2 dst0_size;  // Pass A: Mip 0 WxH (PoT); Pass B: Mip 5 WxH (PoT)
+    uint gen_mips;    // Number of destination mips to emit in this pass (1..6)
+    uint mode;        // 0 = Pass A (non-PoT conservative box-max), 1 = Pass B (PoT 2x2 max)
+    uint pad0;
+    uint pad1;
+} pc;
+
+shared float lds_z[16][17];
+
+float SampleSrcMax(uvec2 p) {
+    if (p.x >= pc.dst0_size.x || p.y >= pc.dst0_size.y) {
+        return 0.0;
+    }
+    if (pc.mode == 1u) {
+        const ivec2 smax = max(ivec2(pc.src_size) - ivec2(1), ivec2(0));
+        const int x0 = min(int(p.x * 2u), smax.x);
+        const int x1 = min(int(p.x * 2u + 1u), smax.x);
+        const int y0 = min(int(p.y * 2u), smax.y);
+        const int y1 = min(int(p.y * 2u + 1u), smax.y);
+        const float d00 = texelFetch(src_tex, ivec2(x0, y0), 0).r;
+        const float d10 = texelFetch(src_tex, ivec2(x1, y0), 0).r;
+        const float d01 = texelFetch(src_tex, ivec2(x0, y1), 0).r;
+        const float d11 = texelFetch(src_tex, ivec2(x1, y1), 0).r;
+        return max(max(d00, d10), max(d01, d11));
+    }
+    // Pass A: Conservative box-max covering EVERY source depth pixel overlapped by Mip 0 texel `p`:
+    //   x in [floor(p.x * src_w / dst0_w) .. ceil((p.x + 1) * src_w / dst0_w) - 1]
+    //   y in [floor(p.y * src_h / dst0_h) .. ceil((p.y + 1) * src_h / dst0_h) - 1]
+    const int x0 = int((p.x * pc.src_size.x) / pc.dst0_size.x);
+    const int x1 = min(
+        int(((p.x + 1u) * pc.src_size.x + pc.dst0_size.x - 1u) / pc.dst0_size.x) - 1,
+        int(pc.src_size.x) - 1);
+    const int y0 = int((p.y * pc.src_size.y) / pc.dst0_size.y);
+    const int y1 = min(
+        int(((p.y + 1u) * pc.src_size.y + pc.dst0_size.y - 1u) / pc.dst0_size.y) - 1,
+        int(pc.src_size.y) - 1);
+    float zmax = 0.0;
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            zmax = max(zmax, texelFetch(src_tex, ivec2(x, y), 0).r);
+        }
+    }
+    return zmax;
+}
+
+void main() {
+    const uint lx = gl_LocalInvocationID.x;
+    const uint ly = gl_LocalInvocationID.y;
+    const uvec2 wg = gl_WorkGroupID.xy;
+
+    const uvec2 sz0 = pc.dst0_size;
+    const uvec2 sz1 = max(sz0 >> 1u, uvec2(1u));
+    const uvec2 sz2 = max(sz1 >> 1u, uvec2(1u));
+    const uvec2 sz3 = max(sz2 >> 1u, uvec2(1u));
+    const uvec2 sz4 = max(sz3 >> 1u, uvec2(1u));
+    const uvec2 sz5 = max(sz4 >> 1u, uvec2(1u));
+
+    // Destination Mip 0: 32x32 per workgroup (2x2 texels per thread).
+    const uvec2 base0 = wg * 32u + uvec2(lx * 2u, ly * 2u);
+    const float d00 = SampleSrcMax(base0 + uvec2(0u, 0u));
+    const float d10 = SampleSrcMax(base0 + uvec2(1u, 0u));
+    const float d01 = SampleSrcMax(base0 + uvec2(0u, 1u));
+    const float d11 = SampleSrcMax(base0 + uvec2(1u, 1u));
+
+    if (base0.x < sz0.x && base0.y < sz0.y) {
+        imageStore(dst_mip0, ivec2(base0), vec4(d00, 0.0, 0.0, 0.0));
+    }
+    if (base0.x + 1u < sz0.x && base0.y < sz0.y) {
+        imageStore(dst_mip0, ivec2(base0 + uvec2(1u, 0u)), vec4(d10, 0.0, 0.0, 0.0));
+    }
+    if (base0.x < sz0.x && base0.y + 1u < sz0.y) {
+        imageStore(dst_mip0, ivec2(base0 + uvec2(0u, 1u)), vec4(d01, 0.0, 0.0, 0.0));
+    }
+    if (base0.x + 1u < sz0.x && base0.y + 1u < sz0.y) {
+        imageStore(dst_mip0, ivec2(base0 + uvec2(1u, 1u)), vec4(d11, 0.0, 0.0, 0.0));
+    }
+
+    if (pc.gen_mips < 2u) {
+        return;
+    }
+
+    // Destination Mip 1: 16x16 per workgroup (register reduction).
+    const uvec2 p1 = wg * 16u + uvec2(lx, ly);
+    const bool valid1 = (p1.x < sz1.x && p1.y < sz1.y);
+    const float v1 = valid1 ? max(max(d00, d10), max(d01, d11)) : 0.0;
+    if (valid1) {
+        imageStore(dst_mip1, ivec2(p1), vec4(v1, 0.0, 0.0, 0.0));
+    }
+
+    if (pc.gen_mips < 3u) {
+        return;
+    }
+
+    lds_z[ly][lx] = v1;
+    barrier();
+
+    // Destination Mip 2: 8x8 per workgroup.
+    float v2 = 0.0;
+    if (lx < 8u && ly < 8u) {
+        const uvec2 p2 = wg * 8u + uvec2(lx, ly);
+        if (p2.x < sz2.x && p2.y < sz2.y) {
+            v2 = max(max(lds_z[ly * 2u][lx * 2u], lds_z[ly * 2u][lx * 2u + 1u]),
+                     max(lds_z[ly * 2u + 1u][lx * 2u], lds_z[ly * 2u + 1u][lx * 2u + 1u]));
+            imageStore(dst_mip2, ivec2(p2), vec4(v2, 0.0, 0.0, 0.0));
+        }
+    }
+    if (pc.gen_mips < 4u) {
+        return;
+    }
+    barrier();
+    if (lx < 8u && ly < 8u) {
+        lds_z[ly][lx] = v2;
+    }
+    barrier();
+
+    // Destination Mip 3: 4x4 per workgroup.
+    float v3 = 0.0;
+    if (lx < 4u && ly < 4u) {
+        const uvec2 p3 = wg * 4u + uvec2(lx, ly);
+        if (p3.x < sz3.x && p3.y < sz3.y) {
+            v3 = max(max(lds_z[ly * 2u][lx * 2u], lds_z[ly * 2u][lx * 2u + 1u]),
+                     max(lds_z[ly * 2u + 1u][lx * 2u], lds_z[ly * 2u + 1u][lx * 2u + 1u]));
+            imageStore(dst_mip3, ivec2(p3), vec4(v3, 0.0, 0.0, 0.0));
+        }
+    }
+    if (pc.gen_mips < 5u) {
+        return;
+    }
+    barrier();
+    if (lx < 4u && ly < 4u) {
+        lds_z[ly][lx] = v3;
+    }
+    barrier();
+
+    // Destination Mip 4: 2x2 per workgroup.
+    float v4 = 0.0;
+    if (lx < 2u && ly < 2u) {
+        const uvec2 p4 = wg * 2u + uvec2(lx, ly);
+        if (p4.x < sz4.x && p4.y < sz4.y) {
+            v4 = max(max(lds_z[ly * 2u][lx * 2u], lds_z[ly * 2u][lx * 2u + 1u]),
+                     max(lds_z[ly * 2u + 1u][lx * 2u], lds_z[ly * 2u + 1u][lx * 2u + 1u]));
+            imageStore(dst_mip4, ivec2(p4), vec4(v4, 0.0, 0.0, 0.0));
+        }
+    }
+    if (pc.gen_mips < 6u) {
+        return;
+    }
+    barrier();
+    if (lx < 2u && ly < 2u) {
+        lds_z[ly][lx] = v4;
+    }
+    barrier();
+
+    // Destination Mip 5: 1x1 per workgroup (used in Pass B 1x1x1 dispatch to finish 1x1 top mip).
+    if (lx == 0u && ly == 0u) {
+        const uvec2 p5 = wg;
+        if (p5.x < sz5.x && p5.y < sz5.y) {
+            const float v5 = max(max(lds_z[0][0], lds_z[0][1]), max(lds_z[1][0], lds_z[1][1]));
+            imageStore(dst_mip5, ivec2(p5), vec4(v5, 0.0, 0.0, 0.0));
+        }
+    }
+}

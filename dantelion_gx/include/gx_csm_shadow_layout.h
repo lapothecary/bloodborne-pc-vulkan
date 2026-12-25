@@ -879,33 +879,40 @@ struct alignas(16) GxGbufCullViewPod {
     uint32_t max_draws_per_bucket;      // +0x9c (4 B):  Per-bucket draw capacity clamp
     uint32_t bucket_enable_mask;        // +0xa0 (4 B):  Bitmask of enabled GbufPsoBuckets (bits 1..4)
     uint32_t pad_a4[3];                 // +0xa4 (12 B)
+    // Module 4 Step 4.1: Two-Phase Forward-Z Max-Z Hi-Z fields (populated on CPU 3 by VkGbufMdiPass).
+    float hiz_vp_row0[4];               // +0xb0 (16 B)
+    float hiz_vp_row1[4];               // +0xc0 (16 B)
+    float hiz_vp_row2[4];               // +0xd0 (16 B)
+    float hiz_vp_row3[4];               // +0xe0 (16 B)
+    float hiz_eye_xyz_valid[4];         // +0xf0 (16 B): xyz = Hi-Z eye pos, w = 1.0 active / 0.0 skip
+    uint32_t hiz_dims_mips[4];          // +0x100 (16 B): mip0_w, mip0_h, max_mip, phase_flags
 };
-static_assert(sizeof(GxGbufCullViewPod) == 176u);
+static_assert(sizeof(GxGbufCullViewPod) == 272u);
 
 struct alignas(16) GxGbufMdiFrameSubmit {
-    GxGbufCullViewPod cull;             // +0x000 (176 B)
-    float vp_row0[4];                   // +0x0B0 (16 B): Camera-relative ViewProj row 0 (incl. TAA jitter)
-    float vp_row1[4];                   // +0x0C0 (16 B)
-    float vp_row2[4];                   // +0x0D0 (16 B)
-    float vp_row3[4];                   // +0x0E0 (16 B)
-    float inv_proj_row0[4];             // +0x0F0 (16 B): pass_ctx+0x15d0 dw 20..35
-    float inv_proj_row1[4];             // +0x100 (16 B)
-    float inv_proj_row2[4];             // +0x110 (16 B)
-    float inv_proj_row3[4];             // +0x120 (16 B)
-    float gparam_lm[4];                 // +0x130 (16 B): {lm_spec_pow_min, lm_dir_bias, lm_spec_pow_exp, lm_intensity_scale}
-    float default_lm_tint_spec[4];      // +0x140 (16 B): {def_tint.rgb, global_spec_scale}
-    float screen_size[2];               // +0x150 (8 B):  pass_ctx+0x15d0 dw 4..5
-    uint32_t frame_id;                  // +0x158 (4 B)
-    uint32_t stencil_ref;               // +0x15c (4 B):  default 0x09 (G-Buffer main scene)
-    uint32_t pass_id;                   // +0x160 (4 B):  0x3e
-    uint32_t view_idx;                  // +0x164 (4 B):  0 (primary main view)
-    uint32_t flags;                     // +0x168 (4 B)
-    uint32_t pad_16c;                   // +0x16c (4 B)
+    GxGbufCullViewPod cull;             // +0x000 (272 B)
+    float vp_row0[4];                   // +0x110 (16 B): Camera-relative ViewProj row 0 (incl. TAA jitter)
+    float vp_row1[4];                   // +0x120 (16 B)
+    float vp_row2[4];                   // +0x130 (16 B)
+    float vp_row3[4];                   // +0x140 (16 B)
+    float inv_proj_row0[4];             // +0x150 (16 B): pass_ctx+0x15d0 dw 20..35
+    float inv_proj_row1[4];             // +0x160 (16 B)
+    float inv_proj_row2[4];             // +0x170 (16 B)
+    float inv_proj_row3[4];             // +0x180 (16 B)
+    float gparam_lm[4];                 // +0x190 (16 B): {lm_spec_pow_min, lm_dir_bias, lm_spec_pow_exp, lm_intensity_scale}
+    float default_lm_tint_spec[4];      // +0x1A0 (16 B): {def_tint.rgb, global_spec_scale}
+    float screen_size[2];               // +0x1B0 (8 B):  pass_ctx+0x15d0 dw 4..5
+    uint32_t frame_id;                  // +0x1B8 (4 B)
+    uint32_t stencil_ref;               // +0x1Bc (4 B):  default 0x09 (G-Buffer main scene)
+    uint32_t pass_id;                   // +0x1C0 (4 B):  0x3e
+    uint32_t view_idx;                  // +0x1C4 (4 B):  0 (primary main view)
+    uint32_t flags;                     // +0x1C8 (4 B)
+    uint32_t pad_1cc;                   // +0x1Cc (4 B)
 };
-static_assert(sizeof(GxGbufMdiFrameSubmit) == 368u);
-static_assert(offsetof(GxGbufMdiFrameSubmit, vp_row0) == 0x0B0u);
-static_assert(offsetof(GxGbufMdiFrameSubmit, gparam_lm) == 0x130u);
-static_assert(offsetof(GxGbufMdiFrameSubmit, frame_id) == 0x158u);
+static_assert(sizeof(GxGbufMdiFrameSubmit) == 464u);
+static_assert(offsetof(GxGbufMdiFrameSubmit, vp_row0) == 0x110u);
+static_assert(offsetof(GxGbufMdiFrameSubmit, gparam_lm) == 0x190u);
+static_assert(offsetof(GxGbufMdiFrameSubmit, frame_id) == 0x1B8u);
 
 struct alignas(16) GxShadowCullViewPod {
     float frustum_planes[6][4];

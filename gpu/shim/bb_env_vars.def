@@ -379,6 +379,7 @@ BB_ENV(BB_CSM_STATIC_CACHE, TUNING, "=0 / 1: split static/dynamic 4-cascade dire
 BB_ENV(BB_GPU_SHADOW_MDI, TUNING, "=0 / 1 / 2: GPU-Driven Tier 1 batched shadow culling and MDI (0=off, 1=active [default], 2=dry-run audit)")
 BB_ENV(BB_GPU_BINDLESS, TUNING, "=0 / 1 / 2: GPU-Driven Tier 2 Set 2 Bindless Textures & Materials registry (auto-follows BB_GPU_GBUF_MDI [default 1=active], 0=off, 1=active, 2=dry-run audit)")
 BB_ENV(BB_GPU_GBUF_MDI, TUNING, "=0 / 1 / 2: GPU-Driven Tier 2 Static G-Buffer compute culling and MDI (0=off, 1=active [default], 2=dry-run audit)")
+BB_ENV(BB_GPU_GBUF_HIZ, TUNING, "=0 / 1: Two-Phase Forward-Z Max-Z Hi-Z GPU occlusion culling for Static G-Buffer MDI (1=on [default], 0=off)")
 BB_ENV(BB_LOCAL_SHADOW_TIMESLICE, TUNING, "=0 / 1: staggered ~60 Hz time-slicing + color-only FullFaceCache for distant (>4.5 m) local lights at high FPS (default 1)")
 BB_ENV(BB_CSM_DEFER_FALLBACK, TUNING, "=0 / 1: defer simultaneous second far-CSM cascade rebuild by 1 frame on soft transitions instead of running kCsmFilterFull in the same frame (default 1)")
 BB_ENV(BB_CSM_SLOPE_BIAS, TUNING, "=float (default 4.0, 0: raw gparam 0.005): minimum slope-scaled depth bias floor for CSM shadow atlas passes")

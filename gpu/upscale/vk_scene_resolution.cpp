@@ -735,6 +735,25 @@ SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
     attachment_info.is_storage = true; // include stencil in attachment views
     return {e.image, View(e, original, attachment_info), e.layout, e.image.image_ci.usage};
 }
+vk::ImageView SceneTargets::DepthSampledView(VideoCore::ImageId id,
+                                             const VideoCore::ImageViewInfo& info) {
+    auto* original = lookup(id, 0);
+    if (!original || !original->info.props.is_depth) {
+        return {};
+    }
+    const auto it = entries.find(Key(original->image_uid, info.range.base.level));
+    if (it == entries.end() || !it->second) {
+        return {};
+    }
+    VideoCore::ImageViewInfo depth_vi{};
+    depth_vi.type = Gcn::ImageType::Color2D;
+    depth_vi.format = vk::Format::eD32Sfloat;
+    depth_vi.range = info.range;
+    depth_vi.range.extent.levels = 1u;
+    depth_vi.range.extent.layers = 1u;
+    depth_vi.is_storage = false;
+    return View(*it->second, *original, depth_vi);
+}
 SceneTargets::Target SceneTargets::StorageWrite(VideoCore::ImageId id,
                                                 const VideoCore::ImageViewInfo& info,
                                                 vk::PipelineStageFlags2 stages,

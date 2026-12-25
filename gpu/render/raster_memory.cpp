@@ -3267,6 +3267,14 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
                     rs.depth_stencil_attachment.stencil_clear = is_stencil_clear;
                     // Exact format passed to vkCreateImageView in SceneTargets::View (line 689).
                     render_targets.depth_format = proxy_dfmt;
+                    if (bool(target.usage & vk::ImageUsageFlagBits::eSampled)) {
+                        render_targets.depth_image = target.image;
+                        render_targets.depth_sampled_view =
+                            scene_targets->DepthSampledView(d_id, ddesc->view_info);
+                        render_targets.depth_layout = target.layout;
+                        render_targets.depth_aspect_mask = dimg.aspect_mask;
+                        render_targets.depth_base_layer = 0u;
+                    }
                 }
             } else {
                 if (dimg.backing &&
@@ -3317,6 +3325,20 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
                 rs.depth_stencil_attachment.stencil_clear = is_stencil_clear;
                 render_targets.depth_format =
                     instance.GetSupportedFormat(dimg.info.pixel_format, dimg.format_features);
+                if (bool(dimg.usage_flags & vk::ImageUsageFlagBits::eSampled)) {
+                    VideoCore::ImageViewInfo depth_vi{};
+                    depth_vi.type = Gcn::ImageType::Color2D;
+                    depth_vi.format = vk::Format::eD32Sfloat;
+                    depth_vi.range = ddesc->view_info.range;
+                    depth_vi.range.extent.levels = 1u;
+                    depth_vi.range.extent.layers = 1u;
+                    depth_vi.is_storage = false;
+                    render_targets.depth_image = dimg.GetImage();
+                    render_targets.depth_sampled_view = *dimg.FindView(depth_vi, false).image_view;
+                    render_targets.depth_layout = dlayout;
+                    render_targets.depth_aspect_mask = dimg.aspect_mask;
+                    render_targets.depth_base_layer = depth_vi.range.base.layer;
+                }
             }
         }
 

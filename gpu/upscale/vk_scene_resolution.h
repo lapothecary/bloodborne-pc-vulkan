@@ -93,6 +93,9 @@ public:
     };
     Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
                       bool discard_contents = false, bool readonly_depth = false);
+    /// Returns a cached Depth-only (`eDepth` aspect, `is_storage = false`) sampled VkImageView
+    /// for an existing depth proxy owned by this SceneTargets entry (zero layout/coherence mutation).
+    vk::ImageView DepthSampledView(VideoCore::ImageId, const VideoCore::ImageViewInfo&);
     Target Read(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
                 vk::PipelineStageFlags2 = vk::PipelineStageFlagBits2::eComputeShader,
                 vk::AccessFlags2 = vk::AccessFlagBits2::eShaderRead);

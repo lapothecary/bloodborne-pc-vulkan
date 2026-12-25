@@ -5164,6 +5164,21 @@ void DrawSettingsTabBody(bool& keep_open) {
                                                "(Авто-фоллбэк: цель G-Buffer/Bindless недоступна)"));
             }
 
+            const bool gbuf_hiz_env_on = Vulkan::GetGbufHiZEnvEnabled();
+            bool gbuf_hiz_en = s.dbg_gbuf_mdi_hiz_enable.load(std::memory_order_relaxed);
+            ImGui::BeginDisabled(!gbuf_mdi_active_env || !gbuf_hiz_env_on || force_legacy_gbuf);
+            if (ImGui::Checkbox(BbSettings::MenuText("G-Buffer Hi-Z Occlusion (A/B)",
+                                                     "G-Buffer Hi-Z отсечение (A/B)"),
+                                &gbuf_hiz_en)) {
+                s.dbg_gbuf_mdi_hiz_enable.store(gbuf_hiz_en, std::memory_order_relaxed);
+            }
+            ImGui::EndDisabled();
+            if (!gbuf_hiz_env_on) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_GBUF_HIZ=0 at startup)",
+                                                               "(BB_GPU_GBUF_HIZ=0 при старте)"));
+            }
+
             bool auto_hud_log = s.dbg_auto_hud_log_15s.load(std::memory_order_relaxed);
             if (ImGui::Checkbox(BbSettings::MenuText("Auto 15s HUD Log",
                                                      "Авто-лог HUD каждые 15с"),
@@ -10328,14 +10343,17 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
                     : "ON";
     const auto gb_mode = Vulkan::GetGbufMdiMode();
     const bool gb_force = cfg.dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed);
-    const bool gb_blocked = (BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff) ||
-                            Vulkan::StaticMeshRegistry::IsGbufMotionOrProxyBlockedGlobal();
+    const bool gb_blocked = Vulkan::StaticMeshRegistry::IsGbufMotionOrProxyBlockedGlobal() ||
+                            !Vulkan::BindlessRegistry::IsAvailableGlobal();
+    const bool gb_hiz_env = Vulkan::GetGbufHiZEnvEnabled();
+    const bool gb_hiz_cfg = cfg.dbg_gbuf_mdi_hiz_enable.load(std::memory_order_relaxed);
     const char* gb_str =
         gb_mode == Vulkan::GbufMdiMode::Off ? "OFF(env=0)"
         : gb_mode == Vulkan::GbufMdiMode::DryRunAudit ? "AUDIT(env=2)"
         : gb_force ? "OFF(ForceLegacy)"
-        : gb_blocked ? "OFF(Upscaler/Motion)"
-                     : "ON";
+        : gb_blocked ? "OFF(Target/Bindless)"
+        : (gb_hiz_env && gb_hiz_cfg) ? "ON+HiZ"
+                                     : "ON(HiZ=OFF)";
     const char* bl_str =
         !b.bindless.available ? "OFF"
         : (b.bindless.mode == Vulkan::BindlessMode::Active ? "ON" : "AUDIT");
@@ -10484,11 +10502,33 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         const std::uint64_t d_skr = d64(gb.skip.rt_skipped, ga.skip.rt_skipped);
         const double rend_d_pf =
             (d_fr > 0u && d_rb > 0u) ? double(d_1l + d_2la + d_2lf + d_cut) / f_rb : 0.0;
+        const std::uint64_t d_hf = d64(gb.rb.hiz_frames_readback, ga.rb.hiz_frames_readback);
+        const std::uint64_t d_hp1 = d64(gb.rb.p1_draws_sum, ga.rb.p1_draws_sum);
+        const std::uint64_t d_hp2 = d64(gb.rb.p2_draws_sum, ga.rb.p2_draws_sum);
+        const std::uint64_t d_hocc =
+            d64(gb.rb.p1_occluded_draws_sum, ga.rb.p1_occluded_draws_sum);
+        const std::uint64_t d_hresc =
+            d64(gb.rb.p2_rescued_draws_sum, ga.rb.p2_rescued_draws_sum);
+        const std::uint64_t d_hocc_i =
+            d64(gb.rb.p1_occluded_indices_sum, ga.rb.p1_occluded_indices_sum);
+        const std::uint64_t d_hresc_i =
+            d64(gb.rb.p2_rescued_indices_sum, ga.rb.p2_rescued_indices_sum);
+        const std::uint64_t h_occ_net = (d_hocc > d_hresc) ? (d_hocc - d_hresc) : 0u;
+        const std::uint64_t h_idx_net = (d_hocc_i > d_hresc_i) ? (d_hocc_i - d_hresc_i) : 0u;
+        const std::uint64_t h_tot_d = d_hp1 + d_hp2 + h_occ_net;
+        const double f_hf = d_hf > 0u ? double(d_hf) : 1.0;
+        const double h_p1_f = d_hf > 0u ? double(d_hp1) / f_hf : 0.0;
+        const double h_p2_f = d_hf > 0u ? double(d_hp2) / f_hf : 0.0;
+        const double h_occ_f = d_hf > 0u ? double(h_occ_net) / f_hf : 0.0;
+        const double h_occ_pct =
+            h_tot_d > 0u ? (100.0 * double(h_occ_net) / double(h_tot_d)) : 0.0;
+        const double h_saved_ki = d_hf > 0u ? double(h_idx_net) / (f_hf * 1000.0) : 0.0;
         AppendLogFmt(
             out,
             "[GbufMDI] frames=%llu (rend=%llu rb=%llu) tgt_ok=%llu tgt_miss=%llu fetch_miss=%llu "
             "trig_st_bad=%llu | culled/f=%.1fd (%.1fkIdx) rend/f=%.1fd skip_cpu1/f=%.1f "
             "skip_rt/f=%.1f (skip_tot=%.1f) [1L=%.1f(near=%.1f) 2LAlb=%.1f 2LFull=%.1f Cutout=%.1f] | "
+            "hiz(on=%u p1=%.1fd p2=%.1fd occ=%.1fd/%.1f%% saved=%.1fkIdx) | "
             "lset(res=%u ex=%u k0=%u miss=%u ucnt=%u) | ph_resync=%llu dup_ev=%llu ovf=%llu ring_waits=%llu\n",
             static_cast<unsigned long long>(d_fc), static_cast<unsigned long long>(d_fr),
             static_cast<unsigned long long>(d_rb),
@@ -10504,6 +10544,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             d_rb > 0u ? double(d_1l) / f_rb : 0.0, d_rb > 0u ? double(d_near) / f_rb : 0.0,
             d_rb > 0u ? double(d_2la) / f_rb : 0.0, d_rb > 0u ? double(d_2lf) / f_rb : 0.0,
             d_rb > 0u ? double(d_cut) / f_rb : 0.0,
+            gb.pass.last_hiz_active ? 1u : 0u, h_p1_f, h_p2_f, h_occ_f, h_occ_pct, h_saved_ki,
             gb.lset.resolved, gb.lset.fb_exact, gb.lset.fb_k0, gb.lset.miss, gb.lset.unique_cnt,
             static_cast<unsigned long long>(
                 d64(gb.skip.placeholder_resynced, ga.skip.placeholder_resynced)),
