@@ -129,6 +129,20 @@ enum class GbufMdiMode : uint32_t {
     return enabled;
 }
 
+/// GPU-Driven Tier 2 (Module 4 Step 4.2): GPU LOD Selection & Distance Culling env
+/// (`BB_GPU_GBUF_LOD`: default `1` = ON on `beta`; explicit `0` = Off -> CPU `entity_states & 3u`).
+[[nodiscard]] inline bool ParseGbufLodEnv(const char* env) noexcept {
+    if (!env || !env[0]) {
+        return true;
+    }
+    return std::atoi(env) != 0;
+}
+
+[[nodiscard]] inline bool GetGbufLodEnvEnabled() noexcept {
+    static const bool enabled = ParseGbufLodEnv(std::getenv("BB_GPU_GBUF_LOD"));
+    return enabled;
+}
+
 inline constexpr uint32_t kGbufMdiDrawCountWords = 80u;      // 320 B: P1/P2 counts+idx, Hi-Z stats, P2 VkDispatchIndirectCommand
 inline constexpr uint32_t kGbufMdiCullViewSlotStride = 512u; // >= max minStorageBufferOffsetAlignment (256 B); [0]=P1, [1]=P2
 
@@ -443,6 +457,7 @@ struct GbufMdiAttachmentLayoutSpec {
 inline constexpr uint32_t kGbufCullFlagHasDrawGroup = 1u << 0;
 inline constexpr uint32_t kGbufCullFlagNearEarlyZ = 1u << 1;
 inline constexpr uint32_t kGbufCullFlagAllowCutout = 1u << 2;
+inline constexpr uint32_t kGbufCullFlagGpuLod = 1u << 3;
 
 /// Computes Tier 2 G-Buffer indirect bucket index in `[0..16]`:
 ///   - `16`: `u16` + `Opaque1Layer (1)` + `CullBack` + `is_near (< 16 m)` (Early-Z priority)
@@ -504,6 +519,7 @@ inline constexpr uint32_t kCullViewFlagAngularCull = 1u << 1;
 inline constexpr uint32_t kCullViewFlagHasDrawGroup = 1u << 2;
 inline constexpr uint32_t kCullViewFlagFilterLocalBit0 = 1u << 3;
 inline constexpr uint32_t kCullViewFlagSkipMixed = 1u << 4;
+inline constexpr uint32_t kCullViewFlagGpuLod = 1u << 5;
 
 /// Computes indirect draw bucket index in `[0..3]`:
 ///   0 = u16 + CullBack, 1 = u16 + CullNone, 2 = u32 + CullBack, 3 = u32 + CullNone.
@@ -512,14 +528,19 @@ inline constexpr uint32_t kCullViewFlagSkipMixed = 1u << 4;
 }
 
 /// Packs per-entity live state into a compact uint32_t word for GPU compute culling:
-///   - bits [0..1]: resolved active LOD (`0, 1, 2`) — strictly 1 LOD per entity (never double-drawn)
-///   - bit 2: `is_active` (`1` = visible & stationary; `0` = hidden / broken / moving -> 0-frame disable)
+///   - bits [0..1]:  resolved active LOD (`0, 1, 2`) — strictly 1 LOD per entity (never double-drawn)
+///   - bit  2:       `is_active` (`1` = visible & stationary; `0` = hidden / broken / moving -> 0-frame disable)
+///   - bits [3..4]:  optional raw `LodEntry->curLod` (`0, 1, 2`) before `globalLodBias`/`lodBitmask` (exact hysteresis prevLod)
+///   - bit  5:       `has_raw_lod` (`1` iff bits `[3..4]` hold raw `LodEntry->curLod`)
 ///   - bits [8..31]: `entity_gen` (24-bit generation tag)
 [[nodiscard]] constexpr uint32_t PackEntityLiveState(bool is_active, uint8_t resolved_lod,
-                                                     uint32_t entity_gen = 0u) noexcept {
+                                                     uint32_t entity_gen = 0u,
+                                                     uint8_t raw_lod = 0xFFu) noexcept {
     const uint32_t lod_clamped = (resolved_lod <= 2u) ? static_cast<uint32_t>(resolved_lod) : 2u;
     const uint32_t active_bit = is_active ? 0x4u : 0u;
-    return lod_clamped | active_bit | ((entity_gen & 0x00FFFFFFu) << 8u);
+    const uint32_t raw_bits =
+        (raw_lod <= 2u) ? (((static_cast<uint32_t>(raw_lod) & 0x3u) << 3u) | (1u << 5u)) : 0u;
+    return lod_clamped | active_bit | raw_bits | ((entity_gen & 0x00FFFFFFu) << 8u);
 }
 
 [[nodiscard]] constexpr bool UnpackEntityActive(uint32_t packed) noexcept {
@@ -528,6 +549,32 @@ inline constexpr uint32_t kCullViewFlagSkipMixed = 1u << 4;
 
 [[nodiscard]] constexpr uint8_t UnpackEntityLod(uint32_t packed) noexcept {
     return static_cast<uint8_t>(packed & 0x3u);
+}
+
+[[nodiscard]] constexpr uint8_t UnpackEntityRawLod(uint32_t packed) noexcept {
+    return ((packed & (1u << 5u)) != 0u) ? static_cast<uint8_t>((packed >> 3u) & 0x3u)
+                                         : static_cast<uint8_t>(packed & 0x3u);
+}
+
+/// Unpacks optional raw `LodEntry->curLod` piggybacked in high bits of the 8-bit `lod` argument
+/// passed across the `StaticMeshNoteLiveState` C ABI (0..2 stays 100% backward compatible).
+[[nodiscard]] constexpr uint8_t PackLiveLodArg(uint8_t resolved_lod, uint8_t raw_lod) noexcept {
+    const uint8_t r = (resolved_lod <= 2u) ? resolved_lod : 2u;
+    const uint8_t raw = (raw_lod <= 2u) ? raw_lod : 2u;
+    return static_cast<uint8_t>(r | ((raw & 0x3u) << 2u) | 0x10u);
+}
+
+[[nodiscard]] constexpr uint8_t UnpackLiveLodArgResolved(uint8_t arg) noexcept {
+    const uint8_t r = static_cast<uint8_t>(arg & 0x3u);
+    return (r <= 2u) ? r : 2u;
+}
+
+[[nodiscard]] constexpr uint8_t UnpackLiveLodArgRaw(uint8_t arg) noexcept {
+    if ((arg & 0x10u) == 0u) {
+        return 0xFFu;
+    }
+    const uint8_t raw = static_cast<uint8_t>((arg >> 2u) & 0x3u);
+    return (raw <= 2u) ? raw : 2u;
 }
 
 /// Exact match to `sub_21cfb30` (0x21d3c0b) LOD resolution against `model->lodBitmask`:
@@ -653,7 +700,7 @@ struct alignas(16) GpuDrawGroupEntry {
 };
 static_assert(sizeof(GpuDrawGroupEntry) == 32u, "GpuDrawGroupEntry must be 32 bytes");
 
-/// Batched culling view input for `shadow_cull.comp` (`CullView[N]`, 176 B).
+/// Batched culling view input for `shadow_cull.comp` (`CullView[N]`, 208 B).
 /// One compute dispatch culls up to `kMaxCullViewsPerBatch` views (e.g. 6 cubemap faces or 4 CSM cascades).
 struct alignas(16) GpuShadowCullView {
     float frustum_planes[6][4]{};      // +0x00 (96 B): 6 inward-pointing world frustum planes
@@ -665,27 +712,31 @@ struct alignas(16) GpuShadowCullView {
     uint32_t max_draws_per_bucket{0};  // +0xa0 (4 B):  Capacity clamp per `(view, bucket)`
     uint32_t output_view_idx{0};       // +0xa4 (4 B):  View slot index `[0 .. view_count-1]` in batch buffers
     float local_cull_scale_sq{0.0f};   // +0xa8 (4 B):  Matches `tc.localCullScaleSq` when `FilterLocalBit0` set
-    uint32_t pad_ac{0};                // +0xac (4 B)
+    int32_t global_lod_bias{0};        // +0xac (4 B):  Live `*(int32_t*)0x5587d20` global LOD bias
+    float lod_cam_xyz_dist_scale[4]{0.0f, 0.0f, 0.0f, 1.0f}; // +0xb0 (16 B): xyz = main cam pos, w = cam_dist_scale
+    float lod_dist_scale{1.0f};        // +0xc0 (4 B):  User draw-distance LOD multiplier (1.0f = 1:1 parity)
+    float draw_dist_scale{1.0f};       // +0xc4 (4 B):  User maxDrawDist multiplier (1.0f = 1:1 parity)
+    uint32_t pad_c8[2]{0, 0};          // +0xc8 (8 B)
 };
-static_assert(sizeof(GpuShadowCullView) == 176u, "GpuShadowCullView must be 176 bytes");
+static_assert(sizeof(GpuShadowCullView) == 208u, "GpuShadowCullView must be 208 bytes");
 
-/// Combined CPU 1 -> CPU 3 view submission POD (272 B): culling view + camera-relative ViewProj.
+/// Combined CPU 1 -> CPU 3 view submission POD (304 B): culling view + camera-relative ViewProj.
 struct alignas(16) ShadowMdiViewSubmit {
-    GpuShadowCullView cull{};     // +0x00 (176 B)
-    float vp_row0[4]{};           // +0xB0 (16 B): camera-relative ViewProj row 0
-    float vp_row1[4]{};           // +0xC0 (16 B): camera-relative ViewProj row 1
-    float vp_row2[4]{};           // +0xD0 (16 B): camera-relative ViewProj row 2
-    float vp_row3[4]{};           // +0xE0 (16 B): proj row 3
-    float eye_inv_far[4]{};       // +0xF0 (16 B): xyz = eye/light world pos, w = 1.0 / farZ
-    uint32_t viewport_dim{512u};  // +0x100
-    uint32_t pass_kind{0u};       // +0x104: 0 = LocalShadow (VSM/PCSS), 1 = CSM Depth-Only
-    float depth_bias_const{0.0f}; // +0x108
-    float depth_bias_slope{0.0f}; // +0x10C
+    GpuShadowCullView cull{};     // +0x00 (208 B)
+    float vp_row0[4]{};           // +0xD0 (16 B): camera-relative ViewProj row 0
+    float vp_row1[4]{};           // +0xE0 (16 B): camera-relative ViewProj row 1
+    float vp_row2[4]{};           // +0xF0 (16 B): camera-relative ViewProj row 2
+    float vp_row3[4]{};           // +0x100 (16 B): proj row 3
+    float eye_inv_far[4]{};       // +0x110 (16 B): xyz = eye/light world pos, w = 1.0 / farZ
+    uint32_t viewport_dim{512u};  // +0x120
+    uint32_t pass_kind{0u};       // +0x124: 0 = LocalShadow (VSM/PCSS), 1 = CSM Depth-Only
+    float depth_bias_const{0.0f}; // +0x128
+    float depth_bias_slope{0.0f}; // +0x12C
 };
-static_assert(sizeof(ShadowMdiViewSubmit) == 272u, "ShadowMdiViewSubmit must be exactly 272 bytes");
-static_assert(offsetof(ShadowMdiViewSubmit, vp_row0) == 0xB0u);
-static_assert(offsetof(ShadowMdiViewSubmit, eye_inv_far) == 0xF0u);
-static_assert(offsetof(ShadowMdiViewSubmit, viewport_dim) == 0x100u);
+static_assert(sizeof(ShadowMdiViewSubmit) == 304u, "ShadowMdiViewSubmit must be exactly 304 bytes");
+static_assert(offsetof(ShadowMdiViewSubmit, vp_row0) == 0xD0u);
+static_assert(offsetof(ShadowMdiViewSubmit, eye_inv_far) == 0x110u);
+static_assert(offsetof(ShadowMdiViewSubmit, viewport_dim) == 0x120u);
 
 /// Exact layout match for `VkDrawIndexedIndirectCommand` (20 B).
 struct GpuIndirectDrawCmd {
@@ -726,7 +777,97 @@ static_assert(offsetof(GpuStaticEntityGbufCold, mat_id_u8) == 0x24u);
 static_assert(offsetof(GpuStaticEntityGbufCold, inst_alpha) == 0x28u);
 static_assert(offsetof(GpuStaticEntityGbufCold, flags) == 0x2cu);
 
-/// Single-view main-camera culling input for `gbuf_cull.comp` (272 B, scalarBlockLayout).
+/// Compact per-entity GPU LOD & distance culling descriptor (48 B, indexed by `entity_slot`).
+/// Allocated lazily in `entity_lod_ssbo_` (`16384 * 48 B = 768 KiB`; `0 B` when MDI Off).
+/// Preserves hot struct sizes (`GpuStaticMeshHot=64 B`, `GpuStaticInstance=128 B`) untouched!
+/// Matches Bloodborne `LodEntry` (`0x1d42aa0` / `0x1d42ef0`) + `LOD_BANK` (`default_drawparam.parambnd.dcx`).
+inline constexpr uint32_t kEntityLodFlagValid = 1u << 8;       ///< Box center/half_ext valid (identity axes)
+inline constexpr uint32_t kEntityLodFlagHasParam = 1u << 9;    ///< Valid `LodBankRow` thresholds (0 -> rawLod=0)
+inline constexpr uint32_t kEntityLodFlagHasMaxDist = 1u << 10; ///< Finite `max_draw_dist_sq` (0 -> unbounded `FLT_MAX`)
+inline constexpr uint32_t kGpuLodDistCulled = 0xFFFFFFFFu;
+inline constexpr float kEntityMaxDrawDistSqUnbounded = 3.402823466e+38f;
+
+struct alignas(16) GpuStaticEntityLodDesc {
+    float lod_box_center[3]{0.0f, 0.0f, 0.0f};          // +0x00 (12 B): LodEntry+0x50 world center
+    float lv01_border{1e9f};                             // +0x0c (4 B):  LodBankRow+0x00 lv01_BorderDist
+    float lod_box_half_ext[3]{0.0f, 0.0f, 0.0f};        // +0x10 (12 B): LodEntry+0x10 box half-extents
+    float lv01_play{0.0f};                               // +0x1c (4 B):  LodBankRow+0x04 lv01_PlayDist
+    float lv12_border{1e9f};                             // +0x20 (4 B):  LodBankRow+0x08 lv12_BorderDist
+    float lv12_play{0.0f};                               // +0x24 (4 B):  LodBankRow+0x0c lv12_PlayDist
+    float max_draw_dist_sq{kEntityMaxDrawDistSqUnbounded}; // +0x28 (4 B): FLT_MAX when unbounded
+    uint32_t lod_bitmask_flags{1u};                      // +0x2c (4 B):  bits[0..2]=lodBitmask, bits[8..10]=kEntityLodFlag*
+};
+static_assert(sizeof(GpuStaticEntityLodDesc) == 48u, "GpuStaticEntityLodDesc must be exactly 48 bytes");
+static_assert(offsetof(GpuStaticEntityLodDesc, lod_box_center) == 0x00u);
+static_assert(offsetof(GpuStaticEntityLodDesc, lv01_border) == 0x0cu);
+static_assert(offsetof(GpuStaticEntityLodDesc, lod_box_half_ext) == 0x10u);
+static_assert(offsetof(GpuStaticEntityLodDesc, lv01_play) == 0x1cu);
+static_assert(offsetof(GpuStaticEntityLodDesc, lv12_border) == 0x20u);
+static_assert(offsetof(GpuStaticEntityLodDesc, lv12_play) == 0x24u);
+static_assert(offsetof(GpuStaticEntityLodDesc, max_draw_dist_sq) == 0x28u);
+static_assert(offsetof(GpuStaticEntityLodDesc, lod_bitmask_flags) == 0x2cu);
+
+/// Pure CPU reference of `gbuf_cull.comp` / `shadow_cull.comp` GPU LOD selection & distance culling,
+/// matching Bloodborne `LodEntry::UpdateLod` (`0x1d42ef0..0x1d4300d`) + `DispEntity`/`MapClusterB`
+/// global LOD bias (`0x5587d20`) + `sub_21cfb30` (`0x21d3c0b`) `lodBitmask` fallback 1:1.
+/// Returns `0`, `1`, or `2`, or `kGpuLodDistCulled` (`0xFFFFFFFFu`) when distance-culled.
+[[nodiscard]] inline uint32_t EvaluateGpuLodAndDistCullCpu(
+    const GpuStaticEntityLodDesc& ld, uint32_t estate, const float (&cam_pos)[3],
+    float cam_dist_scale, int32_t global_lod_bias, float lod_dist_scale = 1.0f,
+    float draw_dist_scale = 1.0f) noexcept {
+    const uint32_t flags = ld.lod_bitmask_flags;
+    if ((flags & kEntityLodFlagValid) == 0u) {
+        return estate & 3u;
+    }
+    const float ex = std::max(std::fabs(cam_pos[0] - ld.lod_box_center[0]) - ld.lod_box_half_ext[0], 0.0f);
+    const float ey = std::max(std::fabs(cam_pos[1] - ld.lod_box_center[1]) - ld.lod_box_half_ext[1], 0.0f);
+    const float ez = std::max(std::fabs(cam_pos[2] - ld.lod_box_center[2]) - ld.lod_box_half_ext[2], 0.0f);
+    const float dist_sq = ex * ex + ey * ey + ez * ez;
+
+    if ((flags & kEntityLodFlagHasMaxDist) != 0u && ld.max_draw_dist_sq < 1e30f) {
+        const float ds = std::max(draw_dist_scale, 0.001f);
+        if (dist_sq > ld.max_draw_dist_sq * (ds * ds)) {
+            return kGpuLodDistCulled;
+        }
+    }
+
+    uint32_t raw_lod = 0u;
+    if ((flags & kEntityLodFlagHasParam) != 0u) {
+        const float eff_dist =
+            std::sqrt(dist_sq) * cam_dist_scale / std::max(lod_dist_scale, 0.001f);
+        const uint32_t prev_lod = UnpackEntityRawLod(estate);
+        if (prev_lod == 1u) {
+            if (eff_dist < ld.lv01_border - ld.lv01_play) {
+                raw_lod = 0u;
+            } else if (eff_dist < ld.lv12_border + ld.lv12_play) {
+                raw_lod = 1u;
+            } else {
+                raw_lod = 2u;
+            }
+        } else if (prev_lod == 0u) {
+            if (eff_dist < ld.lv01_border + ld.lv01_play) {
+                raw_lod = 0u;
+            } else if (eff_dist < ld.lv12_border) {
+                raw_lod = 1u;
+            } else {
+                raw_lod = 2u;
+            }
+        } else {
+            if (eff_dist < ld.lv01_border) {
+                raw_lod = 0u;
+            } else if (eff_dist < ld.lv12_border - ld.lv12_play) {
+                raw_lod = 1u;
+            } else {
+                raw_lod = 2u;
+            }
+        }
+    }
+
+    const int32_t biased = std::clamp(static_cast<int32_t>(raw_lod) + global_lod_bias, 0, 2);
+    return ResolveModelLod(static_cast<uint8_t>(biased), flags & 7u);
+}
+
+/// Single-view main-camera culling input for `gbuf_cull.comp` (288 B, scalarBlockLayout).
 struct alignas(16) GpuGbufCullView {
     float frustum_planes[6][4]{};      // +0x00 (96 B): 6 inward-pointing world frustum planes
     float eye_xyz_near_sq[4]{};        // +0x60 (16 B): xyz = camera world pos, w = Early-Z near dist^2 (256.0)
@@ -735,7 +876,9 @@ struct alignas(16) GpuGbufCullView {
     uint32_t view_flags{0};            // +0x98 (4 B):  `kGbufCullFlag*`
     uint32_t max_draws_per_bucket{0};  // +0x9c (4 B):  Per-bucket draw capacity clamp
     uint32_t bucket_enable_mask{0};    // +0xa0 (4 B):  Bitmask of enabled `GbufPsoBucket` (bits 1..4)
-    uint32_t pad_a4[3]{};              // +0xa4 (12 B)
+    float cam_dist_scale{1.0f};        // +0xa4 (4 B):  Live StageRend+0x50+0x150 FOV/res LOD scale
+    int32_t global_lod_bias{0};        // +0xa8 (4 B):  Live *(int32_t*)0x5587d20 global LOD bias
+    float lod_dist_scale{1.0f};        // +0xac (4 B):  User draw-distance LOD multiplier (1.0f = 1:1 parity)
     // Module 4 Step 4.1: Two-Phase Forward-Z Max-Z Hi-Z culling parameters (filled by VkGbufMdiPass).
     float hiz_vp_row0[4]{};            // +0xb0 (16 B)
     float hiz_vp_row1[4]{};            // +0xc0 (16 B)
@@ -743,15 +886,21 @@ struct alignas(16) GpuGbufCullView {
     float hiz_vp_row3[4]{};            // +0xe0 (16 B)
     float hiz_eye_xyz_valid[4]{};      // +0xf0 (16 B): xyz = Hi-Z camera world pos, w = 1.0 active / 0.0 skip
     uint32_t hiz_dims_mips[4]{};       // +0x100 (16 B): mip0_w, mip0_h, max_mip, phase_flags
+    // Module 4 Step 4.2: LodManager main-camera world pos + draw_dist_scale (1.0f = 1:1 parity).
+    float lod_cam_xyz_draw_scale[4]{0.0f, 0.0f, 0.0f, 1.0f}; // +0x110 (16 B)
 };
-static_assert(sizeof(GpuGbufCullView) == 272u, "GpuGbufCullView must be exactly 272 bytes");
+static_assert(sizeof(GpuGbufCullView) == 288u, "GpuGbufCullView must be exactly 288 bytes");
 static_assert(offsetof(GpuGbufCullView, eye_xyz_near_sq) == 0x60u);
 static_assert(offsetof(GpuGbufCullView, active_draw_group) == 0x70u);
 static_assert(offsetof(GpuGbufCullView, vis_mask64) == 0x90u);
 static_assert(offsetof(GpuGbufCullView, bucket_enable_mask) == 0xa0u);
+static_assert(offsetof(GpuGbufCullView, cam_dist_scale) == 0xa4u);
+static_assert(offsetof(GpuGbufCullView, global_lod_bias) == 0xa8u);
+static_assert(offsetof(GpuGbufCullView, lod_dist_scale) == 0xacu);
 static_assert(offsetof(GpuGbufCullView, hiz_vp_row0) == 0xb0u);
 static_assert(offsetof(GpuGbufCullView, hiz_eye_xyz_valid) == 0xf0u);
 static_assert(offsetof(GpuGbufCullView, hiz_dims_mips) == 0x100u);
+static_assert(offsetof(GpuGbufCullView, lod_cam_xyz_draw_scale) == 0x110u);
 
 inline constexpr uint32_t kGbufMdiActiveBucketMask =
     (1u << 1u) | (1u << 2u) | (1u << 3u) | (1u << 4u); // 1L | 2LAlb | 2LFull | Cutout1L
@@ -792,31 +941,31 @@ static_assert(offsetof(GpuGbufFrameUbo, eye_xyz_pad) == 0x80u);
 static_assert(offsetof(GpuGbufFrameUbo, gparam_lm) == 0x90u);
 static_assert(offsetof(GpuGbufFrameUbo, default_lm_tint_spec) == 0xA0u);
 
-/// CPU 1 (`passId == 0x3e`) -> CPU 3 (`VkGbufMdiPass`) main-scene frame submission POD (464 B).
+/// CPU 1 (`passId == 0x3e`) -> CPU 3 (`VkGbufMdiPass`) main-scene frame submission POD (480 B).
 struct alignas(16) GbufMdiFrameSubmit {
-    GpuGbufCullView cull{};                    // +0x000 (272 B)
-    float vp_row0[4]{};                        // +0x110 (16 B): camera-relative ViewProj (incl. TAA jitter)
-    float vp_row1[4]{};                        // +0x120 (16 B)
-    float vp_row2[4]{};                        // +0x130 (16 B)
-    float vp_row3[4]{};                        // +0x140 (16 B)
-    float inv_proj_row0[4]{};                  // +0x150 (16 B): pass_ctx+0x15d0 dw 20..35
-    float inv_proj_row1[4]{};                  // +0x160 (16 B)
-    float inv_proj_row2[4]{};                  // +0x170 (16 B)
-    float inv_proj_row3[4]{};                  // +0x180 (16 B)
-    float gparam_lm[4]{};                      // +0x190 (16 B): {lm_spec_pow_min, lm_dir_bias, lm_spec_pow_exp, lm_intensity_scale}
-    float default_lm_tint_spec[4]{1, 1, 1, 1}; // +0x1A0 (16 B): {def_tint.rgb, global_spec_scale}
-    float screen_size[2]{1920.0f, 1080.0f};    // +0x1B0 (8 B):  pass_ctx+0x15d0 dw 4..5
-    uint32_t frame_id{0u};                     // +0x1B8 (4 B)
-    uint32_t stencil_ref{0x09u};               // +0x1Bc (4 B):  G-Buffer stencil reference (default 0x09)
-    uint32_t pass_id{0x3eu};                   // +0x1C0 (4 B)
-    uint32_t view_idx{0u};                     // +0x1C4 (4 B)
-    uint32_t flags{0u};                        // +0x1C8 (4 B)
-    uint32_t pad_1cc{0u};                      // +0x1Cc (4 B)
+    GpuGbufCullView cull{};                    // +0x000 (288 B)
+    float vp_row0[4]{};                        // +0x120 (16 B): camera-relative ViewProj (incl. TAA jitter)
+    float vp_row1[4]{};                        // +0x130 (16 B)
+    float vp_row2[4]{};                        // +0x140 (16 B)
+    float vp_row3[4]{};                        // +0x150 (16 B)
+    float inv_proj_row0[4]{};                  // +0x160 (16 B): pass_ctx+0x15d0 dw 20..35
+    float inv_proj_row1[4]{};                  // +0x170 (16 B)
+    float inv_proj_row2[4]{};                  // +0x180 (16 B)
+    float inv_proj_row3[4]{};                  // +0x190 (16 B)
+    float gparam_lm[4]{};                      // +0x1A0 (16 B): {lm_spec_pow_min, lm_dir_bias, lm_spec_pow_exp, lm_intensity_scale}
+    float default_lm_tint_spec[4]{1, 1, 1, 1}; // +0x1B0 (16 B): {def_tint.rgb, global_spec_scale}
+    float screen_size[2]{1920.0f, 1080.0f};    // +0x1C0 (8 B):  pass_ctx+0x15d0 dw 4..5
+    uint32_t frame_id{0u};                     // +0x1C8 (4 B)
+    uint32_t stencil_ref{0x09u};               // +0x1Cc (4 B):  G-Buffer stencil reference (default 0x09)
+    uint32_t pass_id{0x3eu};                   // +0x1D0 (4 B)
+    uint32_t view_idx{0u};                     // +0x1D4 (4 B)
+    uint32_t flags{0u};                        // +0x1D8 (4 B)
+    uint32_t pad_1dc{0u};                      // +0x1Dc (4 B)
 };
-static_assert(sizeof(GbufMdiFrameSubmit) == 464u, "GbufMdiFrameSubmit must be exactly 464 bytes");
-static_assert(offsetof(GbufMdiFrameSubmit, vp_row0) == 0x110u);
-static_assert(offsetof(GbufMdiFrameSubmit, gparam_lm) == 0x190u);
-static_assert(offsetof(GbufMdiFrameSubmit, frame_id) == 0x1B8u);
+static_assert(sizeof(GbufMdiFrameSubmit) == 480u, "GbufMdiFrameSubmit must be exactly 480 bytes");
+static_assert(offsetof(GbufMdiFrameSubmit, vp_row0) == 0x120u);
+static_assert(offsetof(GbufMdiFrameSubmit, gparam_lm) == 0x1A0u);
+static_assert(offsetof(GbufMdiFrameSubmit, frame_id) == 0x1C8u);
 
 // ============================================================================
 // CPU 1 (`dantelion_gx`) -> CPU 3 (`GpuStaticMeshRegistry`) Registration PODs
@@ -906,7 +1055,16 @@ struct StaticEntityRegHeader {
     uint8_t entity_dol_srgb_mask{0u};
     uint8_t entity_gbuf_flags{0u};
     uint8_t gbuf_bucket_mask{0u};
-    uint8_t gbuf_pad1{0u};
+    uint8_t initial_raw_lod{0u};
+    // Module 4 Step 4.2: Sealed per-entity LodEntry / LodBankRow parameters (0x1d42aa0 / 0x1d42ef0).
+    float lod_box_center[3]{0.0f, 0.0f, 0.0f};
+    float lv01_border{1e9f};
+    float lod_box_half_ext[3]{0.0f, 0.0f, 0.0f};
+    float lv01_play{0.0f};
+    float lv12_border{1e9f};
+    float lv12_play{0.0f};
+    float max_draw_dist_sq{kEntityMaxDrawDistSqUnbounded};
+    uint32_t lod_desc_flags{0u};
 };
 
 [[nodiscard]] inline bool TransformLocalAabbToWorld(const float row0[4], const float row1[4],

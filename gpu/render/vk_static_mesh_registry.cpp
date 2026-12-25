@@ -298,7 +298,8 @@ void StaticMeshRegistry::EnqueueEntityRegistrationGlobal(const StaticEntityRegHe
     if (b.slot_active_gen[hdr.entity_slot].load(std::memory_order_acquire) != hdr.entity_gen) {
         return;
     }
-    const u32 packed = PackEntityLiveState(true, hdr.initial_lod, hdr.entity_gen);
+    const u32 packed =
+        PackEntityLiveState(true, hdr.initial_lod, hdr.entity_gen, hdr.initial_raw_lod);
     u32 cur_live = b.entity_live_state[hdr.entity_slot].load(std::memory_order_acquire);
     bool updated_live = false;
     while ((cur_live >> 8u) == hdr.entity_gen) {
@@ -488,7 +489,8 @@ void StaticMeshRegistry::NoteEntityLiveStateGlobal(u32 entity_slot, u32 expected
     if (b.slot_active_gen[entity_slot].load(std::memory_order_acquire) != expected_gen) {
         return;
     }
-    const u32 packed = PackEntityLiveState(is_active, resolved_lod, expected_gen);
+    const u32 packed = PackEntityLiveState(is_active, UnpackLiveLodArgResolved(resolved_lod),
+                                           expected_gen, UnpackLiveLodArgRaw(resolved_lod));
     u32 cur = b.entity_live_state[entity_slot].load(std::memory_order_acquire);
     while ((cur >> 8u) == expected_gen) {
         if (b.entity_live_state[entity_slot].compare_exchange_weak(cur, packed,
@@ -857,6 +859,9 @@ bool StaticMeshRegistry::EnsureGpuResources() {
     draw_group_ssbo_ = std::make_unique<VideoCore::Buffer>(
         instance, 0, static_cast<u64>(kMaxStaticDrawGroups) * sizeof(GpuDrawGroupEntry),
         VideoCore::MemoryType::DeviceLocal, "GpuStaticDrawGroupSSBO");
+    entity_lod_ssbo_ = std::make_unique<VideoCore::Buffer>(
+        instance, 0, static_cast<u64>(kMaxStaticMeshEntities) * sizeof(GpuStaticEntityLodDesc),
+        VideoCore::MemoryType::DeviceLocal, "GpuStaticEntityLodSSBO");
 
     const u64 staging_bytes = low_vram ? (2ULL << 20) : (4ULL << 20); // Per-frame-in-flight ring
     for (u32 i = 0; i < kShadowMdiFramesInFlight; ++i) {
@@ -924,15 +929,18 @@ bool StaticMeshRegistry::EnsureGpuResources() {
 
     // Slot 0 in draw_group_ssbo is the canonical always-visible mask (`0xFFFFFFFF` x 8).
     draw_groups_.Reset(kMaxStaticDrawGroups);
+    cpu_entity_lod_.assign(kMaxStaticMeshEntities, GpuStaticEntityLodDesc{});
     dirty_mesh_pages_.Clear();
     dirty_inst_pages_.Clear();
     dirty_dg_pages_.Clear();
     dirty_entity_gbuf_pages_.Clear();
+    dirty_entity_lod_pages_.Clear();
     dirty_dg_pages_.MarkElement(0u);
 
     // Zero initial SSBO contents on GPU so unused slots are guaranteed inactive.
     runtime.FillBuffer(mesh_hot_ssbo_.get(), 0, mesh_hot_ssbo_->SizeBytes(), 0u);
     runtime.FillBuffer(instance_ssbo_.get(), 0, instance_ssbo_->SizeBytes(), 0u);
+    runtime.FillBuffer(entity_lod_ssbo_.get(), 0, entity_lod_ssbo_->SizeBytes(), 0u);
 
     resources_initialized_ = true;
     if (IsGbufAvailable()) {
@@ -1133,6 +1141,11 @@ void StaticMeshRegistry::TombstoneEntityOnCpu3(u32 entity_slot, u32 expected_gen
     }
     entity_gen_cpu3_[entity_slot] = 0u;
     map_fp_index_.Erase(entity_slot);
+    if (entity_slot < cpu_entity_lod_.size()) {
+        cpu_entity_lod_[entity_slot] = GpuStaticEntityLodDesc{};
+        cpu_entity_lod_[entity_slot].lod_bitmask_flags = 0u;
+        dirty_entity_lod_pages_.MarkElement(entity_slot);
+    }
     if (gbuf_resources_initialized_ && entity_slot < cpu_entity_gbuf_cold_.size()) {
         cpu_entity_gbuf_cold_[entity_slot] = GpuStaticEntityGbufCold{};
         dirty_entity_gbuf_pages_.MarkElement(entity_slot);
@@ -1335,7 +1348,8 @@ bool StaticMeshRegistry::UploadDirtySsboRanges(u64 submit_tick) {
     const bool has_dg = dirty_dg_pages_.HasAny();
     const bool has_egbuf =
         gbuf_resources_initialized_ && entity_gbuf_cold_ssbo_ && dirty_entity_gbuf_pages_.HasAny();
-    if (!has_mesh && !has_inst && !has_dg && !has_egbuf) {
+    const bool has_elod = entity_lod_ssbo_ && dirty_entity_lod_pages_.HasAny();
+    if (!has_mesh && !has_inst && !has_dg && !has_egbuf && !has_elod) {
         return true;
     }
 
@@ -1451,6 +1465,27 @@ bool StaticMeshRegistry::UploadDirtySsboRanges(u64 submit_tick) {
                         static_cast<u64>(run_start) * sizeof(GpuStaticEntityGbufCold),
                         cpu_entity_gbuf_cold_.data() + run_start,
                         static_cast<u64>(run_count) * sizeof(GpuStaticEntityGbufCold));
+        }
+    }
+
+    if (entity_lod_ssbo_) {
+        while (dirty_entity_lod_pages_.HasAny()) {
+            const u64 aligned = (stage_off + 15ULL) & ~15ULL;
+            const u64 avail = (stage_cap > aligned) ? (stage_cap - aligned) : 0u;
+            const u32 budget = static_cast<u32>(avail / sizeof(GpuStaticEntityLodDesc));
+            u32 run_start = 0u;
+            u32 run_count = 0u;
+            if (!dirty_entity_lod_pages_.PopNextRun(budget, kMaxStaticMeshEntities, run_start,
+                                                    run_count)) {
+                if (dirty_entity_lod_pages_.HasAny()) {
+                    fully_flushed = false;
+                }
+                break;
+            }
+            append_copy(*entity_lod_ssbo_,
+                        static_cast<u64>(run_start) * sizeof(GpuStaticEntityLodDesc),
+                        cpu_entity_lod_.data() + run_start,
+                        static_cast<u64>(run_count) * sizeof(GpuStaticEntityLodDesc));
         }
     }
 
@@ -2094,6 +2129,20 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
                 }
                 pending_ready_entities_.emplace_back(eslot, egen);
                 ++stat_entities_committed_;
+                if (eslot < cpu_entity_lod_.size()) {
+                    GpuStaticEntityLodDesc ld{};
+                    std::memcpy(ld.lod_box_center, item.hdr.lod_box_center, 12u);
+                    ld.lv01_border = item.hdr.lv01_border;
+                    std::memcpy(ld.lod_box_half_ext, item.hdr.lod_box_half_ext, 12u);
+                    ld.lv01_play = item.hdr.lv01_play;
+                    ld.lv12_border = item.hdr.lv12_border;
+                    ld.lv12_play = item.hdr.lv12_play;
+                    ld.max_draw_dist_sq = item.hdr.max_draw_dist_sq;
+                    ld.lod_bitmask_flags =
+                        (item.hdr.lod_bitmask & 0x7u) | (item.hdr.lod_desc_flags & ~0x7u);
+                    cpu_entity_lod_[eslot] = ld;
+                    dirty_entity_lod_pages_.MarkElement(eslot);
+                }
                 if (gbuf_resources_initialized_ && eslot < cpu_entity_gbuf_cold_.size()) {
                     GpuStaticEntityGbufCold ec{};
                     std::memcpy(ec.lm_uv_scale_off, item.hdr.lm_uv_scale_off, 16u);
@@ -2409,6 +2458,10 @@ void StaticMeshRegistry::ConsumeGbufRingReadbackLocked(u32 ring_idx) noexcept {
         gbuf_readback_stats_.p2_rescued_draws_sum += counts[70u];
         gbuf_readback_stats_.p2_rescued_indices_sum += counts[71u];
     }
+    gbuf_readback_stats_.lod_draws_sum[0] += counts[76u];
+    gbuf_readback_stats_.lod_draws_sum[1] += counts[77u];
+    gbuf_readback_stats_.lod_draws_sum[2] += counts[78u];
+    gbuf_readback_stats_.dist_culled_draws_sum += counts[79u];
     ++gbuf_readback_stats_.frames_readback;
     slot.has_pending_readback = false;
     slot.last_hiz_active = false;
@@ -2636,6 +2689,9 @@ vk::Buffer StaticMeshRegistry::MeshColdBuffer() const noexcept {
 vk::Buffer StaticMeshRegistry::EntityGbufColdBuffer() const noexcept {
     return entity_gbuf_cold_ssbo_ ? entity_gbuf_cold_ssbo_->Handle() : vk::Buffer{};
 }
+vk::Buffer StaticMeshRegistry::EntityLodBuffer() const noexcept {
+    return entity_lod_ssbo_ ? entity_lod_ssbo_->Handle() : vk::Buffer{};
+}
 vk::Buffer StaticMeshRegistry::InstanceBuffer() const noexcept {
     return instance_ssbo_ ? instance_ssbo_->Handle() : vk::Buffer{};
 }
@@ -2792,6 +2848,12 @@ void StaticMeshRegistry::SnapshotVisibleGbufInstances(
     const u32 dg_limit = draw_groups_.HighWater();
     constexpr u16 kReqFlags = kMeshFlagAlive | kMeshFlagGBufEligible;
     const bool check_dg = (view.view_flags & kGbufCullFlagHasDrawGroup) != 0u;
+    const bool use_gpu_lod = (view.view_flags & kGbufCullFlagGpuLod) != 0u;
+    const float lod_cam[3] = {
+        view.lod_cam_xyz_draw_scale[0],
+        view.lod_cam_xyz_draw_scale[1],
+        view.lod_cam_xyz_draw_scale[2],
+    };
 
     out_visible_inst_ids.reserve(1024u);
     for (u32 inst_id = 0u; inst_id < limit; ++inst_id) {
@@ -2801,8 +2863,19 @@ void StaticMeshRegistry::SnapshotVisibleGbufInstances(
             continue;
         }
         const u32 estate = entity_states[inst.entity_slot];
-        if ((estate >> 8u) != inst.entity_gen || (estate & 4u) == 0u ||
-            (estate & 3u) != inst.lod_level) {
+        if ((estate >> 8u) != inst.entity_gen || (estate & 4u) == 0u) {
+            continue;
+        }
+        u32 chosen_lod = estate & 3u;
+        if (use_gpu_lod && inst.entity_slot < cpu_entity_lod_.size()) {
+            chosen_lod = EvaluateGpuLodAndDistCullCpu(
+                cpu_entity_lod_[inst.entity_slot], estate, lod_cam, view.cam_dist_scale,
+                view.global_lod_bias, view.lod_dist_scale, view.lod_cam_xyz_draw_scale[3]);
+            if (chosen_lod == kGpuLodDistCulled) {
+                continue;
+            }
+        }
+        if (chosen_lod != inst.lod_level) {
             continue;
         }
         const u64 masked = inst.draw_mask64 & view.vis_mask64;

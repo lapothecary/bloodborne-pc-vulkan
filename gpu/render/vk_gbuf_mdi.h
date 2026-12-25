@@ -90,6 +90,7 @@ struct GbufMdiPassStats {
     bool last_motion_mrt{false};
     bool last_rendered_active{false};
     bool last_hiz_active{false};
+    bool last_gpu_lod_active{false};
     u32 last_hiz_mip0_w{0};
     u32 last_hiz_mip0_h{0};
     u64 trig_st_bad{0};

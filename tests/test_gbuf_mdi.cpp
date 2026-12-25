@@ -113,10 +113,12 @@ static void TestSealedStructContracts() {
     static_assert(sizeof(GpuStaticInstance) == 128u);
     static_assert(sizeof(GpuMaterialEntry) == 128u);
     static_assert(sizeof(GpuStaticEntityGbufCold) == 48u);
-    static_assert(sizeof(GpuGbufCullView) == 272u);
-    static_assert(sizeof(GbufMdiFrameSubmit) == 464u);
+    static_assert(sizeof(GpuGbufCullView) == 288u);
+    static_assert(sizeof(GbufMdiFrameSubmit) == 480u);
     static_assert(sizeof(gx_csm::GxGbufCullViewPod) == sizeof(GpuGbufCullView));
     static_assert(sizeof(gx_csm::GxGbufMdiFrameSubmit) == sizeof(GbufMdiFrameSubmit));
+    static_assert(sizeof(GpuStaticEntityLodDesc) == 48u);
+    static_assert(sizeof(gx_csm::GxStaticEntityRegHeader) == sizeof(StaticEntityRegHeader));
     static_assert(sizeof(GpuGbufFrameUbo) == 192u);
     static_assert(kGbufMdiDrawCountWords == 80u);
     static_assert(kGbufMdiCullViewSlotStride == 512u);
@@ -1528,6 +1530,184 @@ static void TestStep41cHiZTextureGatherAndLocklessDispX() {
     }
 }
 
+static void TestStep42GpuLodSelectionAndDistanceCulling() {
+    // 1. Env parsing (`BB_GPU_GBUF_LOD`: default ON on beta, explicit 0 = OFF).
+    assert(ParseGbufLodEnv(nullptr) == true);
+    assert(ParseGbufLodEnv("") == true);
+    assert(ParseGbufLodEnv("1") == true);
+    assert(ParseGbufLodEnv("0") == false);
+
+    // 2. Hot struct size invariants strictly preserved + 48 B lazy `GpuStaticEntityLodDesc`.
+    static_assert(sizeof(GpuStaticMeshHot) == 64u);
+    static_assert(sizeof(GpuStaticMeshCold) == 64u);
+    static_assert(sizeof(GpuStaticInstance) == 128u);
+    static_assert(sizeof(GpuStaticEntityGbufCold) == 48u);
+    static_assert(sizeof(GpuStaticEntityLodDesc) == 48u);
+
+    // 3. `PackEntityLiveState` + `PackLiveLodArg` backward compatibility & raw LOD round-trip.
+    {
+        const uint32_t legacy_packed = PackEntityLiveState(true, 1u, 0x123u);
+        assert(UnpackEntityActive(legacy_packed) == true);
+        assert(UnpackEntityLod(legacy_packed) == 1u);
+        assert(UnpackEntityRawLod(legacy_packed) == 1u); // falls back to resolved LOD when bit5==0
+        assert((legacy_packed >> 8u) == 0x123u);
+
+        // `lodBitmask = 0b101`: raw `LodEntry->curLod = 1` resolves to `0`, yet raw `1` is preserved!
+        const uint8_t arg = PackLiveLodArg(/*resolved=*/0u, /*raw=*/1u);
+        assert(UnpackLiveLodArgResolved(arg) == 0u);
+        assert(UnpackLiveLodArgRaw(arg) == 1u);
+        const uint32_t packed = PackEntityLiveState(true, UnpackLiveLodArgResolved(arg), 77u,
+                                                    UnpackLiveLodArgRaw(arg));
+        assert(UnpackEntityActive(packed) == true);
+        assert(UnpackEntityLod(packed) == 0u);
+        assert(UnpackEntityRawLod(packed) == 1u);
+        assert((packed >> 8u) == 77u);
+
+        // Plain legacy 0/1/2 arg leaves `UnpackLiveLodArgRaw` == 0xFF (backward-compatible).
+        assert(UnpackLiveLodArgResolved(2u) == 2u);
+        assert(UnpackLiveLodArgRaw(2u) == 0xFFu);
+    }
+
+    // Helper building a realistic Bloodborne `LOD_BANK` Row 0 entity (`lv01 = 15 +/- 1`, `lv12 = 30 +/- 2`)
+    // centered at (10, 0, 0) with half-extents (2, 2, 2) -> closest surface on -X side is at x = 8.
+    auto make_desc = [](uint32_t bitmask, bool has_param = true,
+                        float max_dist_sq = kEntityMaxDrawDistSqUnbounded,
+                        bool has_max_dist = false) -> GpuStaticEntityLodDesc {
+        GpuStaticEntityLodDesc d{};
+        d.lod_box_center[0] = 10.0f;
+        d.lod_box_center[1] = 0.0f;
+        d.lod_box_center[2] = 0.0f;
+        d.lod_box_half_ext[0] = 2.0f;
+        d.lod_box_half_ext[1] = 2.0f;
+        d.lod_box_half_ext[2] = 2.0f;
+        d.lv01_border = 15.0f;
+        d.lv01_play = 1.0f;
+        d.lv12_border = 30.0f;
+        d.lv12_play = 2.0f;
+        d.max_draw_dist_sq = max_dist_sq;
+        d.lod_bitmask_flags = (bitmask & 7u) | kEntityLodFlagValid |
+                              (has_param ? kEntityLodFlagHasParam : 0u) |
+                              (has_max_dist ? kEntityLodFlagHasMaxDist : 0u);
+        return d;
+    };
+
+    // 4. Exact Bloodborne `LodEntry::UpdateLod` (0x1d42ef0..0x1d4300d) hysteresis state machine:
+    //    camDistScale = 1.0f -> `effDist = max(8 - camX, 0)`.
+    {
+        const GpuStaticEntityLodDesc d = make_desc(0b111u);
+        const uint32_t st_prev0 = PackEntityLiveState(true, 0u, 1u, 0u);
+        const uint32_t st_prev1 = PackEntityLiveState(true, 1u, 1u, 1u);
+        const uint32_t st_prev2 = PackEntityLiveState(true, 2u, 1u, 2u);
+
+        // Inside box (cam at (10, 0, 0)): effDist = 0 -> LOD 0 regardless of prevLod.
+        const float cam_in[3] = {10.0f, 0.0f, 0.0f};
+        assert(EvaluateGpuLodAndDistCullCpu(d, st_prev0, cam_in, 1.0f, 0) == 0u);
+        assert(EvaluateGpuLodAndDistCullCpu(d, st_prev1, cam_in, 1.0f, 0) == 0u);
+        assert(EvaluateGpuLodAndDistCullCpu(d, st_prev2, cam_in, 1.0f, 0) == 0u);
+
+        // prevLod == 0: border01 + play01 = 16.0, border12 = 30.0
+        const float cam_15_5[3] = {8.0f - 15.5f, 0.0f, 0.0f}; // effDist = 15.5 (< 16.0 -> stays 0)
+        const float cam_16_1[3] = {8.0f - 16.1f, 0.0f, 0.0f}; // effDist = 16.1 (>= 16.0, < 30.0 -> 1)
+        const float cam_30_1[3] = {8.0f - 30.1f, 0.0f, 0.0f}; // effDist = 30.1 (>= 30.0 -> 2)
+        assert(EvaluateGpuLodAndDistCullCpu(d, st_prev0, cam_15_5, 1.0f, 0) == 0u);
+        assert(EvaluateGpuLodAndDistCullCpu(d, st_prev0, cam_16_1, 1.0f, 0) == 1u);
+        assert(EvaluateGpuLodAndDistCullCpu(d, st_prev0, cam_30_1, 1.0f, 0) == 2u);
+
+        // prevLod == 1: border01 - play01 = 14.0, border12 + play12 = 32.0
+        const float cam_13_9[3] = {8.0f - 13.9f, 0.0f, 0.0f}; // < 14.0 -> drops to 0
+        const float cam_14_5[3] = {8.0f - 14.5f, 0.0f, 0.0f}; // [14.0, 32.0) -> stays 1
+        const float cam_31_5[3] = {8.0f - 31.5f, 0.0f, 0.0f}; // < 32.0 -> stays 1
+        const float cam_32_1[3] = {8.0f - 32.1f, 0.0f, 0.0f}; // >= 32.0 -> jumps to 2
+        assert(EvaluateGpuLodAndDistCullCpu(d, st_prev1, cam_13_9, 1.0f, 0) == 0u);
+        assert(EvaluateGpuLodAndDistCullCpu(d, st_prev1, cam_14_5, 1.0f, 0) == 1u);
+        assert(EvaluateGpuLodAndDistCullCpu(d, st_prev1, cam_31_5, 1.0f, 0) == 1u);
+        assert(EvaluateGpuLodAndDistCullCpu(d, st_prev1, cam_32_1, 1.0f, 0) == 2u);
+
+        // prevLod == 2: border01 = 15.0, border12 - play12 = 28.0
+        const float cam_14_9[3] = {8.0f - 14.9f, 0.0f, 0.0f}; // < 15.0 -> 0
+        const float cam_27_9[3] = {8.0f - 27.9f, 0.0f, 0.0f}; // [15.0, 28.0) -> 1
+        const float cam_28_5[3] = {8.0f - 28.5f, 0.0f, 0.0f}; // >= 28.0 -> stays 2
+        assert(EvaluateGpuLodAndDistCullCpu(d, st_prev2, cam_14_9, 1.0f, 0) == 0u);
+        assert(EvaluateGpuLodAndDistCullCpu(d, st_prev2, cam_27_9, 1.0f, 0) == 1u);
+        assert(EvaluateGpuLodAndDistCullCpu(d, st_prev2, cam_28_5, 1.0f, 0) == 2u);
+    }
+
+    // 5. Real Bloodborne 1080p+ `camDistScale = 2/3` (`0x2291c30`) & `lod_dist_scale` future slider:
+    //    At world distance 21.0 m with `camDistScale = 2/3`, `effDist = 14.0 m < 16.0 m` -> LOD 0!
+    //    At world distance 27.0 m with `camDistScale = 2/3`, `effDist = 18.0 m >= 16.0 m` -> LOD 1!
+    //    With `lod_dist_scale = 2.0f`, `effDist = 18.0 / 2.0 = 9.0 m` -> back to LOD 0!
+    {
+        const GpuStaticEntityLodDesc d = make_desc(0b111u);
+        const uint32_t st0 = PackEntityLiveState(true, 0u, 1u, 0u);
+        const float cam_21[3] = {8.0f - 21.0f, 0.0f, 0.0f};
+        const float cam_27[3] = {8.0f - 27.0f, 0.0f, 0.0f};
+        assert(EvaluateGpuLodAndDistCullCpu(d, st0, cam_21, 2.0f / 3.0f, 0, 1.0f) == 0u);
+        assert(EvaluateGpuLodAndDistCullCpu(d, st0, cam_27, 2.0f / 3.0f, 0, 1.0f) == 1u);
+        assert(EvaluateGpuLodAndDistCullCpu(d, st0, cam_27, 2.0f / 3.0f, 0, 2.0f) == 0u);
+        assert(EvaluateGpuLodAndDistCullCpu(d, st0, cam_21, 2.0f / 3.0f, 0, 0.5f) == 1u);
+    }
+
+    // 6. Exhaustive 1:1 parity of `global_lod_bias` (-1, 0, +1, +2) + `lodBitmask` downward fallback
+    //    against `ResolveModelLod` (matching `sub_21cfb30` 0x21d3c0b) across ALL 8 bitmasks!
+    {
+        const float cams[3][3] = {
+            {8.0f - 5.0f, 0.0f, 0.0f},  // rawLod = 0
+            {8.0f - 20.0f, 0.0f, 0.0f}, // rawLod = 1
+            {8.0f - 50.0f, 0.0f, 0.0f}, // rawLod = 2
+        };
+        for (uint32_t mask = 0u; mask <= 7u; ++mask) {
+            const GpuStaticEntityLodDesc d = make_desc(mask);
+            for (int raw = 0; raw <= 2; ++raw) {
+                const uint32_t st = PackEntityLiveState(true, 0u, 1u, static_cast<uint8_t>(raw));
+                for (int bias = -1; bias <= 2; ++bias) {
+                    const uint32_t got = EvaluateGpuLodAndDistCullCpu(d, st, cams[raw], 1.0f, bias);
+                    const int clamped = std::clamp(raw + bias, 0, 2);
+                    const uint32_t expected =
+                        ResolveModelLod(static_cast<uint8_t>(clamped), mask);
+                    assert(got == expected);
+                }
+            }
+        }
+    }
+
+    // 7. `pParam == nullptr` (`kEntityLodFlagHasParam == 0`) -> rawLod = 0 (+ bias/bitmask still apply),
+    //    and invalid descriptor (`kEntityLodFlagValid == 0`) -> exact CPU `estate & 3u` fallback!
+    {
+        const GpuStaticEntityLodDesc no_param = make_desc(0b111u, /*has_param=*/false);
+        const uint32_t st2 = PackEntityLiveState(true, 2u, 1u, 2u);
+        const float cam_far[3] = {8.0f - 5000.0f, 0.0f, 0.0f};
+        assert(EvaluateGpuLodAndDistCullCpu(no_param, st2, cam_far, 1.0f, 0) == 0u);
+        assert(EvaluateGpuLodAndDistCullCpu(no_param, st2, cam_far, 1.0f, 1) == 1u);
+
+        GpuStaticEntityLodDesc invalid_desc{};
+        invalid_desc.lod_bitmask_flags = 0u;
+        assert(EvaluateGpuLodAndDistCullCpu(invalid_desc, st2, cam_far, 1.0f, 0) == 2u);
+    }
+
+    // 8. Distance culling (`max_draw_dist_sq` + `draw_dist_scale`):
+    //    - Unbounded (`FLT_MAX` / `kEntityLodFlagHasMaxDist == 0`): NEVER culled (0 risk to buildings/skybox!)
+    //    - Finite (`max_draw_dist = 100 m`, `max_draw_dist_sq = 10000`): scales with `draw_dist_scale`!
+    {
+        const GpuStaticEntityLodDesc unbounded = make_desc(0b111u);
+        const uint32_t st0 = PackEntityLiveState(true, 0u, 1u, 0u);
+        const float cam_sky[3] = {8.0f - 100000.0f, 0.0f, 0.0f};
+        assert(EvaluateGpuLodAndDistCullCpu(unbounded, st0, cam_sky, 1.0f, 0, 1.0f, 0.25f) == 2u);
+
+        const GpuStaticEntityLodDesc bounded =
+            make_desc(0b111u, /*has_param=*/true, 100.0f * 100.0f, /*has_max_dist=*/true);
+        const float cam_99[3] = {8.0f - 99.0f, 0.0f, 0.0f};
+        const float cam_101[3] = {8.0f - 101.0f, 0.0f, 0.0f};
+        const float cam_199[3] = {8.0f - 199.0f, 0.0f, 0.0f};
+        assert(EvaluateGpuLodAndDistCullCpu(bounded, st0, cam_99, 1.0f, 0, 1.0f, 1.0f) == 2u);
+        assert(EvaluateGpuLodAndDistCullCpu(bounded, st0, cam_101, 1.0f, 0, 1.0f, 1.0f) ==
+               kGpuLodDistCulled);
+        // Increasing draw_dist_scale to 2.0 rescues 199 m (200 m limit); halving to 0.5 culls 99 m (50 m limit).
+        assert(EvaluateGpuLodAndDistCullCpu(bounded, st0, cam_199, 1.0f, 0, 1.0f, 2.0f) == 2u);
+        assert(EvaluateGpuLodAndDistCullCpu(bounded, st0, cam_99, 1.0f, 0, 1.0f, 0.5f) ==
+               kGpuLodDistCulled);
+    }
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -1554,6 +1734,7 @@ int main() {
     TestStep41HiZPyramidAndOcclusionMath();
     TestGbufFrameEntityStateSnapshotAndDeferredRelease();
     TestStep41cHiZTextureGatherAndLocklessDispX();
+    TestStep42GpuLodSelectionAndDistanceCulling();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

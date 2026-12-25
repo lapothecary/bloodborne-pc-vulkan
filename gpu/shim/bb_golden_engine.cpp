@@ -596,6 +596,16 @@ void GX_SYSV_ABI bb_direct_vk_static_mesh_note_live_state(std::uint32_t entity_s
         entity_slot, expected_gen, is_active != 0u, static_cast<std::uint8_t>(resolved_lod));
 }
 
+static_assert(sizeof(gx_csm::GxStaticEntityRegHeader) == sizeof(Vulkan::StaticEntityRegHeader),
+              "GxStaticEntityRegHeader ABI mismatch");
+static_assert(offsetof(gx_csm::GxStaticEntityRegHeader, lod_box_center) ==
+                  offsetof(Vulkan::StaticEntityRegHeader, lod_box_center),
+              "GxStaticEntityRegHeader lod_box_center offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticEntityRegHeader, lod_desc_flags) ==
+                  offsetof(Vulkan::StaticEntityRegHeader, lod_desc_flags),
+              "GxStaticEntityRegHeader lod_desc_flags offset mismatch");
+static_assert(sizeof(gx_csm::GxShadowCullViewPod) == sizeof(Vulkan::GpuShadowCullView),
+              "GxShadowCullViewPod ABI mismatch");
 static_assert(sizeof(gx_csm::GxShadowMdiViewSubmit) == sizeof(Vulkan::ShadowMdiViewSubmit),
               "GxShadowMdiViewSubmit ABI mismatch");
 static_assert(offsetof(gx_csm::GxShadowMdiViewSubmit, vp_row0) ==

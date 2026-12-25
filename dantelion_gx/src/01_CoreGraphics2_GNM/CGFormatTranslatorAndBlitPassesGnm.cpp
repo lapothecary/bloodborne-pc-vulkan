@@ -290,11 +290,25 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     fsub.cull.eye_xyz_near_sq[3] = 256.0f; // 16.0 m squared Early-Z near threshold
     const uint32_t dgFlag = bb_gx_fill_active_draw_group(fsub.cull.active_draw_group);
     fsub.cull.vis_mask64 = visMask64;
-    fsub.cull.view_flags = ((dgFlag != 0u) ? 1u : 0u) | (1u << 1) | (1u << 2);
+    uint32_t gbufViewFlags = ((dgFlag != 0u) ? 1u : 0u) | (1u << 1) | (1u << 2);
+    float lodCamPos[3]{eyeX, eyeY, eyeZ};
+    float lodCamScale = 1.0f;
+    int32_t lodGlobalBias = 0;
+    if (bb_gx_read_main_cam_lod_params(lodCamPos, lodCamScale, lodGlobalBias)) {
+        gbufViewFlags |= (1u << 3); // kGbufCullFlagGpuLod
+    }
+    fsub.cull.view_flags = gbufViewFlags;
     fsub.cull.max_draws_per_bucket = 0u; // Filled on CPU 3 from `ring.max_draws_per_bucket` (P1-9)
     // Wave 1 Step 3.3a: all 4 static G-Buffer MDI buckets `{1L, 2LAlb, 2LFull, Cutout1L}` active.
     fsub.cull.bucket_enable_mask =
         (1u << 1u) | (1u << 2u) | (1u << 3u) | (1u << 4u);
+    fsub.cull.cam_dist_scale = lodCamScale;
+    fsub.cull.global_lod_bias = lodGlobalBias;
+    fsub.cull.lod_dist_scale = 1.0f; // Future draw-distance slider (1.0f = 1:1 Bloodborne parity)
+    fsub.cull.lod_cam_xyz_draw_scale[0] = lodCamPos[0];
+    fsub.cull.lod_cam_xyz_draw_scale[1] = lodCamPos[1];
+    fsub.cull.lod_cam_xyz_draw_scale[2] = lodCamPos[2];
+    fsub.cull.lod_cam_xyz_draw_scale[3] = 1.0f; // Future maxDrawDist multiplier (1.0f = 1:1 parity)
 
     float gparamSpecScale = 1.0f;
     gx_csm::ReadGparamCb9(gparamSpecScale, fsub.gparam_lm);

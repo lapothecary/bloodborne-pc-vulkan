@@ -14,6 +14,7 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_gpu_profiler.h"
+#include "shim/bbport_settings.h"
 #include "textures/image.h"
 #include "textures/image_view.h"
 #include "vulkan/instance.h"
@@ -198,7 +199,7 @@ bool VkShadowMdiPass::EnsureBasePipelines() {
 
     // 1. Batched compute culler (`shadow_cull.comp`).
     {
-        const std::array<vk::DescriptorSetLayoutBinding, 8> bindings{{
+        const std::array<vk::DescriptorSetLayoutBinding, 9> bindings{{
             {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
             {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
             {2, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
@@ -207,6 +208,7 @@ bool VkShadowMdiPass::EnsureBasePipelines() {
             {5, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
             {6, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
             {7, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {8, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
         }};
         cull_dsl_ = Check<"shadow mdi cull dsl">(dev.createDescriptorSetLayoutUnique({
             .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
@@ -434,10 +436,16 @@ bool VkShadowMdiPass::EnsureBatchCulled(u32 batch_id) {
         return false;
     }
 
+    const bool shadow_gpu_lod_en =
+        GetGbufLodEnvEnabled() &&
+        BbSettings::Get().dbg_gbuf_mdi_gpu_lod_enable.load(std::memory_order_relaxed);
     const u32 view_count =
         std::min<u32>(static_cast<u32>(active_batch_views_.size()), kMaxCullViewsPerBatch);
     for (u32 v = 0; v < view_count; ++v) {
         GpuShadowCullView cv = active_batch_views_[v].cull;
+        if (!shadow_gpu_lod_en) {
+            cv.view_flags &= ~kCullViewFlagGpuLod;
+        }
         cv.max_draws_per_bucket = active_ring_.max_draws_per_view_bucket;
         cv.output_view_idx = v;
         active_ring_.cull_view_mapped[v] = cv;
@@ -447,7 +455,8 @@ bool VkShadowMdiPass::EnsureBatchCulled(u32 batch_id) {
     const vk::Buffer mesh_hot_buf = registry.MeshHotBuffer();
     const vk::Buffer inst_buf = registry.InstanceBuffer();
     const vk::Buffer dg_buf = registry.DrawGroupBuffer();
-    if (!mesh_hot_buf || !inst_buf || !dg_buf) {
+    const vk::Buffer entity_lod_buf = registry.EntityLodBuffer();
+    if (!mesh_hot_buf || !inst_buf || !dg_buf || !entity_lod_buf) {
         active_batch_id_ = 0u;
         return false;
     }
@@ -492,7 +501,7 @@ bool VkShadowMdiPass::EnsureBatchCulled(u32 batch_id) {
             .pMemoryBarriers = &fill_to_comp,
         });
 
-        const std::array<vk::DescriptorBufferInfo, 8> buf_infos{{
+        const std::array<vk::DescriptorBufferInfo, 9> buf_infos{{
             {mesh_hot_buf, 0u, VK_WHOLE_SIZE},
             {inst_buf, 0u, VK_WHOLE_SIZE},
             {dg_buf, 0u, VK_WHOLE_SIZE},
@@ -501,9 +510,10 @@ bool VkShadowMdiPass::EnsureBatchCulled(u32 batch_id) {
             {ring.indirect_cmd_buf, 0u, VK_WHOLE_SIZE},
             {ring.visible_inst_buf, 0u, VK_WHOLE_SIZE},
             {ring.draw_count_buf, 0u, VK_WHOLE_SIZE},
+            {entity_lod_buf, 0u, VK_WHOLE_SIZE},
         }};
-        std::array<vk::WriteDescriptorSet, 8> writes{};
-        for (u32 i = 0; i < 8u; ++i) {
+        std::array<vk::WriteDescriptorSet, 9> writes{};
+        for (u32 i = 0; i < 9u; ++i) {
             writes[i] = {
                 .dstBinding = i,
                 .descriptorCount = 1u,

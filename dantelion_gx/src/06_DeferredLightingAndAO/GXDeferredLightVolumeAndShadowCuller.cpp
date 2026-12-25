@@ -220,6 +220,7 @@ struct GxMdiEntityRecord {
     uint8_t   hasLightEnvKey;      // 1 iff leK0..leF1 valid
     uint8_t   entityClass; // 1=PureOpaqueMdi, 2=MixedMdi, 3=Fallback
     uint8_t   lastLod;
+    uint8_t   lastRawLod;
     uint8_t   lastActive;
     uint8_t   everReady;
     uint8_t   rtReadyPublished;
@@ -657,34 +658,205 @@ static inline uint8_t resolveGxModelLod(uint8_t reqLod, uint32_t lodBitmask) noe
     return 0u;
 }
 
-static inline uint8_t queryDispEntityLod(const uint8_t* ent, uint32_t lodBitmask) noexcept {
-    int32_t lodRaw = 0;
+static inline uint8_t packLiveLodArg(uint8_t resolvedLod, uint8_t rawLod) noexcept {
+    const uint8_t r = (resolvedLod <= 2u) ? resolvedLod : 2u;
+    const uint8_t raw = (rawLod <= 2u) ? rawLod : 2u;
+    return static_cast<uint8_t>(r | ((raw & 0x3u) << 2u) | 0x10u);
+}
+
+static inline uint8_t queryDispEntityLod(const uint8_t* ent, uint32_t lodBitmask,
+                                         uint8_t* outRawLod = nullptr) noexcept {
+    int32_t globalBias = 0;
     const auto* pGlobalBias = reinterpret_cast<const int32_t*>(GX_VMA(gx_csm::kVmaGlobalLodBiasInt32));
     if (isSaneGuestPtr(pGlobalBias)) {
-        lodRaw = *pGlobalBias;
+        globalBias = *pGlobalBias;
     }
+    int32_t rawCurLod = 0;
     const auto* pLodOff = *reinterpret_cast<const int32_t* const*>(ent + gx_csm::kModelDispLodPtrOffset);
     if (isSaneGuestPtr(pLodOff)) {
-        lodRaw += *pLodOff;
+        rawCurLod = *pLodOff;
     }
+    if (outRawLod) {
+        *outRawLod = (rawCurLod <= 0) ? 0u : ((rawCurLod >= 2) ? 2u : static_cast<uint8_t>(rawCurLod));
+    }
+    const int32_t lodRaw = globalBias + rawCurLod;
     const uint8_t clamped = (lodRaw <= 0) ? 0u : ((lodRaw >= 2) ? 2u : static_cast<uint8_t>(lodRaw));
     return resolveGxModelLod(clamped, lodBitmask);
 }
 
 // Sealed from eboot.bin `0x1d24877..0x1d24898` (`MapClusterB::EmitToPass`):
 // `lod = clamp(*(int32_t*)(*(void**)(ent + 0x770)) + *(int32_t*)0x5587d20, 0, 2)`.
-static inline uint8_t queryMapClusterBLod(const uint8_t* ent, uint32_t lodBitmask) noexcept {
-    int32_t lodRaw = 0;
+static inline uint8_t queryMapClusterBLod(const uint8_t* ent, uint32_t lodBitmask,
+                                          uint8_t* outRawLod = nullptr) noexcept {
+    int32_t globalBias = 0;
     const auto* pGlobalBias = reinterpret_cast<const int32_t*>(GX_VMA(gx_csm::kVmaGlobalLodBiasInt32));
     if (isSaneGuestPtr(pGlobalBias)) {
-        lodRaw = *pGlobalBias;
+        globalBias = *pGlobalBias;
     }
+    int32_t rawCurLod = 0;
     const auto* pLodOff = *reinterpret_cast<const int32_t* const*>(ent + gx_csm::kMapClusterBLodPtrOffset);
     if (isSaneGuestPtr(pLodOff)) {
-        lodRaw += *pLodOff;
+        rawCurLod = *pLodOff;
     }
+    if (outRawLod) {
+        *outRawLod = (rawCurLod <= 0) ? 0u : ((rawCurLod >= 2) ? 2u : static_cast<uint8_t>(rawCurLod));
+    }
+    const int32_t lodRaw = globalBias + rawCurLod;
     const uint8_t clamped = (lodRaw <= 0) ? 0u : ((lodRaw >= 2) ? 2u : static_cast<uint8_t>(lodRaw));
     return resolveGxModelLod(clamped, lodBitmask);
+}
+
+// Sealed from `LodManager::Update` (`0x1d41d82..0x1d41dfe`) & `GXCullVolume::UpdateFromCamera` (`0x2291c30`):
+// Reads main-camera world position (`StageRend+0x50+0x80`), FOV/resolution LOD scale (`+0x150`),
+// and live global LOD bias (`*(int32_t*)0x5587d20`).
+static inline bool readMainCamLodParams(float outCamPos[3], float& outCamDistScale,
+                                        int32_t& outGlobalLodBias) noexcept {
+    outCamPos[0] = 0.0f;
+    outCamPos[1] = 0.0f;
+    outCamPos[2] = 0.0f;
+    outCamDistScale = 1.0f;
+    outGlobalLodBias = 0;
+    const auto* pGlobalBias =
+        reinterpret_cast<const int32_t*>(GX_VMA(gx_csm::kVmaGlobalLodBiasInt32));
+    if (isSaneGuestPtr(pGlobalBias)) {
+        outGlobalLodBias = *pGlobalBias;
+    }
+    const uint8_t* pCam = nullptr;
+    const auto* pRootPtr =
+        reinterpret_cast<const uint8_t* const*>(GX_VMA(gx_csm::kVmaPtrStageRendSingleton));
+    if (isSaneGuestPtr(pRootPtr)) {
+        const uint8_t* pRoot = *pRootPtr;
+        if (isSaneGuestPtr(pRoot)) {
+            const uint8_t* pStageRend = *reinterpret_cast<const uint8_t* const*>(pRoot + 0x10u);
+            if (isSaneGuestPtr(pStageRend)) {
+                pCam = pStageRend + gx_csm::kStageRendMainCamCullVolOff;
+            }
+        }
+    }
+    if (!isSaneGuestPtr(pCam)) {
+        const uint8_t* pFallback =
+            reinterpret_cast<const uint8_t*>(GX_VMA(gx_csm::kVmaFallbackMainCamCullVol));
+        if (isSaneGuestPtr(pFallback)) {
+            pCam = pFallback;
+        }
+    }
+    if (!isSaneGuestPtr(pCam)) {
+        return false;
+    }
+    const auto* pos = reinterpret_cast<const float*>(pCam + gx_csm::kCullVolCamWorldPosOffset);
+    const float distScale = *reinterpret_cast<const float*>(pCam + gx_csm::kCullVolLodDistScaleOffset);
+    if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2]) ||
+        !std::isfinite(distScale) || distScale <= 0.0f || distScale > 100.0f) {
+        return false;
+    }
+    outCamPos[0] = pos[0];
+    outCamPos[1] = pos[1];
+    outCamPos[2] = pos[2];
+    outCamDistScale = distScale;
+    return true;
+}
+
+// Sealed from `LodEntry` (`0x1d42aa0` / `0x1d42ef0`), `DispEntity::UpdateLodCenter` (`0x1d217d0`),
+// and `MapClusterB::EmitToPass` (`0x1d247e7`): extracts exact per-entity LOD box & `LOD_BANK`
+// hysteresis thresholds into `GxStaticEntityRegHeader` for GPU LOD evaluation in `gbuf_cull.comp`
+// and `shadow_cull.comp`. Falls back cleanly to CPU `entity_states & 3u` (`lod_desc_flags = 0`)
+// if `LodEntry` is null or uses non-identity rotated OBB axes.
+static inline void extractEntityLodDesc(const uint8_t* ent, uint8_t nodeKind,
+                                        gx_csm::GxStaticEntityRegHeader& hdr) noexcept {
+    hdr.lod_box_center[0] = 0.0f;
+    hdr.lod_box_center[1] = 0.0f;
+    hdr.lod_box_center[2] = 0.0f;
+    hdr.lod_box_half_ext[0] = 0.0f;
+    hdr.lod_box_half_ext[1] = 0.0f;
+    hdr.lod_box_half_ext[2] = 0.0f;
+    hdr.lv01_border = 1e9f;
+    hdr.lv01_play = 0.0f;
+    hdr.lv12_border = 1e9f;
+    hdr.lv12_play = 0.0f;
+    hdr.max_draw_dist_sq = 3.402823466e+38f; // FLT_MAX: Bloodborne static maps have no per-entity maxDrawDist
+    hdr.lod_desc_flags = 0u;
+
+    const size_t lodPtrOff =
+        (nodeKind == 1u) ? gx_csm::kModelDispLodPtrOffset
+                         : ((nodeKind == 2u) ? gx_csm::kMapClusterBLodPtrOffset : 0u);
+    if (lodPtrOff == 0u || !isSaneGuestPtr(ent)) {
+        return;
+    }
+    const uint8_t* pLod = *reinterpret_cast<const uint8_t* const*>(ent + lodPtrOff);
+    if (!isSaneGuestPtr(pLod)) {
+        return;
+    }
+
+    const auto* half = reinterpret_cast<const float*>(pLod + gx_csm::kLodEntryHalfExtentsOffset);
+    const auto* ax = reinterpret_cast<const float*>(pLod + gx_csm::kLodEntryAxisXOffset);
+    const auto* ay = reinterpret_cast<const float*>(pLod + gx_csm::kLodEntryAxisYOffset);
+    const auto* az = reinterpret_cast<const float*>(pLod + gx_csm::kLodEntryAxisZOffset);
+    const auto* ctr = reinterpret_cast<const float*>(pLod + gx_csm::kLodEntryWorldCenterOffset);
+
+    const bool halfFinite = std::isfinite(half[0]) && std::isfinite(half[1]) && std::isfinite(half[2]) &&
+                            half[0] >= 0.0f && half[1] >= 0.0f && half[2] >= 0.0f;
+    const bool ctrFinite = std::isfinite(ctr[0]) && std::isfinite(ctr[1]) && std::isfinite(ctr[2]);
+    const bool axesIdentity =
+        std::isfinite(ax[0]) && std::isfinite(ax[1]) && std::isfinite(ax[2]) &&
+        std::isfinite(ay[0]) && std::isfinite(ay[1]) && std::isfinite(ay[2]) &&
+        std::isfinite(az[0]) && std::isfinite(az[1]) && std::isfinite(az[2]) &&
+        std::fabs(ax[0] - 1.0f) < 1e-3f && std::fabs(ax[1]) < 1e-3f && std::fabs(ax[2]) < 1e-3f &&
+        std::fabs(ay[0]) < 1e-3f && std::fabs(ay[1] - 1.0f) < 1e-3f && std::fabs(ay[2]) < 1e-3f &&
+        std::fabs(az[0]) < 1e-3f && std::fabs(az[1]) < 1e-3f && std::fabs(az[2] - 1.0f) < 1e-3f;
+    const bool axesZero =
+        (ax[0] == 0.0f && ax[1] == 0.0f && ax[2] == 0.0f &&
+         ay[0] == 0.0f && ay[1] == 0.0f && ay[2] == 0.0f &&
+         az[0] == 0.0f && az[1] == 0.0f && az[2] == 0.0f);
+
+    if (axesIdentity && halfFinite && ctrFinite &&
+        (half[0] + half[1] + half[2] > 1e-4f || ctr[0] != 0.0f || ctr[1] != 0.0f || ctr[2] != 0.0f)) {
+        hdr.lod_box_center[0] = ctr[0];
+        hdr.lod_box_center[1] = ctr[1];
+        hdr.lod_box_center[2] = ctr[2];
+        hdr.lod_box_half_ext[0] = half[0];
+        hdr.lod_box_half_ext[1] = half[1];
+        hdr.lod_box_half_ext[2] = half[2];
+    } else if (axesIdentity || axesZero) {
+        // Fallback for MapClusterB before first EmitToPass populates LodEntry+0x10/+0x50:
+        // exact same formula as 0x1d247fe..0x1d2486d / 0x1d217d0..0x1d21843.
+        bool aabbOk = true;
+        for (int i = 0; i < 3; ++i) {
+            if (!std::isfinite(hdr.world_aabb_min[i]) || !std::isfinite(hdr.world_aabb_max[i]) ||
+                hdr.world_aabb_max[i] < hdr.world_aabb_min[i]) {
+                aabbOk = false;
+                break;
+            }
+            hdr.lod_box_center[i] = 0.5f * (hdr.world_aabb_min[i] + hdr.world_aabb_max[i]);
+            hdr.lod_box_half_ext[i] = 0.5f * (hdr.world_aabb_max[i] - hdr.world_aabb_min[i]);
+        }
+        if (!aabbOk) {
+            return;
+        }
+    } else {
+        // Non-identity rotated OBB axes -> fall back safely to CPU-resolved `entity_states & 3u`.
+        return;
+    }
+
+    uint32_t descFlags = gx_csm::kEntityLodFlagValid;
+    const uint8_t* pParam =
+        *reinterpret_cast<const uint8_t* const*>(pLod + gx_csm::kLodEntryParamPtrOffset);
+    if (isSaneGuestPtr(pParam)) {
+        const float b01 = *reinterpret_cast<const float*>(pParam + gx_csm::kLodBankLv01BorderOffset);
+        const float p01 = *reinterpret_cast<const float*>(pParam + gx_csm::kLodBankLv01PlayOffset);
+        const float b12 = *reinterpret_cast<const float*>(pParam + gx_csm::kLodBankLv12BorderOffset);
+        const float p12 = *reinterpret_cast<const float*>(pParam + gx_csm::kLodBankLv12PlayOffset);
+        if (std::isfinite(b01) && std::isfinite(p01) && std::isfinite(b12) && std::isfinite(p12) &&
+            b01 >= 0.0f && p01 >= 0.0f && b12 >= 0.0f && p12 >= 0.0f) {
+            hdr.lv01_border = b01;
+            hdr.lv01_play = p01;
+            hdr.lv12_border = b12;
+            hdr.lv12_play = p12;
+            descFlags |= gx_csm::kEntityLodFlagHasParam;
+        } else {
+            return;
+        }
+    }
+    hdr.lod_desc_flags = descFlags;
 }
 
 static void deactivateMdiTrackedEntity(const void* pNode) noexcept {
@@ -2809,6 +2981,11 @@ static bool extractSubmeshesFromModelRes(
                     matTexPresentMask2, matSamplerWrapPack2, matUvScale01_2, matUvScale23_2,
                     gbufBucket2, gbufFbReason2, matFlagsExtra2, matKeyHash2, matCbReg0_2,
                     matCbReg1_2, matExtraParams2, matAlphaRef2);
+                if (lod2Ph && gbufBucket2 >= 1u && gbufBucket2 <= 4u && !outHasPlaceholderTex) {
+                    outHasPlaceholderTex = true;
+                    outPlaceholderSubIdx = static_cast<uint16_t>(m);
+                    outPlaceholderTexVa = lod2PhVa;
+                }
                 lod2MatReady = true;
             }
             dst.color_offset = attrColOff;
@@ -3049,10 +3226,11 @@ static GxMdiSyncResult syncStaticEntityForMdi(
             }
         }
 
+        uint8_t curRawLod = 0u;
         const uint8_t curLod =
             (snap.nodeKind == 1u)
-                ? queryDispEntityLod(ent, snap.lodBitmask)
-                : ((snap.nodeKind == 2u) ? queryMapClusterBLod(ent, snap.lodBitmask) : 0u);
+                ? queryDispEntityLod(ent, snap.lodBitmask, &curRawLod)
+                : ((snap.nodeKind == 2u) ? queryMapClusterBLod(ent, snap.lodBitmask, &curRawLod) : 0u);
         const bool visible = (snap.nodeKind == 1u)
                                  ? isDispEntityVisibleAndNoteAreaDg(ent)
                                  : ((ent[gx_csm::kMapClusterBFlagsOffset] & 1u) != 0u);
@@ -3088,7 +3266,9 @@ static GxMdiSyncResult syncStaticEntityForMdi(
         const bool wantRtGbufTouch =
             (ready && snap.inRtGbufTable != 0u && hasPhTex == 0u &&
              (snap.rtGbufReadyPublished == 0u || snap.lastTouchFrame != curFrame));
-        const bool stateChanged = (snap.lastLod != curLod || snap.lastActive != (visible ? 1u : 0u));
+        const bool stateChanged =
+            (snap.lastLod != curLod || snap.lastRawLod != curRawLod ||
+             snap.lastActive != (visible ? 1u : 0u));
         const bool needMutationLock =
             (!ready && snap.everReady != 0u) || (ready && snap.everReady == 0u) || stateChanged ||
             candTexReprobe || candTexSwapProbe || wantRtMixedTouch || wantRtGbufTouch;
@@ -3174,9 +3354,11 @@ static GxMdiSyncResult syncStaticEntityForMdi(
                     }
                     if (!retiredOnUnready) {
                         commitStateChanged =
-                            (rec.lastLod != curLod || rec.lastActive != (visible ? 1u : 0u));
+                            (rec.lastLod != curLod || rec.lastRawLod != curRawLod ||
+                             rec.lastActive != (visible ? 1u : 0u));
                         if (commitStateChanged) {
                             rec.lastLod = curLod;
+                            rec.lastRawLod = curRawLod;
                             rec.lastActive = visible ? 1u : 0u;
                         }
                     }
@@ -3248,7 +3430,8 @@ static GxMdiSyncResult syncStaticEntityForMdi(
             }
         }
         if (commitStateChanged) {
-            gx_direct_vk::StaticMeshNoteLiveState(eslot, egen, visible, curLod);
+            gx_direct_vk::StaticMeshNoteLiveState(eslot, egen, visible,
+                                                  packLiveLodArg(curLod, curRawLod));
         }
         if (visible && eslot < kMdiTableSlots &&
             recIsObj == 0u && hasPhTex == 0u && (savedGbufLo | savedGbufHi) != 0ULL) {
@@ -3305,6 +3488,7 @@ static GxMdiSyncResult syncStaticEntityForMdi(
     uintptr_t modelResAddr = 0u;
     uint32_t lodBitmask = 1u;
     uint8_t initLod = 0u;
+    uint8_t initRawLod = 0u;
     uint64_t regDispMaskLo = ~0ULL;
     uint64_t regDispMaskHi = ~0ULL;
     uintptr_t regTexOvr01 = 0u;
@@ -3380,7 +3564,7 @@ static GxMdiSyncResult syncStaticEntityForMdi(
         }
         modelResAddr = reinterpret_cast<uintptr_t>(modelRes);
         lodBitmask = *reinterpret_cast<const uint32_t*>(modelRes + gx_csm::kModelResLodBitmaskOffset);
-        initLod = queryMapClusterBLod(ent, lodBitmask);
+        initLod = queryMapClusterBLod(ent, lodBitmask, &initRawLod);
         const uint32_t matBank = (ent[gx_csm::kMapClusterBFlagsOffset] >> 4u) & 1u;
         const float* pMat = *reinterpret_cast<const float* const*>(
             ent + gx_csm::kMapClusterBMatPtrBaseOffset + static_cast<size_t>(matBank) * 24u);
@@ -3582,7 +3766,7 @@ static GxMdiSyncResult syncStaticEntityForMdi(
         hdr.world_aabb_min[0] = aabb[0]; hdr.world_aabb_min[1] = aabb[1]; hdr.world_aabb_min[2] = aabb[2];
         hdr.world_aabb_max[0] = aabb[4]; hdr.world_aabb_max[1] = aabb[5]; hdr.world_aabb_max[2] = aabb[6];
         hdr.entity_flags = (isObj ? (1u << 2) : (1u << 1)) | (1u << 6); // MapPiece|RigidObj + DispEntity
-        initLod = queryDispEntityLod(ent, lodBitmask);
+        initLod = queryDispEntityLod(ent, lodBitmask, &initRawLod);
         if (gbufMode != 0u && chosenModelIns != nullptr) {
             extractEntityGbufColdData(chosenModelIns + gx_csm::kModelInsLightEnvObjOffset,
                                       ent + gx_csm::kModelDispDrawParamOffset, hdr);
@@ -3687,6 +3871,8 @@ static GxMdiSyncResult syncStaticEntityForMdi(
     hdr.lod_bitmask = lodBitmask;
     hdr.entity_class = cls;
     hdr.initial_lod = initLod;
+    hdr.initial_raw_lod = initRawLod;
+    extractEntityLodDesc(ent, nodeKind, hdr);
     hdr.fallback_submesh_count = static_cast<uint16_t>(fallbackCnt);
     hdr.total_submesh_count = static_cast<uint16_t>(totalShadowCnt);
     hdr.wind_or_skin_submeshes = static_cast<uint16_t>(windOrSkinCnt);
@@ -3729,6 +3915,7 @@ static GxMdiSyncResult syncStaticEntityForMdi(
     liveRec.hasPlaceholderTex = entityHasPlaceholderTex ? 1u : 0u;
     liveRec.entityClass = cls;
     liveRec.lastLod = initLod;
+    liveRec.lastRawLod = initRawLod;
     liveRec.lastActive = 1u;
     liveRec.inRtGbufTable =
         (registerInRtGbufTable || registerUnreadyPlaceholderInRtGbuf) ? 1u : 0u;
@@ -6820,10 +7007,23 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
             if (tc.filterLocalBit0) {
                 vflags |= (1u << 3); // kCullViewFlagFilterLocalBit0 (exact isLocalShadowSolidCasterEntity parity)
             }
+            float lodCamPos[3]{0.0f, 0.0f, 0.0f};
+            float lodCamScale = 1.0f;
+            int32_t lodGlobalBias = 0;
+            if (readMainCamLodParams(lodCamPos, lodCamScale, lodGlobalBias)) {
+                vflags |= (1u << 5); // kCullViewFlagGpuLod
+            }
             vsub.cull.vis_mask64 = tc.visMask;
             vsub.cull.view_flags = vflags;
             vsub.cull.min_angular_rad = 0.0f; // Exact 1:1 parity on initial 2A rollout
             vsub.cull.local_cull_scale_sq = tc.localCullScaleSq;
+            vsub.cull.global_lod_bias = lodGlobalBias;
+            vsub.cull.lod_cam_xyz_dist_scale[0] = lodCamPos[0];
+            vsub.cull.lod_cam_xyz_dist_scale[1] = lodCamPos[1];
+            vsub.cull.lod_cam_xyz_dist_scale[2] = lodCamPos[2];
+            vsub.cull.lod_cam_xyz_dist_scale[3] = lodCamScale;
+            vsub.cull.lod_dist_scale = 1.0f;
+            vsub.cull.draw_dist_scale = 1.0f;
 
             // Camera-relative ViewProj: rows 0..2 = viewProj[0..2] (+0xd0..+0xff), row 3 = proj[3] (+0xc0).
             std::memcpy(vsub.vp_row0, pCullVol + 0xd0u, 16u);
@@ -7829,6 +8029,11 @@ __attribute__((visibility("hidden"))) uint32_t bb_gx_fill_active_draw_group(uint
     return fillActiveShadowDrawGroup(outDg);
 }
 
+__attribute__((visibility("hidden"))) bool bb_gx_read_main_cam_lod_params(
+    float outCamPos[3], float& outCamDistScale, int32_t& outGlobalLodBias) noexcept {
+    return readMainCamLodParams(outCamPos, outCamDistScale, outGlobalLodBias);
+}
+
 // ============================================================================
 // 0x02219540: LightEnvTable::CompactAndAssignIndices (910 B, sole caller 0x22b0cdb)
 // Fixes FromSoftware's inverted jump bug in Loop 1 (`0x22195e6..0x22196a3`) that broke
@@ -8290,11 +8495,24 @@ __attribute__((visibility("hidden"))) void bb_gx_emit_csm_shadow_mdi_draw(
     vsub.cull.light_pos_range[2] = 0.0f;
     vsub.cull.light_pos_range[3] = 0.0f;
 
-    const uint32_t vflags = (1u << 0) | fillActiveShadowDrawGroup(vsub.cull.active_draw_group);
+    uint32_t vflags = (1u << 0) | fillActiveShadowDrawGroup(vsub.cull.active_draw_group);
+    float lodCamPos[3]{0.0f, 0.0f, 0.0f};
+    float lodCamScale = 1.0f;
+    int32_t lodGlobalBias = 0;
+    if (readMainCamLodParams(lodCamPos, lodCamScale, lodGlobalBias)) {
+        vflags |= (1u << 5); // kCullViewFlagGpuLod
+    }
     vsub.cull.vis_mask64 = visMask64;
     vsub.cull.view_flags = vflags;
     vsub.cull.min_angular_rad = 0.0f;
     vsub.cull.local_cull_scale_sq = 0.0f;
+    vsub.cull.global_lod_bias = lodGlobalBias;
+    vsub.cull.lod_cam_xyz_dist_scale[0] = lodCamPos[0];
+    vsub.cull.lod_cam_xyz_dist_scale[1] = lodCamPos[1];
+    vsub.cull.lod_cam_xyz_dist_scale[2] = lodCamPos[2];
+    vsub.cull.lod_cam_xyz_dist_scale[3] = lodCamScale;
+    vsub.cull.lod_dist_scale = 1.0f;
+    vsub.cull.draw_dist_scale = 1.0f;
 
     std::memcpy(vsub.vp_row0, vp[0], 16u);
     std::memcpy(vsub.vp_row1, vp[1], 16u);

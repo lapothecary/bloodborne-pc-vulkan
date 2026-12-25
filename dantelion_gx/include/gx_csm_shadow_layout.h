@@ -270,8 +270,32 @@ constexpr size_t kMatArrayDataOffset            = 0x60u;
 constexpr uint32_t kMaxStaticObjMatrices        = 64u;
 constexpr size_t kDrawCategoryMapPieceOffset    = 0x10u;
 constexpr size_t kDrawCategoryObjOffset         = 0x20u;
+constexpr size_t kStageRendMainCamCullVolOff    = 0x50u;  // Main GXCullVolume (0x1d41de5, fallback 0x5590c80)
 constexpr size_t kStageRendActiveDrawGroupOff   = 0x4e0u;
+constexpr size_t kStageRendGlobalLodBiasOff     = 0x530u; // int32_t copied into 0x5587d20 every frame (0x1d41da0)
+constexpr size_t kCullVolCamWorldPosOffset      = 0x80u;  // vec4 world eye pos read by LodEntry::UpdateLod (0x1d42f0d)
+constexpr size_t kCullVolLodDistScaleOffset     = 0x150u; // float lodScale = (tan(fovY/2)/tan(0.47996554)) / (min(h,1080)/720) (0x2291c30 / 0x1d42f9b)
 constexpr uint64_t kVmaGlobalLodBiasInt32       = 0x05587d20ULL; // Added to *(i32*)(*(u8**)(ent+0x208))
+constexpr uint64_t kVmaFallbackMainCamCullVol   = 0x05590c80ULL; // Fallback GXCullVolume when StageRend==null (0x1d41de9)
+
+// Sealed Bloodborne `LodEntry` (`size = 0x90 B`, pointed to by DispEntity+0x208 / MapClusterB+0x770,
+// ctor `0x1d42aa0`, update `0x1d42ef0`) and `LOD_BANK` row (`default_drawparam.parambnd.dcx`, 20 B):
+constexpr size_t kLodEntryCurLodOffset          = 0x00u; // int32_t curLod in [0..2]
+constexpr size_t kLodEntryParamIdOffset         = 0x04u; // int32_t lodParamId (-1 = none -> rawLod=0)
+constexpr size_t kLodEntryParamPtrOffset        = 0x08u; // const LodBankRow*
+constexpr size_t kLodEntryHalfExtentsOffset     = 0x10u; // float[4] OBB/AABB half-extents (0x1d217ec / 0x1d24816)
+constexpr size_t kLodEntryAxisXOffset           = 0x20u; // float[4] unit axis X (identity (1,0,0,0) for DispEntity/MapClusterB)
+constexpr size_t kLodEntryAxisYOffset           = 0x30u; // float[4] unit axis Y (identity (0,1,0,0))
+constexpr size_t kLodEntryAxisZOffset           = 0x40u; // float[4] unit axis Z (identity (0,0,1,0))
+constexpr size_t kLodEntryWorldCenterOffset     = 0x50u; // float[4] world box center (0x1d21843 / 0x1d2486d)
+constexpr size_t kLodBankLv01BorderOffset       = 0x00u; // float lv01_BorderDist (0x1d42fa8)
+constexpr size_t kLodBankLv01PlayOffset         = 0x04u; // float lv01_PlayDist   (0x1d42fac)
+constexpr size_t kLodBankLv12BorderOffset       = 0x08u; // float lv12_BorderDist (0x1d42fb7)
+constexpr size_t kLodBankLv12PlayOffset         = 0x0cu; // float lv12_PlayDist   (0x1d42fbc)
+
+constexpr uint32_t kEntityLodFlagValid          = 1u << 8;  // LodEntry AABB/center populated (identity axes)
+constexpr uint32_t kEntityLodFlagHasParam       = 1u << 9;  // Valid LodBankRow thresholds (0 -> rawLod=0)
+constexpr uint32_t kEntityLodFlagHasMaxDist     = 1u << 10; // Finite max_draw_dist_sq (0 -> unbounded FLT_MAX)
 
 // Sealed GXModelMeshResource / MeshEntry / IbEntry / VbEntry / GXRefCountedBufferResource offsets
 // Extracted directly from decompiled sub_21cfb30 / sub_21d0640 / sub_21d1080 / sub_21cf3c0 / sub_e4efb0 / sub_e52950:
@@ -867,7 +891,16 @@ struct GxStaticEntityRegHeader {
     uint8_t  entity_dol_srgb_mask;      // Bit 0=DOL1 sRGB, Bit 1=DOL2 sRGB
     uint8_t  entity_gbuf_flags;         // Bit 0=has_dol1, 1=has_dol2, 2=has_tint, 3=valid
     uint8_t  gbuf_bucket_mask;          // Bit b set if entity has submesh in GbufPsoBucket(b)
-    uint8_t  gbuf_pad1;
+    uint8_t  initial_raw_lod;           // Raw LodEntry+0x00 curLod [0..2] before globalLodBias/lodBitmask
+    // Module 4 Step 4.2: Sealed per-entity LodEntry / LodBankRow parameters (0x1d42aa0 / 0x1d42ef0).
+    float    lod_box_center[3];         // LodEntry+0x50 world box center (or world AABB center fallback)
+    float    lv01_border;               // LodBankRow+0x00 lv01_BorderDist
+    float    lod_box_half_ext[3];       // LodEntry+0x10 box half-extents (or world AABB half-ext fallback)
+    float    lv01_play;                 // LodBankRow+0x04 lv01_PlayDist
+    float    lv12_border;               // LodBankRow+0x08 lv12_BorderDist
+    float    lv12_play;                 // LodBankRow+0x0c lv12_PlayDist
+    float    max_draw_dist_sq;          // FLT_MAX when unbounded (Bloodborne static map default)
+    uint32_t lod_desc_flags;            // kEntityLodFlag* (bits 8..10; bits 0..2 populated from lod_bitmask)
 };
 
 struct alignas(16) GxGbufCullViewPod {
@@ -875,10 +908,12 @@ struct alignas(16) GxGbufCullViewPod {
     float eye_xyz_near_sq[4];           // +0x60 (16 B): xyz = camera world pos, w = Early-Z near dist^2 (256.0 = 16m^2)
     uint32_t active_draw_group[8];      // +0x70 (32 B): 256-bit active Map DrawGroup mask
     uint64_t vis_mask64;                // +0x90 (8 B):  Main scene 0x3e dual-32-bit visMask64
-    uint32_t view_flags;                // +0x98 (4 B):  bit0=has_draw_group, bit1=enable_near_earlyz, bit2=enable_cutout
+    uint32_t view_flags;                // +0x98 (4 B):  bit0=has_draw_group, bit1=enable_near_earlyz, bit2=enable_cutout, bit3=enable_gpu_lod
     uint32_t max_draws_per_bucket;      // +0x9c (4 B):  Per-bucket draw capacity clamp
     uint32_t bucket_enable_mask;        // +0xa0 (4 B):  Bitmask of enabled GbufPsoBuckets (bits 1..4)
-    uint32_t pad_a4[3];                 // +0xa4 (12 B)
+    float cam_dist_scale;               // +0xa4 (4 B):  Live StageRend+0x50+0x150 FOV/res LOD scale (0x1d42f9b)
+    int32_t global_lod_bias;            // +0xa8 (4 B):  Live *(int32_t*)0x5587d20 global LOD bias (0x1d41da6)
+    float lod_dist_scale;               // +0xac (4 B):  User draw-distance LOD multiplier (1.0f = 1:1 parity)
     // Module 4 Step 4.1: Two-Phase Forward-Z Max-Z Hi-Z fields (populated on CPU 3 by VkGbufMdiPass).
     float hiz_vp_row0[4];               // +0xb0 (16 B)
     float hiz_vp_row1[4];               // +0xc0 (16 B)
@@ -886,33 +921,35 @@ struct alignas(16) GxGbufCullViewPod {
     float hiz_vp_row3[4];               // +0xe0 (16 B)
     float hiz_eye_xyz_valid[4];         // +0xf0 (16 B): xyz = Hi-Z eye pos, w = 1.0 active / 0.0 skip
     uint32_t hiz_dims_mips[4];          // +0x100 (16 B): mip0_w, mip0_h, max_mip, phase_flags
+    // Module 4 Step 4.2: LodManager main-camera world pos (StageRend+0x50+0x80) + draw_dist_scale (1.0f).
+    float lod_cam_xyz_draw_scale[4];    // +0x110 (16 B): xyz = LodManager cam pos, w = draw_dist_scale
 };
-static_assert(sizeof(GxGbufCullViewPod) == 272u);
+static_assert(sizeof(GxGbufCullViewPod) == 288u);
 
 struct alignas(16) GxGbufMdiFrameSubmit {
-    GxGbufCullViewPod cull;             // +0x000 (272 B)
-    float vp_row0[4];                   // +0x110 (16 B): Camera-relative ViewProj row 0 (incl. TAA jitter)
-    float vp_row1[4];                   // +0x120 (16 B)
-    float vp_row2[4];                   // +0x130 (16 B)
-    float vp_row3[4];                   // +0x140 (16 B)
-    float inv_proj_row0[4];             // +0x150 (16 B): pass_ctx+0x15d0 dw 20..35
-    float inv_proj_row1[4];             // +0x160 (16 B)
-    float inv_proj_row2[4];             // +0x170 (16 B)
-    float inv_proj_row3[4];             // +0x180 (16 B)
-    float gparam_lm[4];                 // +0x190 (16 B): {lm_spec_pow_min, lm_dir_bias, lm_spec_pow_exp, lm_intensity_scale}
-    float default_lm_tint_spec[4];      // +0x1A0 (16 B): {def_tint.rgb, global_spec_scale}
-    float screen_size[2];               // +0x1B0 (8 B):  pass_ctx+0x15d0 dw 4..5
-    uint32_t frame_id;                  // +0x1B8 (4 B)
-    uint32_t stencil_ref;               // +0x1Bc (4 B):  default 0x09 (G-Buffer main scene)
-    uint32_t pass_id;                   // +0x1C0 (4 B):  0x3e
-    uint32_t view_idx;                  // +0x1C4 (4 B):  0 (primary main view)
-    uint32_t flags;                     // +0x1C8 (4 B)
-    uint32_t pad_1cc;                   // +0x1Cc (4 B)
+    GxGbufCullViewPod cull;             // +0x000 (288 B)
+    float vp_row0[4];                   // +0x120 (16 B): Camera-relative ViewProj row 0 (incl. TAA jitter)
+    float vp_row1[4];                   // +0x130 (16 B)
+    float vp_row2[4];                   // +0x140 (16 B)
+    float vp_row3[4];                   // +0x150 (16 B)
+    float inv_proj_row0[4];             // +0x160 (16 B): pass_ctx+0x15d0 dw 20..35
+    float inv_proj_row1[4];             // +0x170 (16 B)
+    float inv_proj_row2[4];             // +0x180 (16 B)
+    float inv_proj_row3[4];             // +0x190 (16 B)
+    float gparam_lm[4];                 // +0x1A0 (16 B): {lm_spec_pow_min, lm_dir_bias, lm_spec_pow_exp, lm_intensity_scale}
+    float default_lm_tint_spec[4];      // +0x1B0 (16 B): {def_tint.rgb, global_spec_scale}
+    float screen_size[2];               // +0x1C0 (8 B):  pass_ctx+0x15d0 dw 4..5
+    uint32_t frame_id;                  // +0x1C8 (4 B)
+    uint32_t stencil_ref;               // +0x1Cc (4 B):  default 0x09 (G-Buffer main scene)
+    uint32_t pass_id;                   // +0x1D0 (4 B):  0x3e
+    uint32_t view_idx;                  // +0x1D4 (4 B):  0 (primary main view)
+    uint32_t flags;                     // +0x1D8 (4 B)
+    uint32_t pad_1dc;                   // +0x1Dc (4 B)
 };
-static_assert(sizeof(GxGbufMdiFrameSubmit) == 464u);
-static_assert(offsetof(GxGbufMdiFrameSubmit, vp_row0) == 0x110u);
-static_assert(offsetof(GxGbufMdiFrameSubmit, gparam_lm) == 0x190u);
-static_assert(offsetof(GxGbufMdiFrameSubmit, frame_id) == 0x1B8u);
+static_assert(sizeof(GxGbufMdiFrameSubmit) == 480u);
+static_assert(offsetof(GxGbufMdiFrameSubmit, vp_row0) == 0x120u);
+static_assert(offsetof(GxGbufMdiFrameSubmit, gparam_lm) == 0x1A0u);
+static_assert(offsetof(GxGbufMdiFrameSubmit, frame_id) == 0x1C8u);
 
 struct alignas(16) GxShadowCullViewPod {
     float frustum_planes[6][4];
@@ -924,9 +961,13 @@ struct alignas(16) GxShadowCullViewPod {
     uint32_t max_draws_per_bucket;
     uint32_t output_view_idx;
     float local_cull_scale_sq;
-    uint32_t pad_ac;
+    int32_t global_lod_bias;            // +0xac: live *(int32_t*)0x5587d20
+    float lod_cam_xyz_dist_scale[4];    // +0xb0: xyz = main camera world pos, w = cam_dist_scale (+0x150)
+    float lod_dist_scale;               // +0xc0: 1.0f default (future slider)
+    float draw_dist_scale;              // +0xc4: 1.0f default (future slider)
+    uint32_t pad_c8[2];                 // +0xc8
 };
-static_assert(sizeof(GxShadowCullViewPod) == 176u);
+static_assert(sizeof(GxShadowCullViewPod) == 208u);
 
 struct alignas(16) GxShadowMdiViewSubmit {
     GxShadowCullViewPod cull;
@@ -940,10 +981,10 @@ struct alignas(16) GxShadowMdiViewSubmit {
     float depth_bias_const;
     float depth_bias_slope;
 };
-static_assert(sizeof(GxShadowMdiViewSubmit) == 272u);
-static_assert(offsetof(GxShadowMdiViewSubmit, vp_row0) == 0xB0u);
-static_assert(offsetof(GxShadowMdiViewSubmit, eye_inv_far) == 0xF0u);
-static_assert(offsetof(GxShadowMdiViewSubmit, viewport_dim) == 0x100u);
+static_assert(sizeof(GxShadowMdiViewSubmit) == 304u);
+static_assert(offsetof(GxShadowMdiViewSubmit, vp_row0) == 0xD0u);
+static_assert(offsetof(GxShadowMdiViewSubmit, eye_inv_far) == 0x110u);
+static_assert(offsetof(GxShadowMdiViewSubmit, viewport_dim) == 0x120u);
 
 struct GXSceneDrawJobList {
     uint8_t   pad00[0x10];
@@ -1587,6 +1628,11 @@ __attribute__((visibility("hidden"))) bool bb_gx_flush_instancing_sync(void* pIn
 __attribute__((visibility("hidden"))) void bb_gx_tick_local_shadow_frame() noexcept;
 // Shared helper reading the active 256-bit Map DrawGroup mask (StageRend +0x4e0 | observed area masks).
 __attribute__((visibility("hidden"))) uint32_t bb_gx_fill_active_draw_group(uint32_t outDg[8]) noexcept;
+// Shared helper reading sealed Bloodborne LodManager main-camera LOD parameters
+// (`0x1d41d82..0x1d41dfe`, `0x2291c30`): StageRend+0x50+0x80 (eye), +0x150 (camDistScale),
+// and `*(int32_t*)0x5587d20` (globalLodBias). Returns true if main camera position is valid.
+__attribute__((visibility("hidden"))) bool bb_gx_read_main_cam_lod_params(
+    float outCamPos[3], float& outCamDistScale, int32_t& outGlobalLodBias) noexcept;
 // Tier 2 Static G-Buffer MDI Render-Thread callback at main scene (passId=0x3e, subPass=4, phase=1):
 // captures live Camera CB (+0x15d0), true PS CB9 (g_last_gparam_cb9), default tint CB, frustum planes,
 // and emits Op::GbufMdiDraw (deferred on CPU 3 until the first 6-MRT G-Buffer draw of pass 0x3e).

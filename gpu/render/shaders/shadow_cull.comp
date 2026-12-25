@@ -46,6 +46,17 @@ struct GpuDrawGroupEntry {
     uint words[8];
 };
 
+struct GpuStaticEntityLodDesc {
+    vec3 lod_box_center;
+    float lv01_border;
+    vec3 lod_box_half_ext;
+    float lv01_play;
+    float lv12_border;
+    float lv12_play;
+    float max_draw_dist_sq;
+    uint lod_bitmask_flags;
+};
+
 struct GpuShadowCullView {
     vec4 frustum_planes[6];
     vec4 light_pos_range;
@@ -56,7 +67,11 @@ struct GpuShadowCullView {
     uint max_draws_per_bucket;
     uint output_view_idx;
     float local_cull_scale_sq;
-    uint pad_ac;
+    int global_lod_bias;
+    vec4 lod_cam_xyz_dist_scale;
+    float lod_dist_scale;
+    float draw_dist_scale;
+    uint pad_c8[2];
 };
 
 struct GpuIndirectDrawCmd {
@@ -106,6 +121,10 @@ layout(set = 0, binding = 7, scalar) buffer DrawCountsBuf {
     uint draw_counts[];
 };
 
+layout(set = 0, binding = 8, scalar) readonly buffer EntityLodBuf {
+    GpuStaticEntityLodDesc entity_lods[];
+};
+
 const uint kInstFlagActive      = 1u << 0;
 const uint kInstFlagMixedEntity = 1u << 3;
 const uint kInstFlagDispEntity  = 1u << 6;
@@ -117,9 +136,75 @@ const uint kCullViewFlagAngularCull     = 1u << 1;
 const uint kCullViewFlagHasDrawGroup    = 1u << 2;
 const uint kCullViewFlagFilterLocalBit0 = 1u << 3;
 const uint kCullViewFlagSkipMixed       = 1u << 4;
+const uint kCullViewFlagGpuLod          = 1u << 5;
+
+const uint kEntityLodFlagValid          = 1u << 8;
+const uint kEntityLodFlagHasParam       = 1u << 9;
+const uint kEntityLodFlagHasMaxDist     = 1u << 10;
+const uint kGpuLodDistCulled            = 0xFFFFFFFFu;
 
 const uint kNumBuckets   = 5u;  // 0=u16_Back_Far, 1=u16_None, 2=u32_Back, 3=u32_None, 4=u16_Back_Near
 const uint kIndexSumBase = 60u; // 12 views * 5 buckets; draw_counts[60..71] = per-view total emitted indices
+
+uint EvaluateShadowEntityGpuLod(uint entity_slot, uint estate, GpuShadowCullView view) {
+    const GpuStaticEntityLodDesc ld = entity_lods[entity_slot];
+    const uint flags = ld.lod_bitmask_flags;
+    if ((flags & kEntityLodFlagValid) == 0u) {
+        return estate & 3u;
+    }
+    const vec3 cam_pos = view.lod_cam_xyz_dist_scale.xyz;
+    const vec3 excess = max(abs(cam_pos - ld.lod_box_center) - ld.lod_box_half_ext, vec3(0.0));
+    const float dist_sq = dot(excess, excess);
+
+    if ((flags & kEntityLodFlagHasMaxDist) != 0u && ld.max_draw_dist_sq < 1e30) {
+        const float ds = max(view.draw_dist_scale, 0.001);
+        if (dist_sq > ld.max_draw_dist_sq * (ds * ds)) {
+            return kGpuLodDistCulled;
+        }
+    }
+
+    uint raw_lod = 0u;
+    if ((flags & kEntityLodFlagHasParam) != 0u) {
+        const float eff_dist =
+            sqrt(dist_sq) * view.lod_cam_xyz_dist_scale.w / max(view.lod_dist_scale, 0.001);
+        const uint prev_lod = ((estate & 32u) != 0u) ? ((estate >> 3u) & 3u) : (estate & 3u);
+        if (prev_lod == 1u) {
+            if (eff_dist < ld.lv01_border - ld.lv01_play) {
+                raw_lod = 0u;
+            } else if (eff_dist < ld.lv12_border + ld.lv12_play) {
+                raw_lod = 1u;
+            } else {
+                raw_lod = 2u;
+            }
+        } else if (prev_lod == 0u) {
+            if (eff_dist < ld.lv01_border + ld.lv01_play) {
+                raw_lod = 0u;
+            } else if (eff_dist < ld.lv12_border) {
+                raw_lod = 1u;
+            } else {
+                raw_lod = 2u;
+            }
+        } else {
+            if (eff_dist < ld.lv01_border) {
+                raw_lod = 0u;
+            } else if (eff_dist < ld.lv12_border - ld.lv12_play) {
+                raw_lod = 1u;
+            } else {
+                raw_lod = 2u;
+            }
+        }
+    }
+
+    const uint req_lod = uint(clamp(int(raw_lod) + view.global_lod_bias, 0, 2));
+    const uint bitmask = flags & 7u;
+    if (req_lod == 0u || ((bitmask >> req_lod) & 1u) != 0u) {
+        return req_lod;
+    }
+    if (req_lod == 2u && ((bitmask >> 1u) & 1u) != 0u) {
+        return 1u;
+    }
+    return 0u;
+}
 
 void main() {
     const uint inst_id = gl_GlobalInvocationID.x;
@@ -139,11 +224,20 @@ void main() {
         return;
     }
 
-    // Strict 0-frame disable + single-LOD exclusivity (matches PackEntityLiveState):
-    //   bits [0..1] = resolved_lod, bit 2 = is_active, bits [8..31] = entity_gen.
+    // Strict 0-frame disable + single-LOD exclusivity (GPU main-camera LOD or CPU `estate & 3u`):
+    //   bits [0..1] = resolved_lod, bit 2 = is_active, bits [3..5] = raw_lod, bits [8..31] = entity_gen.
     const uint estate = entity_states[inst.entity_slot];
-    if ((estate >> 8u) != inst.entity_gen || (estate & 4u) == 0u ||
-        (estate & 3u) != inst.lod_level) {
+    if ((estate >> 8u) != inst.entity_gen || (estate & 4u) == 0u) {
+        return;
+    }
+    uint chosen_lod = estate & 3u;
+    if ((view.view_flags & kCullViewFlagGpuLod) != 0u) {
+        chosen_lod = EvaluateShadowEntityGpuLod(inst.entity_slot, estate, view);
+        if (chosen_lod == kGpuLodDistCulled) {
+            return;
+        }
+    }
+    if (chosen_lod != inst.lod_level) {
         return;
     }
 

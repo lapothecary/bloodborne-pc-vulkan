@@ -22,6 +22,8 @@
 //   [70..71]  Phase 2 Hi-Z rescued draws / indices
 //   [72..74]  VkDispatchIndirectCommand {x, y, z} for Phase 2
 //   [75]      Clamped Phase 2 candidate count
+//   [76..78]  Step 4.2 emitted draw counts for LOD 0 / LOD 1 / LOD 2 (P1 + P2)
+//   [79]      Step 4.2 distance-culled draw count (`maxDrawDist`)
 #version 450
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_ARB_gpu_shader_int64 : require
@@ -82,6 +84,17 @@ struct GpuDrawGroupEntry {
     uint words[8];
 };
 
+struct GpuStaticEntityLodDesc {
+    vec3 lod_box_center;
+    float lv01_border;
+    vec3 lod_box_half_ext;
+    float lv01_play;
+    float lv12_border;
+    float lv12_play;
+    float max_draw_dist_sq;
+    uint lod_bitmask_flags; // bits[0..2]=lodBitmask, bit8=Valid, bit9=HasParam, bit10=HasMaxDist
+};
+
 struct GpuGbufCullView {
     vec4 frustum_planes[6];
     vec4 eye_xyz_near_sq;
@@ -90,15 +103,16 @@ struct GpuGbufCullView {
     uint view_flags;
     uint max_draws_per_bucket;
     uint bucket_enable_mask;
-    uint pad0;
-    uint pad1;
-    uint pad2;
+    float cam_dist_scale;
+    int global_lod_bias;
+    float lod_dist_scale;
     vec4 hiz_vp_row0;
     vec4 hiz_vp_row1;
     vec4 hiz_vp_row2;
     vec4 hiz_vp_row3;
     vec4 hiz_eye_xyz_valid; // xyz = Hi-Z camera world pos, w = 1.0 active / 0.0 bypass
     uvec4 hiz_dims_mips;    // x = mip0_w, y = mip0_h, z = max_mip, w = phase_flags
+    vec4 lod_cam_xyz_draw_scale; // xyz = LodManager cam pos (StageRend+0x50+0x80), w = draw_dist_scale
 };
 
 struct GpuIndirectDrawCmd {
@@ -160,6 +174,10 @@ layout(set = 0, binding = 9, scalar) buffer Phase2CandidatesBuf {
 
 layout(set = 0, binding = 10) uniform texture2D hiz_tex;
 
+layout(set = 0, binding = 11, scalar) readonly buffer EntityLodBuf {
+    GpuStaticEntityLodDesc entity_lods[];
+};
+
 const uint kInstFlagActive        = 1u << 0;
 const uint kMeshFlagIndexU32      = 1u << 0;
 const uint kMeshFlagCullNone      = 1u << 1;
@@ -168,6 +186,12 @@ const uint kMeshFlagAlive         = 1u << 7;
 
 const uint kGbufCullFlagHasDrawGroup = 1u << 0;
 const uint kGbufCullFlagNearEarlyZ   = 1u << 1;
+const uint kGbufCullFlagGpuLod       = 1u << 3;
+
+const uint kEntityLodFlagValid       = 1u << 8;
+const uint kEntityLodFlagHasParam    = 1u << 9;
+const uint kEntityLodFlagHasMaxDist  = 1u << 10;
+const uint kGpuLodDistCulled         = 0xFFFFFFFFu;
 
 const uint kNumGbufBuckets   = 17u;
 const uint kOffP1Draws       = 0u;
@@ -182,6 +206,70 @@ const uint kOffP2DispX       = 72u;
 const uint kOffP2DispY       = 73u;
 const uint kOffP2DispZ       = 74u;
 const uint kOffP2CandCount   = 75u;
+const uint kOffLod0Draws     = 76u;
+const uint kOffDistCulled    = 79u;
+
+// Exact 1:1 GPU port of Bloodborne `LodEntry::UpdateLod` (0x1d42ef0..0x1d4300d) +
+// `DispEntity`/`MapClusterB` global LOD bias (0x5587d20) + `sub_21cfb30` (0x21d3c0b) lodBitmask fallback.
+uint EvaluateEntityGpuLod(uint entity_slot, uint estate) {
+    const GpuStaticEntityLodDesc ld = entity_lods[entity_slot];
+    const uint flags = ld.lod_bitmask_flags;
+    if ((flags & kEntityLodFlagValid) == 0u) {
+        return estate & 3u;
+    }
+    const vec3 cam_pos = view.lod_cam_xyz_draw_scale.xyz;
+    const vec3 excess = max(abs(cam_pos - ld.lod_box_center) - ld.lod_box_half_ext, vec3(0.0));
+    const float dist_sq = dot(excess, excess);
+
+    if ((flags & kEntityLodFlagHasMaxDist) != 0u && ld.max_draw_dist_sq < 1e30) {
+        const float ds = max(view.lod_cam_xyz_draw_scale.w, 0.001);
+        if (dist_sq > ld.max_draw_dist_sq * (ds * ds)) {
+            return kGpuLodDistCulled;
+        }
+    }
+
+    uint raw_lod = 0u;
+    if ((flags & kEntityLodFlagHasParam) != 0u) {
+        const float eff_dist =
+            sqrt(dist_sq) * view.cam_dist_scale / max(view.lod_dist_scale, 0.001);
+        const uint prev_lod = ((estate & 32u) != 0u) ? ((estate >> 3u) & 3u) : (estate & 3u);
+        if (prev_lod == 1u) {
+            if (eff_dist < ld.lv01_border - ld.lv01_play) {
+                raw_lod = 0u;
+            } else if (eff_dist < ld.lv12_border + ld.lv12_play) {
+                raw_lod = 1u;
+            } else {
+                raw_lod = 2u;
+            }
+        } else if (prev_lod == 0u) {
+            if (eff_dist < ld.lv01_border + ld.lv01_play) {
+                raw_lod = 0u;
+            } else if (eff_dist < ld.lv12_border) {
+                raw_lod = 1u;
+            } else {
+                raw_lod = 2u;
+            }
+        } else {
+            if (eff_dist < ld.lv01_border) {
+                raw_lod = 0u;
+            } else if (eff_dist < ld.lv12_border - ld.lv12_play) {
+                raw_lod = 1u;
+            } else {
+                raw_lod = 2u;
+            }
+        }
+    }
+
+    const uint req_lod = uint(clamp(int(raw_lod) + view.global_lod_bias, 0, 2));
+    const uint bitmask = flags & 7u;
+    if (req_lod == 0u || ((bitmask >> req_lod) & 1u) != 0u) {
+        return req_lod;
+    }
+    if (req_lod == 2u && ((bitmask >> 1u) & 1u) != 0u) {
+        return 1u;
+    }
+    return 0u;
+}
 
 uint ComputeGbufBucket(uint mflags, uint pso_bkt, vec3 bmin, vec3 bmax) {
     const bool is_u32 = (mflags & kMeshFlagIndexU32) != 0u;
@@ -281,7 +369,8 @@ bool IsAabbOccludedByHiZ(vec3 bmin, vec3 bmax) {
     return (box_min_z > hiz_max + 1e-6);
 }
 
-void EmitDraw(uint bucket, uint count_base, uint idx_base, GpuStaticMeshHot mesh, uint packed_vis) {
+void EmitDraw(uint bucket, uint count_base, uint idx_base, GpuStaticMeshHot mesh, uint packed_vis,
+              uint lod_level) {
     const uint draw_idx = atomicAdd(draw_counts[count_base + bucket], 1u);
     if (draw_idx >= view.max_draws_per_bucket) {
         return;
@@ -296,6 +385,7 @@ void EmitDraw(uint bucket, uint count_base, uint idx_base, GpuStaticMeshHot mesh
     indirect_cmds[out_slot] = cmd;
     visible_inst_ids[out_slot] = packed_vis;
     atomicAdd(draw_counts[idx_base + bucket], mesh.index_count);
+    atomicAdd(draw_counts[kOffLod0Draws + min(lod_level, 2u)], 1u);
 }
 
 void main() {
@@ -316,7 +406,7 @@ void main() {
         const GpuStaticMeshCold cold = meshes_cold[inst.mesh_id];
         const uint mflags = mesh.flags_lod_bucket & 0xFFFFu;
         const uint bucket = ComputeGbufBucket(mflags, cold.pso_bucket_id, inst.aabb_min, inst.aabb_max);
-        EmitDraw(bucket, kOffP2Draws, kOffP2Indices, mesh, packed_vis);
+        EmitDraw(bucket, kOffP2Draws, kOffP2Indices, mesh, packed_vis, inst.lod_level);
         atomicAdd(draw_counts[kOffP2RescDraws], 1u);
         atomicAdd(draw_counts[kOffP2RescIndices], mesh.index_count);
         return;
@@ -337,10 +427,23 @@ void main() {
         return;
     }
 
-    // Strict 0-frame disable + single-LOD exclusivity (matches PackEntityLiveState).
+    // Strict 0-frame disable + single-LOD exclusivity (GPU LOD Selection & Distance Culling
+    // matching Bloodborne 0x1d42ef0 + 0x21d3c0b, or CPU `estate & 3u` when live A/B toggle OFF).
     const uint estate = entity_states[inst.entity_slot];
-    if ((estate >> 8u) != inst.entity_gen || (estate & 4u) == 0u ||
-        (estate & 3u) != inst.lod_level) {
+    if ((estate >> 8u) != inst.entity_gen || (estate & 4u) == 0u) {
+        return;
+    }
+    uint chosen_lod = estate & 3u;
+    if ((view.view_flags & kGbufCullFlagGpuLod) != 0u) {
+        chosen_lod = EvaluateEntityGpuLod(inst.entity_slot, estate);
+        if (chosen_lod == kGpuLodDistCulled) {
+            if (inst.lod_level == (estate & 3u)) {
+                atomicAdd(draw_counts[kOffDistCulled], 1u);
+            }
+            return;
+        }
+    }
+    if (chosen_lod != inst.lod_level) {
         return;
     }
 
@@ -414,5 +517,5 @@ void main() {
     }
 
     const uint bucket = ComputeGbufBucket(mflags, pso_bkt, bmin, bmax);
-    EmitDraw(bucket, kOffP1Draws, kOffP1Indices, mesh, packed_vis);
+    EmitDraw(bucket, kOffP1Draws, kOffP1Indices, mesh, packed_vis, inst.lod_level);
 }

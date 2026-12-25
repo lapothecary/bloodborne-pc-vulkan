@@ -536,6 +536,7 @@ struct Values {
     std::atomic<bool> dbg_shadow_mdi_force_legacy{false};
     std::atomic<bool> dbg_gbuf_mdi_force_legacy{false};
     std::atomic<bool> dbg_gbuf_mdi_hiz_enable{true};
+    std::atomic<bool> dbg_gbuf_mdi_gpu_lod_enable{true};
     std::atomic<bool> dbg_auto_hud_log_15s{true};
     std::atomic<bool> dbg_ab_snapshot_active{false};
     // Tier 2 Static G-Buffer MDI Draw Bisector & Texture Slot Inspector (0.000 ms when OFF).

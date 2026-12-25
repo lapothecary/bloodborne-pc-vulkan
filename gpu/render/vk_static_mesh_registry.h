@@ -133,6 +133,9 @@ struct GbufMdiCullReadbackStats {
     u64 p1_occluded_indices_sum{0};
     u64 p2_rescued_draws_sum{0};
     u64 p2_rescued_indices_sum{0};
+    // Module 4 Step 4.2: GPU LOD & Distance Culling telemetry (`draw_counts[76..79]`).
+    std::array<u64, 3> lod_draws_sum{};
+    u64 dist_culled_draws_sum{0};
 };
 
 struct GbufLiveMatIdAudit {
@@ -427,6 +430,7 @@ public:
     [[nodiscard]] vk::Buffer MeshHotBuffer() const noexcept;
     [[nodiscard]] vk::Buffer MeshColdBuffer() const noexcept;
     [[nodiscard]] vk::Buffer EntityGbufColdBuffer() const noexcept;
+    [[nodiscard]] vk::Buffer EntityLodBuffer() const noexcept;
     [[nodiscard]] vk::Buffer InstanceBuffer() const noexcept;
     [[nodiscard]] vk::Buffer DrawGroupBuffer() const noexcept;
     [[nodiscard]] vk::Buffer IndexMegaBufferU16() const noexcept;
@@ -599,6 +603,7 @@ private:
     std::unique_ptr<VideoCore::Buffer> instance_ssbo_;
     std::unique_ptr<VideoCore::Buffer> draw_group_ssbo_;
     std::unique_ptr<VideoCore::Buffer> entity_gbuf_cold_ssbo_; // 0 B when BB_GPU_GBUF_MDI == 0
+    std::unique_ptr<VideoCore::Buffer> entity_lod_ssbo_;       // 768 KiB lazy (0 B when MDI Off)
     std::array<UploadStagingSlot, kShadowMdiFramesInFlight> upload_staging_ring_{};
     u32 upload_staging_cursor_{0};
 
@@ -638,6 +643,7 @@ private:
 
     StaticDrawGroupTable draw_groups_;
     std::vector<GpuStaticEntityGbufCold> cpu_entity_gbuf_cold_; // Lazy: 0 B when BB_GPU_GBUF_MDI == 0
+    std::vector<GpuStaticEntityLodDesc> cpu_entity_lod_;        // Lazy: 0 B when MDI Off
     EntityDolSlotTracker entity_dol_tracker_;
     MapEntityFingerprintIndex map_fp_index_;
     std::vector<BindlessTexSlotEvent> scratch_dol_events_;
@@ -657,6 +663,7 @@ private:
     DirtyPageBitset<kMaxStaticInstances, 64u> dirty_inst_pages_{};
     DirtyPageBitset<kMaxStaticDrawGroups, 64u> dirty_dg_pages_{};
     DirtyPageBitset<kMaxStaticMeshEntities, 64u> dirty_entity_gbuf_pages_{};
+    DirtyPageBitset<kMaxStaticMeshEntities, 64u> dirty_entity_lod_pages_{};
 
     u32 mesh_high_water_{0};
     u32 instance_high_water_{0};

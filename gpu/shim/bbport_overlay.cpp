@@ -5179,6 +5179,22 @@ void DrawSettingsTabBody(bool& keep_open) {
                                                                "(BB_GPU_GBUF_HIZ=0 при старте)"));
             }
 
+            const bool gbuf_lod_env_on = Vulkan::GetGbufLodEnvEnabled();
+            bool gbuf_lod_en = s.dbg_gbuf_mdi_gpu_lod_enable.load(std::memory_order_relaxed);
+            ImGui::BeginDisabled((!gbuf_mdi_active_env && !shadow_mdi_active_env) ||
+                                 !gbuf_lod_env_on || (force_legacy_gbuf && force_legacy_shadow));
+            if (ImGui::Checkbox(BbSettings::MenuText("G-Buffer GPU LOD & Dist Cull (A/B)",
+                                                     "G-Buffer GPU LOD и дист. отсеч. (A/B)"),
+                                &gbuf_lod_en)) {
+                s.dbg_gbuf_mdi_gpu_lod_enable.store(gbuf_lod_en, std::memory_order_relaxed);
+            }
+            ImGui::EndDisabled();
+            if (!gbuf_lod_env_on) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_GBUF_LOD=0 at startup)",
+                                                               "(BB_GPU_GBUF_LOD=0 при старте)"));
+            }
+
             bool auto_hud_log = s.dbg_auto_hud_log_15s.load(std::memory_order_relaxed);
             if (ImGui::Checkbox(BbSettings::MenuText("Auto 15s HUD Log",
                                                      "Авто-лог HUD каждые 15с"),
@@ -10523,12 +10539,17 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         const double h_occ_pct =
             h_tot_d > 0u ? (100.0 * double(h_occ_net) / double(h_tot_d)) : 0.0;
         const double h_saved_ki = d_hf > 0u ? double(h_idx_net) / (f_hf * 1000.0) : 0.0;
+        const std::uint64_t d_lod0 = d64(gb.rb.lod_draws_sum[0], ga.rb.lod_draws_sum[0]);
+        const std::uint64_t d_lod1 = d64(gb.rb.lod_draws_sum[1], ga.rb.lod_draws_sum[1]);
+        const std::uint64_t d_lod2 = d64(gb.rb.lod_draws_sum[2], ga.rb.lod_draws_sum[2]);
+        const std::uint64_t d_dcull = d64(gb.rb.dist_culled_draws_sum, ga.rb.dist_culled_draws_sum);
         AppendLogFmt(
             out,
             "[GbufMDI] frames=%llu (rend=%llu rb=%llu) tgt_ok=%llu tgt_miss=%llu fetch_miss=%llu "
             "trig_st_bad=%llu | culled/f=%.1fd (%.1fkIdx) rend/f=%.1fd skip_cpu1/f=%.1f "
             "skip_rt/f=%.1f (skip_tot=%.1f) [1L=%.1f(near=%.1f) 2LAlb=%.1f 2LFull=%.1f Cutout=%.1f] | "
             "hiz(on=%u p1=%.1fd p2=%.1fd occ=%.1fd/%.1f%% saved=%.1fkIdx) | "
+            "lod(on=%u 0=%.1f 1=%.1f 2=%.1f dist_cull=%.1f) | "
             "lset(res=%u ex=%u k0=%u miss=%u ucnt=%u) | ph_resync=%llu dup_ev=%llu ovf=%llu ring_waits=%llu\n",
             static_cast<unsigned long long>(d_fc), static_cast<unsigned long long>(d_fr),
             static_cast<unsigned long long>(d_rb),
@@ -10545,6 +10566,11 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             d_rb > 0u ? double(d_2la) / f_rb : 0.0, d_rb > 0u ? double(d_2lf) / f_rb : 0.0,
             d_rb > 0u ? double(d_cut) / f_rb : 0.0,
             gb.pass.last_hiz_active ? 1u : 0u, h_p1_f, h_p2_f, h_occ_f, h_occ_pct, h_saved_ki,
+            gb.pass.last_gpu_lod_active ? 1u : 0u,
+            d_rb > 0u ? double(d_lod0) / f_rb : 0.0,
+            d_rb > 0u ? double(d_lod1) / f_rb : 0.0,
+            d_rb > 0u ? double(d_lod2) / f_rb : 0.0,
+            d_rb > 0u ? double(d_dcull) / f_rb : 0.0,
             gb.lset.resolved, gb.lset.fb_exact, gb.lset.fb_k0, gb.lset.miss, gb.lset.unique_cnt,
             static_cast<unsigned long long>(
                 d64(gb.skip.placeholder_resynced, ga.skip.placeholder_resynced)),

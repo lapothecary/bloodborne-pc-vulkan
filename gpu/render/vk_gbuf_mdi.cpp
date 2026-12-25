@@ -140,8 +140,8 @@ bool VkGbufMdiPass::EnsurePipelines() {
     const vk::Device dev = instance.GetDevice();
 
     // 1. Compute culling pipeline (`gbuf_cull.comp`): Set 0 push descriptors
-    //    (10 SSBOs [0..9] + 1 sampled Forward-Z Max-Z Hi-Z texture [10] + 24 B push constants).
-    std::array<vk::DescriptorSetLayoutBinding, 11> cull_bindings{};
+    //    (10 SSBOs [0..9] + 1 sampled Hi-Z texture [10] + EntityLod SSBO [11] + 24 B push constants).
+    std::array<vk::DescriptorSetLayoutBinding, 12> cull_bindings{};
     for (u32 i = 0; i < 10u; ++i) {
         cull_bindings[i] = {
             .binding = i,
@@ -153,6 +153,12 @@ bool VkGbufMdiPass::EnsurePipelines() {
     cull_bindings[10] = {
         .binding = 10u,
         .descriptorType = vk::DescriptorType::eSampledImage,
+        .descriptorCount = 1u,
+        .stageFlags = vk::ShaderStageFlagBits::eCompute,
+    };
+    cull_bindings[11] = {
+        .binding = 11u,
+        .descriptorType = vk::DescriptorType::eStorageBuffer,
         .descriptorCount = 1u,
         .stageFlags = vk::ShaderStageFlagBits::eCompute,
     };
@@ -1135,7 +1141,16 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         hiz_active && prev_hiz_valid_ && hiz_pyramid_in_read_layout_ &&
         static_cast<bool>(hiz_full_view_) && ring.cull_view_p2_mapped != nullptr;
 
+    const bool gpu_lod_active =
+        GetGbufLodEnvEnabled() &&
+        settings.dbg_gbuf_mdi_gpu_lod_enable.load(std::memory_order_relaxed) &&
+        ((frame.cull.view_flags & kGbufCullFlagGpuLod) != 0u);
+    stats_.last_gpu_lod_active = gpu_lod_active;
+
     GpuGbufCullView cv = frame.cull;
+    if (!gpu_lod_active) {
+        cv.view_flags &= ~kGbufCullFlagGpuLod;
+    }
     cv.max_draws_per_bucket = ring.max_draws_per_bucket;
     // Wave 1 Step 3.3a: all 4 static G-Buffer MDI buckets `{1L, 2LAlb, 2LFull, Cutout1L}` active.
     cv.bucket_enable_mask = kGbufMdiActiveBucketMask;
@@ -1161,6 +1176,9 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
 
     if (use_prev_hiz && ring.cull_view_p2_mapped) {
         GpuGbufCullView cv_p2 = frame.cull;
+        if (!gpu_lod_active) {
+            cv_p2.view_flags &= ~kGbufCullFlagGpuLod;
+        }
         cv_p2.max_draws_per_bucket = ring.max_draws_per_bucket;
         cv_p2.bucket_enable_mask = kGbufMdiActiveBucketMask;
         std::memcpy(cv_p2.hiz_vp_row0, frame.vp_row0, 16u);
@@ -1212,7 +1230,8 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
     const vk::Buffer inst_buf = registry.InstanceBuffer();
     const vk::Buffer dg_buf = registry.DrawGroupBuffer();
     const vk::Buffer entity_cold_buf = registry.EntityGbufColdBuffer();
-    if (!mesh_hot_buf || !mesh_cold_buf || !inst_buf || !dg_buf) {
+    const vk::Buffer entity_lod_buf = registry.EntityLodBuffer();
+    if (!mesh_hot_buf || !mesh_cold_buf || !inst_buf || !dg_buf || !entity_lod_buf) {
         return false;
     }
 
@@ -1399,7 +1418,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             .pMemoryBarriers = &fill_to_comp,
         });
 
-        const std::array<vk::DescriptorBufferInfo, 10> buf_infos{{
+        const std::array<vk::DescriptorBufferInfo, 11> buf_infos{{
             {mesh_hot_buf, 0u, VK_WHOLE_SIZE},
             {mesh_cold_buf, 0u, VK_WHOLE_SIZE},
             {inst_buf, 0u, VK_WHOLE_SIZE},
@@ -1410,10 +1429,11 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             {ring.visible_inst_buf, 0u, VK_WHOLE_SIZE},
             {ring.draw_count_buf, 0u, VK_WHOLE_SIZE},
             {ring.phase2_candidates_buf, 0u, VK_WHOLE_SIZE},
+            {entity_lod_buf, 0u, VK_WHOLE_SIZE},
         }};
         const vk::DescriptorImageInfo hiz_info{
             VK_NULL_HANDLE, p1_hiz_view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        std::array<vk::WriteDescriptorSet, 11> writes{};
+        std::array<vk::WriteDescriptorSet, 12> writes{};
         for (u32 i = 0; i < 10u; ++i) {
             writes[i] = {
                 .dstBinding = i,
@@ -1427,6 +1447,12 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             .descriptorCount = 1u,
             .descriptorType = vk::DescriptorType::eSampledImage,
             .pImageInfo = &hiz_info,
+        };
+        writes[11] = {
+            .dstBinding = 11u,
+            .descriptorCount = 1u,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .pBufferInfo = &buf_infos[10],
         };
 
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, cull_pipe);
@@ -1660,7 +1686,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                         .pMemoryBarriers = pre_p2_barriers.data(),
                     });
 
-                    const std::array<vk::DescriptorBufferInfo, 10> p2_bufs{{
+                    const std::array<vk::DescriptorBufferInfo, 11> p2_bufs{{
                         {mesh_hot_buf, 0u, VK_WHOLE_SIZE},
                         {mesh_cold_buf, 0u, VK_WHOLE_SIZE},
                         {inst_buf, 0u, VK_WHOLE_SIZE},
@@ -1671,10 +1697,11 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                         {ring.visible_inst_buf, 0u, VK_WHOLE_SIZE},
                         {ring.draw_count_buf, 0u, VK_WHOLE_SIZE},
                         {ring.phase2_candidates_buf, 0u, VK_WHOLE_SIZE},
+                        {entity_lod_buf, 0u, VK_WHOLE_SIZE},
                     }};
                     const vk::DescriptorImageInfo p2_hiz_info{
                         VK_NULL_HANDLE, p2_hiz_view, vk::ImageLayout::eShaderReadOnlyOptimal};
-                    std::array<vk::WriteDescriptorSet, 11> p2_writes{};
+                    std::array<vk::WriteDescriptorSet, 12> p2_writes{};
                     for (u32 i = 0; i < 10u; ++i) {
                         p2_writes[i] = {
                             .dstBinding = i,
@@ -1688,6 +1715,12 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                         .descriptorCount = 1u,
                         .descriptorType = vk::DescriptorType::eSampledImage,
                         .pImageInfo = &p2_hiz_info,
+                    };
+                    p2_writes[11] = {
+                        .dstBinding = 11u,
+                        .descriptorCount = 1u,
+                        .descriptorType = vk::DescriptorType::eStorageBuffer,
+                        .pBufferInfo = &p2_bufs[10],
                     };
 
                     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, cull_pipe);
@@ -2047,6 +2080,7 @@ void VkGbufMdiPass::LogSummary(const char* reason) {
         "culled/f=%.1fd (%.1fkIdx) rendered_draws/f=%.1f skip_cpu1/f=%.1f skip_rt/f=%.1f "
         "(skip_tot=%.1f) [1L=%.1f(near=%.1f/%.0fkIdx) 2LAlb=%.1f 2LFull=%.1f Cutout=%.1f | "
         "u16=%.1f u32=%.1f] | hiz(on=%u %ux%u p1=%.1fd p2=%.1fd occ=%.1fd/%.1f%% saved=%.1fkIdx) | "
+        "lod(on=%u 0=%.1f 1=%.1f 2=%.1f dist_cull=%.1f) | "
         "lset(res=%u ex=%u k0=%u miss=%u ucnt=%u) | "
         "rt_diag(hit=%llu miss=%llu pois=%llu nrdy=%llu stl=%llu pm=%llu "
         "msk=%llu ptr=%llu) | ph_ents=%llu(tot=%llu resync=%llu dup_evicted=%llu) | max_bkt=%u ovf=%llu ring_waits=%llu\n",
@@ -2070,7 +2104,10 @@ void VkGbufMdiPass::LogSummary(const char* reason) {
         static_cast<double>(bcut_draws) / f, static_cast<double>(u16_draws) / f,
         static_cast<double>(u32_draws) / f, stats_.last_hiz_active ? 1u : 0u,
         stats_.last_hiz_mip0_w, stats_.last_hiz_mip0_h, hiz_p1_f, hiz_p2_f, hiz_occ_f, hiz_occ_pct,
-        hiz_saved_kidx, last_lset_audit_.resolved, last_lset_audit_.fb_exact,
+        hiz_saved_kidx, stats_.last_gpu_lod_active ? 1u : 0u,
+        static_cast<double>(rb.lod_draws_sum[0]) / f, static_cast<double>(rb.lod_draws_sum[1]) / f,
+        static_cast<double>(rb.lod_draws_sum[2]) / f,
+        static_cast<double>(rb.dist_culled_draws_sum) / f, last_lset_audit_.resolved, last_lset_audit_.fb_exact,
         last_lset_audit_.fb_k0, last_lset_audit_.miss, last_lset_audit_.unique_cnt,
         static_cast<unsigned long long>(skip_stats.rt_diag[0]),
         static_cast<unsigned long long>(skip_stats.rt_diag[1]),

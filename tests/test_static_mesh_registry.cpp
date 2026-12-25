@@ -15,8 +15,8 @@ void TestStructLayouts() {
     static_assert(sizeof(Vulkan::GpuStaticMeshCold) == 64u);
     static_assert(sizeof(Vulkan::GpuStaticInstance) == 128u);
     static_assert(sizeof(Vulkan::GpuDrawGroupEntry) == 32u);
-    static_assert(sizeof(Vulkan::GpuShadowCullView) == 176u);
-    static_assert(sizeof(Vulkan::ShadowMdiViewSubmit) == 272u);
+    static_assert(sizeof(Vulkan::GpuShadowCullView) == 208u);
+    static_assert(sizeof(Vulkan::ShadowMdiViewSubmit) == 304u);
     static_assert(sizeof(Vulkan::GpuIndirectDrawCmd) == 20u);
 
     assert(Vulkan::ComputeShadowMdiBucket(false, false) == 0u);
