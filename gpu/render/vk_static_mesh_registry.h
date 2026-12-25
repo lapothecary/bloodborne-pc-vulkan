@@ -127,6 +127,7 @@ struct GbufLiveMatIdAudit {
     u32 fb_exact{0};
     u32 fb_k0{0};
     u32 miss{0};
+    u32 unique_cnt{0};
 };
 
 struct EntityGbufColdAuditSample {
@@ -166,6 +167,10 @@ struct GbufMdiBisectInfo {
     u32 mat_id{0};
     u32 live_mat_id_u8{0xFFu};
     u32 static_mat_id_u8{0u};
+    u8 lset_src{3u}; // 0=dir, 1=ex, 2=k0, 3=miss
+    bool is_pure_gbuf{false};
+    bool in_rt_gbuf_tbl{false};
+    u32 lset_ucnt{0u};
     u16 dol1_slot{0xFFFFu};
     u16 dol2_slot{0xFFFFu};
     GbufMdiBisectTexInfo dol1_tex{};
@@ -285,18 +290,20 @@ public:
     [[nodiscard]] static bool SubmitGbufFrameGlobal(const GbufMdiFrameSubmit& frame) noexcept;
 
     /// Stores per-frame compacted `LightEnvTable` indices (`0..223`, `0xFF` = static fallback)
-    /// keyed strictly by `frame_id` inside `gbuf_frame_ring` (0 cross-frame race with CPU 3).
-    /// `stats6` = `{active, resolved, sample_id, fb_exact, fb_k0, miss}`.
-    static void SetGbufLiveMatIdsGlobal(u32 frame_id, const u8* ids, u32 count,
-                                        const u32* stats6) noexcept;
+    /// and 2-bit source tags (`0=dir, 1=ex, 2=k0, 3=miss`) keyed strictly by `frame_id` inside
+    /// `gbuf_frame_ring` (0 cross-frame race with CPU 3).
+    /// `stats7` = `{active, resolved, sample_id, fb_exact, fb_k0, miss, unique_cnt}`.
+    static void SetGbufLiveMatIdsGlobal(u32 frame_id, const u8* ids, const u8* srcs, u32 count,
+                                        const u32* stats7) noexcept;
 
     /// Fetches the queued main-scene G-Buffer frame matching `frame_id` on CPU 3, together with
-    /// its frame-matched `LightEnvTable` live `mat_id` bytes and audit telemetry.
+    /// its frame-matched `LightEnvTable` live `mat_id` / source bytes and audit telemetry.
     [[nodiscard]] bool TryFetchGbufFrame(u32 frame_id, GbufMdiFrameSubmit& out_frame,
                                          u8* out_live_mat_ids = nullptr,
                                          u32 max_live_mat_ids = 0u,
                                          u32* out_live_mat_count = nullptr,
-                                         GbufLiveMatIdAudit* out_lset_audit = nullptr) const noexcept;
+                                         GbufLiveMatIdAudit* out_lset_audit = nullptr,
+                                         u8* out_live_mat_srcs = nullptr) const noexcept;
 
     /// Acquires a free 4-slot G-Buffer cull ring slot, snapshots `EntityLiveState` + per-frame
     /// `live_mat_ids`, and returns buffer handles for single-view `gbuf_cull.comp` + readback.
@@ -322,6 +329,7 @@ public:
                                       std::vector<u32>& out_visible_inst_ids) const;
     [[nodiscard]] GbufMdiBisectInfo BuildGbufMdiBisectInfo(
         u32 selected_ordinal, u32 inst_id, u32 total_visible, const u32* entity_states,
+        const u8* live_mat_srcs, u32 live_mat_count, u32 lset_ucnt,
         const BindlessRegistry& bindless) const noexcept;
     static void PublishGbufMdiBisectInfoGlobal(const GbufMdiBisectInfo& info) noexcept;
     [[nodiscard]] static GbufMdiBisectInfo SnapshotGbufMdiBisectInfoGlobal() noexcept;

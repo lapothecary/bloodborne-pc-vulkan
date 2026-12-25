@@ -328,13 +328,16 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     fsub.flags = ((gbufMode == 2u) ? 1u : 0u) | (activeRender ? 2u : 0u);
 
     // Resolve per-frame compacted `LightEnvTable` indices (`0..223`, `0xFF` = static fallback)
-    // right after `0x2219540` (`LightEnvTable::CompactAndAssignIndices`) and forward them into
-    // CPU 3's per-frame ring slot before submitting `fsub`. Static BSS scratch -> 0 PT_TLS / 0 stack.
+    // and 2-bit source tags (`0=dir, 1=ex, 2=k0, 3=miss`) right after `0x2219540`
+    // (`LightEnvTable::CompactAndAssignIndices`) and forward them into CPU 3's per-frame ring
+    // slot before submitting `fsub`. Static BSS scratch -> 0 PT_TLS / 0 stack.
     static uint8_t s_gbuf_live_mat_ids[16384u] = {};
-    uint32_t lsetStats6[6] = {0u, 0u, 0xFFu, 0u, 0u, 0u};
-    const uint32_t lsetCount =
-        bb_gx_resolve_gbuf_live_mat_ids(frameId, s_gbuf_live_mat_ids, 16384u, lsetStats6);
-    gx_direct_vk::StaticMeshSetGbufLiveMatIds(frameId, s_gbuf_live_mat_ids, lsetCount, lsetStats6);
+    static uint8_t s_gbuf_live_mat_srcs[16384u] = {};
+    uint32_t lsetStats7[7] = {0u, 0u, 0xFFu, 0u, 0u, 0u, 0u};
+    const uint32_t lsetCount = bb_gx_resolve_gbuf_live_mat_ids(
+        frameId, s_gbuf_live_mat_ids, s_gbuf_live_mat_srcs, 16384u, lsetStats7);
+    gx_direct_vk::StaticMeshSetGbufLiveMatIds(frameId, s_gbuf_live_mat_ids, s_gbuf_live_mat_srcs,
+                                              lsetCount, lsetStats7);
 
     if (!gx_direct_vk::GbufMdiSubmitFrame(&fsub)) {
         __atomic_store_n(&gx_csm::g_rt_gbuf_mdi_skip_armed, 0u, __ATOMIC_RELEASE);

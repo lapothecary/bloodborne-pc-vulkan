@@ -5204,12 +5204,20 @@ void DrawSettingsTabBody(bool& keep_open) {
                     s.dbg_gbuf_mdi_bisect_max.store(mmax, std::memory_order_relaxed);
                 }
                 if (mmin >= 1 && mmin == mmax && binfo.valid) {
+                    static constexpr const char* kLsetSrcNames[4] = {"dir", "ex", "k0", "miss"};
+                    const char* src_str = kLsetSrcNames[binfo.lset_src & 3u];
+                    const char* skip_str =
+                        (binfo.is_pure_gbuf && binfo.in_rt_gbuf_tbl)
+                            ? "pure+rt"
+                            : (binfo.is_pure_gbuf ? "pure"
+                                                  : (binfo.in_rt_gbuf_tbl ? "rt" : "none"));
                     ImGui::Text("MDI #%u/%u: inst=%u eslot=%u mesh=%u bkt=%u idx=%u mat=%u "
-                                "lset=%u(st=%u) dol=(%u,%u)",
+                                "lset=%u(st=%u src=%s ucnt=%u) skip=%s dol=(%u,%u)",
                                 binfo.selected_ordinal, binfo.total_visible, binfo.inst_id,
                                 binfo.entity_slot, binfo.mesh_id, binfo.pso_bucket,
                                 binfo.index_count, binfo.mat_id, binfo.live_mat_id_u8,
-                                binfo.static_mat_id_u8, static_cast<unsigned>(binfo.dol1_slot),
+                                binfo.static_mat_id_u8, src_str, binfo.lset_ucnt, skip_str,
+                                static_cast<unsigned>(binfo.dol1_slot),
                                 static_cast<unsigned>(binfo.dol2_slot));
                     static constexpr const char* kTexNames[6] = {
                         "Diff0", "Norm0", "Spec0", "Shin0", "Diff1", "Mask",
@@ -5240,31 +5248,37 @@ void DrawSettingsTabBody(bool& keep_open) {
                                         static_cast<unsigned>(binfo.dol2_tex.is_srgb),
                                         static_cast<unsigned>(binfo.dol2_tex.is_gpu_rt),
                                         static_cast<unsigned>(binfo.dol2_tex.live));
-                    if (ImGui::Button(BbSettings::MenuText("Log to stderr##gbuf_mdi",
-                                                           "Записать в stderr##gbuf_mdi"))) {
-                        std::fprintf(
-                            stderr,
+                    auto format_mdi_bisect_report = [&]() {
+                        std::string out;
+                        out.reserve(1024u);
+                        char line[320];
+                        std::snprintf(
+                            line, sizeof(line),
                             "[GbufMdiBisect] #%u/%u inst=%u eslot=%u mesh=%u bkt=%u idx=%u mat=%u "
-                            "lset=%u(st=%u) dol=(%u,%u)\n",
+                            "lset=%u(st=%u src=%s ucnt=%u) skip=%s(pure=%u rt_tbl=%u) dol=(%u,%u)\n",
                             binfo.selected_ordinal, binfo.total_visible, binfo.inst_id,
                             binfo.entity_slot, binfo.mesh_id, binfo.pso_bucket, binfo.index_count,
-                            binfo.mat_id, binfo.live_mat_id_u8, binfo.static_mat_id_u8,
+                            binfo.mat_id, binfo.live_mat_id_u8, binfo.static_mat_id_u8, src_str,
+                            binfo.lset_ucnt, skip_str, binfo.is_pure_gbuf ? 1u : 0u,
+                            binfo.in_rt_gbuf_tbl ? 1u : 0u,
                             static_cast<unsigned>(binfo.dol1_slot),
                             static_cast<unsigned>(binfo.dol2_slot));
+                        out += line;
                         for (int ti = 0; ti < tex_count; ++ti) {
                             const auto& t = binfo.mat_tex[ti];
-                            std::fprintf(
-                                stderr,
+                            std::snprintf(
+                                line, sizeof(line),
                                 "  [GbufMdiBisect] %-5s slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u\n",
                                 kTexNames[ti], static_cast<unsigned>(t.slot),
                                 static_cast<unsigned long long>(t.guest_va), t.width, t.height,
                                 t.vk_format, static_cast<unsigned>(t.is_srgb),
                                 static_cast<unsigned>(t.is_gpu_rt), static_cast<unsigned>(t.live));
+                            out += line;
                         }
-                        std::fprintf(
-                            stderr,
+                        std::snprintf(
+                            line, sizeof(line),
                             "  [GbufMdiBisect] DOL1  slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u\n"
-                            "  [GbufMdiBisect] DOL2  slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u\n",
+                            "  [GbufMdiBisect] DOL2  slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
                             static_cast<unsigned>(binfo.dol1_tex.slot),
                             static_cast<unsigned long long>(binfo.dol1_tex.guest_va),
                             binfo.dol1_tex.width, binfo.dol1_tex.height, binfo.dol1_tex.vk_format,
@@ -5277,7 +5291,27 @@ void DrawSettingsTabBody(bool& keep_open) {
                             static_cast<unsigned>(binfo.dol2_tex.is_srgb),
                             static_cast<unsigned>(binfo.dol2_tex.is_gpu_rt),
                             static_cast<unsigned>(binfo.dol2_tex.live));
+                        out += line;
+                        return out;
+                    };
+                    if (ImGui::Button(BbSettings::MenuText("Log to stderr##gbuf_mdi",
+                                                           "Записать в stderr##gbuf_mdi"))) {
+                        const std::string report = format_mdi_bisect_report();
+                        std::fprintf(stderr, "%s\n", report.c_str());
                         std::fflush(stderr);
+                    }
+                    ImGui::SameLine();
+                    static double gbuf_mdi_copied_until = 0.0;
+                    if (ImGui::Button(BbSettings::MenuText("Copy##gbuf_mdi",
+                                                           "Копировать##gbuf_mdi"))) {
+                        const std::string report = format_mdi_bisect_report();
+                        ImGui::SetClipboardText(report.c_str());
+                        gbuf_mdi_copied_until = ImGui::GetTime() + 1.5;
+                    }
+                    if (ImGui::GetTime() < gbuf_mdi_copied_until) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                           BbSettings::MenuText("Copied!", "Скопировано!"));
                     }
                 }
             }

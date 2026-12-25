@@ -360,6 +360,8 @@ inline constexpr uint32_t kEntityGbufFlagHasDol1 = 1u << 0;
 inline constexpr uint32_t kEntityGbufFlagHasDol2 = 1u << 1;
 inline constexpr uint32_t kEntityGbufFlagHasLmTint = 1u << 2;
 inline constexpr uint32_t kEntityGbufFlagValid = 1u << 3;
+inline constexpr uint32_t kEntityGbufFlagPureStep32 = 1u << 4;
+inline constexpr uint32_t kEntityGbufFlagInRtGbufTable = 1u << 5;
 
 struct alignas(16) GpuStaticEntityGbufCold {
     float lm_uv_scale_off[4]{1.0f, 1.0f, 0.0f, 0.0f}; // +0x00 (16 B): vs_9da6aacb ssbo_8[d7+12..15]

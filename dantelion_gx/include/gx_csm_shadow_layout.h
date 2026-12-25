@@ -426,6 +426,220 @@ constexpr size_t kLightMgrLightEnvUniqueCntOff  = 0x5928u; // lightMgr+0x5898+0x
 constexpr size_t kLightMgrUseEnvTableFlagOffset = 0x5940u; // u8 != 0 -> LightEnvTable else EnvProbeMap
 constexpr size_t kLightMgrDefaultTintCbWrapOff  = 0x5a38u; // void* wrap -> [+0x00] = CGBuffer* (PS CB0 tint)
 constexpr uint64_t kVmaFnLightEnvTableFindOrInsert = 0x022193d0ULL; // uint64_t (void* tbl, const void* p108, p110, p120, p128, float f118, f130)
+constexpr uint64_t kVmaGlobalLightEnvUniqueCount   = 0x056c3d44ULL; // uint32_t mirror written at end of 0x2219540
+constexpr uint32_t kLightEnvEntryStride            = 0x30u;         // 48 B per worker/unique entry
+constexpr uint32_t kLightEnvMaxUnique              = 224u;          // 0xe0 hard hardware/CB cap
+
+constexpr uint8_t kEntityGbufFlagPureStep32    = 1u << 4; // Entity is 100% covered by Step 3.2 {1L,2LAlb} (CPU 1 early-skip)
+constexpr uint8_t kEntityGbufFlagInRtGbufTable = 1u << 5; // Entity is registered in Render-Thread g_rt_gbuf_skip_table
+
+constexpr uint8_t kLsetSrcDirect = 0u; // Direct per-frame hit from workerTbl[wid][hi]+0x04
+constexpr uint8_t kLsetSrcExact  = 1u; // Exact 6-tuple fallback match in uniqueArr[]
+constexpr uint8_t kLsetSrcScored = 2u; // Deterministic scored partial fallback (k0..k3, closest f0/f1)
+constexpr uint8_t kLsetSrcMiss   = 3u; // No key match in uniqueArr[] (clamped to 0 when uniqueCnt > 0)
+
+inline bool LightEnvEntryKeysEqual(const uint8_t* a, const uint8_t* b) noexcept {
+    uint64_t ak0 = 0ULL, ak1 = 0ULL, ak2 = 0ULL, ak3 = 0ULL;
+    uint64_t bk0 = 0ULL, bk1 = 0ULL, bk2 = 0ULL, bk3 = 0ULL;
+    float af0 = 0.0f, af1 = 0.0f, bf0 = 0.0f, bf1 = 0.0f;
+    std::memcpy(&ak0, a + 0x08u, 8u);
+    std::memcpy(&bk0, b + 0x08u, 8u);
+    if (ak0 != bk0) {
+        return false;
+    }
+    std::memcpy(&ak1, a + 0x10u, 8u);
+    std::memcpy(&bk1, b + 0x10u, 8u);
+    if (ak1 != bk1) {
+        return false;
+    }
+    std::memcpy(&af0, a + 0x28u, 4u);
+    std::memcpy(&bf0, b + 0x28u, 4u);
+    if (!(af0 == bf0)) { // Matches PS4 vucomiss (jne/jp: NaN != NaN)
+        return false;
+    }
+    std::memcpy(&ak2, a + 0x18u, 8u);
+    std::memcpy(&bk2, b + 0x18u, 8u);
+    if (ak2 != bk2) {
+        return false;
+    }
+    std::memcpy(&ak3, a + 0x20u, 8u);
+    std::memcpy(&bk3, b + 0x20u, 8u);
+    if (ak3 != bk3) {
+        return false;
+    }
+    std::memcpy(&af1, a + 0x2cu, 4u);
+    std::memcpy(&bf1, b + 0x2cu, 4u);
+    return (af1 == bf1);
+}
+
+// Pure C++20 implementation of `0x02219540` (`LightEnvTable::CompactAndAssignIndices`, 910 B).
+// Fixes FromSoftware's inverted jump bug in Loop 1 (0x22195e6..0x22196a3, where any mismatch
+// against uniqueArr[0] immediately inserted duplicates until hitting the 224 cap) AND fixes
+// Loop 2 (0x2219730..0x22198a0) so overflow/unmatched entries write 0u instead of retaining
+// stale prior-frame mat_id garbage in workerTbl[w][i]+0x04.
+inline uint32_t CompactLightEnvTablePure(uint8_t* const workerTbls[8],
+                                         const uint32_t workerCounts[8],
+                                         uint8_t* uniqueArr,
+                                         uint32_t maxUnique = kLightEnvMaxUnique) noexcept {
+    uint32_t uniqueCnt = 0u;
+    if (uniqueArr != nullptr && maxUnique > 0u) {
+        for (uint32_t w = 0u; w < 8u && uniqueCnt < maxUnique; ++w) {
+            uint8_t* const tbl = workerTbls[w];
+            const uint32_t cnt = workerCounts[w];
+            if (tbl == nullptr || cnt == 0u) {
+                continue;
+            }
+            for (uint32_t i = 0u; i < cnt && uniqueCnt < maxUnique; ++i) {
+                const uint8_t* const src = tbl + static_cast<size_t>(i) * kLightEnvEntryStride;
+                bool exists = false;
+                for (uint32_t u = 0u; u < uniqueCnt; ++u) {
+                    if (LightEnvEntryKeysEqual(
+                            uniqueArr + static_cast<size_t>(u) * kLightEnvEntryStride, src)) {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) {
+                    std::memcpy(uniqueArr + static_cast<size_t>(uniqueCnt) * kLightEnvEntryStride,
+                                src, kLightEnvEntryStride);
+                    ++uniqueCnt;
+                }
+            }
+        }
+    }
+
+    for (uint32_t w = 0u; w < 8u; ++w) {
+        uint8_t* const tbl = workerTbls[w];
+        const uint32_t cnt = workerCounts[w];
+        if (tbl == nullptr || cnt == 0u) {
+            continue;
+        }
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            uint8_t* const entry = tbl + static_cast<size_t>(i) * kLightEnvEntryStride;
+            uint32_t assigned = 0u;
+            if (uniqueArr != nullptr) {
+                for (uint32_t u = 0u; u < uniqueCnt; ++u) {
+                    if (LightEnvEntryKeysEqual(
+                            uniqueArr + static_cast<size_t>(u) * kLightEnvEntryStride, entry)) {
+                        assigned = u;
+                        break;
+                    }
+                }
+            }
+            std::memcpy(entry + 0x04u, &assigned, 4u);
+        }
+    }
+    return uniqueCnt;
+}
+
+struct LightEnvFallbackMatch {
+    uint8_t mat_id;
+    uint8_t src; // kLsetSrcExact (1), kLsetSrcScored (2), or kLsetSrcMiss (3)
+};
+
+// Deterministic, permutation-invariant fallback lookup over `uniqueArr[0..uniqueCnt)` for live
+// G-Buffer MDI entities not visited by CPU 1 on the current frame (e.g., occluded on CPU 1 prior
+// to Module 4 Hi-Z). Tier priority:
+//   4: exact 6-tuple `(k0, k1, k2, k3, f0, f1)`         -> src = kLsetSrcExact
+//   3: `(k0, k1, k2, k3)` minimizing `|ef0-f0|+|ef1-f1|` -> src = kLsetSrcScored
+//   2: `(k0, k1)` minimizing `|ef0-f0|+|ef1-f1|`         -> src = kLsetSrcScored
+//   1: `(k0)` minimizing `|ef0-f0|+|ef1-f1|`             -> src = kLsetSrcScored
+// Ties are broken strictly on canonical entry content `(ek1, ek2, ek3, ef0_bits, ef1_bits)` so
+// reordering `uniqueArr` across worker threads never flickers the selected lighting zone.
+// On miss while `uniqueCnt > 0`, returns safe in-bounds `0u` (NEVER `0xFF -> EnvProbeMap st`).
+inline LightEnvFallbackMatch ResolveLightEnvFallbackEntry(
+    const uint8_t* uniqueArr, uint32_t uniqueCnt,
+    uint64_t k0, uint64_t k1, uint64_t k2, uint64_t k3,
+    float f0, float f1) noexcept {
+    if (uniqueArr == nullptr || uniqueCnt == 0u) {
+        return LightEnvFallbackMatch{0xFFu, kLsetSrcMiss};
+    }
+    const uint32_t limit = (uniqueCnt <= kLightEnvMaxUnique) ? uniqueCnt : kLightEnvMaxUnique;
+
+    uint32_t bestTier = 0u;
+    uint32_t bestIdx = 0u;
+    float bestDist = 3.402823466e+38f;
+    uint64_t bestK1 = ~0ULL;
+    uint64_t bestK2 = ~0ULL;
+    uint64_t bestK3 = ~0ULL;
+    uint32_t bestF0Bits = ~0u;
+    uint32_t bestF1Bits = ~0u;
+
+    for (uint32_t u = 0u; u < limit; ++u) {
+        const uint8_t* const e = uniqueArr + static_cast<size_t>(u) * kLightEnvEntryStride;
+        uint64_t ek0 = 0ULL, ek1 = 0ULL, ek2 = 0ULL, ek3 = 0ULL;
+        float ef0 = 0.0f, ef1 = 0.0f;
+        std::memcpy(&ek0, e + 0x08u, 8u);
+        if (ek0 != k0) {
+            continue;
+        }
+        std::memcpy(&ek1, e + 0x10u, 8u);
+        std::memcpy(&ek2, e + 0x18u, 8u);
+        std::memcpy(&ek3, e + 0x20u, 8u);
+        std::memcpy(&ef0, e + 0x28u, 4u);
+        std::memcpy(&ef1, e + 0x2cu, 4u);
+
+        uint32_t tier = 1u;
+        if (ek1 == k1) {
+            tier = 2u;
+            if (ek2 == k2 && ek3 == k3) {
+                tier = (ef0 == f0 && ef1 == f1) ? 4u : 3u;
+            }
+        }
+        if (tier == 4u) {
+            return LightEnvFallbackMatch{static_cast<uint8_t>(u & 0xFFu), kLsetSrcExact};
+        }
+        if (tier < bestTier) {
+            continue;
+        }
+        float d0 = ef0 - f0;
+        if (d0 < 0.0f) {
+            d0 = -d0;
+        }
+        float d1 = ef1 - f1;
+        if (d1 < 0.0f) {
+            d1 = -d1;
+        }
+        const float dist = (d0 == d0 && d1 == d1) ? (d0 + d1) : 3.402823466e+38f;
+        uint32_t ef0Bits = 0u, ef1Bits = 0u;
+        std::memcpy(&ef0Bits, &ef0, 4u);
+        std::memcpy(&ef1Bits, &ef1, 4u);
+
+        bool better = false;
+        if (tier > bestTier) {
+            better = true;
+        } else if (dist < bestDist) {
+            better = true;
+        } else if (dist == bestDist) {
+            if (ek1 != bestK1) {
+                better = (ek1 < bestK1);
+            } else if (ek2 != bestK2) {
+                better = (ek2 < bestK2);
+            } else if (ek3 != bestK3) {
+                better = (ek3 < bestK3);
+            } else if (ef0Bits != bestF0Bits) {
+                better = (ef0Bits < bestF0Bits);
+            } else if (ef1Bits != bestF1Bits) {
+                better = (ef1Bits < bestF1Bits);
+            }
+        }
+        if (better) {
+            bestTier = tier;
+            bestIdx = u;
+            bestDist = dist;
+            bestK1 = ek1;
+            bestK2 = ek2;
+            bestK3 = ek3;
+            bestF0Bits = ef0Bits;
+            bestF1Bits = ef1Bits;
+        }
+    }
+
+    if (bestTier > 0u) {
+        return LightEnvFallbackMatch{static_cast<uint8_t>(bestIdx & 0xFFu), kLsetSrcScored};
+    }
+    return LightEnvFallbackMatch{0u, kLsetSrcMiss};
+}
 
 constexpr size_t kModelInsLightEnvObjOffset     = 0x60u;   // d30 (ModelIns + 0x60, 0x1d6f9d0:5161)
 constexpr size_t kMapClusterBLightEnvObjOffset  = 0x230u;  // d30 (MapClusterB + 0x230, 0x1d247dc)
@@ -1211,10 +1425,10 @@ __attribute__((visibility("hidden"))) uint32_t bb_gx_fill_active_draw_group(uint
 // captures live Camera CB (+0x15d0), true PS CB9 (g_last_gparam_cb9), default tint CB, frustum planes,
 // and emits Op::GbufMdiDraw (deferred on CPU 3 until the first 6-MRT G-Buffer draw of pass 0x3e).
 __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(void* pRenderCtx, uint64_t visMask64, uint64_t packedFrameFlags) noexcept;
-// Resolves per-frame compacted `LightEnvTable` indices (`0..223`, `0xFF` = static fallback) for all
-// live static entities (direct hit on Main Scene + compacted `uniqueArr` exact/k0 fallback for
-// entities occluded/unvisited by CPU 1 this frame). `outStats6` = `{active, resolved, sample_id,
-// fb_exact, fb_k0, miss}`.
+// Resolves per-frame compacted `LightEnvTable` indices (`0..223`, `0xFF` = static fallback when
+// `uniqueCnt == 0`) + 2-bit source tags (`0=dir, 1=ex, 2=k0, 3=miss`) for all live static G-Buffer
+// MDI entities. `outStats7` = `{active, resolved, sample_id, fb_exact, fb_k0, miss, unique_cnt}`.
 __attribute__((visibility("hidden"))) uint32_t bb_gx_resolve_gbuf_live_mat_ids(
-    uint32_t frameId, uint8_t* outIds, uint32_t maxIds, uint32_t outStats6[6]) noexcept;
+    uint32_t frameId, uint8_t* outIds, uint8_t* outSrcs, uint32_t maxIds,
+    uint32_t outStats7[7]) noexcept;
 }

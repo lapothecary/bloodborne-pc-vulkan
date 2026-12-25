@@ -61,7 +61,8 @@ struct GlobalRegistryBridge {
         u32 live_mat_frame_id{0};
         u32 live_mat_count{0};
         GbufLiveMatIdAudit lset_audit{};
-        std::unique_ptr<u8[]> live_mat_ids; // Lazy-allocated 16 KiB/slot (0 B when GbufMdi Off)
+        std::unique_ptr<u8[]> live_mat_ids;  // Lazy-allocated 16 KiB/slot (0 B when GbufMdi Off)
+        std::unique_ptr<u8[]> live_mat_srcs; // Lazy-allocated 16 KiB/slot (0 B when GbufMdi Off)
     };
     std::mutex gbuf_frame_mutex;
     std::array<GbufFrameRingEntry, kGbufFrameRingSlots> gbuf_frame_ring{};
@@ -578,8 +579,8 @@ bool StaticMeshRegistry::SubmitGbufFrameGlobal(const GbufMdiFrameSubmit& frame) 
     return true;
 }
 
-void StaticMeshRegistry::SetGbufLiveMatIdsGlobal(u32 frame_id, const u8* ids, u32 count,
-                                                 const u32* stats6) noexcept {
+void StaticMeshRegistry::SetGbufLiveMatIdsGlobal(u32 frame_id, const u8* ids, const u8* srcs,
+                                                 u32 count, const u32* stats7) noexcept {
     if (frame_id == 0u) {
         return;
     }
@@ -592,19 +593,28 @@ void StaticMeshRegistry::SetGbufLiveMatIdsGlobal(u32 frame_id, const u8* ids, u3
     auto& slot = b.gbuf_frame_ring[frame_id & (GlobalRegistryBridge::kGbufFrameRingSlots - 1u)];
     slot.live_mat_frame_id = frame_id;
     slot.lset_audit = {};
-    if (stats6) {
-        slot.lset_audit.active = stats6[0];
-        slot.lset_audit.resolved = stats6[1];
-        slot.lset_audit.sample_id = stats6[2];
-        slot.lset_audit.fb_exact = stats6[3];
-        slot.lset_audit.fb_k0 = stats6[4];
-        slot.lset_audit.miss = stats6[5];
+    if (stats7) {
+        slot.lset_audit.active = stats7[0];
+        slot.lset_audit.resolved = stats7[1];
+        slot.lset_audit.sample_id = stats7[2];
+        slot.lset_audit.fb_exact = stats7[3];
+        slot.lset_audit.fb_k0 = stats7[4];
+        slot.lset_audit.miss = stats7[5];
+        slot.lset_audit.unique_cnt = stats7[6];
     }
     if (ids && clamped > 0u) {
         if (!slot.live_mat_ids) {
             slot.live_mat_ids = std::make_unique<u8[]>(kMaxStaticMeshEntities);
         }
         std::memcpy(slot.live_mat_ids.get(), ids, clamped);
+        if (srcs) {
+            if (!slot.live_mat_srcs) {
+                slot.live_mat_srcs = std::make_unique<u8[]>(kMaxStaticMeshEntities);
+            }
+            std::memcpy(slot.live_mat_srcs.get(), srcs, clamped);
+        } else if (slot.live_mat_srcs) {
+            std::memset(slot.live_mat_srcs.get(), 3, clamped);
+        }
         slot.live_mat_count = clamped;
     } else {
         slot.live_mat_count = 0u;
@@ -614,7 +624,8 @@ void StaticMeshRegistry::SetGbufLiveMatIdsGlobal(u32 frame_id, const u8* ids, u3
 bool StaticMeshRegistry::TryFetchGbufFrame(u32 frame_id, GbufMdiFrameSubmit& out_frame,
                                            u8* out_live_mat_ids, u32 max_live_mat_ids,
                                            u32* out_live_mat_count,
-                                           GbufLiveMatIdAudit* out_lset_audit) const noexcept {
+                                           GbufLiveMatIdAudit* out_lset_audit,
+                                           u8* out_live_mat_srcs) const noexcept {
     if (out_live_mat_count) {
         *out_live_mat_count = 0u;
     }
@@ -640,6 +651,13 @@ bool StaticMeshRegistry::TryFetchGbufFrame(u32 frame_id, GbufMdiFrameSubmit& out
             slot.live_mat_count > 0u) {
             const u32 n = std::min<u32>(slot.live_mat_count, max_live_mat_ids);
             std::memcpy(out_live_mat_ids, slot.live_mat_ids.get(), n);
+            if (out_live_mat_srcs) {
+                if (slot.live_mat_srcs) {
+                    std::memcpy(out_live_mat_srcs, slot.live_mat_srcs.get(), n);
+                } else {
+                    std::memset(out_live_mat_srcs, 3, n);
+                }
+            }
             if (out_live_mat_count) {
                 *out_live_mat_count = n;
             }
@@ -2400,11 +2418,13 @@ void StaticMeshRegistry::SnapshotVisibleGbufInstances(
 
 GbufMdiBisectInfo StaticMeshRegistry::BuildGbufMdiBisectInfo(
     u32 selected_ordinal, u32 inst_id, u32 total_visible, const u32* entity_states,
+    const u8* live_mat_srcs, u32 live_mat_count, u32 lset_ucnt,
     const BindlessRegistry& bindless) const noexcept {
     GbufMdiBisectInfo info{};
     info.total_visible = total_visible;
     info.selected_ordinal = selected_ordinal;
     info.inst_id = inst_id;
+    info.lset_ucnt = lset_ucnt;
     if (inst_id >= cpu_instances_.size()) {
         return info;
     }
@@ -2424,9 +2444,14 @@ GbufMdiBisectInfo StaticMeshRegistry::BuildGbufMdiBisectInfo(
         const u32 packed_mid = entity_states[kMaxStaticMeshEntities + (inst.entity_slot >> 2u)];
         info.live_mat_id_u8 = (packed_mid >> ((inst.entity_slot & 3u) * 8u)) & 0xFFu;
     }
+    if (live_mat_srcs && inst.entity_slot < live_mat_count) {
+        info.lset_src = live_mat_srcs[inst.entity_slot] & 3u;
+    }
     if (inst.entity_slot < cpu_entity_gbuf_cold_.size()) {
         const auto& ecold = cpu_entity_gbuf_cold_[inst.entity_slot];
         info.static_mat_id_u8 = ecold.mat_id_u8;
+        info.is_pure_gbuf = (ecold.flags & kEntityGbufFlagPureStep32) != 0u;
+        info.in_rt_gbuf_tbl = (ecold.flags & kEntityGbufFlagInRtGbufTable) != 0u;
         info.dol1_slot = ecold.dol1_slot;
         info.dol2_slot = ecold.dol2_slot;
     }

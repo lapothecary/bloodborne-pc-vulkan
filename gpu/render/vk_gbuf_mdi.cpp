@@ -426,11 +426,15 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
     if (!scratch_live_mat_ids_) {
         scratch_live_mat_ids_ = std::make_unique<u8[]>(kMaxStaticMeshEntities);
     }
+    if (!scratch_live_mat_srcs_) {
+        scratch_live_mat_srcs_ = std::make_unique<u8[]>(kMaxStaticMeshEntities);
+    }
     GbufMdiFrameSubmit frame{};
     u32 live_mat_count = 0u;
     GbufLiveMatIdAudit lset_audit{};
     if (!registry.TryFetchGbufFrame(frame_id, frame, scratch_live_mat_ids_.get(),
-                                    kMaxStaticMeshEntities, &live_mat_count, &lset_audit)) {
+                                    kMaxStaticMeshEntities, &live_mat_count, &lset_audit,
+                                    scratch_live_mat_srcs_.get())) {
         ++stats_.frame_fetch_misses;
         MaybeLogPeriodicStats();
         return false;
@@ -559,7 +563,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             if (lo == hi) {
                 const auto info = registry.BuildGbufMdiBisectInfo(
                     lo, bisect_snapshot_insts_[lo - 1u], total_vis, ring.entity_state_mapped,
-                    bindless);
+                    scratch_live_mat_srcs_.get(), live_mat_count, lset_audit.unique_cnt, bindless);
                 StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(info);
                 bisect_published_valid_ = true;
             } else if (bisect_published_valid_) {
@@ -803,7 +807,7 @@ void VkGbufMdiPass::LogCbAuditLine(const char* tag, const GbufMdiFrameSubmit& fr
         "tgt=%ux%u(base=%ux%u proxy=%u mrt=0x%x motion=%u depth=%d stencil=%d) "
         "z_func=%u(en=%u) stencil(fsub=0x%02x live_op=0x%02x mask=0x%02x wmask=0x%02x en=%u) | "
         "gparam: spec_scale=%.3f lm=(powMin=%.3f dirBias=%.3f powExp=%.3f intScale=%.3f) "
-        "def_tint=(%.3f,%.3f,%.3f) lset_live(active=%u resolved=%u fb_exact=%u fb_k0=%u miss=%u sample_id=%u) | "
+        "def_tint=(%.3f,%.3f,%.3f) lset_live(active=%u resolved=%u fb_exact=%u fb_k0=%u miss=%u ucnt=%u sample_id=%u) | "
         "placeholder_ents=%llu(tot=%llu) resynced_ents=%llu legacy_gbuf_ovr_vs_plain=(%llu/%llu) | "
         "entity_cold(valid=%u dol1=%u/%u dol2=%u/%u pending_dol=%u tint=%u nonid_lmuv=%u "
         "mat_id_nz=%u) sample{lmuv=(%.3f,%.3f,%.3f,%.3f) tint=(%.2f,%.2f,%.2f) amb_w=%.2f "
@@ -832,7 +836,7 @@ void VkGbufMdiPass::LogCbAuditLine(const char* tag, const GbufMdiFrameSubmit& fr
         frame.gparam_lm[3], frame.default_lm_tint_spec[0], frame.default_lm_tint_spec[1],
         frame.default_lm_tint_spec[2], last_lset_audit_.active, last_lset_audit_.resolved,
         last_lset_audit_.fb_exact, last_lset_audit_.fb_k0, last_lset_audit_.miss,
-        last_lset_audit_.sample_id,
+        last_lset_audit_.unique_cnt, last_lset_audit_.sample_id,
         static_cast<unsigned long long>(skip_stats.placeholder_active),
         static_cast<unsigned long long>(skip_stats.placeholder_total),
         static_cast<unsigned long long>(skip_stats.placeholder_resynced),
@@ -998,7 +1002,8 @@ void VkGbufMdiPass::LogSummary(const char* reason) {
         "fetch_miss=%llu trig_st_bad=%llu(ps=0x%08x) | proxy=%ux%u(on=%u) mrt=0x%x(mv=%u) | "
         "culled/f=%.1fd (%.1fkIdx) rendered_draws/f=%.1f skip_cpu1/f=%.1f skip_rt/f=%.1f "
         "(skip_tot=%.1f) [1L=%.1f(near=%.1f/%.0fkIdx) 2LAlb=%.1f 2LFull=%.1f Cutout=%.1f | "
-        "u16=%.1f u32=%.1f] | rt_diag(hit=%llu miss=%llu pois=%llu nrdy=%llu stl=%llu pm=%llu "
+        "u16=%.1f u32=%.1f] | lset(res=%u ex=%u k0=%u miss=%u ucnt=%u) | "
+        "rt_diag(hit=%llu miss=%llu pois=%llu nrdy=%llu stl=%llu pm=%llu "
         "msk=%llu ptr=%llu) | ph_ents=%llu(tot=%llu resync=%llu) | max_bkt=%u ring_waits=%llu\n",
         reason ? reason : "5s", static_cast<unsigned long long>(stats_.frames_culled),
         static_cast<unsigned long long>(stats_.frames_rendered),
@@ -1018,7 +1023,8 @@ void VkGbufMdiPass::LogSummary(const char* reason) {
         static_cast<double>(near_draws) / f, static_cast<double>(near_idx) / (f * 1000.0),
         static_cast<double>(b2a_draws) / f, static_cast<double>(b2f_draws) / f,
         static_cast<double>(bcut_draws) / f, static_cast<double>(u16_draws) / f,
-        static_cast<double>(u32_draws) / f,
+        static_cast<double>(u32_draws) / f, last_lset_audit_.resolved, last_lset_audit_.fb_exact,
+        last_lset_audit_.fb_k0, last_lset_audit_.miss, last_lset_audit_.unique_cnt,
         static_cast<unsigned long long>(skip_stats.rt_diag[0]),
         static_cast<unsigned long long>(skip_stats.rt_diag[1]),
         static_cast<unsigned long long>(skip_stats.rt_diag[2]),

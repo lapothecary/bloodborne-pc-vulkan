@@ -397,6 +397,168 @@ static void TestGbufTexVaHashSwapDetection() {
     assert(compute(low_d0, low_n0, low_d1, 1u, 3u) != h_low);
 }
 
+static void WriteLightEnvTestEntry(uint8_t* dst, uint32_t staleMatId, uint64_t k0, uint64_t k1,
+                                   uint64_t k2, uint64_t k3, float f0, float f1) {
+    std::memset(dst, 0, gx_csm::kLightEnvEntryStride);
+    uint32_t unk0 = 0x12345678u;
+    std::memcpy(dst + 0x00u, &unk0, 4u);
+    std::memcpy(dst + 0x04u, &staleMatId, 4u);
+    std::memcpy(dst + 0x08u, &k0, 8u);
+    std::memcpy(dst + 0x10u, &k1, 8u);
+    std::memcpy(dst + 0x18u, &k2, 8u);
+    std::memcpy(dst + 0x20u, &k3, 8u);
+    std::memcpy(dst + 0x28u, &f0, 4u);
+    std::memcpy(dst + 0x2cu, &f1, 4u);
+}
+
+static uint32_t ReadLightEnvAssignedId(const uint8_t* entry) {
+    uint32_t id = 0xFFFFFFFFu;
+    std::memcpy(&id, entry + 0x04u, 4u);
+    return id;
+}
+
+static void TestLightEnvTableCompactionAndOverflow() {
+    // 1. Cross-worker deduplication regression (FromSoftware's original Loop 1 broke at uniqueCnt>=2):
+    //    3 distinct lighting tuples duplicated across 4 workers -> MUST compact to exactly 3 unique.
+    std::vector<uint8_t> w0(3u * gx_csm::kLightEnvEntryStride);
+    std::vector<uint8_t> w1(3u * gx_csm::kLightEnvEntryStride);
+    std::vector<uint8_t> w2(2u * gx_csm::kLightEnvEntryStride);
+    std::vector<uint8_t> w3(2u * gx_csm::kLightEnvEntryStride);
+    std::vector<uint8_t> uniq(gx_csm::kLightEnvMaxUnique * gx_csm::kLightEnvEntryStride, 0u);
+
+    WriteLightEnvTestEntry(w0.data() + 0u * 48u, 0xAAu, 10ULL, 1ULL, 100ULL, 1000ULL, 0.25f, 0.50f); // A
+    WriteLightEnvTestEntry(w0.data() + 1u * 48u, 0xBBu, 20ULL, 2ULL, 200ULL, 2000ULL, 0.50f, 0.75f); // B
+    WriteLightEnvTestEntry(w0.data() + 2u * 48u, 0xCCu, 10ULL, 1ULL, 100ULL, 1000ULL, 0.25f, 0.50f); // A dup
+    WriteLightEnvTestEntry(w1.data() + 0u * 48u, 0xDDu, 20ULL, 2ULL, 200ULL, 2000ULL, 0.50f, 0.75f); // B dup
+    WriteLightEnvTestEntry(w1.data() + 1u * 48u, 0xEEu, 30ULL, 3ULL, 300ULL, 3000ULL, 1.00f, 0.00f); // C
+    WriteLightEnvTestEntry(w1.data() + 2u * 48u, 0xFFu, 10ULL, 1ULL, 100ULL, 1000ULL, 0.25f, 0.50f); // A dup
+    WriteLightEnvTestEntry(w2.data() + 0u * 48u, 0x77u, 30ULL, 3ULL, 300ULL, 3000ULL, 1.00f, 0.00f); // C dup
+    WriteLightEnvTestEntry(w2.data() + 1u * 48u, 0x88u, 20ULL, 2ULL, 200ULL, 2000ULL, 0.50f, 0.75f); // B dup
+    WriteLightEnvTestEntry(w3.data() + 0u * 48u, 0x99u, 30ULL, 3ULL, 300ULL, 3000ULL, 1.00f, 0.00f); // C dup
+    WriteLightEnvTestEntry(w3.data() + 1u * 48u, 0x66u, 10ULL, 1ULL, 100ULL, 1000ULL, 0.25f, 0.50f); // A dup
+
+    uint8_t* tbls[8] = {w0.data(), w1.data(), w2.data(), w3.data(), nullptr, nullptr, nullptr, nullptr};
+    uint32_t cnts[8] = {3u, 3u, 2u, 2u, 0u, 0u, 0u, 0u};
+
+    const uint32_t ucnt = gx_csm::CompactLightEnvTablePure(tbls, cnts, uniq.data(), 224u);
+    assert(ucnt == 3u);
+    // A -> 0, B -> 1, C -> 2 consistently across all 4 workers.
+    assert(ReadLightEnvAssignedId(w0.data() + 0u * 48u) == 0u);
+    assert(ReadLightEnvAssignedId(w0.data() + 1u * 48u) == 1u);
+    assert(ReadLightEnvAssignedId(w0.data() + 2u * 48u) == 0u);
+    assert(ReadLightEnvAssignedId(w1.data() + 0u * 48u) == 1u);
+    assert(ReadLightEnvAssignedId(w1.data() + 1u * 48u) == 2u);
+    assert(ReadLightEnvAssignedId(w1.data() + 2u * 48u) == 0u);
+    assert(ReadLightEnvAssignedId(w2.data() + 0u * 48u) == 2u);
+    assert(ReadLightEnvAssignedId(w2.data() + 1u * 48u) == 1u);
+    assert(ReadLightEnvAssignedId(w3.data() + 0u * 48u) == 2u);
+    assert(ReadLightEnvAssignedId(w3.data() + 1u * 48u) == 0u);
+
+    // 2. Overflow safety: when maxUnique=2, entry C cannot enter uniqueArr -> MUST write 0u
+    //    (never leaving stale prior-frame 0xEEu/0x77u/0x99u garbage in +0x04!).
+    WriteLightEnvTestEntry(w1.data() + 1u * 48u, 0xEEu, 30ULL, 3ULL, 300ULL, 3000ULL, 1.00f, 0.00f);
+    WriteLightEnvTestEntry(w2.data() + 0u * 48u, 0x77u, 30ULL, 3ULL, 300ULL, 3000ULL, 1.00f, 0.00f);
+    WriteLightEnvTestEntry(w3.data() + 0u * 48u, 0x99u, 30ULL, 3ULL, 300ULL, 3000ULL, 1.00f, 0.00f);
+    const uint32_t ucntCap = gx_csm::CompactLightEnvTablePure(tbls, cnts, uniq.data(), 2u);
+    assert(ucntCap == 2u);
+    assert(ReadLightEnvAssignedId(w0.data() + 0u * 48u) == 0u);
+    assert(ReadLightEnvAssignedId(w0.data() + 1u * 48u) == 1u);
+    assert(ReadLightEnvAssignedId(w1.data() + 1u * 48u) == 0u);
+    assert(ReadLightEnvAssignedId(w2.data() + 0u * 48u) == 0u);
+    assert(ReadLightEnvAssignedId(w3.data() + 0u * 48u) == 0u);
+}
+
+static void TestLightEnvFallbackScoringAndPermutationInvariance() {
+    struct Rec {
+        uint64_t k0, k1, k2, k3;
+        float f0, f1;
+        uint32_t tag;
+    };
+    const std::vector<Rec> base = {
+        {100ULL, 999ULL, 888ULL, 777ULL, 0.50f, 0.20f, 1u}, // tier 1: k0 only
+        {100ULL, 200ULL, 888ULL, 777ULL, 0.50f, 0.20f, 2u}, // tier 2: (k0, k1)
+        {100ULL, 200ULL, 300ULL, 400ULL, 0.90f, 0.90f, 3u}, // tier 3: (k0..k3), far floats
+        {100ULL, 200ULL, 300ULL, 400ULL, 0.52f, 0.21f, 4u}, // tier 3: (k0..k3), closest floats
+        {100ULL, 200ULL, 300ULL, 400ULL, 0.50f, 0.20f, 5u}, // tier 4: exact 6-tuple
+    };
+    auto buildArr = [](const std::vector<Rec>& recs) {
+        std::vector<uint8_t> buf(recs.size() * gx_csm::kLightEnvEntryStride, 0u);
+        for (size_t i = 0; i < recs.size(); ++i) {
+            WriteLightEnvTestEntry(buf.data() + i * 48u, 0u, recs[i].k0, recs[i].k1, recs[i].k2,
+                                   recs[i].k3, recs[i].f0, recs[i].f1);
+            std::memcpy(buf.data() + i * 48u + 0x00u, &recs[i].tag, 4u);
+        }
+        return buf;
+    };
+    auto readTag = [](const std::vector<uint8_t>& buf, uint8_t idx) {
+        uint32_t tag = 0u;
+        std::memcpy(&tag, buf.data() + static_cast<size_t>(idx) * 48u + 0x00u, 4u);
+        return tag;
+    };
+
+    // Exact match across forward and reversed orders.
+    const auto arrFwd = buildArr(base);
+    std::vector<Rec> rev(base.rbegin(), base.rend());
+    const auto arrRev = buildArr(rev);
+    for (const auto* arr : {&arrFwd, &arrRev}) {
+        const auto m = gx_csm::ResolveLightEnvFallbackEntry(
+            arr->data(), static_cast<uint32_t>(base.size()), 100ULL, 200ULL, 300ULL, 400ULL, 0.50f,
+            0.20f);
+        assert(m.src == gx_csm::kLsetSrcExact);
+        assert(readTag(*arr, m.mat_id) == 5u);
+    }
+
+    // Tier 3 (k0..k3) closest float wins regardless of uniqueArr permutation!
+    std::vector<Rec> noExact(base.begin(), base.begin() + 4);
+    std::vector<Rec> noExactRev(noExact.rbegin(), noExact.rend());
+    const auto arrNoExFwd = buildArr(noExact);
+    const auto arrNoExRev = buildArr(noExactRev);
+    for (const auto* arr : {&arrNoExFwd, &arrNoExRev}) {
+        const auto m = gx_csm::ResolveLightEnvFallbackEntry(
+            arr->data(), static_cast<uint32_t>(noExact.size()), 100ULL, 200ULL, 300ULL, 400ULL,
+            0.50f, 0.20f);
+        assert(m.src == gx_csm::kLsetSrcScored);
+        assert(readTag(*arr, m.mat_id) == 4u);
+    }
+
+    // Tier 2 (k0, k1) beats Tier 1 (k0) regardless of permutation!
+    std::vector<Rec> tier12 = {base[0], base[1]};
+    std::vector<Rec> tier12Rev = {base[1], base[0]};
+    const auto arr12Fwd = buildArr(tier12);
+    const auto arr12Rev = buildArr(tier12Rev);
+    for (const auto* arr : {&arr12Fwd, &arr12Rev}) {
+        const auto m = gx_csm::ResolveLightEnvFallbackEntry(
+            arr->data(), 2u, 100ULL, 200ULL, 111ULL, 222ULL, 0.50f, 0.20f);
+        assert(m.src == gx_csm::kLsetSrcScored);
+        assert(readTag(*arr, m.mat_id) == 2u);
+    }
+
+    // Equal-distance Tier 1 tie-breaker is 100% permutation-invariant (no worker-order flicker!).
+    const std::vector<Rec> tieFwd = {
+        {100ULL, 500ULL, 1ULL, 1ULL, 0.50f, 0.20f, 10u},
+        {100ULL, 300ULL, 1ULL, 1ULL, 0.50f, 0.20f, 20u},
+    };
+    const std::vector<Rec> tieRev = {tieFwd[1], tieFwd[0]};
+    const auto arrTieFwd = buildArr(tieFwd);
+    const auto arrTieRev = buildArr(tieRev);
+    const auto mTieFwd = gx_csm::ResolveLightEnvFallbackEntry(
+        arrTieFwd.data(), 2u, 100ULL, 999ULL, 999ULL, 999ULL, 0.50f, 0.20f);
+    const auto mTieRev = gx_csm::ResolveLightEnvFallbackEntry(
+        arrTieRev.data(), 2u, 100ULL, 999ULL, 999ULL, 999ULL, 0.50f, 0.20f);
+    assert(mTieFwd.src == gx_csm::kLsetSrcScored && mTieRev.src == gx_csm::kLsetSrcScored);
+    assert(readTag(arrTieFwd, mTieFwd.mat_id) == 20u);
+    assert(readTag(arrTieRev, mTieRev.mat_id) == 20u);
+
+    // Miss safety: uniqueCnt > 0 MUST clamp to safe 0u (NEVER 0xFF -> EnvProbeMap OOB!);
+    // uniqueCnt == 0 returns 0xFFu static fallback.
+    const auto mMissLive = gx_csm::ResolveLightEnvFallbackEntry(
+        arrFwd.data(), static_cast<uint32_t>(base.size()), 9999ULL, 0ULL, 0ULL, 0ULL, 0.0f, 0.0f);
+    assert(mMissLive.src == gx_csm::kLsetSrcMiss && mMissLive.mat_id == 0u);
+    const auto mMissEmpty = gx_csm::ResolveLightEnvFallbackEntry(
+        arrFwd.data(), 0u, 9999ULL, 0ULL, 0ULL, 0ULL, 0.0f, 0.0f);
+    assert(mMissEmpty.src == gx_csm::kLsetSrcMiss && mMissEmpty.mat_id == 0xFFu);
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -406,6 +568,8 @@ int main() {
     TestRtGbufSkipUnreadyAndPlaceholderSafety();
     TestFlverSpxDolClassification();
     TestGbufTexVaHashSwapDetection();
+    TestLightEnvTableCompactionAndOverflow();
+    TestLightEnvFallbackScoringAndPermutationInvariance();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

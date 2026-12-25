@@ -178,8 +178,9 @@ GX_HOST_IMPORT void bb_direct_vk_gbuf_mdi_note_placeholder_stats(uint64_t active
                                                                  uint64_t resynced_ents) noexcept;
 GX_HOST_IMPORT void bb_direct_vk_gbuf_mdi_set_live_mat_ids(uint32_t frame_id,
                                                            const uint8_t* ids,
+                                                           const uint8_t* srcs,
                                                            uint32_t count,
-                                                           const uint32_t* stats6) noexcept;
+                                                           const uint32_t* stats7) noexcept;
 }
 
 namespace gx_direct_vk {
@@ -422,10 +423,11 @@ inline void StaticMeshNoteGbufPlaceholderStats(uint64_t active_ents, uint64_t to
     }
 }
 
-inline void StaticMeshSetGbufLiveMatIds(uint32_t frame_id, const uint8_t* ids, uint32_t count,
-                                        const uint32_t stats6[6]) noexcept {
+inline void StaticMeshSetGbufLiveMatIds(uint32_t frame_id, const uint8_t* ids,
+                                        const uint8_t* srcs, uint32_t count,
+                                        const uint32_t stats7[7]) noexcept {
     if (bb_direct_vk_gbuf_mdi_set_live_mat_ids && frame_id != 0u) {
-        bb_direct_vk_gbuf_mdi_set_live_mat_ids(frame_id, ids, count, stats6);
+        bb_direct_vk_gbuf_mdi_set_live_mat_ids(frame_id, ids, srcs, count, stats7);
     }
 }
 
