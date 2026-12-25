@@ -50,6 +50,11 @@ struct ImageView {
     /// and enters gpu_timeline quarantine at CurrentTick) BEFORE Deferred destruction starts.
     void DetachBindlessEarly() noexcept;
 
+    /// Non-destructively promotes an existing sampled 2D color view registered while `GpuModified`
+    /// was temporarily set into `(guest_addr, is_srgb)` Bindless lookup once `MarkDirectImmutableAsset`
+    /// clears `GpuModified` (updates `bindless_guest_addr` so teardown unregisters cleanly).
+    void PromoteBindlessFromGpuRt(const Image& image) noexcept;
+
     [[nodiscard]] u32 BindlessTextureSlot() const noexcept { return bindless_tex_slot; }
 
     ImageViewInfo info;

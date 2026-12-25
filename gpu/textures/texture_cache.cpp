@@ -1397,15 +1397,27 @@ void TextureCache::MarkDirectImmutableAsset(ImageId image_id,
     if (False(image.flags & ImageFlagBits::Registered)) {
         return;
     }
-    if (ensure_sampled_view && image.backing) {
-        (void)image.FindView(*ensure_sampled_view, false);
-    }
+    // Clear `GpuModified` BEFORE calling `FindView` so newly created sampled views register in
+    // Set 2 BindlessRegistry with `is_gpu_rt = 0` and `lookup_eligible = true` (rather than being
+    // misclassified as GPU render targets after `DirectUploadTextureSubresource`).
     if (False(image.flags & ImageFlagBits::DirectImmutable)) {
         UntrackImage(image_id);
         image.flags |= ImageFlagBits::DirectImmutable;
     }
     image.flags &= ~(ImageFlagBits::Dirty | ImageFlagBits::MaybeCpuDirty |
                      ImageFlagBits::SharedHotPage | ImageFlagBits::GpuModified);
+    if (ensure_sampled_view && image.backing) {
+        (void)image.FindView(*ensure_sampled_view, false);
+    }
+    // Non-destructively promote any pre-existing sampled views created on earlier mip uploads
+    // while `GpuModified` was still temporarily set.
+    if (image.backing) {
+        for (const ImageViewId vid : image.backing->image_view_ids) {
+            if (vid && slot_image_views.is_allocated(vid)) {
+                slot_image_views[vid].PromoteBindlessFromGpuRt(image);
+            }
+        }
+    }
     if (image.MaybePromptIcon() && image.info.guest_address != 0) {
         image.prompt_icon =
             u8(BbPrompts::IconOf(std::bit_cast<const u8*>(image.info.guest_address), 1024));

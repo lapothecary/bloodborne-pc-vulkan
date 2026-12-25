@@ -43,17 +43,6 @@ class Instance;
 class Runtime;
 class Scheduler;
 
-struct BindlessTexSlotMeta {
-    u64 guest_addr = 0;
-    u32 width = 0;
-    u32 height = 0;
-    u32 vk_format = 0;
-    u8 is_srgb = 0;
-    u8 is_gpu_rt = 0;
-    u8 lookup_eligible = 0;
-    u8 live = 0;
-};
-
 struct BindlessMaterialCbAuditSample {
     u32 total_materials = 0;
     u32 mats_1l = 0;
@@ -130,6 +119,13 @@ public:
                                                             u32 width = 0u, u32 height = 0u,
                                                             u32 vk_format = 0u,
                                                             bool is_gpu_rt = false) noexcept;
+
+    /// Non-destructively promotes an existing Bindless texture slot registered while
+    /// `ImageFlagBits::GpuModified` was temporarily set (e.g., `DirectUploadTextureSubresource`)
+    /// into `(guest_addr, is_srgb)` lookup and repatches pending materials without destroying
+    /// the VkImageView. Returns true if promoted (caller must store `bindless_guest_addr`).
+    [[nodiscard]] static bool PromoteSlotFromGpuRtGlobal(u32 slot, VAddr guest_addr, bool is_srgb,
+                                                         u8 lookup_priority) noexcept;
 
     /// Repatches affected materials to remaining live views (or fallback) and quarantines `slot`
     /// until `gpu_timeline` completes; descriptor fallback overwrite happens post-retire in
@@ -248,6 +244,8 @@ private:
     u32 RegisterSampledImageView(vk::ImageView view, VAddr guest_addr, bool is_srgb,
                                  bool lookup_eligible, u8 lookup_priority, u32 width, u32 height,
                                  u32 vk_format, bool is_gpu_rt) noexcept;
+    [[nodiscard]] bool PromoteSlotFromGpuRt(u32 slot, VAddr guest_addr, bool is_srgb,
+                                            u8 lookup_priority) noexcept;
     void UnregisterSampledImageView(u32 slot, VAddr guest_addr, bool is_srgb) noexcept;
     u32 RegisterSampler(u64 sampler_key, vk::Sampler sampler) noexcept;
     void UnregisterSampler(u64 sampler_key, vk::Sampler sampler) noexcept;

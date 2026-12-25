@@ -285,7 +285,7 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     const uint32_t dgFlag = bb_gx_fill_active_draw_group(fsub.cull.active_draw_group);
     fsub.cull.vis_mask64 = visMask64;
     fsub.cull.view_flags = ((dgFlag != 0u) ? 1u : 0u) | (1u << 1) | (1u << 2);
-    fsub.cull.max_draws_per_bucket = 1024u;
+    fsub.cull.max_draws_per_bucket = 2048u;
     fsub.cull.bucket_enable_mask =
         (gbufMode == 1u) ? ((1u << 1u) | (1u << 2u))
                          : ((1u << 1u) | (1u << 2u) | (1u << 3u) | (1u << 4u));

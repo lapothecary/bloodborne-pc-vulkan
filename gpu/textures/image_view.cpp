@@ -254,6 +254,27 @@ void ImageView::DetachBindlessEarly() noexcept {
     }
 }
 
+void ImageView::PromoteBindlessFromGpuRt(const Image& image) noexcept {
+    if (bindless_tex_slot == Vulkan::kInvalidBindlessSlot || image.info.guest_address == 0) {
+        return;
+    }
+    const u32 guest_levels = std::max(1u, image.info.resources.levels);
+    const bool is_full_mip =
+        (info.range.base.level == 0u && info.range.extent.levels >= guest_levels);
+    const bool covers_tail =
+        (info.range.base.level + info.range.extent.levels >= guest_levels);
+    const bool lookup_eligible =
+        is_full_mip || (covers_tail && info.range.extent.levels >= 2u) || guest_levels <= 1u;
+    if (!lookup_eligible) {
+        return;
+    }
+    const u8 lookup_priority = is_full_mip ? u8{2u} : u8{1u};
+    if (Vulkan::BindlessRegistry::PromoteSlotFromGpuRtGlobal(
+            bindless_tex_slot, image.info.guest_address, bindless_is_srgb, lookup_priority)) {
+        bindless_guest_addr = image.info.guest_address;
+    }
+}
+
 ImageView::ImageView(ImageView&& other) noexcept
     : info{other.info}, image_view{std::move(other.image_view)},
       bindless_tex_slot{other.bindless_tex_slot}, bindless_guest_addr{other.bindless_guest_addr},

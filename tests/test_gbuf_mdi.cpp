@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <tuple>
 #include <vector>
 
 #include "../dantelion_gx/include/gx_csm_shadow_layout.h"
@@ -315,6 +316,58 @@ static void TestRtGbufSkipUnreadyAndPlaceholderSafety() {
     assert(diag == 2u); // poison
 }
 
+static void TestFlverSpxDolClassification() {
+    auto classify = [](const char16_t* spx, bool valid2L, bool cutout) {
+        size_t len = 0u;
+        while (spx[len] != u'\0') {
+            ++len;
+        }
+        uint8_t bkt = 0xFFu, fb = 0xFFu, extra = 0xFFu;
+        gx_csm::ClassifyFlverSpxGbufBucket(spx, len, valid2L, valid2L ? 28u : 0xFFFFu, cutout, bkt,
+                                           fb, extra);
+        return std::tuple<uint8_t, uint8_t, uint8_t>{bkt, fb, extra};
+    };
+
+    // Strict DOL-contract shaders pass into their exact buckets.
+    {
+        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpDOL", true, false);
+        assert(b == 1u && f == 0u && (e & 1u) != 0u);
+    }
+    {
+        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpDOL", true, true);
+        assert(b == 4u && f == 0u && (e & 1u) != 0u);
+    }
+    {
+        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpDirtMaskDOL", true, false);
+        assert(b == 2u && f == 0u && (e & 5u) == 5u);
+    }
+    {
+        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpDirtMaskDOL", false, false);
+        assert(b == 0u && f == 5u); // MissingAttrs
+    }
+    {
+        const auto [b, f, e] = classify(u"GXFlver_ColDifSpcBumpMulDOL", true, false);
+        assert(b == 3u && f == 0u && (e & 5u) == 5u);
+    }
+
+    // `Ibl` (`ps_e21e283a`), `Detail`, `GI`, `Env`, and non-`DOL` materials MUST fall back (`b=0, f=1`).
+    for (const char16_t* reject : {
+             u"GXFlver_ColDifSpcBumpIbl",
+             u"GXFlver_ColDifSpcBumpDetailDOL",
+             u"GXFlver_ColDifSpcBumpDetailIbl",
+             u"GXFlver_ColDifSpcBumpGI",
+             u"GXFlver_ColDifSpcBumpEnvDOL",
+             u"GXFlver_ColDifSpcBump",
+             u"GXFlver_ColDifSpcBumpDirtMask",
+             u"GXFlver_ColDifSpcBumpDirtMaskIbl",
+             u"GXFlver_ColDifSpcBumpMulIbl",
+         }) {
+        const auto [b, f, e] = classify(reject, true, false);
+        assert(b == 0u && f == 1u);
+        (void)e;
+    }
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -322,6 +375,7 @@ int main() {
     TestReverseZCameraRelativeFrustumExtraction();
     TestStep32SkipMaskAndPacking();
     TestRtGbufSkipUnreadyAndPlaceholderSafety();
+    TestFlverSpxDolClassification();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

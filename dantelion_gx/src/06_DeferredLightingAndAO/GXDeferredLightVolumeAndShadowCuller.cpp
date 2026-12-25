@@ -1547,39 +1547,9 @@ static inline void classifyFlverGbufMaterial(
             for (size_t i = 0u; i < slen; ++i) {
                 mix64(static_cast<uint16_t>(spx[i]));
             }
-            const bool isSpecial =
-                u16ContainsAscii(spx, slen, "Grass") || u16ContainsAscii(spx, slen, "Cloth") ||
-                u16ContainsAscii(spx, slen, "Water") || u16ContainsAscii(spx, slen, "Displacement") ||
-                u16ContainsAscii(spx, slen, "SOPos") || u16ContainsAscii(spx, slen, "Hair") ||
-                u16ContainsAscii(spx, slen, "Snow") || u16ContainsAscii(spx, slen, "Pom") ||
-                u16ContainsAscii(spx, slen, "Emi") || u16ContainsAscii(spx, slen, "Glow") ||
-                u16ContainsAscii(spx, slen, "Bloody") || u16ContainsAscii(spx, slen, "Ghost") ||
-                u16ContainsAscii(spx, slen, "Eye") || u16ContainsAscii(spx, slen, "SSS") ||
-                u16ContainsAscii(spx, slen, "Skin") || u16ContainsAscii(spx, slen, "TrIbl") ||
-                u16ContainsAscii(spx, slen, "Env") || u16ContainsAscii(spx, slen, "FRPG_");
-            if (isSpecial || !u16ContainsAscii(spx, slen, "ColDifSpcBump")) {
-                outFbReason = 1u; // UnsupportedSpx
-            } else {
-                if (u16ContainsAscii(spx, slen, "DOL")) outFlagsExtra |= 1u; // HasLightmap
-                if (u16ContainsAscii(spx, slen, "Env")) outFlagsExtra |= 2u; // HasEnvMap
-                if (uv1Offset != 0xFFFFu) outFlagsExtra |= 8u;               // HasUV1/Detail
-                if (u16ContainsAscii(spx, slen, "DirtMask")) {
-                    if (attrsValidFor2LAlb) {
-                        outFlagsExtra |= 4u; // TwoLayer
-                        outBucket = 2u;      // GbufPsoBucket::Opaque2LayerAlb
-                        outFbReason = 0u;
-                    } else {
-                        outFbReason = 5u; // MissingAttrs (requires packed s16 UV1)
-                    }
-                } else if (u16ContainsAscii(spx, slen, "Mul")) {
-                    outFlagsExtra |= 4u; // TwoLayer
-                    outBucket = 3u;      // GbufPsoBucket::Opaque2LayerFull
-                    outFbReason = 0u;
-                } else {
-                    outBucket = (matFlags == 4u || info8c != 0u) ? 4u : 1u; // Cutout1L or Opaque1Layer
-                    outFbReason = 0u;
-                }
-            }
+            gx_csm::ClassifyFlverSpxGbufBucket(spx, slen, attrsValidFor2LAlb, uv1Offset,
+                                               (matFlags == 4u || info8c != 0u), outBucket,
+                                               outFbReason, outFlagsExtra);
         }
     }
 
@@ -3069,16 +3039,16 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
     }
 
     // Step 3.2 purity check: 100% of submeshes belong strictly to `{Opaque1Layer (1), Opaque2LayerAlb (2)}`
-    // (zero fallback/alpha/wind/2LFull/Cutout submeshes). Mixed `<Obj` or multi-ModelIns entities that
-    // are not 100% pure Step 3.2, OR entities whose `.tpf` textures are still bound to the 1x1 global
-    // placeholder (`hasPlaceholderTex`), keep Tier 1 Shadow MDI intact but clear `pso_bucket_id` to 0
-    // in Active G-Buffer mode and disable G-Buffer skip so legacy renders them cleanly until TPF arrives.
+    // (zero fallback/alpha/wind/2LFull/Cutout submeshes). Keep `<Obj` props, non-pure multi-ModelIns
+    // entities, and placeholder-textured entities strictly on Legacy G-Buffer (clear `pso_bucket_id`
+    // to 0 in Active G-Buffer mode and disable G-Buffer skip) while leaving Tier 1 Shadow MDI intact!
     bool gbufPureStep32 =
-        !entityHasPlaceholderTex &&
+        !entityHasPlaceholderTex && !isObj &&
         (cls == 1u) && (opaqueCnt > 0u) && (gbufMaskLo == opaqueMaskLo) &&
         (gbufMaskHi == opaqueMaskHi) && ((gbufMaskLo | gbufMaskHi) != 0ULL) &&
         ((gbufBucketMask & ~0x06u) == 0u);
-    if (gbufMode == 1u && (entityHasPlaceholderTex || ((isObj || dispModelCnt > 1u) && !gbufPureStep32))) {
+    if (gbufMode == 1u &&
+        (entityHasPlaceholderTex || isObj || (dispModelCnt > 1u && !gbufPureStep32))) {
         for (uint32_t si = 0u; si < totalSubsOut; ++si) {
             subs[si].pso_bucket_id = 0u;
         }
@@ -4414,14 +4384,12 @@ static inline bool syncStaticEntityForGbufMainPass(uint8_t* entity, uint32_t cur
             return true;
         }
     } else if (catLo == objLo && catHi == objHi) {
+        // Keep stationary `<Obj` props strictly on Legacy G-Buffer (never early-skip on CPU 1 so
+        // IBL/SH or custom `<Obj` draw_group/bone props never vanish), while preserving Tier 1
+        // Shadow MDI registration intact.
         const CsmNodeClass cls = classifyCsmCasterNode(entity, curFrame);
         if (cls.inStaticSet) {
-            const GxMdiSyncResult res = syncStaticEntityForMdi(entity, /*isMainScene=*/true);
-            if (allowSkip && cls.skipDraw && res.gbufSkipAll != 0u) {
-                __atomic_fetch_add(&gx_csm::g_cpu1_gbuf_submeshes_skipped,
-                                   static_cast<uint64_t>(res.gbufStep32Subs), __ATOMIC_RELAXED);
-                return true;
-            }
+            (void)syncStaticEntityForMdi(entity, /*isMainScene=*/true);
         }
     }
     return false;

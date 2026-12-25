@@ -120,7 +120,7 @@ enum class BindlessMode : uint32_t {
 /// in `allmaterialbnd.mtdbnd.dcx`: Static G-Buffer PSO buckets for Tier 2 Module 3.
 enum class GbufPsoBucket : uint8_t {
     Fallback = 0u,         ///< Grass/Cloth/Water/Displacement/SOPos/Hair/Snow/Pom/Emi/SSS/unsupported layout
-    Opaque1Layer = 1u,     ///< 1-layer opaque (GXFlver_ColDifSpcBump{DOL,EnvDOL,Ibl,GI} -> ps_bb10e440_gbuf)
+    Opaque1Layer = 1u,     ///< 1-layer DOL opaque (GXFlver_ColDifSpcBumpDOL -> ps_bb10e440_gbuf; excludes Ibl/Detail/GI/Env)
     Opaque2LayerAlb = 2u,  ///< 2-layer albedo dirt/blend (GXFlver_ColDifSpcBumpDirtMaskDOL -> ps_8aba0ecd_gbuf)
     Opaque2LayerFull = 3u, ///< Full 2-layer PBR blend (GXFlver_ColDifSpcBumpMul{Mask,}{Env,}{DOL,Ibl})
     AlphaCutout1L = 4u,    ///< Rigid 1-layer alpha-test cutout (future Tier 2 cutout bucket)
@@ -554,6 +554,47 @@ private:
 
     std::unordered_map<BindlessTexLookupKey, std::vector<Entry>, BindlessTexLookupKeyHash> map_;
 };
+
+/// Compact per-texture-slot diagnostic & RT-eligibility metadata indexed by Bindless slot.
+struct BindlessTexSlotMeta {
+    uint64_t guest_addr{0u};
+    uint32_t width{0u};
+    uint32_t height{0u};
+    uint32_t vk_format{0u};
+    uint8_t is_srgb{0u};
+    uint8_t is_gpu_rt{0u};
+    uint8_t lookup_eligible{0u};
+    uint8_t live{0u};
+};
+
+/// Non-destructively promotes an existing live Bindless texture slot registered while
+/// `ImageFlagBits::GpuModified` was temporarily set (e.g., `DirectUploadTextureSubresource`)
+/// into `tex_lookup_` once `MarkDirectImmutableAsset` clears `GpuModified`.
+/// Returns true if the slot was promoted (caller must update `ImageView::bindless_guest_addr`
+/// and, when `out_active_changed` is true, repatch subscribed materials to `out_active_slot`).
+[[nodiscard]] inline bool PromoteTexSlotFromGpuRt(
+    uint32_t slot, uint64_t guest_addr, bool is_srgb, uint8_t lookup_priority,
+    const BindlessSlotAllocator& alloc, std::vector<BindlessTexSlotMeta>& slot_meta,
+    BindlessTextureLookupIndex& tex_lookup, uint32_t& out_active_slot,
+    bool& out_active_changed) noexcept {
+    out_active_slot = kInvalidBindlessSlot;
+    out_active_changed = false;
+    if (guest_addr == 0u || !alloc.IsSlotLive(slot) || alloc.IsSlotReserved(slot) ||
+        slot >= slot_meta.size()) {
+        return false;
+    }
+    auto& meta = slot_meta[slot];
+    if (meta.is_gpu_rt == 0u) {
+        return false;
+    }
+    meta.is_gpu_rt = 0u;
+    meta.guest_addr = guest_addr;
+    meta.is_srgb = is_srgb ? uint8_t{1u} : uint8_t{0u};
+    meta.lookup_eligible = 1u;
+    out_active_changed =
+        tex_lookup.Insert(guest_addr, is_srgb, slot, lookup_priority, out_active_slot);
+    return true;
+}
 
 // ============================================================================
 // Pure CPU Deduplicated Sampler Table (refcounted + gpu_timeline quarantine)

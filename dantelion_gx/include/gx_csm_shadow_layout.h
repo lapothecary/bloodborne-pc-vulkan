@@ -1055,6 +1055,98 @@ static inline void ReadGparamCb9(float& outSpecScale, float outLm[4]) noexcept {
     }
 }
 
+static inline bool U16ContainsAscii(const char16_t* s, size_t len, const char* needle) noexcept {
+    if (!s || !needle || !needle[0]) {
+        return false;
+    }
+    size_t nlen = 0u;
+    while (needle[nlen] != '\0') {
+        ++nlen;
+    }
+    if (nlen == 0u || nlen > len) {
+        return false;
+    }
+    for (size_t i = 0u; i + nlen <= len; ++i) {
+        bool ok = true;
+        for (size_t j = 0u; j < nlen; ++j) {
+            if (s[i + j] != static_cast<char16_t>(static_cast<uint8_t>(needle[j]))) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Classifies a FLVER2 `.spx` shader stem into a Tier 2 Static G-Buffer MDI PSO bucket:
+//   - `1` (`Opaque1Layer`): strictly `ColDifSpcBump` + `DOL` (matches `ps_bb10e440_gbuf`)
+//   - `2` (`Opaque2LayerAlb`): strictly `ColDifSpcBump` + `DirtMask` + `DOL` + valid UV1 (`ps_8aba0ecd_gbuf`)
+//   - `3` (`Opaque2LayerFull`): `ColDifSpcBump` + `Mul` + `DOL` (deferred to Step 3.3)
+//   - `4` (`AlphaCutout1L`): `ColDifSpcBump` + `DOL` + cutout flag (deferred to Step 3.3)
+// Strictly rejects `Ibl` (`ps_e21e283a`), `Detail`, `GI`, `Env`, and non-`DOL` materials (`fb=1`).
+static inline void ClassifyFlverSpxGbufBucket(const char16_t* spx, size_t slen,
+                                              bool attrsValidFor2LAlb, uint16_t uv1Offset,
+                                              bool isCutout, uint8_t& outBucket,
+                                              uint8_t& outFbReason,
+                                              uint8_t& outFlagsExtra) noexcept {
+    outBucket = 0u;
+    outFbReason = 1u; // UnsupportedSpx
+    outFlagsExtra = 0u;
+    if (!spx || slen == 0u) {
+        return;
+    }
+    const bool isSpecial =
+        U16ContainsAscii(spx, slen, "Grass") || U16ContainsAscii(spx, slen, "Cloth") ||
+        U16ContainsAscii(spx, slen, "Water") || U16ContainsAscii(spx, slen, "Displacement") ||
+        U16ContainsAscii(spx, slen, "SOPos") || U16ContainsAscii(spx, slen, "Hair") ||
+        U16ContainsAscii(spx, slen, "Snow") || U16ContainsAscii(spx, slen, "Pom") ||
+        U16ContainsAscii(spx, slen, "Emi") || U16ContainsAscii(spx, slen, "Glow") ||
+        U16ContainsAscii(spx, slen, "Bloody") || U16ContainsAscii(spx, slen, "Ghost") ||
+        U16ContainsAscii(spx, slen, "Eye") || U16ContainsAscii(spx, slen, "SSS") ||
+        U16ContainsAscii(spx, slen, "Skin") || U16ContainsAscii(spx, slen, "TrIbl") ||
+        U16ContainsAscii(spx, slen, "Ibl") || U16ContainsAscii(spx, slen, "Detail") ||
+        U16ContainsAscii(spx, slen, "GI") || U16ContainsAscii(spx, slen, "Env") ||
+        U16ContainsAscii(spx, slen, "FRPG_");
+    if (isSpecial || !U16ContainsAscii(spx, slen, "ColDifSpcBump")) {
+        outFbReason = 1u; // UnsupportedSpx
+        return;
+    }
+    const bool hasDol = U16ContainsAscii(spx, slen, "DOL");
+    if (hasDol) {
+        outFlagsExtra |= 1u; // HasLightmap
+    }
+    if (uv1Offset != 0xFFFFu) {
+        outFlagsExtra |= 8u; // HasUV1
+    }
+    if (U16ContainsAscii(spx, slen, "DirtMask")) {
+        if (!hasDol) {
+            outFbReason = 1u; // UnsupportedSpx (2LAlb MDI implements DOL contract)
+        } else if (attrsValidFor2LAlb) {
+            outFlagsExtra |= 4u; // TwoLayer
+            outBucket = 2u;      // GbufPsoBucket::Opaque2LayerAlb
+            outFbReason = 0u;
+        } else {
+            outFbReason = 5u; // MissingAttrs (requires packed s16 UV1)
+        }
+    } else if (U16ContainsAscii(spx, slen, "Mul")) {
+        if (!hasDol) {
+            outFbReason = 1u; // UnsupportedSpx
+        } else {
+            outFlagsExtra |= 4u; // TwoLayer
+            outBucket = 3u;      // GbufPsoBucket::Opaque2LayerFull
+            outFbReason = 0u;
+        }
+    } else if (!hasDol) {
+        outFbReason = 1u; // UnsupportedSpx (1L/Cutout1L MDI implements DOL contract)
+    } else {
+        outBucket = isCutout ? 4u : 1u; // Cutout1L or Opaque1Layer
+        outFbReason = 0u;
+    }
+}
+
 } // namespace gx_csm
 
 extern "C" {

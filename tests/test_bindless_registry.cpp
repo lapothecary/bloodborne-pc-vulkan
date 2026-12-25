@@ -538,6 +538,75 @@ static void TestRetireRangeAndPostRetireCallback() {
     assert(ring.OldestInFlightTick() == 102u);
 }
 
+static void TestPromoteSlotFromGpuRt() {
+    BindlessSlotAllocator tex_alloc(32u, kBindlessReservedTextureSlots);
+    std::vector<BindlessTexSlotMeta> meta(32u);
+    BindlessTextureLookupIndex lookup;
+    BindlessMaterialTable mat_table(32u);
+
+    const uint64_t va = 0x830040000ULL;
+    // Simulate ImageView created while `GpuModified` was temporarily set during DirectUpload:
+    // `is_gpu_rt = 1`, `lookup_eligible = 0` (NOT inserted into `tex_lookup_`), `view_guest_addr = 0`.
+    const uint32_t slot = tex_alloc.Allocate();
+    assert(slot != kInvalidBindlessSlot && !tex_alloc.IsSlotReserved(slot));
+    meta[slot] = BindlessTexSlotMeta{
+        .guest_addr = va,
+        .width = 512u,
+        .height = 512u,
+        .vk_format = 132u,
+        .is_srgb = 1u,
+        .is_gpu_rt = 1u,
+        .lookup_eligible = 0u,
+        .live = 1u,
+    };
+    uint64_t view_bindless_guest_addr = 0u;
+    assert(lookup.Lookup(va, true) == kInvalidBindlessSlot);
+
+    // Material subscribes while texture is unindexed -> waits on fallback white slot 0.
+    BindlessMaterialKey mkey{};
+    mkey.base_entry = MakeDefaultGpuMaterialEntry();
+    mkey.tex_guest_addrs[kMatTexDiffuse0] = va;
+    mkey.tex_srgb_mask = static_cast<uint16_t>(1u << kMatTexDiffuse0);
+    mkey.tex_present_mask = static_cast<uint16_t>(1u << kMatTexDiffuse0);
+    bool newly = false;
+    const uint32_t mat_id = mat_table.Acquire(mkey, newly);
+    assert(newly && mat_id != kBindlessDefaultMaterialSlot);
+    assert(mat_table.EntryAt(mat_id).tex_slots[kMatTexDiffuse0] == kBindlessTexFallbackWhite);
+
+    // `MarkDirectImmutableAsset` clears `GpuModified` -> promotes existing view non-destructively!
+    uint32_t active_slot = kInvalidBindlessSlot;
+    bool active_changed = false;
+    assert(PromoteTexSlotFromGpuRt(slot, va, true, /*lookup_priority=*/2u, tex_alloc, meta, lookup,
+                                   active_slot, active_changed));
+    assert(active_changed && active_slot == slot);
+    assert(meta[slot].is_gpu_rt == 0u);
+    assert(meta[slot].lookup_eligible == 1u);
+    assert(meta[slot].guest_addr == va);
+    assert(lookup.Lookup(va, true) == slot);
+    view_bindless_guest_addr = va;
+
+    // Material immediately repatches from fallback slot 0 to promoted `slot`.
+    assert(mat_table.PatchTexSlot(mat_id, kMatTexDiffuse0, static_cast<uint16_t>(active_slot)));
+    assert(mat_table.EntryAt(mat_id).tex_slots[kMatTexDiffuse0] == slot);
+
+    // Promoting again is strictly idempotent (no-op once `is_gpu_rt == 0`).
+    active_slot = kInvalidBindlessSlot;
+    active_changed = false;
+    assert(!PromoteTexSlotFromGpuRt(slot, va, true, 2u, tex_alloc, meta, lookup, active_slot,
+                                    active_changed));
+    assert(!active_changed);
+
+    // Subsequent `UnregisterSampledImageView` using updated `view_bindless_guest_addr` cleanly removes key!
+    uint32_t fallback_slot = kInvalidBindlessSlot;
+    assert(lookup.Remove(view_bindless_guest_addr, true, slot, fallback_slot));
+    assert(fallback_slot == kInvalidBindlessSlot);
+    assert(lookup.Lookup(va, true) == kInvalidBindlessSlot);
+    assert(lookup.KeyCount() == 0u);
+    assert(tex_alloc.Retire(slot, 50u));
+    assert(!PromoteTexSlotFromGpuRt(slot, va, true, 2u, tex_alloc, meta, lookup, active_slot,
+                                    active_changed));
+}
+
 int main() {
     TestEnvParser();
     TestMaterialEntryLayoutAndHash();
@@ -550,6 +619,7 @@ int main() {
     TestPendingMaterializeQueue();
     TestEntityDolSlotReactiveEvictAndRebind();
     TestRetireRangeAndPostRetireCallback();
-    std::printf("[bindless-registry-test] All 11 test suites PASSED!\n");
+    TestPromoteSlotFromGpuRt();
+    std::printf("[bindless-registry-test] All 12 test suites PASSED!\n");
     return 0;
 }

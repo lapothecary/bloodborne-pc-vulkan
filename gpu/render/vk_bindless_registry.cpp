@@ -595,6 +595,18 @@ u32 BindlessRegistry::RegisterSampledImageViewGlobal(vk::ImageView view, VAddr g
                                           lookup_priority, width, height, vk_format, is_gpu_rt);
 }
 
+bool BindlessRegistry::PromoteSlotFromGpuRtGlobal(u32 slot, VAddr guest_addr, bool is_srgb,
+                                                  u8 lookup_priority) noexcept {
+    if (slot == kInvalidBindlessSlot || guest_addr == 0u) {
+        return false;
+    }
+    BindlessRegistry* inst = s_active_instance_.load(std::memory_order_acquire);
+    if (!inst) {
+        return false;
+    }
+    return inst->PromoteSlotFromGpuRt(slot, guest_addr, is_srgb, lookup_priority);
+}
+
 void BindlessRegistry::UnregisterSampledImageViewGlobal(u32 slot, VAddr guest_addr,
                                                         bool is_srgb) noexcept {
     if (slot == kInvalidBindlessSlot) {
@@ -788,6 +800,24 @@ u32 BindlessRegistry::RegisterSampledImageView(vk::ImageView view, VAddr guest_a
         }
     }
     return slot;
+}
+
+bool BindlessRegistry::PromoteSlotFromGpuRt(u32 slot, VAddr guest_addr, bool is_srgb,
+                                            u8 lookup_priority) noexcept {
+    std::scoped_lock lk{mutex_};
+    if (!initialized_) {
+        return false;
+    }
+    u32 active_slot = kInvalidBindlessSlot;
+    bool active_changed = false;
+    if (!PromoteTexSlotFromGpuRt(slot, guest_addr, is_srgb, lookup_priority, tex_alloc_,
+                                 tex_slot_meta_, tex_lookup_, active_slot, active_changed)) {
+        return false;
+    }
+    if (active_changed) {
+        RepatchMaterialsForTexKeyLocked(BindlessTexLookupKey{guest_addr, is_srgb}, active_slot);
+    }
+    return true;
 }
 
 void BindlessRegistry::UnregisterSampledImageView(u32 slot, VAddr guest_addr,
