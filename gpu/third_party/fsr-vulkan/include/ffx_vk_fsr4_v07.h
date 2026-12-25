@@ -72,6 +72,7 @@ typedef struct FfxFsr4VkExternalImageState {
     VkImageLayout           restoreLayout;
     VkPipelineStageFlags    restoreStageMask;
     VkAccessFlags           restoreAccessMask;
+    VkImageAspectFlags      aspectMask; ///< Optional (0 = infer from VkFormat)
 } FfxFsr4VkExternalImageState;
 
 // FSR4 has: pass0 (pre), pass1-12 (model), pass13 (post), rcas, spd_auto_exposure

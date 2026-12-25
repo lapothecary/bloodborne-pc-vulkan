@@ -29,6 +29,7 @@ public:
         vk::Image image;
         vk::ImageView view;
         u32 width, height;
+        vk::Format format{vk::Format::eUndefined}; ///< Optional image format for depth/stencil barrier aspect
     };
     struct Frame {
         vk::CommandBuffer cmdbuf;

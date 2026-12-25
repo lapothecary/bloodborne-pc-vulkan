@@ -387,6 +387,7 @@ private:
     float applied_aspect = 0.0f; ///< the output's, given to the game's camera
     bool snapshot_taken = false;
     bool opaque_valid = false;
+    bool opaque_layout_general = false; ///< Tracks whether `opaque_image` has left eUndefined -> eGeneral
     bool mask_ready = false;
     std::array<float, 2> jitter{};
     u32 jitter_index = 0;

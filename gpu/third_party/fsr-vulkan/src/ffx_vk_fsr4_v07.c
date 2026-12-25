@@ -92,6 +92,7 @@ typedef struct {
     VkImage        img;
     VkImageView    view;
     VkFormat       fmt;
+    VkImageAspectFlags aspectMask;
     uint32_t       w, h;
     VkDeviceSize   allocationSize;
     int            external;
@@ -609,6 +610,21 @@ static VkResult mkImg(FfxFsr4VkContext* c, uint32_t w, uint32_t h,
     return r;
 }
 
+static VkImageAspectFlags aspectForFormat(VkFormat fmt)
+{
+    switch (fmt) {
+    case VK_FORMAT_D32_SFLOAT_S8_UINT:
+    case VK_FORMAT_D24_UNORM_S8_UINT:
+    case VK_FORMAT_D16_UNORM_S8_UINT:
+        return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    case VK_FORMAT_D32_SFLOAT:
+    case VK_FORMAT_D16_UNORM:
+        return VK_IMAGE_ASPECT_DEPTH_BIT;
+    default:
+        return VK_IMAGE_ASPECT_COLOR_BIT;
+    }
+}
+
 static VkFormat toVkFmt(FfxSurfaceFormat f)
 {
     switch(f) {
@@ -910,7 +926,7 @@ static FfxErrorCode cbCreateRes(FfxInterface* I,
                             fmt, usage, &r->img, &r->mem, &r->view,
                             &r->allocationSize);
         if (vr) return FFX_ERROR_BACKEND_API_ERROR;
-        r->kind=RES_IMAGE; r->fmt=fmt; r->w=desc->width; r->h=desc->height>0?desc->height:1;
+        r->kind=RES_IMAGE; r->fmt=fmt; r->aspectMask=aspectForFormat(fmt); r->w=desc->width; r->h=desc->height>0?desc->height:1;
         r->needsInit=1;  /* needs UNDEFINED→GENERAL transition before first use */
     } else {
         if (desc->type != FFX_RESOURCE_TYPE_BUFFER)
@@ -1001,6 +1017,7 @@ static FfxErrorCode cbRegisterRes(FfxInterface* I,
         r->w=in->description.width;
         r->h=in->description.height>0?in->description.height:1;
         r->fmt=fmt;
+        r->aspectMask = state->aspectMask ? state->aspectMask : aspectForFormat(fmt);
         r->apiState = in->state;
         r->layout = state->layout;
         r->stageMask = state->stageMask;
@@ -1228,6 +1245,7 @@ static FfxErrorCode cbScheduleJob(FfxInterface* I, const FfxGpuJobDescription* j
 // ── image layout barrier ──────────────────────────────────────────────────────
 
 static void imgBarrier(VkCommandBuffer cmd, VkImage img,
+    VkImageAspectFlags aspectMask,
     VkImageLayout from, VkImageLayout to,
     VkAccessFlags sa, VkAccessFlags da,
     VkPipelineStageFlags ss, VkPipelineStageFlags ds)
@@ -1239,7 +1257,8 @@ static void imgBarrier(VkCommandBuffer cmd, VkImage img,
     b.oldLayout=from; b.newLayout=to;
     b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
     b.image=img;
-    b.subresourceRange=(VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+    b.subresourceRange=(VkImageSubresourceRange){
+        aspectMask ? aspectMask : VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdPipelineBarrier(cmd,ss,ds,0,0,NULL,0,NULL,1,&b);
 }
 
@@ -1255,7 +1274,7 @@ static void transitionExternalImagesToCompute(FfxFsr4VkContext* c,
             ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : r->stageMask;
         VkAccessFlags srcAccess = r->layout == VK_IMAGE_LAYOUT_UNDEFINED
             ? 0u : r->accessMask;
-        imgBarrier(cmd, r->img, r->layout, VK_IMAGE_LAYOUT_GENERAL,
+        imgBarrier(cmd, r->img, r->aspectMask, r->layout, VK_IMAGE_LAYOUT_GENERAL,
             srcAccess, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
             srcStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         r->layout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1274,7 +1293,7 @@ static FfxErrorCode restoreExternalImages(FfxFsr4VkContext* c,
         if (!r->external || r->kind != RES_IMAGE || !r->img ||
             !r->externalStateKnown || !r->externalTouched)
             continue;
-        imgBarrier(cmd, r->img, r->layout, r->restoreLayout,
+        imgBarrier(cmd, r->img, r->aspectMask, r->layout, r->restoreLayout,
             r->accessMask, r->restoreAccessMask,
             r->stageMask, r->restoreStageMask);
         r->layout = r->restoreLayout;
@@ -1492,7 +1511,7 @@ static FfxErrorCode cbExecuteJobs(FfxInterface* I, FfxCommandList cl, FfxUInt32 
         int init_count = 0;
         for (uint32_t i = 0; i < c->resCount; i++) {
             if (c->res[i].kind == RES_IMAGE && c->res[i].needsInit && c->res[i].img) {
-                imgBarrier(cmd, c->res[i].img,
+                imgBarrier(cmd, c->res[i].img, c->res[i].aspectMask,
                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                     0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -1521,7 +1540,7 @@ static FfxErrorCode cbExecuteJobs(FfxInterface* I, FfxCommandList cl, FfxUInt32 
                     if (!r->buf) EXECUTE_FAIL(FFX_ERROR_INVALID_ARGUMENT);
                     vkCmdFillBuffer(cmd,r->buf,0,VK_WHOLE_SIZE,0);
                 } else if (r->kind==RES_IMAGE && r->img) {
-                    imgBarrier(cmd,r->img,
+                    imgBarrier(cmd,r->img,r->aspectMask,
                         VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,
                         VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -1536,7 +1555,7 @@ static FfxErrorCode cbExecuteJobs(FfxInterface* I, FfxCommandList cl, FfxUInt32 
                            sizeof(cv.float32));
                     VkImageSubresourceRange sr={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
                     vkCmdClearColorImage(cmd,r->img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&cv,1,&sr);
-                    imgBarrier(cmd,r->img,
+                    imgBarrier(cmd,r->img,r->aspectMask,
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL,
                         VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,
                         VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);

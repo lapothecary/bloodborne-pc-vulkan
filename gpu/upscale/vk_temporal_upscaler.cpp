@@ -1121,7 +1121,8 @@ TemporalUpscaler::PrePostHdrResult TemporalUpscaler::RunPrePostHdr(
             fsr4_linear_frame = false;
             dispatched = RecordFsr4(cmdbuf,
                                     {input_color, input_color_view, source_width, source_height},
-                                    {input_depth, input_depth_view, source_width, source_height},
+                                    {input_depth, input_depth_view, source_width, source_height,
+                                     depth_format},
                                     w, h, ow, oh, frame_ms);
             if (dispatched && has_reactive) {
                 RecordFsr4Reactive(cmdbuf, input_color_view, w, h, ow, oh);
@@ -1310,6 +1311,7 @@ void TemporalUpscaler::ReleaseUpscalerResources() {
     live_color_fmt = live_depth_fmt = vk::Format::eUndefined;
     width = height = out_width = out_height = 0;
     opaque_valid = false;
+    opaque_layout_general = false;
     reset = true;
 }
 
@@ -1551,6 +1553,7 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     taa_next = 0;
     CreatePipelines();
     opaque_valid = false;
+    opaque_layout_general = false;
     reset = true;
     resources_ready = true;
     resources_fsr4 = use_fsr4;
@@ -1754,8 +1757,11 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
     cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1,.pMemoryBarriers = &inputs});
     // Histories alternate between reads and writes. Queue ordering plus this dependency
     // protects both the previous write and a reused destination's previous read.
-    std::array<vk::ImageMemoryBarrier2, 2> barriers{};
-    for (u32 i = 0; i < barriers.size(); ++i) {
+    // Also transition `opaque_image` from eUndefined -> eGeneral on the first TAA dispatch
+    // after resource creation when `CaptureOpaque` hasn't run yet (closes VUID-09600 on binding 6).
+    std::array<vk::ImageMemoryBarrier2, 3> barriers{};
+    u32 barrier_count = 2u;
+    for (u32 i = 0; i < 2u; ++i) {
         barriers[i] = {.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
             .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite |
                              vk::AccessFlagBits2::eShaderStorageWrite,
@@ -1767,7 +1773,19 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
             .image = vk::Image(taa_history[i]),
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
     }
-    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(barriers.size()),
+    if (!opaque_layout_general && opaque_image) {
+        barriers[barrier_count++] = {
+            .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
+            .srcAccessMask = vk::AccessFlagBits2::eNone,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = vk::Image(opaque_image),
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
+        opaque_layout_general = true;
+    }
+    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = barrier_count,
                              .pImageMemoryBarriers = barriers.data()});
     const bool use_reactive = has_reactive && bool(reactive_view);
     const std::array<vk::ImageView, 8> views{
@@ -2301,6 +2319,7 @@ bool TemporalUpscaler::OnBlendedSceneDraw() {
                    vk::AccessFlagBits2::eShaderRead);
     });
     opaque_valid = true;
+    opaque_layout_general = true;
     return true;
 }
 
@@ -2506,7 +2525,8 @@ void TemporalUpscaler::Run() {
         dispatched = true;
     } else if (UseFsr4()) {
         dispatched = RecordFsr4(cmdbuf, {input_color, input_color_view, w, h},
-                                {input_depth, input_depth_view, w, h}, w, h, ow, oh, frame_ms);
+                                {input_depth, input_depth_view, w, h, depth_format}, w, h, ow, oh,
+                                frame_ms);
         if (dispatched && has_reactive) {
             RecordFsr4Reactive(cmdbuf, input_color_view, w, h, ow, oh);
         }
@@ -3858,8 +3878,8 @@ void TemporalUpscaler::RunScaled() {
                          source_height};
             }
             ok4 = RecordFsr4(cmdbuf, input,
-                            {depth_image, depth_view, source_width, source_height}, w, h, ow,
-                            oh, frame_ms);
+                            {depth_image, depth_view, source_width, source_height, depth_format},
+                            w, h, ow, oh, frame_ms);
             if (ok4 && fsr4_linear_frame) {
                 const vk::MemoryBarrier2 upscaled{
                     .srcStageMask = all, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,

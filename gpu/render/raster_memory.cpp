@@ -3114,7 +3114,14 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
             rs.color_attachments[cb].image_layout = image.backing->state.layout;
             rs.color_attachments[cb].clear_value = clear_value.color.uint32;
             rs.color_attachments[cb].is_clear = is_clear ? 1u : 0u;
-            render_targets.color_formats[cb] = image.info.pixel_format;
+            // Match exact `VkImageView` format (image_view.cpp:187) so aliased RT views
+            // (e.g. RT4 `B10G11R11_UFLOAT_PACK32` on a 32-bit `R8G8B8A8_UNORM` backing image)
+            // never violate VUID-vkCmdDrawIndexedIndirectCount-dynamicRenderingUnusedAttachments-08911.
+            const vk::Format raw_view_fmt = static_cast<vk::Format>(
+                SelectAttachmentViewFormatRaw(static_cast<u32>(view.info.format),
+                                              static_cast<u32>(image.info.pixel_format)));
+            render_targets.color_formats[cb] =
+                instance.GetSupportedFormat(raw_view_fmt, image.format_features);
         }
 
         if (all_ok) {
@@ -3194,7 +3201,8 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
                     rs.depth_stencil_attachment.depth_clear = is_depth_clear;
                     rs.depth_stencil_attachment.has_stencil = has_stencil;
                     rs.depth_stencil_attachment.stencil_clear = is_stencil_clear;
-                    render_targets.depth_format = dimg.info.pixel_format;
+                    render_targets.depth_format =
+                        instance.GetSupportedFormat(dimg.info.pixel_format, dimg.format_features);
                 }
             }
         }

@@ -1021,6 +1021,23 @@ static void TestBucketOverflowClampAndMaterialZeroGuard() {
     static_assert(IsGbufSubmeshMaterialValid(false, 1u, 0u)); // Bindless OFF allowed
 }
 
+static void TestAttachmentViewFormatAliasingSelection() {
+    // VUID-vkCmdDrawIndexedIndirectCount-dynamicRenderingUnusedAttachments-08911:
+    // RT4 aliases a 32-bit `R8G8B8A8_UNORM` (37) backing image with a
+    // `B10G11R11_UFLOAT_PACK32` (122) `VkImageView`; dynamic-rendering PSOs MUST use the
+    // view format rather than the backing format, falling back only when view format is 0.
+    constexpr uint32_t kVkFmtUndefined = 0u;
+    constexpr uint32_t kVkFmtR8G8B8A8Unorm = 37u;
+    constexpr uint32_t kVkFmtB10G11R11UfloatPack32 = 122u;
+    static_assert(SelectAttachmentViewFormatRaw(kVkFmtB10G11R11UfloatPack32,
+                                                kVkFmtR8G8B8A8Unorm) ==
+                  kVkFmtB10G11R11UfloatPack32);
+    static_assert(SelectAttachmentViewFormatRaw(kVkFmtUndefined, kVkFmtR8G8B8A8Unorm) ==
+                  kVkFmtR8G8B8A8Unorm);
+    static_assert(SelectAttachmentViewFormatRaw(kVkFmtR8G8B8A8Unorm, kVkFmtR8G8B8A8Unorm) ==
+                  kVkFmtR8G8B8A8Unorm);
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -1041,6 +1058,7 @@ int main() {
     TestStaticDrawGroupTableInternAndGc();
     TestDirtyPageBitsetCoalescingAndBudget();
     TestBucketOverflowClampAndMaterialZeroGuard();
+    TestAttachmentViewFormatAliasingSelection();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

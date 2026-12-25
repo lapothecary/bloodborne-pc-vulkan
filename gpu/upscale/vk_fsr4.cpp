@@ -226,6 +226,20 @@ struct Fsr4Upscaler::Impl {
         }
     }
 
+    static VkImageAspectFlags AspectMaskForFormat(vk::Format fmt) noexcept {
+        switch (fmt) {
+        case vk::Format::eD32SfloatS8Uint:
+        case vk::Format::eD24UnormS8Uint:
+        case vk::Format::eD16UnormS8Uint:
+            return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        case vk::Format::eD32Sfloat:
+        case vk::Format::eD16Unorm:
+            return VK_IMAGE_ASPECT_DEPTH_BIT;
+        default:
+            return VK_IMAGE_ASPECT_COLOR_BIT;
+        }
+    }
+
     VkResult Register(const Image& image, VkAccessFlags access) {
         const FfxFsr4VkExternalImageState state{
             .structSize = sizeof(FfxFsr4VkExternalImageState),
@@ -237,6 +251,7 @@ struct Fsr4Upscaler::Impl {
             .restoreLayout = VK_IMAGE_LAYOUT_GENERAL,
             .restoreStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             .restoreAccessMask = access,
+            .aspectMask = AspectMaskForFormat(image.format),
         };
         return ffxFsr4VkSetExternalImageState(&backend, &state);
     }

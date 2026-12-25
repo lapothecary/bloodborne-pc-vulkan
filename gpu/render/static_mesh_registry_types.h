@@ -1212,4 +1212,12 @@ private:
     return !(bindless_on && pso_bucket_id != 0u && material_id == 0u);
 }
 
+/// Dynamic-rendering view-format selector (VUID-08911): prefers the explicit `VkImageView`
+/// format (e.g. `VK_FORMAT_B10G11R11_UFLOAT_PACK32` aliasing a 32-bit `VK_FORMAT_R8G8B8A8_UNORM`
+/// backing image on RT4), falling back to `backing_format` only when `view_format == 0` (`eUndefined`).
+[[nodiscard]] constexpr uint32_t SelectAttachmentViewFormatRaw(uint32_t view_format,
+                                                               uint32_t backing_format) noexcept {
+    return (view_format != 0u) ? view_format : backing_format;
+}
+
 } // namespace Vulkan
