@@ -247,6 +247,7 @@ constexpr size_t kMapClusterDrawGroupOffset     = 0x80u;  // uint32_t mapDrawGro
 constexpr size_t kMapClusterBModelHolderOffset  = 0xb8u;  // *(node+0xb8) -> +0x08 = GXModelMeshResource* (0x1d24688)
 constexpr size_t kMapClusterBWindHandleOffset   = 0x628u; // 0x01d24a17: != -1 -> calls sub_2313870 foliage wind
 constexpr size_t kMapClusterBMatPtrBaseOffset   = 0x6f8u; // *(node + ((node[0x830]>>4)&1)*24 + 0x6f8) = float[12] (0x1d246eb)
+constexpr size_t kMapClusterBLodPtrOffset       = 0x770u; // *(const int32_t**)(node + 0x770) + *(int32_t*)0x5587d20 clamped [0,2] (0x1d24877)
 constexpr size_t kMapClusterBFlagsOffset        = 0x830u; // bit0=visible, bit4=active matrix bank (0x1d244c0)
 constexpr size_t kMapClusterAFlagsOffset        = 0x828u; // bit0=visible (0x1d1b184)
 constexpr size_t kModelInsModelResOffset          = 0x50u;  // GXModelMeshResource* (0x1d6f9d0)
@@ -262,7 +263,8 @@ constexpr size_t kModelInsRootMatSlotOffset       = 0x4ecu;
 constexpr size_t kModelInsVisibleOffset           = 0x530u;
 constexpr size_t kDispMaskLoOffset                = 0x170u; // uint64_t ModelDispMask lo (0x1d70109)
 constexpr size_t kDispMaskHiOffset                = 0x178u; // uint64_t ModelDispMask hi (0x1d70110)
-constexpr size_t kCustomMatResolverActiveOffset   = 0x91u;  // uint8_t != 0 -> overrides materialResolver (0x1d6fd9a)
+constexpr size_t kCustomMatResolverActiveOffset   = 0x91u;  // uint8_t != 0 -> overrides ovr via *(p4b0+0x30) (0x1d6fd9a)
+constexpr size_t kCustomMatResolverOvrPtrOffset   = 0x30u;  // void* ovr passed to Material_BindTexturesOvr (0x1d6fda3)
 constexpr size_t kMatArrayCountOffset           = 0x58u;
 constexpr size_t kMatArrayDataOffset            = 0x60u;
 constexpr uint32_t kMaxStaticObjMatrices        = 64u;
@@ -290,6 +292,8 @@ constexpr size_t kModelResMatTableEndOffset     = 0x228u; // void** matTableEnd 
 constexpr size_t kModelResMatMaskOrOffset       = 0x248u; // uint32_t OR of resolvedMat+0x18
 constexpr size_t kModelResLayer24FlagOffset     = 0x250u; // uint8_t special layer 0x24 (skipped in shadows)
 constexpr size_t kModelResGpuReadyOffset        = 0x2ccu; // uint8_t 1 when GPU buffers uploaded
+constexpr size_t kModelResTexOvrLod2Offset      = 0x378u; // void* ovr when (m[0x458]&2)!=0 && lod>=2 (0x1d6fc54)
+constexpr size_t kModelResTexOvrLod01Offset     = 0x380u; // void* ovr when (m[0x458]&2)!=0 && lod<=1 (0x1d6fc4b)
 
 constexpr size_t kMeshEntryStride               = 0x48u;
 constexpr size_t kMeshEntryMatIndexOffset       = 0x00u;  // uint16_t matIndex
@@ -352,6 +356,7 @@ constexpr size_t kMatTexEntryUvScaleYOffset     = 0x18u;  // float UV scale Y
 constexpr size_t kMatTexEntryWrapUOffset        = 0x1cu;  // uint8_t FLVER2 wrapU (0x0e55eb7 [rbp-0x4c]: 1=Repeat, 0=Clamp)
 constexpr size_t kMatTexEntryWrapVOffset        = 0x1du;  // uint8_t FLVER2 wrapV (0x0e55ebd [rbp-0x4b]: 1=Repeat, 0=Clamp)
 constexpr size_t kMatTexEntrySemNameOffset      = 0x20u;  // const char16_t* semanticName (0x0e55ec4 [rbp-0x48], from 0x5360720/0x0e44d40)
+constexpr size_t kMatTexEntryOvrKeyOffset       = 0x28u;  // uint32_t ovrKey passed to ovr->vtbl[3](ovr, ovrKey) (0x0e557f0)
 constexpr uint64_t kVmaVtblCgShaderResourceView = 0x0535f460ULL; // Sealed from 0x2166ad8 GXDevice::CreateShaderResourceView (0x21669a0, bindFlags&0x08)
 constexpr uint64_t kVmaVtblCgUnorderedAccessView = 0x0535f480ULL; // Sealed from 0x2166c99 GXDevice::CreateUnorderedAccessView (0x2166b60, bindFlags&0x80)
 constexpr size_t kCgSrvTSharpOffset             = 0x10u;  // 8-dword GCN T# inside CGShaderResourceView (0x2166afb / CGShaderResourceBinderGnm:1635)
@@ -416,6 +421,8 @@ constexpr size_t kEnvHostProbeMapPtrOffset      = 0x978u;
 constexpr size_t kLightMgrLightEnvTableOffset   = 0x5898u; // LightEnvTable object (passed to 0x22193d0)
 constexpr size_t kLightMgrEnvTableBaseOffset    = 0x58a0u; // void* tbl[8] -> +hi*48+4 = live mat_id (0..223)
 constexpr size_t kLightMgrLightEnvCountOffset   = 0x58e0u; // uint32_t count[8] per worker
+constexpr size_t kLightMgrLightEnvUniqueArrOff  = 0x5920u; // lightMgr+0x5898+0x88: const uint8_t* compacted unique[<=224] (stride 0x30)
+constexpr size_t kLightMgrLightEnvUniqueCntOff  = 0x5928u; // lightMgr+0x5898+0x90: uint32_t uniqueCnt (0x2219540 epilogue 0x295af1f)
 constexpr size_t kLightMgrUseEnvTableFlagOffset = 0x5940u; // u8 != 0 -> LightEnvTable else EnvProbeMap
 constexpr size_t kLightMgrDefaultTintCbWrapOff  = 0x5a38u; // void* wrap -> [+0x00] = CGBuffer* (PS CB0 tint)
 constexpr uint64_t kVmaFnLightEnvTableFindOrInsert = 0x022193d0ULL; // uint64_t (void* tbl, const void* p108, p110, p120, p128, float f118, f130)
@@ -667,11 +674,248 @@ __attribute__((visibility("hidden"))) extern uint64_t g_gbuf_placeholder_ents_ac
 __attribute__((visibility("hidden"))) extern uint64_t g_gbuf_placeholder_ents_total;
 __attribute__((visibility("hidden"))) extern uint64_t g_gbuf_placeholder_resynced;
 
-inline bool LookupRtSkipTableLockFree(const GxRtMixedSkipEntry* table,
-                                      const void* modelRes,
-                                      uint64_t& outMaskLo,
-                                      uint64_t& outMaskHi,
-                                      uint32_t* outDiagReason = nullptr) noexcept {
+inline uint64_t RtSkipHashPtr(uintptr_t key) noexcept {
+    uint64_t h = static_cast<uint64_t>(key);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    return h;
+}
+
+inline uint32_t RtSkipPackState(uint32_t total, uint32_t ready, uint32_t poisoned) noexcept {
+    return (total & 0x7FFFu) | ((ready & 0x7FFFu) << 15u) | ((poisoned & 1u) << 30u);
+}
+
+inline void RtSkipTableOnRegister(GxRtMixedSkipEntry* table, uintptr_t key, uint64_t maskLo,
+                                  uint64_t maskHi, uint32_t curFrame) noexcept {
+    if (key <= 1u || (maskLo | maskHi) == 0ULL) {
+        return;
+    }
+    constexpr uint32_t mask = kRtMixedSkipSlots - 1u;
+    const uint32_t base = static_cast<uint32_t>(RtSkipHashPtr(key)) & mask;
+    int emptySlot = -1;
+    int freeSlot = -1;
+    for (uint32_t probe = 0u; probe < 32u; ++probe) {
+        const uint32_t idx = (base + probe) & mask;
+        auto& e = table[idx];
+        if (e.modelResPtr == key) {
+            const uint32_t st = e.state;
+            uint32_t total = st & 0x7FFFu;
+            uint32_t ready = (st >> 15u) & 0x7FFFu;
+            uint32_t poisoned = (st >> 30u) & 1u;
+            // NEVER reset `total` back to 1 on frame-age staleness while live owners still hold
+            // `total > 0`: a building outside the frustum for >64 frames still lives in `g_mdi_table`,
+            // and dropping its ownership count would allow RT to skip its legacy draw when unready.
+            if (total == 0u) {
+                __atomic_store_n(&e.state, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&e.skipMaskLo, maskLo, __ATOMIC_RELAXED);
+                __atomic_store_n(&e.skipMaskHi, maskHi, __ATOMIC_RELAXED);
+                __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
+                __atomic_store_n(&e.state, RtSkipPackState(1u, 0u, 0u), __ATOMIC_RELEASE);
+                return;
+            }
+            if ((e.skipMaskLo | e.skipMaskHi) == 0ULL) {
+                // Slot was created first by an unready placeholder owner; adopt real mask cleanly.
+                __atomic_store_n(&e.skipMaskLo, maskLo, __ATOMIC_RELAXED);
+                __atomic_store_n(&e.skipMaskHi, maskHi, __ATOMIC_RELAXED);
+            } else if (e.skipMaskLo != maskLo || e.skipMaskHi != maskHi) {
+                poisoned = 1u;
+            }
+            if (total < 0x7FFEu) {
+                ++total;
+            }
+            __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
+            __atomic_store_n(&e.state, RtSkipPackState(total, ready, poisoned), __ATOMIC_RELEASE);
+            return;
+        }
+        if (e.modelResPtr == 0u || e.modelResPtr == 1u) {
+            if (emptySlot < 0) {
+                emptySlot = static_cast<int>(idx);
+            }
+            if (e.modelResPtr == 0u) {
+                break;
+            }
+        } else if (freeSlot < 0 && (e.state & 0x7FFFu) == 0u) {
+            freeSlot = static_cast<int>(idx);
+        }
+    }
+    const int ins = (emptySlot >= 0) ? emptySlot : freeSlot;
+    if (ins < 0) {
+        return;
+    }
+    auto& e = table[ins];
+    __atomic_store_n(&e.state, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&e.modelResPtr, static_cast<uintptr_t>(1u), __ATOMIC_RELEASE);
+    __atomic_store_n(&e.skipMaskLo, maskLo, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.skipMaskHi, maskHi, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.state, RtSkipPackState(1u, 0u, 0u), __ATOMIC_RELEASE);
+    __atomic_store_n(&e.modelResPtr, key, __ATOMIC_RELEASE);
+}
+
+// Registers a placeholder/unready owner for `key` (`total += 1`, `ready` unchanged) so Render Thread
+// NEVER skips legacy draws for `key` while any placeholder sibling exists — in EITHER registration
+// order — yet cleanly recovers full MDI skip once the placeholder sibling retires/resyncs.
+inline void RtSkipTableOnRegisterUnready(GxRtMixedSkipEntry* table, uintptr_t key,
+                                         uint32_t curFrame) noexcept {
+    if (key <= 1u) {
+        return;
+    }
+    constexpr uint32_t mask = kRtMixedSkipSlots - 1u;
+    const uint32_t base = static_cast<uint32_t>(RtSkipHashPtr(key)) & mask;
+    int emptySlot = -1;
+    int freeSlot = -1;
+    for (uint32_t probe = 0u; probe < 32u; ++probe) {
+        const uint32_t idx = (base + probe) & mask;
+        auto& e = table[idx];
+        if (e.modelResPtr == key) {
+            const uint32_t st = e.state;
+            uint32_t total = st & 0x7FFFu;
+            const uint32_t ready = (st >> 15u) & 0x7FFFu;
+            const uint32_t poisoned = (st >> 30u) & 1u;
+            if (total < 0x7FFEu) {
+                ++total;
+            }
+            __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
+            __atomic_store_n(&e.state, RtSkipPackState(total, ready, poisoned), __ATOMIC_RELEASE);
+            return;
+        }
+        if (e.modelResPtr == 0u || e.modelResPtr == 1u) {
+            if (emptySlot < 0) {
+                emptySlot = static_cast<int>(idx);
+            }
+            if (e.modelResPtr == 0u) {
+                break;
+            }
+        } else if (freeSlot < 0 && (e.state & 0x7FFFu) == 0u) {
+            freeSlot = static_cast<int>(idx);
+        }
+    }
+    const int ins = (emptySlot >= 0) ? emptySlot : freeSlot;
+    if (ins < 0) {
+        return;
+    }
+    auto& e = table[ins];
+    __atomic_store_n(&e.state, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&e.modelResPtr, static_cast<uintptr_t>(1u), __ATOMIC_RELEASE);
+    __atomic_store_n(&e.skipMaskLo, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.skipMaskHi, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.state, RtSkipPackState(1u, 0u, 0u), __ATOMIC_RELEASE);
+    __atomic_store_n(&e.modelResPtr, key, __ATOMIC_RELEASE);
+}
+
+inline void RtSkipTableOnReady(GxRtMixedSkipEntry* table, uintptr_t key,
+                               uint32_t curFrame) noexcept {
+    if (key <= 1u) {
+        return;
+    }
+    constexpr uint32_t mask = kRtMixedSkipSlots - 1u;
+    const uint32_t base = static_cast<uint32_t>(RtSkipHashPtr(key)) & mask;
+    for (uint32_t probe = 0u; probe < 32u; ++probe) {
+        auto& e = table[(base + probe) & mask];
+        if (e.modelResPtr == 0u) {
+            return;
+        }
+        if (e.modelResPtr == key) {
+            const uint32_t st = e.state;
+            const uint32_t total = st & 0x7FFFu;
+            uint32_t ready = (st >> 15u) & 0x7FFFu;
+            const uint32_t poisoned = (st >> 30u) & 1u;
+            if (ready < total) {
+                ++ready;
+            }
+            __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
+            __atomic_store_n(&e.state, RtSkipPackState(total, ready, poisoned), __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+inline void RtSkipTableTouchFrame(GxRtMixedSkipEntry* table, uintptr_t key,
+                                  uint32_t curFrame) noexcept {
+    if (key <= 1u) {
+        return;
+    }
+    constexpr uint32_t mask = kRtMixedSkipSlots - 1u;
+    const uint32_t base = static_cast<uint32_t>(RtSkipHashPtr(key)) & mask;
+    for (uint32_t probe = 0u; probe < 32u; ++probe) {
+        auto& e = table[(base + probe) & mask];
+        if (e.modelResPtr == 0u) {
+            return;
+        }
+        if (e.modelResPtr == key) {
+            __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+}
+
+inline void RtSkipTableOnRetire(GxRtMixedSkipEntry* table, uintptr_t key,
+                                bool wasReadyPublished) noexcept {
+    if (key <= 1u) {
+        return;
+    }
+    constexpr uint32_t mask = kRtMixedSkipSlots - 1u;
+    const uint32_t base = static_cast<uint32_t>(RtSkipHashPtr(key)) & mask;
+    for (uint32_t probe = 0u; probe < 32u; ++probe) {
+        auto& e = table[(base + probe) & mask];
+        if (e.modelResPtr == 0u) {
+            return;
+        }
+        if (e.modelResPtr == key) {
+            const uint32_t st = e.state;
+            uint32_t total = st & 0x7FFFu;
+            uint32_t ready = (st >> 15u) & 0x7FFFu;
+            const uint32_t poisoned = (st >> 30u) & 1u;
+            if (total > 0u) {
+                --total;
+            }
+            if (wasReadyPublished && ready > 0u) {
+                --ready;
+            }
+            if (ready > total) {
+                ready = total;
+            }
+            if (total == 0u) {
+                __atomic_store_n(&e.state, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&e.modelResPtr, static_cast<uintptr_t>(1u), __ATOMIC_RELEASE);
+            } else {
+                __atomic_store_n(&e.state, RtSkipPackState(total, ready, poisoned),
+                                 __ATOMIC_RELEASE);
+            }
+            return;
+        }
+    }
+}
+
+inline void RtSkipTablePoisonIfPresent(GxRtMixedSkipEntry* table, uintptr_t key) noexcept {
+    if (key <= 1u) {
+        return;
+    }
+    constexpr uint32_t mask = kRtMixedSkipSlots - 1u;
+    const uint32_t base = static_cast<uint32_t>(RtSkipHashPtr(key)) & mask;
+    for (uint32_t probe = 0u; probe < 32u; ++probe) {
+        auto& e = table[(base + probe) & mask];
+        if (e.modelResPtr == 0u) {
+            return;
+        }
+        if (e.modelResPtr == key) {
+            const uint32_t st = e.state;
+            __atomic_store_n(&e.state, st | (1u << 30u), __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+inline bool LookupRtSkipTableAtFrame(const GxRtMixedSkipEntry* table,
+                                     const void* modelRes,
+                                     uint32_t curFrame,
+                                     uint64_t& outMaskLo,
+                                     uint64_t& outMaskHi,
+                                     uint32_t* outDiagReason = nullptr) noexcept {
     if (outDiagReason) {
         *outDiagReason = 1u; // miss
     }
@@ -679,15 +923,8 @@ inline bool LookupRtSkipTableLockFree(const GxRtMixedSkipEntry* table,
     if (key <= 1u) {
         return false;
     }
-    const uint32_t curFrame = __atomic_load_n(&g_rt_mixed_cur_frame, __ATOMIC_RELAXED);
-    uint64_t h = static_cast<uint64_t>(key);
-    h ^= h >> 33;
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 33;
-    h *= 0xc4ceb9fe1a85ec53ULL;
-    h ^= h >> 33;
     constexpr uint32_t mask = kRtMixedSkipSlots - 1u;
-    const uint32_t base = static_cast<uint32_t>(h) & mask;
+    const uint32_t base = static_cast<uint32_t>(RtSkipHashPtr(key)) & mask;
     for (uint32_t probe = 0u; probe < 32u; ++probe) {
         const auto& e = table[(base + probe) & mask];
         const uintptr_t cur = __atomic_load_n(&e.modelResPtr, __ATOMIC_ACQUIRE);
@@ -732,6 +969,16 @@ inline bool LookupRtSkipTableLockFree(const GxRtMixedSkipEntry* table,
         }
     }
     return false;
+}
+
+inline bool LookupRtSkipTableLockFree(const GxRtMixedSkipEntry* table,
+                                      const void* modelRes,
+                                      uint64_t& outMaskLo,
+                                      uint64_t& outMaskHi,
+                                      uint32_t* outDiagReason = nullptr) noexcept {
+    const uint32_t curFrame = __atomic_load_n(&g_rt_mixed_cur_frame, __ATOMIC_RELAXED);
+    return LookupRtSkipTableAtFrame(table, modelRes, curFrame, outMaskLo, outMaskHi,
+                                    outDiagReason);
 }
 
 inline bool LookupRtMixedSkipLockFree(const void* modelRes,
@@ -854,8 +1101,9 @@ __attribute__((visibility("hidden"))) uint32_t bb_gx_fill_active_draw_group(uint
 // and emits Op::GbufMdiDraw (deferred on CPU 3 until the first 6-MRT G-Buffer draw of pass 0x3e).
 __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(void* pRenderCtx, uint64_t visMask64, uint64_t packedFrameFlags) noexcept;
 // Resolves per-frame compacted `LightEnvTable` indices (`0..223`, `0xFF` = static fallback) for all
-// active static entities visited during `frameId`'s Main Scene pass (called after `0x2219540`).
+// live static entities (direct hit on Main Scene + compacted `uniqueArr` exact/k0 fallback for
+// entities occluded/unvisited by CPU 1 this frame). `outStats6` = `{active, resolved, sample_id,
+// fb_exact, fb_k0, miss}`.
 __attribute__((visibility("hidden"))) uint32_t bb_gx_resolve_gbuf_live_mat_ids(
-    uint32_t frameId, uint8_t* outIds, uint32_t maxIds,
-    uint32_t* outActive, uint32_t* outResolved, uint32_t* outSampleId) noexcept;
+    uint32_t frameId, uint8_t* outIds, uint32_t maxIds, uint32_t outStats6[6]) noexcept;
 }

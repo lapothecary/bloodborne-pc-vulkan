@@ -441,6 +441,12 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         return false;
     }
 
+    // Zero-lag reactive sync before culling/drawing: drain any DOL1/DOL2 or material texture
+    // evictions/rebinds (e.g., from TextureCache GC or MaterializePendingTextures since last submit)
+    // so `entity_gbuf_cold_ssbo_` and `material_ssbo_` never sample a reclaimed slot.
+    registry.SyncEntityDolSlots(&bindless, /*flush_dirty_ssbo=*/true);
+    bindless.FlushPendingMaterialPatches();
+
     // Account target audit strictly on live scene frames (skipping title/loading screens with 0
     // static instances so `tgt_ok + tgt_miss == frames_culled`).
     if (target_audit.valid && target_audit.color_count >= 6u && target_audit.has_depth) {
@@ -745,7 +751,7 @@ void VkGbufMdiPass::LogCbAuditLine(const char* tag, const GbufMdiFrameSubmit& fr
         "tgt=%ux%u(base=%ux%u proxy=%u mrt=0x%x motion=%u depth=%d stencil=%d) "
         "z_func=%u(en=%u) stencil(fsub=0x%02x live_op=0x%02x mask=0x%02x wmask=0x%02x en=%u) | "
         "gparam: spec_scale=%.3f lm=(powMin=%.3f dirBias=%.3f powExp=%.3f intScale=%.3f) "
-        "def_tint=(%.3f,%.3f,%.3f) lset_live(active=%u resolved=%u sample_id=%u) | "
+        "def_tint=(%.3f,%.3f,%.3f) lset_live(active=%u resolved=%u fb_exact=%u fb_k0=%u miss=%u sample_id=%u) | "
         "placeholder_ents=%llu(tot=%llu) resynced_ents=%llu legacy_gbuf_ovr_vs_plain=(%llu/%llu) | "
         "entity_cold(valid=%u dol1=%u/%u dol2=%u/%u pending_dol=%u tint=%u nonid_lmuv=%u "
         "mat_id_nz=%u) sample{lmuv=(%.3f,%.3f,%.3f,%.3f) tint=(%.2f,%.2f,%.2f) amb_w=%.2f "
@@ -773,6 +779,7 @@ void VkGbufMdiPass::LogCbAuditLine(const char* tag, const GbufMdiFrameSubmit& fr
         frame.default_lm_tint_spec[3], frame.gparam_lm[0], frame.gparam_lm[1], frame.gparam_lm[2],
         frame.gparam_lm[3], frame.default_lm_tint_spec[0], frame.default_lm_tint_spec[1],
         frame.default_lm_tint_spec[2], last_lset_audit_.active, last_lset_audit_.resolved,
+        last_lset_audit_.fb_exact, last_lset_audit_.fb_k0, last_lset_audit_.miss,
         last_lset_audit_.sample_id,
         static_cast<unsigned long long>(skip_stats.placeholder_active),
         static_cast<unsigned long long>(skip_stats.placeholder_total),

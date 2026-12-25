@@ -150,6 +150,21 @@ public:
     /// if its T# was cached and no ImageView is resident yet.
     void EnsureTextureKeyEnqueued(VAddr guest_addr, bool is_srgb) noexcept;
 
+    /// Refcounted external texture key subscription (e.g., `StaticMeshRegistry` entity DOL1/DOL2)
+    /// so cached `T#` descriptors and retry queues stay alive while entities reference the key.
+    void SubscribeExternalTexKey(VAddr guest_addr, bool is_srgb) noexcept;
+    void UnsubscribeExternalTexKey(VAddr guest_addr, bool is_srgb) noexcept;
+
+    /// Lock-free check + deadlock-free drain of `(key, active_slot)` changes produced by
+    /// `RegisterSampledImageView` / `UnregisterSampledImageView` / `MaterializePendingTextures`.
+    [[nodiscard]] bool HasPendingTexSlotEvents() const noexcept {
+        return has_pending_tex_slot_events_.load(std::memory_order_acquire);
+    }
+    void DrainTexSlotEvents(std::vector<BindlessTexSlotEvent>& out) noexcept;
+
+    /// Flushes any dirty `GpuMaterialEntry` patches immediately outside RenderPass (0-cost when clean).
+    void FlushPendingMaterialPatches();
+
     // ------------------------------------------------------------------------
     // Refcounted Material Table & G-Buffer Static Coverage Audit
     // ------------------------------------------------------------------------
@@ -267,6 +282,12 @@ private:
 
     BindlessPendingMaterializeQueue pending_materialize_;
     std::atomic<bool> has_pending_materialize_{false};
+
+    // External (per-entity DOL1/DOL2) key subscriptions + deduplicated slot-change event queue
+    // drained lock-order-safely on CPU 3 by `StaticMeshRegistry::SyncEntityDolSlots`.
+    std::unordered_map<BindlessTexLookupKey, u32, BindlessTexLookupKeyHash> external_tex_sub_refs_;
+    std::unordered_map<BindlessTexLookupKey, u32, BindlessTexLookupKeyHash> pending_tex_slot_events_;
+    std::atomic<bool> has_pending_tex_slot_events_{false};
 
     enum class PendingDiagReason : u8 {
         None = 0u,

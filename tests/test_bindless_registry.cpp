@@ -358,6 +358,106 @@ static void TestPendingMaterializeQueue() {
     assert(q.Empty());
 }
 
+static void TestEntityDolSlotReactiveEvictAndRebind() {
+    struct MockEntityCold {
+        uint16_t dol1_slot{0xFFFFu};
+        uint16_t dol2_slot{0xFFFFu};
+    };
+
+    BindlessSlotAllocator tex_alloc(64u, kBindlessReservedTextureSlots);
+    BindlessTextureLookupIndex lookup;
+    EntityDolSlotTracker tracker;
+    tracker.Reset(16u);
+    std::vector<MockEntityCold> cpu_cold(16u);
+
+    const uint64_t va_dol1 = 0x810010000ULL;
+    const uint64_t va_dol2_a = 0x810020000ULL;
+    const uint64_t va_dol2_b = 0x810030000ULL;
+    const uint64_t va_alien = 0x810090000ULL;
+
+    const uint32_t s_dol1 = tex_alloc.Allocate();
+    const uint32_t s_dol2_a = tex_alloc.Allocate();
+    const uint32_t s_dol2_b = tex_alloc.Allocate();
+    uint32_t active = kInvalidBindlessSlot;
+    assert(lookup.Insert(va_dol1, false, s_dol1, 2u, active) && active == s_dol1);
+    assert(lookup.Insert(va_dol2_a, false, s_dol2_a, 2u, active) && active == s_dol2_a);
+    assert(lookup.Insert(va_dol2_b, false, s_dol2_b, 2u, active) && active == s_dol2_b);
+
+    std::vector<BindlessTexLookupKey> enqueued;
+    uint32_t sub_balance = 0u;
+    auto do_lookup = [&](uint64_t va, bool is_srgb) { return lookup.Lookup(va, is_srgb); };
+    auto on_sub = [&](const BindlessTexLookupKey&) { ++sub_balance; };
+    auto on_unsub = [&](const BindlessTexLookupKey&) {
+        assert(sub_balance > 0u);
+        --sub_balance;
+    };
+    auto on_enqueue = [&](uint64_t va, bool is_srgb) {
+        enqueued.push_back(BindlessTexLookupKey{va, is_srgb});
+    };
+
+    // Two entities share DOL1 (`va_dol1`) and use distinct DOL2 (`va_dol2_a`, `va_dol2_b`).
+    tracker.SetEntityDols(3u, va_dol1, false, va_dol2_a, false, cpu_cold[3], do_lookup, on_sub,
+                          on_unsub, on_enqueue);
+    tracker.SetEntityDols(7u, va_dol1, false, va_dol2_b, false, cpu_cold[7], do_lookup, on_sub,
+                          on_unsub, on_enqueue);
+    assert(cpu_cold[3].dol1_slot == s_dol1 && cpu_cold[3].dol2_slot == s_dol2_a);
+    assert(cpu_cold[7].dol1_slot == s_dol1 && cpu_cold[7].dol2_slot == s_dol2_b);
+    assert(tracker.PendingEntityCount() == 0u);
+    assert(tracker.TrackedKeyCount() == 3u);
+    assert(sub_balance == 4u);
+    assert(enqueued.empty());
+
+    // Simulate TextureCache eviction of `va_dol2_a` (`UnregisterSampledImageView` + quarantine).
+    uint32_t fallback_slot = kInvalidBindlessSlot;
+    assert(lookup.Remove(va_dol2_a, false, s_dol2_a, fallback_slot));
+    assert(fallback_slot == kInvalidBindlessSlot);
+    assert(tex_alloc.Retire(s_dol2_a, 10u));
+
+    uint32_t dirty_min = UINT32_MAX, dirty_max = 0u;
+    const uint32_t patched_evict = tracker.ApplyTexSlotChange(
+        BindlessTexLookupKey{va_dol2_a, false}, fallback_slot, cpu_cold, dirty_min, dirty_max,
+        on_enqueue);
+    assert(patched_evict == 1u);
+    assert(cpu_cold[3].dol2_slot == 0xFFFFu);
+    assert(cpu_cold[3].dol1_slot == s_dol1);
+    assert(cpu_cold[7].dol2_slot == s_dol2_b);
+    assert(dirty_min == 3u && dirty_max == 4u);
+    assert(tracker.PendingEntityCount() == 1u);
+    assert(enqueued.size() == 1u && enqueued[0].guest_addr == va_dol2_a && !enqueued[0].is_srgb);
+
+    // Reclaim retired `s_dol2_a` and hand the EXACT SAME bindless slot to an alien texture.
+    assert(tex_alloc.ReclaimCompleted(10u) == 1u);
+    const uint32_t s_alien = tex_alloc.Allocate();
+    assert(s_alien == s_dol2_a);
+    assert(lookup.Insert(va_alien, false, s_alien, 2u, active) && active == s_alien);
+    dirty_min = UINT32_MAX;
+    dirty_max = 0u;
+    assert(tracker.ApplyTexSlotChange(BindlessTexLookupKey{va_alien, false}, active, cpu_cold,
+                                      dirty_min, dirty_max, on_enqueue) == 0u);
+    // Entity 3 MUST remain safely at 0xFFFFu and NEVER sample the alien texture in `s_dol2_a`!
+    assert(cpu_cold[3].dol2_slot == 0xFFFFu);
+    assert(dirty_min == UINT32_MAX && dirty_max == 0u);
+
+    // Materialize `va_dol2_a` back into a brand-new bindless slot -> entity 3 auto-heals!
+    const uint32_t s_dol2_a_new = tex_alloc.Allocate();
+    assert(s_dol2_a_new != s_dol2_a);
+    assert(lookup.Insert(va_dol2_a, false, s_dol2_a_new, 2u, active) && active == s_dol2_a_new);
+    const uint32_t patched_rebind = tracker.ApplyTexSlotChange(
+        BindlessTexLookupKey{va_dol2_a, false}, active, cpu_cold, dirty_min, dirty_max, on_enqueue);
+    assert(patched_rebind == 1u);
+    assert(cpu_cold[3].dol2_slot == s_dol2_a_new);
+    assert(dirty_min == 3u && dirty_max == 4u);
+    assert(tracker.PendingEntityCount() == 0u);
+
+    // Tombstone entities -> clean refcount unsubscribe & zero leaked keys.
+    tracker.ClearEntity(3u, on_unsub);
+    assert(tracker.TrackedKeyCount() == 2u); // `va_dol1` still owned by entity 7
+    assert(sub_balance == 2u);
+    tracker.ClearEntity(7u, on_unsub);
+    assert(tracker.TrackedKeyCount() == 0u);
+    assert(sub_balance == 0u);
+}
+
 int main() {
     TestEnvParser();
     TestMaterialEntryLayoutAndHash();
@@ -368,6 +468,7 @@ int main() {
     TestStagingRingTracker();
     TestGbufAuditStats();
     TestPendingMaterializeQueue();
-    std::printf("[bindless-registry-test] All 9 test suites PASSED!\n");
+    TestEntityDolSlotReactiveEvictAndRebind();
+    std::printf("[bindless-registry-test] All 10 test suites PASSED!\n");
     return 0;
 }

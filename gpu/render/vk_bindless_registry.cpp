@@ -525,11 +525,22 @@ void BindlessRegistry::RecordPendingDiagLocked(const BindlessTexLookupKey& key, 
 
 void BindlessRegistry::RepatchMaterialsForTexKeyLocked(const BindlessTexLookupKey& key,
                                                        u32 active_slot) noexcept {
+    // Always record the slot change for external subscribers (per-entity DOL1/DOL2 in
+    // `StaticMeshRegistry`) BEFORE early-returning on `tex_key_to_mat_subs_`.
+    const bool valid = (active_slot != kInvalidBindlessSlot && active_slot <= 0xFFFFu);
+    pending_tex_slot_events_[key] = valid ? active_slot : kInvalidBindlessSlot;
+    has_pending_tex_slot_events_.store(true, std::memory_order_release);
+
+    const bool has_ext_sub = (external_tex_sub_refs_.find(key) != external_tex_sub_refs_.end());
     auto it = tex_key_to_mat_subs_.find(key);
     if (it == tex_key_to_mat_subs_.end()) {
+        if (!valid && has_ext_sub) {
+            if (pending_materialize_.Enqueue(key)) {
+                has_pending_materialize_.store(true, std::memory_order_release);
+            }
+        }
         return;
     }
-    const bool valid = (active_slot != kInvalidBindlessSlot && active_slot <= 0xFFFFu);
     bool any_became_pending = false;
     for (auto& sub : it->second) {
         if (!material_table_.IsLive(sub.mat_id)) {
@@ -557,7 +568,7 @@ void BindlessRegistry::RepatchMaterialsForTexKeyLocked(const BindlessTexLookupKe
         if (!diag_pending_state_.empty()) {
             diag_pending_state_.erase(key);
         }
-    } else if (any_became_pending) {
+    } else if (any_became_pending || has_ext_sub) {
         // An ImageView was evicted or replaced while live materials still subscribe to `key`:
         // re-enqueue immediately so `MaterializePendingTextures` self-heals back to 100.0%
         // whenever guest pages remain mapped (or cleans up cleanly when the chunk retires).
@@ -642,9 +653,10 @@ void BindlessRegistry::NoteMaterialTexTSharpsGlobal(const u32* tsharps_8dw, u32 
         const bool is_srgb = IsVkFormatSrgb(vk_fmt);
         const BindlessTexLookupKey key{img.Address(), is_srgb};
         inst->pending_materialize_.CacheTSharp(key, arr);
-        // If a material already subscribed while waiting for T#, queue it now.
+        // If a material or entity DOL already subscribed while waiting for T#, queue it now.
         if (inst->tex_lookup_.Lookup(key.guest_addr, key.is_srgb) == kInvalidBindlessSlot &&
-            inst->tex_key_to_mat_subs_.find(key) != inst->tex_key_to_mat_subs_.end()) {
+            (inst->tex_key_to_mat_subs_.find(key) != inst->tex_key_to_mat_subs_.end() ||
+             inst->external_tex_sub_refs_.find(key) != inst->external_tex_sub_refs_.end())) {
             if (inst->pending_materialize_.Enqueue(key)) {
                 inst->has_pending_materialize_.store(true, std::memory_order_release);
             }
@@ -819,6 +831,66 @@ void BindlessRegistry::EnsureTextureKeyEnqueued(VAddr guest_addr, bool is_srgb) 
     if (pending_materialize_.Enqueue(BindlessTexLookupKey{guest_addr, is_srgb})) {
         has_pending_materialize_.store(true, std::memory_order_release);
     }
+}
+
+void BindlessRegistry::SubscribeExternalTexKey(VAddr guest_addr, bool is_srgb) noexcept {
+    if (guest_addr == 0u) {
+        return;
+    }
+    std::scoped_lock lk{mutex_};
+    if (!initialized_) {
+        return;
+    }
+    ++external_tex_sub_refs_[BindlessTexLookupKey{guest_addr, is_srgb}];
+}
+
+void BindlessRegistry::UnsubscribeExternalTexKey(VAddr guest_addr, bool is_srgb) noexcept {
+    if (guest_addr == 0u) {
+        return;
+    }
+    std::scoped_lock lk{mutex_};
+    if (!initialized_) {
+        return;
+    }
+    const BindlessTexLookupKey key{guest_addr, is_srgb};
+    auto it = external_tex_sub_refs_.find(key);
+    if (it == external_tex_sub_refs_.end()) {
+        return;
+    }
+    if (it->second <= 1u) {
+        external_tex_sub_refs_.erase(it);
+        if (tex_key_to_mat_subs_.find(key) == tex_key_to_mat_subs_.end()) {
+            pending_materialize_.EraseKey(key);
+            diag_pending_state_.erase(key);
+        }
+    } else {
+        --it->second;
+    }
+}
+
+void BindlessRegistry::DrainTexSlotEvents(std::vector<BindlessTexSlotEvent>& out) noexcept {
+    out.clear();
+    if (!has_pending_tex_slot_events_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::scoped_lock lk{mutex_};
+    if (pending_tex_slot_events_.empty()) {
+        has_pending_tex_slot_events_.store(false, std::memory_order_release);
+        return;
+    }
+    out.reserve(pending_tex_slot_events_.size());
+    for (const auto& [k, slot] : pending_tex_slot_events_) {
+        out.push_back(BindlessTexSlotEvent{k, slot});
+    }
+    pending_tex_slot_events_.clear();
+    has_pending_tex_slot_events_.store(false, std::memory_order_release);
+}
+
+void BindlessRegistry::FlushPendingMaterialPatches() {
+    if (!IsAvailable()) {
+        return;
+    }
+    FlushDirtyMaterials();
 }
 
 BindlessMaterialCbAuditSample BindlessRegistry::SnapshotMaterialCbAudit() const noexcept {
@@ -1026,8 +1098,10 @@ void BindlessRegistry::ReleaseMaterial(u32 mat_id, u64 retire_tick) noexcept {
         }
         if (subs.empty()) {
             tex_key_to_mat_subs_.erase(it);
-            pending_materialize_.EraseKey(tkey);
-            diag_pending_state_.erase(tkey);
+            if (external_tex_sub_refs_.find(tkey) == external_tex_sub_refs_.end()) {
+                pending_materialize_.EraseKey(tkey);
+                diag_pending_state_.erase(tkey);
+            }
         }
     }
 }
@@ -1311,7 +1385,8 @@ void BindlessRegistry::MaterializePendingTextures(VideoCore::TextureCache& textu
         }
         for (const auto& [rkey, prev_retries] : retries) {
             if (tex_lookup_.Lookup(rkey.guest_addr, rkey.is_srgb) == kInvalidBindlessSlot &&
-                tex_key_to_mat_subs_.find(rkey) != tex_key_to_mat_subs_.end()) {
+                (tex_key_to_mat_subs_.find(rkey) != tex_key_to_mat_subs_.end() ||
+                 external_tex_sub_refs_.find(rkey) != external_tex_sub_refs_.end())) {
                 if (pending_materialize_.RequeueForRetry(rkey, prev_retries)) {
                     has_pending_materialize_.store(true, std::memory_order_release);
                 }

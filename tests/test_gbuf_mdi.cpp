@@ -13,7 +13,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
+#include "../dantelion_gx/include/gx_csm_shadow_layout.h"
 #include "render/bindless_registry_types.h"
 #include "render/static_mesh_registry_types.h"
 
@@ -248,12 +250,77 @@ static void TestStep32SkipMaskAndPacking() {
     }
 }
 
+static void TestRtGbufSkipUnreadyAndPlaceholderSafety() {
+    std::vector<gx_csm::GxRtMixedSkipEntry> table(gx_csm::kRtMixedSkipSlots);
+    const uintptr_t modelA = 0x0000000812340000ULL;
+    const uintptr_t modelB = 0x0000000812350000ULL;
+    const uintptr_t modelC = 0x0000000812360000ULL;
+    uint64_t outLo = 0ULL, outHi = 0ULL;
+    uint32_t diag = 0u;
+
+    // 1. Live unready sibling outside frustum >64 frames MUST NEVER have `total` reset to 1:
+    //    Entity 1 registers at frame 10 (stays unready, e.g. MegaIB OOM / pending upload).
+    gx_csm::RtSkipTableOnRegister(table.data(), modelA, 0x0FULL, 0ULL, 10u);
+    //    200 frames later (>64 frames), Entity 2 registers for the same modelRes and becomes ready.
+    gx_csm::RtSkipTableOnRegister(table.data(), modelA, 0x0FULL, 0ULL, 210u);
+    gx_csm::RtSkipTableOnReady(table.data(), modelA, 211u);
+    //    `total` MUST be 2 and `ready` MUST be 1 -> RT MUST NOT skip legacy (Entity 1 stays visible!).
+    assert(!gx_csm::LookupRtSkipTableAtFrame(table.data(), reinterpret_cast<const void*>(modelA),
+                                             211u, outLo, outHi, &diag));
+    assert(diag == 3u); // notReady
+    //    Once Entity 1 also becomes ready (`ready == total == 2`), RT skip activates cleanly.
+    gx_csm::RtSkipTableOnReady(table.data(), modelA, 212u);
+    assert(gx_csm::LookupRtSkipTableAtFrame(table.data(), reinterpret_cast<const void*>(modelA),
+                                            212u, outLo, outHi, &diag));
+    assert(diag == 0u && outLo == 0x0FULL && outHi == 0ULL);
+
+    // 2. Placeholder sibling registered AFTER a ready sibling (`modelB`):
+    //    Immediately blocks RT skip while placeholder waits for TPF, then cleanly recovers on resync!
+    gx_csm::RtSkipTableOnRegister(table.data(), modelB, 0x3FULL, 0ULL, 300u);
+    gx_csm::RtSkipTableOnReady(table.data(), modelB, 301u);
+    assert(gx_csm::LookupRtSkipTableAtFrame(table.data(), reinterpret_cast<const void*>(modelB),
+                                            301u, outLo, outHi, &diag));
+    assert(diag == 0u && outLo == 0x3FULL);
+    //    Placeholder sibling registers as unready owner (`total: 1 -> 2, ready: 1`).
+    gx_csm::RtSkipTableOnRegisterUnready(table.data(), modelB, 302u);
+    assert(!gx_csm::LookupRtSkipTableAtFrame(table.data(), reinterpret_cast<const void*>(modelB),
+                                             302u, outLo, outHi, &diag));
+    assert(diag == 3u); // notReady
+    //    Placeholder sibling retires for resync (`total: 2 -> 1, ready: 1`) -> skip recovers!
+    gx_csm::RtSkipTableOnRetire(table.data(), modelB, /*wasReadyPublished=*/false);
+    gx_csm::RtSkipTableTouchFrame(table.data(), modelB, 320u);
+    assert(gx_csm::LookupRtSkipTableAtFrame(table.data(), reinterpret_cast<const void*>(modelB),
+                                            320u, outLo, outHi, &diag));
+    assert(diag == 0u && outLo == 0x3FULL);
+
+    // 3. Placeholder sibling registered FIRST, BEFORE a ready sibling (`modelC`):
+    gx_csm::RtSkipTableOnRegisterUnready(table.data(), modelC, 400u);
+    gx_csm::RtSkipTableOnRegister(table.data(), modelC, 0x55ULL, 0x02ULL, 401u);
+    gx_csm::RtSkipTableOnReady(table.data(), modelC, 402u);
+    //    Ready sibling must NOT skip while placeholder sibling is still alive (`total=2, ready=1`).
+    assert(!gx_csm::LookupRtSkipTableAtFrame(table.data(), reinterpret_cast<const void*>(modelC),
+                                             402u, outLo, outHi, &diag));
+    assert(diag == 3u); // notReady
+    //    Once placeholder sibling retires for resync, ready sibling activates with adopted mask!
+    gx_csm::RtSkipTableOnRetire(table.data(), modelC, /*wasReadyPublished=*/false);
+    assert(gx_csm::LookupRtSkipTableAtFrame(table.data(), reinterpret_cast<const void*>(modelC),
+                                            402u, outLo, outHi, &diag));
+    assert(diag == 0u && outLo == 0x55ULL && outHi == 0x02ULL);
+
+    // 4. Permanent poison blocks RT skip cleanly.
+    gx_csm::RtSkipTablePoisonIfPresent(table.data(), modelC);
+    assert(!gx_csm::LookupRtSkipTableAtFrame(table.data(), reinterpret_cast<const void*>(modelC),
+                                             402u, outLo, outHi, &diag));
+    assert(diag == 2u); // poison
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
     TestSealedStructContracts();
     TestReverseZCameraRelativeFrustumExtraction();
     TestStep32SkipMaskAndPacking();
+    TestRtGbufSkipUnreadyAndPlaceholderSafety();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

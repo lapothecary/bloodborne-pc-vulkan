@@ -1011,4 +1011,192 @@ private:
     std::deque<BindlessTexLookupKey> queue_;
 };
 
+// ============================================================================
+// Pure CPU Reactive Entity DOL1/DOL2 Bindless Slot Tracker (Zero-Lag Evict/Rebind)
+// ============================================================================
+
+struct BindlessTexSlotEvent {
+    BindlessTexLookupKey key{};
+    uint32_t active_slot{kInvalidBindlessSlot};
+};
+
+/// Bidirectional reactive DOL1/DOL2 bindless slot subscription tracker for `GpuStaticEntityGbufCold`.
+/// Guarantees that whenever a DOL texture view is evicted/reclaimed in `BindlessRegistry`, every
+/// subscribed entity immediately resets its `dol1_slot`/`dol2_slot` to `0xFFFFu` (never sampling a
+/// reused slot belonging to another texture) and re-enqueues the key for self-healing materialization.
+class EntityDolSlotTracker {
+public:
+    struct EntityDolSub {
+        uint32_t entity_slot{0u};
+        uint8_t dol_idx{0u}; // 0 = dol1_slot, 1 = dol2_slot
+    };
+
+    void Reset(uint32_t max_entities) {
+        entity_keys_.assign(max_entities,
+                            std::array<BindlessTexLookupKey, 2>{BindlessTexLookupKey{},
+                                                                BindlessTexLookupKey{}});
+        key_to_subs_.clear();
+        pending_entities_.clear();
+    }
+
+    template <typename UnsubFn>
+    void ClearEntity(uint32_t eslot, UnsubFn&& on_key_unsubscribed) noexcept {
+        if (eslot >= entity_keys_.size()) {
+            return;
+        }
+        auto& keys = entity_keys_[eslot];
+        for (uint8_t d = 0u; d < 2u; ++d) {
+            const BindlessTexLookupKey k = keys[d];
+            if (k.guest_addr == 0u) {
+                continue;
+            }
+            keys[d] = BindlessTexLookupKey{};
+            auto it = key_to_subs_.find(k);
+            if (it != key_to_subs_.end()) {
+                auto& subs = it->second;
+                for (size_t i = 0; i < subs.size();) {
+                    if (subs[i].entity_slot == eslot && subs[i].dol_idx == d) {
+                        subs[i] = subs.back();
+                        subs.pop_back();
+                    } else {
+                        ++i;
+                    }
+                }
+                if (subs.empty()) {
+                    key_to_subs_.erase(it);
+                }
+            }
+            on_key_unsubscribed(k);
+        }
+        pending_entities_.erase(eslot);
+    }
+
+    template <typename ColdEntry, typename LookupFn, typename SubFn, typename UnsubFn,
+              typename EnqueueFn>
+    void SetEntityDols(uint32_t eslot, uint64_t dol1_va, bool dol1_srgb, uint64_t dol2_va,
+                       bool dol2_srgb, ColdEntry& cold, LookupFn&& lookup, SubFn&& on_key_subscribed,
+                       UnsubFn&& on_key_unsubscribed, EnqueueFn&& enqueue) {
+        if (eslot >= entity_keys_.size()) {
+            return;
+        }
+        ClearEntity(eslot, on_key_unsubscribed);
+        const uint64_t vas[2] = {dol1_va, dol2_va};
+        const bool srgbs[2] = {dol1_srgb, dol2_srgb};
+        cold.dol1_slot = 0xFFFFu;
+        cold.dol2_slot = 0xFFFFu;
+        bool any_pending = false;
+        for (uint8_t d = 0u; d < 2u; ++d) {
+            if (vas[d] == 0u) {
+                continue;
+            }
+            const BindlessTexLookupKey k{vas[d], srgbs[d]};
+            entity_keys_[eslot][d] = k;
+            key_to_subs_[k].push_back(EntityDolSub{eslot, d});
+            on_key_subscribed(k);
+            const uint32_t s = lookup(k.guest_addr, k.is_srgb);
+            if (s != kInvalidBindlessSlot && s <= 0xFFFFu) {
+                if (d == 0u) {
+                    cold.dol1_slot = static_cast<uint16_t>(s);
+                } else {
+                    cold.dol2_slot = static_cast<uint16_t>(s);
+                }
+            } else {
+                enqueue(k.guest_addr, k.is_srgb);
+                any_pending = true;
+            }
+        }
+        if (any_pending) {
+            pending_entities_[eslot] = 1u;
+        }
+    }
+
+    template <typename ColdEntry, typename EnqueueFn>
+    uint32_t ApplyTexSlotChange(const BindlessTexLookupKey& key, uint32_t active_slot,
+                                std::vector<ColdEntry>& cpu_cold, uint32_t& dirty_min,
+                                uint32_t& dirty_max, EnqueueFn&& enqueue) noexcept {
+        auto it = key_to_subs_.find(key);
+        if (it == key_to_subs_.end()) {
+            return 0u;
+        }
+        const bool valid = (active_slot != kInvalidBindlessSlot && active_slot <= 0xFFFFu);
+        const uint16_t dst_slot = valid ? static_cast<uint16_t>(active_slot) : uint16_t{0xFFFFu};
+        uint32_t patched = 0u;
+        for (const auto& sub : it->second) {
+            if (sub.entity_slot >= cpu_cold.size()) {
+                continue;
+            }
+            auto& cold = cpu_cold[sub.entity_slot];
+            uint16_t& field = (sub.dol_idx == 0u) ? cold.dol1_slot : cold.dol2_slot;
+            if (field != dst_slot) {
+                field = dst_slot;
+                dirty_min = std::min(dirty_min, sub.entity_slot);
+                dirty_max = std::max(dirty_max, sub.entity_slot + 1u);
+                ++patched;
+            }
+            if (!valid) {
+                pending_entities_[sub.entity_slot] = 1u;
+            } else {
+                const auto& ek = entity_keys_[sub.entity_slot];
+                const bool p0 = (ek[0].guest_addr != 0u && cold.dol1_slot == 0xFFFFu);
+                const bool p1 = (ek[1].guest_addr != 0u && cold.dol2_slot == 0xFFFFu);
+                if (!p0 && !p1) {
+                    pending_entities_.erase(sub.entity_slot);
+                }
+            }
+        }
+        if (!valid) {
+            enqueue(key.guest_addr, key.is_srgb);
+        }
+        return patched;
+    }
+
+    template <typename ColdEntry, typename LookupFn>
+    uint32_t ResolvePending(std::vector<ColdEntry>& cpu_cold, uint32_t& dirty_min,
+                            uint32_t& dirty_max, LookupFn&& lookup) noexcept {
+        uint32_t patched = 0u;
+        for (auto it = pending_entities_.begin(); it != pending_entities_.end();) {
+            const uint32_t eslot = it->first;
+            if (eslot >= entity_keys_.size() || eslot >= cpu_cold.size()) {
+                it = pending_entities_.erase(it);
+                continue;
+            }
+            auto& cold = cpu_cold[eslot];
+            const auto& ek = entity_keys_[eslot];
+            bool still_pending = false;
+            for (uint8_t d = 0u; d < 2u; ++d) {
+                if (ek[d].guest_addr == 0u) {
+                    continue;
+                }
+                uint16_t& field = (d == 0u) ? cold.dol1_slot : cold.dol2_slot;
+                if (field == 0xFFFFu) {
+                    const uint32_t s = lookup(ek[d].guest_addr, ek[d].is_srgb);
+                    if (s != kInvalidBindlessSlot && s <= 0xFFFFu) {
+                        field = static_cast<uint16_t>(s);
+                        dirty_min = std::min(dirty_min, eslot);
+                        dirty_max = std::max(dirty_max, eslot + 1u);
+                        ++patched;
+                    } else {
+                        still_pending = true;
+                    }
+                }
+            }
+            if (!still_pending) {
+                it = pending_entities_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return patched;
+    }
+
+    [[nodiscard]] size_t PendingEntityCount() const noexcept { return pending_entities_.size(); }
+    [[nodiscard]] size_t TrackedKeyCount() const noexcept { return key_to_subs_.size(); }
+
+private:
+    std::vector<std::array<BindlessTexLookupKey, 2>> entity_keys_;
+    std::unordered_map<BindlessTexLookupKey, std::vector<EntityDolSub>, BindlessTexLookupKeyHash>
+        key_to_subs_;
+    std::unordered_map<uint32_t, uint8_t> pending_entities_;
+};
+
 } // namespace Vulkan

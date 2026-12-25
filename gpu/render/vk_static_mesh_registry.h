@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "render/bindless_registry_types.h"
 #include "render/static_mesh_registry_types.h"
 #include "vulkan/vk_common.h"
 
@@ -55,6 +56,7 @@ struct StaticMeshRegistryAuditStats {
     u64 instances_live = 0;
     u64 pending_writeback_defers = 0;
     u64 unavailable_buf_drops = 0;
+    u64 mega_ib_oom = 0;
     u64 retired_meshes = 0;
     u64 retired_instances = 0;
     u64 reclaimed_u16_slices = 0;
@@ -122,6 +124,9 @@ struct GbufLiveMatIdAudit {
     u32 active{0};
     u32 resolved{0};
     u32 sample_id{0xFFu};
+    u32 fb_exact{0};
+    u32 fb_k0{0};
+    u32 miss{0};
 };
 
 struct EntityGbufColdAuditSample {
@@ -250,9 +255,9 @@ public:
 
     /// Stores per-frame compacted `LightEnvTable` indices (`0..223`, `0xFF` = static fallback)
     /// keyed strictly by `frame_id` inside `gbuf_frame_ring` (0 cross-frame race with CPU 3).
+    /// `stats6` = `{active, resolved, sample_id, fb_exact, fb_k0, miss}`.
     static void SetGbufLiveMatIdsGlobal(u32 frame_id, const u8* ids, u32 count,
-                                        u32 active_flag, u32 resolved_count,
-                                        u32 sample_id) noexcept;
+                                        const u32* stats6) noexcept;
 
     /// Fetches the queued main-scene G-Buffer frame matching `frame_id` on CPU 3, together with
     /// its frame-matched `LightEnvTable` live `mat_id` bytes and audit telemetry.
@@ -270,6 +275,12 @@ public:
     void FlushGbufCullViewBuffer(u32 ring_idx) noexcept;
     void FlushGbufFrameUboBuffer(u32 ring_idx) noexcept;
     void MarkGbufCullRingSlotUsed(u32 ring_idx, u64 submit_tick) noexcept;
+    /// Drains any evicted/rebound texture slot events from `BindlessRegistry` and updates
+    /// `cpu_entity_gbuf_cold_[eslot].dol{1,2}_slot` (resetting evicted slots to `0xFFFFu` so an
+    /// entity never samples a reclaimed slot of another texture). Optionally flushes dirty SSBO
+    /// ranges immediately outside RenderPass before `gbuf_cull.comp` / `GbufMdi:Draw`.
+    void SyncEntityDolSlots(BindlessRegistry* bindless, bool flush_dirty_ssbo = false);
+
     [[nodiscard]] GbufMdiCullReadbackStats SnapshotGbufCullReadbackStats() noexcept;
     [[nodiscard]] EntityGbufColdAuditSample SnapshotEntityGbufColdAudit() const noexcept;
 
@@ -439,11 +450,6 @@ private:
         bool has_pending_readback{false};
     };
 
-    struct PendingEntityDol {
-        u64 dol_va[2]{0, 0};
-        u8 srgb_mask{0};
-    };
-
     struct UploadStagingSlot {
         UploadStagingSlot();
         ~UploadStagingSlot();
@@ -457,7 +463,6 @@ private:
                             BindlessRegistry* bindless);
     void TombstoneEntityOnCpu3(u32 entity_slot, u32 expected_gen, u64 retire_tick,
                                bool recycle_slot, BindlessRegistry* bindless);
-    void ResolvePendingEntityDols(BindlessRegistry* bindless);
     u32 InternDrawGroup(const u32 (&words)[8], bool& out_dirty);
     bool UploadDirtySsboRanges(u64 submit_tick);
     void MaybeLogPeriodicAudit();
@@ -521,7 +526,8 @@ private:
 
     std::vector<GpuDrawGroupEntry> cpu_draw_groups_;
     std::vector<GpuStaticEntityGbufCold> cpu_entity_gbuf_cold_; // Lazy: 0 B when BB_GPU_GBUF_MDI == 0
-    std::unordered_map<u32, PendingEntityDol> pending_entity_dols_;
+    EntityDolSlotTracker entity_dol_tracker_;
+    std::vector<BindlessTexSlotEvent> scratch_dol_events_;
     std::deque<PendingRegItem> deferred_regs_;
 
     // Dirty upload range watermarks (reset after each `UploadDirtySsboRanges()`).
@@ -546,6 +552,7 @@ private:
     u64 stat_meshes_dedup_hits_{0};
     u64 stat_pending_writeback_defers_{0};
     u64 stat_unavailable_buf_drops_{0};
+    u64 stat_mega_ib_oom_{0};
     u64 stat_retired_meshes_{0};
     u64 stat_retired_instances_{0};
     u64 stat_entities_committed_{0};
