@@ -12,13 +12,18 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
 #include <tuple>
 #include <vector>
 
 #include "../dantelion_gx/include/gx_csm_shadow_layout.h"
 #include "render/bindless_registry_types.h"
 #include "render/static_mesh_registry_types.h"
+#include "shim/bb_golden_engine.h"
 
 using namespace Vulkan;
 
@@ -698,6 +703,79 @@ static void TestRtGbufPureNonPoisoning() {
     assert(diag == 0u && lo == 0x03ULL);
 }
 
+// Step 3.2l CI guard: verify 0x2219540 (GXLightEnvTable_CompactAndAssignIndices) is registered in
+// dantelion_gx/include/gx_decomp_registry.h and NEVER filtered out by BbGoldenEngine's module VMA
+// span filter or hardcoded skip list (and that 0 registered entries fall outside their module span).
+static void TestGoldenEngineLightEnvHookAllowed() {
+    assert(BbGoldenEngine::IsGxModuleVmaSpanAllowed("06_DeferredLightingAndAO", 0x2219540ULL));
+    assert(!BbGoldenEngine::IsGxHardcodedSkipVma(0x2219540ULL));
+    assert(BbGoldenEngine::IsGxModuleVmaSpanAllowed("06_DeferredLightingAndAO", 0x22900a0ULL));
+    assert(BbGoldenEngine::IsGxModuleVmaSpanAllowed("06_DeferredLightingAndAO", 0x22af630ULL));
+    assert(!BbGoldenEngine::IsGxModuleVmaSpanAllowed("06_DeferredLightingAndAO", 0x2219000ULL));
+    assert(!BbGoldenEngine::IsGxModuleVmaSpanAllowed("06_DeferredLightingAndAO", 0x22b0000ULL));
+    assert(BbGoldenEngine::IsGxModuleVmaSpanAllowed("05_SceneRenderer", 0x21b6420ULL));
+    assert(!BbGoldenEngine::IsGxModuleVmaSpanAllowed("05_SceneRenderer", 0x21b6410ULL));
+    assert(BbGoldenEngine::IsGxModuleVmaSpanAllowed("02_GX_GraphicsFramework", 0x2167030ULL));
+    assert(!BbGoldenEngine::IsGxModuleVmaSpanAllowed("02_GX_GraphicsFramework", 0x2167020ULL));
+    assert(BbGoldenEngine::IsGxModuleVmaSpanAllowed("01_CoreGraphics2_GNM", 0x26a8090ULL));
+    assert(!BbGoldenEngine::IsGxModuleVmaSpanAllowed("01_CoreGraphics2_GNM", 0x26a8080ULL));
+
+    // Scan live gx_decomp_registry.h to prove 0x2219540 is present and 0 entries are out-of-span.
+    const std::filesystem::path reg_path =
+        std::filesystem::path(__FILE__).parent_path().parent_path() /
+        "dantelion_gx" / "include" / "gx_decomp_registry.h";
+    std::ifstream in(reg_path);
+    assert(in.is_open());
+
+    std::size_t total_entries = 0;
+    std::size_t out_of_span = 0;
+    bool found_2219540 = false;
+    std::string line;
+    while (std::getline(in, line)) {
+        const std::size_t brace = line.find("{ 0x");
+        if (brace == std::string::npos) {
+            continue;
+        }
+        const std::size_t ull = line.find("ULL,", brace);
+        if (ull == std::string::npos) {
+            continue;
+        }
+        const std::uint64_t vma =
+            std::strtoull(line.c_str() + brace + 2, nullptr, 16);
+        const std::uint32_t fn_size = static_cast<std::uint32_t>(
+            std::strtoul(line.c_str() + ull + 4, nullptr, 10));
+        // Module name is the last quoted string on the entry line.
+        const std::size_t last_q = line.rfind('"');
+        if (last_q == std::string::npos || last_q == 0) {
+            continue;
+        }
+        const std::size_t prev_q = line.rfind('"', last_q - 1);
+        if (prev_q == std::string::npos) {
+            continue;
+        }
+        const std::string mod_name = line.substr(prev_q + 1, last_q - prev_q - 1);
+        ++total_entries;
+
+        const bool span_ok = BbGoldenEngine::IsGxModuleVmaSpanAllowed(mod_name.c_str(), vma);
+        if (!span_ok) {
+            std::fprintf(stderr,
+                         "[test_gbuf_mdi] OUT-OF-SPAN GX registry entry: 0x%llx (%s)\n",
+                         static_cast<unsigned long long>(vma), mod_name.c_str());
+            ++out_of_span;
+        }
+        if (vma == 0x2219540ULL) {
+            found_2219540 = true;
+            assert(fn_size >= 5u);
+            assert(mod_name == "06_DeferredLightingAndAO");
+            assert(span_ok);
+            assert(!BbGoldenEngine::IsGxHardcodedSkipVma(vma));
+        }
+    }
+    assert(total_entries >= 2942u);
+    assert(found_2219540);
+    assert(out_of_span == 0u);
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -711,6 +789,7 @@ int main() {
     TestLightEnvFallbackScoringAndPermutationInvariance();
     TestLightEnvSeedingAndCanonicalSort();
     TestRtGbufPureNonPoisoning();
+    TestGoldenEngineLightEnvHookAllowed();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

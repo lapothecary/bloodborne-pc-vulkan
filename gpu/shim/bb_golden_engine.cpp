@@ -1371,7 +1371,7 @@ namespace {
 using u8  = std::uint8_t;
 using u64 = std::uint64_t;
 
-// All 2,941 functions in libbb_gx_engine_native.a across Modules 01..07 have been verified 1-to-1 against eboot.bin (0 unsafe stubs remaining).
+// All 2,942 functions in libbb_gx_engine_native.a across Modules 01..07 have been verified 1-to-1 against eboot.bin (0 unsafe stubs remaining).
 bool IsUnsafeStubOrCaller(u64 /*vma*/) {
     return false;
 }
@@ -1501,34 +1501,12 @@ bool ShouldInstallEntry(const GXDecompiledFunctionEntry& e, u64 size,
         return false;
     }
     // Skip remaining VMAs that host hooks patch mid-function or check return addresses inside
-    if (e.vma == 0x22777d0ULL || e.vma == 0x22c39f0ULL ||
-        e.vma == 0x22da690ULL || e.vma == 0x2313870ULL ||
-        e.vma == 0x2315d40ULL) {
+    if (IsGxHardcodedSkipVma(e.vma)) {
         return false;
     }
-    // In 06_DeferredLightingAndAO ("06"), enable full verified span 0x22900a0..0x22af630 (Files 1..3: 125/125)
-    if (std::strncmp(e.module_name, "06", 2) == 0) {
-        if (e.vma < 0x22900a0ULL || e.vma > 0x22af630ULL) {
-            return false;
-        }
-    }
-    // In 04_SceneRenderer ("05"), enable full verified span 0x21b6420..0x220fef0 (Sub-batches 4-1..4-8: all 13 files = 656/656)
-    if (std::strncmp(e.module_name, "05", 2) == 0) {
-        if (e.vma < 0x21b6420ULL || e.vma > 0x220fef0ULL) {
-            return false;
-        }
-    }
-    // In 02_GX_GraphicsFramework, enable verified continuous span 0x2167030..0x21b5990 (Batches 1..6)
-    if (std::strncmp(e.module_name, "02", 2) == 0) {
-        if (e.vma < 0x2167030ULL || e.vma > 0x21b5990ULL) {
-            return false;
-        }
-    }
-    // In 01_CoreGraphics2_GNM, enable all verified functions across 0x26a8090..0x26d5e90
-    if (std::strncmp(e.module_name, "01", 2) == 0) {
-        if (e.vma < 0x26a8090ULL || e.vma > 0x26d5e90ULL) {
-            return false;
-        }
+    // Enforce verified per-module VMA spans (incl. 0x2219540 GXLightEnvTable_CompactAndAssignIndices in "06")
+    if (!IsGxModuleVmaSpanAllowed(e.module_name, e.vma)) {
+        return false;
     }
     if (!ModuleEnabled(env_mods, e.module_name)) {
         return false;
@@ -1550,6 +1528,7 @@ std::atomic<std::size_t> g_sorted_host_sym_count{0};
 std::atomic<std::uintptr_t> g_near_stubs_base{0};
 std::atomic<std::uintptr_t> g_near_stubs_end{0};
 std::atomic<bool> g_host_sym_init_lock{false};
+std::atomic<bool> g_light_env_compact_hook_installed{false};
 
 void EnsureHostSymbolTable() noexcept {
     if (g_sorted_host_sym_count.load(std::memory_order_acquire) != 0) {
@@ -1672,6 +1651,7 @@ void PatchImage(unsigned char* image, u64 size) {
     std::uint32_t csm_hooks_mask = 0u;
     std::uint32_t extra_w_hooks_mask = 0u;
     bool native_postfx_hook_installed = false;
+    bool light_env_compact_hook_installed = false;
     for (std::size_t i = 0; i < kGXDecompiledFunctionCount; ++i) {
         const GXDecompiledFunctionEntry& e = kGXDecompiledFunctions[i];
         bool skipped_by_cfg = false;
@@ -1757,11 +1737,14 @@ void PatchImage(unsigned char* image, u64 size) {
             extra_w_hooks_mask |= 0x20u;
         } else if (e.vma == 0x021d5f80ULL) {
             native_postfx_hook_installed = true;
+        } else if (e.vma == 0x02219540ULL) {
+            light_env_compact_hook_installed = true;
         }
         ++installed;
     }
     g_csm_static_hooks_installed.store(csm_hooks_mask, std::memory_order_release);
     g_gx_extra_workers_hooks_installed.store(extra_w_hooks_mask, std::memory_order_release);
+    g_light_env_compact_hook_installed.store(light_env_compact_hook_installed, std::memory_order_release);
     BbSettings::SetNativePostFxPipelineAvailable(
         native_postfx_hook_installed &&
         gx_direct_vk::EnabledV5Sub(gx_direct_vk::kV5Sub_NativePostFx));
@@ -1817,13 +1800,23 @@ void PatchImage(unsigned char* image, u64 size) {
     g_near_stubs_base.store(reinterpret_cast<std::uintptr_t>(stubs), std::memory_order_release);
     g_near_stubs_end.store(reinterpret_cast<std::uintptr_t>(stubs) + installed * kSlotSize,
                            std::memory_order_release);
-    std::printf("[bb_vulkan] Golden Engine C++20: installed %zu / %zu native C++ functions, redirected %zu skipped host symbols to guest, %u manifest shaders active (slide=0x%llx, filter=%s%s%s)\n",
+    std::printf("[bb_vulkan] Golden Engine C++20: installed %zu / %zu native C++ functions, redirected %zu skipped host symbols to guest, %u manifest shaders active (slide=0x%llx, filter=%s%s%s, lightenv_0x2219540=%s)\n",
                 installed, kGXDecompiledFunctionCount, redirected,
                 GXShaderLibrary_GetTotalShaderCount(),
                 static_cast<unsigned long long>(g_eboot_live_slide),
                 (env_mods && env_mods[0]) ? env_mods : "all",
                 (env_skip_mods && env_skip_mods[0]) ? ", skip_mods=" : "",
-                (env_skip_mods && env_skip_mods[0]) ? env_skip_mods : "");
+                (env_skip_mods && env_skip_mods[0]) ? env_skip_mods : "",
+                light_env_compact_hook_installed ? "ON" : "OFF");
+    if (!light_env_compact_hook_installed &&
+        (!env_mods || env_mods[0] == '\0' || std::strcmp(env_mods, "all") == 0 ||
+         std::strcmp(env_mods, "1") == 0) &&
+        skip_max == 0ULL && (!env_skip_mods || !env_skip_mods[0]) &&
+        !g_active_gx_bisect_cfg.enabled) {
+        std::fprintf(stderr,
+                     "[bb_vulkan] WARNING: 0x2219540 (GXLightEnvTable_CompactAndAssignIndices) was NOT installed under default/all filter!\n");
+        std::fflush(stderr);
+    }
     Vulkan::DirectShaders::InitializeManifestLibrary();
     std::printf("[bb_vulkan] Direct Vulkan RHI: mask=0x%08x (V1_BufferCopyFill=%s, V2_DrawDispatch=%s, "
                 "V3_ResourceViews=%s, V4_NativeShadersAndPrewarmedPSO=%s, V5_NativePcControls=%s "
@@ -1975,6 +1968,10 @@ bool ResolveGuestVma(std::uint64_t vma, HostSymbolMatch* out) noexcept {
 
 bool IsGxExtraWorkersReady() noexcept {
     return (g_gx_extra_workers_hooks_installed.load(std::memory_order_acquire) & 0x3Fu) == 0x3Fu;
+}
+
+bool IsLightEnvCompactHookInstalled() noexcept {
+    return g_light_env_compact_hook_installed.load(std::memory_order_acquire);
 }
 
 std::size_t GetGxEntryCount() noexcept {

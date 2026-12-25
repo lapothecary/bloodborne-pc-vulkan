@@ -68,6 +68,41 @@ std::uint32_t GetShaderManifestCount() noexcept;
 /// True only when all 6 cooperative dantelion_gx functions required for >6 extra GXWorkers
 /// (0x2194580, 0x21b7050, 0x21b7e10, 0x21b8140, 0x21b8710, 0x21b8af0) are actively hooked.
 bool IsGxExtraWorkersReady() noexcept;
+/// True when 0x2219540 (GXLightEnvTable_CompactAndAssignIndices) was installed by PatchImage.
+bool IsLightEnvCompactHookInstalled() noexcept;
+/// Hardcoded host-hook conflict skip list shared between PatchImage (ShouldInstallEntry) and CI tests.
+[[nodiscard]] inline bool IsGxHardcodedSkipVma(std::uint64_t vma) noexcept {
+    return vma == 0x22777d0ULL || vma == 0x22c39f0ULL ||
+           vma == 0x22da690ULL || vma == 0x2313870ULL ||
+           vma == 0x2315d40ULL;
+}
+/// Per-module VMA span filter shared between PatchImage (ShouldInstallEntry) and CI tests.
+/// Preserves verified continuous module spans plus explicitly allowed cross-span native hooks
+/// (0x2219540 GXLightEnvTable_CompactAndAssignIndices in 06_DeferredLightingAndAO).
+[[nodiscard]] inline bool IsGxModuleVmaSpanAllowed(const char* module_name,
+                                                   std::uint64_t vma) noexcept {
+    if (!module_name) {
+        return false;
+    }
+    // 06_DeferredLightingAndAO ("06"): verified span 0x22900a0..0x22af630 (Files 1..3: 125/125)
+    // plus explicit cross-span hook 0x2219540 (GXLightEnvTable_CompactAndAssignIndices).
+    if (module_name[0] == '0' && module_name[1] == '6') {
+        return (vma >= 0x22900a0ULL && vma <= 0x22af630ULL) || vma == 0x2219540ULL;
+    }
+    // 04_SceneRenderer ("05"): verified span 0x21b6420..0x220fef0 (Sub-batches 4-1..4-8: 656/656)
+    if (module_name[0] == '0' && module_name[1] == '5') {
+        return vma >= 0x21b6420ULL && vma <= 0x220fef0ULL;
+    }
+    // 02_GX_GraphicsFramework ("02"): verified continuous span 0x2167030..0x21b5990 (Batches 1..6)
+    if (module_name[0] == '0' && module_name[1] == '2') {
+        return vma >= 0x2167030ULL && vma <= 0x21b5990ULL;
+    }
+    // 01_CoreGraphics2_GNM ("01"): verified continuous span 0x26a8090..0x26d5e90
+    if (module_name[0] == '0' && module_name[1] == '1') {
+        return vma >= 0x26a8090ULL && vma <= 0x26d5e90ULL;
+    }
+    return true;
+}
 /// Forces dantelion_gx GPU-Driven Shadow MDI off when Vulkan hardware lacks required MDI features.
 void DisableGpuShadowMdi() noexcept;
 void DisableGpuGbufMdi() noexcept;
