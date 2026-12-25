@@ -633,23 +633,27 @@ void GX_SYSV_ABI bb_direct_vk_gbuf_mdi_set_live_mat_ids(std::uint32_t frame_id,
     Vulkan::StaticMeshRegistry::SetGbufLiveMatIdsGlobal(frame_id, ids, srcs, count, stats7);
 }
 
-int GX_SYSV_ABI bb_direct_vk_gbuf_mdi_skip_enabled() noexcept {
-    if (Vulkan::GetGbufMdiMode() != Vulkan::GbufMdiMode::Active) {
-        return 0;
-    }
+int GX_SYSV_ABI bb_direct_vk_shadow_mdi_skip_enabled() noexcept {
     const auto& s = BbSettings::Get();
-    if (s.dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed)) {
-        return 0;
-    }
+    const bool force_legacy = s.dbg_shadow_mdi_force_legacy.load(std::memory_order_relaxed);
+    const bool bisect_force_legacy =
+        s.dbg_draw_bisect.load(std::memory_order_relaxed) &&
+        s.dbg_draw_filter.load(std::memory_order_relaxed) == 3 &&
+        s.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed);
+    return Vulkan::IsShadowMdiSkipEffective(Vulkan::GetShadowMdiMode(), force_legacy,
+                                            bisect_force_legacy)
+               ? 1
+               : 0;
+}
+
+int GX_SYSV_ABI bb_direct_vk_gbuf_mdi_skip_enabled() noexcept {
+    const auto& s = BbSettings::Get();
+    const bool force_legacy = s.dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed);
     // Step 3.2 scope: 6-MRT native pass only (7th-MRT Motion Vectors `0xBF` + Temporal Upscaler
     // `SceneTargets` proxy stay cleanly on legacy until Step 3.3).
-    if (BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff) {
-        return 0;
-    }
-    if (Vulkan::StaticMeshRegistry::IsGbufMotionOrProxyBlockedGlobal()) {
-        return 0;
-    }
-    return 1;
+    const bool blocked = (BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff) ||
+                         Vulkan::StaticMeshRegistry::IsGbufMotionOrProxyBlockedGlobal();
+    return Vulkan::IsGbufMdiSkipEffective(Vulkan::GetGbufMdiMode(), force_legacy, blocked) ? 1 : 0;
 }
 
 void GX_SYSV_ABI bb_direct_vk_gbuf_mdi_note_skipped(std::uint64_t cpu1_skipped,

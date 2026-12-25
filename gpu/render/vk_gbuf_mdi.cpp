@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 #include <fmt/format.h>
 
@@ -41,17 +42,47 @@ struct GbufDrawPushConstants {
 };
 static_assert(sizeof(GbufDrawPushConstants) == 16u);
 
+std::mutex g_gbuf_mdi_inst_mutex;
+VkGbufMdiPass* g_gbuf_mdi_active = nullptr;
+
 } // namespace
 
 VkGbufMdiPass::VkGbufMdiPass(const Instance& instance_, Scheduler& scheduler_, Runtime& runtime_,
                              StaticMeshRegistry& registry_, BindlessRegistry& bindless_)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, registry{registry_},
-      bindless{bindless_}, mode_{GetGbufMdiMode()} {}
+      bindless{bindless_}, mode_{GetGbufMdiMode()} {
+    std::scoped_lock lk{g_gbuf_mdi_inst_mutex};
+    g_gbuf_mdi_active = this;
+}
 
 VkGbufMdiPass::~VkGbufMdiPass() {
+    {
+        std::scoped_lock lk{g_gbuf_mdi_inst_mutex};
+        if (g_gbuf_mdi_active == this) {
+            g_gbuf_mdi_active = nullptr;
+        }
+    }
     if (stats_.frames_culled > 0u || stats_.target_misses > 0u) {
         LogSummary("shutdown");
     }
+}
+
+GbufMdiGlobalTelemetry VkGbufMdiPass::SnapshotTelemetryGlobal() noexcept {
+    GbufMdiGlobalTelemetry out{};
+    std::scoped_lock lk{g_gbuf_mdi_inst_mutex};
+    if (!g_gbuf_mdi_active) {
+        out.mode = GetGbufMdiMode();
+        return out;
+    }
+    auto* self = g_gbuf_mdi_active;
+    out.mode = self->mode_;
+    out.available = self->IsEnabled();
+    out.pass = self->stats_;
+    out.rb = self->registry.SnapshotGbufCullReadbackStats();
+    out.skip = StaticMeshRegistry::SnapshotGbufLegacySkipStatsGlobal();
+    out.lset = self->last_lset_audit_;
+    out.dup_entities_evicted = self->registry.DupEntitiesEvicted();
+    return out;
 }
 
 bool VkGbufMdiPass::EnsurePipelines() {

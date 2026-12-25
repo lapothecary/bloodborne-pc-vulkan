@@ -838,6 +838,35 @@ static void TestMapEntityFingerprintDedupGuard() {
     assert(dup == kInvalidEntitySlot && idx.LiveTrackedCount() == 2u);
 }
 
+static void TestLiveAbForceLegacyGates() {
+    // Shadow MDI live A/B gate (`IsShadowMdiSkipEffective`):
+    //   - Enabled strictly when env == Active && !force_legacy && !bisect_force_legacy.
+    static_assert(IsShadowMdiSkipEffective(ShadowMdiMode::Active, false, false));
+    static_assert(!IsShadowMdiSkipEffective(ShadowMdiMode::Active, true, false));
+    static_assert(!IsShadowMdiSkipEffective(ShadowMdiMode::Active, false, true));
+    static_assert(!IsShadowMdiSkipEffective(ShadowMdiMode::Active, true, true));
+    static_assert(!IsShadowMdiSkipEffective(ShadowMdiMode::Off, false, false));
+    static_assert(!IsShadowMdiSkipEffective(ShadowMdiMode::DryRunAudit, false, false));
+
+    // G-Buffer MDI live A/B gate (`IsGbufMdiSkipEffective`):
+    //   - Enabled strictly when env == Active && !force_legacy && !upscaler_or_motion_blocked.
+    static_assert(IsGbufMdiSkipEffective(GbufMdiMode::Active, false, false));
+    static_assert(!IsGbufMdiSkipEffective(GbufMdiMode::Active, true, false));
+    static_assert(!IsGbufMdiSkipEffective(GbufMdiMode::Active, false, true));
+    static_assert(!IsGbufMdiSkipEffective(GbufMdiMode::Off, false, false));
+    static_assert(!IsGbufMdiSkipEffective(GbufMdiMode::DryRunAudit, false, false));
+
+    // Independence check: all 4 live (Shadow, G-Buffer) A/B combinations work orthogonally.
+    for (int sh_fl = 0; sh_fl <= 1; ++sh_fl) {
+        for (int gb_fl = 0; gb_fl <= 1; ++gb_fl) {
+            const bool sh_on = IsShadowMdiSkipEffective(ShadowMdiMode::Active, sh_fl != 0, false);
+            const bool gb_on = IsGbufMdiSkipEffective(GbufMdiMode::Active, gb_fl != 0, false);
+            assert(sh_on == (sh_fl == 0));
+            assert(gb_on == (gb_fl == 0));
+        }
+    }
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -853,6 +882,7 @@ int main() {
     TestRtGbufPureNonPoisoning();
     TestGoldenEngineLightEnvHookAllowed();
     TestMapEntityFingerprintDedupGuard();
+    TestLiveAbForceLegacyGates();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

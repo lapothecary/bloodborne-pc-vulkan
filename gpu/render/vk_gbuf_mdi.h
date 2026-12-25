@@ -83,6 +83,16 @@ struct GbufMdiPassStats {
     u32 last_trig_st_bad_ps_hash{0};
 };
 
+struct GbufMdiGlobalTelemetry {
+    bool available{false};
+    GbufMdiMode mode{GbufMdiMode::Off};
+    GbufMdiPassStats pass{};
+    GbufMdiCullReadbackStats rb{};
+    StaticMeshRegistry::GbufLegacySkipStats skip{};
+    GbufLiveMatIdAudit lset{};
+    u64 dup_entities_evicted{0};
+};
+
 class VkGbufMdiPass {
 public:
     VkGbufMdiPass(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
@@ -109,6 +119,8 @@ public:
     [[nodiscard]] GbufMdiPassStats Stats() const noexcept {
         return stats_;
     }
+
+    [[nodiscard]] static GbufMdiGlobalTelemetry SnapshotTelemetryGlobal() noexcept;
 
 private:
     bool EnsurePipelines();

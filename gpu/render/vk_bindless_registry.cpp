@@ -53,6 +53,9 @@ constexpr std::array<const char*, kBindlessReservedTextureSlots> kFallbackNames 
     }
 }
 
+std::mutex g_bindless_inst_mutex;
+BindlessRegistry* g_bindless_active = nullptr;
+
 } // namespace
 
 BindlessRegistry::MaterialStagingSlot::MaterialStagingSlot() = default;
@@ -84,6 +87,10 @@ BindlessRegistry::BindlessRegistry(const Instance& instance, Scheduler& schedule
 
     last_log_tp_ = std::chrono::steady_clock::now();
     initialized_ = true;
+    {
+        std::scoped_lock lk{g_bindless_inst_mutex};
+        g_bindless_active = this;
+    }
     s_active_instance_.store(this, std::memory_order_release);
 
     std::fprintf(stderr,
@@ -97,6 +104,12 @@ BindlessRegistry::BindlessRegistry(const Instance& instance, Scheduler& schedule
 }
 
 BindlessRegistry::~BindlessRegistry() {
+    {
+        std::scoped_lock lk{g_bindless_inst_mutex};
+        if (g_bindless_active == this) {
+            g_bindless_active = nullptr;
+        }
+    }
     BindlessRegistry* expected = this;
     s_active_instance_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
 
@@ -1677,6 +1690,19 @@ void BindlessRegistry::ProcessFrameMaintenance() {
 
 vk::Buffer BindlessRegistry::MaterialBuffer() const noexcept {
     return material_ssbo_ ? material_ssbo_->Handle() : vk::Buffer{};
+}
+
+BindlessRegistry::GlobalTelemetry BindlessRegistry::SnapshotTelemetryGlobal() noexcept {
+    GlobalTelemetry out{};
+    std::scoped_lock lk{g_bindless_inst_mutex};
+    if (!g_bindless_active) {
+        out.mode = GetBindlessMode();
+        return out;
+    }
+    out.mode = g_bindless_active->Mode();
+    out.available = g_bindless_active->IsAvailable();
+    out.stats = g_bindless_active->SnapshotStats();
+    return out;
 }
 
 BindlessRegistrySnapshot BindlessRegistry::SnapshotStats() const noexcept {

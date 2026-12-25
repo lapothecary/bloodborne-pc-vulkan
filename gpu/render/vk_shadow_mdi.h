@@ -42,6 +42,17 @@ struct ShadowMdiPassStats {
     u64 target_misses{0};
 };
 
+struct ShadowMdiGlobalTelemetry {
+    bool available{false};
+    ShadowMdiMode mode{ShadowMdiMode::Off};
+    ShadowMdiPassStats pass{};
+    ShadowMdiCullReadbackStats rb{};
+    u64 local_load_full_ok{0};
+    u64 local_load_static_ok{0};
+    u64 local_save_static_ok{0};
+    u32 pipelines{0};
+};
+
 class VkShadowMdiPass {
 public:
     enum class Mode : u8 {
@@ -77,6 +88,8 @@ public:
     [[nodiscard]] ShadowMdiPassStats Stats() const noexcept {
         return stats_;
     }
+
+    [[nodiscard]] static ShadowMdiGlobalTelemetry SnapshotTelemetryGlobal() noexcept;
 
 private:
     struct GfxPipeKey {

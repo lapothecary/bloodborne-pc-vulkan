@@ -2953,7 +2953,7 @@ uint32_t sub_21cfb30(
             if (rtViewIdx == 0u && rtPassId >= 1u && rtPassId <= 0x34u) {
                 const uint32_t maxSp = __atomic_load_n(
                     &gx_csm::g_rt_pass_mdi_max_subpass[rtPassId], __ATOMIC_ACQUIRE);
-                if (maxSp != 0u && rtSubPass <= maxSp) {
+                if (maxSp != 0u && rtSubPass <= maxSp && gx_direct_vk::IsShadowMdiSkipAllowed()) {
                     hasMdiSkip = gx_csm::LookupRtMixedSkipLockFree(modelRes, mdiSkipLo, mdiSkipHi);
                 }
             }

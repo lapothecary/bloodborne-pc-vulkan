@@ -713,6 +713,11 @@ StaticMeshRegistry::GbufRingFrameBuffers::~GbufRingFrameBuffers() = default;
 StaticMeshRegistry::UploadStagingSlot::UploadStagingSlot() = default;
 StaticMeshRegistry::UploadStagingSlot::~UploadStagingSlot() = default;
 
+namespace {
+std::mutex g_static_mesh_inst_mutex;
+StaticMeshRegistry* g_static_mesh_active = nullptr;
+} // namespace
+
 StaticMeshRegistry::StaticMeshRegistry(const Instance& instance_, Scheduler& scheduler_,
                                        Runtime& runtime_)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_},
@@ -737,14 +742,39 @@ StaticMeshRegistry::StaticMeshRegistry(const Instance& instance_, Scheduler& sch
                      static_cast<unsigned>(mode_), static_cast<unsigned>(gbuf_mode_),
                      instance.IsLowVramDevice() ? 1u : 0u);
     }
+    {
+        std::scoped_lock lk{g_static_mesh_inst_mutex};
+        g_static_mesh_active = this;
+    }
 }
 
 StaticMeshRegistry::~StaticMeshRegistry() {
+    {
+        std::scoped_lock lk{g_static_mesh_inst_mutex};
+        if (g_static_mesh_active == this) {
+            g_static_mesh_active = nullptr;
+        }
+    }
     auto& b = Bridge();
     b.active_registry_present.store(false, std::memory_order_release);
     if (resources_initialized_) {
         LogAuditSummary("shutdown");
     }
+}
+
+StaticMeshRegistry::GlobalTelemetry StaticMeshRegistry::SnapshotTelemetryGlobal() noexcept {
+    GlobalTelemetry out{};
+    std::scoped_lock lk{g_static_mesh_inst_mutex};
+    if (!g_static_mesh_active) {
+        out.shadow_mode = GetShadowMdiMode();
+        out.gbuf_mode = GetGbufMdiMode();
+        return out;
+    }
+    out.available = g_static_mesh_active->IsAvailable();
+    out.shadow_mode = g_static_mesh_active->Mode();
+    out.gbuf_mode = g_static_mesh_active->GbufMode();
+    out.stats = g_static_mesh_active->SnapshotStats();
+    return out;
 }
 
 bool StaticMeshRegistry::EnsureGpuResources() {

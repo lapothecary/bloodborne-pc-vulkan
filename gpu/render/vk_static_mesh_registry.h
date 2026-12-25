@@ -428,7 +428,14 @@ public:
         return stat_dup_entities_evicted_;
     }
 
+    struct GlobalTelemetry {
+        bool available{false};
+        ShadowMdiMode shadow_mode{ShadowMdiMode::Off};
+        GbufMdiMode gbuf_mode{GbufMdiMode::Off};
+        StaticMeshRegistryAuditStats stats{};
+    };
     [[nodiscard]] StaticMeshRegistryAuditStats SnapshotStats() const noexcept;
+    [[nodiscard]] static GlobalTelemetry SnapshotTelemetryGlobal() noexcept;
     void LogAuditSummary(const char* reason = "periodic") const;
 
 private:

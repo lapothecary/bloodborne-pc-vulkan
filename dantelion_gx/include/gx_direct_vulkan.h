@@ -169,6 +169,7 @@ GX_HOST_IMPORT int bb_direct_vk_static_mesh_enqueue_cull_view(uint32_t frame_id,
                                                               uint32_t* out_batch_id,
                                                               uint32_t* out_view_idx) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_submit_frame(const void* frame_pod) noexcept;
+GX_HOST_IMPORT int bb_direct_vk_shadow_mdi_skip_enabled() noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_skip_enabled() noexcept;
 GX_HOST_IMPORT void bb_direct_vk_gbuf_mdi_note_skipped(uint64_t cpu1_skipped,
                                                        uint64_t rt_skipped,
@@ -406,6 +407,10 @@ inline bool GbufMdiSubmitFrame(const void* frame_pod) noexcept {
         return false;
     }
     return bb_direct_vk_gbuf_mdi_submit_frame(frame_pod) != 0;
+}
+
+inline bool IsShadowMdiSkipAllowed() noexcept {
+    return bb_direct_vk_shadow_mdi_skip_enabled && (bb_direct_vk_shadow_mdi_skip_enabled() != 0);
 }
 
 inline bool IsGbufMdiSkipAllowed() noexcept {

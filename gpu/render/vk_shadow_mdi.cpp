@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <fmt/format.h>
 
 #include "render/dynamic_state.h"
@@ -45,13 +46,25 @@ struct GfxPushConstants {
 };
 static_assert(sizeof(GfxPushConstants) == 80u);
 
+std::mutex g_shadow_mdi_inst_mutex;
+VkShadowMdiPass* g_shadow_mdi_active = nullptr;
+
 } // namespace
 
 VkShadowMdiPass::VkShadowMdiPass(const Instance& instance_, Scheduler& scheduler_,
                                  Runtime& runtime_, StaticMeshRegistry& registry_)
-    : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, registry{registry_} {}
+    : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, registry{registry_} {
+    std::scoped_lock lk{g_shadow_mdi_inst_mutex};
+    g_shadow_mdi_active = this;
+}
 
 VkShadowMdiPass::~VkShadowMdiPass() {
+    {
+        std::scoped_lock lk{g_shadow_mdi_inst_mutex};
+        if (g_shadow_mdi_active == this) {
+            g_shadow_mdi_active = nullptr;
+        }
+    }
     if (stats_.faces_drawn > 0u || stats_.csm_cascades > 0u || stats_.target_misses > 0u) {
         const auto rb = registry.SnapshotCullReadbackStats();
         const double avg_local =
@@ -94,6 +107,26 @@ VkShadowMdiPass::~VkShadowMdiPass() {
                      static_cast<unsigned long long>(lsg.load_full_ok),
                      static_cast<unsigned long long>(stats_.target_misses), gfx_pipelines_.size());
     }
+}
+
+ShadowMdiGlobalTelemetry VkShadowMdiPass::SnapshotTelemetryGlobal() noexcept {
+    ShadowMdiGlobalTelemetry out{};
+    std::scoped_lock lk{g_shadow_mdi_inst_mutex};
+    if (!g_shadow_mdi_active) {
+        out.mode = GetShadowMdiMode();
+        return out;
+    }
+    auto* self = g_shadow_mdi_active;
+    out.mode = self->registry.Mode();
+    out.available = self->registry.IsAvailable() && (out.mode != ShadowMdiMode::Off);
+    out.pass = self->stats_;
+    out.rb = self->registry.SnapshotCullReadbackStats();
+    const auto lsg = Runtime::GetLocalShadowGpuStats();
+    out.local_load_full_ok = lsg.load_full_ok;
+    out.local_load_static_ok = lsg.load_c_ok;
+    out.local_save_static_ok = lsg.saves_ok;
+    out.pipelines = static_cast<u32>(self->gfx_pipelines_.size());
+    return out;
 }
 
 void VkShadowMdiPass::MaybeLogPeriodicStats() {

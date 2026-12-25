@@ -3835,16 +3835,20 @@ static void GX_SYSV_ABI csmImmediateVisitNode(void* pVisitor, void* pNode) {
         }
         acc.staticXor ^= cls.sigHash;
         acc.staticCount += 1ULL;
-        if (gx_direct_vk::GpuShadowMdiMode() != 0u &&
-            __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u) {
+        if (const bool shadowMdiSkip =
+                gx_direct_vk::IsShadowMdiSkipAllowed() &&
+                __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u;
+            shadowMdiSkip ||
+            (gx_direct_vk::GpuShadowMdiMode() == 2u &&
+             __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u)) {
             mdiRes = syncStaticEntityForMdi(static_cast<uint8_t*>(pNode));
-            if (mdiRes.action == 1u) {
+            if (shadowMdiSkip && mdiRes.action == 1u) {
                 return;
             }
         }
     } else if constexpr (FilterMode == gx_csm::kCsmFilterDynamicOnly) {
         if (cls.inStaticSet) {
-            if (gx_direct_vk::GpuShadowMdiMode() != 0u &&
+            if ((gx_direct_vk::IsShadowMdiSkipAllowed() || gx_direct_vk::GpuShadowMdiMode() == 2u) &&
                 __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u) {
                 (void)syncStaticEntityForMdi(static_cast<uint8_t*>(pNode));
             }
@@ -3861,10 +3865,15 @@ static void GX_SYSV_ABI csmImmediateVisitNode(void* pVisitor, void* pNode) {
             return;
         }
     } else if constexpr (FilterMode == gx_csm::kCsmFilterFullMdi) {
-        if (cls.inStaticSet && gx_direct_vk::GpuShadowMdiMode() != 0u &&
-            __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u) {
+        const bool shadowMdiSkip =
+            gx_direct_vk::IsShadowMdiSkipAllowed() &&
+            __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u;
+        if (cls.inStaticSet &&
+            (shadowMdiSkip ||
+             (gx_direct_vk::GpuShadowMdiMode() == 2u &&
+              __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u))) {
             mdiRes = syncStaticEntityForMdi(static_cast<uint8_t*>(pNode));
-            if (mdiRes.action == 1u) {
+            if (shadowMdiSkip && mdiRes.action == 1u) {
                 return;
             }
         }
@@ -4877,16 +4886,21 @@ static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* ent
             }
             acc.staticXor ^= cls.sigHash;
             acc.staticCount += 1ULL;
-            if (gx_direct_vk::GpuShadowMdiMode() != 0u &&
-                __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u) {
+            if (const bool shadowMdiSkip =
+                    gx_direct_vk::IsShadowMdiSkipAllowed() &&
+                    __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u;
+                shadowMdiSkip ||
+                (gx_direct_vk::GpuShadowMdiMode() == 2u &&
+                 __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u)) {
                 mdiRes = syncStaticEntityForMdi(entity);
-                if (mdiRes.action == 1u) {
+                if (shadowMdiSkip && mdiRes.action == 1u) {
                     return;
                 }
             }
         } else if (tc.csmFilterMode == gx_csm::kCsmFilterDynamicOnly) {
             if (cls.inStaticSet) {
-                if (gx_direct_vk::GpuShadowMdiMode() != 0u &&
+                if ((gx_direct_vk::IsShadowMdiSkipAllowed() ||
+                     gx_direct_vk::GpuShadowMdiMode() == 2u) &&
                     __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u) {
                     (void)syncStaticEntityForMdi(entity);
                 }
@@ -4899,10 +4913,15 @@ static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* ent
             }
             acc.dynCount += 1ULL;
         } else if (tc.csmFilterMode == gx_csm::kCsmFilterFullMdi) {
-            if (cls.inStaticSet && gx_direct_vk::GpuShadowMdiMode() != 0u &&
-                __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u) {
+            const bool shadowMdiSkip =
+                gx_direct_vk::IsShadowMdiSkipAllowed() &&
+                __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u;
+            if (cls.inStaticSet &&
+                (shadowMdiSkip ||
+                 (gx_direct_vk::GpuShadowMdiMode() == 2u &&
+                  __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u))) {
                 mdiRes = syncStaticEntityForMdi(entity);
-                if (mdiRes.action == 1u) {
+                if (shadowMdiSkip && mdiRes.action == 1u) {
                     return;
                 }
             }
@@ -6100,7 +6119,12 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
 
     uint8_t staticMdiReady[LocalShadowCollectBuf::kMaxStatic] = {};
     uint32_t mdiReadyCount = 0u;
-    const uint32_t mdiMode = shadowBisectForceLegacy ? 0u : gx_direct_vk::GpuShadowMdiMode();
+    const bool shadowMdiSkipAllowed =
+        !shadowBisectForceLegacy && gx_direct_vk::IsShadowMdiSkipAllowed();
+    const uint32_t mdiMode =
+        shadowMdiSkipAllowed
+            ? 1u
+            : ((!shadowBisectForceLegacy && gx_direct_vk::GpuShadowMdiMode() == 2u) ? 2u : 0u);
     if (mdiMode != 0u) {
         for (uint32_t i = 0u; i < collect.staticCount; ++i) {
             const GxMdiSyncResult res = syncStaticEntityForMdi(collect.staticEnts[i]);
@@ -6614,7 +6638,7 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
     if (mdiActiveOnFace) {
         emitShadowMdiDrawPacket(passCtx, 0u, 4u, mdiBatchId, mdiViewIdx, vpW, 0u);
         emitShadowMdiSkipEndPacket(passCtx, 0x3fu, 0u, /*clearPass=*/false);
-    } else if (mdiMode == 1u) {
+    } else if (gx_direct_vk::GpuShadowMdiMode() == 1u) {
         emitShadowMdiSkipEndPacket(passCtx, 0u, 4u, /*clearPass=*/true);
     }
     if (wantSaveFull) {
@@ -7883,12 +7907,12 @@ __attribute__((visibility("hidden"))) void bb_gx_emit_csm_shadow_mdi_draw(
     }
     gx_direct_vk::LocalShadowTimeSliceInfo tsInfo{};
     gx_direct_vk::GetLocalShadowTimeSliceInfo(tsInfo);
-    if ((tsInfo.flags & 8u) != 0u) {
-        __atomic_store_n(&g_shadow_bisect_force_legacy, 1u, __ATOMIC_RELAXED);
+    const bool bisectForceLegacy = (tsInfo.flags & 8u) != 0u;
+    __atomic_store_n(&g_shadow_bisect_force_legacy, bisectForceLegacy ? 1u : 0u, __ATOMIC_RELAXED);
+    if (bisectForceLegacy || !gx_direct_vk::IsShadowMdiSkipAllowed()) {
         bb_gx_end_shadow_mdi_skip(pRenderCtx, 1ULL, 0ULL);
         return;
     }
-    __atomic_store_n(&g_shadow_bisect_force_legacy, 0u, __ATOMIC_RELAXED);
     const uint32_t cascadeIdx = static_cast<uint32_t>(packedCsmCascade & 3ULL);
     const auto* csm = reinterpret_cast<const gx_csm::GXCsmManagerLayout*>(packedCsmCascade & ~0xFULL);
     if (!isSaneGuestPtr(csm)) {

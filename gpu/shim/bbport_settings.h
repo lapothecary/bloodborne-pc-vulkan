@@ -532,8 +532,10 @@ struct Values {
     std::atomic<bool> dbg_draw_bisect{false};
     std::atomic<bool> dbg_draw_skip_shadow_mdi{false};
     std::atomic<bool> dbg_draw_force_legacy_shadows{false};
-    // Tier 2 Static G-Buffer MDI live A/B toggle (Insert -> Developer Debug when BB_GPU_GBUF_MDI=1).
+    // GPU-Driven Tier 1/2 live A/B toggles & manual telemetry log gating (Insert -> Developer Debug).
+    std::atomic<bool> dbg_shadow_mdi_force_legacy{false};
     std::atomic<bool> dbg_gbuf_mdi_force_legacy{false};
+    std::atomic<bool> dbg_auto_hud_log_15s{true};
     // Tier 2 Static G-Buffer MDI Draw Bisector & Texture Slot Inspector (0.000 ms when OFF).
     std::atomic<bool> dbg_gbuf_mdi_bisect_enable{false};
     std::atomic<int> dbg_gbuf_mdi_bisect_min{0};

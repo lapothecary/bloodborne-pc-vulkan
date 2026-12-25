@@ -236,6 +236,12 @@ public:
     [[nodiscard]] vk::Buffer MaterialBuffer() const noexcept;
 
     [[nodiscard]] BindlessRegistrySnapshot SnapshotStats() const noexcept;
+    struct GlobalTelemetry {
+        bool available{false};
+        BindlessMode mode{BindlessMode::Off};
+        BindlessRegistrySnapshot stats{};
+    };
+    [[nodiscard]] static GlobalTelemetry SnapshotTelemetryGlobal() noexcept;
     [[nodiscard]] BindlessMaterialCbAuditSample SnapshotMaterialCbAudit() const noexcept;
     [[nodiscard]] BindlessMaterialInspectInfo InspectMaterialSlots(u32 mat_id) const noexcept;
     [[nodiscard]] BindlessTexSlotMeta InspectTextureSlot(u32 tex_slot) const noexcept;

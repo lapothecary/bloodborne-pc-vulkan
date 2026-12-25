@@ -98,6 +98,18 @@ enum class GbufMdiMode : uint32_t {
     return mode;
 }
 
+/// Pure A/B gate helper for GPU-Driven Tier 1 Shadow MDI live Force-Legacy toggle.
+[[nodiscard]] constexpr bool IsShadowMdiSkipEffective(ShadowMdiMode mode, bool force_legacy,
+                                                      bool bisect_force_legacy) noexcept {
+    return mode == ShadowMdiMode::Active && !force_legacy && !bisect_force_legacy;
+}
+
+/// Pure A/B gate helper for GPU-Driven Tier 2 Static G-Buffer MDI live Force-Legacy toggle.
+[[nodiscard]] constexpr bool IsGbufMdiSkipEffective(GbufMdiMode mode, bool force_legacy,
+                                                    bool upscaler_or_motion_blocked) noexcept {
+    return mode == GbufMdiMode::Active && !force_legacy && !upscaler_or_motion_blocked;
+}
+
 // `GpuGbufCullView::view_flags` bits.
 inline constexpr uint32_t kGbufCullFlagHasDrawGroup = 1u << 0;
 inline constexpr uint32_t kGbufCullFlagNearEarlyZ = 1u << 1;

@@ -2793,9 +2793,10 @@ void Rasterizer::DirectShadowMdiDraw(const BbCp::DirectVk::ShadowMdiDrawArgs& ar
         return;
     }
     const auto& dbg_s = BbSettings::Get();
-    if (dbg_s.dbg_draw_bisect.load(std::memory_order_relaxed) &&
-        dbg_s.dbg_draw_filter.load(std::memory_order_relaxed) == 3 &&
-        dbg_s.dbg_draw_skip_shadow_mdi.load(std::memory_order_relaxed)) {
+    if (dbg_s.dbg_shadow_mdi_force_legacy.load(std::memory_order_relaxed) ||
+        (dbg_s.dbg_draw_bisect.load(std::memory_order_relaxed) &&
+         dbg_s.dbg_draw_filter.load(std::memory_order_relaxed) == 3 &&
+         dbg_s.dbg_draw_skip_shadow_mdi.load(std::memory_order_relaxed))) {
         if ((args.flags & 0x8000u) == 0u) {
             shadow_mdi_last_color_.valid = false;
             shadow_mdi_last_depth_.valid = false;

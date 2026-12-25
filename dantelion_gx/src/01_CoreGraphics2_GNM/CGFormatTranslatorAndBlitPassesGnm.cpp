@@ -151,6 +151,14 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_shadow_mdi_draw
         return;
     }
     uint8_t* renderBytes = static_cast<uint8_t*>(pRenderCtx);
+    const uint32_t rtViewIdx = *reinterpret_cast<const uint32_t*>(renderBytes + 0x110);
+    const uint32_t rtPassId  = *reinterpret_cast<const uint32_t*>(renderBytes + 0x114);
+    if (!gx_direct_vk::IsShadowMdiSkipAllowed()) {
+        if (rtPassId < 64u) {
+            __atomic_store_n(&gx_csm::g_rt_pass_mdi_max_subpass[rtPassId], 0u, __ATOMIC_RELEASE);
+        }
+        return;
+    }
     uint8_t* gnmx_ctx_wrapper = *reinterpret_cast<uint8_t**>(renderBytes + 0x438);
     if (!gnmx_ctx_wrapper) {
         uint8_t* pDevCtx = *reinterpret_cast<uint8_t**>(renderBytes + 0x430);
@@ -173,8 +181,6 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_shadow_mdi_draw
     gx_direct_vk::EmitShadowMdiDraw(gnmx_ctx, args);
     // Arm per-passId Render-Thread MixedMdi skipping strictly for this shadow pass (view 0, pass 1..0x34).
     // Local Decision::Build sets maxSubPass=0x1e (protects dynEnts in [0x20..0x3d]); Normal & CSM set 0x3e.
-    const uint32_t rtViewIdx = *reinterpret_cast<const uint32_t*>(renderBytes + 0x110);
-    const uint32_t rtPassId  = *reinterpret_cast<const uint32_t*>(renderBytes + 0x114);
     if (rtViewIdx == 0u && rtPassId >= 1u && rtPassId <= 0x34u) {
         const bool isLocalBuild = ((args.flags & 0x8000u) == 0u) && ((args.flags & 1u) != 0u);
         __atomic_store_n(&gx_csm::g_rt_pass_mdi_max_subpass[rtPassId],

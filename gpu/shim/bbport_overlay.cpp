@@ -57,6 +57,10 @@ extern "C" void runtime_wait_report(double frames);
 #include "game_engine/game_engine_menu.h"
 #include "game_engine/game_engine_movemap.h"
 #include "game_engine/game_engine_registry.h"
+#include "render/runtime.h"
+#include "render/vk_bindless_registry.h"
+#include "render/vk_gbuf_mdi.h"
+#include "render/vk_shadow_mdi.h"
 #include "render/vk_static_mesh_registry.h"
 #include "shader/backend/spirv/native_shaders.h"
 
@@ -297,6 +301,16 @@ std::uint64_t present_ms_count_accum = 0;
 std::array<float, 8192> log_frame_ms_buf{};
 std::uint32_t log_frame_ms_cnt = 0;
 float log_max_frame_ms = 0.0f;
+
+struct HudBreakdown;
+void StartAbTelemetrySnapshot() noexcept;
+bool IsAbTelemetrySnapshotActive() noexcept;
+void GetAbTelemetrySnapshotUiState(int& out_state, std::uint32_t& out_progress,
+                                   std::uint32_t& out_target, std::uint32_t& out_last_id,
+                                   bool& out_has_text) noexcept;
+std::string CopyLastAbTelemetrySnapshot();
+void AbSnapshotNotePresent(float ms) noexcept;
+void TickAbTelemetrySnapshot(HudBreakdown& h);
 
 float PixelDensity(SDL_WindowID id);
 
@@ -5098,22 +5112,112 @@ void DrawSettingsTabBody(bool& keep_open) {
             }
         }
         ImGui::Spacing();
-        if (Vulkan::GetGbufMdiMode() == Vulkan::GbufMdiMode::Active) {
-            ImGui::SeparatorText(BbSettings::MenuText("Tier 2 Static G-Buffer MDI (A/B)",
-                                                      "Tier 2 Static G-Buffer MDI (A/B)"));
+        {
+            ImGui::SeparatorText(BbSettings::MenuText("GPU-Driven Tier 1/2 (A/B)",
+                                                      "GPU-Driven Tier 1/2 (A/B)"));
+            const auto shadow_mdi_mode = Vulkan::GetShadowMdiMode();
+            const bool shadow_mdi_active_env = (shadow_mdi_mode == Vulkan::ShadowMdiMode::Active);
+            bool force_legacy_shadow =
+                s.dbg_shadow_mdi_force_legacy.load(std::memory_order_relaxed);
+            ImGui::BeginDisabled(!shadow_mdi_active_env);
+            if (ImGui::Checkbox(BbSettings::MenuText("Shadow MDI: Force Legacy (A/B)",
+                                                     "Shadow MDI: Принуд. Legacy (A/B)"),
+                                &force_legacy_shadow)) {
+                s.dbg_shadow_mdi_force_legacy.store(force_legacy_shadow,
+                                                    std::memory_order_relaxed);
+                Vulkan::Runtime::BumpLocalShadowStaticEpoch();
+            }
+            ImGui::EndDisabled();
+            if (shadow_mdi_mode == Vulkan::ShadowMdiMode::Off) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_SHADOW_MDI=0 at startup)",
+                                                               "(BB_GPU_SHADOW_MDI=0 при старте)"));
+            } else if (shadow_mdi_mode == Vulkan::ShadowMdiMode::DryRunAudit) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_SHADOW_MDI=2 Dry-Run)",
+                                                               "(BB_GPU_SHADOW_MDI=2 аудит)"));
+            }
+
+            const auto gbuf_mdi_mode = Vulkan::GetGbufMdiMode();
+            const bool gbuf_mdi_active_env = (gbuf_mdi_mode == Vulkan::GbufMdiMode::Active);
             bool force_legacy_gbuf = s.dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed);
+            ImGui::BeginDisabled(!gbuf_mdi_active_env);
             if (ImGui::Checkbox(BbSettings::MenuText("G-Buffer MDI: Force Legacy (A/B)",
                                                      "G-Buffer MDI: Принуд. Legacy (A/B)"),
                                 &force_legacy_gbuf)) {
                 s.dbg_gbuf_mdi_force_legacy.store(force_legacy_gbuf, std::memory_order_relaxed);
             }
-            if (Vulkan::StaticMeshRegistry::IsGbufMotionOrProxyBlockedGlobal() ||
-                BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff) {
+            ImGui::EndDisabled();
+            if (gbuf_mdi_mode == Vulkan::GbufMdiMode::Off) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_GBUF_MDI=0 at startup)",
+                                                               "(BB_GPU_GBUF_MDI=0 при старте)"));
+            } else if (gbuf_mdi_mode == Vulkan::GbufMdiMode::DryRunAudit) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_GBUF_MDI=2 Dry-Run)",
+                                                               "(BB_GPU_GBUF_MDI=2 аудит)"));
+            } else if (Vulkan::StaticMeshRegistry::IsGbufMotionOrProxyBlockedGlobal() ||
+                       BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff) {
                 ImGui::SameLine();
                 ImGui::TextDisabled(
                     "%s", BbSettings::MenuText("(Auto-fallback: Upscaler/Motion MRT active)",
                                                "(Авто-фоллбэк: активен Upscaler/Motion MRT)"));
             }
+
+            bool auto_hud_log = s.dbg_auto_hud_log_15s.load(std::memory_order_relaxed);
+            if (ImGui::Checkbox(BbSettings::MenuText("Auto 15s HUD Log",
+                                                     "Авто-лог HUD каждые 15с"),
+                                &auto_hud_log)) {
+                s.dbg_auto_hud_log_15s.store(auto_hud_log, std::memory_order_relaxed);
+            }
+
+            int ab_state = 0;
+            std::uint32_t ab_prog = 0;
+            std::uint32_t ab_target = 120;
+            std::uint32_t ab_last_id = 0;
+            bool ab_has_text = false;
+            GetAbTelemetrySnapshotUiState(ab_state, ab_prog, ab_target, ab_last_id, ab_has_text);
+            if (ImGui::Button(BbSettings::MenuText("Capture A/B Telemetry Snapshot (120f)",
+                                                   "Снять A/B снимок телеметрии (120f)"))) {
+                StartAbTelemetrySnapshot();
+                GetAbTelemetrySnapshotUiState(ab_state, ab_prog, ab_target, ab_last_id, ab_has_text);
+            }
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!ab_has_text);
+            static double ab_snap_copied_until = 0.0;
+            if (ImGui::Button(BbSettings::MenuText("Copy Last Snapshot##ab_snap",
+                                                   "Копировать последний снимок##ab_snap"))) {
+                const std::string snap_txt = CopyLastAbTelemetrySnapshot();
+                if (!snap_txt.empty()) {
+                    ImGui::SetClipboardText(snap_txt.c_str());
+                    ab_snap_copied_until = ImGui::GetTime() + 1.5;
+                }
+            }
+            ImGui::EndDisabled();
+            if (ab_state == 1) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.35f, 1.0f),
+                                   BbSettings::MenuText("Warmup %u/%uf...",
+                                                        "Прогрев %u/%uf..."),
+                                   ab_prog, ab_target);
+            } else if (ab_state == 2) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f),
+                                   BbSettings::MenuText("Capturing... %u/%uf",
+                                                        "Сбор... %u/%uf"),
+                                   ab_prog, ab_target);
+            } else if (ab_last_id > 0u) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f),
+                                   "OK: [AB-SNAPSHOT #%u]", ab_last_id);
+            }
+            if (ImGui::GetTime() < ab_snap_copied_until) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                   BbSettings::MenuText("Copied!", "Скопировано!"));
+            }
+
+            if (gbuf_mdi_active_env) {
             bool mdi_bisect = s.dbg_gbuf_mdi_bisect_enable.load(std::memory_order_relaxed);
             if (ImGui::Checkbox(BbSettings::MenuText("Enable MDI Draw Bisector (skip range)",
                                                      "Включить бисекцию MDI дроу (пропуск диапазона)"),
@@ -5426,6 +5530,7 @@ void DrawSettingsTabBody(bool& keep_open) {
                     }
                 }
             }
+            } // if (gbuf_mdi_active_env)
             ImGui::Spacing();
         }
         ImGui::SeparatorText(BbSettings::MenuText("Draw Call Bisector & Shadow Inspector (Dev)",
@@ -8712,7 +8817,14 @@ void UpdateHudBreakdown(HudBreakdown& h) {
         const float hitch_thresh_ms = std::max(50.0f, cap_ms_hitch * 1.5f);
         const bool hitch_trigger = (log_max_frame_ms >= hitch_thresh_ms && log_dt >= 5.0);
         const double target_dt = first_hud_logged ? hud_log_interval_sec : std::min(5.0, hud_log_interval_sec);
-        if ((log_dt >= target_dt || hitch_trigger) && h.draws_pf >= 10.0f) {
+        const bool auto_hud_log = s.dbg_auto_hud_log_15s.load(std::memory_order_relaxed);
+        if (!auto_hud_log) {
+            // Keep timers/peak reset while muted so re-enabling starts a clean 15s window.
+            last_log_print = now;
+            last_log_frames = cur_frames;
+            log_max_frame_ms = 0.0f;
+            log_frame_ms_cnt = 0;
+        } else if ((log_dt >= target_dt || hitch_trigger) && h.draws_pf >= 10.0f) {
             const float peak_hitch = log_max_frame_ms;
             log_max_frame_ms = 0.0f;
             first_hud_logged = true;
@@ -9798,6 +9910,744 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                 false, 0, 0.0, false, std::move(log_out));
 #endif
         }
+    }
+}
+
+namespace {
+
+struct AbRawSnapshot {
+    std::chrono::steady_clock::time_point tp{};
+    std::uint64_t tsc{0};
+    std::uint64_t frames{0};
+    std::uint64_t fg_frames{0};
+    std::uint64_t draws{0};
+    std::uint64_t dispatches{0};
+    std::uint64_t submits{0};
+    std::uint64_t idle_ns{0};
+    std::uint64_t gnm_wait_ns{0};
+    std::uint64_t main_cpu_ns{0};
+    std::uint64_t main_cpu_frames{0};
+    std::uint64_t pacer_sleep_ns{0};
+    std::uint64_t pacer_frames{0};
+    std::uint64_t main_sync_wait_ns{0};
+    std::uint64_t ll_sleep_ns{0};
+    std::uint64_t present_ns{0};
+    std::uint64_t sync_rec_ns{0};
+    std::uint64_t host_copy_ns{0};
+    std::uint64_t pipe_drains{0};
+    std::uint64_t pipe_drain_cyc{0};
+    std::uint64_t pipe_busy_cyc{0};
+    std::uint64_t pipe_pkts{0};
+    std::uint64_t pipe_tasks{0};
+    std::uint64_t res_pkts{0};
+    std::uint64_t res_busy_cyc{0};
+    std::uint64_t res_wakes{0};
+    std::uint64_t b_wait_res_cyc{0};
+    std::uint64_t fpso_hits{0};
+    std::uint64_t fpso_full{0};
+    std::uint64_t hw_busy_ns{0};
+    std::uint64_t hw_gap_ns{0};
+    std::uint64_t hw_inter_gap_ns{0};
+    std::uint64_t hw_frames{0};
+    std::array<std::uint64_t, BbStats::GpuCat_Count> hw_cat_ns{};
+    std::array<std::uint64_t, BbStats::GpuSub_Count> hw_subcat_ns{};
+    std::array<std::uint64_t, BbSections::Count> ca{};
+    std::array<std::uint64_t, BbSections::Count> cb{};
+    bool main_xray_ok{false};
+    std::array<std::uint64_t, 5> main_xray_buckets{}; // 0=AdhocDraw,1=MoveMap,2=GfxLoc,3=Havok,4=Misc
+    Vulkan::ShadowMdiGlobalTelemetry shadow_mdi{};
+    Vulkan::GbufMdiGlobalTelemetry gbuf_mdi{};
+    Vulkan::BindlessRegistry::GlobalTelemetry bindless{};
+    Vulkan::StaticMeshRegistry::GlobalTelemetry static_reg{};
+};
+
+AbRawSnapshot CaptureAbRawSnapshot() noexcept {
+    AbRawSnapshot s{};
+    s.tp = std::chrono::steady_clock::now();
+    s.tsc = __rdtsc();
+    s.frames = BbStats::frame_number.load(std::memory_order_relaxed);
+    s.fg_frames = BbStats::fg_interpolated_frames.load(std::memory_order_relaxed);
+    s.draws = BbStats::draws.load(std::memory_order_relaxed);
+    s.dispatches = BbStats::dispatches.load(std::memory_order_relaxed);
+    s.submits = Vulkan::Scheduler::recorded_submissions.load(std::memory_order_relaxed);
+    s.idle_ns = BbStats::gpu_idle_ns.load(std::memory_order_relaxed);
+    s.gnm_wait_ns = BbStats::gnm_frame_wait_ns.load(std::memory_order_relaxed);
+    s.main_cpu_ns = BbStats::main_cpu_busy_ns.load(std::memory_order_relaxed);
+    s.main_cpu_frames = BbStats::main_cpu_frames.load(std::memory_order_relaxed);
+    s.pacer_sleep_ns = BbStats::pacer_sleep_ns.load(std::memory_order_relaxed);
+    s.pacer_frames = BbStats::pacer_frames.load(std::memory_order_relaxed);
+    s.main_sync_wait_ns = BbStats::main_sync_wait_ns.load(std::memory_order_relaxed);
+    s.ll_sleep_ns = BbStats::low_latency_sleep_ns.load(std::memory_order_relaxed);
+    s.present_ns = BbStats::present_wait_ns.load(std::memory_order_relaxed);
+    s.sync_rec_ns = BbStats::sync_recording_ns.load(std::memory_order_relaxed) +
+                    BbStats::tick_wait_ns.load(std::memory_order_relaxed);
+    s.host_copy_ns = BbStats::host_copies_wait_ns.load(std::memory_order_relaxed) +
+                     BbStats::copy_threads_wait_ns.load(std::memory_order_relaxed);
+    s.pipe_drains = BbSections::pipe_drains.load(std::memory_order_relaxed);
+    s.pipe_drain_cyc = BbSections::pipe_drain_cycles.load(std::memory_order_relaxed);
+    s.pipe_busy_cyc = BbSections::pipe_busy_cycles.load(std::memory_order_relaxed);
+    s.pipe_pkts = BbSections::pipe_packets.load(std::memory_order_relaxed);
+    s.pipe_tasks = BbSections::pipe_tasks.load(std::memory_order_relaxed);
+    s.res_pkts = BbSections::resolve_packets.load(std::memory_order_relaxed);
+    s.res_busy_cyc = BbSections::resolve_busy_cycles.load(std::memory_order_relaxed);
+    s.res_wakes = BbSections::resolve_wakes.load(std::memory_order_relaxed);
+    s.b_wait_res_cyc = BbSections::stage_b_wait_res_cycles.load(std::memory_order_relaxed);
+    s.fpso_hits = BbSections::fast_pso_hits.load(std::memory_order_relaxed);
+    s.fpso_full = BbSections::fast_pso_full.load(std::memory_order_relaxed);
+    s.hw_busy_ns = BbStats::hw_gpu_busy_ns.load(std::memory_order_relaxed);
+    s.hw_gap_ns = BbStats::hw_gpu_gap_ns.load(std::memory_order_relaxed);
+    s.hw_inter_gap_ns = BbStats::hw_gpu_inter_gap_ns.load(std::memory_order_relaxed);
+    s.hw_frames = BbStats::hw_gpu_frames.load(std::memory_order_relaxed);
+    for (std::size_t c = 0; c < BbStats::GpuCat_Count; ++c) {
+        s.hw_cat_ns[c] = BbStats::hw_gpu_cat_ns[c].load(std::memory_order_relaxed);
+    }
+    for (std::size_t sc = 0; sc < BbStats::GpuSub_Count; ++sc) {
+        s.hw_subcat_ns[sc] = BbStats::hw_gpu_subcat_ns[sc].load(std::memory_order_relaxed);
+    }
+    for (std::size_t i = 0; i < BbSections::Count; ++i) {
+        s.ca[i] = BbSections::cycles_a[i].load(std::memory_order_relaxed);
+        s.cb[i] = BbSections::cycles_b[i].load(std::memory_order_relaxed);
+    }
+    if (BbSections::main_xray.installed.load(std::memory_order_relaxed)) {
+        s.main_xray_ok = true;
+        const std::size_t gcnt = std::min<std::size_t>(
+            BbSections::main_xray.group_count.load(std::memory_order_acquire),
+            BbSections::MainXRay::MaxGroups);
+        for (std::size_t g = 0; g < gcnt; ++g) {
+            const std::uint64_t cyc =
+                BbSections::main_xray.cycles_t0[g].load(std::memory_order_relaxed);
+            if (cyc == 0u) {
+                continue;
+            }
+            std::size_t bi = 4u;
+            if (BbSections::main_xray.name_ready[g].load(std::memory_order_acquire)) {
+                const char* nm = BbSections::main_xray.names[g];
+                if (std::strcmp(nm, "AdhocDraw") == 0) {
+                    bi = 0u;
+                } else if (std::strcmp(nm, "MoveMapStep") == 0) {
+                    bi = 1u;
+                } else if (std::strcmp(nm, "GraphicsStep") == 0 ||
+                           std::strcmp(nm, "LocationStep") == 0) {
+                    bi = 2u;
+                } else if (std::strncmp(nm, "Havok", 5) == 0) {
+                    bi = 3u;
+                }
+            }
+            s.main_xray_buckets[bi] += cyc;
+        }
+    }
+    s.shadow_mdi = Vulkan::VkShadowMdiPass::SnapshotTelemetryGlobal();
+    s.gbuf_mdi = Vulkan::VkGbufMdiPass::SnapshotTelemetryGlobal();
+    s.bindless = Vulkan::BindlessRegistry::SnapshotTelemetryGlobal();
+    s.static_reg = Vulkan::StaticMeshRegistry::SnapshotTelemetryGlobal();
+    return s;
+}
+
+struct AbTelemetryBench {
+    static constexpr std::uint32_t kWarmupFrames = 15u;
+    static constexpr std::uint32_t kCaptureFrames = 120u;
+
+    enum class State : int {
+        Idle = 0,
+        Warmup = 1,
+        Capturing = 2,
+        Done = 3,
+    };
+
+    std::atomic<bool> active{false};
+    std::mutex mtx;
+    State state{State::Idle};
+    std::uint32_t warmup_done{0};
+    std::uint32_t capture_done{0};
+    std::uint32_t snapshot_seq{0};
+    std::uint64_t last_seen_frame{0};
+    AbRawSnapshot start{};
+    double ms_sum{0.0};
+    double ms_sq_sum{0.0};
+    std::array<float, 256> ms_samples{};
+    std::uint32_t ms_count{0};
+    std::string last_text;
+};
+
+AbTelemetryBench g_ab_bench{};
+
+std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a,
+                                   const AbRawSnapshot& b, double ms_sum, double ms_sq_sum,
+                                   const float* ms_samples, std::uint32_t ms_count,
+                                   const HudBreakdown& h) {
+    const auto d64 = [](std::uint64_t end_v, std::uint64_t start_v) noexcept -> std::uint64_t {
+        return end_v >= start_v ? (end_v - start_v) : 0ULL;
+    };
+    const std::uint64_t df = std::max<std::uint64_t>(
+        1ULL, static_cast<std::uint64_t>(static_cast<std::uint32_t>(b.frames) -
+                                         static_cast<std::uint32_t>(a.frames)));
+    const std::uint64_t d_fg = d64(b.fg_frames, a.fg_frames);
+    const std::uint64_t disp_frames = df + d_fg;
+    const double dt = std::max(1e-4, std::chrono::duration<double>(b.tp - a.tp).count());
+    const double inv_f = 1.0 / double(df);
+    const std::uint64_t dtsc = b.tsc > a.tsc ? (b.tsc - a.tsc) : 1ULL;
+    const double cyc_per_ms = double(dtsc) / (dt * 1000.0);
+    const auto cyc_to_ms = [&](std::uint64_t c) -> double {
+        return cyc_per_ms > 0.0 ? (double(c) / cyc_per_ms) * inv_f : 0.0;
+    };
+    const auto ns_to_ms = [&](std::uint64_t ns) -> double {
+        return (double(ns) * 1e-6) * inv_f;
+    };
+
+    const double fps = double(disp_frames) / dt;
+    const double frame_ms = (dt * 1000.0) / double(disp_frames);
+    double jitter_ms = 0.0;
+    float p50_ms = 0.0f, p95_ms = 0.0f, p99_ms = 0.0f, max_ms = 0.0f;
+    if (ms_count > 1u) {
+        const double mean_p = ms_sum / double(ms_count);
+        const double var_p = std::max(0.0, (ms_sq_sum / double(ms_count)) - mean_p * mean_p);
+        jitter_ms = std::sqrt(var_p);
+    }
+    if (ms_count > 0u) {
+        std::vector<float> sorted(ms_samples, ms_samples + ms_count);
+        std::sort(sorted.begin(), sorted.end());
+        p50_ms = sorted[ms_count / 2u];
+        p95_ms = sorted[(ms_count * 95u) / 100u];
+        p99_ms = sorted[(ms_count * 99u) / 100u];
+        max_ms = sorted[ms_count - 1u];
+    }
+
+    const double draws_pf = double(d64(b.draws, a.draws)) * inv_f;
+    const double disps_pf = double(d64(b.dispatches, a.dispatches)) * inv_f;
+    const double submits_pf = double(d64(b.submits, a.submits)) * inv_f;
+
+    std::array<std::uint64_t, BbSections::Count> dca{}, dcb{};
+    for (std::size_t i = 0; i < BbSections::Count; ++i) {
+        dca[i] = d64(b.ca[i], a.ca[i]);
+        dcb[i] = d64(b.cb[i], a.cb[i]);
+    }
+
+    // CPU 1 Game Engine
+    const double idle_a_ms = ns_to_ms(d64(b.idle_ns, a.idle_ns));
+    const double raw_gnm_wait_ms = ns_to_ms(d64(b.gnm_wait_ns, a.gnm_wait_ns));
+    const std::uint64_t d_main_cpu_f = d64(b.main_cpu_frames, a.main_cpu_frames);
+    double c1_work_ms = idle_a_ms;
+    double c1_gnm_ms = std::min(raw_gnm_wait_ms, frame_ms);
+    if (d_main_cpu_f > 0u) {
+        const double raw_m = (double(d64(b.main_cpu_ns, a.main_cpu_ns)) * 1e-6) / double(d_main_cpu_f);
+        c1_work_ms = std::clamp(raw_m, 0.02, std::max(0.02, frame_ms));
+        c1_gnm_ms = std::min(raw_gnm_wait_ms, std::max(0.0, frame_ms - c1_work_ms));
+    }
+    const int cap_limit = BbFrameRate::EffectiveLimit();
+    const std::uint64_t d_pacer_f = d64(b.pacer_frames, a.pacer_frames);
+    double c1_cap_ms = 0.0, c1_ll_ms = 0.0, c1_sync_ms = 0.0;
+    if (d_pacer_f > 0u) {
+        const double max_non_cpu = std::max(0.0, frame_ms - c1_work_ms - c1_gnm_ms);
+        const double meas_pace =
+            (double(d64(b.pacer_sleep_ns, a.pacer_sleep_ns)) * 1e-6) / double(d_pacer_f);
+        const double meas_ll =
+            (double(d64(b.ll_sleep_ns, a.ll_sleep_ns)) * 1e-6) / double(d_pacer_f);
+        c1_cap_ms = cap_limit > 0 ? std::clamp(meas_pace, 0.0, max_non_cpu) : 0.0;
+        c1_ll_ms = std::clamp(meas_ll, 0.0, std::max(0.0, max_non_cpu - c1_cap_ms));
+        const double raw_sync =
+            d_main_cpu_f > 0u
+                ? ((double(d64(b.main_sync_wait_ns, a.main_sync_wait_ns)) * 1e-6) /
+                   double(d_main_cpu_f))
+                : 0.0;
+        c1_sync_ms = std::clamp(raw_sync - c1_gnm_ms, 0.0,
+                                std::max(0.0, max_non_cpu - c1_cap_ms - c1_ll_ms));
+    }
+    const double c1_adhoc = b.main_xray_ok ? cyc_to_ms(d64(b.main_xray_buckets[0], a.main_xray_buckets[0])) : 0.0;
+    const double c1_movemap = b.main_xray_ok ? cyc_to_ms(d64(b.main_xray_buckets[1], a.main_xray_buckets[1])) : 0.0;
+    const double c1_gfxloc = b.main_xray_ok ? cyc_to_ms(d64(b.main_xray_buckets[2], a.main_xray_buckets[2])) : 0.0;
+    const double c1_havok = b.main_xray_ok ? cyc_to_ms(d64(b.main_xray_buckets[3], a.main_xray_buckets[3])) : 0.0;
+    const double c1_misc = b.main_xray_ok ? cyc_to_ms(d64(b.main_xray_buckets[4], a.main_xray_buckets[4])) : 0.0;
+
+    // CPU 2 & CPU 3 + PipeXRay (exact parity with UpdateHudBreakdown)
+    const double gpu_present_ms = ns_to_ms(d64(b.present_ns, a.present_ns));
+    const double raw_sync_rec_ms = ns_to_ms(d64(b.sync_rec_ns, a.sync_rec_ns));
+    const double sync_rec_ms = std::max(0.0, raw_sync_rec_ms - gpu_present_ms);
+    const double host_copy_ms = ns_to_ms(d64(b.host_copy_ns, a.host_copy_ns));
+    const double present_sync_ms = gpu_present_ms + sync_rec_ms + host_copy_ms;
+
+    const double a_decode_ms = cyc_to_ms(dca[BbSections::ADecode]);
+    const double a_ring_ms = cyc_to_ms(dca[BbSections::ARing]);
+    const double a_drain_ms = cyc_to_ms(d64(b.pipe_drain_cyc, a.pipe_drain_cyc));
+    const double a_flush_ms = cyc_to_ms(dca[BbSections::Flush]);
+    const double a_pm4_ms = std::max(0.0, a_decode_ms - a_ring_ms);
+    const double a_total_ms = a_pm4_ms + a_ring_ms + a_drain_ms;
+
+    const double raw_b_total_ms = cyc_to_ms(d64(b.pipe_busy_cyc, a.pipe_busy_cyc));
+    const double b_total_ms = std::max(0.0, raw_b_total_ms - gpu_present_ms);
+    const double b_vram_ms = cyc_to_ms(dcb[BbSections::ObtainVram]);
+    double b_bind_buf_ms = cyc_to_ms(dcb[BbSections::BindBuffers]);
+    double b_vtx_idx_ms =
+        cyc_to_ms(dcb[BbSections::ResolveVertexBuffers] + dcb[BbSections::ResolveIndexBuffer]);
+    double b_bind_tex_ms = cyc_to_ms(dcb[BbSections::BindTextures]);
+    double b_pipe_bind_ms = cyc_to_ms(dcb[BbSections::PipelineBind]);
+    double b_prep_state_ms = cyc_to_ms(dcb[BbSections::PrepareRenderState]);
+    double b_begin_rp_ms = cyc_to_ms(dcb[BbSections::BeginRendering]);
+    double b_emit_vtx_ms = cyc_to_ms(dcb[BbSections::EmitVertexBuffers]);
+    double b_dyn_state_ms = cyc_to_ms(dcb[BbSections::UpdateDynamicState]);
+    double b_kick_ms = cyc_to_ms(dcb[BbSections::Kick]);
+    double b_motion_hle_ms =
+        cyc_to_ms(dcb[BbSections::Motion] + dcb[BbSections::Preupload] +
+                  dcb[BbSections::DispatchRecord]);
+    const double b_buffers_ms = b_bind_buf_ms + b_vtx_idx_ms + b_vram_ms;
+    const double b_tex_desc_ms = b_bind_tex_ms + b_pipe_bind_ms;
+    const double b_state_pass_ms = b_prep_state_ms + b_begin_rp_ms + b_emit_vtx_ms +
+                                   b_dyn_state_ms + b_kick_ms + b_motion_hle_ms;
+    const double b_tasks_ms = std::max(0.0, cyc_to_ms(dcb[BbSections::Task]) - gpu_present_ms);
+    const double b_packet_misc_ms = std::max(
+        0.0, b_total_ms - (b_buffers_ms + b_tex_desc_ms + b_state_pass_ms + b_tasks_ms));
+
+    const double pipe_pkts_pf = double(d64(b.pipe_pkts, a.pipe_pkts)) * inv_f;
+    const double pipe_tasks_pf = double(d64(b.pipe_tasks, a.pipe_tasks)) * inv_f;
+    const double res_pkts_pf = double(d64(b.res_pkts, a.res_pkts)) * inv_f;
+    const double res_busy_ms = cyc_to_ms(d64(b.res_busy_cyc, a.res_busy_cyc));
+    const double b_wait_res_ms = cyc_to_ms(d64(b.b_wait_res_cyc, a.b_wait_res_cyc));
+    const double b_draw_rec_ms = cyc_to_ms(dcb[BbSections::DrawRecord]);
+    const double b_disp_rec_ms = cyc_to_ms(dcb[BbSections::DispatchRecord]);
+    const double b_packet_ms = std::max(0.0, cyc_to_ms(dcb[BbSections::Packet]) - gpu_present_ms);
+    const double b_unpack_ms =
+        std::max(0.0, b_packet_ms - b_draw_rec_ms - b_tasks_ms - b_disp_rec_ms);
+    double b_draw_misc_ms =
+        std::max(0.0, b_draw_rec_ms - (b_buffers_ms + b_tex_desc_ms + b_state_pass_ms));
+
+    const double a_tasks_ms = std::max(0.0, cyc_to_ms(dca[BbSections::Task]) - gpu_present_ms);
+    const double a_sync_base_ms = a_flush_ms + a_tasks_ms + a_drain_ms;
+    const double a_draw_ms = cyc_to_ms(dca[BbSections::ADraw]);
+    const double a_pipeline_ms = cyc_to_ms(dca[BbSections::APipeline]);
+    const double a_postdraw_ms = cyc_to_ms(dca[BbSections::APostDraw]);
+    const std::uint64_t dfh = d64(b.fpso_hits, a.fpso_hits);
+    const std::uint64_t dff = d64(b.fpso_full, a.fpso_full);
+    const double fpso_pct = (dfh + dff) > 0u ? (100.0 * double(dfh) / double(dfh + dff)) : 100.0;
+    const double fpso_full_pf = double(dff) * inv_f;
+
+    const bool a_pipelined = (b_total_ms >= 0.02);
+    double a_2a = 0.0, a_2b = 0.0, a_2c = 0.0, a_2d = 0.0, a_2e = 0.0;
+    if (a_pipelined) {
+        const double a_post_only = std::max(0.0, a_postdraw_ms - a_ring_ms);
+        const double a_draw_misc = std::max(0.0, a_draw_ms - a_pipeline_ms - a_postdraw_ms);
+        a_2b = a_pipeline_ms;
+        a_2c = a_post_only;
+        a_2d = a_ring_ms;
+        a_2e = a_draw_misc + a_sync_base_ms;
+        a_2a = std::max(0.0, a_total_ms - (a_2b + a_2c + a_2d + a_2e));
+    } else {
+        const double a_buf_only = cyc_to_ms(dca[BbSections::BindBuffers] +
+                                            dca[BbSections::ResolveVertexBuffers] +
+                                            dca[BbSections::ResolveIndexBuffer]);
+        a_2b = a_buf_only + a_ring_ms;
+        a_2c = cyc_to_ms(dca[BbSections::BindTextures] + dca[BbSections::PipelineBind]);
+        const double a_dd = cyc_to_ms(dca[BbSections::DrawRecord] + dca[BbSections::DispatchRecord]);
+        a_2d = std::max(0.0, a_dd - (a_buf_only + a_2c));
+        a_2e = a_sync_base_ms;
+        a_2a = std::max(0.0, a_total_ms - (a_2b + a_2c + a_2d + a_2e));
+        b_bind_buf_ms = cyc_to_ms(dca[BbSections::BindBuffers]);
+        b_vtx_idx_ms =
+            cyc_to_ms(dca[BbSections::ResolveVertexBuffers] + dca[BbSections::ResolveIndexBuffer]);
+        b_bind_tex_ms = cyc_to_ms(dca[BbSections::BindTextures]);
+        b_pipe_bind_ms = cyc_to_ms(dca[BbSections::PipelineBind]);
+        b_prep_state_ms = cyc_to_ms(dca[BbSections::PrepareRenderState]);
+        b_begin_rp_ms = cyc_to_ms(dca[BbSections::BeginRendering]);
+        b_emit_vtx_ms = cyc_to_ms(dca[BbSections::EmitVertexBuffers]);
+        b_dyn_state_ms = cyc_to_ms(dca[BbSections::UpdateDynamicState]);
+        b_kick_ms = cyc_to_ms(dca[BbSections::Kick]);
+        b_motion_hle_ms = cyc_to_ms(dca[BbSections::Motion] + dca[BbSections::Preupload] +
+                                    dca[BbSections::DispatchRecord]);
+        const double u_sum = b_prep_state_ms + b_begin_rp_ms + b_emit_vtx_ms + b_dyn_state_ms +
+                             b_kick_ms + b_motion_hle_ms;
+        b_draw_misc_ms = std::max(0.0, cyc_to_ms(dca[BbSections::DrawRecord]) -
+                                           (a_buf_only + a_2c + u_sum));
+    }
+
+    // GPU HW Timestamps
+    const std::uint64_t d_hw_f = d64(b.hw_frames, a.hw_frames);
+    const double inv_hw = d_hw_f > 0u ? (1.0 / double(d_hw_f)) : 0.0;
+    const double gpu_busy = double(d64(b.hw_busy_ns, a.hw_busy_ns)) * 1e-6 * inv_hw;
+    const double gpu_gap = double(d64(b.hw_gap_ns, a.hw_gap_ns)) * 1e-6 * inv_hw;
+    const double gpu_inter = double(d64(b.hw_inter_gap_ns, a.hw_inter_gap_ns)) * 1e-6 * inv_hw;
+    std::array<double, BbStats::GpuCat_Count> cat{};
+    for (std::size_t c = 0; c < BbStats::GpuCat_Count; ++c) {
+        cat[c] = double(d64(b.hw_cat_ns[c], a.hw_cat_ns[c])) * 1e-6 * inv_hw;
+    }
+    std::array<double, BbStats::GpuSub_Count> sub{};
+    for (std::size_t sc = 0; sc < BbStats::GpuSub_Count; ++sc) {
+        sub[sc] = double(d64(b.hw_subcat_ns[sc], a.hw_subcat_ns[sc])) * 1e-6 * inv_hw;
+    }
+
+    // Mode line metadata
+    const auto& cfg = BbSettings::Get();
+    const auto out_dim = BbSettings::CurrentOutput();
+    const auto sh_mode = Vulkan::GetShadowMdiMode();
+    const bool sh_force = cfg.dbg_shadow_mdi_force_legacy.load(std::memory_order_relaxed);
+    const bool sh_bisect = cfg.dbg_draw_bisect.load(std::memory_order_relaxed) &&
+                           cfg.dbg_draw_filter.load(std::memory_order_relaxed) == 3 &&
+                           cfg.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed);
+    const char* sh_str =
+        sh_mode == Vulkan::ShadowMdiMode::Off ? "OFF(env=0)"
+        : sh_mode == Vulkan::ShadowMdiMode::DryRunAudit ? "AUDIT(env=2)"
+        : sh_force ? "OFF(ForceLegacy)"
+        : sh_bisect ? "OFF(BisectLegacy)"
+                    : "ON";
+    const auto gb_mode = Vulkan::GetGbufMdiMode();
+    const bool gb_force = cfg.dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed);
+    const bool gb_blocked = (BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff) ||
+                            Vulkan::StaticMeshRegistry::IsGbufMotionOrProxyBlockedGlobal();
+    const char* gb_str =
+        gb_mode == Vulkan::GbufMdiMode::Off ? "OFF(env=0)"
+        : gb_mode == Vulkan::GbufMdiMode::DryRunAudit ? "AUDIT(env=2)"
+        : gb_force ? "OFF(ForceLegacy)"
+        : gb_blocked ? "OFF(Upscaler/Motion)"
+                     : "ON";
+    const char* bl_str =
+        !b.bindless.available ? "OFF"
+        : (b.bindless.mode == Vulkan::BindlessMode::Active ? "ON" : "AUDIT");
+    static constexpr const char* kSqNames[5] = {"Off", "Low", "Default", "High", "Ultra"};
+    const int sq_idx = std::clamp(cfg.shadow_quality.load(std::memory_order_relaxed), 0, 4);
+    const char* dyn_sh_name =
+        BbSettings::DynamicShadowsModeLogName(BbSettings::EffectiveDynamicShadowsMode());
+    const std::string up_label = BbSysInfo::FormatActiveUpscalerLabel();
+    const std::string loc_label = BbGuestHooks::CurrentLocationLabel();
+    const std::string loc_pose = BbGuestHooks::CurrentLocationTelemetrySuffix();
+    const bool ns_on = bb_native_stream::Enabled();
+
+    std::string out;
+    out.reserve(4096u);
+    AppendLogFmt(
+        out,
+        "\n=== [AB-SNAPSHOT #%u BEGIN] ===\n"
+        "Mode: ShadowMDI=%s | GbufMDI=%s | Bindless=%s | ShadowQuality=%s/%s | "
+        "Res=%dx%d->%dx%d | Cap=%d | Up=%s (%s) | Loc=%s%s\n"
+        "Perf (%lluf / %.2fs): FPS=%.1f (%.2f ms/f, Jit %.2f ms, p50=%.2f p95=%.2f p99=%.2f max=%.2f) | "
+        "Draws/f=%.1f | Disp/f=%.1f | Subm/f=%.1f\n"
+        "CPU 1 Game Engine: Work %.2f ms (AdhocDraw %.2f | MoveMap %.2f | GfxLoc %.2f | Havok %.2f | Misc %.2f) | "
+        "ThreadSync %.2f | FpsCapSleep %.2f | LLSleep %.2f | GnmWait %.2f ms\n"
+        "%s: Total %.2f ms -> [%s %.2f | %s %.2f | %s %.2f | %s %.2f | %s %.2f]\n"
+        "%s: Total %.2f ms -> [3a.Buffers %.2f | 3b.Tex+Desc %.2f | 3c.Pass+Draw+Disp %.2f | 3d.Tasks %.2f | %s %.2f]\n"
+        "PipeXRay/f: Pkts %.0f (Tasks %.0f, Resolve %.0f / %.2f ms, B_WaitRes %.2f ms) | "
+        "FastPSO %.1f%% (full %.0f/f) | B_Sub[Unpack %.2f DrawMisc %.2f BindBuf %.2f VtxIdx %.2f "
+        "BindTex %.2f PipeBind %.2f PrepSt %.2f BeginRP %.2f EmitVtx %.2f DynSt %.2f Kick %.2f Mot %.2f]\n"
+        "GPU Render Passes (%lluf): TotalBusy %.2f ms | MidBubble %.2f ms | InterWait %.2f ms | PresentSync %.2f ms\n"
+        "  1.Shadow %.2f ms (1a.CSM/Spot %.2f | 1b.VSM/PCF %.2f) | 2.GBuf %.2f ms (2a.World/Chr %.2f | 2b.Foliage %.2f)\n"
+        "  3.SSAO %.2f ms (3a.RawGen %.2f | 3b.Blur/Up %.3f) | 4.DefPBR %.2f ms (4a.Sun/IBL/Local %.2f | 4b.Sky/Fog/Shafts %.2f | 4c.SSGI %.2f)\n"
+        "  5.SSR %.2f ms (5a.Raymarch %.2f | 5b.HiZ/Mips %.2f) | 6.FwdAlpha %.2f ms (6a.Hair/Blood/Water %.2f | 6b.Particles/VFX %.2f)\n"
+        "  7.CompCopy %.2f ms (7a.ParticleCS %.2f | 7b.Copies/HLE %.2f) | %s %.2f ms (8a.DoF %.2f | 8b.MotBlur %.2f | 8c.Bloom/Glow %.2f | 8d.Tonemap/LUT %.2f)\n"
+        "  9.AA/Upscale %.2f ms (9a.Upscaler %.2f) | 10.UI/Present %.2f ms (10a.ScaleformHUD %.2f | 10b.RCAS+Overlay+Flip %.2f)\n"
+        "GPU HW: %.1f W | %d MHz | %d C | DrvBusy %d%% | VRAM Proc %.2f GB (Sys %.2f/%.2f GB)\n",
+        snap_id,
+        sh_str, gb_str, bl_str, kSqNames[sq_idx], dyn_sh_name,
+        cfg.active_render_width.load(std::memory_order_relaxed),
+        cfg.active_render_height.load(std::memory_order_relaxed),
+        out_dim.width, out_dim.height, cap_limit,
+        up_label.c_str(), BbSettings::PresetName(BbSettings::RenderPreset()),
+        loc_label.c_str(), loc_pose.c_str(),
+        static_cast<unsigned long long>(df), dt, fps, frame_ms, jitter_ms,
+        p50_ms, p95_ms, p99_ms, max_ms, draws_pf, disps_pf, submits_pf,
+        c1_work_ms, c1_adhoc, c1_movemap, c1_gfxloc, c1_havok, c1_misc,
+        c1_sync_ms, c1_cap_ms, c1_ll_ms, c1_gnm_ms,
+        a_pipelined ? (ns_on ? "CPU 2 Native Stream" : "CPU 2 Stage A")
+                    : (ns_on ? "CPU 2 Native Vulkan (Unified)" : "CPU 2 DirectVk (Unified)"),
+        a_total_ms,
+        a_pipelined ? (ns_on ? "2a.CmdStream" : "2a.PM4+Regs") : "2a.Cmd+Cull+PSO", a_2a,
+        a_pipelined ? (ns_on ? "2b.DirectPso" : "2b.FastPSO") : "2b.Buf+Vtx+Ring", a_2b,
+        a_pipelined ? (ns_on ? "2c.StreamPack" : "2c.PostDraw") : "2c.Tex+PushDesc", a_2c,
+        a_pipelined ? "2d.Ring" : "2d.Pass+State+Draw", a_2d,
+        a_pipelined ? (ns_on ? "2e.Cull+Sync" : "2e.Misc+Sync") : "2e.Submit+Sync", a_2e,
+        ns_on ? "CPU 3 Vulkan Record" : "CPU 3 Stage B",
+        b_total_ms, b_buffers_ms, b_tex_desc_ms, b_state_pass_ms, b_tasks_ms,
+        ns_on ? "3e.UI+Bridge" : "3e.Packet+Regs", b_packet_misc_ms,
+        pipe_pkts_pf, pipe_tasks_pf, res_pkts_pf, res_busy_ms, b_wait_res_ms,
+        fpso_pct, fpso_full_pf, b_unpack_ms, b_draw_misc_ms, b_bind_buf_ms, b_vtx_idx_ms,
+        b_bind_tex_ms, b_pipe_bind_ms, b_prep_state_ms, b_begin_rp_ms, b_emit_vtx_ms,
+        b_dyn_state_ms, b_kick_ms, b_motion_hle_ms,
+        static_cast<unsigned long long>(d_hw_f), gpu_busy, gpu_gap, gpu_inter, present_sync_ms,
+        cat[0], sub[BbStats::GpuSub_Shadow_CascadeAtlas], sub[BbStats::GpuSub_Shadow_VsmAndPcf],
+        cat[1], sub[BbStats::GpuSub_GBuf_WorldAndChr], sub[BbStats::GpuSub_GBuf_FoliageAndCloth],
+        cat[2], sub[BbStats::GpuSub_Ssao_GenReproj], sub[BbStats::GpuSub_Ssao_BilateralBlur],
+        cat[3], sub[BbStats::GpuSub_Def_DirectLocalPbr], sub[BbStats::GpuSub_Def_SkyFogShafts], sub[BbStats::GpuSub_Def_Ssgi],
+        cat[4], sub[BbStats::GpuSub_Ssr_Raymarch], sub[BbStats::GpuSub_Ssr_HiZAndMips],
+        cat[5], sub[BbStats::GpuSub_Fwd_HairClothAlpha], sub[BbStats::GpuSub_Fwd_SoftParticles],
+        cat[6], sub[BbStats::GpuSub_Comp_ParticlesCs], sub[BbStats::GpuSub_Comp_CopiesAndHle],
+        BbSettings::NativePostFxActive() ? "8.NativePostFX" : "8.Yebis2",
+        cat[7], sub[BbStats::GpuSub_Post_DoF], sub[BbStats::GpuSub_Post_MotionBlur],
+        sub[BbStats::GpuSub_Post_BloomGlare], sub[BbStats::GpuSub_Post_TonemapLut],
+        cat[8], sub[BbStats::GpuSub_Aa_Upscaler],
+        cat[9], sub[BbStats::GpuSub_Ui_ScaleformHud], sub[BbStats::GpuSub_Ui_RcasPresent],
+        h.gpu_power_w, h.gpu_clock_mhz, h.gpu_temp_c, h.gpu_drv_util_pct,
+        h.vram_proc_gb > 0.01f ? h.vram_proc_gb : h.vram_used_gb, h.vram_used_gb, h.vram_total_gb);
+
+    // 1-line slice: [ShadowMDI] (120f deltas)
+    {
+        const auto& sa = a.shadow_mdi;
+        const auto& sb = b.shadow_mdi;
+        const std::uint64_t d_bat = d64(sb.pass.batches_culled, sa.pass.batches_culled);
+        const std::uint64_t d_vws = d64(sb.pass.views_culled, sa.pass.views_culled);
+        const std::uint64_t d_fac = d64(sb.pass.faces_drawn, sa.pass.faces_drawn);
+        const std::uint64_t d_pcss = d64(sb.pass.pcss_faces, sa.pass.pcss_faces);
+        const std::uint64_t d_vsm = d64(sb.pass.vsm_faces, sa.pass.vsm_faces);
+        const std::uint64_t d_csm = d64(sb.pass.csm_cascades, sa.pass.csm_cascades);
+        const std::uint64_t d_u32 = d64(sb.pass.u32_faces_drawn, sa.pass.u32_faces_drawn);
+        const std::uint64_t d_lv = d64(sb.rb.local_views_sum, sa.rb.local_views_sum);
+        const std::uint64_t d_ld = d64(sb.rb.local_draws_sum, sa.rb.local_draws_sum);
+        const std::uint64_t d_li = d64(sb.rb.local_indices_sum, sa.rb.local_indices_sum);
+        const std::uint64_t d_cv = d64(sb.rb.csm_views_sum, sa.rb.csm_views_sum);
+        const std::uint64_t d_cd = d64(sb.rb.csm_draws_sum, sa.rb.csm_draws_sum);
+        const std::uint64_t d_ci = d64(sb.rb.csm_indices_sum, sa.rb.csm_indices_sum);
+        const double vpb = d_bat > 0u ? double(d_vws) / double(d_bat) : 0.0;
+        const double avg_loc = d_lv > 0u ? double(d_ld) / double(d_lv) : 0.0;
+        const double avg_loc_ki = d_lv > 0u ? double(d_li) / (1000.0 * double(d_lv)) : 0.0;
+        const double avg_csm = d_cv > 0u ? double(d_cd) / double(d_cv) : 0.0;
+        const double avg_csm_ki = d_cv > 0u ? double(d_ci) / (1000.0 * double(d_cv)) : 0.0;
+        AppendLogFmt(
+            out,
+            "[ShadowMDI] batches=%llu (views/b=%.1f) faces=%llu (pcss=%llu vsm=%llu csm=%llu u32=%llu) "
+            "avg_local=%.1fd (%.1fkIdx) avg_csm=%.1fd (%.1fkIdx) full_hits=%llu static_hits=%llu "
+            "ring_waits=%llu tgt_miss=%llu pipes=%u\n",
+            static_cast<unsigned long long>(d_bat), vpb,
+            static_cast<unsigned long long>(d_fac), static_cast<unsigned long long>(d_pcss),
+            static_cast<unsigned long long>(d_vsm), static_cast<unsigned long long>(d_csm),
+            static_cast<unsigned long long>(d_u32), avg_loc, avg_loc_ki, avg_csm, avg_csm_ki,
+            static_cast<unsigned long long>(d64(sb.local_load_full_ok, sa.local_load_full_ok)),
+            static_cast<unsigned long long>(d64(sb.local_load_static_ok, sa.local_load_static_ok)),
+            static_cast<unsigned long long>(d64(sb.rb.cull_ring_waits, sa.rb.cull_ring_waits)),
+            static_cast<unsigned long long>(d64(sb.pass.target_misses, sa.pass.target_misses)),
+            sb.pipelines);
+    }
+
+    // 1-line slice: [GbufMDI] (120f deltas)
+    {
+        const auto& ga = a.gbuf_mdi;
+        const auto& gb = b.gbuf_mdi;
+        const std::uint64_t d_fc = d64(gb.pass.frames_culled, ga.pass.frames_culled);
+        const std::uint64_t d_fr = d64(gb.pass.frames_rendered, ga.pass.frames_rendered);
+        const std::uint64_t d_rb = d64(gb.rb.frames_readback, ga.rb.frames_readback);
+        const double f_rb = d_rb > 0u ? double(d_rb) : 1.0;
+        const double f_tot = double(df);
+        std::uint64_t tot_d = 0, tot_i = 0, d_1l = 0, d_near = 0, d_2la = 0, d_2lf = 0, d_cut = 0;
+        for (std::size_t k = 0; k < Vulkan::kNumGbufMdiBuckets; ++k) {
+            const std::uint64_t dk = d64(gb.rb.bucket_draws_sum[k], ga.rb.bucket_draws_sum[k]);
+            const std::uint64_t ik = d64(gb.rb.bucket_indices_sum[k], ga.rb.bucket_indices_sum[k]);
+            tot_d += dk;
+            tot_i += ik;
+            if (k == 16u) {
+                d_1l += dk;
+                d_near += dk;
+            } else if (k == 0u || k == 1u || k == 8u || k == 9u) {
+                d_1l += dk;
+            } else if (k == 2u || k == 3u || k == 10u || k == 11u) {
+                d_2la += dk;
+            } else if (k == 4u || k == 5u || k == 12u || k == 13u) {
+                d_2lf += dk;
+            } else {
+                d_cut += dk;
+            }
+        }
+        const std::uint64_t d_sk1 = d64(gb.skip.cpu1_skipped, ga.skip.cpu1_skipped);
+        const std::uint64_t d_skr = d64(gb.skip.rt_skipped, ga.skip.rt_skipped);
+        const double rend_d_pf = (d_fr > 0u && d_rb > 0u) ? double(d_1l + d_2la) / f_rb : 0.0;
+        AppendLogFmt(
+            out,
+            "[GbufMDI] frames=%llu (rend=%llu rb=%llu) tgt_ok=%llu tgt_miss=%llu fetch_miss=%llu "
+            "trig_st_bad=%llu | culled/f=%.1fd (%.1fkIdx) rend/f=%.1fd skip_cpu1/f=%.1f "
+            "skip_rt/f=%.1f (skip_tot=%.1f) [1L=%.1f(near=%.1f) 2LAlb=%.1f 2LFull=%.1f Cutout=%.1f] | "
+            "lset(res=%u ex=%u k0=%u miss=%u ucnt=%u) | ph_resync=%llu dup_ev=%llu ring_waits=%llu\n",
+            static_cast<unsigned long long>(d_fc), static_cast<unsigned long long>(d_fr),
+            static_cast<unsigned long long>(d_rb),
+            static_cast<unsigned long long>(d64(gb.pass.target_ok, ga.pass.target_ok)),
+            static_cast<unsigned long long>(d64(gb.pass.target_misses, ga.pass.target_misses)),
+            static_cast<unsigned long long>(
+                d64(gb.pass.frame_fetch_misses, ga.pass.frame_fetch_misses)),
+            static_cast<unsigned long long>(d64(gb.pass.trig_st_bad, ga.pass.trig_st_bad)),
+            d_rb > 0u ? double(tot_d) / f_rb : 0.0,
+            d_rb > 0u ? double(tot_i) / (f_rb * 1000.0) : 0.0,
+            rend_d_pf, double(d_sk1) / f_tot, double(d_skr) / f_tot,
+            double(d_sk1 + d_skr) / f_tot,
+            d_rb > 0u ? double(d_1l) / f_rb : 0.0, d_rb > 0u ? double(d_near) / f_rb : 0.0,
+            d_rb > 0u ? double(d_2la) / f_rb : 0.0, d_rb > 0u ? double(d_2lf) / f_rb : 0.0,
+            d_rb > 0u ? double(d_cut) / f_rb : 0.0,
+            gb.lset.resolved, gb.lset.fb_exact, gb.lset.fb_k0, gb.lset.miss, gb.lset.unique_cnt,
+            static_cast<unsigned long long>(
+                d64(gb.skip.placeholder_resynced, ga.skip.placeholder_resynced)),
+            static_cast<unsigned long long>(d64(gb.dup_entities_evicted, ga.dup_entities_evicted)),
+            static_cast<unsigned long long>(d64(gb.rb.cull_ring_waits, ga.rb.cull_ring_waits)));
+    }
+
+    // 1-line slice: [Bindless] (live gauges + 120f deltas)
+    {
+        const auto& ba = a.bindless.stats;
+        const auto& bb = b.bindless.stats;
+        const double tex_pct =
+            bb.mat_tex_total > 0u
+                ? (100.0 * double(bb.mat_tex_resolved) / double(bb.mat_tex_total))
+                : 0.0;
+        AppendLogFmt(
+            out,
+            "[Bindless] tex=%u/%u (q=%llu recl=+%llu) | samp=%u/%u | mat=%u/%u (recl=+%llu) | "
+            "mat_tex=%llu/%llu (%.1f%% pend=%llu matz=+%llu ret_hits=+%llu) | "
+            "gbuf_static=%llu/%llu (%.1f%% | map=%.1f%%)\n",
+            bb.tex_live, bb.tex_cap, static_cast<unsigned long long>(bb.tex_quarantined),
+            static_cast<unsigned long long>(d64(bb.tex_reclaimed, ba.tex_reclaimed)),
+            bb.sampler_live, bb.sampler_cap, bb.material_live, bb.material_cap,
+            static_cast<unsigned long long>(d64(bb.material_reclaimed, ba.material_reclaimed)),
+            static_cast<unsigned long long>(bb.mat_tex_resolved),
+            static_cast<unsigned long long>(bb.mat_tex_total), tex_pct,
+            static_cast<unsigned long long>(bb.mat_tex_pending),
+            static_cast<unsigned long long>(d64(bb.mat_tex_materialized, ba.mat_tex_materialized)),
+            static_cast<unsigned long long>(
+                d64(bb.retired_range_sub_hits, ba.retired_range_sub_hits)),
+            static_cast<unsigned long long>(bb.gbuf_audit.CoveredSubmeshes()),
+            static_cast<unsigned long long>(bb.gbuf_audit.total_static_submeshes),
+            bb.gbuf_audit.CoveragePercent(), bb.gbuf_audit.MapStaticCoveragePercent());
+    }
+
+    // 1-line slice: [StaticMeshReg] (live gauges + 120f deltas)
+    {
+        const auto& ra = a.static_reg.stats;
+        const auto& rb = b.static_reg.stats;
+        const double tot_e = double(std::max<std::uint64_t>(1ULL, rb.entities_registered));
+        AppendLogFmt(
+            out,
+            "[StaticMeshReg] ents=%llu (Pure=%.1f%% Mixed=%.1f%% FB=%.1f%% ready=%llu) | "
+            "meshes=%llu (dedup=%llu) insts=%llu dg=%llu | megaIB u16=%.2f/%.0f MiB u32=%.2f/%.0f MiB | "
+            "rt_mixed_skip=+%llu wb_def=+%llu unavail=+%llu retire(m=+%llu i=+%llu dup=+%llu)\n",
+            static_cast<unsigned long long>(rb.entities_registered),
+            100.0 * double(rb.entities_pure_opaque) / tot_e,
+            100.0 * double(rb.entities_mixed_mdi) / tot_e,
+            100.0 * double(rb.entities_fallback) / tot_e,
+            static_cast<unsigned long long>(rb.entities_ready),
+            static_cast<unsigned long long>(rb.meshes_live),
+            static_cast<unsigned long long>(rb.meshes_dedup_hits),
+            static_cast<unsigned long long>(rb.instances_live),
+            static_cast<unsigned long long>(rb.draw_groups_interned),
+            double(rb.mega_ib_u16_used_bytes) / (1024.0 * 1024.0),
+            double(rb.mega_ib_u16_cap_bytes) / (1024.0 * 1024.0),
+            double(rb.mega_ib_u32_used_bytes) / (1024.0 * 1024.0),
+            double(rb.mega_ib_u32_cap_bytes) / (1024.0 * 1024.0),
+            static_cast<unsigned long long>(
+                d64(rb.rt_mixed_submeshes_skipped, ra.rt_mixed_submeshes_skipped)),
+            static_cast<unsigned long long>(
+                d64(rb.pending_writeback_defers, ra.pending_writeback_defers)),
+            static_cast<unsigned long long>(
+                d64(rb.unavailable_buf_drops, ra.unavailable_buf_drops)),
+            static_cast<unsigned long long>(d64(rb.retired_meshes, ra.retired_meshes)),
+            static_cast<unsigned long long>(d64(rb.retired_instances, ra.retired_instances)),
+            static_cast<unsigned long long>(d64(rb.dup_entities_evicted, ra.dup_entities_evicted)));
+    }
+
+    AppendLogFmt(out, "=== [AB-SNAPSHOT #%u END] ===\n", snap_id);
+    return out;
+}
+
+} // namespace
+
+void StartAbTelemetrySnapshot() noexcept {
+    std::scoped_lock lk{g_ab_bench.mtx};
+    g_ab_bench.state = AbTelemetryBench::State::Warmup;
+    g_ab_bench.warmup_done = 0u;
+    g_ab_bench.capture_done = 0u;
+    g_ab_bench.last_seen_frame = BbStats::frame_number.load(std::memory_order_relaxed);
+    g_ab_bench.ms_sum = 0.0;
+    g_ab_bench.ms_sq_sum = 0.0;
+    g_ab_bench.ms_count = 0u;
+    g_ab_bench.active.store(true, std::memory_order_release);
+}
+
+bool IsAbTelemetrySnapshotActive() noexcept {
+    return g_ab_bench.active.load(std::memory_order_relaxed);
+}
+
+void GetAbTelemetrySnapshotUiState(int& out_state, std::uint32_t& out_progress,
+                                   std::uint32_t& out_target, std::uint32_t& out_last_id,
+                                   bool& out_has_text) noexcept {
+    std::scoped_lock lk{g_ab_bench.mtx};
+    out_state = static_cast<int>(g_ab_bench.state);
+    if (g_ab_bench.state == AbTelemetryBench::State::Warmup) {
+        out_progress = g_ab_bench.warmup_done;
+        out_target = AbTelemetryBench::kWarmupFrames;
+    } else if (g_ab_bench.state == AbTelemetryBench::State::Capturing) {
+        out_progress = g_ab_bench.capture_done;
+        out_target = AbTelemetryBench::kCaptureFrames;
+    } else {
+        out_progress = 0u;
+        out_target = AbTelemetryBench::kCaptureFrames;
+    }
+    out_last_id = g_ab_bench.snapshot_seq;
+    out_has_text = !g_ab_bench.last_text.empty();
+}
+
+std::string CopyLastAbTelemetrySnapshot() {
+    std::scoped_lock lk{g_ab_bench.mtx};
+    return g_ab_bench.last_text;
+}
+
+void AbSnapshotNotePresent(float ms) noexcept {
+    if (!g_ab_bench.active.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (ms <= 0.0f || ms >= 1000.0f) {
+        return;
+    }
+    std::scoped_lock lk{g_ab_bench.mtx};
+    if (g_ab_bench.state != AbTelemetryBench::State::Capturing) {
+        return;
+    }
+    g_ab_bench.ms_sum += double(ms);
+    g_ab_bench.ms_sq_sum += double(ms) * double(ms);
+    if (g_ab_bench.ms_count < g_ab_bench.ms_samples.size()) {
+        g_ab_bench.ms_samples[g_ab_bench.ms_count] = ms;
+    }
+    ++g_ab_bench.ms_count;
+}
+
+void TickAbTelemetrySnapshot(HudBreakdown& h) {
+    if (!g_ab_bench.active.load(std::memory_order_acquire)) {
+        return;
+    }
+    const std::uint64_t cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
+    std::string completed_report;
+    {
+        std::scoped_lock lk{g_ab_bench.mtx};
+        if (g_ab_bench.state != AbTelemetryBench::State::Warmup &&
+            g_ab_bench.state != AbTelemetryBench::State::Capturing) {
+            g_ab_bench.active.store(false, std::memory_order_release);
+            return;
+        }
+        const std::uint32_t df32 =
+            static_cast<std::uint32_t>(cur_frame) -
+            static_cast<std::uint32_t>(g_ab_bench.last_seen_frame);
+        if (df32 == 0u) {
+            return;
+        }
+        g_ab_bench.last_seen_frame = cur_frame;
+        if (g_ab_bench.state == AbTelemetryBench::State::Warmup) {
+            g_ab_bench.warmup_done += df32;
+            if (g_ab_bench.warmup_done >= AbTelemetryBench::kWarmupFrames) {
+                g_ab_bench.state = AbTelemetryBench::State::Capturing;
+                g_ab_bench.capture_done = 0u;
+                g_ab_bench.ms_sum = 0.0;
+                g_ab_bench.ms_sq_sum = 0.0;
+                g_ab_bench.ms_count = 0u;
+                g_ab_bench.start = CaptureAbRawSnapshot();
+            }
+            return;
+        }
+        g_ab_bench.capture_done += df32;
+        if (g_ab_bench.capture_done < AbTelemetryBench::kCaptureFrames) {
+            return;
+        }
+        const AbRawSnapshot end_snap = CaptureAbRawSnapshot();
+        AsyncTelemetryWorker::Get().CopySensorsInto(h);
+        const std::uint32_t seq = ++g_ab_bench.snapshot_seq;
+        const std::uint32_t sample_cnt =
+            std::min<std::uint32_t>(g_ab_bench.ms_count,
+                                    static_cast<std::uint32_t>(g_ab_bench.ms_samples.size()));
+        completed_report = FormatAbSnapshotReport(seq, g_ab_bench.start, end_snap,
+                                                  g_ab_bench.ms_sum, g_ab_bench.ms_sq_sum,
+                                                  g_ab_bench.ms_samples.data(), sample_cnt, h);
+        g_ab_bench.last_text = completed_report;
+        g_ab_bench.state = AbTelemetryBench::State::Done;
+        g_ab_bench.active.store(false, std::memory_order_release);
+    }
+    if (!completed_report.empty()) {
+        AsyncTelemetryWorker::Get().EnqueueThreadCpuAndFlush(false, 0, 0.0, false,
+                                                             std::move(completed_report));
     }
 }
 
@@ -11508,6 +12358,7 @@ void NotePresent(u64 present_ns) {
             if (ms > log_max_frame_ms) {
                 log_max_frame_ms = ms;
             }
+            AbSnapshotNotePresent(ms);
         }
     }
     last_present_ts_ns = present_ns;
@@ -11567,6 +12418,7 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
     const bool hud_telemetry =
         BbSettings::Get().show_fps.load(std::memory_order_relaxed) ||
         menu_open.load(std::memory_order_relaxed) ||
+        IsAbTelemetrySnapshotActive() ||
         BbFrameTrace::ShouldRequestPresentTiming() || BbStats::enabled || explicit_hud_env;
     const bool prev_telemetry =
         BbStats::hud_telemetry_active.exchange(hud_telemetry, std::memory_order_relaxed);
@@ -11578,6 +12430,7 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
     }
     if (hud_telemetry) {
         UpdateHudBreakdown(g_hud);
+        TickAbTelemetrySnapshot(g_hud);
     }
     if (has_menu_keys_file && initialized) {
         std::scoped_lock lock{imgui_mutex};
