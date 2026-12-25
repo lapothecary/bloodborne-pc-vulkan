@@ -539,7 +539,9 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
         }
     }
 
-    dst_img.flags |= VideoCore::ImageFlagBits::GpuModified;
+    dst_img.flags =
+        (dst_img.flags | VideoCore::ImageFlagBits::GpuModified) &
+        ~VideoCore::ImageFlagBits::CpuUploadedTex;
     dst_img.gpu_write_tick = scheduler.CurrentTick();
     return true;
 }
@@ -558,7 +560,9 @@ VideoCore::ImageId BilateralBlurCompute::FlushDeferredCopy() {
     GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Shadow_VsmAndPcf);
     if (copy.use_proxy && copy.scene_targets) {
         if (copy.scene_targets->CopyProxy(copy.src_id, copy.src_mip, copy.dst_id, copy.dst_mip)) {
-            dst_img->flags |= VideoCore::ImageFlagBits::GpuModified;
+            dst_img->flags =
+                (dst_img->flags | VideoCore::ImageFlagBits::GpuModified) &
+                ~VideoCore::ImageFlagBits::CpuUploadedTex;
             dst_img->gpu_write_tick = scheduler.CurrentTick();
         }
         return copy.dst_id;

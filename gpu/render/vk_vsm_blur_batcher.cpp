@@ -393,7 +393,9 @@ void VsmBlurBatcher::AcquireAsyncOnGraphics() {
                 .access_mask = vk::AccessFlagBits2::eShaderRead,
                 .layout = vk::ImageLayout::eShaderReadOnlyOptimal,
             });
-        face_img.flags |= VideoCore::ImageFlagBits::GpuModified;
+        face_img.flags =
+            (face_img.flags | VideoCore::ImageFlagBits::GpuModified) &
+            ~VideoCore::ImageFlagBits::CpuUploadedTex;
         face_img.gpu_write_tick = cur_tick;
     }
 
@@ -887,7 +889,9 @@ void VsmBlurBatcher::FlushCopyBacks(bool allow_async) {
                              vk::ImageLayout::eTransferDstOptimal, u32(recorded_regions.size()),
                              recorded_regions.data());
         });
-        dst_img.flags |= VideoCore::ImageFlagBits::GpuModified;
+        dst_img.flags =
+            (dst_img.flags | VideoCore::ImageFlagBits::GpuModified) &
+            ~VideoCore::ImageFlagBits::CpuUploadedTex;
         dst_img.gpu_write_tick = scheduler.CurrentTick();
     }
 

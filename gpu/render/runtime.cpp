@@ -97,6 +97,9 @@ void MarkCopied(VideoCore::Image* dst, VideoCore::ImageFlagBits modified) {
         dst->prompt_icon_checked = false;
     }
     dst->flags |= modified;
+    if (VideoCore::True(modified & VideoCore::ImageFlagBits::GpuModified)) {
+        dst->flags &= ~VideoCore::ImageFlagBits::CpuUploadedTex;
+    }
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
     dst->InvalidateCopySource();
 }

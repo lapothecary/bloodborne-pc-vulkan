@@ -368,6 +368,35 @@ static void TestFlverSpxDolClassification() {
     }
 }
 
+static void TestGbufTexVaHashSwapDetection() {
+    const uint64_t low_d0 = 0x1114d9cc00ULL;
+    const uint64_t low_n0 = 0x1114da8000ULL;
+    const uint64_t low_d1 = 0x1114db3400ULL;
+    const uint64_t hi_d0  = 0x118a200000ULL;
+    const uint64_t hi_n0  = 0x118a300000ULL;
+    const uint64_t hi_d1  = 0x118a400000ULL;
+
+    auto compute = [](uint64_t d0, uint64_t n0, uint64_t d1, uint32_t sub0 = 0u,
+                      uint32_t sub1 = 3u) {
+        uint64_t h = gx_csm::kModelTexVaHashSeed;
+        h = gx_csm::MixGbufTexVaHashStep(h, sub0, d0, n0, d1);
+        h = gx_csm::MixGbufTexVaHashStep(h, sub1, d0 + 0x1000ULL, n0 + 0x1000ULL, 0ULL);
+        return h;
+    };
+
+    const uint64_t h_low = compute(low_d0, low_n0, low_d1);
+    assert(h_low != 0ULL);
+    // Stable VAs -> bit-identical hash (zero spurious resync).
+    assert(compute(low_d0, low_n0, low_d1) == h_low);
+    // In-place hi-res TPF upgrade of Diff0, Norm0, or Diff1 -> hash changes!
+    assert(compute(hi_d0, low_n0, low_d1) != h_low);
+    assert(compute(low_d0, hi_n0, low_d1) != h_low);
+    assert(compute(low_d0, low_n0, hi_d1) != h_low);
+    assert(compute(hi_d0, hi_n0, hi_d1) != h_low);
+    // Submesh index sensitivity.
+    assert(compute(low_d0, low_n0, low_d1, 1u, 3u) != h_low);
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -376,6 +405,7 @@ int main() {
     TestStep32SkipMaskAndPacking();
     TestRtGbufSkipUnreadyAndPlaceholderSafety();
     TestFlverSpxDolClassification();
+    TestGbufTexVaHashSwapDetection();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

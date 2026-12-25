@@ -200,6 +200,7 @@ struct GxMdiEntityRecord {
     uintptr_t texOvr01Ptr;         // Active ModelIns ovr pointer for LOD 0/1 (0 if none)
     uintptr_t texOvr2Ptr;          // Active ModelIns ovr pointer for LOD 2 (0 if none)
     uint64_t  placeholderTexVa;    // VA of detected TPF placeholder texture (0 if none)
+    uint64_t  regTexVaHash;        // Hash of (subIdx, Diff0/Norm0/Diff1 VA) for in-place TPF hi-res swap detection
     uint64_t  leK0;                // Saved LightEnvTable 6-tuple (itemEnv +0x108/+0x110/+0x120/+0x128)
     uint64_t  leK1;
     uint64_t  leK2;
@@ -1057,6 +1058,148 @@ static inline void extractMaterialTexturesFromResolvedMat(
 // Fast read-only re-probe called every ~15 frames for entities registered while `.tpf` streaming
 // was incomplete: checks whether `resolvedMat + 0xb0` of `subIdx` now resolves to real distinct
 // non-placeholder diffuse/normal textures. Must be called WITHOUT holding `g_mdi_table_lock`.
+static inline uint64_t computeModelGbufTexVaHash(uintptr_t modelResAddr,
+                                                 uint64_t gbufMaskLo,
+                                                 uint64_t gbufMaskHi,
+                                                 void* ovr) noexcept {
+    if ((gbufMaskLo | gbufMaskHi) == 0ULL) {
+        return 0ULL;
+    }
+    const auto* model = reinterpret_cast<const uint8_t*>(modelResAddr);
+    if (!isSaneGuestPtr(model) || model[gx_csm::kModelResGpuReadyOffset] == 0u) {
+        return 0ULL;
+    }
+    const int32_t meshCount =
+        *reinterpret_cast<const int32_t*>(model + gx_csm::kModelResMeshCountOffset);
+    if (meshCount <= 0 || meshCount > 512) {
+        return 0ULL;
+    }
+    const uint8_t* meshTable =
+        *reinterpret_cast<const uint8_t* const*>(model + gx_csm::kModelResMeshTableOffset);
+    void* const* matTable =
+        *reinterpret_cast<void* const* const*>(model + gx_csm::kModelResMatTableOffset);
+    void* const* matTableEnd =
+        *reinterpret_cast<void* const* const*>(model + gx_csm::kModelResMatTableEndOffset);
+    if (!isSaneGuestPtr(meshTable) || !isSaneGuestPtr(matTable) || !isSaneGuestPtr(matTableEnd) ||
+        matTableEnd <= matTable) {
+        return 0ULL;
+    }
+    const size_t matTableCount = static_cast<size_t>(matTableEnd - matTable);
+    const uintptr_t expectedSrvVtbl = GX_VMA(gx_csm::kVmaVtblCgShaderResourceView);
+    using GetPtrFn = const uint8_t* (GX_SYSV_ABI *)(void*);
+    using GetTexOvrFn = const uint8_t* (GX_SYSV_ABI *)(void*, uint32_t);
+
+    uint64_t hash = gx_csm::kModelTexVaHashSeed;
+    bool anyHashed = false;
+    for (int wordIdx = 0; wordIdx < 2; ++wordIdx) {
+        uint64_t bits = (wordIdx == 0) ? gbufMaskLo : gbufMaskHi;
+        const uint32_t baseSub = static_cast<uint32_t>(wordIdx * 64);
+        while (bits != 0ULL) {
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+            bits &= (bits - 1ULL);
+            const uint32_t subIdx = baseSub + bit;
+            if (static_cast<int32_t>(subIdx) >= meshCount) {
+                continue;
+            }
+            const uint8_t* me = meshTable + static_cast<size_t>(subIdx) * gx_csm::kMeshEntryStride;
+            const uint16_t matIdx =
+                *reinterpret_cast<const uint16_t*>(me + gx_csm::kMeshEntryMatIndexOffset);
+            if (matIdx >= matTableCount) {
+                continue;
+            }
+            const auto* resolvedMat = static_cast<const uint8_t*>(matTable[matIdx]);
+            if (!isSaneGuestPtr(resolvedMat)) {
+                continue;
+            }
+            const auto* base = *reinterpret_cast<const uint8_t* const*>(
+                resolvedMat + gx_csm::kResolvedMatTexBeginOffset);
+            const auto* end = *reinterpret_cast<const uint8_t* const*>(
+                resolvedMat + gx_csm::kResolvedMatTexEndOffset);
+            if (!isSaneGuestPtr(base) || !isSaneGuestPtr(end) || end <= base) {
+                continue;
+            }
+            const size_t count = static_cast<size_t>(end - base) / gx_csm::kMatTexEntryStride;
+            if (count == 0u || count > 32u) {
+                continue;
+            }
+            uint64_t diff0Va = 0ULL;
+            uint64_t norm0Va = 0ULL;
+            uint64_t diff1Va = 0ULL;
+            for (size_t i = 0u; i < count; ++i) {
+                const uint8_t* entry = base + i * gx_csm::kMatTexEntryStride;
+                const int32_t psSlot =
+                    *reinterpret_cast<const int32_t*>(entry + gx_csm::kMatTexEntrySlotOffset);
+                const uint32_t texType =
+                    *reinterpret_cast<const uint32_t*>(entry + gx_csm::kMatTexEntryTypeOffset);
+                const auto* semName = *reinterpret_cast<const char16_t* const*>(
+                    entry + gx_csm::kMatTexEntrySemNameOffset);
+                const int dstIdx = mapTextureSemanticToMatSlot(semName, texType, psSlot);
+                if (dstIdx != 0 && dstIdx != 1 && dstIdx != 4) {
+                    continue;
+                }
+                const uint8_t* texWrap = nullptr;
+                if (ovr != nullptr) {
+                    const uint32_t ovrKey =
+                        *reinterpret_cast<const uint32_t*>(entry + gx_csm::kMatTexEntryOvrKeyOffset);
+                    void* const* ovt = *reinterpret_cast<void* const* const*>(ovr);
+                    if (isSaneGuestPtr(ovt) && isSaneGuestPtr(ovt[3])) {
+                        const uint8_t* w = reinterpret_cast<GetTexOvrFn>(ovt[3])(ovr, ovrKey);
+                        if (isSaneGuestPtr(w)) {
+                            texWrap = w;
+                        }
+                    }
+                }
+                if (texWrap == nullptr) {
+                    void* slotObj =
+                        *reinterpret_cast<void* const*>(entry + gx_csm::kMatTexEntrySlotObjOffset);
+                    if (!isSaneGuestPtr(slotObj)) {
+                        continue;
+                    }
+                    void* const* svt = *reinterpret_cast<void* const* const*>(slotObj);
+                    if (!isSaneGuestPtr(svt) || !isSaneGuestPtr(svt[3])) {
+                        continue;
+                    }
+                    texWrap = reinterpret_cast<GetPtrFn>(svt[3])(slotObj);
+                    if (!isSaneGuestPtr(texWrap)) {
+                        continue;
+                    }
+                }
+                void* const* wvt = *reinterpret_cast<void* const* const*>(texWrap);
+                if (!isSaneGuestPtr(wvt) || !isSaneGuestPtr(wvt[3])) {
+                    continue;
+                }
+                const uint8_t* srv =
+                    reinterpret_cast<GetPtrFn>(wvt[3])(const_cast<uint8_t*>(texWrap));
+                if (!isSaneGuestPtr(srv) || *reinterpret_cast<const uintptr_t*>(srv) != expectedSrvVtbl) {
+                    continue;
+                }
+                const uint64_t q0 = *reinterpret_cast<const uint64_t*>(srv + gx_csm::kCgSrvTSharpOffset);
+                const uint64_t q1 =
+                    *reinterpret_cast<const uint64_t*>(srv + gx_csm::kCgSrvTSharpOffset + 8u);
+                if (((q1 >> 60u) & 0xFu) != 9u) {
+                    continue;
+                }
+                const uint64_t guestVa = (q0 & ((1ULL << 38u) - 1ULL)) << 8u;
+                if (guestVa == 0ULL) {
+                    continue;
+                }
+                if (dstIdx == 0) {
+                    diff0Va = guestVa;
+                } else if (dstIdx == 1) {
+                    norm0Va = guestVa;
+                } else {
+                    diff1Va = guestVa;
+                }
+            }
+            if (diff0Va != 0ULL || norm0Va != 0ULL || diff1Va != 0ULL) {
+                hash = gx_csm::MixGbufTexVaHashStep(hash, subIdx, diff0Va, norm0Va, diff1Va);
+                anyHashed = true;
+            }
+        }
+    }
+    return anyHashed ? hash : 0ULL;
+}
+
 static inline bool probeModelSubmeshTexturesReady(uintptr_t modelResAddr,
                                                   uint16_t subIdx,
                                                   uint64_t placeholderVa,
@@ -2573,9 +2716,13 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
         const uint16_t gbufSubCnt = rec.gbufStep32Subs;
         const uint8_t hasPhTex = rec.hasPlaceholderTex;
         const uint8_t recNodeKind = rec.nodeKind;
+        const uint64_t savedGbufLo = rec.gbufSkipMaskLo;
+        const uint64_t savedGbufHi = rec.gbufSkipMaskHi;
+        const uint64_t savedTexVaHash = rec.regTexVaHash;
         const GxMdiLightEnvFallback savedLe{
             rec.leK0, rec.leK1, rec.leK2, rec.leK3, rec.leF0, rec.leF1, rec.hasLightEnvKey};
         bool needTexReprobe = false;
+        bool needTexSwapProbe = false;
         uint16_t reprobeSubIdx = 0u;
         uint64_t reprobePhVa = 0ULL;
         if (hasPhTex != 0u && mres != 0u &&
@@ -2584,6 +2731,12 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
             needTexReprobe = true;
             reprobeSubIdx = rec.placeholderSubIdx;
             reprobePhVa = rec.placeholderTexVa;
+        } else if (hasPhTex == 0u && isMainScene && visible && mres != 0u &&
+                   savedTexVaHash != 0ULL && (savedGbufLo | savedGbufHi) != 0ULL &&
+                   (((eslot ^ curFrame) & 63u) == 0u) &&
+                   static_cast<uint32_t>(curFrame - rec.lastTexReprobeFrame) >= 64u) {
+            rec.lastTexReprobeFrame = curFrame;
+            needTexSwapProbe = true;
         }
         const bool ready = gx_direct_vk::StaticMeshIsReady(eslot, egen);
         bool gbufReadyGraced = false;
@@ -2644,17 +2797,28 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
         }
         unlockMdiTable();
 
-        // Periodically (~every 15 frames) check if TPF textures have finished streaming for
-        // placeholder-flagged entities; once real distinct textures appear, immediately retire
-        // and tombstone this record so the next visit re-registers with real textures.
-        if (needTexReprobe &&
-            probeModelSubmeshTexturesReady(mres, reprobeSubIdx, reprobePhVa,
-                                           reinterpret_cast<void*>(liveOvr01))) {
+        // Periodically (~every 15 frames for placeholders, or amortized 1/64 visible entities/frame
+        // >= 64 frames for hi-res TPF streaming swaps) verify whether live SRV GPU VAs changed
+        // in-place inside `ovr`/`slotObj`; if so, immediately retire & tombstone so the next visit
+        // re-registers with fresh `1024x1024` textures.
+        bool wantResync = false;
+        if (needTexReprobe) {
+            wantResync = probeModelSubmeshTexturesReady(mres, reprobeSubIdx, reprobePhVa,
+                                                        reinterpret_cast<void*>(liveOvr01));
+        } else if (needTexSwapProbe) {
+            const uint64_t liveHash = computeModelGbufTexVaHash(
+                mres, savedGbufLo, savedGbufHi, reinterpret_cast<void*>(liveOvr01));
+            wantResync = (liveHash != 0ULL && liveHash != savedTexVaHash);
+        }
+        if (wantResync) {
             bool retiredForResync = false;
+            bool wasPlaceholder = false;
             lockMdiTable();
             auto& live = tbl[matchSlot];
             if (live.nodePtr == key && live.entitySlot == eslot && live.entityGen == egen &&
-                live.hasPlaceholderTex != 0u) {
+                (needTexReprobe ? (live.hasPlaceholderTex != 0u)
+                                : (live.regTexVaHash == savedTexVaHash))) {
+                wasPlaceholder = (live.hasPlaceholderTex != 0u);
                 if (live.isObj == 0u && live.entityClass == 2u) {
                     rtMixedSkipOnRetireLocked(live.modelResPtr, live.rtReadyPublished != 0u);
                 }
@@ -2668,7 +2832,10 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
             }
             unlockMdiTable();
             if (retiredForResync) {
-                __atomic_fetch_sub(&gx_csm::g_gbuf_placeholder_ents_active, 1ULL, __ATOMIC_RELAXED);
+                if (wasPlaceholder) {
+                    __atomic_fetch_sub(&gx_csm::g_gbuf_placeholder_ents_active, 1ULL,
+                                       __ATOMIC_RELAXED);
+                }
                 __atomic_fetch_add(&gx_csm::g_gbuf_placeholder_resynced, 1ULL, __ATOMIC_RELAXED);
                 if (eslot != 0xFFFFFFFFu && egen != 0u) {
                     clearEntityLeTuple(eslot);
@@ -3083,6 +3250,12 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
     hdr.gbuf_skip_mask_hi = gbufMaskHi;
     hdr.gbuf_bucket_mask = gbufBucketMask;
 
+    const uint64_t regTexVaHash =
+        (gbufMode != 0u && modelResAddr != 0u && (gbufMaskLo | gbufMaskHi) != 0ULL)
+            ? computeModelGbufTexVaHash(modelResAddr, gbufMaskLo, gbufMaskHi,
+                                        reinterpret_cast<void*>(regTexOvr01))
+            : 0ULL;
+
     GxMdiEntityRecord liveRec{};
     liveRec.nodePtr = key;
     liveRec.modelResPtr = modelResAddr;
@@ -3096,6 +3269,7 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
     liveRec.texOvr01Ptr = regTexOvr01;
     liveRec.texOvr2Ptr = regTexOvr2;
     liveRec.placeholderTexVa = entityPlaceholderTexVa;
+    liveRec.regTexVaHash = regTexVaHash;
     liveRec.hasLightEnvKey =
         readEntityLightEnv6Tuple(ent, nodeKind, liveRec.leK0, liveRec.leK1, liveRec.leK2,
                                  liveRec.leK3, liveRec.leF0, liveRec.leF1)

@@ -4580,7 +4580,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         scheduler.EndRendering();
                         runtime.CopyImageSubresource(&src_img, &dst_img, src_range, dst_range,
                                                      region);
-                        dst_img.flags |= VideoCore::ImageFlagBits::GpuModified;
+                        dst_img.flags =
+                            (dst_img.flags | VideoCore::ImageFlagBits::GpuModified) &
+                            ~VideoCore::ImageFlagBits::CpuUploadedTex;
                         dst_img.gpu_write_tick = scheduler.CurrentTick();
                         last_begin_memo_hit = false;
                         begin_memo.valid = false;

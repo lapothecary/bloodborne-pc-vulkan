@@ -1245,7 +1245,9 @@ void Rasterizer::MaterializePendingCmbAlbedo(bool transit_dst_sampled) {
         cmd.dispatch(gx, gy, 1u);
     });
     scheduler.BumpPushConstantsEpoch();
-    dst_img->flags |= VideoCore::ImageFlagBits::GpuModified;
+    dst_img->flags =
+        (dst_img->flags | VideoCore::ImageFlagBits::GpuModified) &
+        ~VideoCore::ImageFlagBits::CpuUploadedTex;
     dst_img->gpu_write_tick = scheduler.CurrentTick();
     if (transit_dst_sampled) {
         if (dst_is_proxy && scene_targets->ProxyCurrent(*dst_img, 0u, 1u)) {
@@ -1885,7 +1887,8 @@ void Rasterizer::DirectUploadTextureSubresource(const DirectUploadTextureArgs& a
     }
 
     const bool is_immutable_asset = (args.reserved0 & 0x80000000u) != 0u;
-    const u32 raw_mip = args.reserved0 & 0x7FFFFFFFu;
+    const bool is_srv_only_upload = (args.reserved0 & 0x40000000u) != 0u;
+    const u32 raw_mip = args.reserved0 & 0x3FFFFFFFu;
     const u32 mip = std::min(raw_mip, dst_img.info.resources.levels - 1);
     const bool is_3d = dst_img.info.type == Gcn::ImageType::Color3D;
     const u32 layer = is_3d ? 0u : std::min(args.reserved1, dst_img.info.resources.layers - 1);
@@ -1952,7 +1955,23 @@ void Rasterizer::DirectUploadTextureSubresource(const DirectUploadTextureArgs& a
         texture_cache.DemoteDirectImmutable(dst_id);
     }
 
+    const bool can_mark_cpu_uploaded_tex =
+        !dst_img.usage.render_target && !dst_img.usage.storage && !dst_img.usage.depth_target &&
+        !dst_img.binding.is_target && !dst_img.info.props.is_depth;
+    if (can_mark_cpu_uploaded_tex) {
+        dst_img.flags |= VideoCore::ImageFlagBits::CpuUploadedTex;
+    }
+
     runtime.CopyBufferToImageSubresource(&dst_img, staging.buffer, dst_range, copy);
+
+    // Restore `CpuUploadedTex` (and `NoGuestBacking` for SRV-only `bind_flags == 8 && cpu_access == 0`
+    // streaming uploads whose guest `dst_va` holds no CPU-tiled bytes) after `MarkCopied` clears it.
+    if (can_mark_cpu_uploaded_tex) {
+        dst_img.flags |= VideoCore::ImageFlagBits::CpuUploadedTex;
+        if (is_srv_only_upload) {
+            dst_img.flags |= VideoCore::ImageFlagBits::NoGuestBacking;
+        }
+    }
 
     // Always seed the page-watch hash and mip hashes of the backing guest region (including for
     // DirectImmutable assets whose guest dst_va is filled with 0x00) so a neighboring write on
@@ -2009,6 +2028,13 @@ void Rasterizer::DirectUploadTextureSubresource(const DirectUploadTextureArgs& a
 
     dst_img.flags =
         (dst_img.flags | VideoCore::ImageFlagBits::GpuModified) & ~VideoCore::ImageFlagBits::Dirty;
+    if (can_mark_cpu_uploaded_tex) {
+        dst_img.flags |= VideoCore::ImageFlagBits::CpuUploadedTex;
+        if (is_srv_only_upload) {
+            dst_img.flags |= VideoCore::ImageFlagBits::NoGuestBacking;
+        }
+        texture_cache.PromoteImageBindlessViewsFromGpuRt(dst_id);
+    }
     dst_img.gpu_write_tick = scheduler.CurrentTick();
 }
 

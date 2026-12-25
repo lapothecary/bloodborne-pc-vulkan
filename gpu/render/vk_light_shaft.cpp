@@ -430,7 +430,9 @@ bool LightShaftCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u32 
     scheduler.GetDynamicState().Invalidate();
     scheduler.BumpDescriptorStateEpoch();
     scheduler.BumpPushConstantsEpoch();
-    dst_img.flags |= VideoCore::ImageFlagBits::GpuModified;
+    dst_img.flags =
+        (dst_img.flags | VideoCore::ImageFlagBits::GpuModified) &
+        ~VideoCore::ImageFlagBits::CpuUploadedTex;
     dst_img.gpu_write_tick = scheduler.CurrentTick();
 
     if (!logged_active) {

@@ -514,7 +514,7 @@ const char* BindlessRegistry::PendingDiagReasonName(PendingDiagReason r) noexcep
 
 void BindlessRegistry::RecordPendingDiagLocked(const BindlessTexLookupKey& key, u32 view_slot,
                                                PendingDiagReason reason, u8 tries) noexcept {
-    if (mode_ != BindlessMode::DryRunAudit) {
+    if (mode_ == BindlessMode::Off) {
         return;
     }
     if (diag_pending_state_.size() < 128u ||
@@ -1734,76 +1734,77 @@ void BindlessRegistry::LogAuditSummary(const char* reason) const {
                 std::fprintf(stderr, "\n");
             }
         }
-        if (s.mat_tex_pending > 0u && !pending_diag_logged_.load(std::memory_order_relaxed)) {
-            struct PendingDiagItem {
-                u64 va{0u};
-                bool srgb{false};
-                bool has_tsharp{false};
-                u32 data_fmt{0u};
-                u32 num_fmt{0u};
-                u32 view_slot{kInvalidBindlessSlot};
-                PendingDiagReason reason{PendingDiagReason::NotAttempted};
-                u8 tries{0u};
-            };
-            std::vector<PendingDiagItem> stuck;
-            const bool is_shutdown = (reason && std::strcmp(reason, "shutdown") == 0);
-            {
-                std::scoped_lock lk{mutex_};
-                if ((pending_materialize_.Empty() || is_shutdown) && stat_mat_tex_pending_ > 0u) {
-                    for (const auto& [key, subs] : tex_key_to_mat_subs_) {
-                        bool any_unresolved = false;
-                        for (const auto& sub : subs) {
-                            if (sub.is_resolved == 0u) {
-                                any_unresolved = true;
-                                break;
-                            }
-                        }
-                        if (!any_unresolved) {
-                            continue;
-                        }
-                        PendingDiagItem d{};
-                        d.va = key.guest_addr;
-                        d.srgb = key.is_srgb;
-                        std::array<u32, 8> ts{};
-                        if (pending_materialize_.TryGetCachedTSharp(key, ts)) {
-                            d.has_tsharp = true;
-                            Gcn::Image img{};
-                            std::memcpy(&img, ts.data(), sizeof(img));
-                            d.data_fmt = static_cast<u32>(img.data_format);
-                            d.num_fmt = static_cast<u32>(img.num_format);
-                        }
-                        auto vit = diag_pending_state_.find(key);
-                        if (vit != diag_pending_state_.end()) {
-                            d.view_slot = vit->second.view_slot;
-                            d.reason = vit->second.reason;
-                            d.tries = vit->second.tries;
-                        } else if (!d.has_tsharp) {
-                            d.reason = PendingDiagReason::NoCachedTSharp;
-                        }
-                        stuck.push_back(d);
-                        if (stuck.size() >= 3u) {
+    }
+    if ((mode_ == BindlessMode::DryRunAudit || mode_ == BindlessMode::Active) &&
+        s.mat_tex_pending > 0u && !pending_diag_logged_.load(std::memory_order_relaxed)) {
+        struct PendingDiagItem {
+            u64 va{0u};
+            bool srgb{false};
+            bool has_tsharp{false};
+            u32 data_fmt{0u};
+            u32 num_fmt{0u};
+            u32 view_slot{kInvalidBindlessSlot};
+            PendingDiagReason reason{PendingDiagReason::NotAttempted};
+            u8 tries{0u};
+        };
+        std::vector<PendingDiagItem> stuck;
+        const bool is_shutdown = (reason && std::strcmp(reason, "shutdown") == 0);
+        {
+            std::scoped_lock lk{mutex_};
+            if ((pending_materialize_.Empty() || is_shutdown) && stat_mat_tex_pending_ > 0u) {
+                for (const auto& [key, subs] : tex_key_to_mat_subs_) {
+                    bool any_unresolved = false;
+                    for (const auto& sub : subs) {
+                        if (sub.is_resolved == 0u) {
+                            any_unresolved = true;
                             break;
                         }
                     }
-                    if (!stuck.empty() &&
-                        pending_diag_logged_.exchange(true, std::memory_order_acq_rel)) {
-                        stuck.clear();
+                    if (!any_unresolved) {
+                        continue;
+                    }
+                    PendingDiagItem d{};
+                    d.va = key.guest_addr;
+                    d.srgb = key.is_srgb;
+                    std::array<u32, 8> ts{};
+                    if (pending_materialize_.TryGetCachedTSharp(key, ts)) {
+                        d.has_tsharp = true;
+                        Gcn::Image img{};
+                        std::memcpy(&img, ts.data(), sizeof(img));
+                        d.data_fmt = static_cast<u32>(img.data_format);
+                        d.num_fmt = static_cast<u32>(img.num_format);
+                    }
+                    auto vit = diag_pending_state_.find(key);
+                    if (vit != diag_pending_state_.end()) {
+                        d.view_slot = vit->second.view_slot;
+                        d.reason = vit->second.reason;
+                        d.tries = vit->second.tries;
+                    } else if (!d.has_tsharp) {
+                        d.reason = PendingDiagReason::NoCachedTSharp;
+                    }
+                    stuck.push_back(d);
+                    if (stuck.size() >= 3u) {
+                        break;
                     }
                 }
-            }
-            if (!stuck.empty()) {
-                std::fprintf(stderr, "[VkBindlessRegistry][pending_diag] first %zu stuck pending:",
-                             stuck.size());
-                for (const auto& d : stuck) {
-                    std::fprintf(stderr,
-                                 " (va=0x%llx srgb=%u has_tsharp=%u dataFmt=%u numFmt=%u "
-                                 "viewSlot=0x%x reason=%s tries=%u)",
-                                 static_cast<unsigned long long>(d.va), d.srgb ? 1u : 0u,
-                                 d.has_tsharp ? 1u : 0u, d.data_fmt, d.num_fmt, d.view_slot,
-                                 PendingDiagReasonName(d.reason), static_cast<unsigned>(d.tries));
+                if (!stuck.empty() &&
+                    pending_diag_logged_.exchange(true, std::memory_order_acq_rel)) {
+                    stuck.clear();
                 }
-                std::fprintf(stderr, "\n");
             }
+        }
+        if (!stuck.empty()) {
+            std::fprintf(stderr, "[VkBindlessRegistry][pending_diag] first %zu stuck pending:",
+                         stuck.size());
+            for (const auto& d : stuck) {
+                std::fprintf(stderr,
+                             " (va=0x%llx srgb=%u has_tsharp=%u dataFmt=%u numFmt=%u "
+                             "viewSlot=0x%x reason=%s tries=%u)",
+                             static_cast<unsigned long long>(d.va), d.srgb ? 1u : 0u,
+                             d.has_tsharp ? 1u : 0u, d.data_fmt, d.num_fmt, d.view_slot,
+                             PendingDiagReasonName(d.reason), static_cast<unsigned>(d.tries));
+            }
+            std::fprintf(stderr, "\n");
         }
     }
     std::fflush(stderr);

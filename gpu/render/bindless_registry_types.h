@@ -567,6 +567,17 @@ struct BindlessTexSlotMeta {
     uint8_t live{0u};
 };
 
+/// Pure predicate mirroring `VideoCore::Image::IsBindlessGpuRenderTarget()`:
+/// excludes real GPU render/depth/storage targets while allowing CPU->GPU streamed world textures
+/// uploaded via `DirectUploadTextureSubresource` (`cpu_uploaded_tex == true`).
+[[nodiscard]] constexpr bool IsBindlessImageGpuRt(bool usage_rt, bool usage_storage,
+                                                  bool usage_depth, bool binding_target,
+                                                  bool gpu_modified,
+                                                  bool cpu_uploaded_tex) noexcept {
+    return usage_rt || usage_storage || usage_depth || binding_target ||
+           (gpu_modified && !cpu_uploaded_tex);
+}
+
 /// Non-destructively promotes an existing live Bindless texture slot registered while
 /// `ImageFlagBits::GpuModified` was temporarily set (e.g., `DirectUploadTextureSubresource`)
 /// into `tex_lookup_` once `MarkDirectImmutableAsset` clears `GpuModified`.

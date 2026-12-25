@@ -207,6 +207,9 @@ public:
     /// registering direct_assets_by_addr, and enabling O(1) lock-free IsUpToDate).
     void MarkDirectImmutableAsset(ImageId image_id,
                                   const ImageViewInfo* ensure_sampled_view = nullptr);
+    /// Non-destructively promotes existing sampled views on `image_id` from `is_gpu_rt = 1` into
+    /// Set 2 Bindless `(guest_addr, is_srgb)` lookup once `image_id` is marked `CpuUploadedTex`.
+    void PromoteImageBindlessViewsFromGpuRt(ImageId image_id) noexcept;
     /// Phase 4.3e: Permanently demotes an image from DirectImmutable (stripping flag, erasing
     /// direct_assets_by_addr, and bumping ImmutableRoEpoch once) when written as RT/Storage/Copy.
     void DemoteDirectImmutable(ImageId image_id);

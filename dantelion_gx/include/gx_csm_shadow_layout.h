@@ -1147,6 +1147,25 @@ static inline void ClassifyFlverSpxGbufBucket(const char16_t* spx, size_t slen,
     }
 }
 
+static constexpr uint64_t kModelTexVaHashSeed = 0xcbf29ce484222325ULL;
+
+static inline uint64_t MixGbufTexVaHashStep(uint64_t h, uint32_t subIdx, uint64_t diff0Va,
+                                            uint64_t norm0Va, uint64_t diff1Va = 0ULL) noexcept {
+    auto mix = [](uint64_t v) noexcept -> uint64_t {
+        v ^= v >> 30u;
+        v *= 0xbf58476d1ce4e5b9ULL;
+        v ^= v >> 27u;
+        v *= 0x94d049bb133111ebULL;
+        v ^= v >> 31u;
+        return v;
+    };
+    h ^= mix(static_cast<uint64_t>(subIdx) + 0x9e3779b97f4a7c15ULL);
+    h = (h * 0x100000001b3ULL) ^ mix(diff0Va);
+    h = (h * 0x100000001b3ULL) ^ mix(norm0Va);
+    h = (h * 0x100000001b3ULL) ^ mix(diff1Va);
+    return (h != 0ULL) ? h : 1ULL;
+}
+
 } // namespace gx_csm
 
 extern "C" {

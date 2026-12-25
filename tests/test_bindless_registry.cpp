@@ -607,6 +607,22 @@ static void TestPromoteSlotFromGpuRt() {
                                     active_changed));
 }
 
+static void TestCpuUploadedTexVsGpuRtPredicate() {
+    // Plain host-uploaded sampled texture -> NOT a GPU RT.
+    assert(!IsBindlessImageGpuRt(false, false, false, false, false, false));
+    // Streaming `usage_mode == 0` `DirectUploadTextureSubresource` world texture
+    // (`GpuModified | CpuUploadedTex`, zero RT/storage/depth/target flags) -> NOT a GPU RT!
+    assert(!IsBindlessImageGpuRt(false, false, false, false, true, true));
+    // Real GPU render/depth/storage/active targets -> ALWAYS a GPU RT (even if CpuUploadedTex set).
+    assert(IsBindlessImageGpuRt(true, false, false, false, true, true));
+    assert(IsBindlessImageGpuRt(false, true, false, false, true, true));
+    assert(IsBindlessImageGpuRt(false, false, true, false, true, true));
+    assert(IsBindlessImageGpuRt(false, false, false, true, true, true));
+    assert(IsBindlessImageGpuRt(true, false, false, false, false, false));
+    // GPU-written/copied target without `CpuUploadedTex` -> IS a GPU RT.
+    assert(IsBindlessImageGpuRt(false, false, false, false, true, false));
+}
+
 int main() {
     TestEnvParser();
     TestMaterialEntryLayoutAndHash();
@@ -620,6 +636,7 @@ int main() {
     TestEntityDolSlotReactiveEvictAndRebind();
     TestRetireRangeAndPostRetireCallback();
     TestPromoteSlotFromGpuRt();
-    std::printf("[bindless-registry-test] All 12 test suites PASSED!\n");
+    TestCpuUploadedTexVsGpuRtPredicate();
+    std::printf("[bindless-registry-test] All 13 test suites PASSED!\n");
     return 0;
 }

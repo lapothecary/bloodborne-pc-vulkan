@@ -217,10 +217,10 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         !(aspect & (vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil));
     if (bindless_eligible) {
         const bool is_srgb = IsVkFormatSrgb(create_info.format);
-        // Only exclude real GPU render targets (`ImageFlagBits::GpuModified`). Do NOT filter on
-        // `vk::ImageUsageFlagBits::eColorAttachment`, because `UsageOf()` sets `eColorAttachment`
-        // on every uncompressed non-BC world texture (DOL lightmaps, BlendMask, Shininess, 1x1).
-        const bool is_gpu_rt = True(image.flags & ImageFlagBits::GpuModified);
+        // Only exclude genuine GPU render/depth/storage targets (`IsBindlessGpuRenderTarget()`).
+        // Do NOT filter on `eColorAttachment` (set on all non-BC textures) and do NOT exclude
+        // CPU->GPU streamed textures (`CpuUploadedTex` from `DirectUploadTextureSubresource`).
+        const bool is_gpu_rt = image.IsBindlessGpuRenderTarget();
         const u32 guest_levels = std::max(1u, image.info.resources.levels);
         const bool is_full_mip =
             (info.range.base.level == 0u && info.range.extent.levels >= guest_levels);
@@ -255,7 +255,8 @@ void ImageView::DetachBindlessEarly() noexcept {
 }
 
 void ImageView::PromoteBindlessFromGpuRt(const Image& image) noexcept {
-    if (bindless_tex_slot == Vulkan::kInvalidBindlessSlot || image.info.guest_address == 0) {
+    if (bindless_tex_slot == Vulkan::kInvalidBindlessSlot || image.info.guest_address == 0 ||
+        image.IsBindlessGpuRenderTarget()) {
         return;
     }
     const u32 guest_levels = std::max(1u, image.info.resources.levels);

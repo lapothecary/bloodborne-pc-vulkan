@@ -2902,13 +2902,17 @@ static bool TryDirectUploadTextureSubresource(
         const uint8_t bind_flags = dst_tex[0x23];
         const uint16_t sample_cnt =
             (dim_type == 3u) ? *reinterpret_cast<const uint16_t*>(dst_tex + 0x34) : 1u;
+        const bool is_srv_only_upload =
+            (bind_flags == 8u && cpu_access == 0u && sample_cnt <= 1u);
         const bool is_immutable_asset =
             gx_direct_vk::EnabledNativeVk(gx_direct_vk::kN2_NativeTextures) &&
-            usage_mode == 1u && bind_flags == 8u && cpu_access == 0u && sample_cnt <= 1u;
+            usage_mode == 1u && is_srv_only_upload;
 
         up_args.buf_row_len = p.box_w * blk_w;
         up_args.buf_img_height = chunk_block_rows * blk_h;
-        up_args.reserved0 = p.mip_level | (is_immutable_asset ? 0x80000000u : 0u);
+        up_args.reserved0 = p.mip_level |
+                            (is_immutable_asset ? 0x80000000u : 0u) |
+                            (is_srv_only_upload ? 0x40000000u : 0u);
         up_args.reserved1 = p.array_slice;
 
         gx_direct_vk::EmitUploadTextureSubresource(ctx, up_args);

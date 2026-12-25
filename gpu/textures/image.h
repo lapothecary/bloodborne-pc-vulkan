@@ -42,6 +42,7 @@ enum ImageFlagBits : u32 {
     Registered = 1 << 6,      ///< in the cache's page table
     Picked = 1 << 7,      ///< seen in the current region walk
     NoGuestBacking = 1 << 8,  ///< V3.2g: uploaded straight into VkImage without CPU-tiled dst_va (never GC-evict)
+    CpuUploadedTex = 1 << 9,  ///< V3.2i: uploaded CPU->GPU via DirectUploadTextureSubresource as sampled tex (not a GPU RT)
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 
@@ -98,6 +99,14 @@ struct Image {
     /// Written by the GPU and not changed since by anything else.
     bool SafeToDownload() const {
         return True(flags & ImageFlagBits::GpuModified) && False(flags & ImageFlagBits::Dirty);
+    }
+    /// True iff this image is a genuine GPU-written render/depth/storage target (and NOT a
+    /// CPU->GPU streamed sampled world texture uploaded via `DirectUploadTextureSubresource`).
+    [[nodiscard]] bool IsBindlessGpuRenderTarget() const noexcept {
+        return (usage.render_target != 0u) || (usage.storage != 0u) ||
+               (usage.depth_target != 0u) || (binding.is_target != 0u) ||
+               (True(flags & ImageFlagBits::GpuModified) &&
+                False(flags & ImageFlagBits::CpuUploadedTex));
     }
     void AssociateDepth(ImageId id, u64 uid) {
         depth_id = id;
