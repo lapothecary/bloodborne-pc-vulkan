@@ -5,10 +5,9 @@
 //   - `0` (Phase 1): Culls all live `GpuStaticInstance[]` against camera frustum, single-LOD + gen
 //     `entity_states[]`, dual-32-bit `vis_mask64`, 256-bit DrawGroup mask, PSO bucket eligibility,
 //     and previous-frame Forward-Z Max-Z Hi-Z pyramid (`hiz_tex`). Visible instances emit into
-//     Phase 1 `indirect_cmds[]` (`draw_counts[0..16]`); Hi-Z-occluded instances are appended to
-//     `phase2_candidates[]` (`draw_counts[75]`) for zero-popping disocclusion re-testing in Phase 2.
-//   - `2` (Setup P2 Dispatch): 1-thread setup writing `VkDispatchIndirectCommand` at
-//     `draw_counts[72..74]` (`x = ceil(min(cand_count, max_candidates) / 64), y = 1, z = 1`).
+//     Phase 1 `indirect_cmds[]` (`draw_counts[0..16]`); Hi-Z-occluded instances append to
+//     `phase2_candidates[]` (`draw_counts[75]`) and locklessly increment `draw_counts[72]` (`DispX`)
+//     on every 64th candidate (`(cand_idx & 63u) == 0u`) — zero setup dispatch/barrier!
 //   - `1` (Phase 2, dispatched via `vkCmdDispatchIndirect`): Re-tests only `phase2_candidates[]`
 //     against the freshly built current-frame Hi-Z pyramid (`cur_vp`, `cur_eye`). Rescued instances
 //     emit into Phase 2 `indirect_cmds[]` (`draw_counts[34..50]`); still-occluded instances stay
@@ -300,22 +299,11 @@ void EmitDraw(uint bucket, uint count_base, uint idx_base, GpuStaticMeshHot mesh
 }
 
 void main() {
-    // Mode 2: 1-thread setup of VkDispatchIndirectCommand for Phase 2 (0 CPU stalls).
-    if (pc.phase == 2u) {
-        if (gl_GlobalInvocationID.x == 0u) {
-            const uint n = min(draw_counts[kOffP2CandCount], pc.max_candidates);
-            draw_counts[kOffP2DispX] = (n + 63u) >> 6u;
-            draw_counts[kOffP2DispY] = 1u;
-            draw_counts[kOffP2DispZ] = 1u;
-            draw_counts[kOffP2CandCount] = n;
-        }
-        return;
-    }
-
     // Mode 1: Phase 2 disocclusion re-test of Phase-1 Hi-Z-rejected candidates against cur_hiz.
     if (pc.phase == 1u) {
         const uint cid = gl_GlobalInvocationID.x;
-        if (cid >= draw_counts[kOffP2CandCount]) {
+        const uint n = min(draw_counts[kOffP2CandCount], pc.max_candidates);
+        if (cid >= n) {
             return;
         }
         const uint packed_vis = phase2_candidates[cid];
@@ -415,6 +403,9 @@ void main() {
         const uint cand_idx = atomicAdd(draw_counts[kOffP2CandCount], 1u);
         if (cand_idx < pc.max_candidates) {
             phase2_candidates[cand_idx] = packed_vis;
+            if ((cand_idx & 63u) == 0u) {
+                atomicAdd(draw_counts[kOffP2DispX], 1u);
+            }
             atomicAdd(draw_counts[kOffP1OccDraws], 1u);
             atomicAdd(draw_counts[kOffP1OccIndices], mesh.index_count);
             return;

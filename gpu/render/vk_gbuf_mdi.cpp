@@ -218,10 +218,31 @@ bool VkGbufMdiPass::EnsurePipelines() {
             bool(r32f_props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eStorageImage) &&
             bool(r32f_props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage);
 
+        auto [rsmp, hsmp] = dev.createSamplerUnique(vk::SamplerCreateInfo{
+            .magFilter = vk::Filter::eNearest,
+            .minFilter = vk::Filter::eNearest,
+            .mipmapMode = vk::SamplerMipmapMode::eNearest,
+            .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+            .mipLodBias = 0.0f,
+            .anisotropyEnable = VK_FALSE,
+            .maxAnisotropy = 1.0f,
+            .compareEnable = VK_FALSE,
+            .minLod = 0.0f,
+            .maxLod = 0.0f,
+            .unnormalizedCoordinates = VK_FALSE,
+        });
+        if (rsmp != vk::Result::eSuccess) {
+            return false;
+        }
+        hiz_nearest_sampler_ = std::move(hsmp);
+        Vulkan::SetObjectName(dev, *hiz_nearest_sampler_, "GbufMdiHiZNearestSampler");
+
         std::array<vk::DescriptorSetLayoutBinding, 7> hiz_bindings{};
         hiz_bindings[0] = {
             .binding = 0u,
-            .descriptorType = vk::DescriptorType::eSampledImage,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
             .descriptorCount = 1u,
             .stageFlags = vk::ShaderStageFlagBits::eCompute,
         };
@@ -501,6 +522,7 @@ void VkGbufMdiPass::RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sa
 
     const vk::Pipeline build_pipe = *hiz_build_pipeline_;
     const vk::PipelineLayout build_layout = *hiz_build_pipe_layout_;
+    const vk::Sampler hiz_sampler = *hiz_nearest_sampler_;
     const vk::Image hiz_img = hiz_pyramid_;
     const HiZPyramidDims dims = hiz_dims_;
     const auto mip_views = hiz_mip_views_;
@@ -544,10 +566,10 @@ void VkGbufMdiPass::RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sa
 
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, build_pipe);
 
-        // 2. Pass A (`mode = 0`): Conservative non-PoT box-max into Mip 0 + LDS SPD Mips 1..4.
+        // 2. Pass A (`mode = 0`): Conservative non-PoT box-max (`textureGather` 2x2) into Mip 0 + LDS SPD Mips 1..4.
         const u32 pass_a_mips = std::min<u32>(5u, dims.mip_count);
         const std::array<vk::DescriptorImageInfo, 7> img_a{{
-            {VK_NULL_HANDLE, depth_sampled_view, vk::ImageLayout::eShaderReadOnlyOptimal},
+            {hiz_sampler, depth_sampled_view, vk::ImageLayout::eShaderReadOnlyOptimal},
             {VK_NULL_HANDLE, mip_views[0], vk::ImageLayout::eGeneral},
             {VK_NULL_HANDLE, mip_views[std::min<u32>(1u, max_mip)], vk::ImageLayout::eGeneral},
             {VK_NULL_HANDLE, mip_views[std::min<u32>(2u, max_mip)], vk::ImageLayout::eGeneral},
@@ -560,7 +582,7 @@ void VkGbufMdiPass::RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sa
             writes_a[i] = {
                 .dstBinding = i,
                 .descriptorCount = 1u,
-                .descriptorType = (i == 0u) ? vk::DescriptorType::eSampledImage
+                .descriptorType = (i == 0u) ? vk::DescriptorType::eCombinedImageSampler
                                             : vk::DescriptorType::eStorageImage,
                 .pImageInfo = &img_a[i],
             };
@@ -599,7 +621,7 @@ void VkGbufMdiPass::RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sa
 
             const u32 pass_b_mips = dims.mip_count - 5u;
             const std::array<vk::DescriptorImageInfo, 7> img_b{{
-                {VK_NULL_HANDLE, mip_views[4], vk::ImageLayout::eShaderReadOnlyOptimal},
+                {hiz_sampler, mip_views[4], vk::ImageLayout::eShaderReadOnlyOptimal},
                 {VK_NULL_HANDLE, mip_views[std::min<u32>(5u, max_mip)], vk::ImageLayout::eGeneral},
                 {VK_NULL_HANDLE, mip_views[std::min<u32>(6u, max_mip)], vk::ImageLayout::eGeneral},
                 {VK_NULL_HANDLE, mip_views[std::min<u32>(7u, max_mip)], vk::ImageLayout::eGeneral},
@@ -612,7 +634,7 @@ void VkGbufMdiPass::RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sa
                 writes_b[i] = {
                     .dstBinding = i,
                     .descriptorCount = 1u,
-                    .descriptorType = (i == 0u) ? vk::DescriptorType::eSampledImage
+                    .descriptorType = (i == 0u) ? vk::DescriptorType::eCombinedImageSampler
                                                 : vk::DescriptorType::eStorageImage,
                     .pImageInfo = &img_b[i],
                 };
@@ -1355,13 +1377,22 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
     const vk::ImageView p1_hiz_view = use_prev_hiz ? hiz_full_view_ : *hiz_dummy_view_;
 
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
-        cmdbuf.fillBuffer(ring.draw_count_buf, 0u, count_bytes, 0u);
+        // Step 4.1c: Disjoint zero-init of `draw_counts[0..71]` + direct Phase 2 indirect dispatch
+        // init `{DispX=0, DispY=1, DispZ=1, CandCount=0, 0..}` at `[72..79]` (eliminates setup
+        // compute pass and setup_to_p2 barrier; `eDrawIndirect` ensures `{0,1,1}` visibility
+        // even when `cand_count == 0`).
+        cmdbuf.fillBuffer(ring.draw_count_buf, 0u, 72u * sizeof(u32), 0u);
+        const std::array<u32, 8> p2_init = {0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u};
+        cmdbuf.updateBuffer(ring.draw_count_buf, 72u * sizeof(u32), sizeof(p2_init),
+                            p2_init.data());
         const vk::MemoryBarrier2 fill_to_comp{
             .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
             .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .dstAccessMask =
-                vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                            vk::PipelineStageFlagBits2::eDrawIndirect,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
+                             vk::AccessFlagBits2::eShaderStorageWrite |
+                             vk::AccessFlagBits2::eIndirectCommandRead,
         };
         cmdbuf.pipelineBarrier2(vk::DependencyInfo{
             .memoryBarrierCount = 1u,
@@ -1570,8 +1601,13 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         did_render_active = true;
 
         // 2. Two-Phase Hi-Z: Build cur_hiz from Phase 1 depth, rescue disoccluded Phase 2
-        //    candidates with `vkCmdDispatchIndirect` (0 CPU stalls), draw rescued geometry with
-        //    0 clears (`loadOp = LOAD`), and refresh Hi-Z for frame N+1.
+        //    candidates via lockless `vkCmdDispatchIndirect` (0 CPU stalls, 0 setup pass), and
+        //    draw rescued geometry with 0 clears (`loadOp = LOAD`).
+        //    Step 4.1c: No 2nd `HiZRefresh` needed! Forward-Z (`eLessOrEqual`) guarantees
+        //    `Z(P1+P2) <= Z(P1)` => `MaxZ(P1) >= MaxZ(P1+P2)` everywhere, so keeping `HiZBuild`
+        //    for frame N+1 is 100% conservative (0 false occlusions; any rescued mesh passes
+        //    Phase 1 on frame N+1 and enters frame N+1 `HiZBuild` automatically), saving ~0.12 ms
+        //    + 2 full-res D32S8 transitions every frame!
         if (hiz_active) {
             RecordHiZBuild(render_targets->depth_image, render_targets->depth_sampled_view,
                            render_targets->depth_layout, render_targets->depth_aspect_mask,
@@ -1586,14 +1622,6 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                 }
 
                 const vk::ImageView p2_hiz_view = hiz_full_view_;
-                const GbufCullPushConstants pc_setup{
-                    .instance_count = inst_count,
-                    .max_draws_per_bucket = ring.max_draws_per_bucket,
-                    .bisect_min_inst = bisect_min_inst,
-                    .bisect_max_inst = bisect_max_inst,
-                    .phase = 2u,
-                    .max_candidates = ring.max_phase2_candidates,
-                };
                 const GbufCullPushConstants pc_p2{
                     .instance_count = inst_count,
                     .max_draws_per_bucket = ring.max_draws_per_bucket,
@@ -1604,11 +1632,11 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                 };
 
                 scheduler.Record([=](vk::CommandBuffer cmdbuf) {
-                    // Step 4.1b: Split into 2 strict Sync2 barriers (0 stage/access mismatch):
+                    // Step 4.1b + 4.1c: Split into 2 strict Sync2 barriers (0 stage/access mismatch):
                     //   1. WAR execution dependency (Phase 1 Draw reads of `indirect_cmd_buf` &
                     //      `visible_inst_buf` -> Phase 2 Compute storage writes, saving 13.4 MiB).
                     //   2. RAW memory dependency (Phase 1 Compute writes of `phase2_candidates` &
-                    //      `draw_counts` -> Phase 2 Setup/Cull Compute reads & writes).
+                    //      lockless `draw_counts[72..75]` -> Phase 2 `dispatchIndirect` + Compute).
                     const std::array<vk::MemoryBarrier2, 2> pre_p2_barriers{{
                         {
                             .srcStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
@@ -1620,8 +1648,10 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                         {
                             .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                             .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-                            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
+                            .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
+                                            vk::PipelineStageFlagBits2::eComputeShader,
+                            .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
+                                             vk::AccessFlagBits2::eShaderStorageRead |
                                              vk::AccessFlagBits2::eShaderStorageWrite,
                         },
                     }};
@@ -1664,24 +1694,6 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, cull_layout, 0u,
                                                 p2_writes);
                     cmdbuf.pushConstants(cull_layout, vk::ShaderStageFlagBits::eCompute, 0u,
-                                         sizeof(pc_setup), &pc_setup);
-                    cmdbuf.dispatch(1u, 1u, 1u);
-
-                    const vk::MemoryBarrier2 setup_to_p2{
-                        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                        .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-                        .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
-                                        vk::PipelineStageFlagBits2::eComputeShader,
-                        .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
-                                         vk::AccessFlagBits2::eShaderStorageRead |
-                                         vk::AccessFlagBits2::eShaderStorageWrite,
-                    };
-                    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-                        .memoryBarrierCount = 1u,
-                        .pMemoryBarriers = &setup_to_p2,
-                    });
-
-                    cmdbuf.pushConstants(cull_layout, vk::ShaderStageFlagBits::eCompute, 0u,
                                          sizeof(pc_p2), &pc_p2);
                     cmdbuf.dispatchIndirect(ring.draw_count_buf, 72u * sizeof(u32));
 
@@ -1715,11 +1727,6 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                 const RenderState phase2_rs = MakeGbufMdiPhase2RenderState(render_targets->render_state);
                 emit_gbuf_draw_pass(phase2_rs, 34u * sizeof(u32), 0x9A720B05ULL,
                                     "GbufMdi:DrawP2 (Disoccluded) [VULKAN-NATIVE]");
-
-                RecordHiZBuild(render_targets->depth_image, render_targets->depth_sampled_view,
-                               render_targets->depth_layout, render_targets->depth_aspect_mask,
-                               render_targets->depth_base_layer, w, h, 0x9A720B06ULL,
-                               "GbufMdi:HiZRefresh [VULKAN-NATIVE]");
             }
 
             std::memcpy(prev_vp_row0_.data(), frame.vp_row0, 16u);

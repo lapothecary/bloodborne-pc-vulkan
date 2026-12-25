@@ -179,7 +179,8 @@ private:
     vk::UniquePipelineLayout cull_pipe_layout_;
     vk::UniquePipeline cull_pipeline_;
 
-    // Wave 2 Step 4.1: Autonomous Forward-Z Max-Z Hi-Z pyramid builder (`gbuf_hiz_build.comp`).
+    // Wave 2 Step 4.1 / 4.1c: Autonomous Forward-Z Max-Z Hi-Z pyramid builder (`gbuf_hiz_build.comp`).
+    vk::UniqueSampler hiz_nearest_sampler_;
     vk::UniqueDescriptorSetLayout hiz_build_dsl_;
     vk::UniquePipelineLayout hiz_build_pipe_layout_;
     vk::UniquePipeline hiz_build_pipeline_;

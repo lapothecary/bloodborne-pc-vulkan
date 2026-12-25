@@ -268,6 +268,29 @@ template <typename SampleHiZFn>
     return box_min_z > (hiz_max + 1e-6f);
 }
 
+/// Step 4.1c: Exact necessary & sufficient condition for 2x2-stepped `textureGather` in
+/// `gbuf_hiz_build.comp` Pass A (`x1 >= x0 + 1 && y1 >= y0 + 1` for every Mip 0 texel):
+/// covers 100% of `[x0..x1] x [y0..y1]` with 0 out-of-window texels whenever `src > dst0`.
+[[nodiscard]] constexpr bool CanUseHiZPassATextureGather(uint32_t src_w, uint32_t src_h,
+                                                         uint32_t dst0_w,
+                                                         uint32_t dst0_h) noexcept {
+    return src_w > dst0_w && src_h > dst0_h;
+}
+
+/// Step 4.1c: Lockless Phase 2 `VkDispatchIndirectCommand.x` computation matching `gbuf_cull.comp`
+/// (`if (cand_idx < max_candidates && (cand_idx & 63u) == 0u) atomicAdd(DispX, 1u)`).
+[[nodiscard]] constexpr uint32_t ComputeHiZPhase2LocklessDispX(uint32_t cand_count,
+                                                               uint32_t max_candidates) noexcept {
+    const uint32_t clamped = (cand_count < max_candidates) ? cand_count : max_candidates;
+    uint32_t disp_x = 0u;
+    for (uint32_t idx = 0u; idx < clamped; ++idx) {
+        if ((idx & 63u) == 0u) {
+            ++disp_x;
+        }
+    }
+    return disp_x;
+}
+
 /// Strips ALL attachment clear flags from a copy of a render state (color slots 0..7 incl. 0xBF
 /// ObjectMotion, plus depth & stencil) so Phase 2 draws strictly with `loadOp = LOAD`.
 template <typename RenderStateLike>

@@ -10,11 +10,10 @@
 //   - Pass B (`pc.mode == 1`): Single `1x1x1` workgroup reducing `Mip 4` (`<= 64x32`) through
 //     `Mip 5..10` down to `1x1` in 1 tiny dispatch (exact for any PoT aspect ratio).
 #version 460
-#extension GL_EXT_samplerless_texture_functions : require
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) uniform texture2D src_tex;
+layout(set = 0, binding = 0) uniform sampler2D src_tex;
 layout(set = 0, binding = 1, r32f) uniform writeonly image2D dst_mip0;
 layout(set = 0, binding = 2, r32f) uniform writeonly image2D dst_mip1;
 layout(set = 0, binding = 3, r32f) uniform writeonly image2D dst_mip2;
@@ -37,7 +36,12 @@ float SampleSrcMax(uvec2 p) {
     if (p.x >= pc.dst0_size.x || p.y >= pc.dst0_size.y) {
         return 0.0;
     }
+    const vec2 inv_src = 1.0 / vec2(pc.src_size);
     if (pc.mode == 1u) {
+        if (pc.src_size.x >= 2u && pc.src_size.y >= 2u) {
+            const vec4 g = textureGather(src_tex, (vec2(p * 2u) + 1.0) * inv_src, 0);
+            return max(max(g.x, g.y), max(g.z, g.w));
+        }
         const ivec2 smax = max(ivec2(pc.src_size) - ivec2(1), ivec2(0));
         const int x0 = min(int(p.x * 2u), smax.x);
         const int x1 = min(int(p.x * 2u + 1u), smax.x);
@@ -61,6 +65,21 @@ float SampleSrcMax(uvec2 p) {
         int(((p.y + 1u) * pc.src_size.y + pc.dst0_size.y - 1u) / pc.dst0_size.y) - 1,
         int(pc.src_size.y) - 1);
     float zmax = 0.0;
+    // Step 4.1c: Whenever `src > dst0` on both axes (all non-PoT resolutions: 854x480, 1280x720,
+    // 1707x960, 1920x1080, 2560x1440, 3840x2160), EVERY Mip-0 texel strictly satisfies
+    // `x1 >= x0 + 1 && y1 >= y0 + 1`, so 2x2-stepped hardware `textureGather` at `{gx-1, gx} x {gy-1, gy}`
+    // covers 100% of `[x0..x1] x [y0..y1]` with 0 out-of-window texels and 3-4x fewer texture ops.
+    if (pc.src_size.x > pc.dst0_size.x && pc.src_size.y > pc.dst0_size.y) {
+        for (int y = y0; y <= y1; y += 2) {
+            const int gy = min(y + 1, y1);
+            for (int x = x0; x <= x1; x += 2) {
+                const int gx = min(x + 1, x1);
+                const vec4 g = textureGather(src_tex, vec2(float(gx), float(gy)) * inv_src, 0);
+                zmax = max(zmax, max(max(g.x, g.y), max(g.z, g.w)));
+            }
+        }
+        return zmax;
+    }
     for (int y = y0; y <= y1; ++y) {
         for (int x = x0; x <= x1; ++x) {
             zmax = max(zmax, texelFetch(src_tex, ivec2(x, y), 0).r);

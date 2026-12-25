@@ -1449,6 +1449,85 @@ static void TestGbufFrameEntityStateSnapshotAndDeferredRelease() {
     assert(snap_hw == 0u);
 }
 
+static void TestStep41cHiZTextureGatherAndLocklessDispX() {
+    // 1. Verify 2x2-stepped `textureGather` (`{gx-1, gx} x {gy-1, gy}`) covers EXACTLY 100% of
+    //    `[x0..x1] x [y0..y1]` and 0 out-of-window texels across all real game/proxy resolutions
+    //    (including exact float32 `gx * (1.0f / src)` Vulkan §16.9.2 gather coordinate check!).
+    const std::array<std::pair<uint32_t, uint32_t>, 6> gather_cases = {{
+        {854u, 480u},
+        {1280u, 720u},
+        {1707u, 960u},
+        {1920u, 1080u},
+        {2560u, 1440u},
+        {3840u, 2160u},
+    }};
+    for (const auto& [src_w, src_h] : gather_cases) {
+        const HiZPyramidDims dims = ComputeHiZMip0Size(src_w, src_h);
+        assert(CanUseHiZPassATextureGather(src_w, src_h, dims.mip0_w, dims.mip0_h));
+
+        auto verify_axis = [](uint32_t src, uint32_t dst) {
+            const float inv_src = 1.0f / static_cast<float>(src);
+            std::vector<uint8_t> covered(src, 0u);
+            for (uint32_t p = 0u; p < dst; ++p) {
+                const int x0 = static_cast<int>((p * src) / dst);
+                const int x1 = std::min<int>(
+                    static_cast<int>(((p + 1u) * src + dst - 1u) / dst) - 1,
+                    static_cast<int>(src) - 1);
+                assert(x1 >= x0 + 1);
+                for (int x = x0; x <= x1; ++x) {
+                    covered[static_cast<size_t>(x)] = 0u;
+                }
+                for (int x = x0; x <= x1; x += 2) {
+                    const int gx = std::min<int>(x + 1, x1);
+                    // Exact Vulkan §16.9.2 Texel Gather unnormalized float32 coordinate check:
+                    const float u = static_cast<float>(gx) * inv_src;
+                    const int i0 = static_cast<int>(std::floor(u * static_cast<float>(src) - 0.5f));
+                    const int i1 = i0 + 1;
+                    assert(i0 == gx - 1 && i1 == gx);
+                    assert(i0 >= x0 && i1 <= x1); // 0 pixels outside [x0..x1]!
+                    covered[static_cast<size_t>(i0)] = 1u;
+                    covered[static_cast<size_t>(i1)] = 1u;
+                }
+                for (int x = x0; x <= x1; ++x) {
+                    assert(covered[static_cast<size_t>(x)] == 1u); // 100% coverage!
+                }
+            }
+        };
+        verify_axis(src_w, dims.mip0_w);
+        verify_axis(src_h, dims.mip0_h);
+    }
+
+    // Exact PoT / small targets (`src <= dst0`, where a single texel has span 1) MUST route to
+    // the exact scalar `texelFetch` fallback.
+    const std::array<std::pair<uint32_t, uint32_t>, 4> fetch_fallback_cases = {{
+        {1024u, 512u},
+        {512u, 256u},
+        {64u, 64u},
+        {32u, 32u},
+    }};
+    for (const auto& [src_w, src_h] : fetch_fallback_cases) {
+        const HiZPyramidDims dims = ComputeHiZMip0Size(src_w, src_h);
+        assert(!CanUseHiZPassATextureGather(src_w, src_h, dims.mip0_w, dims.mip0_h));
+    }
+
+    // 2. Lockless Phase 2 `DispX` (`if (cand_idx < max_c && (cand_idx & 63) == 0) ++DispX`):
+    constexpr uint32_t kMaxC = 1024u;
+    static_assert(ComputeHiZPhase2LocklessDispX(0u, kMaxC) == 0u);
+    static_assert(ComputeHiZPhase2LocklessDispX(1u, kMaxC) == 1u);
+    static_assert(ComputeHiZPhase2LocklessDispX(63u, kMaxC) == 1u);
+    static_assert(ComputeHiZPhase2LocklessDispX(64u, kMaxC) == 1u);
+    static_assert(ComputeHiZPhase2LocklessDispX(65u, kMaxC) == 2u);
+    static_assert(ComputeHiZPhase2LocklessDispX(128u, kMaxC) == 2u);
+    static_assert(ComputeHiZPhase2LocklessDispX(kMaxC, kMaxC) == 16u);
+    static_assert(ComputeHiZPhase2LocklessDispX(kMaxC + 100u, kMaxC) == 16u);
+    // Exhaustive cross-check against `ceil(min(n, kMaxC) / 64)`:
+    for (uint32_t n = 0u; n <= kMaxC + 128u; ++n) {
+        const uint32_t clamped = std::min<uint32_t>(n, kMaxC);
+        const uint32_t expected = (clamped + 63u) / 64u;
+        assert(ComputeHiZPhase2LocklessDispX(n, kMaxC) == expected);
+    }
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -1474,6 +1553,7 @@ int main() {
     TestStep33bObjectMotionAndAttachmentLayout();
     TestStep41HiZPyramidAndOcclusionMath();
     TestGbufFrameEntityStateSnapshotAndDeferredRelease();
+    TestStep41cHiZTextureGatherAndLocklessDispX();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }
