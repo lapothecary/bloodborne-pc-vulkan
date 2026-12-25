@@ -189,6 +189,11 @@ public:
     /// Flushes any dirty `GpuMaterialEntry` patches immediately outside RenderPass (0-cost when clean).
     void FlushPendingMaterialPatches();
 
+    /// Re-creates immutable wrap samplers [0..3] when player AF changes at runtime (0-cost when
+    /// unchanged). MUST be called strictly outside `PreSubmitCallback` and outside any active
+    /// RenderPass (calls `scheduler_.EndRendering()` + `scheduler_.Finish()` only on AF change).
+    void SyncImmutableSamplersAf();
+
     // ------------------------------------------------------------------------
     // Refcounted Material Table & G-Buffer Static Coverage Audit
     // ------------------------------------------------------------------------
@@ -252,7 +257,6 @@ private:
     bool InitVulkanResources();
     bool CreateImmutableSamplers(float aniso_level,
                                  std::array<vk::UniqueSampler, kBindlessReservedSamplerSlots>& out);
-    void SyncImmutableSamplersAf();
     void EnsureFallbackTexturesUploaded();
     void RecordFallbackTextureInit();
     void FlushDirtyMaterials(bool wait_if_busy = false);
@@ -289,6 +293,7 @@ private:
     std::array<vk::UniqueImageView, kBindlessReservedTextureSlots> fallback_views_{};
     std::array<vk::UniqueSampler, kBindlessReservedSamplerSlots> fallback_samplers_{};
     float active_aniso_level_{1.0f};
+    bool syncing_aniso_{false};
     std::unique_ptr<VideoCore::Buffer> fallback_init_staging_;
     u64 fallback_init_tick_{0u};
 

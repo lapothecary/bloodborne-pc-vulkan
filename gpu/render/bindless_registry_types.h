@@ -1585,4 +1585,32 @@ struct RetiredEntityBitset {
     }
 };
 
+/// Reentrancy-safe state machine for live Bindless immutable-sampler AF updates (Wave 0 hotfix):
+///   1. Fast no-op when `syncing_guard == true` (blocks any recursive re-entry) or `desired == active`.
+///   2. RAII guard guarantees `syncing_guard` resets on every exit path (including creation failure).
+///   3. Strictly enforces ordering: `create_fn` -> `finish_fn` (GPU idle) -> `update_desc_fn` ->
+///      `commit_fn` (swap/destroy old samplers strictly post-Finish and post-updateDescriptorSets).
+template <typename CreateFn, typename FinishFn, typename UpdateDescFn, typename CommitFn>
+inline bool TrySyncBindlessAniso(bool& syncing_guard, float& active_aniso, float desired_aniso,
+                                 CreateFn&& create_fn, FinishFn&& finish_fn,
+                                 UpdateDescFn&& update_desc_fn, CommitFn&& commit_fn) {
+    if (syncing_guard || desired_aniso == active_aniso) {
+        return false;
+    }
+    syncing_guard = true;
+    struct ReentrancyGuardReset {
+        bool& flag;
+        ~ReentrancyGuardReset() noexcept { flag = false; }
+    } reset_guard{syncing_guard};
+
+    if (!create_fn(desired_aniso)) {
+        return false;
+    }
+    finish_fn();
+    update_desc_fn();
+    commit_fn();
+    active_aniso = desired_aniso;
+    return true;
+}
+
 } // namespace Vulkan

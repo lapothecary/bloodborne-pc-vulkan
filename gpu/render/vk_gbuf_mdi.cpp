@@ -485,9 +485,11 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
 
     // Zero-lag reactive sync before culling/drawing: drain any DOL1/DOL2 or material texture
     // evictions/rebinds (e.g., from TextureCache GC or MaterializePendingTextures since last submit)
-    // so `entity_gbuf_cold_ssbo_` and `material_ssbo_` never sample a reclaimed slot.
+    // so `entity_gbuf_cold_ssbo_` and `material_ssbo_` never sample a reclaimed slot, and safely
+    // sync live player AF on immutable samplers [0..3] strictly outside PreSubmitCallback/RenderPass.
     registry.SyncEntityDolSlots(&bindless, /*flush_dirty_ssbo=*/true);
     bindless.FlushPendingMaterialPatches();
+    bindless.SyncImmutableSamplersAf();
 
     // Account target audit strictly on live scene frames (skipping title/loading screens with 0
     // static instances so `tgt_ok + tgt_miss == frames_culled`).

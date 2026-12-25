@@ -864,6 +864,73 @@ static void TestWave0BindlessLimitsAndAnisoHelper() {
     assert(cold[5].dol1_slot == 77u && cold[900].dol1_slot == 77u);
 }
 
+static void TestBindlessAnisoSyncReentrancyAndOrder() {
+    // Wave 0 hotfix: prove `TrySyncBindlessAniso` blocks recursive re-entry from inside
+    // `Finish()` (e.g. PreSubmitCallback) and preserves strict Create->Finish->Update->Commit order.
+    bool syncing = false;
+    float active = 16.0f;
+    std::vector<int> trace;
+    int finish_calls = 0;
+    int reentrant_attempts = 0;
+    bool old_destroyed = false;
+
+    // 1. Unchanged AF -> 0-cost no-op.
+    assert(!TrySyncBindlessAniso(
+        syncing, active, 16.0f,
+        [&](float) { trace.push_back(1); return true; },
+        [&]() { trace.push_back(2); },
+        [&]() { trace.push_back(3); },
+        [&]() { trace.push_back(4); }));
+    assert(trace.empty() && !syncing && active == 16.0f);
+
+    // 2. Live AF change (16x -> 4x) with forced re-entrant call inside Finish():
+    //    re-entry MUST be rejected immediately without recursion, and old samplers destroyed last.
+    const bool ok = TrySyncBindlessAniso(
+        syncing, active, 4.0f,
+        [&](float aniso) {
+            assert(aniso == 4.0f && syncing && !old_destroyed);
+            trace.push_back(1);
+            return true;
+        },
+        [&]() {
+            ++finish_calls;
+            assert(syncing && !old_destroyed);
+            trace.push_back(2);
+            // Simulate PreSubmitCallback trying to re-enter SyncImmutableSamplersAf().
+            ++reentrant_attempts;
+            const bool nested = TrySyncBindlessAniso(
+                syncing, active, 4.0f,
+                [&](float) { trace.push_back(99); return true; },
+                [&]() { trace.push_back(99); },
+                [&]() { trace.push_back(99); },
+                [&]() { trace.push_back(99); });
+            assert(!nested);
+        },
+        [&]() {
+            assert(finish_calls == 1 && !old_destroyed);
+            trace.push_back(3);
+        },
+        [&]() {
+            assert(finish_calls == 1 && trace.size() == 3u && trace[2] == 3);
+            old_destroyed = true;
+            trace.push_back(4);
+        });
+    assert(ok && !syncing && active == 4.0f && old_destroyed);
+    assert(finish_calls == 1 && reentrant_attempts == 1);
+    assert((trace == std::vector<int>{1, 2, 3, 4}));
+
+    // 3. Sampler creation failure resets RAII reentrancy guard and never calls Finish/Update/Commit.
+    trace.clear();
+    const bool fail_ok = TrySyncBindlessAniso(
+        syncing, active, 8.0f,
+        [&](float) { trace.push_back(10); return false; },
+        [&]() { trace.push_back(20); },
+        [&]() { trace.push_back(30); },
+        [&]() { trace.push_back(40); });
+    assert(!fail_ok && !syncing && active == 4.0f);
+    assert((trace == std::vector<int>{10}));
+}
+
 int main() {
     TestEnvParser();
     TestMaterialEntryLayoutAndHash();
@@ -881,6 +948,7 @@ int main() {
     TestRetiredEntityBitsetAndReactiveResync();
     TestDolFormatValidationAndReactiveRetire();
     TestWave0BindlessLimitsAndAnisoHelper();
-    std::printf("[bindless-registry-test] All 16 test suites PASSED!\n");
+    TestBindlessAnisoSyncReentrancyAndOrder();
+    std::printf("[bindless-registry-test] All 17 test suites PASSED!\n");
     return 0;
 }

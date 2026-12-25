@@ -418,31 +418,38 @@ void BindlessRegistry::SyncImmutableSamplersAf() {
     const float desired = ResolveBindlessAnisoLevel(
         BbSettings::Get().anisotropic.load(std::memory_order_relaxed),
         instance_.IsAnisotropicFilteringSupported(), instance_.MaxSamplerAnisotropy());
-    if (desired == active_aniso_level_) {
-        return;
-    }
     std::array<vk::UniqueSampler, kBindlessReservedSamplerSlots> fresh{};
-    if (!CreateImmutableSamplers(desired, fresh)) {
-        return;
-    }
-    // Wait strictly for GPU idle before rewriting immutable binding 1 slots [0..3]
-    // (0 cost during gameplay; runs only when the player changes AF in Settings).
-    scheduler_.Finish();
-    std::array<vk::DescriptorImageInfo, kBindlessReservedSamplerSlots> smp_infos{};
-    for (u32 i = 0; i < kBindlessReservedSamplerSlots; ++i) {
-        smp_infos[i] = vk::DescriptorImageInfo{.sampler = *fresh[i]};
-    }
-    const vk::WriteDescriptorSet write{
-        .dstSet = set2_,
-        .dstBinding = kBindlessBindingSamplers,
-        .dstArrayElement = 0u,
-        .descriptorCount = kBindlessReservedSamplerSlots,
-        .descriptorType = vk::DescriptorType::eSampler,
-        .pImageInfo = smp_infos.data(),
-    };
-    instance_.GetDevice().updateDescriptorSets(1u, &write, 0u, nullptr);
-    fallback_samplers_ = std::move(fresh);
-    active_aniso_level_ = desired;
+    std::array<vk::UniqueSampler, kBindlessReservedSamplerSlots> old_samplers{};
+    (void)TrySyncBindlessAniso(
+        syncing_aniso_, active_aniso_level_, desired,
+        [&](float aniso) { return CreateImmutableSamplers(aniso, fresh); },
+        [&]() {
+            // Strictly outside PreSubmitCallback and outside any active RenderPass: wait for GPU
+            // idle before rewriting immutable binding 1 slots [0..3] (runs only on live AF change).
+            scheduler_.EndRendering();
+            scheduler_.Finish();
+        },
+        [&]() {
+            std::array<vk::DescriptorImageInfo, kBindlessReservedSamplerSlots> smp_infos{};
+            for (u32 i = 0; i < kBindlessReservedSamplerSlots; ++i) {
+                smp_infos[i] = vk::DescriptorImageInfo{.sampler = *fresh[i]};
+            }
+            const vk::WriteDescriptorSet write{
+                .dstSet = set2_,
+                .dstBinding = kBindlessBindingSamplers,
+                .dstArrayElement = 0u,
+                .descriptorCount = kBindlessReservedSamplerSlots,
+                .descriptorType = vk::DescriptorType::eSampler,
+                .pImageInfo = smp_infos.data(),
+            };
+            instance_.GetDevice().updateDescriptorSets(1u, &write, 0u, nullptr);
+        },
+        [&]() {
+            // Swap out old samplers strictly AFTER `scheduler_.Finish()` + `updateDescriptorSets()`
+            // so `old_samplers` destroys only once Set 2 no longer references them.
+            old_samplers = std::move(fallback_samplers_);
+            fallback_samplers_ = std::move(fresh);
+        });
 }
 
 void BindlessRegistry::EnsureFallbackTexturesUploaded() {
@@ -1041,10 +1048,9 @@ void BindlessRegistry::FlushPendingMaterialPatches() {
     if (!IsAvailable()) {
         return;
     }
-    // Guarantee 1x1 fallback textures are initialized and player AF is synced BEFORE the very
-    // first `GbufMdi:Draw`, then flush every dirty material patch into `material_ssbo_`.
+    // Guarantee 1x1 fallback textures are initialized BEFORE the very first `GbufMdi:Draw`,
+    // then flush every dirty material patch into `material_ssbo_`.
     EnsureFallbackTexturesUploaded();
-    SyncImmutableSamplersAf();
     FlushDirtyMaterials(/*wait_if_busy=*/true);
 }
 
@@ -1650,8 +1656,9 @@ void BindlessRegistry::ProcessFrameMaintenance() {
         return;
     }
 
+    // NOTE: Called from `scheduler_.SetPreSubmitCallback` inside `Flush()`/`Finish()`. NEVER
+    // call `SyncImmutableSamplersAf()` / `scheduler_.Finish()` here (infinite recursion).
     EnsureFallbackTexturesUploaded();
-    SyncImmutableSamplersAf();
 
     bool should_log = false;
     {
