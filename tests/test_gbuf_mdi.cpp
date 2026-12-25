@@ -395,6 +395,20 @@ static void TestGbufTexVaHashSwapDetection() {
     assert(compute(hi_d0, hi_n0, hi_d1) != h_low);
     // Submesh index sensitivity.
     assert(compute(low_d0, low_n0, low_d1, 1u, 3u) != h_low);
+
+    // Spec0 / Shin0 / Mask sensitivity (Step 3.2k expanded texture hash).
+    const uint64_t h_full = gx_csm::MixGbufTexVaHashStep(
+        gx_csm::kModelTexVaHashSeed, 0u, low_d0, low_n0, low_d1,
+        0x1114dc0000ULL, 0x1114dd0000ULL, 0x1114de0000ULL);
+    assert(gx_csm::MixGbufTexVaHashStep(
+               gx_csm::kModelTexVaHashSeed, 0u, low_d0, low_n0, low_d1,
+               0x118a500000ULL, 0x1114dd0000ULL, 0x1114de0000ULL) != h_full);
+    assert(gx_csm::MixGbufTexVaHashStep(
+               gx_csm::kModelTexVaHashSeed, 0u, low_d0, low_n0, low_d1,
+               0x1114dc0000ULL, 0x118a600000ULL, 0x1114de0000ULL) != h_full);
+    assert(gx_csm::MixGbufTexVaHashStep(
+               gx_csm::kModelTexVaHashSeed, 0u, low_d0, low_n0, low_d1,
+               0x1114dc0000ULL, 0x1114dd0000ULL, 0x118a700000ULL) != h_full);
 }
 
 static void WriteLightEnvTestEntry(uint8_t* dst, uint32_t staleMatId, uint64_t k0, uint64_t k1,
@@ -559,6 +573,131 @@ static void TestLightEnvFallbackScoringAndPermutationInvariance() {
     assert(mMissEmpty.src == gx_csm::kLsetSrcMiss && mMissEmpty.mat_id == 0xFFu);
 }
 
+static void TestLightEnvSeedingAndCanonicalSort() {
+    // 1. Worker permutation invariance + extra MDI seeding:
+    //    Workers produce {A(k0=10), B(k0=20), C(k0=30)} in 3 different thread orders.
+    //    Extra seeds add missing tower zones D(k0=5) and E(k0=25), duplicate B(k0=20),
+    //    plus invalid seeds (k0=0, f0>1, NaN) that MUST be ignored.
+    const float nanVal = std::nanf("");
+    const gx_csm::LightEnvSeed6Tuple seeds[] = {
+        {0ULL, 1ULL, 1ULL, 1ULL, 0.5f, 0.5f},          // invalid: k0 == 0
+        {7ULL, 1ULL, 1ULL, 1ULL, 1.5f, 0.5f},          // invalid: f0 > 1
+        {8ULL, 1ULL, 1ULL, 1ULL, nanVal, 0.5f},        // invalid: NaN
+        {20ULL, 2ULL, 200ULL, 2000ULL, 0.50f, 0.75f},  // duplicate of B
+        {25ULL, 5ULL, 250ULL, 2500ULL, 0.40f, 0.60f},  // valid missing E -> canonical idx 3
+        {5ULL, 9ULL, 50ULL, 500ULL, 0.10f, 0.20f},     // valid missing D -> canonical idx 0
+    };
+
+    const int perms[3][3] = {
+        {0, 1, 2}, // A, B, C
+        {2, 0, 1}, // C, A, B
+        {1, 2, 0}, // B, C, A
+    };
+    const uint64_t k0s[3] = {10ULL, 20ULL, 30ULL};
+    const uint64_t k1s[3] = {1ULL, 2ULL, 3ULL};
+    const uint64_t k2s[3] = {100ULL, 200ULL, 300ULL};
+    const uint64_t k3s[3] = {1000ULL, 2000ULL, 3000ULL};
+    const float f0s[3] = {0.25f, 0.50f, 1.00f};
+    const float f1s[3] = {0.50f, 0.75f, 0.00f};
+    const uint32_t expectedIdx[3] = {1u, 2u, 4u}; // D(5)=0, A(10)=1, B(20)=2, E(25)=3, C(30)=4
+
+    for (int p = 0; p < 3; ++p) {
+        std::vector<uint8_t> w0(gx_csm::kLightEnvEntryStride);
+        std::vector<uint8_t> w1(gx_csm::kLightEnvEntryStride);
+        std::vector<uint8_t> w2(gx_csm::kLightEnvEntryStride);
+        std::vector<uint8_t> uniq(gx_csm::kLightEnvMaxUnique * gx_csm::kLightEnvEntryStride, 0xCCu);
+        uint8_t* wbufs[3] = {w0.data(), w1.data(), w2.data()};
+        for (int wi = 0; wi < 3; ++wi) {
+            const int item = perms[p][wi];
+            WriteLightEnvTestEntry(wbufs[wi], 0xEEu, k0s[item], k1s[item], k2s[item], k3s[item],
+                                   f0s[item], f1s[item]);
+        }
+        uint8_t* tbls[8] = {w0.data(), w1.data(), w2.data(), nullptr, nullptr, nullptr, nullptr, nullptr};
+        uint32_t cnts[8] = {1u, 1u, 1u, 0u, 0u, 0u, 0u, 0u};
+
+        const uint32_t ucnt = gx_csm::CompactLightEnvTablePure(
+            tbls, cnts, uniq.data(), gx_csm::kLightEnvMaxUnique, seeds,
+            static_cast<uint32_t>(sizeof(seeds) / sizeof(seeds[0])));
+        assert(ucnt == 5u);
+
+        // Verify uniqueArr[0..4] are strictly canonically ordered: D(5), A(10), B(20), E(25), C(30).
+        const uint64_t expectedK0[5] = {5ULL, 10ULL, 20ULL, 25ULL, 30ULL};
+        for (uint32_t u = 0u; u < 5u; ++u) {
+            uint64_t uk0 = 0ULL;
+            std::memcpy(&uk0, uniq.data() + static_cast<size_t>(u) * 48u + 0x08u, 8u);
+            assert(uk0 == expectedK0[u]);
+        }
+        // Verify seeded entries have zeroed header bytes 0x00..0x07 (matching 0x2218d60 contract).
+        uint64_t hdrD = 1ULL;
+        std::memcpy(&hdrD, uniq.data() + 0u * 48u, 8u);
+        assert(hdrD == 0ULL);
+
+        // Verify Loop 2 wrote exact post-sort indices back into workerTbl[w][0]+0x04!
+        for (int wi = 0; wi < 3; ++wi) {
+            const int item = perms[p][wi];
+            assert(ReadLightEnvAssignedId(wbufs[wi]) == expectedIdx[item]);
+        }
+
+        // Verify seeded missing tower zones D and E resolve as exact hits (miss == 0!).
+        const auto mD = gx_csm::ResolveLightEnvFallbackEntry(
+            uniq.data(), ucnt, 5ULL, 9ULL, 50ULL, 500ULL, 0.10f, 0.20f);
+        assert(mD.src == gx_csm::kLsetSrcExact && mD.mat_id == 0u);
+        const auto mE = gx_csm::ResolveLightEnvFallbackEntry(
+            uniq.data(), ucnt, 25ULL, 5ULL, 250ULL, 2500ULL, 0.40f, 0.60f);
+        assert(mE.src == gx_csm::kLsetSrcExact && mE.mat_id == 3u);
+    }
+
+    // 2. Cap enforcement: maxUnique=4 with 3 worker entries + 2 valid new seeds -> caps at 4,
+    //    never overflows slot 4, and preserves canonical order.
+    std::vector<uint8_t> w0(3u * gx_csm::kLightEnvEntryStride);
+    WriteLightEnvTestEntry(w0.data() + 0u * 48u, 0xAAu, 30ULL, 3ULL, 300ULL, 3000ULL, 1.00f, 0.00f);
+    WriteLightEnvTestEntry(w0.data() + 1u * 48u, 0xBBu, 10ULL, 1ULL, 100ULL, 1000ULL, 0.25f, 0.50f);
+    WriteLightEnvTestEntry(w0.data() + 2u * 48u, 0xCCu, 20ULL, 2ULL, 200ULL, 2000ULL, 0.50f, 0.75f);
+    std::vector<uint8_t> uniqCap(5u * gx_csm::kLightEnvEntryStride, 0x5Au);
+    uint8_t* tblsCap[8] = {w0.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    uint32_t cntsCap[8] = {3u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    const uint32_t ucntCap = gx_csm::CompactLightEnvTablePure(
+        tblsCap, cntsCap, uniqCap.data(), 4u, seeds,
+        static_cast<uint32_t>(sizeof(seeds) / sizeof(seeds[0])));
+    assert(ucntCap == 4u);
+    // Sentinel byte in slot 4 untouched!
+    assert(uniqCap[4u * 48u] == 0x5Au);
+    // Sorted unique entries are A(10)=0, B(20)=1, E(25)=2, C(30)=3.
+    assert(ReadLightEnvAssignedId(w0.data() + 0u * 48u) == 3u);
+    assert(ReadLightEnvAssignedId(w0.data() + 1u * 48u) == 0u);
+    assert(ReadLightEnvAssignedId(w0.data() + 2u * 48u) == 1u);
+}
+
+static void TestRtGbufPureNonPoisoning() {
+    std::vector<gx_csm::GxRtMixedSkipEntry> tbl(gx_csm::kRtMixedSkipSlots);
+    std::memset(tbl.data(), 0, tbl.size() * sizeof(gx_csm::GxRtMixedSkipEntry));
+    const uintptr_t mres = 0x100080000ULL;
+
+    // Mixed sibling registers mask 0x03 and becomes ready.
+    assert(gx_csm::RtSkipTableOnRegister(tbl.data(), mres, 0x03ULL, 0ULL, 10u, false));
+    gx_csm::RtSkipTableOnReady(tbl.data(), mres, 11u);
+
+    // A `gbufPureStep32` sibling sharing `mres` with a DIFFERENT mask 0x0F uses
+    // `forbidMismatchPoison = true` -> MUST decline cleanly without poisoning Mixed sibling!
+    assert(!gx_csm::RtSkipTableOnRegister(tbl.data(), mres, 0x0FULL, 0ULL, 11u, true));
+
+    uint64_t lo = 0ULL, hi = 0ULL;
+    uint32_t diag = 99u;
+    assert(gx_csm::LookupRtSkipTableAtFrame(tbl.data(), reinterpret_cast<const void*>(mres), 25u,
+                                            lo, hi, &diag));
+    assert(diag == 0u && lo == 0x03ULL && hi == 0ULL);
+
+    // Same-mask `gbufPureStep32` sibling registers cleanly (total=2, ready=1 -> waits until ready=2).
+    assert(gx_csm::RtSkipTableOnRegister(tbl.data(), mres, 0x03ULL, 0ULL, 25u, true));
+    assert(!gx_csm::LookupRtSkipTableAtFrame(tbl.data(), reinterpret_cast<const void*>(mres), 26u,
+                                             lo, hi, &diag));
+    assert(diag == 3u); // notReady
+    gx_csm::RtSkipTableOnReady(tbl.data(), mres, 27u);
+    assert(gx_csm::LookupRtSkipTableAtFrame(tbl.data(), reinterpret_cast<const void*>(mres), 55u,
+                                            lo, hi, &diag));
+    assert(diag == 0u && lo == 0x03ULL);
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -570,6 +709,8 @@ int main() {
     TestGbufTexVaHashSwapDetection();
     TestLightEnvTableCompactionAndOverflow();
     TestLightEnvFallbackScoringAndPermutationInvariance();
+    TestLightEnvSeedingAndCanonicalSort();
+    TestRtGbufPureNonPoisoning();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

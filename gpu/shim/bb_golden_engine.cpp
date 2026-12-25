@@ -665,6 +665,16 @@ void GX_SYSV_ABI bb_direct_vk_gbuf_mdi_note_placeholder_stats(std::uint64_t acti
                                                                resynced_ents);
 }
 
+std::uint32_t GX_SYSV_ABI bb_direct_vk_static_mesh_drain_retired_tex_entities(
+    std::uint32_t* out_eslots, std::uint32_t max_count) noexcept {
+    return Vulkan::StaticMeshRegistry::DrainRetiredTexEntitiesGlobal(out_eslots, max_count);
+}
+
+int GX_SYSV_ABI bb_direct_vk_static_mesh_consume_retired_tex_entity(
+    std::uint32_t entity_slot) noexcept {
+    return Vulkan::StaticMeshRegistry::ConsumeRetiredTexEntityGlobal(entity_slot) ? 1 : 0;
+}
+
 int GX_SYSV_ABI bb_direct_vk_static_mesh_is_ready(std::uint32_t entity_slot,
                                                   std::uint32_t expected_gen) noexcept {
     return Vulkan::StaticMeshRegistry::IsEntityGpuReadyGlobal(entity_slot, expected_gen) ? 1 : 0;

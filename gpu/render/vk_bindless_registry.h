@@ -21,6 +21,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common/types.h"
@@ -176,6 +177,14 @@ public:
     }
     void DrainTexSlotEvents(std::vector<BindlessTexSlotEvent>& out) noexcept;
 
+    /// Lock-free check + drain of live `mat_id`s whose texture(s) were retired via `RetireRange`
+    /// or degraded to 1x1 fallbacks without a cached T# (used by `StaticMeshRegistry` to signal
+    /// CPU 1 to immediately retire & re-register affected entities with fresh TPF VAs).
+    [[nodiscard]] bool HasRetiredMatIds() const noexcept {
+        return has_retired_mat_ids_.load(std::memory_order_acquire);
+    }
+    void DrainRetiredMatIds(std::vector<u32>& out_mat_ids) noexcept;
+
     /// Flushes any dirty `GpuMaterialEntry` patches immediately outside RenderPass (0-cost when clean).
     void FlushPendingMaterialPatches();
 
@@ -309,6 +318,8 @@ private:
     std::unordered_map<BindlessTexLookupKey, u32, BindlessTexLookupKeyHash> external_tex_sub_refs_;
     std::unordered_map<BindlessTexLookupKey, u32, BindlessTexLookupKeyHash> pending_tex_slot_events_;
     std::atomic<bool> has_pending_tex_slot_events_{false};
+    std::unordered_set<u32> retired_mat_ids_;
+    std::atomic<bool> has_retired_mat_ids_{false};
 
     enum class PendingDiagReason : u8 {
         None = 0u,

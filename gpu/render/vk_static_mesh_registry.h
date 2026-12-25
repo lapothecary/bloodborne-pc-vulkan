@@ -255,6 +255,12 @@ public:
                                                u32 flags) noexcept;
     [[nodiscard]] static LegacyGbufTexProbeSnapshot SnapshotLegacyGbufTexProbeGlobal() noexcept;
 
+    /// Drains per-entity slots whose Bindless material textures were freed/retired (`RetireRange`
+    /// or fallback without cached T#), allowing CPU 1 (`dantelion_gx`) to immediately retire &
+    /// re-register them with fresh hi-res TPF VAs instead of rendering white 1x1 plastic fallbacks.
+    static u32 DrainRetiredTexEntitiesGlobal(u32* out_eslots, u32 max_count) noexcept;
+    [[nodiscard]] static bool ConsumeRetiredTexEntityGlobal(u32 entity_slot) noexcept;
+
     /// Runtime CPU 3 -> CPU 1 safety gate: blocks G-Buffer legacy skip whenever 7th-MRT Motion
     /// Vectors (`0xBF`) or `SceneTargets` raster-scaling proxy is active (deferred to Step 3.3).
     static void SetGbufMotionOrProxyBlockedGlobal(bool blocked) noexcept;
@@ -578,6 +584,7 @@ private:
     std::vector<GpuStaticEntityGbufCold> cpu_entity_gbuf_cold_; // Lazy: 0 B when BB_GPU_GBUF_MDI == 0
     EntityDolSlotTracker entity_dol_tracker_;
     std::vector<BindlessTexSlotEvent> scratch_dol_events_;
+    std::vector<u32> scratch_retired_mat_ids_;
     std::deque<PendingRegItem> deferred_regs_;
 
     // Dirty upload range watermarks (reset after each `UploadDirtySsboRanges()`).

@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -1308,6 +1309,104 @@ private:
     std::unordered_map<BindlessTexLookupKey, std::vector<EntityDolSub>, BindlessTexLookupKeyHash>
         key_to_subs_;
     std::unordered_map<uint32_t, uint8_t> pending_entities_;
+};
+
+// ============================================================================
+// Lock-Free Per-Entity Retired-Texture Bitset (`2 KiB` for 16,384 entities)
+// ============================================================================
+// Bridges CPU 3 (`BindlessRegistry` -> `StaticMeshRegistry::SyncEntityDolSlots`)
+// back to CPU 1 (`dantelion_gx`) with O(1) idle overhead (single atomic load) and
+// zero mutex contention so entities whose TPF textures were freed (`RetireRange`)
+// immediately retire/resync back to Legacy until fresh hi-res VAs stream in.
+struct RetiredEntityBitset {
+    static constexpr uint32_t kMaxEntities = 16384u;
+    static constexpr uint32_t kWords = kMaxEntities / 64u; // 256 words = 2 KiB
+
+    std::array<std::atomic<uint64_t>, kWords> words{};
+    std::atomic<bool> has_any{false};
+
+    void ClearAll() noexcept {
+        for (auto& w : words) {
+            w.store(0ULL, std::memory_order_relaxed);
+        }
+        has_any.store(false, std::memory_order_release);
+    }
+
+    void Mark(uint32_t eslot) noexcept {
+        if (eslot >= kMaxEntities) {
+            return;
+        }
+        const uint32_t word_idx = eslot >> 6u;
+        const uint64_t bit = 1ULL << (eslot & 63u);
+        words[word_idx].fetch_or(bit, std::memory_order_release);
+        has_any.store(true, std::memory_order_release);
+    }
+
+    [[nodiscard]] bool HasAny() const noexcept {
+        return has_any.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool TestAndClear(uint32_t eslot) noexcept {
+        if (eslot >= kMaxEntities || !has_any.load(std::memory_order_acquire)) {
+            return false;
+        }
+        const uint32_t word_idx = eslot >> 6u;
+        const uint64_t bit = 1ULL << (eslot & 63u);
+        if ((words[word_idx].load(std::memory_order_acquire) & bit) == 0ULL) {
+            return false;
+        }
+        const uint64_t prev = words[word_idx].fetch_and(~bit, std::memory_order_acq_rel);
+        return (prev & bit) != 0ULL;
+    }
+
+    uint32_t Drain(uint32_t* out_eslots, uint32_t max_count) noexcept {
+        if (!out_eslots || max_count == 0u || !has_any.exchange(false, std::memory_order_acq_rel)) {
+            return 0u;
+        }
+        uint32_t written = 0u;
+        bool remaining = false;
+        for (uint32_t wi = 0u; wi < kWords; ++wi) {
+            uint64_t cur = words[wi].load(std::memory_order_acquire);
+            if (cur == 0ULL) {
+                continue;
+            }
+            if (written >= max_count) {
+                remaining = true;
+                break;
+            }
+            const uint32_t avail = max_count - written;
+            uint64_t take_mask = 0ULL;
+            if (avail >= 64u) {
+                take_mask = words[wi].exchange(0ULL, std::memory_order_acq_rel);
+            } else {
+                uint64_t tmp = cur;
+                uint32_t cnt = 0u;
+                while (tmp != 0ULL && cnt < avail) {
+                    const uint64_t lsb = tmp & (~tmp + 1ULL);
+                    take_mask |= lsb;
+                    tmp ^= lsb;
+                    ++cnt;
+                }
+                if (take_mask != 0ULL) {
+                    const uint64_t prev =
+                        words[wi].fetch_and(~take_mask, std::memory_order_acq_rel);
+                    take_mask &= prev;
+                    if ((prev & ~take_mask) != 0ULL) {
+                        remaining = true;
+                    }
+                }
+            }
+            while (take_mask != 0ULL) {
+                const uint32_t bit_idx = static_cast<uint32_t>(__builtin_ctzll(take_mask));
+                take_mask &= (take_mask - 1ULL);
+                out_eslots[written++] = (wi << 6u) | bit_idx;
+            }
+        }
+        if (remaining) {
+            has_any.store(true, std::memory_order_release);
+        }
+        return written;
+    }
 };
 
 } // namespace Vulkan

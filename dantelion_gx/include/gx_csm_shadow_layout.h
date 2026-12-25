@@ -472,15 +472,70 @@ inline bool LightEnvEntryKeysEqual(const uint8_t* a, const uint8_t* b) noexcept 
     return (af1 == bf1);
 }
 
+inline bool LightEnvEntryKeysLess(const uint8_t* a, const uint8_t* b) noexcept {
+    uint64_t ak0 = 0ULL, bk0 = 0ULL;
+    std::memcpy(&ak0, a + 0x08u, 8u);
+    std::memcpy(&bk0, b + 0x08u, 8u);
+    if (ak0 != bk0) {
+        return ak0 < bk0;
+    }
+    uint64_t ak1 = 0ULL, bk1 = 0ULL;
+    std::memcpy(&ak1, a + 0x10u, 8u);
+    std::memcpy(&bk1, b + 0x10u, 8u);
+    if (ak1 != bk1) {
+        return ak1 < bk1;
+    }
+    uint64_t ak2 = 0ULL, bk2 = 0ULL;
+    std::memcpy(&ak2, a + 0x18u, 8u);
+    std::memcpy(&bk2, b + 0x18u, 8u);
+    if (ak2 != bk2) {
+        return ak2 < bk2;
+    }
+    uint64_t ak3 = 0ULL, bk3 = 0ULL;
+    std::memcpy(&ak3, a + 0x20u, 8u);
+    std::memcpy(&bk3, b + 0x20u, 8u);
+    if (ak3 != bk3) {
+        return ak3 < bk3;
+    }
+    uint32_t af0 = 0u, bf0 = 0u;
+    std::memcpy(&af0, a + 0x28u, 4u);
+    std::memcpy(&bf0, b + 0x28u, 4u);
+    if (af0 != bf0) {
+        return af0 < bf0;
+    }
+    uint32_t af1 = 0u, bf1 = 0u;
+    std::memcpy(&af1, a + 0x2cu, 4u);
+    std::memcpy(&bf1, b + 0x2cu, 4u);
+    return af1 < bf1;
+}
+
+struct LightEnvSeed6Tuple {
+    uint64_t k0;
+    uint64_t k1;
+    uint64_t k2;
+    uint64_t k3;
+    float    f0;
+    float    f1;
+};
+
+inline bool IsValidLightEnvSeed(const LightEnvSeed6Tuple& s) noexcept {
+    return (s.k0 != 0ULL) &&
+           (s.f0 == s.f0) && (s.f0 >= 0.0f) && (s.f0 <= 1.0f) &&
+           (s.f1 == s.f1) && (s.f1 >= 0.0f) && (s.f1 <= 1.0f);
+}
+
 // Pure C++20 implementation of `0x02219540` (`LightEnvTable::CompactAndAssignIndices`, 910 B).
-// Fixes FromSoftware's inverted jump bug in Loop 1 (0x22195e6..0x22196a3, where any mismatch
-// against uniqueArr[0] immediately inserted duplicates until hitting the 224 cap) AND fixes
-// Loop 2 (0x2219730..0x22198a0) so overflow/unmatched entries write 0u instead of retaining
-// stale prior-frame mat_id garbage in workerTbl[w][i]+0x04.
+// Fixes FromSoftware's inverted jump bug in Loop 1 (0x22195e6..0x22196a3), seeds any missing
+// valid live G-Buffer MDI 6-tuples into free slots up to `maxUnique` (224), canonically sorts
+// `uniqueArr[0..uniqueCnt)` by `(k0, k1, k2, k3, f0_bits, f1_bits)` BEFORE Loop 2 (so worker
+// scheduling order never permutes `mat_id` indices or `uniqueArr[0]`), and writes `0u` on
+// overflow/NaN in Loop 2 so stale prior-frame `mat_id` garbage never leaks.
 inline uint32_t CompactLightEnvTablePure(uint8_t* const workerTbls[8],
                                          const uint32_t workerCounts[8],
                                          uint8_t* uniqueArr,
-                                         uint32_t maxUnique = kLightEnvMaxUnique) noexcept {
+                                         uint32_t maxUnique = kLightEnvMaxUnique,
+                                         const LightEnvSeed6Tuple* extraSeeds = nullptr,
+                                         uint32_t extraSeedCount = 0u) noexcept {
     uint32_t uniqueCnt = 0u;
     if (uniqueArr != nullptr && maxUnique > 0u) {
         for (uint32_t w = 0u; w < 8u && uniqueCnt < maxUnique; ++w) {
@@ -504,6 +559,58 @@ inline uint32_t CompactLightEnvTablePure(uint8_t* const workerTbls[8],
                                 src, kLightEnvEntryStride);
                     ++uniqueCnt;
                 }
+            }
+        }
+
+        // Seed missing valid live MDI 6-tuples into remaining slots (0x2218d60 reads only +0x08..+0x2f
+        // and falls back safely inside 0xe2e460 if any key is absent from current EnvProbeMap).
+        if (extraSeeds != nullptr && extraSeedCount > 0u && uniqueCnt < maxUnique) {
+            uint8_t seedEntry[kLightEnvEntryStride];
+            for (uint32_t s = 0u; s < extraSeedCount && uniqueCnt < maxUnique; ++s) {
+                const auto& seed = extraSeeds[s];
+                if (!IsValidLightEnvSeed(seed)) {
+                    continue;
+                }
+                std::memset(seedEntry, 0, sizeof(seedEntry));
+                std::memcpy(seedEntry + 0x08u, &seed.k0, 8u);
+                std::memcpy(seedEntry + 0x10u, &seed.k1, 8u);
+                std::memcpy(seedEntry + 0x18u, &seed.k2, 8u);
+                std::memcpy(seedEntry + 0x20u, &seed.k3, 8u);
+                std::memcpy(seedEntry + 0x28u, &seed.f0, 4u);
+                std::memcpy(seedEntry + 0x2cu, &seed.f1, 4u);
+                bool exists = false;
+                for (uint32_t u = 0u; u < uniqueCnt; ++u) {
+                    if (LightEnvEntryKeysEqual(
+                            uniqueArr + static_cast<size_t>(u) * kLightEnvEntryStride, seedEntry)) {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) {
+                    std::memcpy(uniqueArr + static_cast<size_t>(uniqueCnt) * kLightEnvEntryStride,
+                                seedEntry, kLightEnvEntryStride);
+                    ++uniqueCnt;
+                }
+            }
+        }
+
+        // Canonical insertion sort (`uniqueCnt <= 224`, 0 heap allocs, 0 CRT calls): ensures
+        // `uniqueArr[0..uniqueCnt)` indices are 100% invariant to worker thread ordering.
+        uint8_t tmp[kLightEnvEntryStride];
+        for (uint32_t i = 1u; i < uniqueCnt; ++i) {
+            std::memcpy(tmp, uniqueArr + static_cast<size_t>(i) * kLightEnvEntryStride,
+                        kLightEnvEntryStride);
+            uint32_t j = i;
+            while (j > 0u && LightEnvEntryKeysLess(
+                                 tmp, uniqueArr + static_cast<size_t>(j - 1u) * kLightEnvEntryStride)) {
+                std::memcpy(uniqueArr + static_cast<size_t>(j) * kLightEnvEntryStride,
+                            uniqueArr + static_cast<size_t>(j - 1u) * kLightEnvEntryStride,
+                            kLightEnvEntryStride);
+                --j;
+            }
+            if (j != i) {
+                std::memcpy(uniqueArr + static_cast<size_t>(j) * kLightEnvEntryStride, tmp,
+                            kLightEnvEntryStride);
             }
         }
     }
@@ -902,10 +1009,11 @@ inline uint32_t RtSkipPackState(uint32_t total, uint32_t ready, uint32_t poisone
     return (total & 0x7FFFu) | ((ready & 0x7FFFu) << 15u) | ((poisoned & 1u) << 30u);
 }
 
-inline void RtSkipTableOnRegister(GxRtMixedSkipEntry* table, uintptr_t key, uint64_t maskLo,
-                                  uint64_t maskHi, uint32_t curFrame) noexcept {
+inline bool RtSkipTableOnRegister(GxRtMixedSkipEntry* table, uintptr_t key, uint64_t maskLo,
+                                  uint64_t maskHi, uint32_t curFrame,
+                                  bool forbidMismatchPoison = false) noexcept {
     if (key <= 1u || (maskLo | maskHi) == 0ULL) {
-        return;
+        return false;
     }
     constexpr uint32_t mask = kRtMixedSkipSlots - 1u;
     const uint32_t base = static_cast<uint32_t>(RtSkipHashPtr(key)) & mask;
@@ -928,21 +1036,28 @@ inline void RtSkipTableOnRegister(GxRtMixedSkipEntry* table, uintptr_t key, uint
                 __atomic_store_n(&e.skipMaskHi, maskHi, __ATOMIC_RELAXED);
                 __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
                 __atomic_store_n(&e.state, RtSkipPackState(1u, 0u, 0u), __ATOMIC_RELEASE);
-                return;
+                return true;
             }
             if ((e.skipMaskLo | e.skipMaskHi) == 0ULL) {
                 // Slot was created first by an unready placeholder owner; adopt real mask cleanly.
                 __atomic_store_n(&e.skipMaskLo, maskLo, __ATOMIC_RELAXED);
                 __atomic_store_n(&e.skipMaskHi, maskHi, __ATOMIC_RELAXED);
             } else if (e.skipMaskLo != maskLo || e.skipMaskHi != maskHi) {
+                if (forbidMismatchPoison) {
+                    // Caller (`gbufPureStep32`) already skips on CPU 1: refuse to poison an
+                    // existing Mixed sibling sharing `modelRes` with a distinct `dispMask`.
+                    return false;
+                }
                 poisoned = 1u;
+            } else if (forbidMismatchPoison && poisoned != 0u) {
+                return false;
             }
             if (total < 0x7FFEu) {
                 ++total;
             }
             __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
             __atomic_store_n(&e.state, RtSkipPackState(total, ready, poisoned), __ATOMIC_RELEASE);
-            return;
+            return true;
         }
         if (e.modelResPtr == 0u || e.modelResPtr == 1u) {
             if (emptySlot < 0) {
@@ -957,7 +1072,7 @@ inline void RtSkipTableOnRegister(GxRtMixedSkipEntry* table, uintptr_t key, uint
     }
     const int ins = (emptySlot >= 0) ? emptySlot : freeSlot;
     if (ins < 0) {
-        return;
+        return false;
     }
     auto& e = table[ins];
     __atomic_store_n(&e.state, 0u, __ATOMIC_RELEASE);
@@ -967,6 +1082,7 @@ inline void RtSkipTableOnRegister(GxRtMixedSkipEntry* table, uintptr_t key, uint
     __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
     __atomic_store_n(&e.state, RtSkipPackState(1u, 0u, 0u), __ATOMIC_RELEASE);
     __atomic_store_n(&e.modelResPtr, key, __ATOMIC_RELEASE);
+    return true;
 }
 
 // Registers a placeholder/unready owner for `key` (`total += 1`, `ready` unchanged) so Render Thread
@@ -1151,7 +1267,7 @@ inline bool LookupRtSkipTableAtFrame(const GxRtMixedSkipEntry* table,
             const uint32_t ready = (st >> 15u) & 0x7FFFu;
             const uint32_t poisoned = (st >> 30u) & 1u;
             const uint32_t lastF = __atomic_load_n(&e.lastReadyFrame, __ATOMIC_RELAXED);
-            const bool fresh = (static_cast<uint32_t>(curFrame - lastF) <= 8u) ||
+            const bool fresh = (static_cast<uint32_t>(curFrame - lastF) <= 32u) ||
                                (static_cast<uint32_t>(lastF - curFrame) <= 2u);
             if (poisoned == 0u && total > 0u && ready == total && fresh) {
                 const uint64_t lo = __atomic_load_n(&e.skipMaskLo, __ATOMIC_RELAXED);
@@ -1364,7 +1480,9 @@ static inline void ClassifyFlverSpxGbufBucket(const char16_t* spx, size_t slen,
 static constexpr uint64_t kModelTexVaHashSeed = 0xcbf29ce484222325ULL;
 
 static inline uint64_t MixGbufTexVaHashStep(uint64_t h, uint32_t subIdx, uint64_t diff0Va,
-                                            uint64_t norm0Va, uint64_t diff1Va = 0ULL) noexcept {
+                                            uint64_t norm0Va, uint64_t diff1Va = 0ULL,
+                                            uint64_t spec0Va = 0ULL, uint64_t shin0Va = 0ULL,
+                                            uint64_t maskVa = 0ULL) noexcept {
     auto mix = [](uint64_t v) noexcept -> uint64_t {
         v ^= v >> 30u;
         v *= 0xbf58476d1ce4e5b9ULL;
@@ -1377,6 +1495,11 @@ static inline uint64_t MixGbufTexVaHashStep(uint64_t h, uint32_t subIdx, uint64_
     h = (h * 0x100000001b3ULL) ^ mix(diff0Va);
     h = (h * 0x100000001b3ULL) ^ mix(norm0Va);
     h = (h * 0x100000001b3ULL) ^ mix(diff1Va);
+    if (spec0Va != 0ULL || shin0Va != 0ULL || maskVa != 0ULL) {
+        h = (h * 0x100000001b3ULL) ^ mix(spec0Va);
+        h = (h * 0x100000001b3ULL) ^ mix(shin0Va);
+        h = (h * 0x100000001b3ULL) ^ mix(maskVa);
+    }
     return (h != 0ULL) ? h : 1ULL;
 }
 

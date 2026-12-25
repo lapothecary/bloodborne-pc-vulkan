@@ -576,6 +576,18 @@ void BindlessRegistry::RepatchMaterialsForTexKeyLocked(const BindlessTexLookupKe
         if (has_tsharp && pending_materialize_.Enqueue(key)) {
             has_pending_materialize_.store(true, std::memory_order_release);
         }
+        if (!has_tsharp && any_became_pending) {
+            bool any_mat_marked = false;
+            for (const auto& sub : it->second) {
+                if (material_table_.IsLive(sub.mat_id)) {
+                    retired_mat_ids_.insert(sub.mat_id);
+                    any_mat_marked = true;
+                }
+            }
+            if (any_mat_marked) {
+                has_retired_mat_ids_.store(true, std::memory_order_release);
+            }
+        }
         RecordPendingDiagLocked(
             key, kInvalidBindlessSlot,
             has_tsharp ? PendingDiagReason::EvictedRequeued : PendingDiagReason::NoCachedTSharp,
@@ -680,10 +692,20 @@ void BindlessRegistry::NoteGuestTextureRangeRetired(VAddr addr, u64 size) noexce
         }
     }
     u64 hits = 0u;
-    for (const auto& [k, _] : tex_key_to_mat_subs_) {
+    bool any_mat_retired = false;
+    for (const auto& [k, subs] : tex_key_to_mat_subs_) {
         if (k.guest_addr >= addr && k.guest_addr < end) {
             ++hits;
+            for (const auto& sub : subs) {
+                if (material_table_.IsLive(sub.mat_id)) {
+                    retired_mat_ids_.insert(sub.mat_id);
+                    any_mat_retired = true;
+                }
+            }
         }
+    }
+    if (any_mat_retired) {
+        has_retired_mat_ids_.store(true, std::memory_order_release);
     }
     for (const auto& [k, _] : external_tex_sub_refs_) {
         if (k.guest_addr >= addr && k.guest_addr < end) {
@@ -691,6 +713,24 @@ void BindlessRegistry::NoteGuestTextureRangeRetired(VAddr addr, u64 size) noexce
         }
     }
     stat_retired_range_sub_hits_ += hits;
+}
+
+void BindlessRegistry::DrainRetiredMatIds(std::vector<u32>& out_mat_ids) noexcept {
+    out_mat_ids.clear();
+    if (!has_retired_mat_ids_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::scoped_lock lk{mutex_};
+    if (retired_mat_ids_.empty()) {
+        has_retired_mat_ids_.store(false, std::memory_order_release);
+        return;
+    }
+    out_mat_ids.reserve(retired_mat_ids_.size());
+    for (u32 mid : retired_mat_ids_) {
+        out_mat_ids.push_back(mid);
+    }
+    retired_mat_ids_.clear();
+    has_retired_mat_ids_.store(false, std::memory_order_release);
 }
 
 u32 BindlessRegistry::RegisterSamplerGlobal(u64 sampler_key, vk::Sampler sampler) noexcept {

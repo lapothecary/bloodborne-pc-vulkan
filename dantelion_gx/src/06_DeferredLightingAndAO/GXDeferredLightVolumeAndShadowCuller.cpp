@@ -105,6 +105,7 @@ __attribute__((visibility("hidden"))) constinit uint32_t g_csm_sub2295500_active
 //   bits 62..63: state2 (0=STATIONARY, 1=SETTLING[3f], 2=MOVING[60f], 3=PROMOTING[1f])
 __attribute__((visibility("hidden"))) constinit uint64_t g_csm_rigid_tracker[4096] = {};
 __attribute__((visibility("hidden"))) constinit uint64_t g_csm_shadow_vtbl[16][gx_csm::kImmediateVisitorVtblSlots] = {};
+__attribute__((visibility("hidden"))) constinit uint64_t g_gbuf_main_immediate_vtbl[gx_csm::kImmediateVisitorVtblSlots] = {};
 __attribute__((visibility("hidden"))) constinit uint32_t g_csm_shadow_vtbl_state = 0u;
 __attribute__((visibility("hidden"))) constinit uint64_t g_csm_last_vis_mask[4] = {};
 
@@ -241,6 +242,8 @@ struct GxMdiSyncResult {
 
 __attribute__((visibility("hidden"))) static uint32_t g_mdi_table_lock = 0u;
 __attribute__((visibility("hidden"))) static GxMdiEntityRecord g_mdi_table[kMdiTableSlots];
+// Reverse O(1) lookup (`eslot -> g_mdi_table index + 1`, `0` = unmapped) maintained under `g_mdi_table_lock`.
+__attribute__((visibility("hidden"))) static uint16_t g_mdi_eslot_to_table_idx[kMdiTableSlots] = {};
 __attribute__((visibility("hidden"))) static uint64_t g_mdi_map_cluster_a_seen = 0ULL;
 // Double-buffered per-frame OR-union of live map-area drawGroup masks (`*(ent+0x70)+0x08..0x27`).
 // Populated strictly from live DispEntity instances visited this frame (zero cached pointers -> 0 UAF).
@@ -498,9 +501,11 @@ static inline void rtMixedSkipOnRetireLocked(uintptr_t key, bool wasReadyPublish
 static inline void rtMixedSkipPoisonIfPresentLocked(uintptr_t key) noexcept {
     gx_csm::RtSkipTablePoisonIfPresent(gx_csm::g_rt_mixed_skip_table, key);
 }
-static inline void rtGbufSkipOnRegisterLocked(uintptr_t key, uint64_t maskLo, uint64_t maskHi,
-                                              uint32_t curFrame) noexcept {
-    gx_csm::RtSkipTableOnRegister(gx_csm::g_rt_gbuf_skip_table, key, maskLo, maskHi, curFrame);
+static inline bool rtGbufSkipOnRegisterLocked(uintptr_t key, uint64_t maskLo, uint64_t maskHi,
+                                              uint32_t curFrame,
+                                              bool forbidMismatchPoison = false) noexcept {
+    return gx_csm::RtSkipTableOnRegister(gx_csm::g_rt_gbuf_skip_table, key, maskLo, maskHi,
+                                         curFrame, forbidMismatchPoison);
 }
 static inline void rtGbufSkipOnRegisterUnreadyLocked(uintptr_t key, uint32_t curFrame) noexcept {
     gx_csm::RtSkipTableOnRegisterUnready(gx_csm::g_rt_gbuf_skip_table, key, curFrame);
@@ -601,6 +606,9 @@ static void deactivateMdiTrackedEntity(const void* pNode) noexcept {
                 __atomic_fetch_sub(&gx_csm::g_gbuf_placeholder_ents_active, 1ULL, __ATOMIC_RELAXED);
             }
             if (rec.entitySlot != 0xFFFFFFFFu && rec.entityGen != 0u) {
+                if (rec.entitySlot < kMdiTableSlots) {
+                    g_mdi_eslot_to_table_idx[rec.entitySlot] = 0u;
+                }
                 clearEntityLeTuple(rec.entitySlot);
                 gx_direct_vk::StaticMeshReleaseSlot(rec.entitySlot, rec.entityGen);
             }
@@ -611,6 +619,86 @@ static void deactivateMdiTrackedEntity(const void* pNode) noexcept {
         }
     }
     unlockMdiTable();
+}
+
+// Reactive texture-retire bridge (`BindlessRegistry::NoteGuestTextureRangeRetired` ->
+// `StaticMeshRegistry` -> CPU 1): immediately retires & tombstones live MDI entities whose
+// Bindless material textures were freed so they seamlessly drop to Legacy until fresh TPF VAs
+// stream in and never stay stuck on 1x1 plastic fallbacks.
+static void retireMdiEntitiesByEslots(const uint32_t* eslots, uint32_t count) noexcept {
+    if (!eslots || count == 0u) {
+        return;
+    }
+    uint32_t relSlots[128];
+    uint32_t relGens[128];
+    uint32_t relCount = 0u;
+    uint64_t phSub = 0ULL;
+    uint64_t resyncAdd = 0ULL;
+
+    lockMdiTable();
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t eslot = eslots[i];
+        if (eslot >= kMdiTableSlots) {
+            continue;
+        }
+        const uint16_t packedIdx = g_mdi_eslot_to_table_idx[eslot];
+        if (packedIdx == 0u) {
+            continue;
+        }
+        const uint32_t tidx = static_cast<uint32_t>(packedIdx - 1u);
+        g_mdi_eslot_to_table_idx[eslot] = 0u;
+        if (tidx >= kMdiTableSlots) {
+            continue;
+        }
+        auto& rec = g_mdi_table[tidx];
+        if (rec.nodePtr <= 1u || rec.entitySlot != eslot) {
+            continue;
+        }
+        if (rec.isObj == 0u && rec.entityClass == 2u) {
+            rtMixedSkipOnRetireLocked(rec.modelResPtr, rec.rtReadyPublished != 0u);
+        }
+        if (rec.inRtGbufTable != 0u) {
+            rtGbufSkipOnRetireLocked(rec.modelResPtr, rec.rtGbufReadyPublished != 0u);
+        }
+        if (rec.hasPlaceholderTex != 0u) {
+            ++phSub;
+        }
+        ++resyncAdd;
+        if (rec.entityGen != 0u && relCount < 128u) {
+            relSlots[relCount] = eslot;
+            relGens[relCount] = rec.entityGen;
+            ++relCount;
+        }
+        rec = {};
+        rec.nodePtr = 1u;
+        rec.entitySlot = 0xFFFFFFFFu;
+    }
+    unlockMdiTable();
+
+    if (phSub != 0ULL) {
+        __atomic_fetch_sub(&gx_csm::g_gbuf_placeholder_ents_active, phSub, __ATOMIC_RELAXED);
+    }
+    if (resyncAdd != 0ULL) {
+        __atomic_fetch_add(&gx_csm::g_gbuf_placeholder_resynced, resyncAdd, __ATOMIC_RELAXED);
+    }
+    for (uint32_t i = 0u; i < relCount; ++i) {
+        clearEntityLeTuple(relSlots[i]);
+        gx_direct_vk::StaticMeshReleaseSlot(relSlots[i], relGens[i]);
+    }
+}
+
+static void drainRetiredTexEntitiesOnce() noexcept {
+    uint32_t batch[128];
+    for (uint32_t iter = 0u; iter < 128u; ++iter) {
+        const uint32_t n = gx_direct_vk::StaticMeshDrainRetiredTexEntities(batch, 128u);
+        if (n == 0u) {
+            break;
+        }
+        retireMdiEntitiesByEslots(batch, n);
+        if (n < 128u) {
+            break;
+        }
+    }
 }
 
 template <size_t N>
@@ -1124,7 +1212,10 @@ static inline uint64_t computeModelGbufTexVaHash(uintptr_t modelResAddr,
             }
             uint64_t diff0Va = 0ULL;
             uint64_t norm0Va = 0ULL;
+            uint64_t spec0Va = 0ULL;
+            uint64_t shin0Va = 0ULL;
             uint64_t diff1Va = 0ULL;
+            uint64_t maskVa  = 0ULL;
             for (size_t i = 0u; i < count; ++i) {
                 const uint8_t* entry = base + i * gx_csm::kMatTexEntryStride;
                 const int32_t psSlot =
@@ -1134,7 +1225,8 @@ static inline uint64_t computeModelGbufTexVaHash(uintptr_t modelResAddr,
                 const auto* semName = *reinterpret_cast<const char16_t* const*>(
                     entry + gx_csm::kMatTexEntrySemNameOffset);
                 const int dstIdx = mapTextureSemanticToMatSlot(semName, texType, psSlot);
-                if (dstIdx != 0 && dstIdx != 1 && dstIdx != 4) {
+                if (dstIdx != 0 && dstIdx != 1 && dstIdx != 2 && dstIdx != 3 && dstIdx != 4 &&
+                    dstIdx != 8) {
                     continue;
                 }
                 const uint8_t* texWrap = nullptr;
@@ -1187,12 +1279,20 @@ static inline uint64_t computeModelGbufTexVaHash(uintptr_t modelResAddr,
                     diff0Va = guestVa;
                 } else if (dstIdx == 1) {
                     norm0Va = guestVa;
-                } else {
+                } else if (dstIdx == 2) {
+                    spec0Va = guestVa;
+                } else if (dstIdx == 3) {
+                    shin0Va = guestVa;
+                } else if (dstIdx == 4) {
                     diff1Va = guestVa;
+                } else if (dstIdx == 8) {
+                    maskVa = guestVa;
                 }
             }
-            if (diff0Va != 0ULL || norm0Va != 0ULL || diff1Va != 0ULL) {
-                hash = gx_csm::MixGbufTexVaHashStep(hash, subIdx, diff0Va, norm0Va, diff1Va);
+            if (diff0Va != 0ULL || norm0Va != 0ULL || spec0Va != 0ULL || shin0Va != 0ULL ||
+                diff1Va != 0ULL || maskVa != 0ULL) {
+                hash = gx_csm::MixGbufTexVaHashStep(hash, subIdx, diff0Va, norm0Va, diff1Va,
+                                                    spec0Va, shin0Va, maskVa);
                 anyHashed = true;
             }
         }
@@ -2582,7 +2682,8 @@ static bool extractSubmeshesFromModelRes(
 }
 
 static inline bool insertMdiTableRecordLocked(uintptr_t key, uint32_t hidx,
-                                              const GxMdiEntityRecord& rec) noexcept {
+                                              const GxMdiEntityRecord& rec,
+                                              int* outInsSlot = nullptr) noexcept {
     constexpr uint32_t mask = kMdiTableSlots - 1u;
     int dupSlot = -1;
     int insSlot = -1;
@@ -2603,6 +2704,12 @@ static inline bool insertMdiTableRecordLocked(uintptr_t key, uint32_t hidx,
         return false;
     }
     g_mdi_table[insSlot] = rec;
+    if (rec.entitySlot < kMdiTableSlots) {
+        g_mdi_eslot_to_table_idx[rec.entitySlot] = static_cast<uint16_t>(insSlot + 1u);
+    }
+    if (outInsSlot) {
+        *outInsSlot = insSlot;
+    }
     return true;
 }
 
@@ -2686,6 +2793,9 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
                     __atomic_fetch_sub(&gx_csm::g_gbuf_placeholder_ents_active, 1ULL,
                                        __ATOMIC_RELAXED);
                 }
+                if (oldSlot < kMdiTableSlots) {
+                    g_mdi_eslot_to_table_idx[oldSlot] = 0u;
+                }
                 rec = {};
                 rec.nodePtr = 1u;
                 rec.entitySlot = 0xFFFFFFFFu;
@@ -2732,7 +2842,7 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
             needTexReprobe = true;
             reprobeSubIdx = rec.placeholderSubIdx;
             reprobePhVa = rec.placeholderTexVa;
-        } else if (hasPhTex == 0u && isMainScene && visible && mres != 0u &&
+        } else if (hasPhTex == 0u && visible && mres != 0u &&
                    savedTexVaHash != 0ULL && (savedGbufLo | savedGbufHi) != 0ULL &&
                    (((eslot ^ curFrame) & 63u) == 0u) &&
                    static_cast<uint32_t>(curFrame - rec.lastTexReprobeFrame) >= 64u) {
@@ -2783,6 +2893,9 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
                 __atomic_fetch_sub(&gx_csm::g_gbuf_placeholder_ents_active, 1ULL, __ATOMIC_RELAXED);
             }
             if (eslot != 0xFFFFFFFFu) {
+                if (eslot < kMdiTableSlots) {
+                    g_mdi_eslot_to_table_idx[eslot] = 0u;
+                }
                 clearEntityLeTuple(eslot);
             }
             rec = {};
@@ -2799,14 +2912,16 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
         unlockMdiTable();
 
         // Periodically (~every 15 frames for placeholders, or amortized 1/64 visible entities/frame
-        // >= 64 frames for hi-res TPF streaming swaps) verify whether live SRV GPU VAs changed
-        // in-place inside `ovr`/`slotObj`; if so, immediately retire & tombstone so the next visit
-        // re-registers with fresh `1024x1024` textures.
-        bool wantResync = false;
-        if (needTexReprobe) {
+        // >= 64 frames for hi-res TPF streaming swaps) OR immediately upon GPU Bindless texture
+        // retirement signal (`StaticMeshConsumeRetiredTexEntity`), verify/retire & tombstone so
+        // the entity drops back to Legacy and re-registers with fresh TPF VAs.
+        const bool texRetiredHit =
+            (eslot < kMdiTableSlots && gx_direct_vk::StaticMeshConsumeRetiredTexEntity(eslot));
+        bool wantResync = texRetiredHit;
+        if (!wantResync && needTexReprobe) {
             wantResync = probeModelSubmeshTexturesReady(mres, reprobeSubIdx, reprobePhVa,
                                                         reinterpret_cast<void*>(liveOvr01));
-        } else if (needTexSwapProbe) {
+        } else if (!wantResync && needTexSwapProbe) {
             const uint64_t liveHash = computeModelGbufTexVaHash(
                 mres, savedGbufLo, savedGbufHi, reinterpret_cast<void*>(liveOvr01));
             wantResync = (liveHash != 0ULL && liveHash != savedTexVaHash);
@@ -2817,14 +2932,18 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
             lockMdiTable();
             auto& live = tbl[matchSlot];
             if (live.nodePtr == key && live.entitySlot == eslot && live.entityGen == egen &&
-                (needTexReprobe ? (live.hasPlaceholderTex != 0u)
-                                : (live.regTexVaHash == savedTexVaHash))) {
+                (texRetiredHit ||
+                 (needTexReprobe ? (live.hasPlaceholderTex != 0u)
+                                 : (live.regTexVaHash == savedTexVaHash)))) {
                 wasPlaceholder = (live.hasPlaceholderTex != 0u);
                 if (live.isObj == 0u && live.entityClass == 2u) {
                     rtMixedSkipOnRetireLocked(live.modelResPtr, live.rtReadyPublished != 0u);
                 }
                 if (live.inRtGbufTable != 0u) {
                     rtGbufSkipOnRetireLocked(live.modelResPtr, live.rtGbufReadyPublished != 0u);
+                }
+                if (eslot < kMdiTableSlots) {
+                    g_mdi_eslot_to_table_idx[eslot] = 0u;
                 }
                 live = {};
                 live.nodePtr = 1u;
@@ -2848,9 +2967,17 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
         if (stateChanged) {
             gx_direct_vk::StaticMeshNoteLiveState(eslot, egen, visible, curLod);
         }
-        if (isMainScene && visible && eslot < kMdiTableSlots &&
+        if (visible && eslot < kMdiTableSlots &&
             recIsObj == 0u && hasPhTex == 0u && (savedGbufLo | savedGbufHi) != 0ULL) {
-            noteEntityLightEnvForMainScene(eslot, ent, recNodeKind, &savedLe);
+            if (isMainScene) {
+                noteEntityLightEnvForMainScene(eslot, ent, recNodeKind, &savedLe);
+            } else {
+                uint64_t lk0 = 0ULL, lk1 = 0ULL, lk2 = 0ULL, lk3 = 0ULL;
+                float lf0 = 0.0f, lf1 = 0.0f;
+                if (readEntityLightEnv6Tuple(ent, recNodeKind, lk0, lk1, lk2, lk3, lf0, lf1)) {
+                    storeEntityLeTuple(eslot, lk0, lk1, lk2, lk3, lf0, lf1);
+                }
+            }
         }
         const uint8_t gbufSkipAll =
             (gbufMode == 1u && gbufReadyGraced && visible && gbufPure != 0u && hasPhTex == 0u)
@@ -3306,7 +3433,9 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
     liveRec.visibleModelMask = regVisModelMask;
     liveRec.gbufBucketMask = gbufBucketMask;
     lockMdiTable();
-    const bool stored = insertMdiTableRecordLocked(key, hidx, liveRec);
+    int insSlot = -1;
+    const bool stored = insertMdiTableRecordLocked(key, hidx, liveRec, &insSlot);
+    bool registeredInRt = false;
     if (stored) {
         if (entityHasPlaceholderTex) {
             __atomic_fetch_add(&gx_csm::g_gbuf_placeholder_ents_active, 1ULL, __ATOMIC_RELAXED);
@@ -3324,7 +3453,12 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
                 rtMixedSkipPoisonIfPresentLocked(modelResAddr);
             }
             if (registerInRtGbufTable) {
-                rtGbufSkipOnRegisterLocked(modelResAddr, gbufMaskLo, gbufMaskHi, curFrame);
+                registeredInRt = rtGbufSkipOnRegisterLocked(
+                    modelResAddr, gbufMaskLo, gbufMaskHi, curFrame,
+                    /*forbidMismatchPoison=*/gbufPureStep32);
+                if (!registeredInRt && insSlot >= 0) {
+                    g_mdi_table[insSlot].inRtGbufTable = 0u;
+                }
             } else if (registerUnreadyPlaceholderInRtGbuf) {
                 // Placeholder entity cleared `pso_bucket_id=0` so MDI does not draw it: register as
                 // an unready owner (`total += 1`, `ready` unchanged) so RT NEVER skips `modelResAddr`
@@ -3340,6 +3474,9 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
     if (!stored) {
         gx_direct_vk::StaticMeshReleaseSlot(eslot, egen);
         return {};
+    }
+    if (registerInRtGbufTable && !registeredInRt) {
+        hdr.entity_gbuf_flags &= static_cast<uint8_t>(~gx_csm::kEntityGbufFlagInRtGbufTable);
     }
     gx_direct_vk::StaticMeshRegister(&hdr, subs, totalSubsOut);
     const bool isGbufMdiEntity =
@@ -3754,6 +3891,63 @@ static void* GX_SYSV_ABI csmImmediateSubClone(void* pVisitor, void* pArg1, void*
     return pChild;
 }
 
+static bool syncStaticEntityForGbufMainPass(uint8_t* entity, uint32_t curFrame) noexcept;
+
+// Dedicated ImmediateSceneVisitor vtable hook for Main Scene (`passId == 0x3e, viewIdx == 0`):
+// ensures 100% of visible entities traversed via stock BVH/BvhTreeB/listener fallbacks still run
+// through `syncStaticEntityForGbufMainPass` (`src=dir`, `needTexSwapProbe`, `rtGbufSkip` touch,
+// and early CPU 1 skip for `gbufPureStep32 == 1`).
+static void GX_SYSV_ABI gbufMainImmediateVisitNode(void* pVisitor, void* pNode) {
+    auto* visBytes = static_cast<uint8_t*>(pVisitor);
+    const bool frustumActive =
+        (*reinterpret_cast<const uint8_t*>(GX_VMA(gx_csm::kVmaDebugDisableFrustumCull)) == 0u);
+    int32_t visResult = 2;
+    if (frustumActive && *reinterpret_cast<const int32_t*>(visBytes + 0x24) <= 0) {
+        auto* nodeVtbl = *reinterpret_cast<void** const*>(pNode);
+        void* pBounds = reinterpret_cast<void* (GX_SYSV_ABI *)(void*)>(nodeVtbl[0x28 / 8])(pNode);
+        void* pFrustum = *reinterpret_cast<void* const*>(visBytes + 0x18);
+        auto* frVtbl = *reinterpret_cast<void** const*>(pFrustum);
+        visResult = reinterpret_cast<int32_t (GX_SYSV_ABI *)(void*, void*)>(
+            frVtbl[0x10 / 8])(pFrustum, pBounds);
+        if (visResult == 0) {
+            return;
+        }
+    }
+
+    const uint32_t curFrame = __atomic_load_n(&g_csm_static_frame, __ATOMIC_RELAXED);
+    if (syncStaticEntityForGbufMainPass(static_cast<uint8_t*>(pNode), curFrame)) {
+        return;
+    }
+
+    auto* passCtx = *reinterpret_cast<uint8_t**>(visBytes + 0x80);
+    if (frustumActive) {
+        *reinterpret_cast<int32_t*>(passCtx + 0x490) = visResult;
+    }
+    auto* visVtbl = *reinterpret_cast<void** const*>(visBytes);
+    if (reinterpret_cast<uint8_t (GX_SYSV_ABI *)(void*)>(visVtbl[0x30 / 8])(pVisitor) != 0u) {
+        void* pOcc = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(pNode) + 0x68);
+        if (pOcc != nullptr &&
+            reinterpret_cast<uint8_t (GX_SYSV_ABI *)(void*)>(
+                GX_VMA(gx_csm::kVmaFnOcclusionTest))(pOcc) == 0u) {
+            return;
+        }
+    }
+    if (*reinterpret_cast<const uint8_t*>(GX_VMA(gx_csm::kVmaDebugDisableDrawEmit)) != 0u) {
+        return;
+    }
+    auto* nodeVtbl = *reinterpret_cast<void** const*>(pNode);
+    reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(nodeVtbl[0x10 / 8])(pNode, passCtx);
+}
+
+static void* GX_SYSV_ABI gbufMainImmediateSubClone(void* pVisitor, void* pArg1, void* pAlloc) {
+    void* pChild = reinterpret_cast<void* (GX_SYSV_ABI *)(void*, void*, void*)>(
+        GX_VMA(gx_csm::kVmaFnImmediateSubClone))(pVisitor, pArg1, pAlloc);
+    if (pChild != nullptr) {
+        *reinterpret_cast<const void**>(pChild) = &g_gbuf_main_immediate_vtbl[0];
+    }
+    return pChild;
+}
+
 static void initCsmShadowVtablesOnce() noexcept {
     if (__atomic_load_n(&g_csm_shadow_vtbl_state, __ATOMIC_ACQUIRE) == 2u) {
         return;
@@ -3767,6 +3961,12 @@ static void initCsmShadowVtablesOnce() noexcept {
             std::memcpy(g_csm_shadow_vtbl[s], srcVtbl,
                         gx_csm::kImmediateVisitorVtblSlots * sizeof(uint64_t));
         }
+        std::memcpy(g_gbuf_main_immediate_vtbl, srcVtbl,
+                    gx_csm::kImmediateVisitorVtblSlots * sizeof(uint64_t));
+        g_gbuf_main_immediate_vtbl[11] =
+            reinterpret_cast<uintptr_t>(&gbufMainImmediateVisitNode);    // +0x58
+        g_gbuf_main_immediate_vtbl[13] =
+            reinterpret_cast<uintptr_t>(&gbufMainImmediateSubClone);     // +0x68
         auto patch = [&](uint32_t mode, uint32_t c, void (GX_SYSV_ABI *visitFn)(void*, void*),
                          void* (GX_SYSV_ABI *subCloneFn)(void*, void*, void*)) {
             const uint32_t s = csmShadowVtblSlot(mode, c);
@@ -4532,7 +4732,7 @@ struct FastBvhTraverseCtx {
 // and keeps `EntityLiveState` (active + main-camera `resolved_lod`) up to date for `gbuf_cull.comp`.
 // Returns true iff this entity is 100% covered by Step 3.2 `{1L, 2LAlb}` GPU MDI and may skip
 // legacy `EmitToPass` early on CPU 1 (saving `sub_21c3f60` / CB upload / command packing).
-static inline bool syncStaticEntityForGbufMainPass(uint8_t* entity, uint32_t curFrame) noexcept {
+static bool syncStaticEntityForGbufMainPass(uint8_t* entity, uint32_t curFrame) noexcept {
     if (!isSaneGuestPtr(entity)) {
         return false;
     }
@@ -4870,9 +5070,13 @@ static void traverseBvhTreeAFast(FastBvhTraverseCtx& tc, uint8_t* node, bool par
                 } else {
                     const int32_t savedInside = *reinterpret_cast<const int32_t*>(tc.visBytes + 0x24);
                     *reinterpret_cast<int32_t*>(tc.visBytes + 0x24) = nodeInside ? 1 : 0;
+                    const uintptr_t savedVisVtbl = *reinterpret_cast<const uintptr_t*>(tc.visBytes);
+                    initCsmShadowVtablesOnce();
+                    *reinterpret_cast<const void**>(tc.visBytes) = &g_gbuf_main_immediate_vtbl[0];
                     auto* chVtbl = *reinterpret_cast<void** const*>(pChildTree);
                     reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(chVtbl[0x30 / 8])(
                         pChildTree, tc.visBytes);
+                    *reinterpret_cast<uintptr_t*>(tc.visBytes) = savedVisVtbl;
                     *reinterpret_cast<int32_t*>(tc.visBytes + 0x24) = savedInside;
                 }
             }
@@ -4880,8 +5084,16 @@ static void traverseBvhTreeAFast(FastBvhTraverseCtx& tc, uint8_t* node, bool par
         } else {
             const int32_t savedInside = *reinterpret_cast<const int32_t*>(tc.visBytes + 0x24);
             *reinterpret_cast<int32_t*>(tc.visBytes + 0x24) = nodeInside ? 1 : 0;
+            const uintptr_t savedVisVtbl = *reinterpret_cast<const uintptr_t*>(tc.visBytes);
+            if (tc.syncGbufMdi) {
+                initCsmShadowVtablesOnce();
+                *reinterpret_cast<const void**>(tc.visBytes) = &g_gbuf_main_immediate_vtbl[0];
+            }
             auto* chVtbl = *reinterpret_cast<void** const*>(ch);
             reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(chVtbl[0x30 / 8])(ch, tc.visBytes);
+            if (tc.syncGbufMdi) {
+                *reinterpret_cast<uintptr_t*>(tc.visBytes) = savedVisVtbl;
+            }
             *reinterpret_cast<int32_t*>(tc.visBytes + 0x24) = savedInside;
         }
     }
@@ -5056,15 +5268,27 @@ static void executeBvhBatchWithCsmFilter(const DeferredListenerJob* job, void* p
                         if (*reinterpret_cast<const uintptr_t*>(pChildTree) == tc.bvhAVtbl) {
                             traverseBvhTreeAFast(tc, static_cast<uint8_t*>(pChildTree), startInside);
                         } else {
+                            const uintptr_t savedVisVtbl = *reinterpret_cast<const uintptr_t*>(pVisitor);
+                            initCsmShadowVtablesOnce();
+                            *reinterpret_cast<const void**>(pVisitor) = &g_gbuf_main_immediate_vtbl[0];
                             auto* chVtbl = *reinterpret_cast<void** const*>(pChildTree);
                             reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(chVtbl[0x30 / 8])(
                                 pChildTree, pVisitor);
+                            *reinterpret_cast<uintptr_t*>(pVisitor) = savedVisVtbl;
                         }
                     }
                     visitBvhNodeLeavesFast(tc, st, startInside, 0u, 0xFFFFFFFFu);
                 } else {
+                    const uintptr_t savedVisVtbl = *reinterpret_cast<const uintptr_t*>(pVisitor);
+                    if (tc.syncGbufMdi) {
+                        initCsmShadowVtablesOnce();
+                        *reinterpret_cast<const void**>(pVisitor) = &g_gbuf_main_immediate_vtbl[0];
+                    }
                     auto* stVtbl = *reinterpret_cast<void** const*>(st);
                     reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(stVtbl[0x30 / 8])(st, pVisitor);
+                    if (tc.syncGbufMdi) {
+                        *reinterpret_cast<uintptr_t*>(pVisitor) = savedVisVtbl;
+                    }
                 }
             }
         }
@@ -5247,9 +5471,17 @@ static bool executeLocalShadowBvhSync(void* pListener, uint8_t* visBytes) noexce
                 if (*reinterpret_cast<const uintptr_t*>(pChildTree) == bvhAVtbl) {
                     traverseBvhTreeAFast(tc, static_cast<uint8_t*>(pChildTree), startInside);
                 } else {
+                    const uintptr_t savedVisVtbl = *reinterpret_cast<const uintptr_t*>(visBytes);
+                    if (tc.syncGbufMdi) {
+                        initCsmShadowVtablesOnce();
+                        *reinterpret_cast<const void**>(visBytes) = &g_gbuf_main_immediate_vtbl[0];
+                    }
                     auto* chVtbl = *reinterpret_cast<void** const*>(pChildTree);
                     reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(chVtbl[0x30 / 8])(
                         pChildTree, visBytes);
+                    if (tc.syncGbufMdi) {
+                        *reinterpret_cast<uintptr_t*>(visBytes) = savedVisVtbl;
+                    }
                 }
             }
             visitBvhNodeLeavesFast(tc, rb, startInside, 0u, 0xFFFFFFFFu);
@@ -6451,6 +6683,17 @@ static void invokeBvhListenerWithCsmFilter(void* pListener, void* pVisitor,
     const uintptr_t origVtbl = pVisitor ? *reinterpret_cast<const uintptr_t*>(pVisitor) : 0ULL;
     const bool hookImmediate =
         filterBvh && (origVtbl == GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor));
+    bool hookGbufMainImmediate = false;
+    if (!filterBvh && !hookImmediate && gx_direct_vk::GpuGbufMdiMode() != 0u &&
+        pVisitor != nullptr && origVtbl == GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor)) {
+        const uint8_t* visPassCtx =
+            *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(pVisitor) + 0x80);
+        if (isSaneGuestPtr(visPassCtx) &&
+            *reinterpret_cast<const uint32_t*>(visPassCtx + 0x114) == 0x3eu &&
+            *reinterpret_cast<const uint32_t*>(visPassCtx + 0x110) == 0u) {
+            hookGbufMainImmediate = true;
+        }
+    }
     const uint32_t workerSlot = gx_worker_pool_current_slot();
     const bool nestedParPossible =
         (*reinterpret_cast<const uint8_t*>(GX_VMA(0x513ad1bULL)) == 0u);
@@ -6469,12 +6712,17 @@ static void invokeBvhListenerWithCsmFilter(void* pListener, void* pVisitor,
         }
         const uint32_t slot = csmShadowVtblSlot(csmFilterMode, csmCascadeIdx);
         *reinterpret_cast<const void**>(pVisitor) = &g_csm_shadow_vtbl[slot][0];
+    } else if (hookGbufMainImmediate) {
+        initCsmShadowVtablesOnce();
+        *reinterpret_cast<const void**>(pVisitor) = &g_gbuf_main_immediate_vtbl[0];
     }
 
     void* lisVtbl = *reinterpret_cast<void**>(pListener);
     (*reinterpret_cast<void (GX_SYSV_ABI **)(void*, void*)>(static_cast<uint8_t*>(lisVtbl) + 0x10))(pListener, pVisitor);
 
-    if (hookImmediate) {
+    if (hookGbufMainImmediate) {
+        *reinterpret_cast<uintptr_t*>(pVisitor) = origVtbl;
+    } else if (hookImmediate) {
         *reinterpret_cast<uintptr_t*>(pVisitor) = origVtbl;
         if (csmFilterMode == gx_csm::kCsmFilterStaticOnly ||
             csmFilterMode == gx_csm::kCsmFilterDynamicOnly) {
@@ -7265,8 +7513,43 @@ extern "C" void sub_2219540(void* pSelf) {
     if (!isSaneGuestPtr(uniqueArr)) {
         uniqueArr = nullptr;
     }
+    // Single-threaded post-worker-join compaction (`0x22b0cdb`): collect deduplicated valid live
+    // G-Buffer MDI 6-tuples into static BSS scratch (0 stack / 0 PT_TLS) so missing lighting zones
+    // for occluded/unvisited static MDI buildings are seeded into free slots of `uniqueArr[<=224]`
+    // and canonically sorted before Loop 2 -> `miss -> 0` and zero worker-order flicker.
+    static gx_csm::LightEnvSeed6Tuple s_mdi_seeds[gx_csm::kLightEnvMaxUnique];
+    uint32_t seedCount = 0u;
+    if (uniqueArr != nullptr && gx_direct_vk::GpuGbufMdiMode() != 0u) {
+        uint32_t hw = __atomic_load_n(&g_mdi_entity_light_env_hw, __ATOMIC_ACQUIRE);
+        if (hw > kMdiTableSlots) {
+            hw = kMdiTableSlots;
+        }
+        for (uint32_t i = 0u; i < hw && seedCount < gx_csm::kLightEnvMaxUnique; ++i) {
+            if (__atomic_load_n(&g_mdi_entity_le_tuple[i].valid, __ATOMIC_ACQUIRE) == 0u) {
+                continue;
+            }
+            const auto& t = g_mdi_entity_le_tuple[i];
+            const gx_csm::LightEnvSeed6Tuple cand{t.k0, t.k1, t.k2, t.k3, t.f0, t.f1};
+            if (!gx_csm::IsValidLightEnvSeed(cand)) {
+                continue;
+            }
+            bool dup = false;
+            for (uint32_t s = 0u; s < seedCount; ++s) {
+                if (s_mdi_seeds[s].k0 == cand.k0 && s_mdi_seeds[s].k1 == cand.k1 &&
+                    s_mdi_seeds[s].k2 == cand.k2 && s_mdi_seeds[s].k3 == cand.k3 &&
+                    s_mdi_seeds[s].f0 == cand.f0 && s_mdi_seeds[s].f1 == cand.f1) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                s_mdi_seeds[seedCount++] = cand;
+            }
+        }
+    }
     const uint32_t uniqueCnt = gx_csm::CompactLightEnvTablePure(
-        workerTbls, workerCounts, uniqueArr, gx_csm::kLightEnvMaxUnique);
+        workerTbls, workerCounts, uniqueArr, gx_csm::kLightEnvMaxUnique,
+        (seedCount > 0u) ? s_mdi_seeds : nullptr, seedCount);
     *reinterpret_cast<uint32_t*>(self + 0x90u) = uniqueCnt;
     *reinterpret_cast<uint32_t*>(GX_VMA(gx_csm::kVmaGlobalLightEnvUniqueCount)) = uniqueCnt;
 }
@@ -7796,6 +8079,7 @@ void sub_2295500(void* pSelf, void* pContext) {
             __atomic_load_n(&gx_csm::g_rt_mixed_cur_frame, __ATOMIC_ACQUIRE);
         if (__atomic_exchange_n(&s_gbuf_mdi_last_main_frame, curMainFrame, __ATOMIC_ACQ_REL) !=
             curMainFrame) {
+            drainRetiredTexEntitiesOnce();
             uint32_t fid = __atomic_add_fetch(&s_gbuf_mdi_frame_seq, 1u, __ATOMIC_RELAXED);
             if (fid == 0u) {
                 fid = __atomic_add_fetch(&s_gbuf_mdi_frame_seq, 1u, __ATOMIC_RELAXED);

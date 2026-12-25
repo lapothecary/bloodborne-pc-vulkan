@@ -92,6 +92,7 @@ struct GlobalRegistryBridge {
     std::atomic<u64> gbuf_placeholder_total{0};
     std::atomic<u64> gbuf_placeholder_resynced{0};
     std::atomic<bool> gbuf_motion_or_proxy_blocked{false};
+    RetiredEntityBitset entity_tex_retired_bits{};
     std::atomic<u64> legacy_gbuf_tex_bind_ovr{0};
     std::atomic<u64> legacy_gbuf_tex_bind_plain{0};
     std::mutex legacy_tex_probe_mutex;
@@ -117,6 +118,7 @@ struct GlobalRegistryBridge {
             entity_live_state[i].store(0u, std::memory_order_relaxed);
             slot_active_gen[i].store(0u, std::memory_order_relaxed);
         }
+        entity_tex_retired_bits.ClearAll();
         initialized.store(true, std::memory_order_release);
     }
 
@@ -579,6 +581,22 @@ bool StaticMeshRegistry::SubmitGbufFrameGlobal(const GbufMdiFrameSubmit& frame) 
     return true;
 }
 
+u32 StaticMeshRegistry::DrainRetiredTexEntitiesGlobal(u32* out_eslots, u32 max_count) noexcept {
+    auto& b = Bridge();
+    if (!b.active_registry_present.load(std::memory_order_acquire)) {
+        return 0u;
+    }
+    return b.entity_tex_retired_bits.Drain(out_eslots, max_count);
+}
+
+bool StaticMeshRegistry::ConsumeRetiredTexEntityGlobal(u32 entity_slot) noexcept {
+    auto& b = Bridge();
+    if (!b.active_registry_present.load(std::memory_order_acquire)) {
+        return false;
+    }
+    return b.entity_tex_retired_bits.TestAndClear(entity_slot);
+}
+
 void StaticMeshRegistry::SetGbufLiveMatIdsGlobal(u32 frame_id, const u8* ids, const u8* srcs,
                                                  u32 count, const u32* stats7) noexcept {
     if (frame_id == 0u) {
@@ -1014,6 +1032,32 @@ void StaticMeshRegistry::TombstoneEntityOnCpu3(u32 entity_slot, u32 expected_gen
 void StaticMeshRegistry::SyncEntityDolSlots(BindlessRegistry* bindless, bool flush_dirty_ssbo) {
     if (!gbuf_resources_initialized_ || !bindless || !bindless->IsAvailable()) {
         return;
+    }
+    if (bindless->HasRetiredMatIds()) {
+        bindless->DrainRetiredMatIds(scratch_retired_mat_ids_);
+        if (!scratch_retired_mat_ids_.empty()) {
+            std::sort(scratch_retired_mat_ids_.begin(), scratch_retired_mat_ids_.end());
+            scratch_retired_mat_ids_.erase(
+                std::unique(scratch_retired_mat_ids_.begin(), scratch_retired_mat_ids_.end()),
+                scratch_retired_mat_ids_.end());
+            auto& b = Bridge();
+            const u32 inst_limit =
+                std::min<u32>(instance_high_water_, static_cast<u32>(instance_meta_.size()));
+            const u32 mesh_limit = static_cast<u32>(cpu_meshes_cold_.size());
+            for (u32 iid = 0u; iid < inst_limit; ++iid) {
+                const auto& im = instance_meta_[iid];
+                if (!im.alive || im.mesh_id >= mesh_limit ||
+                    im.entity_slot >= kMaxStaticMeshEntities) {
+                    continue;
+                }
+                const u32 mid = cpu_meshes_cold_[im.mesh_id].material_id;
+                if (mid != kBindlessDefaultMaterialSlot &&
+                    std::binary_search(scratch_retired_mat_ids_.begin(),
+                                       scratch_retired_mat_ids_.end(), mid)) {
+                    b.entity_tex_retired_bits.Mark(im.entity_slot);
+                }
+            }
+        }
     }
     if (bindless->HasPendingTexSlotEvents()) {
         bindless->DrainTexSlotEvents(scratch_dol_events_);

@@ -623,6 +623,86 @@ static void TestCpuUploadedTexVsGpuRtPredicate() {
     assert(IsBindlessImageGpuRt(false, false, false, false, true, false));
 }
 
+static void TestRetiredEntityBitsetAndReactiveResync() {
+    // End-to-end simulation of Bug B reactive texture-retire bridge:
+    //   1. `BindlessPendingMaterializeQueue::EraseRange` removes T# for retired TPF block
+    //   2. Affected `mat_id` (matA) is collected into `retired_mat_ids` (unrelated matB untouched)
+    //   3. Entities referencing matA are marked in `RetiredEntityBitset`
+    //   4. Fast-path `TestAndClear(465)` and batched `Drain()` extract every marked slot exactly once.
+    BindlessMaterialTable mat_table(64u);
+    BindlessPendingMaterializeQueue q;
+
+    const uint64_t va_retired = 0x112b154000ULL;
+    const uint64_t va_keep    = 0x112b900000ULL;
+    const BindlessTexLookupKey k_retired{va_retired, true};
+    const BindlessTexLookupKey k_keep{va_keep, true};
+    const std::array<uint32_t, 8> dummy_tsharp = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 0u};
+    q.CacheTSharp(k_retired, dummy_tsharp);
+    q.CacheTSharp(k_keep, dummy_tsharp);
+    assert(q.HasCachedTSharp(k_retired) && q.HasCachedTSharp(k_keep));
+
+    BindlessMaterialKey mkey_a{};
+    mkey_a.base_entry = MakeDefaultGpuMaterialEntry();
+    mkey_a.tex_guest_addrs[kMatTexDiffuse0] = va_retired;
+    mkey_a.tex_srgb_mask = 1u;
+    mkey_a.tex_present_mask = 1u;
+    bool newly = false;
+    const uint32_t mat_a = mat_table.Acquire(mkey_a, newly);
+    assert(newly && mat_a != kBindlessDefaultMaterialSlot);
+
+    BindlessMaterialKey mkey_b{};
+    mkey_b.base_entry = MakeDefaultGpuMaterialEntry();
+    mkey_b.tex_guest_addrs[kMatTexDiffuse0] = va_keep;
+    mkey_b.tex_srgb_mask = 1u;
+    mkey_b.tex_present_mask = 1u;
+    const uint32_t mat_b = mat_table.Acquire(mkey_b, newly);
+    assert(newly && mat_b != kBindlessDefaultMaterialSlot && mat_b != mat_a);
+
+    // RetireRange covers va_retired -> erases T# for k_retired only, flags mat_a.
+    assert(q.EraseRange(va_retired - 0x4000ULL, 0x8000ULL) == 1u);
+    assert(!q.HasCachedTSharp(k_retired) && q.HasCachedTSharp(k_keep));
+
+    std::vector<uint32_t> retired_mats;
+    if (!q.HasCachedTSharp(k_retired) && mat_table.IsLive(mat_a)) {
+        retired_mats.push_back(mat_a);
+    }
+    assert(retired_mats.size() == 1u && retired_mats[0] == mat_a);
+
+    // Map retired mat_a -> live entities {0, 63, 64, 465, 16383}; unrelated entity 500 uses mat_b.
+    struct MockInst { uint32_t eslot; uint32_t mat_id; };
+    const std::vector<MockInst> insts = {
+        {0u, mat_a}, {63u, mat_a}, {64u, mat_a}, {465u, mat_a}, {500u, mat_b}, {16383u, mat_a},
+    };
+    RetiredEntityBitset bits{};
+    assert(!bits.HasAny());
+    for (const auto& inst : insts) {
+        if (std::binary_search(retired_mats.begin(), retired_mats.end(), inst.mat_id)) {
+            bits.Mark(inst.eslot);
+        }
+    }
+    // Out-of-range mark/consume must be safe no-ops.
+    bits.Mark(RetiredEntityBitset::kMaxEntities);
+    assert(!bits.TestAndClear(RetiredEntityBitset::kMaxEntities));
+    assert(bits.HasAny());
+
+    // Fast-path single-entity consume (`eslot = 465` plastic tree case).
+    assert(bits.TestAndClear(465u));
+    assert(!bits.TestAndClear(465u));
+    assert(!bits.TestAndClear(500u));
+
+    // Partial Drain (max_count = 2) drains {0, 63} and keeps `HasAny() == true` for {64, 16383}.
+    uint32_t out[16]{};
+    const uint32_t n1 = bits.Drain(out, 2u);
+    assert(n1 == 2u && out[0] == 0u && out[1] == 63u);
+    assert(bits.HasAny());
+
+    // Remaining Drain returns {64, 16383} and clears `HasAny() == false`.
+    const uint32_t n2 = bits.Drain(out, 16u);
+    assert(n2 == 2u && out[0] == 64u && out[1] == 16383u);
+    assert(!bits.HasAny());
+    assert(bits.Drain(out, 16u) == 0u);
+}
+
 int main() {
     TestEnvParser();
     TestMaterialEntryLayoutAndHash();
@@ -637,6 +717,7 @@ int main() {
     TestRetireRangeAndPostRetireCallback();
     TestPromoteSlotFromGpuRt();
     TestCpuUploadedTexVsGpuRtPredicate();
-    std::printf("[bindless-registry-test] All 13 test suites PASSED!\n");
+    TestRetiredEntityBitsetAndReactiveResync();
+    std::printf("[bindless-registry-test] All 14 test suites PASSED!\n");
     return 0;
 }
