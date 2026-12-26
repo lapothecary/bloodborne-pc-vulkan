@@ -32,6 +32,8 @@ void RecordLegacyGbufOvrProbe(u64 ovr_diff0_va, u64 ovr_norm0_va, u64 slot_diff0
                               u64 slot_norm0_va, u32 flags) noexcept;
 bool GpuSkinningEnabledGlobal() noexcept;
 GpuSkinningMode GetGpuSkinningMode() noexcept;
+void EnterScenePassExecuteGlobal() noexcept;
+u64 LeaveScenePassExecuteAndSealIfPendingGlobal() noexcept;
 GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
     const void* entity_id, const u8* model_res, const u8* skin_cache, const void* custom_hook,
     u64 cloth_hook_vtbl, u64 disp_lo, u64 disp_hi, u32 pass_id, u64 ge_image_base,
@@ -1010,6 +1012,11 @@ void PS4_SYSV_ABI GameEngine_ScenePass_Execute(u8* self, void** pp_ctx, std::uin
     void* queue_ctx = reinterpret_cast<GetQueueCtxFn>(vtbl[0x68 / 8])(self);
     reinterpret_cast<BeginEndFn>(vtbl[0x50 / 8])(self, ctx_arg, &params);
 
+    const bool skin_pass_guard = Vulkan::GpuSkinningEnabledGlobal();
+    if (skin_pass_guard) [[unlikely]] {
+        Vulkan::EnterScenePassExecuteGlobal();
+    }
+
     using BoolVoidFn = std::uint8_t(PS4_SYSV_ABI*)();
     if (ResolveFn<BoolVoidFn>(0x227a400ULL)() != 0u) {
         ParTask29487b0Functor functor{};
@@ -1059,6 +1066,13 @@ void PS4_SYSV_ABI GameEngine_ScenePass_Execute(u8* self, void** pp_ctx, std::uin
             ResolveFn<Flush2Fn>(0x21b8710ULL)(gx_dev + 0x278);
         }
         ResolveFn<ScopeFiniFn>(0x2289af0ULL)(local_scope);
+    }
+
+    // All parallel scene pass workers (CSM `sub_229cb70`, Main Scene `sub_2297000`, Local Shadows)
+    // have joined; seal the frame's GPU Skinning snapshot strictly BEFORE `vtbl[0x58/8]` submits
+    // `queue_ctx` to CPU 2 (`sub_ec6f80`).
+    if (skin_pass_guard) [[unlikely]] {
+        (void)Vulkan::LeaveScenePassExecuteAndSealIfPendingGlobal();
     }
 
     vtbl = *reinterpret_cast<void** const*>(self);

@@ -324,6 +324,72 @@ struct GpuSkinningPoolProfile {
     return (mode == GpuSkinningMode::Active) && !force_legacy;
 }
 
+/// Sealed `resolvedMat + 0x18` (`mat_flags`) opaque shadow predicate (`eboot.bin` `0xe57b8d..0xe57be9`):
+/// `0x01` is standard Opaque (`flverMat[0x8c] == 0`), and `0x80` (`'Emi'`, `flverMat[0xa7] != 0`)
+/// is also opaque in shadow passes (`shadow_mat_mask = 0x87 / 0x85`) whenever `flverMat[0x8c] == 0`.
+/// Alpha-cutout (`0x04` or `0x80` with `info8c != 0`) and special/water (`0x02`) stay on legacy.
+[[nodiscard]] constexpr bool IsGpuSkinShadowOpaqueMaterial(u32 mat_flags,
+                                                           u32 flver_alpha_test_flag) noexcept {
+    return (mat_flags == 1u || mat_flags == 0x80u) && (flver_alpha_test_flag == 0u);
+}
+
+/// Handle-only guest index-buffer resolution result (`vkCmdBindIndexBuffer` does NOT need BDA).
+struct GpuSkinResolvedIbHandle {
+    u64 handle{0u};
+    u64 offset{0u};
+};
+
+/// Pure selector for guest index-buffer resolution: prefers DirectBuffers (`TryResolveReadClamped`)
+/// when the clamped span covers `req_bytes`, otherwise falls back to `BufferCache::ObtainBuffer`.
+/// Neither path requires a non-zero `bda_addr` (unlike compute-shader vertex BDA loads).
+[[nodiscard]] constexpr GpuSkinResolvedIbHandle SelectGpuSkinIndexBuffer(
+    u64 direct_handle, u64 direct_offset, u64 direct_clamped_bytes, u64 req_bytes,
+    u64 cache_handle, u64 cache_offset) noexcept {
+    if (req_bytes == 0u) {
+        return {};
+    }
+    if (direct_handle != 0u && direct_clamped_bytes >= req_bytes) {
+        return {direct_handle, direct_offset};
+    }
+    if (cache_handle != 0u) {
+        return {cache_handle, cache_offset};
+    }
+    return {};
+}
+
+/// Per-frame shadow-branch rejection diagnostics (`[VkGpuSkinning][sh_rej]`).
+struct GpuSkinShadowRejStats {
+    u64 unarmed{0u};    ///< Skinned model in shadow pass while pass_id had no armed shadow view
+    u64 notask{0u};     ///< Armed shadow view, but model had 0 admitted skinning tasks
+    u64 layer24{0u};    ///< Model had `model_res[0x250] != 0`
+    u64 matflg{0u};     ///< Shadow submesh had non-opaque `mat_flags` (e.g. 0x04 cutout / 0x02)
+    u64 alpha{0u};      ///< Opaque `mat_flags` (0x01/0x80) with `flverMat[0x8c] != 0` or bad ptr
+    u64 sub_noskin{0u}; ///< Opaque shadow submesh had no admitted skinning task (cloth/ChrMake/rigid)
+    u64 lod_miss{0u};   ///< No FaceSet IB matched `effective_lod`
+    u64 ib_unsup{0u};   ///< Unsupported IB topology/format/cull/wrapper/range
+    u64 not_mixed{0u};  ///< Partially covered model with `allow_mixed_skip == false`
+    u64 rigid_mdl{0u};  ///< Non-skinned (rigid `<Obj>` / `<Map>`) model in armed shadow view
+};
+
+/// Pure audit helper counting unexecuted shadow views that had >= 1 resolved draw.
+struct GpuSkinUnexecShadowAudit {
+    u64 views{0u};
+    u64 draws{0u};
+};
+
+template <typename ViewRange>
+[[nodiscard]] constexpr GpuSkinUnexecShadowAudit AuditGpuSkinUnexecutedViews(
+    const ViewRange& views) noexcept {
+    GpuSkinUnexecShadowAudit out{};
+    for (const auto& rv : views) {
+        if (!rv.executed && !rv.draws.empty()) {
+            ++out.views;
+            out.draws += rv.draws.size();
+        }
+    }
+    return out;
+}
+
 /// Exact FLVER2 LOD resolution matching `GameEngine_InstancedDraw_RecordPass` (`0x2254a10:2294`)
 /// and `sub_21cfb30` (`eboot.bin` `0x21cfc00..0x21cfc36` / `0x21d3c0b`).
 [[nodiscard]] constexpr u32 ResolveFlverEffectiveLod(u32 requested_lod, u32 max_lod,

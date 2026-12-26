@@ -3458,6 +3458,9 @@ void Rasterizer::DirectClusteredLightBind(const BbCp::DirectVk::ClusteredLightBi
 
 void Rasterizer::DirectGpuSkinningDispatch(const BbCp::DirectVk::GpuSkinningDispatchArgs& args) {
     if (gpu_skinning_pass_enabled_ && gpu_skinning_pass) {
+        if (direct_buffers.NeedsProcessEvents(scheduler.IsRendering())) [[unlikely]] {
+            direct_buffers.ProcessEvents(memory);
+        }
         (void)gpu_skinning_pass->ExecuteCompute(args.snap_seq, direct_buffers, buffer_cache);
     }
 }

@@ -142,6 +142,11 @@ std::atomic<u32> g_gpu_skinning_max_tasks{4'096u};
 std::atomic<u32> g_gpu_skinning_max_bones{32'768u};
 // Per-passId armed Skinned Shadow MDI view index (`0` = unarmed, `view_idx + 1` = armed).
 std::array<std::atomic<u32>, 64u> g_armed_shadow_view_by_pass{};
+// Nesting depth inside `GameEngine_ScenePass_Execute` (`0x0ec4ec0`) so frame sealing defers until
+// AFTER `ParFor` (`0x21b6f10`) joins CSM (`sub_229cb70`) and Main Scene (`sub_2297000`).
+std::atomic<u32> g_scene_pass_nesting{0u};
+// Lock-free counter for non-skinned (rigid `<Obj>`/`<Map>`) models entering armed shadow passes.
+std::atomic<u64> g_sh_rej_rigid_mdl{0u};
 
 std::mutex g_skin_telem_mutex;
 GpuSkinningGlobalTelemetry g_skin_telem{};
@@ -277,7 +282,9 @@ struct CollectedModelRecord {
 struct Cpu1StagingState {
     std::mutex mutex;
     u64 pending_seq{1u};
+    bool seal_pending{false};
     std::unordered_map<ModelPairKey, CollectedModelRecord, ModelPairKeyHash> seen_models;
+    std::vector<GpuSkinShadowCpuDraw> scratch_model_draws;
     GpuSkinningCpuSnapshot snap;
 };
 
@@ -582,9 +589,17 @@ GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
         return shadow_res;
     }
 
+    auto note_rigid_if_armed = [&]() noexcept {
+        if (shadow_mat_mask != 0u && pass_id < 64u &&
+            g_armed_shadow_view_by_pass[pass_id].load(std::memory_order_relaxed) != 0u) {
+            g_sh_rej_rigid_mdl.fetch_add(1u, std::memory_order_relaxed);
+        }
+    };
+
     // Lock-free fast-reject #1: models without a skin_cache or with bone_count <= 0 exit in ~10 ns.
     const s32 pre_bone_count = *reinterpret_cast<const s32*>(model_res + kModelResBoneCountOffset);
     if (!IsSaneGuestPtr(skin_cache) || pre_bone_count <= 0) {
+        note_rigid_if_armed();
         if (is_audit) {
             std::scoped_lock alk(g_audit_cov.mutex);
             ++g_audit_cov.rej_no_bones;
@@ -625,7 +640,7 @@ GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
             if (is_audit && pre_bone_count > 1) ++loc_rej_f1;
             continue;
         }
-        if ((*reinterpret_cast<const u16*>(me + kMeshEntryLodMaskOffset) & 0x7u) == 0u) {
+        if ((*reinterpret_cast<const u16*>(me + kMeshEntryLodMaskOffset) & 0xFu) == 0u) {
             if (is_audit && pre_bone_count > 1) ++loc_rej_lod;
             continue;
         }
@@ -697,6 +712,7 @@ GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
         }
     }
     if (!any_skinned) {
+        note_rigid_if_armed();
         if (is_audit && (loc_rej_f1 || loc_rej_lod || loc_rej_nodyn || loc_rej_disp || loc_bw_no_dyn)) {
             std::scoped_lock alk(g_audit_cov.mutex);
             g_audit_cov.rej_flags1 += loc_rej_f1;
@@ -709,8 +725,11 @@ GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
     }
 
     // Check if this shadow pass is actively armed for Skinned Shadow MDI (view-agreement invariant!).
+    // Note: `g_armed_shadow_view_by_pass[pass_id]` is only set when `BeginGpuSkinShadowViewGlobal`
+    // succeeded, so omitting a live `Force Legacy` re-check here keeps an already-armed cascade
+    // atomically consistent even if `Force Legacy` flips mid-frame.
     u32 armed_view_idx = 0xFFFFFFFFu;
-    if (shadow_mat_mask != 0u && pass_id < 64u && IsGpuSkinningShadowMdiActiveGlobal()) {
+    if (shadow_mat_mask != 0u && pass_id < 64u) {
         const u32 enc = g_armed_shadow_view_by_pass[pass_id].load(std::memory_order_acquire);
         if (enc != 0u) {
             armed_view_idx = enc - 1u;
@@ -804,7 +823,7 @@ GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
                 if ((*reinterpret_cast<const u32*>(me + kMeshEntryFlagsOffset) & 1u) == 0u) {
                     continue;
                 }
-                if ((*reinterpret_cast<const u16*>(me + kMeshEntryLodMaskOffset) & 0x7u) == 0u) {
+                if ((*reinterpret_cast<const u16*>(me + kMeshEntryLodMaskOffset) & 0xFu) == 0u) {
                     continue;
                 }
                 const bool me_is_skinned =
@@ -1066,202 +1085,238 @@ GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
         // Phase B (Step 3.2A): Emit opaque Skinned Shadow MDI draws for THIS armed shadow view
         // (`pass_id` in `1..0x34` or `0x3d`) reusing the model's already-collected skinning tasks.
         const CollectedModelRecord rec = it->second;
-        if (armed_view_idx != 0xFFFFFFFFu &&
-            armed_view_idx < g_cpu1_stage.snap.shadow_views.size() && rec.task_count > 0u &&
-            model_res[kModelResLayer24FlagOffset] == 0u) {
-            const u8* ib_table =
-                *reinterpret_cast<const u8* const*>(model_res + kModelResIbTableOffset);
-            if (IsSaneGuestPtr(ib_table)) {
-                const u32 max_lod =
-                    *reinterpret_cast<const u32*>(model_res + kModelResMaxLodOffset);
-                const u32 lod_bitmask =
-                    *reinterpret_cast<const u32*>(model_res + kModelResLodBitmaskOffset);
-                const u32 effective_lod =
-                    ResolveFlverEffectiveLod(requested_lod, max_lod, lod_bitmask);
-
-                std::vector<GpuSkinShadowCpuDraw> pending_model_draws;
-                pending_model_draws.reserve(rec.task_count);
-                u32 total_vis_shadow_subs = 0u;
-                u32 covered_vis_shadow_subs = 0u;
-                u64 cov_lo = 0ULL;
-                u64 cov_hi = 0ULL;
-
-                for (s32 m = 0; m < mesh_count; ++m) {
-                    const u8* me = mesh_table + static_cast<std::size_t>(m) * kMeshEntryStride;
-                    if ((*reinterpret_cast<const u32*>(me + kMeshEntryFlagsOffset) & 1u) == 0u) {
-                        continue;
-                    }
-                    const u16 entry_lod_mask =
-                        *reinterpret_cast<const u16*>(me + kMeshEntryLodMaskOffset);
-                    if (effective_lod >= 16u || ((entry_lod_mask >> effective_lod) & 1u) == 0u) {
-                        continue;
-                    }
-                    if (m < 64) {
-                        if (((vis_lo >> static_cast<u32>(m)) & 1ULL) == 0ULL) {
-                            continue;
-                        }
-                    } else if (m < 128) {
-                        if (((vis_hi >> static_cast<u32>(m - 64)) & 1ULL) == 0ULL) {
-                            continue;
-                        }
-                    }
-                    const u16 mat_idx =
-                        *reinterpret_cast<const u16*>(me + kMeshEntryMatIndexOffset);
-                    if (mat_idx >= mat_table_count) {
-                        continue;
-                    }
-                    const auto* mat = static_cast<const u8*>(mat_table[mat_idx]);
-                    if (!IsSaneGuestPtr(mat)) {
-                        continue;
-                    }
-                    const u64 mlo = *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset);
-                    const u64 mhi =
-                        *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset + 8u);
-                    if (((mlo & disp_lo) | (mhi & disp_hi)) == 0ULL) {
-                        continue;
-                    }
-                    const u32 mat_flags =
-                        *reinterpret_cast<const u32*>(mat + kResolvedMatFlagsOffset);
-                    if ((mat_flags & shadow_mat_mask) == 0u) {
-                        continue; // Non-shadow submesh (e.g. forward/additive 0x08 or decal 0x40)
-                    }
-                    ++total_vis_shadow_subs;
-
-                    // Step 3.2A: strictly Opaque (`matFlags == 1u && info8c == 0u`, `vs 6c62a79f`).
-                    // Alpha-Cutout (`vs 6db4522d`), cloth, ChrMake, rigid, or over-budget submeshes
-                    // stay untouched on legacy shadow rendering.
-                    if (m >= 128 || mat_flags != 1u) {
-                        continue;
-                    }
-                    const u8* flver_mat = *reinterpret_cast<const u8* const*>(
-                        mat + kResolvedMatFlverMatPtrOffset);
-                    if (!IsSaneGuestPtr(flver_mat) ||
-                        *reinterpret_cast<const u32*>(flver_mat + kFlverMatAlphaTestFlagOffset) !=
-                            0u) {
-                        continue;
-                    }
-
-                    // Locate this submesh's admitted skinning task in `snap.tasks`.
-                    u32 found_task_idx = 0xFFFFFFFFu;
-                    for (u32 ti = 0u; ti < rec.task_count; ++ti) {
-                        const u32 cand = rec.first_task_idx + ti;
-                        if (g_cpu1_stage.snap.tasks[cand].key.mesh_idx == static_cast<u32>(m)) {
-                            found_task_idx = cand;
-                            break;
-                        }
-                    }
-                    if (found_task_idx == 0xFFFFFFFFu) {
-                        continue; // Not skinned (cloth / ChrMake / vfmt / bone / over-budget)
-                    }
-
-                    const u16 num_ibs = *reinterpret_cast<const u16*>(me + kMeshEntryNumIbsOffset);
-                    const s32* ib_idx_arr =
-                        *reinterpret_cast<const s32* const*>(me + kMeshEntryIbIdxArrOffset);
-                    if (num_ibs == 0u || num_ibs > 32u || !IsSaneGuestPtr(ib_idx_arr)) {
-                        continue;
-                    }
-
-                    const std::size_t draws_mark = pending_model_draws.size();
-                    bool sub_unsupported = false;
-                    u32 sub_ib_matched = 0u;
-                    for (u32 ii = 0u; ii < num_ibs; ++ii) {
-                        const s32 ib_idx = ib_idx_arr[ii];
-                        if (ib_idx < 0) {
-                            continue;
-                        }
-                        const u8* ibe = ib_table + (static_cast<std::size_t>(ib_idx) << 5u);
-                        const s32 ib_flags =
-                            *reinterpret_cast<const s32*>(ibe + kIbEntryFlagsOffset);
-                        if (ib_flags < 0) {
-                            continue; // Edge/debug FaceSet skipped in normal shadow pass (sub_21d0640)
-                        }
-                        const u32 entry_lod = (static_cast<u32>(ib_flags) >> 24u) & 0xFu;
-                        if (entry_lod != effective_lod) {
-                            continue;
-                        }
-                        const u32 topo =
-                            *reinterpret_cast<const u32*>(ibe + kIbEntryTopologyOffset);
-                        const u32 fmt = *reinterpret_cast<const u32*>(ibe + kIbEntryFormatOffset);
-                        const u32 cull =
-                            *reinterpret_cast<const u32*>(ibe + kIbEntryCullModeOffset);
-                        const u32 idx_cnt =
-                            *reinterpret_cast<const u32*>(ibe + kIbEntryIndexCountOffset);
-                        const u32 sub_start =
-                            *reinterpret_cast<const u32*>(ibe + kIbEntrySubStartIdxOffset);
-                        const u8* ib_wrap = *reinterpret_cast<const u8* const*>(
-                            ibe + kIbEntryWrapperPtrOffset);
-                        // Only TriangleList (4) + u16 (0x39) / u32 (0x2a) + CullNone (0) / CullBack (2).
-                        if (topo != 4u || (fmt != 0x39u && fmt != 0x2au) ||
-                            (cull != 0u && cull != 2u) || idx_cnt < 3u || !IsSaneGuestPtr(ib_wrap)) {
-                            sub_unsupported = true;
-                            break;
-                        }
-                        const u32 base_start = *reinterpret_cast<const u32*>(
-                            ib_wrap + kIbWrapperBaseStartIdxOffset);
-                        const u8* ib_gpu_obj = *reinterpret_cast<const u8* const*>(
-                            ib_wrap + kIbWrapperGpuBufObjOffset);
-                        if (!IsSaneGuestPtr(ib_gpu_obj)) {
-                            sub_unsupported = true;
-                            break;
-                        }
-                        const u64 ib_gpu_base = reinterpret_cast<u64>(
-                            *reinterpret_cast<const void* const*>(ib_gpu_obj +
-                                                                  kRefBufGpuBaseAddrOffset));
-                        const u32 ib_req_size = *reinterpret_cast<const u32*>(
-                            ib_gpu_obj + kRefBufRequestedSizeOffset);
-                        const u32 first_idx = base_start + sub_start;
-                        const u64 idx_stride = (fmt == 0x2au) ? 4ULL : 2ULL;
-                        const u64 byte_end =
-                            (static_cast<u64>(first_idx) + static_cast<u64>(idx_cnt)) * idx_stride;
-                        if (ib_gpu_base == 0ULL || ib_req_size == 0u || byte_end > ib_req_size) {
-                            sub_unsupported = true;
-                            break;
-                        }
-
-                        GpuSkinShadowCpuDraw sdraw{};
-                        sdraw.view_idx = armed_view_idx;
-                        sdraw.task_idx = found_task_idx;
-                        sdraw.ib_va = ib_gpu_base;
-                        sdraw.ib_bytes = ib_req_size;
-                        sdraw.first_index = first_idx;
-                        sdraw.index_count = idx_cnt;
-                        sdraw.is_u32 = (fmt == 0x2au) ? 1u : 0u;
-                        sdraw.cull_none = (cull == 0u) ? 1u : 0u;
-                        pending_model_draws.push_back(sdraw);
-                        ++sub_ib_matched;
-                    }
-
-                    if (sub_unsupported || sub_ib_matched == 0u) {
-                        pending_model_draws.resize(draws_mark);
-                        continue;
-                    }
-                    ++covered_vis_shadow_subs;
-                    if (m < 64) {
-                        cov_lo |= (1ULL << static_cast<u32>(m));
-                    } else {
-                        cov_hi |= (1ULL << static_cast<u32>(m - 64));
-                    }
+        if (shadow_mat_mask != 0u) {
+            if (armed_view_idx == 0xFFFFFFFFu ||
+                armed_view_idx >= g_cpu1_stage.snap.shadow_views.size()) {
+                if (IsGpuSkinningShadowMdiActiveGlobal()) {
+                    ++g_cpu1_stage.snap.shadow_rej.unarmed;
                 }
+            } else if (rec.task_count == 0u) {
+                ++g_cpu1_stage.snap.shadow_rej.notask;
+            } else if (model_res[kModelResLayer24FlagOffset] != 0u) {
+                ++g_cpu1_stage.snap.shadow_rej.layer24;
+            } else {
+                const u8* ib_table =
+                    *reinterpret_cast<const u8* const*>(model_res + kModelResIbTableOffset);
+                if (!IsSaneGuestPtr(ib_table)) {
+                    ++g_cpu1_stage.snap.shadow_rej.ib_unsup;
+                } else {
+                    const u32 max_lod =
+                        *reinterpret_cast<const u32*>(model_res + kModelResMaxLodOffset);
+                    const u32 lod_bitmask =
+                        *reinterpret_cast<const u32*>(model_res + kModelResLodBitmaskOffset);
+                    const u32 effective_lod =
+                        ResolveFlverEffectiveLod(requested_lod, max_lod, lod_bitmask);
 
-                const bool all_covered =
-                    (total_vis_shadow_subs > 0u) &&
-                    (covered_vis_shadow_subs == total_vis_shadow_subs);
-                const bool partial_covered =
-                    allow_mixed_skip && (covered_vis_shadow_subs > 0u) && !all_covered;
-                if ((all_covered || partial_covered) && !pending_model_draws.empty()) {
-                    const u32 added = static_cast<u32>(pending_model_draws.size());
-                    g_cpu1_stage.snap.shadow_draws.insert(g_cpu1_stage.snap.shadow_draws.end(),
-                                                          pending_model_draws.begin(),
-                                                          pending_model_draws.end());
-                    g_cpu1_stage.snap.shadow_view_draw_counts[armed_view_idx] += added;
-                    g_cpu1_stage.snap.shadow_draws_recorded += added;
-                    g_cpu1_stage.snap.shadow_submeshes_skipped_total += covered_vis_shadow_subs;
-                    if (all_covered) {
-                        ++g_cpu1_stage.snap.shadow_models_skipped_full;
-                        shadow_res.skip_entire_shadow_emit = true;
-                    } else {
-                        shadow_res.clear_vis_lo = cov_lo;
-                        shadow_res.clear_vis_hi = cov_hi;
+                    // Reuse staging scratch vector under mutex (zero heap allocations on hot path).
+                    auto& pending_model_draws = g_cpu1_stage.scratch_model_draws;
+                    pending_model_draws.clear();
+                    u32 total_vis_shadow_subs = 0u;
+                    u32 covered_vis_shadow_subs = 0u;
+                    u64 cov_lo = 0ULL;
+                    u64 cov_hi = 0ULL;
+
+                    for (s32 m = 0; m < mesh_count; ++m) {
+                        const u8* me = mesh_table + static_cast<std::size_t>(m) * kMeshEntryStride;
+                        if ((*reinterpret_cast<const u32*>(me + kMeshEntryFlagsOffset) & 1u) == 0u) {
+                            continue;
+                        }
+                        const u16 entry_lod_mask =
+                            *reinterpret_cast<const u16*>(me + kMeshEntryLodMaskOffset);
+                        if (effective_lod >= 16u ||
+                            ((entry_lod_mask >> effective_lod) & 1u) == 0u) {
+                            continue;
+                        }
+                        if (m < 64) {
+                            if (((vis_lo >> static_cast<u32>(m)) & 1ULL) == 0ULL) {
+                                continue;
+                            }
+                        } else if (m < 128) {
+                            if (((vis_hi >> static_cast<u32>(m - 64)) & 1ULL) == 0ULL) {
+                                continue;
+                            }
+                        }
+                        const u16 mat_idx =
+                            *reinterpret_cast<const u16*>(me + kMeshEntryMatIndexOffset);
+                        if (mat_idx >= mat_table_count) {
+                            continue;
+                        }
+                        const auto* mat = static_cast<const u8*>(mat_table[mat_idx]);
+                        if (!IsSaneGuestPtr(mat)) {
+                            continue;
+                        }
+                        const u64 mlo =
+                            *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset);
+                        const u64 mhi =
+                            *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset + 8u);
+                        if (((mlo & disp_lo) | (mhi & disp_hi)) == 0ULL) {
+                            continue;
+                        }
+                        const u32 mat_flags =
+                            *reinterpret_cast<const u32*>(mat + kResolvedMatFlagsOffset);
+                        if ((mat_flags & shadow_mat_mask) == 0u) {
+                            continue; // Non-shadow submesh (e.g. forward/additive 0x08 or decal 0x40)
+                        }
+                        ++total_vis_shadow_subs;
+
+                        // Step 3.2A: strictly Opaque (`matFlags == 1u || 0x80u` ['Emi'] with
+                        // `flverMat[0x8c] == 0u`, verified from `eboot.bin` `0xe57b8d..0xe57be9`).
+                        // Alpha-Cutout (`0x04` / `vs 6db4522d`), cloth, ChrMake, rigid, or
+                        // over-budget submeshes stay untouched on legacy shadow rendering.
+                        if (m >= 128 || (mat_flags != 1u && mat_flags != 0x80u)) {
+                            ++g_cpu1_stage.snap.shadow_rej.matflg;
+                            continue;
+                        }
+                        const u8* flver_mat = *reinterpret_cast<const u8* const*>(
+                            mat + kResolvedMatFlverMatPtrOffset);
+                        if (!IsSaneGuestPtr(flver_mat) ||
+                            !IsGpuSkinShadowOpaqueMaterial(
+                                mat_flags,
+                                *reinterpret_cast<const u32*>(flver_mat +
+                                                              kFlverMatAlphaTestFlagOffset))) {
+                            ++g_cpu1_stage.snap.shadow_rej.alpha;
+                            continue;
+                        }
+
+                        // Locate this submesh's admitted skinning task in `snap.tasks`.
+                        u32 found_task_idx = 0xFFFFFFFFu;
+                        for (u32 ti = 0u; ti < rec.task_count; ++ti) {
+                            const u32 cand = rec.first_task_idx + ti;
+                            if (g_cpu1_stage.snap.tasks[cand].key.mesh_idx == static_cast<u32>(m)) {
+                                found_task_idx = cand;
+                                break;
+                            }
+                        }
+                        if (found_task_idx == 0xFFFFFFFFu) {
+                            ++g_cpu1_stage.snap.shadow_rej.sub_noskin;
+                            continue; // Not skinned (cloth / ChrMake / vfmt / bone / over-budget)
+                        }
+
+                        const u16 num_ibs =
+                            *reinterpret_cast<const u16*>(me + kMeshEntryNumIbsOffset);
+                        const s32* ib_idx_arr =
+                            *reinterpret_cast<const s32* const*>(me + kMeshEntryIbIdxArrOffset);
+                        if (num_ibs == 0u || num_ibs > 32u || !IsSaneGuestPtr(ib_idx_arr)) {
+                            ++g_cpu1_stage.snap.shadow_rej.ib_unsup;
+                            continue;
+                        }
+
+                        const std::size_t draws_mark = pending_model_draws.size();
+                        bool sub_unsupported = false;
+                        u32 sub_ib_matched = 0u;
+                        for (u32 ii = 0u; ii < num_ibs; ++ii) {
+                            const s32 ib_idx = ib_idx_arr[ii];
+                            if (ib_idx < 0) {
+                                continue;
+                            }
+                            const u8* ibe = ib_table + (static_cast<std::size_t>(ib_idx) << 5u);
+                            const s32 ib_flags =
+                                *reinterpret_cast<const s32*>(ibe + kIbEntryFlagsOffset);
+                            if (ib_flags < 0) {
+                                continue; // Edge/debug FaceSet skipped in normal shadow pass (sub_21d0640)
+                            }
+                            const u32 entry_lod = (static_cast<u32>(ib_flags) >> 24u) & 0xFu;
+                            if (entry_lod != effective_lod) {
+                                continue;
+                            }
+                            const u32 topo =
+                                *reinterpret_cast<const u32*>(ibe + kIbEntryTopologyOffset);
+                            const u32 fmt =
+                                *reinterpret_cast<const u32*>(ibe + kIbEntryFormatOffset);
+                            const u32 cull =
+                                *reinterpret_cast<const u32*>(ibe + kIbEntryCullModeOffset);
+                            const u32 idx_cnt =
+                                *reinterpret_cast<const u32*>(ibe + kIbEntryIndexCountOffset);
+                            const u32 sub_start =
+                                *reinterpret_cast<const u32*>(ibe + kIbEntrySubStartIdxOffset);
+                            const u8* ib_wrap = *reinterpret_cast<const u8* const*>(
+                                ibe + kIbEntryWrapperPtrOffset);
+                            // Only TriangleList (4) + u16 (0x39) / u32 (0x2a) + CullNone (0) / CullBack (2).
+                            if (topo != 4u || (fmt != 0x39u && fmt != 0x2au) ||
+                                (cull != 0u && cull != 2u) || idx_cnt < 3u ||
+                                !IsSaneGuestPtr(ib_wrap)) {
+                                sub_unsupported = true;
+                                break;
+                            }
+                            const u32 base_start = *reinterpret_cast<const u32*>(
+                                ib_wrap + kIbWrapperBaseStartIdxOffset);
+                            const u8* ib_gpu_obj = *reinterpret_cast<const u8* const*>(
+                                ib_wrap + kIbWrapperGpuBufObjOffset);
+                            if (!IsSaneGuestPtr(ib_gpu_obj)) {
+                                sub_unsupported = true;
+                                break;
+                            }
+                            const u64 ib_gpu_base = reinterpret_cast<u64>(
+                                *reinterpret_cast<const void* const*>(ib_gpu_obj +
+                                                                      kRefBufGpuBaseAddrOffset));
+                            const u32 ib_req_size = *reinterpret_cast<const u32*>(
+                                ib_gpu_obj + kRefBufRequestedSizeOffset);
+                            const u32 first_idx = base_start + sub_start;
+                            const u64 idx_stride = (fmt == 0x2au) ? 4ULL : 2ULL;
+                            const u64 byte_end =
+                                (static_cast<u64>(first_idx) + static_cast<u64>(idx_cnt)) *
+                                idx_stride;
+                            if (ib_gpu_base == 0ULL || ib_req_size == 0u ||
+                                byte_end > ib_req_size) {
+                                sub_unsupported = true;
+                                break;
+                            }
+
+                            GpuSkinShadowCpuDraw sdraw{};
+                            sdraw.view_idx = armed_view_idx;
+                            sdraw.task_idx = found_task_idx;
+                            sdraw.ib_va = ib_gpu_base;
+                            sdraw.ib_bytes = ib_req_size;
+                            sdraw.first_index = first_idx;
+                            sdraw.index_count = idx_cnt;
+                            sdraw.is_u32 = (fmt == 0x2au) ? 1u : 0u;
+                            sdraw.cull_none = (cull == 0u) ? 1u : 0u;
+                            pending_model_draws.push_back(sdraw);
+                            ++sub_ib_matched;
+                        }
+
+                        if (sub_unsupported) {
+                            ++g_cpu1_stage.snap.shadow_rej.ib_unsup;
+                            pending_model_draws.resize(draws_mark);
+                            continue;
+                        }
+                        if (sub_ib_matched == 0u) {
+                            ++g_cpu1_stage.snap.shadow_rej.lod_miss;
+                            pending_model_draws.resize(draws_mark);
+                            continue;
+                        }
+                        ++covered_vis_shadow_subs;
+                        if (m < 64) {
+                            cov_lo |= (1ULL << static_cast<u32>(m));
+                        } else {
+                            cov_hi |= (1ULL << static_cast<u32>(m - 64));
+                        }
+                    }
+
+                    const bool all_covered =
+                        (total_vis_shadow_subs > 0u) &&
+                        (covered_vis_shadow_subs == total_vis_shadow_subs);
+                    const bool partial_covered =
+                        allow_mixed_skip && (covered_vis_shadow_subs > 0u) && !all_covered;
+                    if (!all_covered && !partial_covered && covered_vis_shadow_subs > 0u &&
+                        !allow_mixed_skip) {
+                        ++g_cpu1_stage.snap.shadow_rej.not_mixed;
+                    }
+                    if ((all_covered || partial_covered) && !pending_model_draws.empty()) {
+                        const u32 added = static_cast<u32>(pending_model_draws.size());
+                        g_cpu1_stage.snap.shadow_draws.insert(g_cpu1_stage.snap.shadow_draws.end(),
+                                                              pending_model_draws.begin(),
+                                                              pending_model_draws.end());
+                        g_cpu1_stage.snap.shadow_view_draw_counts[armed_view_idx] += added;
+                        g_cpu1_stage.snap.shadow_draws_recorded += added;
+                        g_cpu1_stage.snap.shadow_submeshes_skipped_total += covered_vis_shadow_subs;
+                        if (all_covered) {
+                            ++g_cpu1_stage.snap.shadow_models_skipped_full;
+                            shadow_res.skip_entire_shadow_emit = true;
+                        } else {
+                            shadow_res.clear_vis_lo = cov_lo;
+                            shadow_res.clear_vis_hi = cov_hi;
+                        }
                     }
                 }
             }
@@ -1277,30 +1332,101 @@ GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
     return shadow_res;
 }
 
-u64 SealGpuSkinningFrameGlobal() noexcept {
-    if (!GpuSkinningEnabledGlobal()) [[likely]] {
-        return 0ULL;
-    }
+namespace {
+
+[[nodiscard]] u64 SealCpu1StageLocked(GpuSkinningCpuSnapshot& out_sealed) noexcept {
     for (auto& slot : g_armed_shadow_view_by_pass) {
         slot.store(0u, std::memory_order_release);
+    }
+    const u64 seq = g_cpu1_stage.pending_seq++;
+    if (g_cpu1_stage.pending_seq == 0ULL) {
+        g_cpu1_stage.pending_seq = 1ULL;
+    }
+    g_cpu1_stage.seal_pending = false;
+    g_cpu1_stage.snap.shadow_rej.rigid_mdl +=
+        g_sh_rej_rigid_mdl.exchange(0u, std::memory_order_relaxed);
+    out_sealed = std::move(g_cpu1_stage.snap);
+    g_cpu1_stage.snap = GpuSkinningCpuSnapshot{};
+    g_cpu1_stage.seen_models.clear();
+    return seq;
+}
+
+void RotateAuditSeenSets() noexcept {
+    std::scoped_lock alk(g_audit_cov.mutex);
+    g_audit_cov.seen_res_prev = std::move(g_audit_cov.seen_res_last);
+    g_audit_cov.seen_res_last = std::move(g_audit_cov.seen_res_cur);
+    g_audit_cov.seen_res_cur.clear();
+}
+
+} // namespace
+
+void EnterScenePassExecuteGlobal() noexcept {
+    g_scene_pass_nesting.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+u64 LeaveScenePassExecuteAndSealIfPendingGlobal() noexcept {
+    u32 prev = g_scene_pass_nesting.load(std::memory_order_acquire);
+    while (prev > 0u &&
+           !g_scene_pass_nesting.compare_exchange_weak(prev, prev - 1u, std::memory_order_acq_rel,
+                                                       std::memory_order_acquire)) {}
+    if (!GpuSkinningEnabledGlobal()) [[likely]] {
+        return 0ULL;
     }
     GpuSkinningCpuSnapshot sealed{};
     u64 seq = 0ULL;
     {
         std::scoped_lock lk(g_cpu1_stage.mutex);
-        seq = g_cpu1_stage.pending_seq++;
-        if (g_cpu1_stage.pending_seq == 0ULL) {
-            g_cpu1_stage.pending_seq = 1ULL;
+        if (!g_cpu1_stage.seal_pending) {
+            return 0ULL;
         }
-        sealed = std::move(g_cpu1_stage.snap);
-        g_cpu1_stage.snap = GpuSkinningCpuSnapshot{};
-        g_cpu1_stage.seen_models.clear();
+        seq = SealCpu1StageLocked(sealed);
     }
     if (GetGpuSkinningMode() == GpuSkinningMode::Audit) {
-        std::scoped_lock alk(g_audit_cov.mutex);
-        g_audit_cov.seen_res_prev = std::move(g_audit_cov.seen_res_last);
-        g_audit_cov.seen_res_last = std::move(g_audit_cov.seen_res_cur);
-        g_audit_cov.seen_res_cur.clear();
+        RotateAuditSeenSets();
+    }
+    return g_skin_seq_ring.PublishWithSeq(seq, std::move(sealed));
+}
+
+u64 SealOrReserveGpuSkinningFrameGlobal() noexcept {
+    if (!GpuSkinningEnabledGlobal()) [[likely]] {
+        return 0ULL;
+    }
+    if (g_scene_pass_nesting.load(std::memory_order_acquire) == 0u) {
+        return SealGpuSkinningFrameGlobal();
+    }
+    GpuSkinningCpuSnapshot prior_sealed{};
+    u64 prior_seq = 0ULL;
+    u64 reserved_seq = 0ULL;
+    {
+        std::scoped_lock lk(g_cpu1_stage.mutex);
+        if (g_cpu1_stage.seal_pending) {
+            // Failsafe if a prior ScenePass exited without sealing.
+            prior_seq = SealCpu1StageLocked(prior_sealed);
+        }
+        g_cpu1_stage.seal_pending = true;
+        reserved_seq = g_cpu1_stage.pending_seq;
+    }
+    if (prior_seq != 0ULL) {
+        if (GetGpuSkinningMode() == GpuSkinningMode::Audit) {
+            RotateAuditSeenSets();
+        }
+        (void)g_skin_seq_ring.PublishWithSeq(prior_seq, std::move(prior_sealed));
+    }
+    return reserved_seq;
+}
+
+u64 SealGpuSkinningFrameGlobal() noexcept {
+    if (!GpuSkinningEnabledGlobal()) [[likely]] {
+        return 0ULL;
+    }
+    GpuSkinningCpuSnapshot sealed{};
+    u64 seq = 0ULL;
+    {
+        std::scoped_lock lk(g_cpu1_stage.mutex);
+        seq = SealCpu1StageLocked(sealed);
+    }
+    if (GetGpuSkinningMode() == GpuSkinningMode::Audit) {
+        RotateAuditSeenSets();
     }
     return g_skin_seq_ring.PublishWithSeq(seq, std::move(sealed));
 }
@@ -1483,6 +1609,15 @@ VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& sched
     for (auto& s : g_armed_shadow_view_by_pass) {
         s.store(0u, std::memory_order_release);
     }
+    g_scene_pass_nesting.store(0u, std::memory_order_release);
+    g_sh_rej_rigid_mdl.store(0u, std::memory_order_relaxed);
+    {
+        std::scoped_lock lk(g_cpu1_stage.mutex);
+        g_cpu1_stage.seal_pending = false;
+        g_cpu1_stage.seen_models.clear();
+        g_cpu1_stage.snap = GpuSkinningCpuSnapshot{};
+        g_cpu1_stage.scratch_model_draws.reserve(64u);
+    }
     g_gpu_skinning_max_verts.store(pool_.max_vertices, std::memory_order_release);
     g_gpu_skinning_max_tasks.store(pool_.max_tasks, std::memory_order_release);
     g_gpu_skinning_max_bones.store(pool_.max_bones, std::memory_order_release);
@@ -1511,6 +1646,14 @@ VkGpuSkinningPass::~VkGpuSkinningPass() {
     for (auto& s : g_armed_shadow_view_by_pass) {
         s.store(0u, std::memory_order_release);
     }
+    g_scene_pass_nesting.store(0u, std::memory_order_release);
+    g_sh_rej_rigid_mdl.store(0u, std::memory_order_relaxed);
+    {
+        std::scoped_lock lk(g_cpu1_stage.mutex);
+        g_cpu1_stage.seal_pending = false;
+        g_cpu1_stage.seen_models.clear();
+        g_cpu1_stage.snap = GpuSkinningCpuSnapshot{};
+    }
     g_skin_seq_ring.Clear();
 
     if (mode_ != GpuSkinningMode::Off && stats_.frames_dispatched > 0u) {
@@ -1529,7 +1672,8 @@ VkGpuSkinningPass::~VkGpuSkinningPass() {
             stderr,
             "[VkGpuSkinning][shutdown] frames=%llu (empty=%llu) | seq_sync=%llu/%llu drop=%llu "
             "ring_waits=%llu | cov=%llu/%llu (%.1f%%) prev_valid=%.1f%% | "
-            "sh_mdi(draws=%llu skip_cpu1=%llu[full=%llu] views=%llu tgt_miss=%llu pipes=%zu) | "
+            "sh_mdi(draws=%llu rec=%llu skip_cpu1=%llu[full=%llu] views=%llu tgt_miss=%llu pipes=%zu) | "
+            "sh_drop(ib=%llu vtx=%llu unexec_v=%llu unexec_d=%llu seq=%llu) | "
             "fb(xpbd=%llu chrmake=%llu vfmt=%llu bone=%llu budget=%llu unres_vb=%llu) | "
             "peak(verts=%u tasks=%u bones=%u) slots(alloc=%llu retire=%llu live=%u)\n",
             static_cast<unsigned long long>(stats_.frames_dispatched),
@@ -1541,10 +1685,16 @@ VkGpuSkinningPass::~VkGpuSkinningPass() {
             static_cast<unsigned long long>(stats_.covered_submeshes),
             static_cast<unsigned long long>(stats_.total_submeshes), cov_pct, prev_pct,
             static_cast<unsigned long long>(stats_.shadow_mdi_draws),
+            static_cast<unsigned long long>(stats_.shadow_draws_recorded),
             static_cast<unsigned long long>(stats_.shadow_skip_cpu1_submeshes),
             static_cast<unsigned long long>(stats_.shadow_skip_cpu1_full_models),
             static_cast<unsigned long long>(stats_.shadow_mdi_views),
             static_cast<unsigned long long>(stats_.shadow_target_misses), shadow_pipelines_.size(),
+            static_cast<unsigned long long>(stats_.sh_drop_ib),
+            static_cast<unsigned long long>(stats_.sh_drop_vtx),
+            static_cast<unsigned long long>(stats_.sh_drop_unexec_views),
+            static_cast<unsigned long long>(stats_.sh_drop_unexec_draws),
+            static_cast<unsigned long long>(stats_.sh_drop_seq),
             static_cast<unsigned long long>(stats_.fb_xpbd_cloth),
             static_cast<unsigned long long>(stats_.fb_chrmake_morph),
             static_cast<unsigned long long>(stats_.fb_unsupported_vfmt),
@@ -1802,6 +1952,24 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
     ++stats_.seq_ok;
     const GpuSkinningCpuSnapshot& snap = *opt_snap;
 
+    // Audit any unexecuted non-empty shadow views from the previous frame before clearing.
+    for (u32 vi = 0u; vi < static_cast<u32>(active_shadow_views_.size()); ++vi) {
+        const auto& rv = active_shadow_views_[vi];
+        if (!rv.executed && !rv.draws.empty()) {
+            ++stats_.sh_drop_unexec_views;
+            stats_.sh_drop_unexec_draws += rv.draws.size();
+            if (unexec_drop_logged_ < 3u) {
+                ++unexec_drop_logged_;
+                std::fprintf(
+                    stderr,
+                    "[VkGpuSkinning][sh_drop_unexec] prev_seq=%llu view_idx=%u pass_id=%u "
+                    "kind=%u cascade=%u draws=%zu\n",
+                    static_cast<unsigned long long>(active_snap_seq_), vi, rv.desc.pass_id,
+                    rv.desc.kind, rv.desc.cascade_idx, rv.draws.size());
+            }
+        }
+    }
+
     // Accumulate CPU-1 coverage & fallback telemetry even on empty frames.
     active_snap_seq_ = 0u;
     active_shadow_views_.clear();
@@ -1816,13 +1984,36 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
     stats_.u16_bone_idx_tasks += snap.u16_bone_idx_tasks;
     stats_.shadow_buf_hits += snap.shadow_buf_bone_hits;
     stats_.mat_array_fallbacks += snap.mat_array_bone_fallbacks;
+    stats_.shadow_draws_recorded += snap.shadow_draws_recorded;
     stats_.shadow_skip_cpu1_submeshes += snap.shadow_submeshes_skipped_total;
     stats_.shadow_skip_cpu1_full_models += snap.shadow_models_skipped_full;
+    stats_.sh_rej.unarmed += snap.shadow_rej.unarmed;
+    stats_.sh_rej.notask += snap.shadow_rej.notask;
+    stats_.sh_rej.layer24 += snap.shadow_rej.layer24;
+    stats_.sh_rej.matflg += snap.shadow_rej.matflg;
+    stats_.sh_rej.alpha += snap.shadow_rej.alpha;
+    stats_.sh_rej.sub_noskin += snap.shadow_rej.sub_noskin;
+    stats_.sh_rej.lod_miss += snap.shadow_rej.lod_miss;
+    stats_.sh_rej.ib_unsup += snap.shadow_rej.ib_unsup;
+    stats_.sh_rej.not_mixed += snap.shadow_rej.not_mixed;
+    stats_.sh_rej.rigid_mdl += snap.shadow_rej.rigid_mdl;
 
     ++skin_frame_idx_;
     curr_bank_ = static_cast<u32>(skin_frame_idx_ & 1ULL);
 
     if (snap.tasks.empty() || snap.bones.empty()) {
+        if (!snap.shadow_views.empty()) {
+            active_shadow_views_.resize(snap.shadow_views.size());
+            for (std::size_t v = 0u; v < snap.shadow_views.size(); ++v) {
+                active_shadow_views_[v].desc = snap.shadow_views[v];
+                active_shadow_views_[v].draws.clear();
+                active_shadow_views_[v].executed = false;
+            }
+            active_snap_seq_ = snap_seq;
+        }
+        if (!snap.shadow_draws.empty()) {
+            stats_.sh_drop_vtx += snap.shadow_draws.size();
+        }
         ++stats_.empty_frames;
         slot_allocator_.RetireStale(skin_frame_idx_);
         PublishTelemetry();
@@ -1831,6 +2022,9 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
     }
 
     if (!EnsureGpuResources()) {
+        if (!snap.shadow_draws.empty()) {
+            stats_.sh_drop_vtx += snap.shadow_draws.size();
+        }
         return false;
     }
 
@@ -1863,6 +2057,44 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
             out.offset = offset;
             out.bda = static_cast<u64>(buf->buffer.bda_addr) + offset;
             return out;
+        }
+        return out;
+    };
+
+    struct ResolvedGuestIb {
+        vk::Buffer handle{VK_NULL_HANDLE};
+        u64 offset{0u};
+    };
+    // Dedicated index-buffer resolver: `vkCmdBindIndexBuffer` only needs `(VkBuffer, offset)` and
+    // NEVER requires `bda_addr != 0` (also handles DirectBuffers `stream_override_buf` / dynamic
+    // entries via `TryResolveReadClamped` and non-BDA external host buffers via `ObtainBuffer`).
+    auto resolve_guest_ib = [&](u64 va, u32 bytes) -> ResolvedGuestIb {
+        ResolvedGuestIb out{};
+        if (va == 0ULL || bytes == 0u) {
+            return out;
+        }
+        u64 clamped = bytes;
+        const auto [dbuf, doff] = direct_buffers.TryResolveReadClamped(va, clamped, nullptr);
+        const u64 direct_h =
+            (dbuf && dbuf->Handle())
+                ? static_cast<u64>(reinterpret_cast<std::uintptr_t>(
+                      static_cast<VkBuffer>(dbuf->Handle())))
+                : 0u;
+        u64 cache_h = 0u;
+        u64 cache_off = 0u;
+        if (direct_h == 0u || clamped < bytes) {
+            const auto [cbuf, coff] = buffer_cache.ObtainBuffer(va, bytes, /*is_written=*/false);
+            if (cbuf && cbuf->Handle()) {
+                cache_h = static_cast<u64>(
+                    reinterpret_cast<std::uintptr_t>(static_cast<VkBuffer>(cbuf->Handle())));
+                cache_off = coff;
+            }
+        }
+        const GpuSkinResolvedIbHandle sel =
+            SelectGpuSkinIndexBuffer(direct_h, doff, clamped, bytes, cache_h, cache_off);
+        if (sel.handle != 0u) {
+            out.handle = vk::Buffer{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(sel.handle))};
+            out.offset = sel.offset;
         }
         return out;
     };
@@ -1946,7 +2178,9 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
     slot_allocator_.RetireStale(skin_frame_idx_);
 
     // Resolve Skinned Shadow MDI views & per-draw guest index buffers for this exact `snap_seq`.
-    if (!snap.shadow_views.empty() && !snap.shadow_draws.empty()) {
+    // Populate `active_shadow_views_` whenever `!snap.shadow_views.empty()` (even with 0 draws)
+    // so empty-cascade CSM `DirectSkinShadowMdiDraw` hits benign `rv.draws.empty()` (`sh_drop_seq=0`).
+    if (!snap.shadow_views.empty()) {
         active_shadow_views_.resize(snap.shadow_views.size());
         for (std::size_t v = 0u; v < snap.shadow_views.size(); ++v) {
             active_shadow_views_[v].desc = snap.shadow_views[v];
@@ -1956,14 +2190,17 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
         for (const GpuSkinShadowCpuDraw& sd : snap.shadow_draws) {
             if (sd.view_idx >= active_shadow_views_.size() ||
                 sd.task_idx >= task_vtx_offsets.size()) {
+                ++stats_.sh_drop_vtx;
                 continue;
             }
             const u32 vtx_off = task_vtx_offsets[sd.task_idx];
             if (vtx_off == 0xFFFFFFFFu) {
+                ++stats_.sh_drop_vtx;
                 continue;
             }
-            const ResolvedSrcVb rib = resolve_guest_vb(sd.ib_va, sd.ib_bytes);
+            const ResolvedGuestIb rib = resolve_guest_ib(sd.ib_va, sd.ib_bytes);
             if (!rib.handle) {
+                ++stats_.sh_drop_ib;
                 continue;
             }
             ResolvedShadowDraw rd{};
@@ -1988,6 +2225,8 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
             }
         }
         active_snap_seq_ = snap_seq;
+    } else if (!snap.shadow_draws.empty()) {
+        stats_.sh_drop_vtx += snap.shadow_draws.size();
     }
 
     stats_.fb_unresolved_vb += frame_unresolved_vb;
@@ -2401,11 +2640,17 @@ bool VkGpuSkinningPass::ExecuteShadowMdi(u64 snap_seq, u32 view_idx,
                                          VideoCore::Image* local_color_img, u32 local_color_layer,
                                          VideoCore::Image* local_depth_img, u32 local_depth_layer,
                                          bool is_pcss_mode) {
-    if (!IsGpuSkinningShadowMdiActiveGlobal() || !gpu_ready_ || !vb_pool_[curr_bank_]) {
+    // Note: check `mode_ == Active` (NOT live `Force Legacy`), so toggling `Force Legacy` mid-frame
+    // never drops in-flight views whose legacy shadow draws were already skipped on CPU 1!
+    if (mode_ != GpuSkinningMode::Active || !gpu_ready_ || !vb_pool_[curr_bank_]) {
         return false;
     }
     if (snap_seq == 0ULL || snap_seq != active_snap_seq_ ||
         view_idx >= active_shadow_views_.size()) {
+        if (snap_seq != 0ULL) {
+            ++stats_.sh_drop_seq;
+            PublishTelemetry();
+        }
         return false;
     }
     auto& rv = active_shadow_views_[view_idx];
@@ -2924,9 +3169,15 @@ void VkGpuSkinningPass::PublishTelemetry() const noexcept {
     g_skin_telem.shadow_mdi_views = stats_.shadow_mdi_views;
     g_skin_telem.shadow_mdi_draws = stats_.shadow_mdi_draws;
     g_skin_telem.shadow_mdi_indices = stats_.shadow_mdi_indices;
+    g_skin_telem.shadow_draws_recorded = stats_.shadow_draws_recorded;
     g_skin_telem.shadow_skip_cpu1_submeshes = stats_.shadow_skip_cpu1_submeshes;
     g_skin_telem.shadow_skip_cpu1_full_models = stats_.shadow_skip_cpu1_full_models;
     g_skin_telem.shadow_target_misses = stats_.shadow_target_misses;
+    g_skin_telem.sh_drop_ib = stats_.sh_drop_ib;
+    g_skin_telem.sh_drop_vtx = stats_.sh_drop_vtx;
+    g_skin_telem.sh_drop_unexec_views = stats_.sh_drop_unexec_views;
+    g_skin_telem.sh_drop_unexec_draws = stats_.sh_drop_unexec_draws;
+    g_skin_telem.sh_drop_seq = stats_.sh_drop_seq;
     g_skin_telem.used_verts = slot_allocator_.UsedVertices();
     g_skin_telem.max_verts = pool_.max_vertices;
     g_skin_telem.active_slots = slot_allocator_.ActiveSlotCount();
@@ -2976,10 +3227,13 @@ void VkGpuSkinningPass::MaybeLogPeriodicStats(u64 now_ns) {
         stderr,
         "[VkGpuSkinning][5s] frames=%llu (empty=%llu) | cov=%llu/%llu (%.1f%%) "
         "prev_valid=%.1f%% | models/f=%.1f avg_verts=%.0f avg_bones=%.0f (1s=%llu 2s=%llu u16b=%llu) | "
-        "sh_mdi(draws=%llu skip_cpu1=%llu views=%llu tgt_miss=%llu) | "
+        "sh_mdi(draws=%llu rec=%llu skip_cpu1=%llu views=%llu tgt_miss=%llu) | "
+        "sh_drop(ib=%llu vtx=%llu unexec_v=%llu unexec_d=%llu seq=%llu) | "
         "fb(xpbd=%llu chrmake=%llu vfmt=%llu bone=%llu budget=%llu unres_vb=%llu) | "
         "pool=%.2f/%.1f MiB (slots=%u alloc=%llu ret=%llu) | "
-        "gpu_rb(t=%u v=%u oob=%u zw=%u) | seq_sync=%llu/%llu drop=%llu ring_waits=%llu\n",
+        "gpu_rb(t=%u v=%u oob=%u zw=%u) | seq_sync=%llu/%llu drop=%llu ring_waits=%llu\n"
+        "[VkGpuSkinning][sh_rej] unarmed=%llu notask=%llu layer24=%llu matflg=%llu alpha=%llu "
+        "sub_noskin=%llu lod_miss=%llu ib_unsup=%llu not_mixed=%llu rigid_mdl=%llu\n",
         static_cast<unsigned long long>(stats_.frames_dispatched),
         static_cast<unsigned long long>(stats_.empty_frames),
         static_cast<unsigned long long>(stats_.covered_submeshes),
@@ -2988,9 +3242,15 @@ void VkGpuSkinningPass::MaybeLogPeriodicStats(u64 now_ns) {
         static_cast<unsigned long long>(stats_.dual_stream_tasks),
         static_cast<unsigned long long>(stats_.u16_bone_idx_tasks),
         static_cast<unsigned long long>(stats_.shadow_mdi_draws),
+        static_cast<unsigned long long>(stats_.shadow_draws_recorded),
         static_cast<unsigned long long>(stats_.shadow_skip_cpu1_submeshes),
         static_cast<unsigned long long>(stats_.shadow_mdi_views),
         static_cast<unsigned long long>(stats_.shadow_target_misses),
+        static_cast<unsigned long long>(stats_.sh_drop_ib),
+        static_cast<unsigned long long>(stats_.sh_drop_vtx),
+        static_cast<unsigned long long>(stats_.sh_drop_unexec_views),
+        static_cast<unsigned long long>(stats_.sh_drop_unexec_draws),
+        static_cast<unsigned long long>(stats_.sh_drop_seq),
         static_cast<unsigned long long>(stats_.fb_xpbd_cloth),
         static_cast<unsigned long long>(stats_.fb_chrmake_morph),
         static_cast<unsigned long long>(stats_.fb_unsupported_vfmt),
@@ -3004,7 +3264,17 @@ void VkGpuSkinningPass::MaybeLogPeriodicStats(u64 now_ns) {
         static_cast<unsigned long long>(stats_.seq_ok),
         static_cast<unsigned long long>(stats_.seq_miss),
         static_cast<unsigned long long>(stats_.seq_miss),
-        static_cast<unsigned long long>(stats_.ring_waits));
+        static_cast<unsigned long long>(stats_.ring_waits),
+        static_cast<unsigned long long>(stats_.sh_rej.unarmed),
+        static_cast<unsigned long long>(stats_.sh_rej.notask),
+        static_cast<unsigned long long>(stats_.sh_rej.layer24),
+        static_cast<unsigned long long>(stats_.sh_rej.matflg),
+        static_cast<unsigned long long>(stats_.sh_rej.alpha),
+        static_cast<unsigned long long>(stats_.sh_rej.sub_noskin),
+        static_cast<unsigned long long>(stats_.sh_rej.lod_miss),
+        static_cast<unsigned long long>(stats_.sh_rej.ib_unsup),
+        static_cast<unsigned long long>(stats_.sh_rej.not_mixed),
+        static_cast<unsigned long long>(stats_.sh_rej.rigid_mdl));
 
     if (mode_ == GpuSkinningMode::Audit) {
         u64 calls_tot, r_pass, r_null, r_rdy, r_bone, r_dup, r_f1, r_lod, r_disp, r_nodyn;

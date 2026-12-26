@@ -10802,7 +10802,8 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             out,
             "[GpuSkinning] mode=%s | frames=%llu cov=%llu/%llu (%.1f%%) prev_valid=%.1f%% | "
             "verts/f=%.0f bones/f=%.0f (1s=%llu 2s=%llu u16b=%llu) | "
-            "sh_mdi(draws=%llu skip_cpu1=%llu views=%llu) | "
+            "sh_mdi(draws=%llu rec=%llu skip_cpu1=%llu views=%llu) | "
+            "sh_drop(ib=%llu vtx=%llu unexec_v=%llu unexec_d=%llu seq=%llu) | "
             "fb(xpbd=%llu chr=%llu vfmt=%llu bone=%llu bud=%llu vb=%llu) | "
             "seq_sync=%llu/%llu drop=+%llu ring_waits=+%llu\n",
             skin_str, static_cast<unsigned long long>(d_fd),
@@ -10813,8 +10814,17 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             static_cast<unsigned long long>(d64(sb.u16_bone_idx_tasks, sa.u16_bone_idx_tasks)),
             static_cast<unsigned long long>(d64(sb.shadow_mdi_draws, sa.shadow_mdi_draws)),
             static_cast<unsigned long long>(
+                d64(sb.shadow_draws_recorded, sa.shadow_draws_recorded)),
+            static_cast<unsigned long long>(
                 d64(sb.shadow_skip_cpu1_submeshes, sa.shadow_skip_cpu1_submeshes)),
             static_cast<unsigned long long>(d64(sb.shadow_mdi_views, sa.shadow_mdi_views)),
+            static_cast<unsigned long long>(d64(sb.sh_drop_ib, sa.sh_drop_ib)),
+            static_cast<unsigned long long>(d64(sb.sh_drop_vtx, sa.sh_drop_vtx)),
+            static_cast<unsigned long long>(
+                d64(sb.sh_drop_unexec_views, sa.sh_drop_unexec_views)),
+            static_cast<unsigned long long>(
+                d64(sb.sh_drop_unexec_draws, sa.sh_drop_unexec_draws)),
+            static_cast<unsigned long long>(d64(sb.sh_drop_seq, sa.sh_drop_seq)),
             static_cast<unsigned long long>(d64(sb.fb_xpbd_cloth, sa.fb_xpbd_cloth)),
             static_cast<unsigned long long>(d64(sb.fb_chrmake_morph, sa.fb_chrmake_morph)),
             static_cast<unsigned long long>(d64(sb.fb_unsupported_vfmt, sa.fb_unsupported_vfmt)),

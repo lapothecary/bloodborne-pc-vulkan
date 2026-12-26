@@ -656,9 +656,109 @@ static void TestMeshEntrySkinnedPredicateAndCollector(Vulkan::Instance& instance
         assert(snap_sh.has_value());
         assert(snap_sh->shadow_views.size() == 1u);
         assert(snap_sh->shadow_draws.size() == 3u);
+        assert(snap_sh->shadow_draws_recorded == 3u);
+        assert(snap_sh->shadow_draws_recorded >= snap_sh->shadow_submeshes_skipped_total);
         assert(snap_sh->fb_over_budget == 1u);
         assert(snap_sh->shadow_models_skipped_full == 1u);
         assert(snap_sh->shadow_submeshes_skipped_total == 3u);
+        assert(snap_sh->shadow_rej.alpha == 1u); // info8c==1 cutout submesh in mr_mixed
+        assert(snap_sh->shadow_rej.matflg == 0u);
+        assert(snap_sh->shadow_rej.notask == 1u); // over-budget mr_huge had 0 admitted tasks
+        assert(snap_sh->shadow_rej.unarmed == 0u);
+
+        // Step 3.2A-fix #1: Handle-only guest IB resolution (NO BDA required!).
+        {
+            const auto ib_direct = SelectGpuSkinIndexBuffer(0x1111ULL, 0x40u, 1024u, 512u, 0x2222ULL, 0u);
+            assert(ib_direct.handle == 0x1111ULL && ib_direct.offset == 0x40u);
+            // Clamped DirectBuffers span too short -> fallback to BufferCache handle without BDA!
+            const auto ib_fb = SelectGpuSkinIndexBuffer(0x1111ULL, 0x40u, 256u, 512u, 0x2222ULL, 0x80u);
+            assert(ib_fb.handle == 0x2222ULL && ib_fb.offset == 0x80u);
+            // DirectBuffers miss -> BufferCache handle succeeds with zero BDA.
+            const auto ib_cache = SelectGpuSkinIndexBuffer(0ULL, 0u, 0u, 512u, 0x3333ULL, 0x10u);
+            assert(ib_cache.handle == 0x3333ULL && ib_cache.offset == 0x10u);
+            const auto ib_none = SelectGpuSkinIndexBuffer(0ULL, 0u, 0u, 512u, 0ULL, 0u);
+            assert(ib_none.handle == 0ULL);
+        }
+
+        // Step 3.2A-fix #2: Unexecuted-view audit (`sh_drop_unexec_views` / `sh_drop_unexec_draws`).
+        {
+            struct FakeResolvedView {
+                std::vector<u32> draws;
+                bool executed{false};
+            };
+            std::vector<FakeResolvedView> views_with_drops{
+                {{1u, 2u, 3u, 4u, 5u}, true}, // Executed -> ok
+                {{}, false},                  // Empty unexecuted -> benign (e.g. empty CSM cascade)
+                {{1u, 2u, 3u, 4u, 5u, 6u, 7u}, false}, // Unexecuted non-empty -> 1 view, 7 draws
+                {{1u, 2u, 3u}, false},                 // Unexecuted non-empty -> +1 view, +3 draws
+            };
+            const auto aud_bad = AuditGpuSkinUnexecutedViews(views_with_drops);
+            assert(aud_bad.views == 2u && aud_bad.draws == 10u);
+            views_with_drops[2].executed = true;
+            views_with_drops[3].executed = true;
+            const auto aud_ok = AuditGpuSkinUnexecutedViews(views_with_drops);
+            assert(aud_ok.views == 0u && aud_ok.draws == 0u);
+        }
+
+        // Step 3.2A-fix #3: Opaque mat_flags predicate (`0x01` + `0x80` 'Emi' with `info8c == 0`).
+        {
+            assert(IsGpuSkinShadowOpaqueMaterial(0x01u, 0u));
+            assert(IsGpuSkinShadowOpaqueMaterial(0x80u, 0u));
+            assert(!IsGpuSkinShadowOpaqueMaterial(0x80u, 1u));
+            assert(!IsGpuSkinShadowOpaqueMaterial(0x04u, 0u));
+            assert(!IsGpuSkinShadowOpaqueMaterial(0x02u, 0u));
+        }
+
+        // Step 3.2A-fix #4: ParScenePass deferred-seal synchronization invariant!
+        // Simulates `sub_2297000` (Main Scene) calling `SealOrReserveGpuSkinningFrameGlobal()`
+        // BEFORE parallel CSM worker `sub_229cb70` finishes `Q2`/`Q3`: all cascades MUST share
+        // the exact same `snap_seq`, stay armed until `LeaveScenePassExecuteAndSealIfPendingGlobal()`,
+        // and preserve `draws_recorded >= skip_cpu1` with `unarmed == 0`!
+        {
+            EnterScenePassExecuteGlobal();
+            GpuSkinShadowViewDesc sv_q0 = sv;
+            sv_q0.pass_id = 1u;
+            sv_q0.cascade_idx = 0u;
+            sv_q0.kind = static_cast<u32>(GpuSkinShadowViewKind::CsmLive);
+            u64 seq_q0 = 0u;
+            u32 vidx_q0 = 0u;
+            assert(BeginGpuSkinShadowViewGlobal(sv_q0, seq_q0, vidx_q0) && seq_q0 != 0u);
+            const auto r_q0 = CollectGpuSkinningModelGlobal(
+                ent_pure.data(), mr_pure.data(), sc_pure.data(), nullptr, 0ULL, ~0ULL, ~0ULL, 1u,
+                0ULL, 0u, 0x87u, ~0ULL, ~0ULL, true);
+            assert(r_q0.skip_entire_shadow_emit);
+
+            // Main Scene `sub_2297000` finishes early and reserves seq (MUST NOT clear armed passes!).
+            const u64 reserved_seq = SealOrReserveGpuSkinningFrameGlobal();
+            assert(reserved_seq == seq_q0);
+            // Not published yet until ParFor joins!
+            assert(!FetchGpuSkinningSnapshotForTest(reserved_seq).has_value());
+
+            // Parallel CSM worker now arms & traverses `Q3` (`pass_id = 4`) AFTER Main Scene reserved!
+            GpuSkinShadowViewDesc sv_q3 = sv;
+            sv_q3.pass_id = 4u;
+            sv_q3.cascade_idx = 3u;
+            sv_q3.kind = static_cast<u32>(GpuSkinShadowViewKind::CsmDynAtlas);
+            u64 seq_q3 = 0u;
+            u32 vidx_q3 = 0u;
+            assert(BeginGpuSkinShadowViewGlobal(sv_q3, seq_q3, vidx_q3));
+            assert(seq_q3 == seq_q0); // Exact same frame seq!
+            const auto r_q3 = CollectGpuSkinningModelGlobal(
+                ent_pure.data(), mr_pure.data(), sc_pure.data(), nullptr, 0ULL, ~0ULL, ~0ULL, 4u,
+                0ULL, 0u, 0x87u, ~0ULL, ~0ULL, true);
+            assert(r_q3.skip_entire_shadow_emit);
+
+            // ParFor joins -> `GameEngine_ScenePass_Execute` seals once for the entire frame!
+            const u64 final_seq = LeaveScenePassExecuteAndSealIfPendingGlobal();
+            assert(final_seq == seq_q0);
+            auto snap_par = FetchGpuSkinningSnapshotForTest(final_seq);
+            assert(snap_par.has_value());
+            assert(snap_par->shadow_views.size() == 2u);
+            assert(snap_par->shadow_draws.size() == 4u);
+            assert(snap_par->shadow_draws_recorded == 4u);
+            assert(snap_par->shadow_submeshes_skipped_total == 4u);
+            assert(snap_par->shadow_rej.unarmed == 0u);
+        }
 
         // Live Force Legacy toggle: immediately disables view arming & legacy skipping!
         BbSettings::Get().dbg_gpu_skinning_force_legacy.store(true, std::memory_order_relaxed);

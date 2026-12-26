@@ -744,7 +744,7 @@ std::uint64_t GX_SYSV_ABI bb_direct_vk_consume_last_clustered_light_seq() noexce
 }
 
 std::uint64_t GX_SYSV_ABI bb_direct_vk_seal_gpu_skinning_frame() noexcept {
-    return Vulkan::SealGpuSkinningFrameGlobal();
+    return Vulkan::SealOrReserveGpuSkinningFrameGlobal();
 }
 
 std::int32_t GX_SYSV_ABI bb_direct_vk_gpu_skin_shadow_active() noexcept {

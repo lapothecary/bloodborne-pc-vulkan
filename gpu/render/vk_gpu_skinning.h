@@ -80,6 +80,7 @@ struct GpuSkinningCpuSnapshot {
     u32 shadow_draws_recorded{0u};
     u32 shadow_models_skipped_full{0u};
     u32 shadow_submeshes_skipped_total{0u};
+    GpuSkinShadowRejStats shadow_rej{};
 
     std::vector<GpuSkinningCpuTask> tasks;
     std::vector<GpuSkinBone3x4> bones;
@@ -128,6 +129,19 @@ void AuditObservePlaybackDrawGlobal(GpuSkinAuditDrawSrc src, const u8* model_res
                                     u64 entity_vtbl_rva, s32 pass_type, u32 count, u64 disp_lo,
                                     u64 disp_hi) noexcept;
 
+/// Marks entry/exit of `GameEngine_ScenePass_Execute` (`0x0ec4ec0`) on CPU 1. Because `ParFor`
+/// (`0x21b6f10`) executes CSM (`sub_229cb70`) and Main Scene (`sub_2297000`) concurrently on
+/// separate workers, deferring the actual frame seal until AFTER `ParFor` joins guarantees zero
+/// race on `pending_seq` and `g_armed_shadow_view_by_pass[1..4, 0x3d]`.
+void EnterScenePassExecuteGlobal() noexcept;
+[[nodiscard]] u64 LeaveScenePassExecuteAndSealIfPendingGlobal() noexcept;
+
+/// Called from `sub_2297000` (`passId == 0x3e && !isChildView`): when inside `ScenePass_Execute`,
+/// reserves the current `pending_seq` (marking `seal_pending = true`) so all parallel CSM/local
+/// shadow workers keep sharing the exact same `seq` until `ParFor` joins; outside `ScenePass_Execute`
+/// (e.g. unit tests), seals immediately.
+[[nodiscard]] u64 SealOrReserveGpuSkinningFrameGlobal() noexcept;
+
 /// Seals the CPU-1 frame snapshot into `GpuSkinningSeqRing<16>` and returns its monotonic `snap_seq`
 /// (`>= 1`, or `0` when `BB_GPU_SKINNING == 0`).
 [[nodiscard]] u64 SealGpuSkinningFrameGlobal() noexcept;
@@ -160,9 +174,15 @@ struct GpuSkinningGlobalTelemetry {
     u64 shadow_mdi_views{0u};
     u64 shadow_mdi_draws{0u};
     u64 shadow_mdi_indices{0u};
+    u64 shadow_draws_recorded{0u};
     u64 shadow_skip_cpu1_submeshes{0u};
     u64 shadow_skip_cpu1_full_models{0u};
     u64 shadow_target_misses{0u};
+    u64 sh_drop_ib{0u};
+    u64 sh_drop_vtx{0u};
+    u64 sh_drop_unexec_views{0u};
+    u64 sh_drop_unexec_draws{0u};
+    u64 sh_drop_seq{0u};
     u32 used_verts{0u};
     u32 max_verts{0u};
     u32 active_slots{0u};
@@ -304,9 +324,16 @@ private:
         u64 shadow_mdi_views{0u};
         u64 shadow_mdi_draws{0u};
         u64 shadow_mdi_indices{0u};
+        u64 shadow_draws_recorded{0u};
         u64 shadow_skip_cpu1_submeshes{0u};
         u64 shadow_skip_cpu1_full_models{0u};
         u64 shadow_target_misses{0u};
+        u64 sh_drop_ib{0u};
+        u64 sh_drop_vtx{0u};
+        u64 sh_drop_unexec_views{0u};
+        u64 sh_drop_unexec_draws{0u};
+        u64 sh_drop_seq{0u};
+        GpuSkinShadowRejStats sh_rej{};
         u32 last_gpu_tasks{0u};
         u32 last_gpu_verts{0u};
         u32 last_gpu_oob_clamps{0u};
@@ -351,6 +378,7 @@ private:
 
     u64 active_snap_seq_{0u};
     std::vector<ResolvedShadowView> active_shadow_views_;
+    u32 unexec_drop_logged_{0u};
 
     // Persistent DeviceLocal ping-pong skinned vertex pool (`curr` = `curr_bank_`, `prev` = `curr_bank_^1`).
     std::array<std::unique_ptr<VideoCore::Buffer>, 2> vb_pool_{};
