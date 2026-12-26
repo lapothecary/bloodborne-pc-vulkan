@@ -10508,7 +10508,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         "  9.AA/Upscale %.2f ms (9a.Upscaler %.2f) | 10.UI/Present %.2f ms (10a.ScaleformHUD %.2f | 10b.RCAS+Overlay+Flip %.2f)\n"
         "GPU HW: %.1f W | %d MHz | %d C | DrvBusy %d%% | VRAM Proc %.2f GB (Sys %.2f/%.2f GB)\n",
         snap_id,
-        sh_str, gb_str, bl_str, cl_str, kSqNames[sq_idx], dyn_sh_name,
+        sh_str, gb_str, bl_str, cl_str, skin_str, kSqNames[sq_idx], dyn_sh_name,
         cfg.active_render_width.load(std::memory_order_relaxed),
         cfg.active_render_height.load(std::memory_order_relaxed),
         out_dim.width, out_dim.height, cap_limit,

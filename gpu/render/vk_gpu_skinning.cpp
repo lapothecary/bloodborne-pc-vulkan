@@ -94,6 +94,100 @@ std::atomic<u32> g_gpu_skinning_max_bones{16'384u};
 std::mutex g_skin_telem_mutex;
 GpuSkinningGlobalTelemetry g_skin_telem{};
 
+// Strictly Audit-only (`BB_GPU_SKINNING == 2`) coverage & unseen-model diagnostics (0 ns in Off/Active).
+struct AuditCovState {
+    std::mutex mutex;
+    // Windowed counters reset every 5s print
+    u64 calls_total{0u};
+    u64 rej_pass{0u};
+    u64 rej_null_res{0u};
+    u64 rej_not_ready{0u};
+    u64 rej_no_bones{0u};
+    u64 rej_dup_model{0u};
+    u64 rej_flags1{0u};
+    u64 rej_lod{0u};
+    u64 rej_disp{0u};
+    u64 rej_mat_flag{0u};
+    u64 vt_gxmodel{0u};
+    u64 vt_asm{0u};
+    u64 vt_other{0u};
+    std::array<u64, 4> vt_other_rvas{};
+    u32 vt_other_rva_cnt{0u};
+
+    u64 op3_p0_models{0u};
+    u64 op3_p0_submeshes{0u};
+    u64 unseen_op3_p0{0u};
+    u64 op3_alt_models{0u};
+    u64 op3_alt_submeshes{0u};
+    u64 unseen_op3_alt{0u};
+    u64 inst_calls{0u};
+    u64 inst_total_count{0u};
+    u64 inst_submeshes{0u};
+    u64 unseen_inst{0u};
+
+    // Rolling 3-frame `model_res` seen set so CPU-1 -> CPU-2 1-frame overlap never causes false unseen.
+    std::unordered_set<u64> seen_res_cur;
+    std::unordered_set<u64> seen_res_last;
+    std::unordered_set<u64> seen_res_prev;
+
+    // One-shot per-process unique unseen log (first 5 models).
+    std::unordered_set<u64> unseen_logged_keys;
+    u32 unseen_logged_count{0u};
+
+    void RecordOtherVtblRva(u64 rva) noexcept {
+        for (u32 i = 0u; i < vt_other_rva_cnt; ++i) {
+            if (vt_other_rvas[i] == rva) {
+                return;
+            }
+        }
+        if (vt_other_rva_cnt < static_cast<u32>(vt_other_rvas.size())) {
+            vt_other_rvas[vt_other_rva_cnt++] = rva;
+        }
+    }
+
+    void ResetWindowCounters() noexcept {
+        calls_total = 0u;
+        rej_pass = 0u;
+        rej_null_res = 0u;
+        rej_not_ready = 0u;
+        rej_no_bones = 0u;
+        rej_dup_model = 0u;
+        rej_flags1 = 0u;
+        rej_lod = 0u;
+        rej_disp = 0u;
+        rej_mat_flag = 0u;
+        vt_gxmodel = 0u;
+        vt_asm = 0u;
+        vt_other = 0u;
+        vt_other_rvas = {};
+        vt_other_rva_cnt = 0u;
+        op3_p0_models = 0u;
+        op3_p0_submeshes = 0u;
+        unseen_op3_p0 = 0u;
+        op3_alt_models = 0u;
+        op3_alt_submeshes = 0u;
+        unseen_op3_alt = 0u;
+        inst_calls = 0u;
+        inst_total_count = 0u;
+        inst_submeshes = 0u;
+        unseen_inst = 0u;
+    }
+
+    void ResetAll() {
+        ResetWindowCounters();
+        seen_res_cur.clear();
+        seen_res_last.clear();
+        seen_res_prev.clear();
+        unseen_logged_keys.clear();
+        unseen_logged_count = 0u;
+    }
+};
+
+AuditCovState g_audit_cov;
+
+constexpr u64 kVmaVtblGxModelIns = 0x53a2ac0ULL;
+constexpr u64 kVmaVtblAsmModelPart = 0x53a0070ULL;
+
 struct ModelPairKey {
     u64 model_ins{0u};
     u64 model_res{0u};
@@ -273,20 +367,55 @@ GpuSkinningMode GetGpuSkinningMode() noexcept {
 
 void CollectGpuSkinningModelGlobal(const void* entity_id, const u8* model_res,
                                    const u8* skin_cache, const void* custom_hook,
-                                   u64 cloth_hook_vtbl, u64 disp_lo, u64 disp_hi,
-                                   u32 pass_id) noexcept {
+                                   u64 cloth_hook_vtbl, u64 disp_lo, u64 disp_hi, u32 pass_id,
+                                   u64 ge_image_base) noexcept {
     if (!GpuSkinningEnabledGlobal()) [[likely]] {
         return;
     }
+    const bool is_audit = (GetGpuSkinningMode() == GpuSkinningMode::Audit);
+    if (is_audit) {
+        u64 vtbl_val = 0ULL;
+        if (IsSaneGuestPtr(entity_id)) {
+            vtbl_val = *reinterpret_cast<const u64*>(entity_id);
+        }
+        const u64 vtbl_gx = (ge_image_base != 0ULL) ? (ge_image_base + kVmaVtblGxModelIns) : 0ULL;
+        const u64 vtbl_asm = (ge_image_base != 0ULL) ? (ge_image_base + kVmaVtblAsmModelPart) : 0ULL;
+        std::scoped_lock alk(g_audit_cov.mutex);
+        ++g_audit_cov.calls_total;
+        if (vtbl_gx != 0ULL && vtbl_val == vtbl_gx) {
+            ++g_audit_cov.vt_gxmodel;
+        } else if (vtbl_asm != 0ULL && vtbl_val == vtbl_asm) {
+            ++g_audit_cov.vt_asm;
+        } else {
+            ++g_audit_cov.vt_other;
+            const u64 rva = (ge_image_base != 0ULL && vtbl_val >= ge_image_base)
+                                ? (vtbl_val - ge_image_base)
+                                : vtbl_val;
+            g_audit_cov.RecordOtherVtblRva(rva);
+        }
+    }
+
     // Collect across Main Scene (`0x3e`) and Shadow passes (`1..0x34`) so characters casting shadows
     // from off-camera are also skinned once before shadows + G-Buffer run.
     if (pass_id != 0x3eu && (pass_id < 1u || pass_id > 0x34u)) {
+        if (is_audit) {
+            std::scoped_lock alk(g_audit_cov.mutex);
+            ++g_audit_cov.rej_pass;
+        }
         return;
     }
     if (!IsSaneGuestPtr(entity_id) || !IsSaneGuestPtr(model_res)) {
+        if (is_audit) {
+            std::scoped_lock alk(g_audit_cov.mutex);
+            ++g_audit_cov.rej_null_res;
+        }
         return;
     }
     if (model_res[kModelResGpuReadyOffset] == 0u) {
+        if (is_audit) {
+            std::scoped_lock alk(g_audit_cov.mutex);
+            ++g_audit_cov.rej_not_ready;
+        }
         return;
     }
 
@@ -314,31 +443,49 @@ void CollectGpuSkinningModelGlobal(const void* entity_id, const u8* model_res,
 
     // Lock-free fast-reject: static `<Map` buildings and rigid `<Obj` props have 0 skinned submeshes,
     // so 95%+ of `0x224df10` calls exit here in ~15 ns without ever locking a mutex.
+    const s32 pre_bone_count = *reinterpret_cast<const s32*>(model_res + kModelResBoneCountOffset);
+    u64 loc_rej_f1 = 0u, loc_rej_lod = 0u, loc_rej_mat = 0u, loc_rej_disp = 0u;
     bool any_skinned = false;
     for (s32 m = 0; m < mesh_count; ++m) {
         const u8* me = mesh_table + static_cast<std::size_t>(m) * kMeshEntryStride;
         if ((*reinterpret_cast<const u32*>(me + kMeshEntryFlagsOffset) & 1u) == 0u) {
+            if (is_audit && pre_bone_count > 1) ++loc_rej_f1;
             continue;
         }
         if ((*reinterpret_cast<const u16*>(me + kMeshEntryLodMaskOffset) & 0x7u) == 0u) {
+            if (is_audit && pre_bone_count > 1) ++loc_rej_lod;
             continue;
         }
         const u16 mat_idx = *reinterpret_cast<const u16*>(me + kMeshEntryMatIndexOffset);
         if (mat_idx >= mat_table_count) {
+            if (is_audit && pre_bone_count > 1) ++loc_rej_mat;
             continue;
         }
         const auto* mat = static_cast<const u8*>(mat_table[mat_idx]);
         if (!IsSaneGuestPtr(mat) || mat[kResolvedMatIsSkinnedOffset] == 0u) {
+            if (is_audit && pre_bone_count > 1) ++loc_rej_mat;
             continue;
         }
         const u64 mlo = *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset);
         const u64 mhi = *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset + 8u);
-        if (((mlo & disp_lo) | (mhi & disp_hi)) != 0ULL) {
-            any_skinned = true;
+        if (((mlo & disp_lo) | (mhi & disp_hi)) == 0ULL) {
+            if (is_audit) ++loc_rej_disp;
+            continue;
+        }
+        any_skinned = true;
+        if (!is_audit) {
             break;
         }
     }
     if (!any_skinned) {
+        if (is_audit && (loc_rej_f1 || loc_rej_lod || loc_rej_mat || loc_rej_disp || pre_bone_count <= 0)) {
+            std::scoped_lock alk(g_audit_cov.mutex);
+            g_audit_cov.rej_flags1 += loc_rej_f1;
+            g_audit_cov.rej_lod += loc_rej_lod;
+            g_audit_cov.rej_mat_flag += loc_rej_mat;
+            g_audit_cov.rej_disp += loc_rej_disp;
+            if (pre_bone_count <= 0) ++g_audit_cov.rej_no_bones;
+        }
         return;
     }
 
@@ -349,9 +496,21 @@ void CollectGpuSkinningModelGlobal(const void* entity_id, const u8* model_res,
 
     std::scoped_lock lk(g_cpu1_stage.mutex);
     if (!g_cpu1_stage.seen_models.emplace(pair_key).second) {
+        if (is_audit) {
+            std::scoped_lock alk(g_audit_cov.mutex);
+            ++g_audit_cov.rej_dup_model;
+        }
         return; // Already collected this exact entity/part during an earlier pass this frame!
     }
     ++g_cpu1_stage.snap.unique_models;
+    if (is_audit) {
+        std::scoped_lock alk(g_audit_cov.mutex);
+        g_audit_cov.seen_res_cur.insert(reinterpret_cast<u64>(model_res));
+        g_audit_cov.rej_flags1 += loc_rej_f1;
+        g_audit_cov.rej_lod += loc_rej_lod;
+        g_audit_cov.rej_mat_flag += loc_rej_mat;
+        g_audit_cov.rej_disp += loc_rej_disp;
+    }
 
     const u32 max_tasks = g_gpu_skinning_max_tasks.load(std::memory_order_relaxed);
     const u32 max_bones = g_gpu_skinning_max_bones.load(std::memory_order_relaxed);
@@ -602,7 +761,137 @@ u64 SealGpuSkinningFrameGlobal() noexcept {
         g_cpu1_stage.snap = GpuSkinningCpuSnapshot{};
         g_cpu1_stage.seen_models.clear();
     }
+    if (GetGpuSkinningMode() == GpuSkinningMode::Audit) {
+        std::scoped_lock alk(g_audit_cov.mutex);
+        g_audit_cov.seen_res_prev = std::move(g_audit_cov.seen_res_last);
+        g_audit_cov.seen_res_last = std::move(g_audit_cov.seen_res_cur);
+        g_audit_cov.seen_res_cur.clear();
+    }
     return g_skin_seq_ring.Publish(std::move(sealed));
+}
+
+void AuditObservePlaybackDrawGlobal(GpuSkinAuditDrawSrc src, const u8* model_res,
+                                    u64 entity_vtbl_rva, s32 pass_type, u32 count, u64 disp_lo,
+                                    u64 disp_hi) noexcept {
+    if (GetGpuSkinningMode() != GpuSkinningMode::Audit) [[likely]] {
+        return;
+    }
+    if (!IsSaneGuestPtr(model_res)) {
+        // Still record `op3_alt` calls even if `alt` had no direct `model_res` pointer!
+        if (src == GpuSkinAuditDrawSrc::Op3Alt) {
+            std::scoped_lock alk(g_audit_cov.mutex);
+            ++g_audit_cov.op3_alt_models;
+            ++g_audit_cov.unseen_op3_alt;
+            const u64 log_key = (static_cast<u64>(src) << 56u) ^ entity_vtbl_rva;
+            if (g_audit_cov.unseen_logged_count < 5u &&
+                g_audit_cov.unseen_logged_keys.emplace(log_key).second) {
+                const u32 idx = ++g_audit_cov.unseen_logged_count;
+                std::fprintf(
+                    stderr,
+                    "[VkGpuSkinning][audit-unseen] #%u src=op3_alt model_res=0x0 vtbl_rva=0x%llx "
+                    "pass_type=%d count=%u | disp=0x%016llx:0x%016llx\n",
+                    idx, static_cast<unsigned long long>(entity_vtbl_rva), pass_type, count,
+                    static_cast<unsigned long long>(disp_lo),
+                    static_cast<unsigned long long>(disp_hi));
+            }
+        }
+        return;
+    }
+
+    const s32 bone_cnt = *reinterpret_cast<const s32*>(model_res + kModelResBoneCountOffset);
+    const s32 mesh_cnt = *reinterpret_cast<const s32*>(model_res + kModelResMeshCountOffset);
+    if (mesh_cnt <= 0 || mesh_cnt > 512) {
+        return;
+    }
+    const u8* mesh_table =
+        *reinterpret_cast<const u8* const*>(model_res + kModelResMeshTableOffset);
+    void* const* mat_table =
+        *reinterpret_cast<void* const* const*>(model_res + kModelResMatTableOffset);
+    void* const* mat_table_end =
+        *reinterpret_cast<void* const* const*>(model_res + kModelResMatTableEndOffset);
+    if (!IsSaneGuestPtr(mesh_table) || !IsSaneGuestPtr(mat_table) ||
+        !IsSaneGuestPtr(mat_table_end) || mat_table_end < mat_table) {
+        return;
+    }
+    const std::size_t mat_table_count = static_cast<std::size_t>(mat_table_end - mat_table);
+
+    u32 skinned_cnt = 0u;
+    u32 streams_1s = 0u;
+    u32 streams_2s = 0u;
+    for (s32 m = 0; m < mesh_cnt; ++m) {
+        const u8* me = mesh_table + static_cast<std::size_t>(m) * kMeshEntryStride;
+        const u16 mat_idx = *reinterpret_cast<const u16*>(me + kMeshEntryMatIndexOffset);
+        if (mat_idx >= mat_table_count) {
+            continue;
+        }
+        const auto* mat = static_cast<const u8*>(mat_table[mat_idx]);
+        if (!IsSaneGuestPtr(mat) || mat[kResolvedMatIsSkinnedOffset] == 0u) {
+            continue;
+        }
+        const u64 mlo = *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset);
+        const u64 mhi = *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset + 8u);
+        if (((mlo & disp_lo) | (mhi & disp_hi)) == 0ULL) {
+            continue;
+        }
+        ++skinned_cnt;
+        const u16 num_vbs = *reinterpret_cast<const u16*>(me + kMeshEntryNumVbsOffset);
+        if (num_vbs >= 2u) {
+            ++streams_2s;
+        } else if (num_vbs == 1u) {
+            ++streams_1s;
+        }
+    }
+
+    // Ignore rigid static map/prop draws (`skinned_cnt == 0 && bone_cnt <= 1`).
+    if (skinned_cnt == 0u) {
+        return;
+    }
+
+    const u64 res_u64 = reinterpret_cast<u64>(model_res);
+    std::scoped_lock alk(g_audit_cov.mutex);
+    const bool seen = (g_audit_cov.seen_res_cur.count(res_u64) != 0u) ||
+                      (g_audit_cov.seen_res_last.count(res_u64) != 0u) ||
+                      (g_audit_cov.seen_res_prev.count(res_u64) != 0u);
+    const u32 eff_cnt = std::max(1u, count);
+    switch (src) {
+    case GpuSkinAuditDrawSrc::Op3P0:
+        ++g_audit_cov.op3_p0_models;
+        g_audit_cov.op3_p0_submeshes += skinned_cnt;
+        if (!seen) ++g_audit_cov.unseen_op3_p0;
+        break;
+    case GpuSkinAuditDrawSrc::Op3Alt:
+        ++g_audit_cov.op3_alt_models;
+        g_audit_cov.op3_alt_submeshes += skinned_cnt;
+        if (!seen) ++g_audit_cov.unseen_op3_alt;
+        break;
+    case GpuSkinAuditDrawSrc::Instanced:
+        ++g_audit_cov.inst_calls;
+        g_audit_cov.inst_total_count += eff_cnt;
+        g_audit_cov.inst_submeshes += static_cast<u64>(skinned_cnt) * eff_cnt;
+        if (!seen) ++g_audit_cov.unseen_inst;
+        break;
+    }
+
+    if (!seen && g_audit_cov.unseen_logged_count < 5u) {
+        const u64 log_key = (static_cast<u64>(src) << 56u) ^ res_u64;
+        if (g_audit_cov.unseen_logged_keys.emplace(log_key).second) {
+            const u32 idx = ++g_audit_cov.unseen_logged_count;
+            const char* src_name = (src == GpuSkinAuditDrawSrc::Op3P0)   ? "op3_p0"
+                                   : (src == GpuSkinAuditDrawSrc::Op3Alt) ? "op3_alt"
+                                                                          : "inst";
+            const u32 is_glob = (model_res[kModelResIsGlobalBoneOffset] != 0u) ? 1u : 0u;
+            std::fprintf(
+                stderr,
+                "[VkGpuSkinning][audit-unseen] #%u src=%s model_res=0x%llx vtbl_rva=0x%llx "
+                "pass_type=%d count=%u | mesh=%d skinned_cnt=%u bone_cnt=%d(glob=%u) "
+                "streams(1s=%u 2s=%u) disp=0x%016llx:0x%016llx\n",
+                idx, src_name, static_cast<unsigned long long>(res_u64),
+                static_cast<unsigned long long>(entity_vtbl_rva), pass_type, eff_cnt, mesh_cnt,
+                skinned_cnt, bone_cnt, is_glob, streams_1s, streams_2s,
+                static_cast<unsigned long long>(disp_lo),
+                static_cast<unsigned long long>(disp_hi));
+        }
+    }
 }
 
 // ============================================================================
@@ -635,6 +924,10 @@ VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& sched
 
     mode_ = requested;
     slot_allocator_.Reset(pool_.max_vertices, pool_.retire_grace_frames);
+    if (mode_ == GpuSkinningMode::Audit) {
+        std::scoped_lock alk(g_audit_cov.mutex);
+        g_audit_cov.ResetAll();
+    }
     g_gpu_skinning_max_tasks.store(pool_.max_tasks, std::memory_order_release);
     g_gpu_skinning_max_bones.store(pool_.max_bones, std::memory_order_release);
     g_gpu_skinning_mode.store(static_cast<u8>(mode_), std::memory_order_release);
@@ -1392,6 +1685,64 @@ void VkGpuSkinningPass::MaybeLogPeriodicStats(u64 now_ns) {
         static_cast<unsigned long long>(stats_.seq_miss),
         static_cast<unsigned long long>(stats_.seq_miss),
         static_cast<unsigned long long>(stats_.ring_waits));
+
+    if (mode_ == GpuSkinningMode::Audit) {
+        u64 calls_tot, r_pass, r_null, r_rdy, r_bone, r_dup, r_f1, r_lod, r_disp, r_mat;
+        u64 vt_gx, vt_asm, vt_oth;
+        std::array<u64, 4> rvas{};
+        u32 rva_cnt = 0u;
+        u64 p0_m, p0_s, p0_u, alt_m, alt_s, alt_u, in_c, in_cnt, in_s, in_u;
+        {
+            std::scoped_lock alk(g_audit_cov.mutex);
+            calls_tot = g_audit_cov.calls_total;
+            r_pass = g_audit_cov.rej_pass;
+            r_null = g_audit_cov.rej_null_res;
+            r_rdy = g_audit_cov.rej_not_ready;
+            r_bone = g_audit_cov.rej_no_bones;
+            r_dup = g_audit_cov.rej_dup_model;
+            r_f1 = g_audit_cov.rej_flags1;
+            r_lod = g_audit_cov.rej_lod;
+            r_disp = g_audit_cov.rej_disp;
+            r_mat = g_audit_cov.rej_mat_flag;
+            vt_gx = g_audit_cov.vt_gxmodel;
+            vt_asm = g_audit_cov.vt_asm;
+            vt_oth = g_audit_cov.vt_other;
+            rvas = g_audit_cov.vt_other_rvas;
+            rva_cnt = g_audit_cov.vt_other_rva_cnt;
+            p0_m = g_audit_cov.op3_p0_models;
+            p0_s = g_audit_cov.op3_p0_submeshes;
+            p0_u = g_audit_cov.unseen_op3_p0;
+            alt_m = g_audit_cov.op3_alt_models;
+            alt_s = g_audit_cov.op3_alt_submeshes;
+            alt_u = g_audit_cov.unseen_op3_alt;
+            in_c = g_audit_cov.inst_calls;
+            in_cnt = g_audit_cov.inst_total_count;
+            in_s = g_audit_cov.inst_submeshes;
+            in_u = g_audit_cov.unseen_inst;
+            g_audit_cov.ResetWindowCounters();
+        }
+        std::fprintf(
+            stderr,
+            "[VkGpuSkinning][audit-cov] calls=%llu | vtbl(gx=%llu asm=%llu other=%llu "
+            "[0x%llx,0x%llx,0x%llx,0x%llx](%u)) | rej(pass=%llu null=%llu rdy=%llu bones=%llu "
+            "dup=%llu f1=%llu lod=%llu disp=%llu mat1d=%llu)\n"
+            "[VkGpuSkinning][audit-cov] playback(GBuf): op3_p0=%llu(sub=%llu unseen=%llu) "
+            "op3_alt=%llu(sub=%llu unseen=%llu) inst=%llu(cnt=%llu sub=%llu unseen=%llu)\n",
+            static_cast<unsigned long long>(calls_tot), static_cast<unsigned long long>(vt_gx),
+            static_cast<unsigned long long>(vt_asm), static_cast<unsigned long long>(vt_oth),
+            static_cast<unsigned long long>(rvas[0]), static_cast<unsigned long long>(rvas[1]),
+            static_cast<unsigned long long>(rvas[2]), static_cast<unsigned long long>(rvas[3]),
+            rva_cnt, static_cast<unsigned long long>(r_pass),
+            static_cast<unsigned long long>(r_null), static_cast<unsigned long long>(r_rdy),
+            static_cast<unsigned long long>(r_bone), static_cast<unsigned long long>(r_dup),
+            static_cast<unsigned long long>(r_f1), static_cast<unsigned long long>(r_lod),
+            static_cast<unsigned long long>(r_disp), static_cast<unsigned long long>(r_mat),
+            static_cast<unsigned long long>(p0_m), static_cast<unsigned long long>(p0_s),
+            static_cast<unsigned long long>(p0_u), static_cast<unsigned long long>(alt_m),
+            static_cast<unsigned long long>(alt_s), static_cast<unsigned long long>(alt_u),
+            static_cast<unsigned long long>(in_c), static_cast<unsigned long long>(in_cnt),
+            static_cast<unsigned long long>(in_s), static_cast<unsigned long long>(in_u));
+    }
 }
 
 } // namespace Vulkan

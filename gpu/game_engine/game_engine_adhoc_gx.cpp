@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "game_engine/game_engine_runtime.h"
+#include "render/gpu_skinning_types.h"
 
 namespace Vulkan {
 void NoteLegacyGbufTexBind(bool used_ovr) noexcept;
@@ -30,10 +31,15 @@ void RecordLegacyGbufPlainProbe(u64 diff0_va, u64 norm0_va, u32 flags) noexcept;
 void RecordLegacyGbufOvrProbe(u64 ovr_diff0_va, u64 ovr_norm0_va, u64 slot_diff0_va,
                               u64 slot_norm0_va, u32 flags) noexcept;
 bool GpuSkinningEnabledGlobal() noexcept;
+GpuSkinningMode GetGpuSkinningMode() noexcept;
 void CollectGpuSkinningModelGlobal(const void* entity_id, const u8* model_res,
                                    const u8* skin_cache, const void* custom_hook,
-                                   u64 cloth_hook_vtbl, u64 disp_lo, u64 disp_hi,
-                                   u32 pass_id) noexcept;
+                                   u64 cloth_hook_vtbl, u64 disp_lo, u64 disp_hi, u32 pass_id,
+                                   u64 ge_image_base) noexcept;
+enum class GpuSkinAuditDrawSrc : u8;
+void AuditObservePlaybackDrawGlobal(GpuSkinAuditDrawSrc src, const u8* model_res,
+                                    u64 entity_vtbl_rva, s32 pass_type, u32 count, u64 disp_lo,
+                                    u64 disp_hi) noexcept;
 } // namespace Vulkan
 
 namespace BbGameEngine {
@@ -1996,6 +2002,27 @@ void* PS4_SYSV_ABI GameEngine_EnvBankB_Lookup(u8* host, const std::uint32_t* key
 void PS4_SYSV_ABI GameEngine_InstancedDraw_RecordPass(u8* render_ctx, u8* model_res, void* arg_rdx,
                                                       void** items, std::uint32_t count,
                                                       u8* param) noexcept {
+    if (Vulkan::GetGpuSkinningMode() == Vulkan::GpuSkinningMode::Audit) [[unlikely]] {
+        const std::uint32_t pass_id = *reinterpret_cast<const std::uint32_t*>(render_ctx + 0x114);
+        const std::int32_t pass_type = *reinterpret_cast<const std::int32_t*>(param + 0x00);
+        if (pass_id == 0x3eu || pass_type == 4 || pass_type == 5) {
+            std::uint64_t dlo = ~0ULL;
+            std::uint64_t dhi = ~0ULL;
+            std::uint64_t hook_vtbl_rva = 0ULL;
+            if (count > 0u && items != nullptr && items[0] != nullptr) {
+                const auto* item0 = static_cast<const u8*>(items[0]);
+                dlo = *reinterpret_cast<const std::uint64_t*>(item0 + 0x20);
+                dhi = *reinterpret_cast<const std::uint64_t*>(item0 + 0x28);
+                if (void* const ch = *reinterpret_cast<void* const*>(item0 + 0x18)) {
+                    const std::uint64_t v = *reinterpret_cast<const std::uint64_t*>(ch);
+                    hook_vtbl_rva = (v >= g_ge_image_base) ? (v - g_ge_image_base) : v;
+                }
+            }
+            Vulkan::AuditObservePlaybackDrawGlobal(
+                static_cast<Vulkan::GpuSkinAuditDrawSrc>(2u), model_res, hook_vtbl_rva, pass_type,
+                count, dlo, dhi);
+        }
+    }
     auto* const gx_state = *GuestPtr<u8*>(0x5540dd8ULL);
     const bool batch_enabled = (gx_state[0x78bf] != 0u) && (param[0x1a8] != 0u);
     const bool opt = NativeOptActive();
@@ -5565,6 +5592,24 @@ void PS4_SYSV_ABI GameEngine_SingleModelDraw_Op3(u8* self, u8* pass_ctx,
 
     u8* const alt = *reinterpret_cast<u8* const*>(cmd_payload + 0x08);
     if (alt != nullptr) {
+        if (Vulkan::GetGpuSkinningMode() == Vulkan::GpuSkinningMode::Audit) [[unlikely]] {
+            const std::uint32_t pass_id = *reinterpret_cast<const std::uint32_t*>(pass_ctx + 0x114);
+            const std::int32_t pass_type = *reinterpret_cast<const std::int32_t*>(alt + 0x00);
+            if (pass_id == 0x3eu || pass_type == 4 || pass_type == 5) {
+                const std::uint64_t sv = self ? *reinterpret_cast<const std::uint64_t*>(self) : 0ULL;
+                const std::uint64_t vtbl_rva =
+                    (sv >= g_ge_image_base) ? (sv - g_ge_image_base) : sv;
+                const u8* mres = *reinterpret_cast<const u8* const*>(alt + 0x178);
+                if (mres == nullptr && vtbl_rva == 0x53a2ac0ULL && self != nullptr) {
+                    mres = *reinterpret_cast<const u8* const*>(self + 0x50);
+                }
+                const std::uint64_t dlo = *reinterpret_cast<const std::uint64_t*>(alt + 0xe0);
+                const std::uint64_t dhi = *reinterpret_cast<const std::uint64_t*>(alt + 0xe8);
+                Vulkan::AuditObservePlaybackDrawGlobal(
+                    static_cast<Vulkan::GpuSkinAuditDrawSrc>(1u), mres, vtbl_rva, pass_type, 1u,
+                    dlo, dhi);
+            }
+        }
         void* const p0 = *reinterpret_cast<void* const*>(cmd_payload + 0x00);
         ResolveFn<InitDrawObjFn>(0x224c940ULL)(draw_obj, pass_ctx + 0x720, pass_ctx + 0x440,
                                                alt + 0x10);
@@ -5611,6 +5656,20 @@ void PS4_SYSV_ABI GameEngine_SingleModelDraw_Op3(u8* self, u8* pass_ctx,
     const std::uint64_t lod_q = *reinterpret_cast<const std::uint64_t*>(p0 + 0x08);
     *reinterpret_cast<std::uint64_t*>(param + 0x170) = lod_q;
     u8* const model_res = *reinterpret_cast<u8**>(p0 + 0x00);
+    if (Vulkan::GetGpuSkinningMode() == Vulkan::GpuSkinningMode::Audit) [[unlikely]] {
+        const std::uint32_t pass_id = *reinterpret_cast<const std::uint32_t*>(pass_ctx + 0x114);
+        if (pass_id == 0x3eu || pass_type == 4 || pass_type == 5) {
+            const std::uint64_t sv = self ? *reinterpret_cast<const std::uint64_t*>(self) : 0ULL;
+            const std::uint64_t vtbl_rva = (sv >= g_ge_image_base) ? (sv - g_ge_image_base) : sv;
+            const std::uint64_t dlo =
+                item ? *reinterpret_cast<const std::uint64_t*>(item + 0x20) : ~0ULL;
+            const std::uint64_t dhi =
+                item ? *reinterpret_cast<const std::uint64_t*>(item + 0x28) : ~0ULL;
+            Vulkan::AuditObservePlaybackDrawGlobal(
+                static_cast<Vulkan::GpuSkinAuditDrawSrc>(0u), model_res, vtbl_rva, pass_type, 1u,
+                dlo, dhi);
+        }
+    }
     *reinterpret_cast<u8**>(param + 0x178) = model_res;
     u8* const p10 = *reinterpret_cast<u8**>(item + 0x10);
     *reinterpret_cast<void**>(param + 0x180) = *reinterpret_cast<void**>(p10 + 0x30);
@@ -6592,9 +6651,12 @@ void PS4_SYSV_ABI GameEngine_ModelDraw_FilterAndDispatch(u8* obj, u8* pass_ctx, 
     std::uint64_t vis_lo = ~0ULL;
     std::uint64_t vis_hi = ~0ULL;
 
-    if (model_res != nullptr) {
-        if (Vulkan::GpuSkinningEnabledGlobal() &&
-            (pass_id == 0x3eu || (pass_id >= 1u && pass_id <= 0x34u))) [[unlikely]] {
+    if (Vulkan::GpuSkinningEnabledGlobal()) [[unlikely]] {
+        const bool is_audit = (Vulkan::GetGpuSkinningMode() == Vulkan::GpuSkinningMode::Audit);
+        const bool want_collect =
+            (model_res != nullptr && (pass_id == 0x3eu || (pass_id >= 1u && pass_id <= 0x34u))) ||
+            is_audit;
+        if (want_collect) {
             const void* const custom_hook =
                 emit_params ? *reinterpret_cast<void* const*>(emit_params + 0x20) : nullptr;
             const std::uint64_t disp_lo =
@@ -6604,10 +6666,15 @@ void PS4_SYSV_ABI GameEngine_ModelDraw_FilterAndDispatch(u8* obj, u8* pass_ctx, 
                 draw_param_src ? *reinterpret_cast<const std::uint64_t*>(draw_param_src + 0xd8)
                                : ~0ULL;
             // Sealed Havok Cloth `p40` vtable (`0xfd3a80: lea rax,[0x52f54a0]; add rax,0x10`).
-            const std::uint64_t cloth_hook_vtbl = static_cast<std::uint64_t>(ResolveVma(0x52f54b0ULL));
-            Vulkan::CollectGpuSkinningModelGlobal(obj, model_res, skin_cache, custom_hook,
-                                                  cloth_hook_vtbl, disp_lo, disp_hi, pass_id);
+            const std::uint64_t cloth_hook_vtbl =
+                static_cast<std::uint64_t>(ResolveVma(0x52f54b0ULL));
+            Vulkan::CollectGpuSkinningModelGlobal(
+                obj, model_res, skin_cache, custom_hook, cloth_hook_vtbl, disp_lo, disp_hi,
+                pass_id, static_cast<std::uint64_t>(g_ge_image_base));
         }
+    }
+
+    if (model_res != nullptr) {
         if (model_res[0x24e] != 0u && bundle.p48_extra_cb == nullptr) {
             bundle.p48_extra_cb =
                 (*GuestPtr<u8>(0x513b310ULL) != 0u) ? GuestPtr<void>(0x53bf1f0ULL) : nullptr;

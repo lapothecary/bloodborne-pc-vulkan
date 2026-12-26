@@ -86,8 +86,22 @@ struct GpuSkinningCpuSnapshot {
 /// and all other callers WITHOUT ever dereferencing caller-specific `entity_id` struct offsets.
 void CollectGpuSkinningModelGlobal(const void* entity_id, const u8* model_res,
                                    const u8* skin_cache, const void* custom_hook,
-                                   u64 cloth_hook_vtbl, u64 disp_lo, u64 disp_hi,
-                                   u32 pass_id) noexcept;
+                                   u64 cloth_hook_vtbl, u64 disp_lo, u64 disp_hi, u32 pass_id,
+                                   u64 ge_image_base) noexcept;
+
+/// Playback source identifier for Audit-only (`BB_GPU_SKINNING == 2`) coverage comparison.
+enum class GpuSkinAuditDrawSrc : u8 {
+    Op3P0 = 0,
+    Op3Alt = 1,
+    Instanced = 2,
+};
+
+/// Audit-only (`BB_GPU_SKINNING == 2`) observer invoked from `SingleModelDraw_Op3` (`0x2250690`)
+/// and `InstancedDraw_RecordPass` (`0x2254a10`) for G-Buffer draws to detect any skinned model
+/// bypassing `0x224df10` or filtered before `total_skinned_submeshes`. Zero cost in Off/Active.
+void AuditObservePlaybackDrawGlobal(GpuSkinAuditDrawSrc src, const u8* model_res,
+                                    u64 entity_vtbl_rva, s32 pass_type, u32 count, u64 disp_lo,
+                                    u64 disp_hi) noexcept;
 
 /// Seals the CPU-1 frame snapshot into `GpuSkinningSeqRing<16>` and returns its monotonic `snap_seq`
 /// (`>= 1`, or `0` when `BB_GPU_SKINNING == 0`).
