@@ -128,7 +128,7 @@ layout(push_constant) uniform GbufCullPush {
     uint max_draws_per_bucket;
     uint bisect_min_inst; // 0xFFFFFFFFu = disabled
     uint bisect_max_inst;
-    uint phase;           // 0 = Phase 1, 1 = Phase 2, 2 = Setup P2 indirect dispatch
+    uint phase;           // 0 = Phase 1, 1 = Phase 2 (dispatched indirectly via lockless DispX)
     uint max_candidates;
 } pc;
 

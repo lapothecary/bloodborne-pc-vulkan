@@ -35,7 +35,7 @@ struct GbufCullPushConstants {
     u32 max_draws_per_bucket;
     u32 bisect_min_inst; // 0xFFFFFFFFu = disabled
     u32 bisect_max_inst;
-    u32 phase;          // 0 = Phase 1, 1 = Phase 2, 2 = Setup P2 indirect dispatch
+    u32 phase;          // 0 = Phase 1, 1 = Phase 2 (dispatched indirectly via lockless DispX)
     u32 max_candidates; // Phase 2 candidate buffer capacity
 };
 static_assert(sizeof(GbufCullPushConstants) == 24u);
@@ -441,6 +441,66 @@ bool VkGbufMdiPass::EnsureHiZPyramid(u32 src_w, u32 src_h) {
     }
 
     const vk::Device dev = instance.GetDevice();
+    // Build the new pyramid completely into local handles so any view-creation failure during a
+    // live resize cleans up ONLY the partially constructed `new_*` resources without touching
+    // `hiz_dummy_image_` / `hiz_dummy_view_` (zero UAF and clean fallback to `hiz_active = false`).
+    VideoCore::HostImage new_pyramid(dev, instance.GetAllocator());
+    new_pyramid.Create(vk::ImageCreateInfo{
+        .imageType = vk::ImageType::e2D,
+        .format = vk::Format::eR32Sfloat,
+        .extent = vk::Extent3D{want.mip0_w, want.mip0_h, 1u},
+        .mipLevels = want.mip_count,
+        .arrayLayers = 1u,
+        .samples = vk::SampleCountFlagBits::e1,
+        .tiling = vk::ImageTiling::eOptimal,
+        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage,
+        .sharingMode = vk::SharingMode::eExclusive,
+        .initialLayout = vk::ImageLayout::eUndefined,
+    });
+    if (!new_pyramid) {
+        return false;
+    }
+
+    auto destroy_new_partial = [&](vk::ImageView full_v,
+                                   const std::array<vk::ImageView, 12>& mip_vs) {
+        for (vk::ImageView v : mip_vs) {
+            if (v) {
+                dev.destroyImageView(v);
+            }
+        }
+        if (full_v) {
+            dev.destroyImageView(full_v);
+        }
+        new_pyramid.Destroy();
+    };
+
+    auto [rf, new_full_view] = dev.createImageView(vk::ImageViewCreateInfo{
+        .image = new_pyramid,
+        .viewType = vk::ImageViewType::e2D,
+        .format = vk::Format::eR32Sfloat,
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, want.mip_count, 0u, 1u},
+    });
+    std::array<vk::ImageView, 12> new_mip_views{};
+    if (rf != vk::Result::eSuccess || !new_full_view) {
+        destroy_new_partial(vk::ImageView{}, new_mip_views);
+        return false;
+    }
+
+    for (u32 m = 0u; m < want.mip_count; ++m) {
+        auto [rm, mv] = dev.createImageView(vk::ImageViewCreateInfo{
+            .image = new_pyramid,
+            .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR32Sfloat,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, m, 1u, 0u, 1u},
+        });
+        if (rm != vk::Result::eSuccess || !mv) {
+            destroy_new_partial(new_full_view, new_mip_views);
+            return false;
+        }
+        new_mip_views[m] = mv;
+    }
+
+    // All new views succeeded: defer-destroy any previous pyramid and atomically swap in `new_*`.
     if (hiz_pyramid_ || hiz_full_view_) {
         vk::ImageView old_full = std::exchange(hiz_full_view_, vk::ImageView{});
         auto old_mips = hiz_mip_views_;
@@ -458,51 +518,14 @@ bool VkGbufMdiPass::EnsureHiZPyramid(u32 src_w, u32 src_h) {
             old_img.Destroy();
         });
     }
+    hiz_pyramid_ = std::move(new_pyramid);
+    hiz_full_view_ = new_full_view;
+    hiz_mip_views_ = new_mip_views;
+    hiz_dims_ = want;
     hiz_pyramid_in_read_layout_ = false;
     prev_hiz_valid_ = false;
-
-    hiz_pyramid_ = VideoCore::HostImage(dev, instance.GetAllocator());
-    hiz_pyramid_.Create(vk::ImageCreateInfo{
-        .imageType = vk::ImageType::e2D,
-        .format = vk::Format::eR32Sfloat,
-        .extent = vk::Extent3D{want.mip0_w, want.mip0_h, 1u},
-        .mipLevels = want.mip_count,
-        .arrayLayers = 1u,
-        .samples = vk::SampleCountFlagBits::e1,
-        .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage,
-        .sharingMode = vk::SharingMode::eExclusive,
-        .initialLayout = vk::ImageLayout::eUndefined,
-    });
     Vulkan::SetObjectName(dev, vk::Image(hiz_pyramid_), "GbufMdiMaxZHiZPyramid");
-
-    auto [rf, fv] = dev.createImageView(vk::ImageViewCreateInfo{
-        .image = hiz_pyramid_,
-        .viewType = vk::ImageViewType::e2D,
-        .format = vk::Format::eR32Sfloat,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, want.mip_count, 0u, 1u},
-    });
-    if (rf != vk::Result::eSuccess || !fv) {
-        hiz_pyramid_.Destroy();
-        return false;
-    }
-    hiz_full_view_ = fv;
     Vulkan::SetObjectName(dev, hiz_full_view_, "GbufMdiMaxZHiZFullView");
-
-    for (u32 m = 0u; m < want.mip_count; ++m) {
-        auto [rm, mv] = dev.createImageView(vk::ImageViewCreateInfo{
-            .image = hiz_pyramid_,
-            .viewType = vk::ImageViewType::e2D,
-            .format = vk::Format::eR32Sfloat,
-            .subresourceRange = {vk::ImageAspectFlagBits::eColor, m, 1u, 0u, 1u},
-        });
-        if (rm != vk::Result::eSuccess || !mv) {
-            DestroyHiZResourcesImmediate();
-            return false;
-        }
-        hiz_mip_views_[m] = mv;
-    }
-    hiz_dims_ = want;
 
     std::fprintf(stderr,
                  "[VkGbufMdiPass] Allocated autonomous Max-Z Hi-Z pyramid %ux%u (%u mips, %.2f MiB "

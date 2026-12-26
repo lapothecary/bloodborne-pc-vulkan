@@ -137,21 +137,19 @@ void main() {
     const vec2 uv0 = in_uv0_lm.xy;
     const vec2 uv_lm = in_uv0_lm.zw;
 
-    // Precompute all UV derivatives in uniform control flow before any divergent sampler/DOL branch.
+    // Compute base UV0 derivatives ONCE in uniform control flow and scale linearly by per-map
+    // `mat.uv_scale` (since `d/dx xform_uv(s, uv) == d/dx(uv) * s`), minimizing live VGPRs.
     // Scale material gradients by `exp2(SceneMipBias)` (`screen_size_pad.z`, 1.0 at native) because
     // explicit `textureGrad` ignores `VkSamplerCreateInfo::mipLodBias` (Vulkan Spec §16.8.7).
     const float lod_scale = (frame_ubo.screen_size_pad.z > 0.0) ? frame_ubo.screen_size_pad.z : 1.0;
-    const vec2 uv_norm0 = xform_uv(mat.uv_scale23.xy, uv0);
-    const vec2 uv_diff0 = xform_uv(mat.uv_scale01.xy, uv0);
-    const vec2 ddx_norm0 = dFdx(uv_norm0) * lod_scale;
-    const vec2 ddy_norm0 = dFdy(uv_norm0) * lod_scale;
-    const vec2 ddx_diff0 = dFdx(uv_diff0) * lod_scale;
-    const vec2 ddy_diff0 = dFdy(uv_diff0) * lod_scale;
-    const vec2 ddx_lm = dFdx(uv_lm);
-    const vec2 ddy_lm = dFdy(uv_lm);
+    const vec2 ddx_uv0 = dFdx(uv0) * lod_scale;
+    const vec2 ddy_uv0 = dFdy(uv0) * lod_scale;
 
     // Stage 1: Normal map -> TBN -> N (exact parity with ps_bb10e440_gbuf.frag:80-89)
-    const vec4 tex0 = sample_bindless_grad(norm0_slot, samp_base, uv_norm0, ddx_norm0, ddy_norm0);
+    const vec2 uv_norm0 = xform_uv(mat.uv_scale23.xy, uv0);
+    const vec4 tex0 = sample_bindless_grad(norm0_slot, samp_base, uv_norm0,
+                                           ddx_uv0 * mat.uv_scale23.xy,
+                                           ddy_uv0 * mat.uv_scale23.xy);
     const vec3 n_unit = safe_norm(in_normal);
     const vec3 N_vert = gl_FrontFacing ? n_unit : -n_unit;
     const vec3 T_vert = safe_norm(in_tangent.xyz);
@@ -164,6 +162,12 @@ void main() {
 
     // Stage 2: Lightmap direction (`dol2_slot` = PS T# slot 27 = `g_DOLTexture2`, sealed from
     // `GXFlver_ColDifSpcBumpDOL_Gbuf.ppo` `s_load_dwordx16 off=0xd0`) + Gloss (`ps_bb10e440_gbuf.frag:92-119`)
+    // Uniform control flow (no discard in shader): compute `uv_lm` gradients directly before Stage 2.
+    const vec2 ddx_lm = dFdx(uv_lm);
+    const vec2 ddy_lm = dFdy(uv_lm);
+    const vec2 uv_diff0 = xform_uv(mat.uv_scale01.xy, uv0);
+    const vec2 ddx_diff0 = ddx_uv0 * mat.uv_scale01.xy;
+    const vec2 ddy_diff0 = ddy_uv0 * mat.uv_scale01.xy;
     const vec4 tex1 =
         (dol2_slot != 2u) ? sample_bindless_grad(dol2_slot, samp_lm, uv_lm, ddx_lm, ddy_lm) : vec4(0.0);
     const mediump float tex3_x =

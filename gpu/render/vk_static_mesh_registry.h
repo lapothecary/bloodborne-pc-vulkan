@@ -329,9 +329,11 @@ public:
     static void SealCullBatchGlobal(u32 batch_id) noexcept;
     static void SealActiveCullBatchByKindGlobal(u32 pass_kind) noexcept;
 
-    /// Fetches all queued views belonging to `batch_id` on CPU 3 for batched `shadow_cull.comp`.
-    [[nodiscard]] bool TryFetchCullBatch(u32 batch_id,
-                                         std::vector<ShadowMdiViewSubmit>& out_views) const;
+    /// Fetches all queued views (and optional per-batch `entity_live_state` snapshot) belonging
+    /// to `batch_id` on CPU 3 for batched `shadow_cull.comp`.
+    [[nodiscard]] bool TryFetchCullBatch(u32 batch_id, std::vector<ShadowMdiViewSubmit>& out_views,
+                                         std::vector<u32>* out_entity_states = nullptr,
+                                         bool* out_entity_states_valid = nullptr) const;
 
     /// Flushes host-written `GpuShadowCullView[0..view_count)` for `ring_idx` before compute dispatch.
     void FlushCullViewBuffer(u32 ring_idx, u32 view_count) noexcept;
@@ -426,9 +428,12 @@ public:
                                BindlessRegistry* bindless = nullptr);
 
     /// Acquires a free `kShadowMdiFramesInFlight` ring slot (waiting/skipping safely if needed),
-    /// copies the latest `EntityLiveState` snapshot into `entity_state_mapped`, and returns
-    /// buffer handles for batched `shadow_cull.comp` + `vkCmdDrawIndexedIndirectCount`.
-    [[nodiscard]] bool AcquireCullRingSlot(ShadowMdiRingSlot& out_slot, u32& out_instance_count);
+    /// copies the per-batch `EntityLiveState` snapshot (falling back to live atomics when absent)
+    /// into `entity_state_mapped`, and returns buffer handles for batched `shadow_cull.comp` + MDI.
+    [[nodiscard]] bool AcquireCullRingSlot(ShadowMdiRingSlot& out_slot, u32& out_instance_count,
+                                           const u32* snap_entity_states = nullptr,
+                                           u32 snap_entity_states_hw = 0u,
+                                           bool has_entity_states_snap = false);
 
     /// Records the GPU timeline tick that owns the ring slot after the batch is submitted.
     void MarkCullRingSlotUsed(u32 ring_idx, u64 submit_tick) noexcept;

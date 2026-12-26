@@ -48,6 +48,43 @@ inline constexpr uint32_t kMaxSubmeshesPerEntity = 64u;
 inline constexpr uint32_t kInvalidMeshId = 0xFFFFFFFFu;
 inline constexpr uint32_t kInvalidEntitySlot = 0xFFFFFFFFu;
 
+/// Compact-VRAM threshold (`<= 6.5 GiB`, 1:1 with `TextureCache::TightVramCollectorLimit` and
+/// `Instance::IsTightVramDevice()`): keeps GPU-Driven Modules 1–4 DeviceLocal footprint compact
+/// (`~88.9 MiB` vs `~228.3 MiB`, saving `~139.4 MiB`) on 4 GB and 6 GB GPUs (refs Issue #81).
+inline constexpr uint64_t kTightVramPoolLimitBytes = (6ULL << 30) + (512ULL << 20);
+
+[[nodiscard]] constexpr bool IsTightVramPoolDevice(bool is_integrated, uint64_t physical_vram_bytes,
+                                                   uint64_t total_memory_budget) noexcept {
+    if (!is_integrated) {
+        return physical_vram_bytes > 0u && physical_vram_bytes <= kTightVramPoolLimitBytes;
+    }
+    return total_memory_budget > 0u && total_memory_budget <= kTightVramPoolLimitBytes;
+}
+
+struct StaticMeshRegistryPoolProfile {
+    uint32_t u16_cap_indices{48u << 20};
+    uint32_t u32_cap_indices{8u << 20};
+    uint32_t shadow_max_draws_per_view_bucket{1536u};
+    uint32_t shadow_cull_ring_slots{kShadowMdiCullRingSlots};
+    uint64_t upload_staging_bytes{4ULL << 20};
+    uint32_t gbuf_max_draws_per_bucket{4096u};
+};
+
+[[nodiscard]] constexpr StaticMeshRegistryPoolProfile ComputeStaticMeshRegistryPoolProfile(
+    bool tight_vram) noexcept {
+    if (tight_vram) {
+        return StaticMeshRegistryPoolProfile{
+            .u16_cap_indices = 16u << 20,                  // 32 MiB (vs 96 MiB)
+            .u32_cap_indices = 2u << 20,                   //  8 MiB (vs 32 MiB)
+            .shadow_max_draws_per_view_bucket = 1024u,     // 1024 (vs 1536)
+            .shadow_cull_ring_slots = 16u,                 // 16 slots (vs 32)
+            .upload_staging_bytes = 2ULL << 20,            // 2 MiB/slot (vs 4 MiB)
+            .gbuf_max_draws_per_bucket = 2048u,            // 2048 (vs 4096)
+        };
+    }
+    return StaticMeshRegistryPoolProfile{};
+}
+
 enum class ShadowMdiMode : uint32_t {
     Off = 0u,
     Active = 1u,
@@ -755,7 +792,9 @@ struct ShadowCullBatchRing {
         uint32_t pass_kind{0u};
         uint32_t view_count{0u};
         bool sealed{false};
+        bool entity_states_valid{false};
         std::array<ShadowMdiViewSubmit, kMaxCullViewsPerBatch> views{};
+        std::vector<uint32_t> entity_states_snap{};
     };
 
     std::array<Slot, kSlots> slots{};
@@ -766,8 +805,22 @@ struct ShadowCullBatchRing {
         return (pass_kind == 1u) ? 1u : 0u;
     }
 
+    static void CaptureEntityStatesToSlot(Slot& slot, const std::atomic<uint32_t>* live_states,
+                                          uint32_t live_hw) noexcept {
+        if (live_states == nullptr) {
+            return;
+        }
+        const uint32_t clamped_hw = std::min<uint32_t>(live_hw, kMaxStaticMeshEntities);
+        slot.entity_states_snap.resize(clamped_hw);
+        for (uint32_t i = 0u; i < clamped_hw; ++i) {
+            slot.entity_states_snap[i] = live_states[i].load(std::memory_order_acquire);
+        }
+        slot.entity_states_valid = true;
+    }
+
     bool Enqueue(uint32_t frame_id, const ShadowMdiViewSubmit& view, uint32_t& out_batch_id,
-                 uint32_t& out_view_idx) noexcept {
+                 uint32_t& out_view_idx, const std::atomic<uint32_t>* live_states = nullptr,
+                 uint32_t live_hw = 0u) noexcept {
         out_batch_id = 0u;
         out_view_idx = 0u;
         const uint32_t kind = NormalizeKind(view.pass_kind);
@@ -792,23 +845,30 @@ struct ShadowCullBatchRing {
             slot->pass_kind = kind;
             slot->view_count = 0u;
             slot->sealed = false;
+            slot->entity_states_valid = false;
+            slot->entity_states_snap.clear();
         }
         const uint32_t vidx = slot->view_count++;
         slot->views[vidx] = view;
         slot->views[vidx].pass_kind = kind;
         slot->views[vidx].cull.output_view_idx = vidx;
+        CaptureEntityStatesToSlot(*slot, live_states, live_hw);
         out_batch_id = slot->batch_id;
         out_view_idx = vidx;
         return true;
     }
 
-    bool Seal(uint32_t batch_id) noexcept {
+    bool Seal(uint32_t batch_id, const std::atomic<uint32_t>* live_states = nullptr,
+              uint32_t live_hw = 0u) noexcept {
         if (batch_id == 0u) {
             return false;
         }
         auto& slot = slots[batch_id & (kSlots - 1u)];
         if (slot.batch_id != batch_id) {
             return false;
+        }
+        if (!slot.sealed) {
+            CaptureEntityStatesToSlot(slot, live_states, live_hw);
         }
         slot.sealed = true;
         const uint32_t kind = NormalizeKind(slot.pass_kind);
@@ -818,7 +878,8 @@ struct ShadowCullBatchRing {
         return true;
     }
 
-    bool SealActiveByKind(uint32_t pass_kind) noexcept {
+    bool SealActiveByKind(uint32_t pass_kind, const std::atomic<uint32_t>* live_states = nullptr,
+                          uint32_t live_hw = 0u) noexcept {
         const uint32_t kind = NormalizeKind(pass_kind);
         const uint32_t bid = active_batch_id[kind];
         if (bid == 0u) {
@@ -827,14 +888,25 @@ struct ShadowCullBatchRing {
         active_batch_id[kind] = 0u;
         auto& slot = slots[bid & (kSlots - 1u)];
         if (slot.batch_id == bid) {
+            if (!slot.sealed) {
+                CaptureEntityStatesToSlot(slot, live_states, live_hw);
+            }
             slot.sealed = true;
             return true;
         }
         return false;
     }
 
-    bool TryFetch(uint32_t batch_id, std::vector<ShadowMdiViewSubmit>& out_views) {
+    bool TryFetch(uint32_t batch_id, std::vector<ShadowMdiViewSubmit>& out_views,
+                  std::vector<uint32_t>* out_entity_states = nullptr,
+                  bool* out_entity_states_valid = nullptr) {
         out_views.clear();
+        if (out_entity_states) {
+            out_entity_states->clear();
+        }
+        if (out_entity_states_valid) {
+            *out_entity_states_valid = false;
+        }
         if (batch_id == 0u) {
             return false;
         }
@@ -853,6 +925,12 @@ struct ShadowCullBatchRing {
             }
         }
         out_views.assign(slot.views.begin(), slot.views.begin() + slot.view_count);
+        if (out_entity_states && slot.entity_states_valid) {
+            *out_entity_states = slot.entity_states_snap;
+            if (out_entity_states_valid) {
+                *out_entity_states_valid = true;
+            }
+        }
         return true;
     }
 };

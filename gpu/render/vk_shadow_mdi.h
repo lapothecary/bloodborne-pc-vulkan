@@ -143,6 +143,7 @@ private:
     u32 active_batch_id_{0};
     ShadowMdiRingSlot active_ring_{};
     std::vector<ShadowMdiViewSubmit> active_batch_views_;
+    std::vector<u32> active_batch_entity_states_;
 
     ShadowMdiPassStats stats_{};
     u64 last_log_ns_{0};

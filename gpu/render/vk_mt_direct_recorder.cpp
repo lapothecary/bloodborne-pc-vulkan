@@ -1579,6 +1579,9 @@ void UpdateWorkerDynamicStateFull(DynamicState& dyn_state, const Instance& insta
     float db_slope = (front ? offset.front_scale : offset.back_scale) / 16.f;
     ApplyCsmDepthBias(is_csm_shadow_pass, target_scale[0], depth_write, depth_bias, db_const,
                       db_clamp, db_slope);
+    if (!instance.IsDepthBiasClampSupported()) {
+        db_clamp = 0.0f;
+    }
     dyn_state.SetDepthBiasEnabled(depth_bias);
     if (depth_bias) {
         dyn_state.SetDepthBias(db_const, db_clamp, db_slope);

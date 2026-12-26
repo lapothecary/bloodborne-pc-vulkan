@@ -57,6 +57,11 @@ bool CapturesInput();
 /// (prevents Enter/Esc/LMB/RMB used to close F2/M/Insert from leaking into Title/Pause menus).
 bool InputSuppressed();
 
+/// Returns 0 when the game receives full input, 1 when overlay fully suppresses input, or 2 when
+/// overlay suppresses clicks/actions while permitting WASD + Left Alt walk-through (including
+/// across the 220 ms post-close cooldown after closing Insert so walking never jerks to a stop).
+int InputCaptureMode();
+
 /// The settings menu is open: the window shows the system cursor over it.
 bool MenuOpen();
 

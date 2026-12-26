@@ -254,6 +254,12 @@ public:
     bool IsLogicOpSupported() const {
         return features.logicOp;
     }
+    [[nodiscard]] bool IsDepthBiasClampSupported() const noexcept {
+        return bool(features.depthBiasClamp);
+    }
+    [[nodiscard]] const vk::PhysicalDeviceFeatures& GetFeatures() const noexcept {
+        return features;
+    }
     bool IsShaderFloat16Supported() const {
         return vk12_features.shaderFloat16;
     }
@@ -493,6 +499,16 @@ public:
             return physical_vram_bytes > 0 && physical_vram_bytes <= LowVramLimit;
         }
         return total_memory_budget > 0 && total_memory_budget <= LowVramLimit;
+    }
+    /// Discrete GPUs with <= 6.5 GiB effective VRAM (4 GB & 6 GB cards such as GTX 1650 /
+    /// GTX 1660 SUPER / RTX 2060, 1:1 with TextureCache::TightVramCollectorLimit), or integrated
+    /// GPUs whose effective memory budget is <= 6.5 GiB. Selects compact GPU-Driven pools.
+    [[nodiscard]] bool IsTightVramDevice() const noexcept {
+        constexpr u64 TightVramLimit = (6ULL << 30) + (512ULL << 20);
+        if (!IsIntegrated()) {
+            return physical_vram_bytes > 0 && physical_vram_bytes <= TightVramLimit;
+        }
+        return total_memory_budget > 0 && total_memory_budget <= TightVramLimit;
     }
 
     // Formats.

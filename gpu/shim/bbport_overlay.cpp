@@ -141,7 +141,7 @@ void MarkDirty() {
     dirty = true;
     last_dirty_ns = SteadyNowNs();
 }
-int rebinding_action = -1; // >= 0 while waiting for a key/mouse/gamepad press to rebind
+std::atomic<int> rebinding_action{-1}; // >= 0 while waiting for a key/mouse/gamepad press to rebind
 bool rebinding_is_pad = false;
 long long rebind_started_ns = 0;
 bool rebind_wait_initial_release = false;
@@ -345,7 +345,7 @@ void SetOpen(bool value) {
         }
     }
     if (!value) {
-        rebinding_action = -1;
+        rebinding_action.store(-1, std::memory_order_relaxed);
         rebinding_is_pad = false;
         BbCheats::SetCapturingFlyHotkey(false);
     }
@@ -4301,7 +4301,7 @@ void DrawSettingsTabBody(bool& keep_open) {
         ImGui::SetNextItemWidth(250.0f * base_scale);
         if (ImGui::Combo(BbSettings::MenuText("Control type", "Тип управления"), &ctrl_type,
                          ctrl_types, BbSettings::ControlTypeCount)) {
-            rebinding_action = -1;
+            rebinding_action.store(-1, std::memory_order_relaxed);
             rebinding_is_pad = false;
             rebind_tokens.clear();
             Store(s.control_type, ctrl_type, true);
@@ -4480,7 +4480,7 @@ void DrawSettingsTabBody(bool& keep_open) {
                 "Жёсткая (1:1): жёсткая привязка 1:1 без отставания. Горячая клавиша: F4."));
             ImGui::Spacing();
 
-            if (rebinding_action >= 0 && rebinding_is_pad) {
+            if (rebinding_action.load(std::memory_order_relaxed) >= 0 && rebinding_is_pad) {
                 bool cancel_down = false;
                 bool delete_down = false;
                 if (SDL_WasInit(SDL_INIT_VIDEO)) {
@@ -4535,23 +4535,23 @@ void DrawSettingsTabBody(bool& keep_open) {
                 } else if (cancel_down || (rebind_tokens.empty() && rebind_started_ns > 0 &&
                                            now_ns - rebind_started_ns > 8000000000LL)) {
                     rebind_tokens.clear();
-                    rebinding_action = -1;
+                    rebinding_action.store(-1, std::memory_order_relaxed);
                     rebinding_is_pad = false;
                 } else if (delete_down && rebind_tokens.empty()) {
-                    BbSettings::SetPadBinding(rebinding_action, "");
+                    BbSettings::SetPadBinding(rebinding_action.load(std::memory_order_relaxed), "");
                     dirty = true;
                     BbSettings::Save();
                     rebind_tokens.clear();
-                    rebinding_action = -1;
+                    rebinding_action.store(-1, std::memory_order_relaxed);
                     rebinding_is_pad = false;
                 } else if (!pad_down.empty() && rebind_tokens.empty()) {
                     rebind_tokens.push_back(pad_down.front());
                 } else if (pad_down.empty() && !rebind_tokens.empty()) {
-                    BbSettings::SetPadBinding(rebinding_action, rebind_tokens.front());
+                    BbSettings::SetPadBinding(rebinding_action.load(std::memory_order_relaxed), rebind_tokens.front());
                     dirty = true;
                     BbSettings::Save();
                     rebind_tokens.clear();
-                    rebinding_action = -1;
+                    rebinding_action.store(-1, std::memory_order_relaxed);
                     rebinding_is_pad = false;
                 }
             }
@@ -4560,7 +4560,7 @@ void DrawSettingsTabBody(bool& keep_open) {
                 ImGui::PushID(1000 + p);
                 const auto& def = BbSettings::GetPadActionDef(p);
                 const std::string cur = BbSettings::FormatPadBinding(BbSettings::GetPadBinding(p), ps_style, is_ru);
-                const bool waiting = (rebinding_action == p && rebinding_is_pad);
+                const bool waiting = (rebinding_action.load(std::memory_order_relaxed) == p && rebinding_is_pad);
                 std::string waiting_label;
                 if (waiting) {
                     if (!rebind_tokens.empty()) {
@@ -4576,11 +4576,11 @@ void DrawSettingsTabBody(bool& keep_open) {
                 }
                 if (ImGui::Button(btn_label, ImVec2(230.0f * base_scale, 0.0f))) {
                     if (waiting) {
-                        rebinding_action = -1;
+                        rebinding_action.store(-1, std::memory_order_relaxed);
                         rebinding_is_pad = false;
                         rebind_tokens.clear();
                     } else {
-                        rebinding_action = p;
+                        rebinding_action.store(p, std::memory_order_relaxed);
                         rebinding_is_pad = true;
                         rebind_wait_initial_release = true;
                         rebind_started_ns = SteadyNowNs();
@@ -4598,7 +4598,7 @@ void DrawSettingsTabBody(bool& keep_open) {
             ImGui::Spacing();
             if (ImGui::Button(BbSettings::MenuText("Reset gamepad bindings to defaults",
                                                    "Сбросить кнопки геймпада по умолчанию"))) {
-                rebinding_action = -1;
+                rebinding_action.store(-1, std::memory_order_relaxed);
                 rebinding_is_pad = false;
                 rebind_tokens.clear();
                 BbSettings::ResetPadBindingsToDefault();
@@ -4634,7 +4634,8 @@ void DrawSettingsTabBody(bool& keep_open) {
                 "Жёсткая (1:1): жёсткая привязка 1:1 без отставания. Горячая клавиша: F4."));
             ImGui::Spacing();
 
-            if (rebinding_action >= 0 && !rebinding_is_pad && SDL_WasInit(SDL_INIT_VIDEO)) {
+            if (const int cur_rebind = rebinding_action.load(std::memory_order_relaxed);
+                cur_rebind >= 0 && !rebinding_is_pad && SDL_WasInit(SDL_INIT_VIDEO)) {
                 int num_keys = 0;
                 const bool* keys = SDL_GetKeyboardState(&num_keys);
                 const SDL_MouseButtonFlags mb = SDL_GetMouseState(nullptr, nullptr);
@@ -4644,7 +4645,7 @@ void DrawSettingsTabBody(bool& keep_open) {
                     for (int sc = 4; sc < std::min(num_keys, int(SDL_SCANCODE_COUNT)); ++sc) {
                         if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_LGUI ||
                             sc == SDL_SCANCODE_RGUI ||
-                            (sc == SDL_SCANCODE_INSERT && rebinding_action != BbSettings::KeyGodMenu) ||
+                            (sc == SDL_SCANCODE_INSERT && cur_rebind != BbSettings::KeyGodMenu) ||
                             !keys[sc]) continue;
                         const char* raw_name = SDL_GetScancodeName(SDL_Scancode(sc));
                         if (!raw_name || !*raw_name) continue;
@@ -4667,7 +4668,7 @@ void DrawSettingsTabBody(bool& keep_open) {
                 } else if (esc_down) {
                     rebind_wheel_dir = 0;
                     rebind_tokens.clear();
-                    rebinding_action = -1;
+                    rebinding_action.store(-1, std::memory_order_relaxed);
                 } else {
                     if (rebind_wheel_dir != 0) {
                         const std::string wheel_tok = rebind_wheel_dir > 0 ? "Wheel Up" : "Wheel Down";
@@ -4705,13 +4706,13 @@ void DrawSettingsTabBody(bool& keep_open) {
                             bound += rebind_tokens[i];
                         }
                         if (bound == "Delete") {
-                            BbSettings::SetKeyBinding(rebinding_action, "");
+                            BbSettings::SetKeyBinding(cur_rebind, "");
                         } else {
-                            BbSettings::SetKeyBinding(rebinding_action, bound);
-                            if (rebinding_action == BbSettings::KeyAdditionalDebug &&
+                            BbSettings::SetKeyBinding(cur_rebind, bound);
+                            if (cur_rebind == BbSettings::KeyAdditionalDebug &&
                                 BbSettings::GetKeyBinding(BbSettings::KeyDebug) == bound) {
                                 BbSettings::SetKeyBinding(BbSettings::KeyDebug, "");
-                            } else if (rebinding_action == BbSettings::KeyDebug &&
+                            } else if (cur_rebind == BbSettings::KeyDebug &&
                                        BbSettings::GetKeyBinding(BbSettings::KeyAdditionalDebug) == bound) {
                                 BbSettings::SetKeyBinding(BbSettings::KeyAdditionalDebug, "");
                             }
@@ -4719,7 +4720,7 @@ void DrawSettingsTabBody(bool& keep_open) {
                         dirty = true;
                         BbSettings::Save();
                         rebind_tokens.clear();
-                        rebinding_action = -1;
+                        rebinding_action.store(-1, std::memory_order_relaxed);
                     }
                 }
             }
@@ -4728,7 +4729,7 @@ void DrawSettingsTabBody(bool& keep_open) {
                 ImGui::PushID(k);
                 const auto& def = BbSettings::GetKeyActionDef(k);
                 const std::string cur = BbSettings::FormatKeyBinding(BbSettings::GetKeyBinding(k), is_ru);
-                const bool waiting = (rebinding_action == k && !rebinding_is_pad);
+                const bool waiting = (rebinding_action.load(std::memory_order_relaxed) == k && !rebinding_is_pad);
                 std::string waiting_label;
                 if (waiting) {
                     if (!rebind_tokens.empty()) {
@@ -4749,12 +4750,12 @@ void DrawSettingsTabBody(bool& keep_open) {
                 }
                 if (ImGui::Button(btn_label, ImVec2(230.0f * base_scale, 0.0f))) {
                     if (waiting) {
-                        rebinding_action = -1;
+                        rebinding_action.store(-1, std::memory_order_relaxed);
                         rebinding_is_pad = false;
                         rebind_wheel_dir = 0;
                         rebind_tokens.clear();
                     } else {
-                        rebinding_action = k;
+                        rebinding_action.store(k, std::memory_order_relaxed);
                         rebinding_is_pad = false;
                         rebind_wait_initial_release = true;
                         rebind_wheel_dir = 0;
@@ -4771,7 +4772,7 @@ void DrawSettingsTabBody(bool& keep_open) {
             }
             ImGui::Spacing();
             if (ImGui::Button(BbSettings::MenuText("Reset controls to defaults", "Сбросить клавиши по умолчанию"))) {
-                rebinding_action = -1;
+                rebinding_action.store(-1, std::memory_order_relaxed);
                 rebinding_is_pad = false;
                 rebind_tokens.clear();
                 BbSettings::ResetKeyBindingsToDefault();
@@ -12183,7 +12184,8 @@ bool HandleEvent(const SDL_Event& event) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
         const bool down = event.type == SDL_EVENT_KEY_DOWN;
-        if (is_open && (rebinding_action >= 0 || BbCheats::IsCapturingFlyHotkey())) {
+        if (is_open && (rebinding_action.load(std::memory_order_relaxed) >= 0 ||
+                        BbCheats::IsCapturingFlyHotkey())) {
             return true;
         }
         const bool god_key_match =
@@ -12223,10 +12225,19 @@ bool HandleEvent(const SDL_Event& event) {
             }
             return false;
         }
+        const bool walk_pass = AllowsMenuWalk();
+        const SDL_Keycode kc = event.key.key;
+        if (walk_pass && (kc == SDLK_W || kc == SDLK_A || kc == SDLK_S || kc == SDLK_D ||
+                          kc == SDLK_LALT)) {
+            // Keep WASD + Left Alt out of ImGui while menu walk-through is active so
+            // ImGuiConfigFlags_NavEnableKeyboard (NavWindowingToggleLayer) never steals focus on Alt release.
+            return true;
+        }
         io.AddKeyEvent(ImGuiMod_Ctrl, (event.key.mod & SDL_KMOD_CTRL) != 0);
         io.AddKeyEvent(ImGuiMod_Shift, (event.key.mod & SDL_KMOD_SHIFT) != 0);
-        io.AddKeyEvent(ImGuiMod_Alt, (event.key.mod & SDL_KMOD_ALT) != 0);
-        if (const ImGuiKey key = KeyFromSdl(event.key.key); key != ImGuiKey_None) {
+        io.AddKeyEvent(ImGuiMod_Alt, walk_pass ? ((event.key.mod & SDL_KMOD_RALT) != 0)
+                                               : ((event.key.mod & SDL_KMOD_ALT) != 0));
+        if (const ImGuiKey key = KeyFromSdl(kc); key != ImGuiKey_None) {
             io.AddKeyEvent(key, down);
         }
         return true;
@@ -12235,7 +12246,7 @@ bool HandleEvent(const SDL_Event& event) {
     case SDL_EVENT_GAMEPAD_BUTTON_UP: {
         const bool down = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
         const u8 button = event.gbutton.button;
-        if (is_open && rebinding_action >= 0) {
+        if (is_open && rebinding_action.load(std::memory_order_relaxed) >= 0) {
             return true;
         }
         if (button == SDL_GAMEPAD_BUTTON_LEFT_STICK) {
@@ -12325,13 +12336,14 @@ bool HandleEvent(const SDL_Event& event) {
             }
             return false;
         }
-        if (is_open && rebinding_action < 0 && event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
+        if (is_open && rebinding_action.load(std::memory_order_relaxed) < 0 &&
+            event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
             !BbGameMenu::CapturesInput() && !BbGameMenu::InCaptureCooldown() &&
             MatchesHotkeyBinding(BbSettings::KeyGodMenu, event)) {
             SetOpen(false);
             return true;
         }
-        if (is_open && rebinding_action >= 0) {
+        if (is_open && rebinding_action.load(std::memory_order_relaxed) >= 0) {
             if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT) {
                 io.AddMouseButtonEvent(0, false);
             }
@@ -12348,7 +12360,7 @@ bool HandleEvent(const SDL_Event& event) {
         if (!takes_events) {
             return false;
         }
-        if (is_open && rebinding_action >= 0) {
+        if (is_open && rebinding_action.load(std::memory_order_relaxed) >= 0) {
             const float notches =
                 event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event.wheel.y : event.wheel.y;
             if (notches != 0.0f) {
@@ -12406,7 +12418,7 @@ bool AllowsMenuWalk() {
            !prompt_active.load(std::memory_order_relaxed) &&
            !BbCoopHud::TakesEvents() &&
            !overlay_want_text_input.load(std::memory_order_relaxed) &&
-           rebinding_action < 0 &&
+           rebinding_action.load(std::memory_order_relaxed) < 0 &&
            !BbCheats::IsCapturingFlyHotkey();
 }
 
@@ -12416,8 +12428,9 @@ bool CapturesInput() {
            prompt_active || BbCoopHud::TakesEvents();
 }
 
-bool InputSuppressed() {
+int InputCaptureMode() {
     static std::atomic<bool> was_capturing{false};
+    static std::atomic<bool> was_menu_walk{false};
     static std::atomic<long long> min_until_ms{0};
     static std::atomic<long long> max_until_ms{0};
 
@@ -12426,16 +12439,22 @@ bool InputSuppressed() {
                                  std::chrono::steady_clock::now().time_since_epoch())
                                  .count();
     if (now_cap) {
+        const bool walk = AllowsMenuWalk();
         was_capturing.store(true, std::memory_order_relaxed);
-        return true;
+        was_menu_walk.store(walk, std::memory_order_relaxed);
+        return walk ? 2 : 1;
     }
+    const bool cooldown_walk = was_menu_walk.load(std::memory_order_relaxed) &&
+                               !BbStats::boot_bake_active.load(std::memory_order_acquire) &&
+                               !prompt_active.load(std::memory_order_relaxed) &&
+                               !BbCoopHud::TakesEvents();
     if (was_capturing.exchange(false, std::memory_order_acq_rel)) {
         min_until_ms.store(now_ms + 220, std::memory_order_relaxed);
         max_until_ms.store(now_ms + 900, std::memory_order_relaxed);
-        return true;
+        return cooldown_walk ? 2 : 1;
     }
     if (now_ms < min_until_ms.load(std::memory_order_relaxed)) {
-        return true;
+        return cooldown_walk ? 2 : 1;
     }
     if (now_ms < max_until_ms.load(std::memory_order_relaxed)) {
         int num_keys = 0;
@@ -12449,11 +12468,16 @@ bool InputSuppressed() {
         const SDL_MouseButtonFlags mb = SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetMouseState(nullptr, nullptr) : 0;
         const bool mouse_held = (mb & (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK)) != 0;
         if (key_held || mouse_held) {
-            return true;
+            return cooldown_walk ? 2 : 1;
         }
         max_until_ms.store(0, std::memory_order_relaxed);
     }
-    return false;
+    was_menu_walk.store(false, std::memory_order_relaxed);
+    return 0;
+}
+
+bool InputSuppressed() {
+    return InputCaptureMode() != 0;
 }
 
 void NotePresent(u64 present_ns) {

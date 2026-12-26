@@ -423,15 +423,20 @@ bool VkShadowMdiPass::EnsureBatchCulled(u32 batch_id) {
     if (!EnsureBasePipelines()) {
         return false;
     }
-    if (!registry.TryFetchCullBatch(batch_id, active_batch_views_) ||
+    bool has_entity_states_snap = false;
+    if (!registry.TryFetchCullBatch(batch_id, active_batch_views_, &active_batch_entity_states_,
+                                    &has_entity_states_snap) ||
         active_batch_views_.empty()) {
         active_batch_id_ = 0u;
         return false;
     }
 
     u32 inst_count = 0u;
-    if (!registry.AcquireCullRingSlot(active_ring_, inst_count) || inst_count == 0u ||
-        !active_ring_.cull_view_mapped) {
+    if (!registry.AcquireCullRingSlot(
+            active_ring_, inst_count,
+            active_batch_entity_states_.empty() ? nullptr : active_batch_entity_states_.data(),
+            static_cast<u32>(active_batch_entity_states_.size()), has_entity_states_snap) ||
+        inst_count == 0u || !active_ring_.cull_view_mapped) {
         active_batch_id_ = 0u;
         return false;
     }
@@ -926,6 +931,9 @@ bool VkShadowMdiPass::ExecuteCsmCascade(u32 batch_id, u32 view_idx, u32 cascade_
     float db_slope = view.depth_bias_slope;
     ApplyCsmDepthBias(/*is_csm_shadow_pass=*/true, target_scale_x, /*depth_write_eligible=*/true,
                       db_en, db_const, db_clamp, db_slope);
+    if (!instance.IsDepthBiasClampSupported()) {
+        db_clamp = 0.0f;
+    }
 
     const vk::PipelineLayout gfx_layout = *gfx_pipe_layout_;
     const vk::Buffer mesh_hot_buf = registry.MeshHotBuffer();

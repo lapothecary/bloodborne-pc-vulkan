@@ -99,11 +99,11 @@ BindlessRegistry::BindlessRegistry(const Instance& instance, Scheduler& schedule
 
     std::fprintf(stderr,
                  "[VkBindlessRegistry] Set 2 initialized (mode=%u [1=Active,2=DryRunAudit] | "
-                 "tex_cap=%u sampler_cap=%u mat_cap=%u staging_ring=%ux%uB | low_vram=%d)\n",
+                 "tex_cap=%u sampler_cap=%u mat_cap=%u staging_ring=%ux%uB | tight_vram=%d)\n",
                  static_cast<u32>(mode_), max_textures_, max_samplers_, max_materials_,
                  kBindlessStagingRingSlots,
                  static_cast<u32>(staging_slot_capacity_entries_ * sizeof(GpuMaterialEntry)),
-                 instance_.IsLowVramDevice() ? 1 : 0);
+                 instance_.IsTightVramDevice() ? 1 : 0);
     std::fflush(stderr);
 }
 
@@ -151,12 +151,12 @@ BindlessRegistry::~BindlessRegistry() {
 
 bool BindlessRegistry::InitVulkanResources() {
     const vk::Device dev = instance_.GetDevice();
-    const bool low_vram = instance_.IsLowVramDevice();
+    const bool tight_vram = instance_.IsTightVramDevice();
 
-    const u32 target_tex = low_vram ? kBindlessMaxTexturesLowVram : kBindlessMaxTexturesDefault;
+    const u32 target_tex = tight_vram ? kBindlessMaxTexturesLowVram : kBindlessMaxTexturesDefault;
     max_textures_ = std::min(target_tex, instance_.MaxBindlessSampledImages());
     max_samplers_ = kBindlessReservedSamplerSlots;
-    max_materials_ = low_vram ? kBindlessMaxMaterialsLowVram : kBindlessMaxMaterialsDefault;
+    max_materials_ = tight_vram ? kBindlessMaxMaterialsLowVram : kBindlessMaxMaterialsDefault;
 
     if (max_textures_ <= kBindlessReservedTextureSlots ||
         instance_.MaxBindlessSamplers() < kBindlessReservedSamplerSlots) {
@@ -314,7 +314,7 @@ bool BindlessRegistry::InitVulkanResources() {
     const u64 mat_bytes = static_cast<u64>(max_materials_) * sizeof(GpuMaterialEntry);
     material_ssbo_ = std::make_unique<VideoCore::Buffer>(
         instance_, 0, mat_bytes, VideoCore::MemoryType::DeviceLocal, "BindlessMaterialTableSSBO");
-    staging_slot_capacity_entries_ = low_vram ? 1024u : 2048u; // 128 KiB / 256 KiB per ring slot
+    staging_slot_capacity_entries_ = tight_vram ? 1024u : 2048u; // 128 KiB / 256 KiB per ring slot
     const u64 staging_slot_bytes =
         static_cast<u64>(staging_slot_capacity_entries_) * sizeof(GpuMaterialEntry);
     for (u32 i = 0; i < kBindlessStagingRingSlots; ++i) {

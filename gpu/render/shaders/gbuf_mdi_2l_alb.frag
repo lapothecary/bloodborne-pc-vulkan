@@ -141,26 +141,18 @@ void main() {
     const vec2 uv0 = in_uv0_lm.xy;
     const vec2 uv_lm = in_uv0_lm.zw;
 
-    // Precompute all UV derivatives in uniform control flow before any divergent sampler/DOL branch.
+    // Compute base UV0 derivatives ONCE in uniform control flow and scale linearly by per-map
+    // `mat.uv_scale` (`d/dx xform_uv(s, uv) == d/dx(uv) * s`) to minimize live VGPRs.
     const float lod_scale = (frame_ubo.screen_size_pad.z > 0.0) ? frame_ubo.screen_size_pad.z : 1.0;
-    const vec2 uv_mask_x = xform_uv(mat.uv_scale23.zw, in_uv_mask);
-    const vec2 uv_norm0 = xform_uv(mat.uv_scale23.xy, uv0);
-    const vec2 uv_diff0 = xform_uv(mat.uv_scale01.xy, uv0);
-    const vec2 uv_diff1 = xform_uv(mat.uv_scale01.zw, uv0);
-    const vec2 ddx_mask = dFdx(uv_mask_x) * lod_scale;
-    const vec2 ddy_mask = dFdy(uv_mask_x) * lod_scale;
-    const vec2 ddx_norm0 = dFdx(uv_norm0) * lod_scale;
-    const vec2 ddy_norm0 = dFdy(uv_norm0) * lod_scale;
-    const vec2 ddx_diff0 = dFdx(uv_diff0) * lod_scale;
-    const vec2 ddy_diff0 = dFdy(uv_diff0) * lod_scale;
-    const vec2 ddx_diff1 = dFdx(uv_diff1) * lod_scale;
-    const vec2 ddy_diff1 = dFdy(uv_diff1) * lod_scale;
-    const vec2 ddx_lm = dFdx(uv_lm);
-    const vec2 ddy_lm = dFdy(uv_lm);
+    const vec2 ddx_uv0 = dFdx(uv0) * lod_scale;
+    const vec2 ddy_uv0 = dFdy(uv0) * lod_scale;
 
     // Stage 1: DirtMask smoothstep blend + Normal map -> TBN -> N (exact parity with ps_8aba0ecd_gbuf.frag:84-99)
-    const mediump float tex0_x =
-        sample_bindless_grad(mask_slot, samp_l2, uv_mask_x, ddx_mask, ddy_mask).x;
+    const vec2 uv_mask_x = xform_uv(mat.uv_scale23.zw, in_uv_mask);
+    const vec2 mask_grad_scale = mat.uv_scale23.zw * lod_scale;
+    const mediump float tex0_x = sample_bindless_grad(
+        mask_slot, samp_l2, uv_mask_x, dFdx(in_uv_mask) * mask_grad_scale,
+        dFdy(in_uv_mask) * mask_grad_scale).x;
     const mediump float mask_bias = mat.extra_params.y * tex0_x + mat.extra_params.z;
     const mediump float mask_lin = clamp(
         (0.0 < mask_bias) ? (mask_bias * in_color.w + in_color.w)
@@ -168,7 +160,10 @@ void main() {
         0.0, 1.0);
     const mediump float blend_w = (mask_lin * mask_lin) * (3.0 - 2.0 * mask_lin);
 
-    const vec4 tex1 = sample_bindless_grad(norm0_slot, samp_base, uv_norm0, ddx_norm0, ddy_norm0);
+    const vec2 uv_norm0 = xform_uv(mat.uv_scale23.xy, uv0);
+    const vec4 tex1 = sample_bindless_grad(norm0_slot, samp_base, uv_norm0,
+                                           ddx_uv0 * mat.uv_scale23.xy,
+                                           ddy_uv0 * mat.uv_scale23.xy);
     const vec3 n_unit = safe_norm(in_normal);
     const vec3 N_vert = gl_FrontFacing ? n_unit : -n_unit;
     const vec3 T_vert = safe_norm(in_tangent.xyz);
@@ -181,6 +176,12 @@ void main() {
 
     // Stage 2: Lightmap direction (`dol2_slot` = PS T# slot 27 = `g_DOLTexture2`, sealed from
     // `GXFlver_ColDifSpcBumpDirtMaskDOL_Gbuf.ppo` `s_load_dwordx16 off=0xd0`) + Gloss (`ps_8aba0ecd_gbuf.frag:102-129`)
+    // Uniform control flow (no discard in shader): compute `uv_lm` gradients directly before Stage 2.
+    const vec2 ddx_lm = dFdx(uv_lm);
+    const vec2 ddy_lm = dFdy(uv_lm);
+    const vec2 uv_diff0 = xform_uv(mat.uv_scale01.xy, uv0);
+    const vec2 ddx_diff0 = ddx_uv0 * mat.uv_scale01.xy;
+    const vec2 ddy_diff0 = ddy_uv0 * mat.uv_scale01.xy;
     const vec4 tex2 =
         (dol2_slot != 2u) ? sample_bindless_grad(dol2_slot, samp_lm, uv_lm, ddx_lm, ddy_lm) : vec4(0.0);
     const mediump float tex4_x =
@@ -220,8 +221,10 @@ void main() {
         sample_bindless_grad(spec0_slot, samp_base, uv_diff0, ddx_diff0, ddy_diff0).rgb;
     const mediump vec4 tex6 =
         sample_bindless_grad(diff0_slot, samp_base, uv_diff0, ddx_diff0, ddy_diff0);
-    const mediump vec4 tex7 =
-        sample_bindless_grad(diff1_slot, samp_l2, uv_diff1, ddx_diff1, ddy_diff1);
+    const vec2 uv_diff1 = xform_uv(mat.uv_scale01.zw, uv0);
+    const mediump vec4 tex7 = sample_bindless_grad(diff1_slot, samp_l2, uv_diff1,
+                                                   ddx_uv0 * mat.uv_scale01.zw,
+                                                   ddy_uv0 * mat.uv_scale01.zw);
 
     const bool mono_spec = (tex5_rgb.z == 0.0) && (tex5_rgb.y == 0.0);
     const mediump vec3 spec = mono_spec ? vec3(tex5_rgb.x) : tex5_rgb;

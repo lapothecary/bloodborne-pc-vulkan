@@ -147,29 +147,25 @@ void main() {
     const vec2 uv0 = in_uv0_lm.xy;
     const vec2 uv_lm = in_uv0_lm.zw;
 
-    // Precompute all UV derivatives in uniform control flow before any divergent sampler/DOL branch.
+    // Compute base UV0/UV1 derivatives ONCE in uniform control flow and scale linearly by per-map
+    // `mat.uv_scale` (`d/dx xform_uv(s, uv) == d/dx(uv) * s`) to minimize live VGPRs.
     // Layer 1 `norm1/spec1/shin1` share `uv_diff1` (validated in `classifyFlverGbufMaterial`:
     // rare materials with distinct Layer 1 scales fall back to Legacy).
     const float lod_scale = (frame_ubo.screen_size_pad.z > 0.0) ? frame_ubo.screen_size_pad.z : 1.0;
-    const vec2 uv_mask_x = xform_uv(mat.uv_scale23.zw, in_uv_mask);
-    const vec2 uv_norm0 = xform_uv(mat.uv_scale23.xy, uv0);
-    const vec2 uv_diff0 = xform_uv(mat.uv_scale01.xy, uv0);
+    const vec2 ddx_uv0 = dFdx(uv0) * lod_scale;
+    const vec2 ddy_uv0 = dFdy(uv0) * lod_scale;
     const vec2 uv_diff1 = xform_uv(mat.uv_scale01.zw, in_uv1);
-    const vec2 ddx_mask = dFdx(uv_mask_x) * lod_scale;
-    const vec2 ddy_mask = dFdy(uv_mask_x) * lod_scale;
-    const vec2 ddx_norm0 = dFdx(uv_norm0) * lod_scale;
-    const vec2 ddy_norm0 = dFdy(uv_norm0) * lod_scale;
-    const vec2 ddx_diff0 = dFdx(uv_diff0) * lod_scale;
-    const vec2 ddy_diff0 = dFdy(uv_diff0) * lod_scale;
-    const vec2 ddx_diff1 = dFdx(uv_diff1) * lod_scale;
-    const vec2 ddy_diff1 = dFdy(uv_diff1) * lod_scale;
-    const vec2 ddx_lm = dFdx(uv_lm);
-    const vec2 ddy_lm = dFdy(uv_lm);
+    const vec2 l1_grad_scale = mat.uv_scale01.zw * lod_scale;
+    const vec2 ddx_diff1 = dFdx(in_uv1) * l1_grad_scale;
+    const vec2 ddy_diff1 = dFdy(in_uv1) * l1_grad_scale;
 
     // Stage 1: Blend Mask smoothstep + Dual Normal Maps -> Dual TBN -> N
     // (exact parity with `ps_dbb222eb.frag:99-126`)
-    const mediump float tex_mask_x =
-        sample_bindless_grad(mask_slot, samp_l2, uv_mask_x, ddx_mask, ddy_mask).x;
+    const vec2 uv_mask_x = xform_uv(mat.uv_scale23.zw, in_uv_mask);
+    const vec2 mask_grad_scale = mat.uv_scale23.zw * lod_scale;
+    const mediump float tex_mask_x = sample_bindless_grad(
+        mask_slot, samp_l2, uv_mask_x, dFdx(in_uv_mask) * mask_grad_scale,
+        dFdy(in_uv_mask) * mask_grad_scale).x;
     const mediump float mask_val = mat.extra_params.y * tex_mask_x + mat.extra_params.z;
     const mediump float mask_t = clamp(
         (0.0 < mask_val) ? (mask_val * in_color.w + in_color.w)
@@ -177,7 +173,10 @@ void main() {
         0.0, 1.0);
     const mediump float blend_w = (mask_t * mask_t) * (3.0 - 2.0 * mask_t);
 
-    const vec4 tex_n0 = sample_bindless_grad(norm0_slot, samp_base, uv_norm0, ddx_norm0, ddy_norm0);
+    const vec2 uv_norm0 = xform_uv(mat.uv_scale23.xy, uv0);
+    const vec4 tex_n0 = sample_bindless_grad(norm0_slot, samp_base, uv_norm0,
+                                             ddx_uv0 * mat.uv_scale23.xy,
+                                             ddy_uv0 * mat.uv_scale23.xy);
     const vec4 tex_n1 = sample_bindless_grad(norm1_slot, samp_l2, uv_diff1, ddx_diff1, ddy_diff1);
 
     const vec3 n_unit = safe_norm(in_normal);
@@ -200,6 +199,12 @@ void main() {
     const vec3 N = safe_norm(float(blend_w) * (N1 - N0) + N0);
 
     // Stage 2: Lightmap direction (`dol2_slot`) + 2-Layer Gloss (`ps_dbb222eb.frag:130-163`)
+    // Uniform control flow (no discard in shader): compute `uv_lm` gradients directly before Stage 2.
+    const vec2 ddx_lm = dFdx(uv_lm);
+    const vec2 ddy_lm = dFdy(uv_lm);
+    const vec2 uv_diff0 = xform_uv(mat.uv_scale01.xy, uv0);
+    const vec2 ddx_diff0 = ddx_uv0 * mat.uv_scale01.xy;
+    const vec2 ddy_diff0 = ddy_uv0 * mat.uv_scale01.xy;
     const vec4 tex_lm_dir =
         (dol2_slot != 2u) ? sample_bindless_grad(dol2_slot, samp_lm, uv_lm, ddx_lm, ddy_lm) : vec4(0.0);
     const mediump float tex_rgh0_x =

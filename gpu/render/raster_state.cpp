@@ -168,6 +168,9 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
         float db_slope = crs->depth_bias_slope;
         ApplyCsmDepthBias(in_csm_shadow_pass, target_scale[0], depth_write, db_en, db_const,
                           db_clamp, db_slope);
+        if (!instance.IsDepthBiasClampSupported()) {
+            db_clamp = 0.0f;
+        }
         dynamic_state.SetDepthBiasEnabled(db_en);
         if (db_en) {
             dynamic_state.SetDepthBias(db_const, db_clamp, db_slope);
@@ -356,6 +359,9 @@ void Rasterizer::UpdateDepthStencilState(const bool pass_depth_ro,
     float db_slope = (front_bias ? offset.front_scale : offset.back_scale) / 16.f;
     ApplyCsmDepthBias(in_csm_shadow_pass, target_scale[0], depth_write, depth_bias, db_const,
                       db_clamp, db_slope);
+    if (!instance.IsDepthBiasClampSupported()) {
+        db_clamp = 0.0f;
+    }
     dynamic_state.SetDepthBiasEnabled(depth_bias);
     if (depth_bias) {
         dynamic_state.SetDepthBias(db_const, db_clamp, db_slope);

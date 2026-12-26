@@ -572,10 +572,7 @@ extern "C" int bbgpu_overlay_captures_input(void) {
     if (BbGameMenu::CapturesInput() || BbGameMenu::InCaptureCooldown()) {
         return 1;
     }
-    if (BbOverlay::InputSuppressed()) {
-        return BbOverlay::AllowsMenuWalk() ? 2 : 1;
-    }
-    return 0;
+    return BbOverlay::InputCaptureMode();
 }
 
 extern "C" void bbgpu_mouse_take(double* dx, double* dy, int* wheel_up, int* wheel_down) {

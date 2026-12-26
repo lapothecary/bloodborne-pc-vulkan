@@ -127,24 +127,23 @@ void main() {
     const vec2 uv0 = in_uv0_lm.xy;
     const vec2 uv_lm = in_uv0_lm.zw;
 
-    // Precompute ALL UV derivatives in uniform control flow strictly BEFORE alpha-test discard!
+    // Precompute ALL base UV derivatives in uniform control flow strictly BEFORE alpha-test discard,
+    // computing `dFdx/dFdy(uv0)` ONCE and scaling linearly by `mat.uv_scale` (cuts 4 live VGPRs across discard).
     const float lod_scale = (frame_ubo.screen_size_pad.z > 0.0) ? frame_ubo.screen_size_pad.z : 1.0;
-    const vec2 uv_diff0 = xform_uv(mat.uv_scale01.xy, uv0);
-    const vec2 uv_norm0 = xform_uv(mat.uv_scale23.xy, uv0);
-    const vec2 ddx_diff0 = dFdx(uv_diff0) * lod_scale;
-    const vec2 ddy_diff0 = dFdy(uv_diff0) * lod_scale;
-    const vec2 ddx_norm0 = dFdx(uv_norm0) * lod_scale;
-    const vec2 ddy_norm0 = dFdy(uv_norm0) * lod_scale;
+    const vec2 ddx_uv0 = dFdx(uv0) * lod_scale;
+    const vec2 ddy_uv0 = dFdy(uv0) * lod_scale;
     const vec2 ddx_lm = dFdx(uv_lm);
     const vec2 ddy_lm = dFdy(uv_lm);
+    const vec2 uv_diff0 = xform_uv(mat.uv_scale01.xy, uv0);
 
     const uint diff0_slot = mat_tex_slot(mat, 0u);
     const uint samp_base = mat_sampler_slot(mat, 0u);
 
     // Stage 0: Early Alpha-Cutout + PS4 4x4 Bayer Dither (samples ONLY diff0 before discard,
     // saving 5 texture fetches on every discarded foliage/grate/railing pixel).
-    const mediump vec4 tex5 =
-        sample_bindless_grad(diff0_slot, samp_base, uv_diff0, ddx_diff0, ddy_diff0);
+    const mediump vec4 tex5 = sample_bindless_grad(diff0_slot, samp_base, uv_diff0,
+                                                   ddx_uv0 * mat.uv_scale01.xy,
+                                                   ddy_uv0 * mat.uv_scale01.xy);
     const mediump float alpha_raw = tex5.w * in_color.w;
     const mediump float alpha_val = alpha_raw * ec.inst_alpha;
     const float alpha_ref = mat.alpha_cutoff;
@@ -176,7 +175,10 @@ void main() {
     const uint samp_lm = mat_sampler_slot(mat, 3u);
 
     // Stage 1: Normal map -> TBN -> N (exact parity with ps_1c3953c6_gbuf.frag:102-119)
-    const vec4 tex0 = sample_bindless_grad(norm0_slot, samp_base, uv_norm0, ddx_norm0, ddy_norm0);
+    const vec2 uv_norm0 = xform_uv(mat.uv_scale23.xy, uv0);
+    const vec4 tex0 = sample_bindless_grad(norm0_slot, samp_base, uv_norm0,
+                                           ddx_uv0 * mat.uv_scale23.xy,
+                                           ddy_uv0 * mat.uv_scale23.xy);
     const vec3 n_unit = safe_norm(in_normal);
     const vec3 N_vert = gl_FrontFacing ? n_unit : -n_unit;
     const vec3 T_vert = safe_norm(in_tangent.xyz);
@@ -188,6 +190,8 @@ void main() {
     const vec3 N = safe_norm(B_vert * nx + (T_vert * ny + N_vert * nz));
 
     // Stage 2: Lightmap direction (`dol2_slot`) + Gloss + Back-face foliage lighting parity
+    const vec2 ddx_diff0 = ddx_uv0 * mat.uv_scale01.xy;
+    const vec2 ddy_diff0 = ddy_uv0 * mat.uv_scale01.xy;
     const vec4 tex1 =
         (dol2_slot != 2u) ? sample_bindless_grad(dol2_slot, samp_lm, uv_lm, ddx_lm, ddy_lm) : vec4(0.0);
     const mediump float tex3_x =

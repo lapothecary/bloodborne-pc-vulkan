@@ -226,6 +226,90 @@ void TestShadowCullBatchRingDeterministicSealing() {
     assert(ov_next != ov_first && ov_next_vidx == 0u);
     assert(ring.TryFetch(ov_first, fetched) && fetched.size() == Vulkan::kMaxCullViewsPerBatch);
     assert(ring.TryFetch(ov_next, fetched) && fetched.size() == 1u);
+
+    // 5. Per-frame `entity_live_state` snapshot inside `ShadowCullBatchRing`:
+    //    Frame F seals with slot 5 active; Frame F+1 `wantResync` zeroes slot 5 and allocates slot 6.
+    //    CPU 3 fetching Frame F MUST see slot 5 active (0 1-frame shadow flicker) and hw == 6.
+    std::array<std::atomic<uint32_t>, 8> live_states{};
+    for (auto& s : live_states) {
+        s.store(0u, std::memory_order_relaxed);
+    }
+    const uint32_t f_state5 = Vulkan::PackEntityLiveState(true, 0u, 42u);
+    live_states[5].store(f_state5, std::memory_order_relaxed);
+
+    uint32_t snap_bid = 0u, snap_vidx = 0u;
+    assert(ring.Enqueue(200u, make_view(1u, 2000u), snap_bid, snap_vidx, live_states.data(), 6u));
+    assert(ring.SealActiveByKind(1u, live_states.data(), 6u));
+
+    // Simulate Frame F+1 mutating live atomics BEFORE CPU 3 fetches Frame F's shadow batch.
+    live_states[5].store(0u, std::memory_order_relaxed);
+    live_states[6].store(Vulkan::PackEntityLiveState(true, 0u, 99u), std::memory_order_relaxed);
+
+    std::vector<uint32_t> fetched_states;
+    bool states_valid = false;
+    assert(ring.TryFetch(snap_bid, fetched, &fetched_states, &states_valid));
+    assert(states_valid && fetched_states.size() == 6u);
+    assert(fetched_states[5] == f_state5);
+}
+
+void TestTightVramCompactPoolProfile() {
+    // 6 GB GPU (GTX 1660 SUPER: 5,966 MiB) and 4 GB GPU (GTX 1650: 3,935 MiB) -> compact profile.
+    assert(Vulkan::IsTightVramPoolDevice(false, 5966ULL << 20, 5966ULL << 20));
+    assert(Vulkan::IsTightVramPoolDevice(false, 3935ULL << 20, 3935ULL << 20));
+    assert(Vulkan::IsTightVramPoolDevice(false, Vulkan::kTightVramPoolLimitBytes,
+                                         Vulkan::kTightVramPoolLimitBytes));
+    // 8 GB+ discrete GPU -> full profile.
+    assert(!Vulkan::IsTightVramPoolDevice(false, 8192ULL << 20, 8192ULL << 20));
+    assert(!Vulkan::IsTightVramPoolDevice(false, 24576ULL << 20, 24576ULL << 20));
+    // Integrated GPU checks total_memory_budget (<= 6.5 GiB vs 8 GiB).
+    assert(Vulkan::IsTightVramPoolDevice(true, 0ULL, 6144ULL << 20));
+    assert(!Vulkan::IsTightVramPoolDevice(true, 0ULL, 8192ULL << 20));
+
+    const auto compact = Vulkan::ComputeStaticMeshRegistryPoolProfile(true);
+    const auto full = Vulkan::ComputeStaticMeshRegistryPoolProfile(false);
+
+    assert(compact.u16_cap_indices == (16u << 20));
+    assert(compact.u32_cap_indices == (2u << 20));
+    assert(compact.shadow_cull_ring_slots == 16u);
+    assert(compact.shadow_max_draws_per_view_bucket == 1024u);
+    assert(compact.gbuf_max_draws_per_bucket == 2048u);
+
+    assert(full.u16_cap_indices == (48u << 20));
+    assert(full.u32_cap_indices == (8u << 20));
+    assert(full.shadow_cull_ring_slots == Vulkan::kShadowMdiCullRingSlots);
+    assert(full.shadow_max_draws_per_view_bucket == 1536u);
+    assert(full.gbuf_max_draws_per_bucket == 4096u);
+
+    // Verify DeviceLocal pool math matches audit (~88.9 MiB compact vs ~228.3 MiB full, saving ~139.4 MiB).
+    auto calc_registry_device_local_bytes = [](const Vulkan::StaticMeshRegistryPoolProfile& p) -> uint64_t {
+        const uint64_t mega = static_cast<uint64_t>(p.u16_cap_indices) * sizeof(uint16_t) +
+                              static_cast<uint64_t>(p.u32_cap_indices) * sizeof(uint32_t);
+        const uint64_t ssbos =
+            static_cast<uint64_t>(Vulkan::kMaxStaticMeshes) *
+                (sizeof(Vulkan::GpuStaticMeshHot) + sizeof(Vulkan::GpuStaticMeshCold)) +
+            static_cast<uint64_t>(Vulkan::kMaxStaticInstances) * sizeof(Vulkan::GpuStaticInstance) +
+            static_cast<uint64_t>(Vulkan::kMaxStaticDrawGroups) * sizeof(Vulkan::GpuDrawGroupEntry) +
+            static_cast<uint64_t>(Vulkan::kMaxStaticMeshEntities) *
+                (sizeof(Vulkan::GpuStaticEntityLodDesc) + sizeof(Vulkan::GpuStaticEntityGbufCold));
+        const uint64_t shadow_per_slot =
+            static_cast<uint64_t>(Vulkan::kMaxCullViewsPerBatch) * Vulkan::kNumShadowMdiBuckets *
+                p.shadow_max_draws_per_view_bucket *
+                (sizeof(Vulkan::GpuIndirectDrawCmd) + sizeof(uint32_t)) +
+            static_cast<uint64_t>(Vulkan::kMaxCullViewsPerBatch) *
+                (Vulkan::kNumShadowMdiBuckets + 1u) * sizeof(uint32_t);
+        const uint64_t gbuf_per_slot =
+            static_cast<uint64_t>(Vulkan::kNumGbufMdiBuckets) * p.gbuf_max_draws_per_bucket *
+                (sizeof(Vulkan::GpuIndirectDrawCmd) + sizeof(uint32_t)) +
+            static_cast<uint64_t>(Vulkan::kGbufMdiDrawCountWords) * sizeof(uint32_t) +
+            static_cast<uint64_t>(Vulkan::kMaxStaticInstances) * sizeof(uint32_t);
+        return mega + ssbos + shadow_per_slot * p.shadow_cull_ring_slots +
+               gbuf_per_slot * Vulkan::kGbufMdiCullRingSlots;
+    };
+    const uint64_t compact_mib = calc_registry_device_local_bytes(compact) >> 20;
+    const uint64_t full_mib = calc_registry_device_local_bytes(full) >> 20;
+    assert(compact_mib <= 90u);
+    assert(full_mib >= 220u);
+    assert((full_mib - compact_mib) >= 135u);
 }
 
 } // namespace
@@ -238,6 +322,7 @@ int main() {
     TestTransformLocalAabb();
     TestEnvParsing();
     TestShadowCullBatchRingDeterministicSealing();
+    TestTightVramCompactPoolProfile();
     std::printf("test_static_mesh_registry: ALL PASS\n");
     return 0;
 }

@@ -282,6 +282,9 @@ void NativeStreamConsumer::ApplyNativeDynamicState(
         float db_slope = crs->depth_bias_slope;
         ApplyCsmDepthBias(r.in_csm_shadow_pass, r.target_scale[0], depth_write, db_en, db_const,
                           db_clamp, db_slope);
+        if (!r.instance.IsDepthBiasClampSupported()) {
+            db_clamp = 0.0f;
+        }
         dynamic_state.SetDepthBiasEnabled(db_en);
         if (db_en) {
             dynamic_state.SetDepthBias(db_const, db_clamp, db_slope);

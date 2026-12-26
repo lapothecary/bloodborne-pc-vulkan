@@ -518,8 +518,11 @@ bool StaticMeshRegistry::EnqueueCullViewGlobal(u32 frame_id, const ShadowMdiView
     if (!b.active_registry_present.load(std::memory_order_acquire)) {
         return false;
     }
+    const bool init = b.initialized.load(std::memory_order_acquire);
+    const auto* live_states = init ? b.entity_live_state.get() : nullptr;
+    const u32 live_hw = init ? b.entity_slot_high_water.load(std::memory_order_acquire) : 0u;
     std::scoped_lock lk{b.batch_mutex};
-    return b.cull_batches.Enqueue(frame_id, view, out_batch_id, out_view_idx);
+    return b.cull_batches.Enqueue(frame_id, view, out_batch_id, out_view_idx, live_states, live_hw);
 }
 
 void StaticMeshRegistry::SealCullBatchGlobal(u32 batch_id) noexcept {
@@ -530,8 +533,11 @@ void StaticMeshRegistry::SealCullBatchGlobal(u32 batch_id) noexcept {
     if (!b.active_registry_present.load(std::memory_order_acquire)) {
         return;
     }
+    const bool init = b.initialized.load(std::memory_order_acquire);
+    const auto* live_states = init ? b.entity_live_state.get() : nullptr;
+    const u32 live_hw = init ? b.entity_slot_high_water.load(std::memory_order_acquire) : 0u;
     std::scoped_lock lk{b.batch_mutex};
-    (void)b.cull_batches.Seal(batch_id);
+    (void)b.cull_batches.Seal(batch_id, live_states, live_hw);
 }
 
 void StaticMeshRegistry::SealActiveCullBatchByKindGlobal(u32 pass_kind) noexcept {
@@ -539,19 +545,30 @@ void StaticMeshRegistry::SealActiveCullBatchByKindGlobal(u32 pass_kind) noexcept
     if (!b.active_registry_present.load(std::memory_order_acquire)) {
         return;
     }
+    const bool init = b.initialized.load(std::memory_order_acquire);
+    const auto* live_states = init ? b.entity_live_state.get() : nullptr;
+    const u32 live_hw = init ? b.entity_slot_high_water.load(std::memory_order_acquire) : 0u;
     std::scoped_lock lk{b.batch_mutex};
-    (void)b.cull_batches.SealActiveByKind(pass_kind);
+    (void)b.cull_batches.SealActiveByKind(pass_kind, live_states, live_hw);
 }
 
 bool StaticMeshRegistry::TryFetchCullBatch(u32 batch_id,
-                                           std::vector<ShadowMdiViewSubmit>& out_views) const {
+                                           std::vector<ShadowMdiViewSubmit>& out_views,
+                                           std::vector<u32>* out_entity_states,
+                                           bool* out_entity_states_valid) const {
     out_views.clear();
+    if (out_entity_states) {
+        out_entity_states->clear();
+    }
+    if (out_entity_states_valid) {
+        *out_entity_states_valid = false;
+    }
     if (batch_id == 0u) {
         return false;
     }
     auto& b = Bridge();
     std::scoped_lock lk{b.batch_mutex};
-    return b.cull_batches.TryFetch(batch_id, out_views);
+    return b.cull_batches.TryFetch(batch_id, out_views, out_entity_states, out_entity_states_valid);
 }
 
 void StaticMeshRegistry::FlushCullViewBuffer(u32 ring_idx, u32 view_count) noexcept {
@@ -762,9 +779,9 @@ StaticMeshRegistry::StaticMeshRegistry(const Instance& instance_, Scheduler& sch
         b.EnsureInit();
         b.active_registry_present.store(true, std::memory_order_release);
         std::fprintf(stderr,
-                     "[GpuStaticMeshRegistry] Armed (shadow_mdi=%u gbuf_mdi=%u, low_vram=%u)\n",
+                     "[GpuStaticMeshRegistry] Armed (shadow_mdi=%u gbuf_mdi=%u, tight_vram=%u)\n",
                      static_cast<unsigned>(mode_), static_cast<unsigned>(gbuf_mode_),
-                     instance.IsLowVramDevice() ? 1u : 0u);
+                     instance.IsTightVramDevice() ? 1u : 0u);
     }
     {
         std::scoped_lock lk{g_static_mesh_inst_mutex};
@@ -809,11 +826,11 @@ bool StaticMeshRegistry::EnsureGpuResources() {
         return false;
     }
 
-    const bool low_vram = instance.IsLowVramDevice();
-    const u32 u16_cap_indices = low_vram ? (16u << 20) : (48u << 20); // 32 MiB / 96 MiB
-    const u32 u32_cap_indices = low_vram ? (2u << 20) : (8u << 20);   // 8 MiB / 32 MiB
-    max_draws_per_view_bucket_ = low_vram ? 1024u : 1536u;
-    active_cull_ring_slots_ = low_vram ? 16u : kShadowMdiCullRingSlots;
+    const auto pool = ComputeStaticMeshRegistryPoolProfile(instance.IsTightVramDevice());
+    const u32 u16_cap_indices = pool.u16_cap_indices;
+    const u32 u32_cap_indices = pool.u32_cap_indices;
+    max_draws_per_view_bucket_ = pool.shadow_max_draws_per_view_bucket;
+    active_cull_ring_slots_ = pool.shadow_cull_ring_slots;
 
     u16_arena_.Reset(u16_cap_indices);
     u32_arena_.Reset(u32_cap_indices);
@@ -841,7 +858,7 @@ bool StaticMeshRegistry::EnsureGpuResources() {
         instance, 0, static_cast<u64>(kMaxStaticMeshEntities) * sizeof(GpuStaticEntityLodDesc),
         VideoCore::MemoryType::DeviceLocal, "GpuStaticEntityLodSSBO");
 
-    const u64 staging_bytes = low_vram ? (2ULL << 20) : (4ULL << 20); // Per-frame-in-flight ring
+    const u64 staging_bytes = pool.upload_staging_bytes; // Per-frame-in-flight ring
     for (u32 i = 0; i < kShadowMdiFramesInFlight; ++i) {
         upload_staging_ring_[i].buf = std::make_unique<VideoCore::Buffer>(
             instance, 0, staging_bytes, VideoCore::MemoryType::HostUncached,
@@ -934,8 +951,8 @@ bool StaticMeshRegistry::EnsureGbufGpuResources() {
     if (!IsGbufAvailable()) {
         return false;
     }
-    const bool low_vram = instance.IsLowVramDevice();
-    gbuf_max_draws_per_bucket_ = low_vram ? 2048u : 4096u;
+    const auto pool = ComputeStaticMeshRegistryPoolProfile(instance.IsTightVramDevice());
+    gbuf_max_draws_per_bucket_ = pool.gbuf_max_draws_per_bucket;
 
     entity_gbuf_cold_ssbo_ = std::make_unique<VideoCore::Buffer>(
         instance, 0, static_cast<u64>(kMaxStaticMeshEntities) * sizeof(GpuStaticEntityGbufCold),
@@ -1608,6 +1625,7 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
 
     const bool has_dirty_ssbo = dirty_mesh_pages_.HasAny() || dirty_inst_pages_.HasAny() ||
                                 dirty_dg_pages_.HasAny() ||
+                                (entity_lod_ssbo_ && dirty_entity_lod_pages_.HasAny()) ||
                                 (gbuf_resources_initialized_ && dirty_entity_gbuf_pages_.HasAny());
     if (!resources_initialized_) {
         if (incoming.empty() && deferred_regs_.empty() && retires.empty() &&
@@ -1666,6 +1684,7 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
 
     if (deferred_regs_.empty() && pending_ready_entities_.empty() && !has_dirty_ssbo &&
         !dirty_mesh_pages_.HasAny() && !dirty_inst_pages_.HasAny() && !dirty_dg_pages_.HasAny() &&
+        (!entity_lod_ssbo_ || !dirty_entity_lod_pages_.HasAny()) &&
         (!gbuf_resources_initialized_ || !dirty_entity_gbuf_pages_.HasAny())) {
         MaybeLogPeriodicAudit();
         return;
@@ -2286,7 +2305,10 @@ void StaticMeshRegistry::ConsumeRingReadbackLocked(u32 ring_idx) noexcept {
     slot.has_pending_readback = false;
 }
 
-bool StaticMeshRegistry::AcquireCullRingSlot(ShadowMdiRingSlot& out_slot, u32& out_instance_count) {
+bool StaticMeshRegistry::AcquireCullRingSlot(ShadowMdiRingSlot& out_slot, u32& out_instance_count,
+                                             const u32* snap_entity_states,
+                                             u32 snap_entity_states_hw,
+                                             bool has_entity_states_snap) {
     if (!IsAvailable() || !resources_initialized_ || live_instances_ == 0u ||
         instance_high_water_ == 0u || active_cull_ring_slots_ == 0u) {
         return false;
@@ -2333,17 +2355,31 @@ bool StaticMeshRegistry::AcquireCullRingSlot(ShadowMdiRingSlot& out_slot, u32& o
             : reinterpret_cast<u32*>(slot.entity_state_buf->mapped_data.data());
     auto& b = Bridge();
     if (dst_states && b.initialized.load(std::memory_order_acquire)) {
-        const u32 hw =
+        const u32 live_hw =
             std::min<u32>(b.entity_slot_high_water.load(std::memory_order_acquire),
                           kMaxStaticMeshEntities);
+        const u32 clamped_snap_hw =
+            has_entity_states_snap ? std::min<u32>(snap_entity_states_hw, kMaxStaticMeshEntities) : 0u;
+        const u32 hw = std::max(live_hw, clamped_snap_hw);
         if (hw > 0u) {
             if (scratch_entity_state_l1_.size() < hw) {
                 scratch_entity_state_l1_.resize(kMaxStaticMeshEntities +
                                                 (kMaxStaticMeshEntities / 4u));
             }
             u32* const l1 = scratch_entity_state_l1_.data();
-            for (u32 i = 0; i < hw; ++i) {
-                l1[i] = b.entity_live_state[i].load(std::memory_order_relaxed);
+            if (has_entity_states_snap) {
+                if (snap_entity_states != nullptr && clamped_snap_hw > 0u) {
+                    std::memcpy(l1, snap_entity_states,
+                                static_cast<u64>(clamped_snap_hw) * sizeof(u32));
+                }
+                if (hw > clamped_snap_hw) {
+                    std::memset(l1 + clamped_snap_hw, 0,
+                                static_cast<u64>(hw - clamped_snap_hw) * sizeof(u32));
+                }
+            } else {
+                for (u32 i = 0; i < hw; ++i) {
+                    l1[i] = b.entity_live_state[i].load(std::memory_order_relaxed);
+                }
             }
             const u64 bytes = static_cast<u64>(hw) * sizeof(u32);
             std::memcpy(dst_states, l1, bytes);
