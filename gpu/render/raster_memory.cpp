@@ -14,6 +14,7 @@
 #include "render/vk_bilateral_blur.h"
 #include "render/vk_bindless_registry.h"
 #include "render/vk_gbuf_mdi.h"
+#include "render/vk_clustered_lights.h"
 #include "render/vk_native_postfx.h"
 #include "render/vk_shadow_mdi.h"
 #include "render/vk_ssr_spd.h"
@@ -3437,6 +3438,55 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
         return true;
     }
     return false;
+}
+
+bool Rasterizer::TryExecuteClusteredLightCullForCurrentDraw(const GraphicsPipeline* pipeline) {
+    if (!clustered_light_pass_enabled_ || !clustered_light_pass || !pipeline) {
+        return false;
+    }
+    const auto& stages = pipeline->GetStages();
+    const auto* vs = stages[u32(Shader::SwStage::Vertex)];
+    if (!vs || vs->pgm_hash != 0x000000008747a367ULL) {
+        return false;
+    }
+    const auto& gkey = pipeline->GetGraphicsKey();
+    if (gkey.mrt_mask != 0x3u || gkey.num_color_attachments != 2u) {
+        return false;
+    }
+    const auto cb0_fmt = gkey.color_buffers[0].data_format;
+    if (cb0_fmt != Gcn::DataFormat::Format10_11_11 &&
+        cb0_fmt != Gcn::DataFormat::Format16_16_16_16) {
+        return false;
+    }
+
+    const auto& regs = Regs();
+    const auto cb0_ext = CbExtent(0u);
+    u32 w = cb0_ext.width ? cb0_ext.width : static_cast<u32>(regs.screen_scissor.bottom_right_x);
+    u32 h = cb0_ext.height ? cb0_ext.height : static_cast<u32>(regs.screen_scissor.bottom_right_y);
+    if (w < 640u || h < 360u) {
+        return false;
+    }
+
+    const auto* ps = stages[u32(Shader::SwStage::Fragment)];
+    clustered_light_pass->NoteLegacyLightAccDraw(ps ? ps->pgm_hash : 0ULL);
+
+    if (clustered_light_pass->DispatchedThisFrame()) {
+        return false;
+    }
+    if (!clustered_light_pass->ExecuteCull(w, h)) {
+        return false;
+    }
+
+    begin_memo.valid = false;
+    prepared_pass.valid = false;
+    native_stage_a_pass.valid = false;
+    InvalidateBoundGraphicsState();
+    scheduler.BumpDescriptorStateEpoch();
+    scheduler.GetDynamicState().Invalidate();
+    if (native_consumer) {
+        native_consumer->InvalidatePassKeepDyn();
+    }
+    return true;
 }
 
 void Rasterizer::RegisterMemory(VAddr addr, u64 size) {

@@ -207,6 +207,7 @@ add_own_shader(render/shaders/light_shaft_composite.frag light_shaft_composite_f
 add_own_shader(render/shaders/vsm_blur_to_scratch.comp vsm_blur_to_scratch_comp)
 add_own_shader(render/shaders/shadow_cull.comp shadow_cull_comp)
 add_own_shader(render/shaders/gbuf_cull.comp gbuf_cull_comp)
+add_own_shader(render/shaders/cluster_light_cull.comp cluster_light_cull_comp)
 add_own_shader(render/shaders/gbuf_hiz_build.comp gbuf_hiz_build_comp)
 add_own_shader(render/shaders/gbuf_mdi.vert gbuf_mdi_vert)
 add_own_shader(render/shaders/gbuf_mdi_1l.frag gbuf_mdi_1l_frag)
@@ -796,3 +797,10 @@ target_compile_options(bindless-registry-test PRIVATE -UNDEBUG -Wall -Wextra -We
 add_executable(gbuf-mdi-test EXCLUDE_FROM_ALL ../tests/test_gbuf_mdi.cpp)
 target_include_directories(gbuf-mdi-test PRIVATE .)
 target_compile_options(gbuf-mdi-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+
+add_executable(clustered-lights-test EXCLUDE_FROM_ALL ../tests/test_clustered_lights.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(clustered-lights-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_compile_options(clustered-lights-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
+target_link_libraries(clustered-lights-test PRIVATE bbgpu)
+add_dependencies(clustered-lights-test host_shaders)

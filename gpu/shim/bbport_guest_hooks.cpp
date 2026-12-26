@@ -16,6 +16,7 @@
 #include "bbport_portrait_remaster.h"
 #include "platform/gnm/gnm.h"
 #include "upscale/ui_composition.h"
+#include "render/vk_clustered_lights.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
 #include <algorithm>
@@ -4432,6 +4433,307 @@ bool InstallDynamicShadowHooks() {
 }
 
 // =================================================================================================
+// Stage 2 (v1.3.8): GPU Clustered Light Culling — CPU-1 Main-Scene Light Capture (0x22a5ccd / 0x22a6037)
+//   - 0x22a5ccd (`mov byte ptr [rbp-0x4af], 1`): unconditional post-shadow merge point in
+//     `sub_22a0a30` when `count > 0` (runs regardless of Dynamic Shadows Off/Default/Enhanced,
+//     strictly AFTER FfxPointLightControlHook, OrganicFireFlickerHook, PreShadowLoopHook, and
+//     PS4's shadow allocation loop `0x22a5cb0..0x22a5ccb`).
+//   - 0x22a6037 (`mov r14d, dword ptr [rbp-0xc1c]`): captures explicit empty (`0`-light) frames
+//     when `count == 0` (`je 0x22a6037` skipped `0x22a5ccd`).
+//   - Strict zero-overhead early-out (~1 ns) when `BB_GPU_CLUSTERED_LIGHTS=0`.
+// =================================================================================================
+void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool expect_empty) {
+    if (!Vulkan::ClusteredLightsEnabledGlobal()) {
+        return;
+    }
+    if (!r || r->rbp < 0x10d00ull) {
+        return;
+    }
+    const u32 pass_id = *reinterpret_cast<const u32*>(r->rbp - 0xc20ull);
+    if (pass_id != 0x3eu) {
+        return;
+    }
+    const u64 view_ctx = r->r13;
+    if (view_ctx < 0x10000ull) {
+        return;
+    }
+    if (*reinterpret_cast<const u64*>(view_ctx + 0x1b90ull) != 0ull) {
+        return;
+    }
+
+    const u32 count = *reinterpret_cast<const u32*>(r->rbp - 0xc00ull);
+    if (expect_empty) {
+        if (count != 0u) {
+            return;
+        }
+    } else {
+        if (count == 0u || count > 2048u) {
+            return;
+        }
+    }
+
+    const u64 render_ctx_addr = r->rbp - 0x8b0ull;
+    Vulkan::ClusteredLightCpuSnapshot snap{};
+    std::memcpy(snap.view_mat.data(), reinterpret_cast<const void*>(render_ctx_addr + 0x10ull),
+                sizeof(snap.view_mat));
+    std::memcpy(snap.proj_mat.data(), reinterpret_cast<const void*>(render_ctx_addr + 0x50ull),
+                sizeof(snap.proj_mat));
+    std::memcpy(snap.inv_view_mat.data(), reinterpret_cast<const void*>(render_ctx_addr + 0xd0ull),
+                sizeof(snap.inv_view_mat));
+    std::memcpy(&snap.fov_y, reinterpret_cast<const void*>(render_ctx_addr + 0x3b0ull),
+                sizeof(float));
+    std::memcpy(&snap.cam_near, reinterpret_cast<const void*>(render_ctx_addr + 0x3b4ull),
+                sizeof(float));
+    std::memcpy(&snap.cam_far, reinterpret_cast<const void*>(render_ctx_addr + 0x3b8ull),
+                sizeof(float));
+    std::memcpy(&snap.cam_width, reinterpret_cast<const void*>(render_ctx_addr + 0x3bcull),
+                sizeof(u32));
+    std::memcpy(&snap.cam_height, reinterpret_cast<const void*>(render_ctx_addr + 0x3c0ull),
+                sizeof(u32));
+    if (std::isfinite(snap.cam_near) && std::isfinite(snap.cam_far) && snap.cam_near > snap.cam_far) {
+        std::swap(snap.cam_near, snap.cam_far);
+    }
+
+    snap.raw_input_count = count;
+    if (count > 0u) {
+        const u64 ptrs_addr = *reinterpret_cast<const u64*>(r->rbp - 0xc08ull);
+        if (ptrs_addr < 0x10000ull) {
+            Vulkan::PublishClusteredLightSnapshotGlobal(std::move(snap));
+            return;
+        }
+        constexpr u32 kMaxCapturedLights = 1024u;
+        constexpr u64 kPointLightAllocFn = ImageBase + 0xea0a20ull;
+        constexpr u64 kSpotLightAllocFn = ImageBase + 0xea17c0ull;
+        snap.lights.reserve(std::min<u32>(count, kMaxCapturedLights));
+
+        for (u32 i = 0u; i < count; ++i) {
+            const u64 packed_addr = *reinterpret_cast<const u64*>(ptrs_addr + u64(i) * 8ull);
+            if (packed_addr < 0x10000ull) {
+                ++snap.count_skipped;
+                continue;
+            }
+            const u8* p = reinterpret_cast<const u8*>(packed_addr);
+            const u64 vtbl = *reinterpret_cast<const u64*>(p);
+            if (vtbl < 0x10000ull) {
+                ++snap.count_skipped;
+                continue;
+            }
+            const u64 alloc_fn = *reinterpret_cast<const u64*>(vtbl + 0x18ull);
+            const u32 bucket = *reinterpret_cast<const u32*>(p + 0x14u);
+
+            const bool is_point = (alloc_fn == kPointLightAllocFn) || bucket == 0x65u ||
+                                  bucket == 0x66u || bucket == 0x6au || bucket == 0x6bu;
+            const bool is_spot = !is_point &&
+                                 ((alloc_fn == kSpotLightAllocFn) || bucket == 0x67u ||
+                                  bucket == 0x68u || bucket == 0x6cu || bucket == 0x6du);
+
+            if (is_point) {
+                float pos_v_invr2[4]{};
+                float diff_exp[4]{};
+                float spec_luma[4]{};
+                float pos_w[4]{};
+                float radius = 0.0f;
+                float rim_scale = 0.0f;
+                float rim_pow = 0.0f;
+                float shadow_dens = 0.0f;
+                u64 shadow_entry = 0ull;
+                std::memcpy(pos_v_invr2, p + 0x20u, sizeof(pos_v_invr2));
+                std::memcpy(diff_exp, p + 0x30u, sizeof(diff_exp));
+                std::memcpy(spec_luma, p + 0x40u, sizeof(spec_luma));
+                std::memcpy(&radius, p + 0x7cu, sizeof(float));
+                std::memcpy(pos_w, p + 0x80u, sizeof(pos_w));
+                std::memcpy(&rim_scale, p + 0x90u, sizeof(float));
+                std::memcpy(&rim_pow, p + 0x94u, sizeof(float));
+                std::memcpy(&shadow_dens, p + 0x9cu, sizeof(float));
+                std::memcpy(&shadow_entry, p + 0xa8u, sizeof(u64));
+
+                float inv_r2 = pos_v_invr2[3];
+                if (!(radius > 1e-4f) || !std::isfinite(radius)) {
+                    if (std::isfinite(inv_r2) && inv_r2 > 1e-8f) {
+                        radius = 1.0f / std::sqrt(inv_r2);
+                    }
+                }
+                if (!(radius > 1e-4f) || !std::isfinite(radius) ||
+                    !std::isfinite(pos_v_invr2[0]) || !std::isfinite(pos_v_invr2[1]) ||
+                    !std::isfinite(pos_v_invr2[2])) {
+                    ++snap.count_skipped;
+                    continue;
+                }
+                if (!(inv_r2 > 0.0f) || !std::isfinite(inv_r2)) {
+                    inv_r2 = 1.0f / (radius * radius);
+                }
+
+                const bool shadowed =
+                    (shadow_entry != 0ull) || (bucket == 0x66u || bucket == 0x6bu);
+                const bool is_legacy = (bucket == 0x6au || bucket == 0x6bu);
+                const float energy =
+                    std::max({std::fabs(diff_exp[0]), std::fabs(diff_exp[1]),
+                              std::fabs(diff_exp[2]), std::fabs(spec_luma[0]),
+                              std::fabs(spec_luma[1]), std::fabs(spec_luma[2])});
+                const bool muted = !(energy > 1e-6f);
+                if (muted) {
+                    ++snap.count_muted;
+                }
+                if (shadowed) {
+                    if (is_legacy) ++snap.count_sh_pt_leg;
+                    else ++snap.count_sh_pt_phys;
+                } else {
+                    if (is_legacy) ++snap.count_unsh_pt_leg;
+                    else ++snap.count_unsh_pt_phys;
+                }
+
+                if (snap.lights.size() >= kMaxCapturedLights) {
+                    ++snap.count_truncated;
+                    continue;
+                }
+                Vulkan::GpuClusteredLight gl{};
+                gl.pos_view_radius[0] = pos_v_invr2[0];
+                gl.pos_view_radius[1] = pos_v_invr2[1];
+                gl.pos_view_radius[2] = pos_v_invr2[2];
+                gl.pos_view_radius[3] = radius;
+                gl.pos_world_inv_r2[0] = std::isfinite(pos_w[0]) ? pos_w[0] : 0.0f;
+                gl.pos_world_inv_r2[1] = std::isfinite(pos_w[1]) ? pos_w[1] : 0.0f;
+                gl.pos_world_inv_r2[2] = std::isfinite(pos_w[2]) ? pos_w[2] : 0.0f;
+                gl.pos_world_inv_r2[3] = inv_r2;
+                gl.diff_color_spec_exp[0] = diff_exp[0];
+                gl.diff_color_spec_exp[1] = diff_exp[1];
+                gl.diff_color_spec_exp[2] = diff_exp[2];
+                gl.diff_color_spec_exp[3] = diff_exp[3];
+                gl.spec_color_rim_scale[0] = spec_luma[0];
+                gl.spec_color_rim_scale[1] = spec_luma[1];
+                gl.spec_color_rim_scale[2] = spec_luma[2];
+                gl.spec_color_rim_scale[3] = std::isfinite(rim_scale) ? rim_scale : 0.0f;
+                gl.spot_dir_cos[0] = 0.0f;
+                gl.spot_dir_cos[1] = 0.0f;
+                gl.spot_dir_cos[2] = 1.0f;
+                gl.spot_dir_cos[3] = -1.0f;
+                gl.meta[0] = Vulkan::PackClusterLightMeta0(
+                    is_legacy ? Vulkan::ClusteredLightType::PointLegacy
+                              : Vulkan::ClusteredLightType::PointPhysical,
+                    shadowed, muted, static_cast<u8>(bucket & 0xFFu));
+                const float safe_rim_pow = std::isfinite(rim_pow) ? rim_pow : 0.0f;
+                const float safe_sh_dens = std::isfinite(shadow_dens) ? shadow_dens : 0.0f;
+                std::memcpy(&gl.meta[1], &safe_rim_pow, sizeof(u32));
+                std::memcpy(&gl.meta[2], &safe_sh_dens, sizeof(u32));
+                gl.meta[3] = static_cast<u32>(packed_addr & 0xFFFFFFFFull);
+                snap.lights.push_back(gl);
+            } else if (is_spot) {
+                float pos_v_r[4]{};
+                float diff_exp[4]{};
+                float spec_luma[4]{};
+                float spot_proj[4][4]{};
+                float shadow_dens = 0.0f;
+                float rim_scale = 0.0f;
+                float rim_pow = 0.0f;
+                u64 shadow_entry = 0ull;
+                u8 is_legacy_byte = 0u;
+                std::memcpy(pos_v_r, p + 0x20u, sizeof(pos_v_r));
+                std::memcpy(diff_exp, p + 0x30u, sizeof(diff_exp));
+                std::memcpy(spec_luma, p + 0x40u, sizeof(spec_luma));
+                std::memcpy(spot_proj, p + 0x50u, sizeof(spot_proj));
+                std::memcpy(&shadow_dens, p + 0x90u, sizeof(float));
+                std::memcpy(&rim_scale, p + 0x94u, sizeof(float));
+                std::memcpy(&rim_pow, p + 0x98u, sizeof(float));
+                std::memcpy(&shadow_entry, p + 0x170u, sizeof(u64));
+                std::memcpy(&is_legacy_byte, p + 0x179u, sizeof(u8));
+
+                const float radius = pos_v_r[3];
+                if (!(radius > 1e-4f) || !std::isfinite(radius) ||
+                    !std::isfinite(pos_v_r[0]) || !std::isfinite(pos_v_r[1]) ||
+                    !std::isfinite(pos_v_r[2])) {
+                    ++snap.count_skipped;
+                    continue;
+                }
+                const float inv_r2 = 1.0f / (radius * radius);
+                const bool shadowed =
+                    (shadow_entry != 0ull) || (bucket == 0x68u || bucket == 0x6du);
+                const bool is_legacy =
+                    (is_legacy_byte != 0u) || (bucket == 0x6cu || bucket == 0x6du);
+                const float energy =
+                    std::max({std::fabs(diff_exp[0]), std::fabs(diff_exp[1]),
+                              std::fabs(diff_exp[2]), std::fabs(spec_luma[0]),
+                              std::fabs(spec_luma[1]), std::fabs(spec_luma[2])});
+                const bool muted = !(energy > 1e-6f);
+                if (muted) {
+                    ++snap.count_muted;
+                }
+                if (shadowed) ++snap.count_sh_spot;
+                else ++snap.count_unsh_spot;
+
+                if (snap.lights.size() >= kMaxCapturedLights) {
+                    ++snap.count_truncated;
+                    continue;
+                }
+                // Transform View-space spot apex into World space via row-vector `inv_view_mat`.
+                const auto& iv = snap.inv_view_mat;
+                const float wx = pos_v_r[0] * iv[0] + pos_v_r[1] * iv[4] + pos_v_r[2] * iv[8] + iv[12];
+                const float wy = pos_v_r[0] * iv[1] + pos_v_r[1] * iv[5] + pos_v_r[2] * iv[9] + iv[13];
+                const float wz = pos_v_r[0] * iv[2] + pos_v_r[1] * iv[6] + pos_v_r[2] * iv[10] + iv[14];
+
+                Vulkan::GpuClusteredLight gl{};
+                gl.pos_view_radius[0] = pos_v_r[0];
+                gl.pos_view_radius[1] = pos_v_r[1];
+                gl.pos_view_radius[2] = pos_v_r[2];
+                gl.pos_view_radius[3] = radius;
+                gl.pos_world_inv_r2[0] = std::isfinite(wx) ? wx : 0.0f;
+                gl.pos_world_inv_r2[1] = std::isfinite(wy) ? wy : 0.0f;
+                gl.pos_world_inv_r2[2] = std::isfinite(wz) ? wz : 0.0f;
+                gl.pos_world_inv_r2[3] = inv_r2;
+                gl.diff_color_spec_exp[0] = diff_exp[0];
+                gl.diff_color_spec_exp[1] = diff_exp[1];
+                gl.diff_color_spec_exp[2] = diff_exp[2];
+                gl.diff_color_spec_exp[3] = diff_exp[3];
+                gl.spec_color_rim_scale[0] = spec_luma[0];
+                gl.spec_color_rim_scale[1] = spec_luma[1];
+                gl.spec_color_rim_scale[2] = spec_luma[2];
+                gl.spec_color_rim_scale[3] = std::isfinite(rim_scale) ? rim_scale : 0.0f;
+                Vulkan::ExtractSpotConeFromProjRows(spot_proj[0], spot_proj[1], spot_proj[3],
+                                                    gl.spot_dir_cos);
+                gl.meta[0] = Vulkan::PackClusterLightMeta0(
+                    is_legacy ? Vulkan::ClusteredLightType::SpotLegacy
+                              : Vulkan::ClusteredLightType::SpotPhysical,
+                    shadowed, muted, static_cast<u8>(bucket & 0xFFu));
+                const float safe_rim_pow = std::isfinite(rim_pow) ? rim_pow : 0.0f;
+                const float safe_sh_dens = std::isfinite(shadow_dens) ? shadow_dens : 0.0f;
+                std::memcpy(&gl.meta[1], &safe_rim_pow, sizeof(u32));
+                std::memcpy(&gl.meta[2], &safe_sh_dens, sizeof(u32));
+                gl.meta[3] = static_cast<u32>(packed_addr & 0xFFFFFFFFull);
+                snap.lights.push_back(gl);
+            } else if (bucket == 0x69u) {
+                ++snap.count_line;
+            } else {
+                ++snap.count_skipped;
+            }
+        }
+    }
+
+    Vulkan::PublishClusteredLightSnapshotGlobal(std::move(snap));
+}
+
+void PS4_SYSV_ABI ClusteredLightCaptureHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    CaptureMainSceneClusteredLights(r, false);
+}
+
+void PS4_SYSV_ABI ClusteredLightEmptyCaptureHook(u64 /*user*/,
+                                                 const Core::GuestRegisterSnapshot* r) {
+    CaptureMainSceneClusteredLights(r, true);
+}
+
+bool InstallClusteredLightCaptureHooks() {
+    // 0x22a5ccd: mov byte ptr [rbp-0x4af], 1 (post-shadow unconditional merge for count > 0)
+    constexpr std::array<u8, 7> post_shadow_code{0xc6, 0x85, 0x51, 0xfb, 0xff, 0xff, 0x01};
+    // 0x22a6037: mov r14d, dword ptr [rbp-0xc1c] (merge point reached by `je` when count == 0)
+    constexpr std::array<u8, 7> empty_merge_code{0x44, 0x8b, 0xb5, 0xe4, 0xf3, 0xff, 0xff};
+    const bool ok_main = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0x22a5ccdull), post_shadow_code, 0,
+        ClusteredLightCaptureHook);
+    const bool ok_empty = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0x22a6037ull), empty_merge_code, 0,
+        ClusteredLightEmptyCaptureHook);
+    return ok_main && ok_empty;
+}
+
+// =================================================================================================
 // Instant Torch Extinguish on Unequip / Hide (ChrWeaponSfxNode, BB_TORCH_INSTANT_EXTINGUISH)
 //   - Torch (20100000) and Hunter's Torch (20000000) attach SpEffectParam[404] -> SpEffectVfxParam[158]
 //     (effectType = 2 left-hand weapon SFX, midstSfxId = 21051 -> f000021051.fxr).
@@ -6169,6 +6471,10 @@ void Install(RangeCallback on_gpu_range_allocated) {
                         ? (g_dyn_preloop_installed.load(std::memory_order_relaxed)
                                ? "on (512px pool + Depth-PCSS + smart Torch/World promotion)"
                                : "on (512px pool + camera-invariant hysteresis LOD)")
+                        : "not installed");
+        std::printf("Guest hooks: Clustered light capture %s\n",
+                    InstallClusteredLightCaptureHooks()
+                        ? "on (0x22a5ccd + 0x22a6037, active when BB_GPU_CLUSTERED_LIGHTS!=0)"
                         : "not installed");
         std::printf("Guest hooks: Torch instant extinguish %s\n",
                     InstallTorchInstantExtinguishHooks()

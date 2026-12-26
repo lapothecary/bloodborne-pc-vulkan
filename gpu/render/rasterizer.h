@@ -445,6 +445,10 @@ public:
         return pending_gbuf_mdi_active_;
     }
     bool TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* pipeline);
+    [[nodiscard]] bool HasClusteredLightPassEnabled() const noexcept {
+        return clustered_light_pass_enabled_;
+    }
+    bool TryExecuteClusteredLightCullForCurrentDraw(const GraphicsPipeline* pipeline);
     void DirectUploadTextureSubresource(const DirectUploadTextureArgs& args);
     void DirectClearDepthStencil(const DirectClearDepthStencilArgs& args);
     /// bbport: whether FillBuffer/CopyBuffer into guest memory at `dst` may write it on the CPU
@@ -1997,6 +2001,8 @@ private:
     std::unique_ptr<class StaticMeshRegistry> static_mesh_registry; ///< GPU-Driven Tier 1/2 + RT foundation
     std::unique_ptr<class VkShadowMdiPass> shadow_mdi_pass;         ///< GPU-Driven Tier 1 batched shadow MDI executor
     std::unique_ptr<class VkGbufMdiPass> gbuf_mdi_pass;             ///< GPU-Driven Tier 2 static G-Buffer MDI executor
+    std::unique_ptr<class VkClusteredLightPass> clustered_light_pass; ///< Stage 2 Forward+ 3D Clustered Light Culler
+    bool clustered_light_pass_enabled_{false};
     /// Submissions (prepared draws) kept alive until stage B reaches the position.
     std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
     std::unique_ptr<DrawPipe> draw_pipe;

@@ -26,6 +26,7 @@
 #include "render/vk_shadow_mdi.h"
 #include "render/vk_bindless_registry.h"
 #include "render/vk_gbuf_mdi.h"
+#include "render/vk_clustered_lights.h"
 #include "render/vk_static_mesh_registry.h"
 #include "shader/bb_shader_ids.h"
 #include "shader/backend/spirv/native_shaders.h"
@@ -1326,6 +1327,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         std::make_unique<VkShadowMdiPass>(instance, scheduler, runtime, *static_mesh_registry);
     gbuf_mdi_pass = std::make_unique<VkGbufMdiPass>(instance, scheduler, runtime,
                                                     *static_mesh_registry, *bindless_registry);
+    clustered_light_pass = std::make_unique<VkClusteredLightPass>(instance, scheduler);
+    clustered_light_pass_enabled_ = clustered_light_pass && clustered_light_pass->IsEnabled();
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         // work_semaphore.NextTick() has already advanced CurrentTick() to (submitted + 1).
         // Pin BufferCache's active recording tick to `submitted` while pre-submit buffer copies
@@ -1351,6 +1354,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 
 Rasterizer::~Rasterizer() {
     texture_cache.SetImageDeletedCallback({});
+    clustered_light_pass_enabled_ = false;
+    clustered_light_pass.reset();
     gbuf_mdi_pass.reset();
     shadow_mdi_pass.reset();
     static_mesh_registry.reset();
@@ -2156,6 +2161,9 @@ void Rasterizer::ExecuteSecondaryCmdBuf(u32 worker_id, u64 cmd_seq, u32 recorded
     }
     if (pending_gbuf_mdi_active_) [[unlikely]] {
         TryExecutePendingGbufMdiForCurrentDraw(pipeline);
+    }
+    if (clustered_light_pass_enabled_) [[unlikely]] {
+        TryExecuteClusteredLightCullForCurrentDraw(pipeline);
     }
     PrepareRenderState(pipeline, meta->scene_color_submode == 1u);
     NoteUpscalerDraw(pipeline);
@@ -3914,6 +3922,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     if (pending_gbuf_mdi_active_) [[unlikely]] {
         TryExecutePendingGbufMdiForCurrentDraw(pipeline);
+    }
+    if (clustered_light_pass_enabled_) [[unlikely]] {
+        TryExecuteClusteredLightCullForCurrentDraw(pipeline);
     }
     PrepareRenderState(pipeline);
     if (vsm_blur_batcher && vsm_blur_batcher->HasPendingCopyBacks() && cb_descs[0].first)
@@ -7035,6 +7046,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     if (pending_gbuf_mdi_active_) [[unlikely]] {
         TryExecutePendingGbufMdiForCurrentDraw(pipeline);
     }
+    if (clustered_light_pass_enabled_) [[unlikely]] {
+        TryExecuteClusteredLightCullForCurrentDraw(pipeline);
+    }
     PrepareRenderState(pipeline, true);
     NoteUpscalerDraw(pipeline);
     if (!BindResources(pipeline)) {
@@ -8123,6 +8137,9 @@ void Rasterizer::NoteFrameStart() {
     g_draws_in_frame.store(0, std::memory_order_relaxed);
     g_mid_frame_flushed.store(false, std::memory_order_relaxed);
     pending_gbuf_mdi_active_ = false;
+    if (clustered_light_pass) {
+        clustered_light_pass->OnFrameStart();
+    }
     frame_fx_mask_valid = false;
     {
         // Latch Pass 0x2e / NativePostFX Q4.4 FPS scale once per frame so ST draws, MT worker
