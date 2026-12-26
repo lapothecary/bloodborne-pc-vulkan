@@ -39,8 +39,10 @@ inline void CpuRelax() noexcept {
 // N2.1: Seqlock 16-way set-associative content-deduplicated native T# SRV/UAV table (uid = 1..65535).
 struct NativeSrvSlot {
     std::atomic<u32> seq{0}; // 0 = empty, odd = writing, even != 0 = ready
+    std::atomic<u32> last_used_sec{0};
     u64 clean_qw[4]{0, 0, 0, 0};
     u32 resource_id{0};
+    u32 last_use_seq{0};
     u8 gen8{0};
     bool is_immutable{false};
 };
@@ -48,9 +50,16 @@ constexpr u32 kSrvWays = 16u;
 constexpr u32 kSrvWayShift = 4u;
 constexpr u32 kSrvBucketCount = kMaxNativeSrvs / kSrvWays; // 4096 buckets x 16 ways
 std::array<NativeSrvSlot, kMaxNativeSrvs> g_srv_slots{};
-std::array<u8, kSrvBucketCount> g_srv_bucket_clock{};
+std::array<u32, kSrvBucketCount> g_srv_bucket_use_seq{};
 std::array<std::mutex, 64> g_srv_bucket_locks{};
 std::atomic<u64> g_srv_evictions{0};
+
+inline void TouchSrvSec(NativeSrvSlot& s) noexcept {
+    const u32 now_sec = BbStats::coarse_second.load(std::memory_order_relaxed);
+    if (now_sec != 0u && s.last_used_sec.load(std::memory_order_relaxed) != now_sec) {
+        s.last_used_sec.store(now_sec, std::memory_order_relaxed);
+    }
+}
 
 void PushEvent(const Event& ev) {
     std::scoped_lock lock{g_queue_mutex};
@@ -197,6 +206,8 @@ u16 RegisterNativeSrv(void* tsharp_8dw, u32 resource_id, bool is_immutable) noex
     const u32 first_way = (bucket == 0u) ? 1u : 0u;
 
     std::scoped_lock lk{g_srv_bucket_locks[bucket & 63u]};
+    const u32 now_sec = BbStats::coarse_second.load(std::memory_order_relaxed);
+    const u32 use_seq = ++g_srv_bucket_use_seq[bucket];
     u32 empty_uid = 0u;
     for (u32 w = first_way; w < kSrvWays; ++w) {
         const u32 uid = (bucket << kSrvWayShift) | w;
@@ -213,6 +224,10 @@ u16 RegisterNativeSrv(void* tsharp_8dw, u32 resource_id, bool is_immutable) noex
             if (is_immutable && !s.is_immutable) {
                 s.is_immutable = true;
             }
+            s.last_use_seq = use_seq;
+            if (now_sec != 0u && s.last_used_sec.load(std::memory_order_relaxed) != now_sec) {
+                s.last_used_sec.store(now_sec, std::memory_order_relaxed);
+            }
             out_dw[7] = (kSrvTagMagic << 24) | (static_cast<u32>(s.gen8) << 16) | uid;
             return static_cast<u16>(uid);
         }
@@ -221,20 +236,48 @@ u16 RegisterNativeSrv(void* tsharp_8dw, u32 resource_id, bool is_immutable) noex
     u32 target_uid = empty_uid;
     if (target_uid == 0u) {
         g_srv_evictions.fetch_add(1u, std::memory_order_relaxed);
-        const u32 span = kSrvWays - first_way;
-        const u32 clk = g_srv_bucket_clock[bucket]++;
-        // Prefer evicting non-immutable (transient/RT/Scaleform) entries before permanent assets.
-        for (u32 probe = 0u; probe < span; ++probe) {
-            const u32 way = first_way + ((clk + probe) % span);
-            const u32 cand_uid = (bucket << kSrvWayShift) | way;
-            if (!g_srv_slots[cand_uid].is_immutable) {
-                target_uid = cand_uid;
-                break;
+        // True-LRU eviction inside the 16-way bucket: prefer oldest non-immutable slot first,
+        // unless every non-immutable slot was actively used in the last < 4 s while an ancient
+        // immutable slot has sat idle for >= 15 s (long-session unloaded area asset).
+        u32 best_non_imm = 0u;
+        u32 best_non_imm_sec = UINT32_MAX;
+        u32 best_non_imm_seq = UINT32_MAX;
+        u32 best_any = 0u;
+        u32 best_any_sec = UINT32_MAX;
+        u32 best_any_seq = UINT32_MAX;
+        for (u32 w = first_way; w < kSrvWays; ++w) {
+            const u32 cand_uid = (bucket << kSrvWayShift) | w;
+            const auto& c = g_srv_slots[cand_uid];
+            const u32 c_sec = c.last_used_sec.load(std::memory_order_relaxed);
+            const u32 c_seq = c.last_use_seq;
+            const bool older_any =
+                (best_any == 0u) || (c_sec < best_any_sec) ||
+                (c_sec == best_any_sec && c_seq < best_any_seq);
+            if (older_any) {
+                best_any = cand_uid;
+                best_any_sec = c_sec;
+                best_any_seq = c_seq;
+            }
+            if (!c.is_immutable) {
+                const bool older_non_imm =
+                    (best_non_imm == 0u) || (c_sec < best_non_imm_sec) ||
+                    (c_sec == best_non_imm_sec && c_seq < best_non_imm_seq);
+                if (older_non_imm) {
+                    best_non_imm = cand_uid;
+                    best_non_imm_sec = c_sec;
+                    best_non_imm_seq = c_seq;
+                }
             }
         }
-        if (target_uid == 0u) {
-            const u32 way = first_way + (clk % span);
-            target_uid = (bucket << kSrvWayShift) | way;
+        const bool non_imm_is_hot =
+            (best_non_imm != 0u && now_sec >= 4u && best_non_imm_sec + 4u > now_sec);
+        const bool ancient_imm_avail =
+            (best_any != 0u && best_any != best_non_imm && now_sec >= 15u &&
+             best_any_sec + 15u <= now_sec);
+        if (best_non_imm != 0u && !(non_imm_is_hot && ancient_imm_avail)) {
+            target_uid = best_non_imm;
+        } else {
+            target_uid = best_any;
         }
     }
 
@@ -247,6 +290,8 @@ u16 RegisterNativeSrv(void* tsharp_8dw, u32 resource_id, bool is_immutable) noex
     s.clean_qw[2] = raw[2];
     s.clean_qw[3] = raw[3];
     s.resource_id = resource_id;
+    s.last_use_seq = use_seq;
+    s.last_used_sec.store(now_sec, std::memory_order_relaxed);
     s.is_immutable = is_immutable;
     u8 next_gen = static_cast<u8>(s.gen8 + 1u);
     if (next_gen == 0u) {
@@ -292,6 +337,7 @@ u16 UnpackAndCleanSrv(Gcn::Image& tsharp, u8& out_gen8) noexcept {
         out_gen8 = 0u;
         return 0u;
     }
+    TouchSrvSec(g_srv_slots[uid]);
     out_gen8 = tag_gen;
     return static_cast<u16>(uid);
 }
@@ -323,6 +369,7 @@ bool ReadNativeSrvByUid(u16 uid, u8 expected_gen8, Gcn::Image& out_clean_tsharp)
                 return false;
             }
             std::memcpy(&out_clean_tsharp, raw, sizeof(out_clean_tsharp));
+            TouchSrvSec(g_srv_slots[uid]);
             return true;
         }
         CpuRelax();

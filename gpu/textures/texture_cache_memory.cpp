@@ -39,9 +39,14 @@ u64 EnvU64(const char* name, u64 fallback) {
     return env ? std::strtoull(env, nullptr, 10) : fallback;
 }
 
-void ComputeLowVramMarks(u64 budget, u64& trigger_out, u64& pressure_out, u64& critical_out) {
-    u64 press_pct = 80;
-    u64 crit_pct = 90;
+/// Discrete GPUs up to 6.5 GiB (4 GB & 6 GB cards such as GTX 1650 / GTX 1660 SUPER / RTX 2060)
+/// track live WDDM/DRM VRAM budget percentages instead of subtracting a fixed 2 GiB headroom floor
+/// (which crushed 6 GB pressure marks to ~2.68 GiB and caused continuous texture GC thrashing).
+constexpr u64 TightVramCollectorLimit = (6ULL << 30) + (512ULL << 20);
+
+void ParseSmallMarksEnv(u64& press_pct, u64& crit_pct) {
+    press_pct = 80;
+    crit_pct = 90;
     if (const char* marks = std::getenv("BB_GC_SMALL_MARKS")) {
         unsigned p = 0, c = 0;
         if (std::sscanf(marks, "%u,%u", &p, &c) == 2 && p >= 30 && c > p && c <= 98) {
@@ -49,6 +54,10 @@ void ComputeLowVramMarks(u64 budget, u64& trigger_out, u64& pressure_out, u64& c
             crit_pct = c;
         }
     }
+}
+
+void ComputeLowVramMarks(u64 budget, u64 press_pct, u64 crit_pct, u64& trigger_out, u64& pressure_out,
+                         u64& critical_out) noexcept {
     const u64 trig_pct = press_pct > 12 ? (press_pct - 12) : (press_pct * 3 / 4);
     trigger_out = budget / 100 * trig_pct;
     pressure_out = budget / 100 * press_pct;
@@ -68,47 +77,88 @@ bool IsOrphanableTransientTarget(const Image& image) noexcept {
 
 } // namespace
 
+TextureCache::CollectorMarks TextureCache::ComputeCollectorMarks(
+    bool is_low_vram, bool is_integrated, bool can_report_usage, u64 physical_vram,
+    u64 total_budget, u64 live_budget, u64 press_pct, u64 crit_pct) noexcept {
+    CollectorMarks out{};
+    const u64 cap_vram = is_integrated ? total_budget : physical_vram;
+    const bool tight_vram =
+        is_low_vram || (!is_integrated && cap_vram > 0 && cap_vram <= TightVramCollectorLimit);
+    out.uses_budget_pct = tight_vram;
+
+    if (!can_report_usage) {
+        if (tight_vram && cap_vram > 0) {
+            ComputeLowVramMarks(cap_vram, press_pct, crit_pct, out.trigger, out.pressure,
+                                out.critical);
+            return out;
+        }
+        out.trigger = 0;
+        out.pressure = DefaultPressureMemory;
+        out.critical = DefaultCriticalMemory;
+        return out;
+    }
+
+    if (tight_vram) {
+        const u64 eff_budget =
+            (live_budget != 0 && cap_vram != 0) ? std::min(live_budget, cap_vram)
+            : (live_budget != 0)                ? live_budget
+                                                : (cap_vram != 0 ? cap_vram : total_budget);
+        if (eff_budget != 0) {
+            ComputeLowVramMarks(eff_budget, press_pct, crit_pct, out.trigger, out.pressure,
+                                out.critical);
+            return out;
+        }
+    }
+
+    const s64 local = s64(total_budget);
+    const s64 threshold = std::min<s64>(local, TargetThreshold);
+    // Pressure: 60 % of the threshold free, but on cards under 16 GB 30 % of the budget (at least
+    // 2 GB), never pushing pressure below 60 % of local budget when desktop usage shrinks WDDM.
+    const s64 pressure_free = std::min(threshold * 6 / 10, std::max(local * 3 / 10, s64(2 * GiB)));
+    const u64 floor_pressure = (local > 0) ? u64(local) * 60 / 100 : 0ull;
+    out.pressure = std::max<u64>(
+        std::max<u64>(u64(std::max<s64>(0, std::min(local - pressure_free, local - s64(GiB)))),
+                      floor_pressure),
+        DefaultPressureMemory);
+    out.critical = std::max<u64>(
+        u64(std::max<s64>(0, std::min(local - threshold * 2 / 10, local - s64(512 * MiB)))),
+        DefaultCriticalMemory);
+    if (out.critical <= out.pressure) {
+        out.critical = out.pressure + 256 * MiB;
+    }
+    out.trigger = out.pressure * 7 / 10;
+    if (local >= s64(16 * GiB)) {
+        out.trigger = std::max(out.trigger, u64(local) * 65 / 100);
+        out.trigger = std::min(out.trigger, out.pressure * 85 / 100);
+    }
+    return out;
+}
+
 void TextureCache::UpdateMemoryBudget() {
+    u64 press_pct = 80;
+    u64 crit_pct = 90;
+    ParseSmallMarksEnv(press_pct, crit_pct);
     const u64 cap_vram = instance.IsIntegrated() ? instance.GetTotalMemoryBudget()
                                                  : instance.GetPhysicalVramBytes();
-    if (!instance.CanReportMemoryUsage()) {
-        if (instance.IsLowVramDevice()) {
-            ComputeLowVramMarks(cap_vram, trigger_gc_memory, pressure_gc_memory,
-                                critical_gc_memory);
-            return;
-        }
-        trigger_gc_memory = 0;
-        pressure_gc_memory = DefaultPressureMemory;
-        critical_gc_memory = DefaultCriticalMemory;
-        return;
-    }
-    if (instance.IsLowVramDevice()) {
-        const u64 raw_budget = instance.GetDeviceMemoryBudgetNow();
-        const u64 eff_budget =
-            raw_budget != 0 ? std::min(raw_budget, cap_vram) : cap_vram;
-        ComputeLowVramMarks(eff_budget, trigger_gc_memory, pressure_gc_memory, critical_gc_memory);
-        std::printf("Texture cache: low-VRAM collector marks trigger=%llu MiB, pressure=%llu MiB, "
-                    "critical=%llu MiB (VRAM=%llu MiB)\n",
+    const u64 raw_budget =
+        instance.CanReportMemoryUsage() ? instance.GetDeviceMemoryBudgetNow() : 0ull;
+    const CollectorMarks marks =
+        ComputeCollectorMarks(instance.IsLowVramDevice(), instance.IsIntegrated(),
+                              instance.CanReportMemoryUsage(), instance.GetPhysicalVramBytes(),
+                              instance.GetTotalMemoryBudget(), raw_budget, press_pct, crit_pct);
+    trigger_gc_memory = marks.trigger;
+    pressure_gc_memory = marks.pressure;
+    critical_gc_memory = marks.critical;
+    uses_budget_pct_marks = marks.uses_budget_pct;
+    if (instance.CanReportMemoryUsage() && uses_budget_pct_marks) {
+        std::printf("Texture cache: tight-VRAM collector marks trigger=%llu MiB, pressure=%llu MiB, "
+                    "critical=%llu MiB (VRAM=%llu MiB, budget=%llu MiB)\n",
                     (unsigned long long)(trigger_gc_memory >> 20),
                     (unsigned long long)(pressure_gc_memory >> 20),
                     (unsigned long long)(critical_gc_memory >> 20),
-                    (unsigned long long)(cap_vram >> 20));
-        return;
+                    (unsigned long long)(cap_vram >> 20),
+                    (unsigned long long)(raw_budget >> 20));
     }
-    const s64 local = s64(instance.GetTotalMemoryBudget());
-    const s64 threshold = std::min<s64>(local, TargetThreshold);
-    // Pressure: 60 % of the threshold free, but on cards under 16 GB 30 % of the budget (at least
-    // 2 GB): 60 % of an 8 GB card's budget had the collector evicting hundreds of images every
-    // 5 s at 3 GB used (#204). Critical: 20 % of the threshold (at least 512 MB).
-    const s64 pressure_free = std::min(threshold * 6 / 10, std::max(local * 3 / 10, s64(2 * GiB)));
-    pressure_gc_memory = std::max<u64>(
-        u64(std::max<s64>(0, std::min(local - pressure_free, local - s64(GiB)))),
-        DefaultPressureMemory);
-    critical_gc_memory = std::max<u64>(
-        u64(std::max<s64>(0, std::min(local - threshold * 2 / 10, local - s64(512 * MiB)))),
-        DefaultCriticalMemory);
-    const u64 half_headroom = u64(std::max<s64>(0, (local - threshold) / 2));
-    trigger_gc_memory = (half_headroom > 0) ? half_headroom : (pressure_gc_memory * 7 / 10);
 }
 
 void TextureCache::ProcessDownloadImages() {
@@ -224,9 +274,12 @@ void TextureCache::GarbageCollectImages() {
             if (instance.IsIntegrated() || forced_budget) {
                 const u64 budget = forced_budget ? forced_budget : budget_now;
                 if (budget != 0) {
-                    if (instance.IsLowVramDevice() && !forced_budget) {
-                        ComputeLowVramMarks(budget, trigger_gc_memory, pressure_gc_memory,
-                                            critical_gc_memory);
+                    if (uses_budget_pct_marks && !forced_budget) {
+                        u64 press_pct = 80;
+                        u64 crit_pct = 90;
+                        ParseSmallMarksEnv(press_pct, crit_pct);
+                        ComputeLowVramMarks(budget, press_pct, crit_pct, trigger_gc_memory,
+                                            pressure_gc_memory, critical_gc_memory);
                     } else {
                         trigger_gc_memory = budget / 10 * 7;
                         pressure_gc_memory = budget / 100 * 85;
@@ -252,10 +305,13 @@ void TextureCache::GarbageCollectImages() {
         new_second = true;
         if (instance.CanReportMemoryUsage() && !instance.IsIntegrated()) {
             const u64 budget = cached_vram_budget;
-            if (instance.IsLowVramDevice() && !forced_budget && budget != 0) {
+            if (uses_budget_pct_marks && !forced_budget && budget != 0) {
+                u64 press_pct = 80;
+                u64 crit_pct = 90;
+                ParseSmallMarksEnv(press_pct, crit_pct);
                 const u64 eff_budget = std::min(budget, instance.GetPhysicalVramBytes());
-                ComputeLowVramMarks(eff_budget, trigger_gc_memory, pressure_gc_memory,
-                                    critical_gc_memory);
+                ComputeLowVramMarks(eff_budget, press_pct, crit_pct, trigger_gc_memory,
+                                    pressure_gc_memory, critical_gc_memory);
             }
             if (budget != 0 && total_used_memory >= budget / 100 * 92 &&
                 vram_short_until.load(std::memory_order_relaxed) < second + 2) {
@@ -290,7 +346,8 @@ void TextureCache::GarbageCollectImages() {
                 return true;
             }
             Image& image = slot_images[image_id];
-            if (True(image.flags & (ImageFlagBits::DirectImmutable | ImageFlagBits::GpuModified)) ||
+            if (True(image.flags & (ImageFlagBits::DirectImmutable | ImageFlagBits::GpuModified |
+                                    ImageFlagBits::NoGuestBacking)) ||
                 image.SafeToDownload() || image.MtLastGcTick() >= idle_tick ||
                 cur_sched_tick - image.LastAccessTick() <= 64u) {
                 TouchImage(image);
@@ -333,12 +390,15 @@ void TextureCache::GarbageCollectImages() {
         visited = 0;
     };
     const u64 orphan_pressured_tick = tick_seconds_ago(15);
+    u32 sync_downloads_this_pass = 0;
+    constexpr u32 kMaxSyncDownloadsPerGcPass = 2u;
     const auto evict = [&](ImageId image_id) {
         if (deletions == 0 || ++visited > 256) {
             return true;
         }
         Image& image = slot_images[image_id];
-        if (image.binding.is_bound || image.binding.is_target) {
+        if (image.binding.is_bound || image.binding.is_target ||
+            True(image.flags & ImageFlagBits::NoGuestBacking)) {
             TouchImage(image);
             BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -357,15 +417,14 @@ void TextureCache::GarbageCollectImages() {
             BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        if (True(image.flags & ImageFlagBits::DirectImmutable) &&
-            True(image.flags & ImageFlagBits::GpuModified)) {
+        if (!is_emergency && True(image.flags & ImageFlagBits::DirectImmutable)) {
             TouchImage(image);
             BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
         const bool write_back = image.SafeToDownload();
         const bool orphan_rt =
-            instance.IsLowVramDevice() && pressured && IsOrphanableTransientTarget(image) &&
+            uses_budget_pct_marks && pressured && IsOrphanableTransientTarget(image) &&
             orphan_pressured_tick != 0 && gc_tick > orphan_pressured_tick &&
             image.MtLastGcTick() < orphan_pressured_tick &&
             cur_sched_tick - image.LastAccessTick() > 256u;
@@ -378,11 +437,17 @@ void TextureCache::GarbageCollectImages() {
             BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
+        if (write_back && !orphan_rt && sync_downloads_this_pass >= kMaxSyncDownloadsPerGcPass) {
+            // Cap synchronous scheduler.Finish() write-backs per GC pass to avoid tripping Windows'
+            // 2-second WDDM TDR while still freeing zero-stall textures this tick.
+            return false;
+        }
         --deletions;
         if (write_back && !orphan_rt) {
             // Synchronously, while the image still watches its pages: a deferred write-back
             // landed after they were given up, over whatever the game stored there meanwhile.
             DownloadImageMemory(image_id, true);
+            ++sync_downloads_this_pass;
             ++gc_downloads;
         }
         const u64 freed_bytes = image.backing ? u64(image.GetHostImageSize()) : 0ull;
@@ -503,6 +568,7 @@ u64 TextureCache::PurgeIdleForAllocation(u64 desired_bytes) {
                 }
                 Image& image = slot_images[image_id];
                 if (image.binding.is_bound || image.binding.is_target ||
+                    True(image.flags & ImageFlagBits::NoGuestBacking) ||
                     cur_sched_tick - image.LastAccessTick() <= min_sched_age) {
                     return false;
                 }

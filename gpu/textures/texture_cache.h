@@ -371,6 +371,17 @@ public:
 
     // Memory.
 
+    struct CollectorMarks {
+        u64 trigger = 0;
+        u64 pressure = 0;
+        u64 critical = 0;
+        bool uses_budget_pct = false;
+    };
+    /// Computes GC trigger/pressure/critical byte marks for any VRAM tier (<=4.5 GiB, 6 GiB, >=8 GiB).
+    [[nodiscard]] static CollectorMarks ComputeCollectorMarks(
+        bool is_low_vram, bool is_integrated, bool can_report_usage, u64 physical_vram,
+        u64 total_budget, u64 live_budget, u64 press_pct = 80, u64 crit_pct = 90) noexcept;
+
     /// Once per guest submission: evicts unused images and samplers when memory runs short.
     void RunGarbageCollector();
     /// Cold-path emergency trim before large external allocations (e.g. FSR 3 context creation on
@@ -539,6 +550,7 @@ private:
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
     u64 critical_gc_memory = 0;
+    bool uses_budget_pct_marks = false;
     u64 gc_second = 0;
     u64 last_vram_poll_ms = 0;
     u64 last_vram_poll_upload_bytes = 0;

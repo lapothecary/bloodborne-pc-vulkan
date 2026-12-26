@@ -1909,8 +1909,10 @@ void Rasterizer::DirectUploadTextureSubresource(const DirectUploadTextureArgs& a
         dst_img.info.resources.levels == 1 && dst_img.info.resources.layers == 1 && full_cur_mip;
     if (is_immutable_asset) {
         // Guest `dst_va` of a DirectImmutable asset was never populated with CPU-tiled texels
-        // (it holds zeroes); never run a CPU untile/upload pass from `dst_va` over the VkImage.
+        // (it holds zeroes or recycled free-list bytes); never run a CPU untile/upload pass from
+        // `dst_va` over the VkImage and never GC-evict it (freed deterministically via RetireRange).
         dst_img.flags &= ~VideoCore::ImageFlagBits::Dirty;
+        dst_img.flags |= VideoCore::ImageFlagBits::NoGuestBacking;
         if (dst_img.info.resources.levels > 1 && !dst_img.immutable_mips_zeroed) {
             dst_img.immutable_mips_zeroed = true;
             runtime.ZeroInitializeImage(

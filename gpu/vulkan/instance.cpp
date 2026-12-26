@@ -926,14 +926,22 @@ void Instance::CreateAllocator() {
     };
     // 64 MiB blocks (VMA's default is 256): a block goes back to the driver only once empty,
     // and images freed here and there (the texture collector) left big blocks mostly empty
-    // and held. BB_VMA_BLOCK_MB=N. On <= 4.5 GiB discrete GPUs use 16 MiB blocks so freed
-    // textures/targets return whole blocks to WDDM without ~200-400 MiB of empty holes.
+    // and held. BB_VMA_BLOCK_MB=N. On <= 4.5 GiB discrete GPUs use 16 MiB blocks (32 MiB on
+    // <= 6.5 GiB 6 GB cards) so freed textures/targets return whole blocks to WDDM with minimal
+    // fragmentation holes.
     const VkDeviceSize block_size = [this] {
         const char* env = std::getenv("BB_VMA_BLOCK_MB");
         if (env && *env) {
             return VkDeviceSize(std::max(1ul, std::strtoul(env, nullptr, 10))) << 20;
         }
-        return VkDeviceSize(IsLowVramDevice() ? 16ul : 64ul) << 20;
+        if (IsLowVramDevice()) {
+            return VkDeviceSize(16ul) << 20;
+        }
+        constexpr u64 kMidVram65GiB = (6ULL << 30) + (512ULL << 20);
+        if (!IsIntegrated() && physical_vram_bytes > 0 && physical_vram_bytes <= kMidVram65GiB) {
+            return VkDeviceSize(32ul) << 20;
+        }
+        return VkDeviceSize(64ul) << 20;
     }();
     VmaAllocatorCreateFlags vma_flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
     if (ext.memory_priority) {
