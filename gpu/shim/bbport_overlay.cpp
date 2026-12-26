@@ -61,6 +61,7 @@ extern "C" void runtime_wait_report(double frames);
 #include "render/vk_bindless_registry.h"
 #include "render/vk_clustered_lights.h"
 #include "render/vk_gbuf_mdi.h"
+#include "render/vk_gpu_skinning.h"
 #include "render/vk_shadow_mdi.h"
 #include "render/vk_static_mesh_registry.h"
 #include "shader/backend/spirv/native_shaders.h"
@@ -5193,6 +5194,58 @@ void DrawSettingsTabBody(bool& keep_open) {
                                                "(Авто-фоллбэк: цель G-Buffer/Bindless недоступна)"));
             }
 
+            const auto cl_mode = Vulkan::GetClusteredLightsMode();
+            const bool cl_active_env = (cl_mode == Vulkan::ClusteredLightsMode::Active);
+            bool force_legacy_cl =
+                s.dbg_clustered_lights_force_legacy.load(std::memory_order_relaxed);
+            ImGui::BeginDisabled(!cl_active_env);
+            if (ImGui::Checkbox(BbSettings::MenuText("Clustered Lights: Force Legacy (A/B)",
+                                                     "Clustered Lights: Принуд. Legacy (A/B)"),
+                                &force_legacy_cl)) {
+                s.dbg_clustered_lights_force_legacy.store(force_legacy_cl,
+                                                          std::memory_order_relaxed);
+            }
+            ImGui::EndDisabled();
+            if (cl_mode == Vulkan::ClusteredLightsMode::Off) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_CLUSTERED_LIGHTS=0 at startup)",
+                                                               "(BB_GPU_CLUSTERED_LIGHTS=0 при старте)"));
+            } else if (cl_mode == Vulkan::ClusteredLightsMode::Audit) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_CLUSTERED_LIGHTS=2 Audit)",
+                                                               "(BB_GPU_CLUSTERED_LIGHTS=2 аудит)"));
+            } else if (Vulkan::VkClusteredLightPass::SnapshotTelemetryGlobal().recent_overflow) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(Auto-fallback: cluster overflow)",
+                                                               "(Авто-фоллбэк: переполнение кластера)"));
+            }
+
+            const auto skin_mode = Vulkan::GetGpuSkinningMode();
+            bool force_legacy_skin =
+                s.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed);
+            // Phase A (Step 3.1): dry-run compute only; live legacy-draw swap arrives in Step 3.2.
+            ImGui::BeginDisabled(true);
+            if (ImGui::Checkbox(BbSettings::MenuText("GPU Skinning: Force Legacy (A/B)",
+                                                     "GPU Skinning: Принуд. Legacy (A/B)"),
+                                &force_legacy_skin)) {
+                s.dbg_gpu_skinning_force_legacy.store(force_legacy_skin,
+                                                      std::memory_order_relaxed);
+            }
+            ImGui::EndDisabled();
+            if (skin_mode == Vulkan::GpuSkinningMode::Off) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_SKINNING=0 at startup)",
+                                                               "(BB_GPU_SKINNING=0 при старте)"));
+            } else if (skin_mode == Vulkan::GpuSkinningMode::Audit) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_SKINNING=2 Audit)",
+                                                               "(BB_GPU_SKINNING=2 аудит)"));
+            } else {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(Phase A dry-run)",
+                                                               "(Фаза A сухой прогон)"));
+            }
+
             const bool gbuf_hiz_env_on = Vulkan::GetGbufHiZEnvEnabled();
             bool gbuf_hiz_en = s.dbg_gbuf_mdi_hiz_enable.load(std::memory_order_relaxed);
             ImGui::BeginDisabled(!gbuf_mdi_active_env || !gbuf_hiz_env_on || force_legacy_gbuf);
@@ -5222,32 +5275,6 @@ void DrawSettingsTabBody(bool& keep_open) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_GBUF_LOD=0 at startup)",
                                                                "(BB_GPU_GBUF_LOD=0 при старте)"));
-            }
-
-            const auto cl_mode = Vulkan::GetClusteredLightsMode();
-            const bool cl_active_env = (cl_mode == Vulkan::ClusteredLightsMode::Active);
-            bool force_legacy_cl =
-                s.dbg_clustered_lights_force_legacy.load(std::memory_order_relaxed);
-            ImGui::BeginDisabled(!cl_active_env);
-            if (ImGui::Checkbox(BbSettings::MenuText("Clustered Lights: Force Legacy (A/B)",
-                                                     "Clustered Lights: Принуд. Legacy (A/B)"),
-                                &force_legacy_cl)) {
-                s.dbg_clustered_lights_force_legacy.store(force_legacy_cl,
-                                                          std::memory_order_relaxed);
-            }
-            ImGui::EndDisabled();
-            if (cl_mode == Vulkan::ClusteredLightsMode::Off) {
-                ImGui::SameLine();
-                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_CLUSTERED_LIGHTS=0 at startup)",
-                                                               "(BB_GPU_CLUSTERED_LIGHTS=0 при старте)"));
-            } else if (cl_mode == Vulkan::ClusteredLightsMode::Audit) {
-                ImGui::SameLine();
-                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_CLUSTERED_LIGHTS=2 Audit)",
-                                                               "(BB_GPU_CLUSTERED_LIGHTS=2 аудит)"));
-            } else if (Vulkan::VkClusteredLightPass::SnapshotTelemetryGlobal().recent_overflow) {
-                ImGui::SameLine();
-                ImGui::TextDisabled("%s", BbSettings::MenuText("(Auto-fallback: cluster overflow)",
-                                                               "(Авто-фоллбэк: переполнение кластера)"));
             }
 
             bool auto_hud_log = s.dbg_auto_hud_log_15s.load(std::memory_order_relaxed);
@@ -10086,6 +10113,7 @@ struct AbRawSnapshot {
     Vulkan::BindlessRegistry::GlobalTelemetry bindless{};
     Vulkan::StaticMeshRegistry::GlobalTelemetry static_reg{};
     Vulkan::ClusteredLightsGlobalTelemetry clustered_lights{};
+    Vulkan::GpuSkinningGlobalTelemetry gpu_skinning{};
 };
 
 AbRawSnapshot CaptureAbRawSnapshot() noexcept {
@@ -10168,6 +10196,7 @@ AbRawSnapshot CaptureAbRawSnapshot() noexcept {
     s.bindless = Vulkan::BindlessRegistry::SnapshotTelemetryGlobal();
     s.static_reg = Vulkan::StaticMeshRegistry::SnapshotTelemetryGlobal();
     s.clustered_lights = Vulkan::VkClusteredLightPass::SnapshotTelemetryGlobal();
+    s.gpu_skinning = Vulkan::VkGpuSkinningPass::SnapshotTelemetryGlobal();
     return s;
 }
 
@@ -10438,6 +10467,13 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         : cl_force ? "OFF(ForceLegacy)"
         : b.clustered_lights.recent_overflow ? "OFF(Overflow)"
                                              : "ON";
+    const auto skin_mode = b.gpu_skinning.mode;
+    const bool skin_force = cfg.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed);
+    const char* skin_str =
+        skin_mode == Vulkan::GpuSkinningMode::Off ? "Off"
+        : skin_mode == Vulkan::GpuSkinningMode::Audit ? "Audit"
+        : skin_force ? "LEGACY"
+                     : "ON";
     static constexpr const char* kSqNames[5] = {"Off", "Low", "Default", "High", "Ultra"};
     const int sq_idx = std::clamp(cfg.shadow_quality.load(std::memory_order_relaxed), 0, 4);
     const char* dyn_sh_name =
@@ -10452,7 +10488,8 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
     AppendLogFmt(
         out,
         "\n=== [AB-SNAPSHOT #%u BEGIN] ===\n"
-        "Mode: ShadowMDI=%s | GbufMDI=%s | Bindless=%s | ClusteredLights=%s | ShadowQuality=%s/%s | "
+        "Mode: ShadowMDI=%s | GbufMDI=%s | Bindless=%s | ClusteredLights=%s | GpuSkinning=%s | "
+        "ShadowQuality=%s/%s | "
         "Res=%dx%d->%dx%d | Cap=%d | Up=%s (%s) | Loc=%s%s\n"
         "Perf (%lluf / %.2fs): FPS=%.1f (%.2f ms/f, Jit %.2f ms, p50=%.2f p95=%.2f p99=%.2f max=%.2f) | "
         "Draws/f=%.1f | Disp/f=%.1f | Subm/f=%.1f\n"
@@ -10743,6 +10780,46 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             static_cast<unsigned long long>(d64(cb.snap_overwrites, ca.snap_overwrites)),
             static_cast<unsigned long long>(d64(cb.ring_waits, ca.ring_waits)),
             static_cast<unsigned long long>(d64(cb.snap_misses, ca.snap_misses)));
+    }
+
+    // 1-line slice: [GpuSkinning] (120f deltas)
+    {
+        const auto& sa = a.gpu_skinning;
+        const auto& sb = b.gpu_skinning;
+        const std::uint64_t d_fd = d64(sb.frames_dispatched, sa.frames_dispatched);
+        const std::uint64_t d_tot = d64(sb.total_submeshes, sa.total_submeshes);
+        const std::uint64_t d_cov = d64(sb.covered_submeshes, sa.covered_submeshes);
+        const std::uint64_t d_pv = d64(sb.prev_valid_submeshes, sa.prev_valid_submeshes);
+        const double cov_pct = d_tot > 0u ? (100.0 * double(d_cov) / double(d_tot)) : 0.0;
+        const double pv_pct = d_cov > 0u ? (100.0 * double(d_pv) / double(d_cov)) : 0.0;
+        const double f_d = d_fd > 0u ? double(d_fd) : 1.0;
+        const double verts_pf =
+            d_fd > 0u ? double(d64(sb.total_verts_skinned, sa.total_verts_skinned)) / f_d : 0.0;
+        const double bones_pf =
+            d_fd > 0u ? double(d64(sb.total_bones_uploaded, sa.total_bones_uploaded)) / f_d : 0.0;
+        const std::uint64_t d_seq_miss = d64(sb.seq_miss, sa.seq_miss);
+        AppendLogFmt(
+            out,
+            "[GpuSkinning] mode=%s | frames=%llu cov=%llu/%llu (%.1f%%) prev_valid=%.1f%% | "
+            "verts/f=%.0f bones/f=%.0f (1s=%llu 2s=%llu u16b=%llu) | "
+            "fb(xpbd=%llu chr=%llu vfmt=%llu bone=%llu bud=%llu vb=%llu) | "
+            "seq_sync=%llu/%llu drop=+%llu ring_waits=+%llu\n",
+            skin_str, static_cast<unsigned long long>(d_fd),
+            static_cast<unsigned long long>(d_cov), static_cast<unsigned long long>(d_tot),
+            cov_pct, pv_pct, verts_pf, bones_pf,
+            static_cast<unsigned long long>(d64(sb.single_stream_tasks, sa.single_stream_tasks)),
+            static_cast<unsigned long long>(d64(sb.dual_stream_tasks, sa.dual_stream_tasks)),
+            static_cast<unsigned long long>(d64(sb.u16_bone_idx_tasks, sa.u16_bone_idx_tasks)),
+            static_cast<unsigned long long>(d64(sb.fb_xpbd_cloth, sa.fb_xpbd_cloth)),
+            static_cast<unsigned long long>(d64(sb.fb_chrmake_morph, sa.fb_chrmake_morph)),
+            static_cast<unsigned long long>(d64(sb.fb_unsupported_vfmt, sa.fb_unsupported_vfmt)),
+            static_cast<unsigned long long>(d64(sb.fb_no_bone_palette, sa.fb_no_bone_palette)),
+            static_cast<unsigned long long>(d64(sb.fb_over_budget, sa.fb_over_budget)),
+            static_cast<unsigned long long>(d64(sb.fb_unresolved_vb, sa.fb_unresolved_vb)),
+            static_cast<unsigned long long>(d64(sb.seq_ok, sa.seq_ok)),
+            static_cast<unsigned long long>(d_seq_miss),
+            static_cast<unsigned long long>(d_seq_miss),
+            static_cast<unsigned long long>(d64(sb.ring_waits, sa.ring_waits)));
     }
 
     AppendLogFmt(out, "=== [AB-SNAPSHOT #%u END] ===\n", snap_id);

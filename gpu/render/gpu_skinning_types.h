@@ -96,22 +96,25 @@ struct GpuSkinClothVbProvider {
     }
 };
 
-/// Resolves the per-submesh Havok/XPBD cloth VB provider from `GXModelIns`:
-///   `p490 = *(model_ins + 0x490)` -> `p40 = *(p490 + 0x40)` -> if `p40[0x6a] != 0`:
-///   `cloth_vb_prov = *(p40 + 0x38)` -> Dinkumware `std::vector<void*>` `[+0x20, +0x28)`.
-/// Safely returns empty provider (non-cloth) on null/disabled/malformed pointers (mirrors `0xfd4744`).
+/// Classification of the class-agnostic stream hook at `emit_params + 0x20` inside `0x224df10`.
+enum class GpuSkinCustomHookKind : u8 {
+    None = 0,        ///< No stream hook (`custom_hook == nullptr`).
+    XpbdCloth = 1,   ///< Havok / XPBD Cloth `p40` (`*(u64*)custom_hook == ResolveVma(0x52f54b0)`).
+    OtherDeform = 2, ///< Non-cloth custom stream hook (`p498` / `ChrMake` / `FaceGen` deform).
+};
+
+struct GpuSkinCustomHookInfo {
+    GpuSkinCustomHookKind kind{GpuSkinCustomHookKind::None};
+    GpuSkinClothVbProvider cloth_provider{};
+};
+
+/// Resolves the per-submesh Havok/XPBD cloth VB provider directly from `p40` (`emit_params + 0x20`):
+///   if `p40[0x6a] != 0`: `cloth_vb_prov = *(p40 + 0x38)` -> Dinkumware `std::vector<void*>` `[+0x20, +0x28)`.
+/// Safely returns an empty provider (non-cloth) on null/disabled/malformed pointers (mirrors `0xfd4744`).
 template <typename IsSanePtrFn>
-[[nodiscard]] inline GpuSkinClothVbProvider ResolveGpuSkinClothVbProvider(
-    const u8* model_ins, IsSanePtrFn&& is_sane_ptr) noexcept {
+[[nodiscard]] inline GpuSkinClothVbProvider ResolveGpuSkinClothVbProviderFromHook(
+    const u8* p40, IsSanePtrFn&& is_sane_ptr) noexcept {
     GpuSkinClothVbProvider out{};
-    if (!is_sane_ptr(model_ins)) {
-        return out;
-    }
-    const u8* p490 = *reinterpret_cast<const u8* const*>(model_ins + 0x490u);
-    if (!is_sane_ptr(p490)) {
-        return out;
-    }
-    const u8* p40 = *reinterpret_cast<const u8* const*>(p490 + 0x40u);
     if (!is_sane_ptr(p40) || p40[0x6au] == 0u) {
         return out;
     }
@@ -131,6 +134,40 @@ template <typename IsSanePtrFn>
     out.begin = cloth_begin;
     out.count = n;
     return out;
+}
+
+/// Classifies `custom_hook = *(emit_params + 0x20)` without dereferencing caller-specific `obj` layouts.
+template <typename IsSanePtrFn>
+[[nodiscard]] inline GpuSkinCustomHookInfo ClassifyGpuSkinCustomHook(
+    const void* custom_hook, u64 cloth_hook_vtbl, IsSanePtrFn&& is_sane_ptr) noexcept {
+    GpuSkinCustomHookInfo info{};
+    if (!is_sane_ptr(custom_hook)) {
+        return info;
+    }
+    const u64 hook_vtbl = *reinterpret_cast<const u64*>(custom_hook);
+    if (cloth_hook_vtbl != 0ULL && hook_vtbl == cloth_hook_vtbl) {
+        info.kind = GpuSkinCustomHookKind::XpbdCloth;
+        info.cloth_provider = ResolveGpuSkinClothVbProviderFromHook(
+            static_cast<const u8*>(custom_hook), is_sane_ptr);
+        return info;
+    }
+    info.kind = GpuSkinCustomHookKind::OtherDeform;
+    return info;
+}
+
+/// Convenience wrapper for `GXModelIns*` (`p490 = *(model_ins + 0x490)` -> `p40 = *(p490 + 0x40)`).
+template <typename IsSanePtrFn>
+[[nodiscard]] inline GpuSkinClothVbProvider ResolveGpuSkinClothVbProvider(
+    const u8* model_ins, IsSanePtrFn&& is_sane_ptr) noexcept {
+    if (!is_sane_ptr(model_ins)) {
+        return GpuSkinClothVbProvider{};
+    }
+    const u8* p490 = *reinterpret_cast<const u8* const*>(model_ins + 0x490u);
+    if (!is_sane_ptr(p490)) {
+        return GpuSkinClothVbProvider{};
+    }
+    const u8* p40 = *reinterpret_cast<const u8* const*>(p490 + 0x40u);
+    return ResolveGpuSkinClothVbProviderFromHook(p40, is_sane_ptr);
 }
 
 /// Frame-in-flight ring depth for CPU->GPU `MemoryType::Stream` task & bone uploads.

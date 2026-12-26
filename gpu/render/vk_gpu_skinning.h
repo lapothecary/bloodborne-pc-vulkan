@@ -81,14 +81,44 @@ struct GpuSkinningCpuSnapshot {
 [[nodiscard]] bool GpuSkinningEnabledGlobal() noexcept;
 [[nodiscard]] GpuSkinningMode GetGpuSkinningMode() noexcept;
 
-/// CPU-1 thread-safe collector invoked from `GameEngine_MapModelObj_EmitToPass` (`0x1d6f9d0`).
-/// Fast-rejects non-skinned models lock-free; collects & deduplicates skinned submeshes per frame.
-void CollectGpuSkinningModelGlobal(const u8* model_ins, const u8* model_res,
-                                   const u8* skin_cache, u32 pass_id) noexcept;
+/// CPU-1 thread-safe class-agnostic collector invoked from `GameEngine_ModelDraw_FilterAndDispatch`
+/// (`0x224df10`), covering `0x1d6f9d0` (`GXModelIns`), `0x1d181c0` (`SprjAsmModelDrawEntity`),
+/// and all other callers WITHOUT ever dereferencing caller-specific `entity_id` struct offsets.
+void CollectGpuSkinningModelGlobal(const void* entity_id, const u8* model_res,
+                                   const u8* skin_cache, const void* custom_hook,
+                                   u64 cloth_hook_vtbl, u64 disp_lo, u64 disp_hi,
+                                   u32 pass_id) noexcept;
 
 /// Seals the CPU-1 frame snapshot into `GpuSkinningSeqRing<16>` and returns its monotonic `snap_seq`
 /// (`>= 1`, or `0` when `BB_GPU_SKINNING == 0`).
 [[nodiscard]] u64 SealGpuSkinningFrameGlobal() noexcept;
+
+/// Thread-safe monotonic telemetry snapshot exported for God Menu & `[AB-SNAPSHOT]`.
+struct GpuSkinningGlobalTelemetry {
+    GpuSkinningMode mode{GpuSkinningMode::Off};
+    u64 frames_dispatched{0u};
+    u64 empty_frames{0u};
+    u64 total_submeshes{0u};
+    u64 covered_submeshes{0u};
+    u64 prev_valid_submeshes{0u};
+    u64 total_verts_skinned{0u};
+    u64 total_bones_uploaded{0u};
+    u64 single_stream_tasks{0u};
+    u64 dual_stream_tasks{0u};
+    u64 u16_bone_idx_tasks{0u};
+    u64 fb_xpbd_cloth{0u};
+    u64 fb_chrmake_morph{0u};
+    u64 fb_unsupported_vfmt{0u};
+    u64 fb_no_bone_palette{0u};
+    u64 fb_over_budget{0u};
+    u64 fb_unresolved_vb{0u};
+    u64 seq_ok{0u};
+    u64 seq_miss{0u};
+    u64 ring_waits{0u};
+    u32 used_verts{0u};
+    u32 max_verts{0u};
+    u32 active_slots{0u};
+};
 
 /// CPU-3 Vulkan executor for Stage 3 GPU Compute Skinning (Phase A: compute + ping-pong pool + audit).
 class VkGpuSkinningPass {
@@ -124,6 +154,8 @@ public:
     [[nodiscard]] vk::DeviceAddress PrevSkinnedVbBda() const noexcept {
         return vb_pool_[curr_bank_ ^ 1u] ? vb_pool_[curr_bank_ ^ 1u]->buffer.bda_addr : 0u;
     }
+
+    [[nodiscard]] static GpuSkinningGlobalTelemetry SnapshotTelemetryGlobal() noexcept;
 
 private:
     struct FrameRingSlot {
@@ -181,6 +213,7 @@ private:
     bool EnsureGpuResources();
     void DrainCompletedReadbacks(bool force_wait);
     void MaybeLogPeriodicStats(u64 now_ns);
+    void PublishTelemetry() const noexcept;
 
     const Instance& instance;
     Scheduler& scheduler;

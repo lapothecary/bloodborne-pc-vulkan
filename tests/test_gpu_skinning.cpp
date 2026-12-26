@@ -251,8 +251,39 @@ static void TestPerSubmeshXpbdClothFilter() {
     *reinterpret_cast<const u8**>(model_ins.data() + 0x490u) = nullptr;
     assert(ResolveGpuSkinClothVbProvider(model_ins.data(), sane).count == 0u);
 
+    // Class-agnostic `ClassifyGpuSkinCustomHook` (`0x224df10` `emit_params + 0x20`):
+    //   1) `custom_hook == nullptr` -> `None` (standard rigid/skinned model)
+    //   2) `hook_vtbl == cloth_vtbl` -> `XpbdCloth` + per-submesh `ResolveGpuSkinClothVbProviderFromHook`
+    //   3) `hook_vtbl != cloth_vtbl` -> `OtherDeform` (`p498` / `ChrMake` / `FaceGen` fallback)
+    constexpr u64 kClothVtbl = 0x00000008052f54b0ULL;
+    constexpr u64 kDeformVtbl = 0x00000008053a9990ULL;
+
+    const auto h_none = ClassifyGpuSkinCustomHook(nullptr, kClothVtbl, sane);
+    assert(h_none.kind == GpuSkinCustomHookKind::None);
+    assert(h_none.cloth_provider.count == 0u && !h_none.cloth_provider.IsSubmeshCloth(1u));
+
+    *reinterpret_cast<u64*>(p40.data()) = kClothVtbl;
+    p40[0x6au] = 1u;
+    *reinterpret_cast<const u8**>(p40.data() + 0x38u) = cloth_vb_prov.data();
+    *reinterpret_cast<void* const**>(cloth_vb_prov.data() + 0x20u) = cloth_slots.data();
+    *reinterpret_cast<void* const**>(cloth_vb_prov.data() + 0x28u) =
+        cloth_slots.data() + cloth_slots.size();
+    const auto h_cloth = ClassifyGpuSkinCustomHook(p40.data(), kClothVtbl, sane);
+    assert(h_cloth.kind == GpuSkinCustomHookKind::XpbdCloth);
+    assert(h_cloth.cloth_provider.count == 4u);
+    assert(!h_cloth.cloth_provider.IsSubmeshCloth(0u));
+    assert(h_cloth.cloth_provider.IsSubmeshCloth(1u));
+    assert(!h_cloth.cloth_provider.IsSubmeshCloth(2u));
+    assert(h_cloth.cloth_provider.IsSubmeshCloth(3u));
+
+    alignas(16) std::array<u8, 0x40u> p498_deform{};
+    *reinterpret_cast<u64*>(p498_deform.data()) = kDeformVtbl;
+    const auto h_deform = ClassifyGpuSkinCustomHook(p498_deform.data(), kClothVtbl, sane);
+    assert(h_deform.kind == GpuSkinCustomHookKind::OtherDeform);
+    assert(h_deform.cloth_provider.count == 0u);
+
     std::printf(
-        "[test_gpu_skinning] 2b. Per-submesh ClothXPBD StreamHook filter (0xfd4710) PASS\n");
+        "[test_gpu_skinning] 2b. Per-submesh ClothXPBD & custom_hook (0x224df10) filter PASS\n");
 }
 
 static void TestSpirvVal() {

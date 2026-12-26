@@ -30,8 +30,10 @@ void RecordLegacyGbufPlainProbe(u64 diff0_va, u64 norm0_va, u32 flags) noexcept;
 void RecordLegacyGbufOvrProbe(u64 ovr_diff0_va, u64 ovr_norm0_va, u64 slot_diff0_va,
                               u64 slot_norm0_va, u32 flags) noexcept;
 bool GpuSkinningEnabledGlobal() noexcept;
-void CollectGpuSkinningModelGlobal(const u8* model_ins, const u8* model_res,
-                                   const u8* skin_cache, u32 pass_id) noexcept;
+void CollectGpuSkinningModelGlobal(const void* entity_id, const u8* model_res,
+                                   const u8* skin_cache, const void* custom_hook,
+                                   u64 cloth_hook_vtbl, u64 disp_lo, u64 disp_hi,
+                                   u32 pass_id) noexcept;
 } // namespace Vulkan
 
 namespace BbGameEngine {
@@ -5458,9 +5460,6 @@ void PS4_SYSV_ABI GameEngine_MapModelObj_EmitToPass(u8* self, u8* pass_ctx,
                                                draw_item_ctx, sphere_and_mat, radius, emit_params,
                                                r8_50, r9_a0);
     }
-    if (Vulkan::GpuSkinningEnabledGlobal()) [[unlikely]] {
-        Vulkan::CollectGpuSkinningModelGlobal(self, r8_50, r9_a0, pass_id);
-    }
     if (sample) [[unlikely]] {
         const std::uint64_t t1 = __rdtsc();
         if (t1 >= t0) RecordCmd294Sample((0x05ULL << 56u) | 0x224df10ULL, t1 - t0);
@@ -6594,6 +6593,21 @@ void PS4_SYSV_ABI GameEngine_ModelDraw_FilterAndDispatch(u8* obj, u8* pass_ctx, 
     std::uint64_t vis_hi = ~0ULL;
 
     if (model_res != nullptr) {
+        if (Vulkan::GpuSkinningEnabledGlobal() &&
+            (pass_id == 0x3eu || (pass_id >= 1u && pass_id <= 0x34u))) [[unlikely]] {
+            const void* const custom_hook =
+                emit_params ? *reinterpret_cast<void* const*>(emit_params + 0x20) : nullptr;
+            const std::uint64_t disp_lo =
+                draw_param_src ? *reinterpret_cast<const std::uint64_t*>(draw_param_src + 0xd0)
+                               : ~0ULL;
+            const std::uint64_t disp_hi =
+                draw_param_src ? *reinterpret_cast<const std::uint64_t*>(draw_param_src + 0xd8)
+                               : ~0ULL;
+            // Sealed Havok Cloth `p40` vtable (`0xfd3a80: lea rax,[0x52f54a0]; add rax,0x10`).
+            const std::uint64_t cloth_hook_vtbl = static_cast<std::uint64_t>(ResolveVma(0x52f54b0ULL));
+            Vulkan::CollectGpuSkinningModelGlobal(obj, model_res, skin_cache, custom_hook,
+                                                  cloth_hook_vtbl, disp_lo, disp_hi, pass_id);
+        }
         if (model_res[0x24e] != 0u && bundle.p48_extra_cb == nullptr) {
             bundle.p48_extra_cb =
                 (*GuestPtr<u8>(0x513b310ULL) != 0u) ? GuestPtr<void>(0x53bf1f0ULL) : nullptr;
