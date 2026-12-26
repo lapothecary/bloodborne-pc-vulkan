@@ -2950,9 +2950,12 @@ uint32_t sub_21cfb30(
             const uint32_t rtViewIdx = *reinterpret_cast<const uint32_t*>(pRenderCtx + 0x110u);
             const uint32_t rtPassId  = *reinterpret_cast<const uint32_t*>(pRenderCtx + 0x114u);
             const uint32_t rtSubPass = *reinterpret_cast<const uint32_t*>(pRenderCtx + 0x118u);
-            if (rtViewIdx == 0u && rtPassId >= 1u && rtPassId <= 0x34u) {
+            const uint32_t rtPassSlot = gx_csm::ShadowPassSlotIndex(rtViewIdx, rtPassId);
+            if (rtPassSlot < gx_csm::kMaxShadowPassSlots &&
+                ((rtViewIdx == 0u && rtPassId >= 1u && rtPassId <= 0x34u) ||
+                 gx_csm::IsLocalShadowViewPass(rtViewIdx, rtPassId))) {
                 const uint32_t maxSp = __atomic_load_n(
-                    &gx_csm::g_rt_pass_mdi_max_subpass[rtPassId], __ATOMIC_ACQUIRE);
+                    &gx_csm::g_rt_pass_mdi_max_subpass[rtPassSlot], __ATOMIC_ACQUIRE);
                 if (maxSp != 0u && rtSubPass <= maxSp && gx_direct_vk::IsShadowMdiSkipAllowed()) {
                     hasMdiSkip = gx_csm::LookupRtMixedSkipLockFree(modelRes, mdiSkipLo, mdiSkipHi);
                 }

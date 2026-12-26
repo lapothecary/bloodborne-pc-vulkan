@@ -7,6 +7,7 @@
 // ============================================================================
 #include "bb_golden_engine.h"
 #include "bblayer_write_traps.h"
+#include "bbport_dyn_shadow_policy.h"
 #include "bbport_frame_rate.h"
 #include "bbport_guest_code_hooks.h"
 #include "bbport_guest_hooks.h"
@@ -773,6 +774,12 @@ std::uint32_t GX_SYSV_ABI bb_direct_vk_gpu_skin_shadow_end_view(std::uint32_t pa
 
 static_assert(sizeof(gx_csm::GxSkinGbufFrameSubmit) == sizeof(Vulkan::GpuSkinGbufFrameSubmit),
               "GxSkinGbufFrameSubmit size mismatch");
+static_assert(gx_csm::kLocalShadowExtViewBank1 == BbDynShadow::kLocalShadowExtViewBank1 &&
+              gx_csm::kLocalShadowExtViewBank2 == BbDynShadow::kLocalShadowExtViewBank2 &&
+              gx_csm::kMaxLocalShadowFaces == BbDynShadow::kMaxLocalShadowFaces &&
+              gx_csm::kMaxShadowPassSlots == BbDynShadow::kMaxShadowPassSlots &&
+              gx_csm::kMaxShadowPassSlots == Vulkan::kMaxGpuSkinShadowViewsPerFrame,
+              "Extended local shadow face constants mismatch between dantelion_gx and gpu");
 static_assert(offsetof(gx_csm::GxSkinGbufFrameSubmit, vp_row0) ==
                   offsetof(Vulkan::GpuSkinGbufFrameSubmit, vp_row0),
               "GxSkinGbufFrameSubmit vp_row0 offset mismatch");

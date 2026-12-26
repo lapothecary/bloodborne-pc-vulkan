@@ -1338,6 +1338,162 @@ int main() {
         const float fo = StepDynShadowPromoFade(1.0f, 0.025f, false, false);
         assert(std::fabs(fo - 0.90f) < 1e-4f);
         assert(std::fabs(StepDynShadowPromoFade(0.05f, 0.05f, false, false) - 0.0f) < 1e-5f);
+
+        // 6. Phase 1 (48 -> 144 local shadow faces / 24 cubemaps via viewIdx banks 0 / 8 / 9):
+        //    6a. Exact 1:1 bijection across all 144 faces + 0 collisions with viewIdx 0 slots 0..63.
+        {
+            std::array<bool, kMaxShadowPassSlots> seen_slots{};
+            // Reserve non-local viewIdx=0 pass slots (0..4 CSM, 0x35..0x3f scene/postfx).
+            for (std::uint32_t p = 0u; p < 64u; ++p) {
+                const std::uint32_t slot = ShadowPassSlotIndex(0u, p);
+                assert(slot == p);
+                if (p < 5u || p > 0x34u) {
+                    assert(!IsLocalShadowViewPass(0u, p));
+                    assert(LocalShadowFaceIndex(0u, p) == 0xFFFFFFFFu);
+                    seen_slots[slot] = true;
+                }
+            }
+            for (std::uint32_t face = 0u; face < kMaxLocalShadowFaces; ++face) {
+                std::uint32_t out_view = 0xDEADBEEFu;
+                std::uint32_t out_pass = 0xDEADBEEFu;
+                assert(EncodeLocalShadowFaceViewPass(face, 0u, out_view, out_pass));
+                if (face < 48u) {
+                    assert(out_view == 0u && out_pass == face + 5u);
+                } else if (face < 96u) {
+                    assert(out_view == kLocalShadowExtViewBank1 && out_pass == (face - 48u) + 5u);
+                } else {
+                    assert(out_view == kLocalShadowExtViewBank2 && out_pass == (face - 96u) + 5u);
+                }
+                assert(IsLocalShadowViewPass(out_view, out_pass));
+                assert(LocalShadowFaceIndex(out_view, out_pass) == face);
+                const std::uint32_t slot = ShadowPassSlotIndex(out_view, out_pass);
+                assert(slot < kMaxShadowPassSlots);
+                assert(!seen_slots[slot]);
+                seen_slots[slot] = true;
+            }
+            for (std::uint32_t s_i = 0u; s_i < kMaxShadowPassSlots; ++s_i) {
+                assert(seen_slots[s_i]);
+            }
+            // Strict boundaries: faceIdx >= 144 rejected; inViewIdx != 0 only allowed for faceIdx < 48.
+            std::uint32_t ov = 0u, op = 0u;
+            assert(!EncodeLocalShadowFaceViewPass(144u, 0u, ov, op));
+            assert(!EncodeLocalShadowFaceViewPass(200u, 0u, ov, op));
+            assert(EncodeLocalShadowFaceViewPass(0u, 1u, ov, op) && ov == 1u && op == 5u);
+            assert(EncodeLocalShadowFaceViewPass(47u, 2u, ov, op) && ov == 2u && op == 0x34u);
+            assert(!EncodeLocalShadowFaceViewPass(48u, 1u, ov, op));
+            assert(!EncodeLocalShadowFaceViewPass(96u, 3u, ov, op));
+            assert(!IsLocalShadowViewPass(1u, 5u));
+            assert(!IsLocalShadowViewPass(7u, 5u));
+            assert(!IsLocalShadowViewPass(8u, 4u));
+            assert(!IsLocalShadowViewPass(8u, 0x35u));
+            assert(!IsLocalShadowViewPass(9u, 0x3eu));
+            assert(ShadowPassSlotIndex(8u, 4u) == 0xFFFFFFFFu);
+            assert(ShadowPassSlotIndex(8u, 0x35u) == 0xFFFFFFFFu);
+            assert(ShadowPassSlotIndex(9u, 0x3eu) == 0xFFFFFFFFu);
+            assert(ShadowPassSlotIndex(1u, 5u) == 0xFFFFFFFFu);
+        }
+
+        //    6b. GXRenderJobQueue_SortJobsByKey rotation & highestSortKey guard simulation:
+        //        strict ordering: pass 0 < CSM (1..4) < Local 0..47 (v0) < Local 48..95 (v8)
+        //        < Local 96..143 (v9) < Refl (0x35) < CSM DynOverlay (0x3d) < Main (0x3e)
+        //        < PostFX (0x3f) < v1 / HUD, with zero corruption of highestSortKey or foreign jobs.
+        {
+            auto pack_key = [](std::uint32_t view, std::uint32_t pass, std::uint32_t sp,
+                               std::uint32_t phase) -> std::uint32_t {
+                return (view << 28u) | ((pass & 0x3Fu) << 22u) | ((sp & 0x3Fu) << 16u) |
+                       (phase & 0xFFFFu);
+            };
+            struct SimJob {
+                std::uint32_t sortKey;
+                int order_tag;
+                const char* label;
+            };
+
+            // Simulate Enqueue highestSortKey tracking with viewIdx 8/9 interleaved before HUD (0xFFFFFFFF).
+            std::uint32_t highest_key = 0u;
+            auto sim_enqueue = [&](std::uint32_t raw_key) -> std::uint32_t {
+                std::uint32_t k = raw_key;
+                if (k == 0xFFFFFFFFu) {
+                    const std::uint32_t next_bucket = (highest_key + 0x400000u) & 0x0FC00000u;
+                    k = (highest_key & 0xF03FFFFFu) | next_bucket;
+                }
+                if (ShouldUpdateRenderJobHighestSortKey(k) && highest_key < k) {
+                    highest_key = k;
+                }
+                return k;
+            };
+            const std::uint32_t k_main = sim_enqueue(pack_key(0u, 0x3eu, 4u, 5u));
+            const std::uint32_t k_ext8_first = sim_enqueue(pack_key(8u, 5u, 0u, 3u));
+            const std::uint32_t k_ext9_last = sim_enqueue(pack_key(9u, 0x34u, 4u, 5u));
+            assert(highest_key == k_main); // viewIdx 8/9 MUST NOT poison highestSortKey!
+            const std::uint32_t k_v1 = sim_enqueue(pack_key(1u, 0x10u, 0u, 1u));
+            assert(highest_key == k_v1);
+            const std::uint32_t k_hud = sim_enqueue(0xFFFFFFFFu);
+            assert((k_hud >> 28u) == 1u); // Resolved strictly on viewIdx=1 (<8), NEVER viewIdx=8/9!
+            assert(k_hud > k_v1);
+
+            std::vector<SimJob> jobs = {
+                {k_hud, 100, "hud"},
+                {pack_key(0u, 0x3fu, 0u, 1u), 90, "postfx"},
+                {k_ext9_last, 52, "local_v9_last"},
+                {pack_key(0u, 0x35u, 0u, 1u), 60, "refl"},
+                {pack_key(0u, 1u, 0u, 3u), 10, "csm_q0"},
+                {k_v1, 95, "view1"},
+                {pack_key(8u, 5u, 0u, 3u), 40, "local_v8_first_a"},
+                {pack_key(0u, 0x34u, 4u, 5u), 31, "local_v0_last"},
+                {pack_key(0u, 0u, 0u, 1u), 1, "preframe"},
+                {pack_key(9u, 5u, 0u, 3u), 50, "local_v9_first"},
+                {k_main, 80, "main_gbuf"},
+                {pack_key(8u, 0x34u, 4u, 5u), 42, "local_v8_last"},
+                {pack_key(0u, 0x3du, 0u, 1u), 70, "csm_dyn_overlay"},
+                {pack_key(0u, 5u, 0u, 3u), 30, "local_v0_first"},
+                {pack_key(8u, 5u, 0u, 3u), 41, "local_v8_first_b"}, // duplicate key stability check
+                {pack_key(0u, 4u, 0u, 3u), 11, "csm_q3"},
+            };
+            (void)k_ext8_first;
+            std::stable_sort(jobs.begin(), jobs.end(), [](const SimJob& a, const SimJob& b) {
+                return a.sortKey < b.sortKey;
+            });
+            RotateExtendedLocalShadowSortEntries(
+                jobs.data(), jobs.size(), [](const SimJob& j) noexcept { return j.sortKey; });
+
+            const std::vector<int> expected_order = {
+                1, 10, 11, 30, 31, 40, 41, 42, 50, 52, 60, 70, 80, 90, 95, 100};
+            assert(jobs.size() == expected_order.size());
+            for (std::size_t i = 0; i < jobs.size(); ++i) {
+                assert(jobs[i].order_tag == expected_order[i]);
+            }
+        }
+
+        //    6c. CountVisibleCubemapFaces (5-vertex pyramid test) & Enhanced cubemap budgets:
+        {
+            // Camera at origin looking +Z, 90-degree horizontal & vertical FOV, near=0.5, far=50:
+            // dot(n, P) + d <= 0 is inside.
+            const float inv_s2 = 0.70710678f;
+            const float cam_planes[6][4] = {
+                {-inv_s2, 0.0f, -inv_s2, 0.0f}, // left:   x >= -z  -> -x - z <= 0
+                {inv_s2, 0.0f, -inv_s2, 0.0f},  // right:  x <= +z  -> +x - z <= 0
+                {0.0f, -inv_s2, -inv_s2, 0.0f}, // bottom: y >= -z  -> -y - z <= 0
+                {0.0f, inv_s2, -inv_s2, 0.0f},  // top:    y <= +z  -> +y - z <= 0
+                {0.0f, 0.0f, -1.0f, 0.5f},      // near:   z >= 0.5 -> -z + 0.5 <= 0
+                {0.0f, 0.0f, 1.0f, -50.0f},     // far:    z <= 50  -> +z - 50 <= 0
+            };
+            const float pos_center[3] = {0.0f, 0.0f, 10.0f};
+            assert(CountVisibleCubemapFaces(pos_center, 5.0f, cam_planes) == 6);
+            const float pos_behind[3] = {0.0f, 0.0f, -2.0f};
+            const int vf_behind = CountVisibleCubemapFaces(pos_behind, 4.0f, cam_planes);
+            assert(vf_behind >= 1 && vf_behind < 6); // -Z face strictly culled behind camera!
+
+            // Budgets: Balanced=12, High=16, Ultra=24 (clamped to pool_cap=16 on low-VRAM); stock 5/6/7.
+            assert(ComputeEnhancedDynShadowMaxTotal(3, 4, 24, true) == 12);
+            assert(ComputeEnhancedDynShadowMaxTotal(2, 2, 24, true) == 12);
+            assert(ComputeEnhancedDynShadowMaxTotal(2, 3, 24, true) == 16);
+            assert(ComputeEnhancedDynShadowMaxTotal(2, 4, 24, true) == 24);
+            assert(ComputeEnhancedDynShadowMaxTotal(2, 4, 16, true) == 16);
+            assert(ComputeEnhancedDynShadowMaxTotal(2, 1, 8, false) == 5);
+            assert(ComputeEnhancedDynShadowMaxTotal(2, 2, 8, false) == 6);
+            assert(ComputeEnhancedDynShadowMaxTotal(2, 4, 8, false) == 7);
+        }
     }
 
     unlink(path);

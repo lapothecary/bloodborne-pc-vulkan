@@ -17,6 +17,7 @@
 #include "bbport_portrait_remaster.h"
 #include "platform/gnm/gnm.h"
 #include "upscale/ui_composition.h"
+#include "render/runtime.h"
 #include "render/vk_clustered_lights.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
@@ -2397,6 +2398,8 @@ void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_reba
 //       +0xa0: u8 wants_shadow
 // =================================================================================================
 std::atomic<bool> g_dyn_shadow_pool_expanded{false};
+std::atomic<int> g_dyn_shadow_pool_cap_cubes{8};
+std::atomic<bool> g_dyn_shadow_ext_hook_installed{false};
 std::atomic<bool> g_dyn_shadow_enhanced_logged{false};
 std::atomic<bool> g_dyn_shadow_promo_logged{false};
 std::atomic<bool> g_dyn_shadow_casters_logged{false};
@@ -2408,7 +2411,7 @@ struct DynShadowNearEntry {
     const void* packed = nullptr;
     float near_m = 0.0f;
 };
-constexpr size_t kDynShadowNearCap = 24u;
+constexpr size_t kDynShadowNearCap = 32u;
 std::array<DynShadowNearEntry, kDynShadowNearCap> g_dyn_shadow_near_table{};
 size_t g_dyn_shadow_near_count = 0;
 
@@ -2439,7 +2442,7 @@ struct DynamicShadowTrackSlot {
     int tier = 1;
 };
 
-constexpr size_t kDynShadowTrackCapacity = 64u;
+constexpr size_t kDynShadowTrackCapacity = 128u;
 constexpr u64 kDynShadowSlotExpireUs = 1500000ull; // 1.5 s wall-clock expiry (immune to 120 FPS spins)
 std::array<DynamicShadowTrackSlot, kDynShadowTrackCapacity> g_dyn_shadow_tracks{};
 u64 g_dyn_shadow_frame_id = 0;
@@ -2532,6 +2535,14 @@ inline u64 SteadyNowUsDyn() noexcept {
 inline bool DynShadowPromoteEnabled() noexcept {
     static const bool enabled = [] {
         const char* env = std::getenv("BB_DYN_SHADOW_PROMOTE");
+        return !env || (env[0] != '0');
+    }();
+    return enabled;
+}
+
+inline bool DynShadowExtFacesEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_DYN_SHADOW_EXT_FACES");
         return !env || (env[0] != '0');
     }();
     return enabled;
@@ -2958,19 +2969,41 @@ void PS4_SYSV_ABI LocalShadowPoolConfigHook(u64 /*user*/, const Core::GuestRegis
     }
     const u32 old_res = cfg[5];
     const u32 old_s0 = cfg[6], old_s1 = cfg[7], old_s2 = cfg[8], old_s3 = cfg[9];
-    // Upgrade cubemap shadow tiers to 512x4 / 256x6 / 128x4 / 64x2 (~37 MiB total VRAM, 16 slots).
+    // Phase 1 (144-face local shadows): upgrade cubemap tiers to 512x4 / 256x8 / 128x8 / 64x4 = 24
+    // cubemaps (~49 MiB total VRAM, +12 MiB vs 16 slots). On low-VRAM GPUs or when
+    // BB_DYN_SHADOW_EXT_FACES=0, keep the compact 512x4 / 256x6 / 128x4 / 64x2 = 16-cubemap pool.
     // Even when starting in Default mode, the expanded pool enables instant live Default <-> Enhanced
     // switching without restarting; Default mode remaps tiers down by 1 to stay at 256/128/64.
+    const bool low_vram = Vulkan::Runtime::IsLocalShadowStaticCacheLowVram();
+    const bool use_24_pool = DynShadowExtFacesEnabled() && !low_vram;
     cfg[5] = 512u;
     cfg[6] = 4u;
-    cfg[7] = 6u;
-    cfg[8] = 4u;
-    cfg[9] = 2u;
+    cfg[7] = use_24_pool ? 8u : 6u;
+    cfg[8] = use_24_pool ? 8u : 4u;
+    cfg[9] = use_24_pool ? 4u : 2u;
+    const int total_cubes = static_cast<int>(cfg[6] + cfg[7] + cfg[8] + cfg[9]);
+    g_dyn_shadow_pool_cap_cubes.store(total_cubes, std::memory_order_release);
     g_dyn_shadow_pool_expanded.store(true, std::memory_order_release);
-    std::printf("[DynShadow] LocalShadowPool cubemap tiers upgraded: "
+    std::printf("[DynShadow] LocalShadowPool cubemap tiers upgraded (%d cubes%s): "
                 "512x%u, 256x%u, 128x%u, 64x%u (was %ux%u, %ux%u, %ux%u, %ux%u)\n",
+                total_cubes, low_vram ? ", low-VRAM" : "",
                 cfg[6], cfg[7], cfg[8], cfg[9], old_res, old_s0, old_res >> 1u, old_s1,
                 old_res >> 2u, old_s2, old_res >> 3u, old_s3);
+}
+
+inline void SyncLightQueueMaxFaces(u32 target_faces) noexcept {
+    const u64 gm = *reinterpret_cast<const volatile u64*>(ImageBase + 0x5540dd8ull);
+    if (!IsReadableGuestRange(gm, 0x5880u)) {
+        return;
+    }
+    const u64 p_lq = *reinterpret_cast<const volatile u64*>(gm + 0x5878ull);
+    if (!IsReadableGuestRange(p_lq, 0x190u)) {
+        return;
+    }
+    auto* max_faces_ptr = reinterpret_cast<u32*>(p_lq + 0x188ull);
+    if (*max_faces_ptr != target_faces) {
+        *max_faces_ptr = target_faces;
+    }
 }
 
 // =================================================================================================
@@ -3085,6 +3118,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     const u64 mute_key =
         inspect_on ? BbSettings::Get().dbg_light_mute_key.load(std::memory_order_relaxed) : 0ull;
     if (mode < 1 && !inspect_on) {
+        SyncLightQueueMaxFaces(48u);
         PublishLocalShadowTimeSliceInfo({});
         return;
     }
@@ -3126,6 +3160,17 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     }
 
     const bool expanded = g_dyn_shadow_pool_expanded.load(std::memory_order_acquire);
+    const int pool_cap_cubes = g_dyn_shadow_pool_cap_cubes.load(std::memory_order_acquire);
+    const bool ext_faces_active =
+        (mode >= 2) && expanded && DynShadowExtFacesEnabled() &&
+        g_dyn_shadow_ext_hook_installed.load(std::memory_order_acquire) && (pool_cap_cubes > 8);
+    const u32 target_max_faces =
+        ext_faces_active
+            ? static_cast<u32>(std::clamp(pool_cap_cubes * 6, 48,
+                                          int(BbDynShadow::kMaxLocalShadowFaces)))
+            : 48u;
+    SyncLightQueueMaxFaces(target_max_faces);
+    const int face_cap = static_cast<int>(target_max_faces);
     const int sq = BbSettings::Get().shadow_quality.load(std::memory_order_relaxed);
     const int min_tier = (expanded && sq <= 1) ? 1 : 0;
     const int max_lod0 = expanded ? ((sq <= 1) ? 0 : ((sq == 2) ? 3 : 4)) : 2;
@@ -3133,28 +3178,31 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         if (const char* env = std::getenv("BB_DYN_SHADOW_MAX_PROMOTED"); env && env[0] != '\0') {
             char* end = nullptr;
             const long v = std::strtol(env, &end, 10);
-            if (end != env && v >= 0 && v <= 8) {
+            if (end != env && v >= 0 && v <= 24) {
                 return static_cast<int>(v);
             }
         }
         return -1;
     }();
-    // Post-Step-C cubemap budget: stationary world cubemaps cost 0 static draws/frame via
-    // LocalShadowStaticCache, so Default (SQ=2) easily holds 5 promoted / 6 total lights (fitting
-    // all 4 Hunter's Dream Workshop lamps + Player Torch simultaneously without musical chairs)
-    // while keeping >=1 spare cubemap in the 48-face (8-cube) hardware pool for smooth fade-outs.
-    const int max_total_cfg =
-        (env_max_promo >= 0) ? std::clamp(env_max_promo + 1, 1, 8)
-                             : ((sq <= 1) ? 5 : ((sq == 2) ? 6 : 7));
-    const int max_promoted_cfg =
-        (env_max_promo >= 0) ? env_max_promo
-                             : ((sq <= 1) ? 4 : ((sq == 2) ? 5 : 7));
     const bool allow_promote = (mode >= 2) && DynShadowPromoteEnabled();
     const bool balanced_mode = (mode == 3);
+    // Phase 1 (144-face extended local shadows): Balanced=12, High=16, Ultra=24 simultaneous
+    // cubemaps (up to 144 faces via viewIdx banks 0/8/9); stock 48-face fallback keeps 5/6/7.
+    const int max_total_cfg =
+        (env_max_promo >= 0)
+            ? std::clamp(env_max_promo + 1, 1, ext_faces_active ? pool_cap_cubes : 8)
+            : BbDynShadow::ComputeEnhancedDynShadowMaxTotal(mode, sq,
+                                                            ext_faces_active ? pool_cap_cubes : 8,
+                                                            ext_faces_active);
+    const int max_promoted_cfg =
+        (env_max_promo >= 0)
+            ? std::min(env_max_promo, ext_faces_active ? pool_cap_cubes : 8)
+            : (ext_faces_active ? max_total_cfg : ((sq <= 1) ? 4 : ((sq == 2) ? 5 : 7)));
 
     struct PromoCandidate {
         u8* packed = nullptr;
         int slot_idx = -1;
+        int vis_faces = 6;
         u64 prev_frame_id = 0;
         bool is_new = false;
         bool was_promoted = false;
@@ -3322,6 +3370,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     struct NativeCandidate {
         u8* packed = nullptr;
         u32 bucket = 0;
+        int vis_faces = 6;
         float orig_world[4]{};
         float radius = 0.0f;
         float d_player = 0.0f;
@@ -3341,9 +3390,16 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
 
     std::array<NativeCandidate, 64> native_lights{};
     size_t num_native = 0;
-    std::array<PromoCandidate, 32> candidates{};
+    std::array<PromoCandidate, 64> candidates{};
     size_t num_candidates = 0;
     bool has_player_held = false;
+
+    auto compute_vis_faces = [&](const float pos[3], float rad) noexcept -> int {
+        if (!g_dyn_shadow_cam_planes_valid || !DynShadowFaceCullEnabled()) {
+            return 6;
+        }
+        return BbDynShadow::CountVisibleCubemapFaces(pos, rad, g_dyn_shadow_cam_planes);
+    };
 
     std::array<BbGuestHooks::PointLightInspectEntry, 64u> inspect_buf{};
     size_t inspect_n = 0;
@@ -3532,6 +3588,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                 auto& nc = native_lights[num_native++];
                 nc.packed = packed;
                 nc.bucket = bucket;
+                nc.vis_faces = compute_vis_faces(orig_world, radius);
                 std::memcpy(nc.orig_world, orig_world, sizeof(orig_world));
                 nc.radius = radius;
                 nc.d_player = d_player;
@@ -3719,6 +3776,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         auto& c = candidates[num_candidates++];
         c.packed = packed;
         c.slot_idx = sidx;
+        c.vis_faces = compute_vis_faces(orig_world, radius);
         c.prev_frame_id = prev_fid;
         c.is_new = is_new;
         c.was_promoted = was_promoted;
@@ -3745,7 +3803,13 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     // behind-camera yard lights (`behind_cam`) last, ordered by `d_eff` within each group — so
     // distant native yard lamps behind walls never starve visible room lamps (e.g. Hunter's Dream
     // Workshop doorway), while still keeping their shadows whenever pool headroom permits.
-    const int pool_avail_cubes = std::clamp((48 - spot_shadow_faces) / 6, 1, 8);
+    // Honest visible-face accounting (`used_faces` starts at `spot_shadow_faces`, spending each
+    // accepted light's actual 5-vertex pyramid `vis_faces` in `1..6` while respecting both
+    // `sub_2245320`'s `used_faces + 6 <= face_cap` entry guard and hardware `pool_cap_cubes`).
+    const int pool_avail_cubes =
+        ext_faces_active ? std::clamp(pool_cap_cubes, 1, 24)
+                         : std::clamp((48 - spot_shadow_faces) / 6, 1, 8);
+    int used_faces = spot_shadow_faces;
     int visible_promo_want = 0;
     for (size_t ci = 0; ci < num_candidates; ++ci) {
         const auto& c = candidates[ci];
@@ -3784,13 +3848,14 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             const int cap_here = nc.behind_cam
                                      ? behind_native_cap
                                      : ((nc.d_eff <= 22.0f) ? max_native_cubes : far_native_cap);
-            if (native_shadow_count >= cap_here) {
+            if (native_shadow_count >= cap_here || (used_faces + 6 > face_cap)) {
                 // Excess distant / behind-camera vanilla light would starve visible lights: suppress cleanly.
                 nc.packed[0xa0] = 0u;
                 continue;
             }
         }
         ++native_shadow_count;
+        used_faces += nc.vis_faces;
         if (!nc.behind_cam && nc.d_eff < 26.0f) {
             ++native_near_count;
         }
@@ -3870,10 +3935,10 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         }
         if (do_dump && nc.d_player < 28.0f) {
             std::printf("  [NATIVE] b=%#x r=%.2f d=%.2f hd=%.2f dy=%.2f rgb=(%.2f,%.2f,%.2f) "
-                        "sl=%.2f tier=%d stat=%d\n",
+                        "sl=%.2f tier=%d stat=%d vf=%d\n",
                         nc.bucket, nc.radius, nc.d_player, nc.horiz_d, nc.dy, nc.diff_rgb[0],
                         nc.diff_rgb[1], nc.diff_rgb[2], nc.spec_luma, tier,
-                        int(s.is_stationary_world));
+                        int(s.is_stationary_world), nc.vis_faces);
         }
     }
     if (mode == 1) {
@@ -3890,7 +3955,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         }
     }
     const bool no_overflow_ultra =
-        (sq >= 3 && env_max_promo < 0 && pool_avail_cubes >= 8 &&
+        (!ext_faces_active && sq >= 3 && env_max_promo < 0 && pool_avail_cubes >= 8 &&
          (native_shadow_count + eligible_candidates) <= pool_avail_cubes);
     const int max_total =
         no_overflow_ultra ? pool_avail_cubes : std::min(max_total_cfg, pool_avail_cubes);
@@ -3902,7 +3967,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     const int active_budget = total_promo_cap;
     const int expected_active = std::min(active_budget, eligible_candidates);
     const int spare_pool_slots = std::max(0, pool_promo_headroom - expected_active);
-    int fadeout_budget = std::min(spare_pool_slots, balanced_mode ? 4 : 1);
+    int fadeout_budget = std::min(spare_pool_slots, balanced_mode ? 4 : (ext_faces_active ? 2 : 1));
 
     if (num_candidates > 1u) {
         std::sort(candidates.begin(), candidates.begin() + ptrdiff_t(num_candidates),
@@ -3912,11 +3977,14 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     }
 
     int promoted_this_frame = 0;
+    int fadeout_this_frame = 0;
     for (size_t ci = 0; ci < num_candidates; ++ci) {
         const auto& c = candidates[ci];
         auto& s = g_dyn_shadow_tracks[size_t(c.slot_idx)];
 
-        const bool in_active = !c.balanced_blocked && (promoted_this_frame < active_budget);
+        const bool has_face_headroom = (used_faces + 6 <= face_cap);
+        const bool in_active =
+            !c.balanced_blocked && (promoted_this_frame < active_budget) && has_face_headroom;
         if (in_active) {
             // Smart promo_fade ramp-in:
             // - On-screen light re-entering after budget/balanced eviction ramps in smoothly over
@@ -3939,7 +4007,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             s.promoted_last_frame = false;
             s.promo_fade = BbDynShadow::StepDynShadowPromoFade(s.promo_fade, dt, /*in_active=*/false,
                                                                false);
-            if (s.promo_fade <= 0.01f || fadeout_budget <= 0) {
+            if (s.promo_fade <= 0.01f || fadeout_budget <= 0 || !has_face_headroom) {
                 if (inspect_on) {
                     float dbg_rgb[3]{};
                     std::memcpy(dbg_rgb, c.packed + 0x30, sizeof(dbg_rgb));
@@ -3947,9 +4015,9 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                                  c.diff_luma, c.is_warm, 2u, false, "budget");
                 }
                 if (do_dump && c.d_player < 25.0f) {
-                    std::printf("  [BUDGET-EVICT] r=%.2f d=%.2f luma=%.2f score=%.3f pos=(%.2f,%.2f,%.2f)\n",
-                                c.radius, c.d_player, c.diff_luma, c.score, c.orig_world[0],
-                                c.orig_world[1], c.orig_world[2]);
+                    std::printf("  [BUDGET-EVICT] r=%.2f d=%.2f luma=%.2f score=%.3f vf=%d pos=(%.2f,%.2f,%.2f)\n",
+                                c.radius, c.d_player, c.diff_luma, c.score, c.vis_faces,
+                                c.orig_world[0], c.orig_world[1], c.orig_world[2]);
                 }
                 continue;
             }
@@ -4064,17 +4132,30 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             g_dyn_shadow_near_table[g_dyn_shadow_near_count++] = {c.packed, near_m};
         }
 
+        used_faces += c.vis_faces;
         if (in_active) {
             ++promoted_this_frame;
+        } else {
+            ++fadeout_this_frame;
         }
         if (do_dump) {
             std::printf("  [%s:%s] r=%.2f d=%.2f hd=%.2f dy=%.2f luma=%.2f sl=%.2f "
-                        "tier=%d str=%.2f fade=%.2f stat=%d\n",
+                        "tier=%d str=%.2f fade=%.2f stat=%d vf=%d\n",
                         in_active ? "PROMO" : "FADEOUT",
                         c.is_hand_lantern ? "LANTERN" : (c.is_player_held ? "TORCH" : "WORLD"),
                         c.radius, c.d_player, c.horiz_d, c.dy, c.diff_luma, c.spec_luma, tier,
-                        final_strength, s.promo_fade, int(s.is_stationary_world));
+                        final_strength, s.promo_fade, int(s.is_stationary_world), c.vis_faces);
         }
+    }
+
+    if (do_dump) {
+        const int ext_bank_faces = std::max(0, used_faces - 48);
+        std::printf("  [SUMMARY] face_cap=%d used_faces=%d ext_bank_faces=%d "
+                    "cubes=%d/%d (native=%d promo=%d fade=%d spots=%d) max_total=%d ext=%d\n",
+                    face_cap, used_faces, ext_bank_faces,
+                    native_shadow_count + promoted_this_frame + fadeout_this_frame,
+                    pool_avail_cubes, native_shadow_count, promoted_this_frame, fadeout_this_frame,
+                    spot_shadow_faces, max_total, int(ext_faces_active));
     }
 
     if ((ts_pub.flags & 2u) != 0u) {
@@ -4096,17 +4177,18 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     }
 
     if (!g_dyn_shadow_enhanced_logged.exchange(true, std::memory_order_relaxed)) {
-        std::printf("[DynShadow] Enhanced mode active (pool=%s, top=%upx, camera-invariant hysteresis LOD%s)\n",
-                    expanded ? "512/256/128/64" : "256/128/64/32",
+        std::printf("[DynShadow] Enhanced mode active (pool=%s [%d cubes], face_cap=%d, top=%upx, "
+                    "camera-invariant hysteresis LOD%s)\n",
+                    expanded ? "512/256/128/64" : "256/128/64/32", pool_avail_cubes, face_cap,
                     expanded ? (min_tier == 0 ? 512u : 256u) : 256u,
                     any_viewmat_ok ? " + flame-jitter damping" : "");
     }
     if (promoted_this_frame > 0 &&
         !g_dyn_shadow_promo_logged.exchange(true, std::memory_order_relaxed)) {
         std::printf("[DynShadow] Smart promotion active (%d promoted + %d native shadowed, "
-                    "budget=%d/%d, spots=%d, Depth-PCSS)\n",
-                    promoted_this_frame, native_shadow_count, active_budget, max_total,
-                    spot_shadow_faces);
+                    "budget=%d/%d, faces=%d/%d, spots=%d, Depth-PCSS)\n",
+                    promoted_this_frame, native_shadow_count, active_budget, max_total, used_faces,
+                    face_cap, spot_shadow_faces);
     }
 }
 
@@ -4421,6 +4503,85 @@ void PS4_SYSV_ABI LocalShadowFaceCullHook(u64 /*user*/, const Core::GuestRegiste
     }
 }
 
+/// Cross-platform C++20 face-index -> (viewIdx, passId) encoder invoked by the `0x22b5b38`
+/// redirect inside `sub_22b5b10`. Returns `out_pass | (out_view << 32)` on success, or `0` to
+/// abort cleanly to `0x22b6e09` (`return 0`).
+u64 PS4_SYSV_ABI ResolveLocalShadowFaceViewPass(u32 face_idx, u32 in_view_idx) noexcept {
+    const u32 max_faces = DynShadowExtFacesEnabled() ? BbDynShadow::kMaxLocalShadowFaces : 48u;
+    if (face_idx >= max_faces) {
+        return 0ull;
+    }
+    u32 out_view = 0u;
+    u32 out_pass = 0u;
+    if (!BbDynShadow::EncodeLocalShadowFaceViewPass(face_idx, in_view_idx, out_view, out_pass)) {
+        return 0ull;
+    }
+    return static_cast<u64>(out_pass) | (static_cast<u64>(out_view) << 32u);
+}
+
+/// Redirects `sub_22b5b10 + 0x28` (`0x22b5b38..0x22b5b4a`, 19 bytes, 0 internal jump targets)
+/// so local shadow `faceIdx` 0..143 maps onto viewIdx banks `0 / 8 / 9` (`passId 5..0x34`),
+/// while preserving `edi = r13d` (exact `0x680` entry index), `rsi` (`__stack_chk_guard`),
+/// and every live argument register (`rcx, rdx, r9`) identically on Linux and Windows.
+bool InstallLocalShadowExtFaceHook() {
+    if (!stub_page) {
+        return false;
+    }
+    constexpr u64 kSiteOff = 0x22b5b38ull;
+    constexpr u64 kContinueOff = 0x22b5b4bull;
+    constexpr u64 kReturnZeroOff = 0x22b6e09ull;
+    constexpr std::array<u8, 19> kExpected = {
+        0x44, 0x89, 0xef,                   // mov edi, r13d
+        0x41, 0x8d, 0x45, 0x05,             // lea eax, [r13 + 0x5]
+        0x83, 0xf8, 0x34,                   // cmp eax, 0x34
+        0x76, 0x07,                         // jbe 0x22b5b4b
+        0x31, 0xc0,                         // xor eax, eax
+        0xe9, 0xbe, 0x12, 0x00, 0x00,       // jmp 0x22b6e09
+    };
+    const u64 address = ImageBase + kSiteOff;
+    if (std::memcmp(reinterpret_cast<const void*>(address), kExpected.data(), kExpected.size()) != 0) {
+        return false;
+    }
+    Emitter e;
+    // Save live caller-saved regs (rcx, rdx, rsi [stack canary ptr], r9, r10, r11) + r12 anchor.
+    e.Bytes({0x51, 0x52, 0x56, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, 0x41, 0x54});
+    e.Bytes({0x49, 0x89, 0xe4});             // mov r12, rsp
+    e.Bytes({0x48, 0x83, 0xe4, 0xf0});       // and rsp, -16
+    e.Bytes({0x44, 0x89, 0xef});             // mov edi, r13d (faceIdx)
+    e.Bytes({0x44, 0x89, 0xc6});             // mov esi, r8d  (inViewIdx)
+    e.CallAbs(reinterpret_cast<const void*>(&ResolveLocalShadowFaceViewPass));
+    e.Bytes({0x4c, 0x89, 0xe4});             // mov rsp, r12
+    e.Bytes({0x41, 0x5c, 0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x5e, 0x5a, 0x59});
+    e.Bytes({0x44, 0x89, 0xef});             // mov edi, r13d (faceIdx -> rdi for imul 0x680)
+    e.Bytes({0x85, 0xc0});                   // test eax, eax
+    e.Bytes({0x74, 0x17});                   // jz reject (+23 bytes past ok path)
+    e.Bytes({0x49, 0x89, 0xc0});             // mov r8, rax
+    e.Bytes({0x49, 0xc1, 0xe8, 0x20});       // shr r8, 32    (r8d = outView)
+    e.Bytes({0x89, 0xc0});                   // mov eax, eax  (zero-extend outPass)
+    e.JmpAbs(ImageBase + kContinueOff);      // continue at 0x22b5b4b
+    // reject:
+    e.Bytes({0x31, 0xc0});                   // xor eax, eax
+    e.JmpAbs(ImageBase + kReturnZeroOff);    // return 0 via stack-canary epilogue 0x22b6e09
+
+    const u64 stub = PlaceStub(e);
+    std::uint32_t rel = 0;
+    if (!stub || !Rel32To(address + 5, stub, rel)) {
+        return false;
+    }
+    const long page_size = sysconf(_SC_PAGESIZE);
+    void* page = reinterpret_cast<void*>(address & ~u64(page_size - 1));
+    const std::size_t span = (address + kExpected.size()) - reinterpret_cast<u64>(page);
+    mprotect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC);
+    auto* p = reinterpret_cast<u8*>(address);
+    p[0] = 0xcc;
+    for (std::size_t i = 5; i < kExpected.size(); ++i) {
+        p[i] = 0x90;
+    }
+    mprotect(page, span, Core::GuestCodeProtection());
+    WriteJumpOverTrap(address, 0xe9, rel);
+    return true;
+}
+
 bool InstallDynamicShadowHooks() {
     // 0x221b14e: mov rdi, [rbx+0x18]; lea rsi, [rbp-0x58] (right before call sub_22440b0)
     constexpr std::array<u8, 8> pool_code{0x48, 0x8b, 0x7b, 0x18, 0x48, 0x8d, 0x75, 0xa8};
@@ -4453,11 +4614,14 @@ bool InstallDynamicShadowHooks() {
     const bool ok_fcull = Core::InstallGuestCodeHook(
         reinterpret_cast<void*>(ImageBase + 0x2245bffull), face_cull_code, 0,
         LocalShadowFaceCullHook);
+    const bool ok_ext = InstallLocalShadowExtFaceHook();
+    g_dyn_shadow_ext_hook_installed.store(ok_ext, std::memory_order_release);
     g_dyn_preloop_installed.store(ok_loop, std::memory_order_release);
-    if (!ok_near || !ok_mask || !ok_walign || !ok_fcull) {
-        std::printf("[DynShadow] Note: hook status pool=%d loop=%d pre=%d near=%d mask=%d walign=%d fcull=%d\n",
+    if (!ok_near || !ok_mask || !ok_walign || !ok_fcull || !ok_ext) {
+        std::printf("[DynShadow] Note: hook status pool=%d loop=%d pre=%d near=%d mask=%d walign=%d "
+                    "fcull=%d ext144=%d\n",
                     int(ok_pool), int(ok_loop), int(ok_pre), int(ok_near), int(ok_mask),
-                    int(ok_walign), int(ok_fcull));
+                    int(ok_walign), int(ok_fcull), int(ok_ext));
     }
     return ok_pool && ok_pre;
 }

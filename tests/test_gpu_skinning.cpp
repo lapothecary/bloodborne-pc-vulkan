@@ -817,6 +817,49 @@ static void TestMeshEntrySkinnedPredicateAndCollector(Vulkan::Instance& instance
             assert(snap_par->shadow_rej.unarmed == 0u);
         }
 
+        // Phase 1 (144-face extended local shadows): verify extended pass slots `64..159`
+        // (`viewIdx = 8`, `passId = 5` -> slot 64; `viewIdx = 9`, `passId = 0x34` -> slot 159)
+        // arm, record skinned shadow draws, and unarm cleanly without colliding with slots `0..63`.
+        {
+            GpuSkinShadowViewDesc sv_ext8 = sv;
+            sv_ext8.pass_id = 64u;
+            sv_ext8.cascade_idx = 0u;
+            sv_ext8.kind = static_cast<u32>(GpuSkinShadowViewKind::LocalShadow);
+            u64 seq_e8 = 0u;
+            u32 vidx_e8 = 0u;
+            assert(BeginGpuSkinShadowViewGlobal(sv_ext8, seq_e8, vidx_e8) && seq_e8 != 0u);
+            const auto r_e8 = CollectGpuSkinningModelGlobal(
+                ent_pure.data(), mr_pure.data(), sc_pure.data(), nullptr, 0ULL, ~0ULL, ~0ULL, 64u,
+                0ULL, 0u, 0x87u, ~0ULL, ~0ULL, true);
+            assert(r_e8.skip_entire_shadow_emit);
+            assert(EndGpuSkinShadowViewGlobal(64u, vidx_e8) == 2u);
+
+            GpuSkinShadowViewDesc sv_ext9 = sv;
+            sv_ext9.pass_id = 159u;
+            sv_ext9.cascade_idx = 0u;
+            sv_ext9.kind = static_cast<u32>(GpuSkinShadowViewKind::LocalShadow);
+            u64 seq_e9 = 0u;
+            u32 vidx_e9 = 0u;
+            assert(BeginGpuSkinShadowViewGlobal(sv_ext9, seq_e9, vidx_e9) && seq_e9 == seq_e8);
+            const auto r_e9 = CollectGpuSkinningModelGlobal(
+                ent_pure.data(), mr_pure.data(), sc_pure.data(), nullptr, 0ULL, ~0ULL, ~0ULL, 159u,
+                0ULL, 0u, 0x87u, ~0ULL, ~0ULL, true);
+            assert(r_e9.skip_entire_shadow_emit);
+            assert(EndGpuSkinShadowViewGlobal(159u, vidx_e9) == 2u);
+
+            // Out-of-range slot 160 must be rejected cleanly.
+            GpuSkinShadowViewDesc sv_oob = sv;
+            sv_oob.pass_id = 160u;
+            u64 seq_oob = 0u;
+            u32 vidx_oob = 0u;
+            assert(!BeginGpuSkinShadowViewGlobal(sv_oob, seq_oob, vidx_oob));
+
+            auto snap_ext = FetchGpuSkinningSnapshotForTest(SealGpuSkinningFrameGlobal());
+            assert(snap_ext.has_value());
+            assert(snap_ext->shadow_views.size() == 2u);
+            assert(snap_ext->shadow_draws.size() == 4u);
+        }
+
         // Live Force Legacy toggle: immediately disables view arming & legacy skipping!
         BbSettings::Get().dbg_gpu_skinning_force_legacy.store(true, std::memory_order_relaxed);
         assert(!IsGpuSkinningShadowMdiActiveGlobal());

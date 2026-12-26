@@ -214,8 +214,9 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DRAW_PIPE` | =0 / N: the draw pipeline off, or its depth |
 | `BB_DYN_SHADOW_ALL_CASTERS` | =0: restrict Enhanced local shadow passes to vanilla VSM-only casters (bit 2) instead of all solid CSM/VSM props/urns/destructibles (0x6, default 1) |
 | `BB_DYN_SHADOW_ENEMY_TORCH_NEAR` | Cubemap near clip plane in meters for enemy-held Torches in Enhanced mode (default 0.28) |
+| `BB_DYN_SHADOW_EXT_FACES` | =0: keep stock 48-face (8 cubemap) local shadow limit instead of extending to 144 faces (24 cubemaps) via viewIdx banks 0/8/9 in Enhanced mode (default 1) |
 | `BB_DYN_SHADOW_LANTERN_NEAR` | Cubemap near clip plane in meters for player Hand Lantern in Enhanced mode to clip lantern housing/hip self-shadowing (default 0.30) |
-| `BB_DYN_SHADOW_POOL` | =0: keep vanilla 256pxx2 local cubemap shadow pool instead of upgrading to 512pxx4/256pxx6/128pxx4/64pxx2 (default 1) |
+| `BB_DYN_SHADOW_POOL` | =0: keep vanilla 256pxx2 local cubemap shadow pool instead of upgrading to 512pxx4/256pxx8/128pxx8/64pxx4 (default 1) |
 | `BB_DYN_SHADOW_PROMOTE` | =0: disable Phase 2 Milestone 3 smart promotion of Torch/Lantern/Enemy/World point lights to shadowed cubemaps in Enhanced mode (default 1) |
 | `BB_DYN_SHADOW_TORCH_NEAR` | Cubemap near clip plane in meters for player-held Torch in Enhanced mode to clip torch stick/hand self-shadowing (default 0.26) |
 | `BB_DYN_SHADOW_WORLD_NEAR` | Cubemap near clip plane in meters for world/enemy point lights in Enhanced mode (default 0.14) |

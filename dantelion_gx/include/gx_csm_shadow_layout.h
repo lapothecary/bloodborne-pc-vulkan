@@ -1056,10 +1056,84 @@ struct GxRtMixedSkipEntry {
     uint32_t  lastReadyFrame; // monotonic frame when a ready <Map MixedMdi owner was last synced
 };
 
+// ============================================================================
+// Extended Local Shadow Face Addressing (Phase 1: 48 -> 144 Faces / 24 Cubemaps)
+// ============================================================================
+// Vanilla Bloodborne packs `GxCmdHeader24::packedWord` as:
+//   [31:28] viewIdx (4 bits) | [27:22] passId (6 bits) | [21:16] subPass | [15:0] phase
+// Stock `sub_22b5b10` maps faceIdx 0..47 -> (viewIdx=0, passId=5..0x34).
+// Extended banks reuse unused high viewIdx values 8 and 9 for faceIdx 48..95 and 96..143,
+// keeping passId strictly in [5..0x34] so every per-pass mask/layout stays 100% intact.
+// `GXRenderJobQueue_SortJobsByKey` rotates viewIdx 8/9 local-shadow jobs right before
+// `sortKey >= 0x0D400000u` (passId=0x35 reflections / 0x3d CSM overlay / 0x3e main scene).
+inline constexpr uint32_t kLocalShadowExtViewBank1 = 8u;
+inline constexpr uint32_t kLocalShadowExtViewBank2 = 9u;
+inline constexpr uint32_t kMaxLocalShadowFaces = 144u;
+inline constexpr uint32_t kMaxShadowPassSlots = 160u;
+
+[[nodiscard]] inline constexpr bool IsLocalShadowViewPass(uint32_t viewIdx,
+                                                          uint32_t passId) noexcept {
+    return passId >= 5u && passId <= 0x34u &&
+           (viewIdx == 0u || viewIdx == kLocalShadowExtViewBank1 ||
+            viewIdx == kLocalShadowExtViewBank2);
+}
+
+[[nodiscard]] inline constexpr uint32_t LocalShadowFaceIndex(uint32_t viewIdx,
+                                                             uint32_t passId) noexcept {
+    if (passId < 5u || passId > 0x34u) {
+        return 0xFFFFFFFFu;
+    }
+    if (viewIdx == 0u) {
+        return passId - 5u;
+    }
+    if (viewIdx == kLocalShadowExtViewBank1) {
+        return 48u + (passId - 5u);
+    }
+    if (viewIdx == kLocalShadowExtViewBank2) {
+        return 96u + (passId - 5u);
+    }
+    return 0xFFFFFFFFu;
+}
+
+[[nodiscard]] inline constexpr uint32_t ShadowPassSlotIndex(uint32_t viewIdx,
+                                                            uint32_t passId) noexcept {
+    if (viewIdx == 0u && passId < 64u) {
+        return passId;
+    }
+    if (viewIdx == kLocalShadowExtViewBank1 && passId >= 5u && passId <= 0x34u) {
+        return 64u + (passId - 5u);
+    }
+    if (viewIdx == kLocalShadowExtViewBank2 && passId >= 5u && passId <= 0x34u) {
+        return 112u + (passId - 5u);
+    }
+    return 0xFFFFFFFFu;
+}
+
+[[nodiscard]] inline constexpr bool EncodeLocalShadowFaceViewPass(
+    uint32_t faceIdx, uint32_t inViewIdx, uint32_t& outViewIdx, uint32_t& outPassId) noexcept {
+    if (faceIdx < 48u) {
+        outViewIdx = inViewIdx;
+        outPassId = faceIdx + 5u;
+        return true;
+    }
+    if (inViewIdx == 0u && faceIdx < kMaxLocalShadowFaces) {
+        const uint32_t bank = faceIdx / 48u; // 1 -> view 8, 2 -> view 9
+        outViewIdx = 7u + bank;
+        outPassId = 5u + (faceIdx % 48u);
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] inline constexpr bool ShouldUpdateRenderJobHighestSortKey(uint32_t sortKey) noexcept {
+    return (sortKey >> 28u) < kLocalShadowExtViewBank1;
+}
+
 __attribute__((visibility("hidden"))) extern GxRtMixedSkipEntry g_rt_mixed_skip_table[kRtMixedSkipSlots];
-// Per-passId max subPass allowed for Render-Thread MixedMdi skipping (0 = disabled, 0x1e = Build static, 0x3e = Normal/CSM).
-// Keyed by passId (1..0x34) so parallel GXWorkers never race with other passes or G-Buffer (0x3e).
-__attribute__((visibility("hidden"))) extern uint32_t g_rt_pass_mdi_max_subpass[64];
+// Per-pass-slot max subPass allowed for Render-Thread MixedMdi skipping (0 = disabled, 0x1e = Build static, 0x3e = Normal/CSM).
+// Indexed via `ShadowPassSlotIndex(rtViewIdx, rtPassId)` (0..159) so parallel GXWorkers across
+// viewIdx 0 / 8 / 9 never race with each other or G-Buffer (0x3e).
+__attribute__((visibility("hidden"))) extern uint32_t g_rt_pass_mdi_max_subpass[kMaxShadowPassSlots];
 __attribute__((visibility("hidden"))) extern uint32_t g_rt_mixed_cur_frame;
 __attribute__((visibility("hidden"))) extern uint64_t g_rt_mixed_submeshes_skipped;
 

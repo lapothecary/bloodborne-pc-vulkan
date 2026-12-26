@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 
 namespace BbDynShadow {
 
@@ -117,6 +119,211 @@ namespace BbDynShadow {
         return instant_activate ? 1.0f : std::min(1.0f, cur_fade + dt * (1.0f / 0.22f));
     }
     return std::max(0.0f, cur_fade - dt * (1.0f / 0.25f));
+}
+
+// ============================================================================
+// Extended Local Shadow Face Addressing (Phase 1: 48 -> 144 Faces / 24 Cubemaps)
+// Exact mirror of `gx_csm` constants & helpers (verified via static_assert in bb_golden_engine.cpp).
+// ============================================================================
+inline constexpr std::uint32_t kLocalShadowExtViewBank1 = 8u;
+inline constexpr std::uint32_t kLocalShadowExtViewBank2 = 9u;
+inline constexpr std::uint32_t kMaxLocalShadowFaces = 144u;
+inline constexpr std::uint32_t kMaxShadowPassSlots = 160u;
+
+[[nodiscard]] constexpr bool IsLocalShadowViewPass(std::uint32_t view_idx,
+                                                   std::uint32_t pass_id) noexcept {
+    return pass_id >= 5u && pass_id <= 0x34u &&
+           (view_idx == 0u || view_idx == kLocalShadowExtViewBank1 ||
+            view_idx == kLocalShadowExtViewBank2);
+}
+
+[[nodiscard]] constexpr std::uint32_t LocalShadowFaceIndex(std::uint32_t view_idx,
+                                                           std::uint32_t pass_id) noexcept {
+    if (pass_id < 5u || pass_id > 0x34u) {
+        return 0xFFFFFFFFu;
+    }
+    if (view_idx == 0u) {
+        return pass_id - 5u;
+    }
+    if (view_idx == kLocalShadowExtViewBank1) {
+        return 48u + (pass_id - 5u);
+    }
+    if (view_idx == kLocalShadowExtViewBank2) {
+        return 96u + (pass_id - 5u);
+    }
+    return 0xFFFFFFFFu;
+}
+
+[[nodiscard]] constexpr std::uint32_t ShadowPassSlotIndex(std::uint32_t view_idx,
+                                                          std::uint32_t pass_id) noexcept {
+    if (view_idx == 0u && pass_id < 64u) {
+        return pass_id;
+    }
+    if (view_idx == kLocalShadowExtViewBank1 && pass_id >= 5u && pass_id <= 0x34u) {
+        return 64u + (pass_id - 5u);
+    }
+    if (view_idx == kLocalShadowExtViewBank2 && pass_id >= 5u && pass_id <= 0x34u) {
+        return 112u + (pass_id - 5u);
+    }
+    return 0xFFFFFFFFu;
+}
+
+[[nodiscard]] constexpr bool EncodeLocalShadowFaceViewPass(std::uint32_t face_idx,
+                                                           std::uint32_t in_view_idx,
+                                                           std::uint32_t& out_view_idx,
+                                                           std::uint32_t& out_pass_id) noexcept {
+    if (face_idx < 48u) {
+        out_view_idx = in_view_idx;
+        out_pass_id = face_idx + 5u;
+        return true;
+    }
+    if (in_view_idx == 0u && face_idx < kMaxLocalShadowFaces) {
+        const std::uint32_t bank = face_idx / 48u;
+        out_view_idx = 7u + bank;
+        out_pass_id = 5u + (face_idx % 48u);
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool ShouldUpdateRenderJobHighestSortKey(std::uint32_t sort_key) noexcept {
+    return (sort_key >> 28u) < kLocalShadowExtViewBank1;
+}
+
+/// Rotates already-sorted extended local-shadow render jobs (`viewIdx in {8, 9}` and
+/// `passId in [5..0x34]`) from the high sort-key tail right before `sortKey >= 0x0D400000u`
+/// (i.e. strictly AFTER `viewIdx=0, passId<=0x34` and strictly BEFORE `passId=0x35..0x3f`
+/// reflections, CSM DynOverlay `0x3d`, Main Scene `0x3e`, PostFX `0x3f`, and `viewIdx>=1`/HUD).
+/// Preserves exact stability within every bank and touches zero non-shadow jobs.
+template <typename EntryT, typename KeyFn>
+inline void RotateExtendedLocalShadowSortEntries(EntryT* first, std::size_t count,
+                                                 KeyFn&& get_key) noexcept {
+    if (!first || count < 2u) {
+        return;
+    }
+    EntryT* const last = first + count;
+    auto cmp_key = [&](const EntryT& entry, std::uint32_t key) noexcept {
+        return get_key(entry) < key;
+    };
+    constexpr std::uint32_t kExtBank1Begin = (kLocalShadowExtViewBank1 << 28u) | (5u << 22u);
+    constexpr std::uint32_t kExtBank1End = (kLocalShadowExtViewBank1 << 28u) | (0x35u << 22u);
+    constexpr std::uint32_t kExtBank2Begin = (kLocalShadowExtViewBank2 << 28u) | (5u << 22u);
+    constexpr std::uint32_t kExtBank2End = (kLocalShadowExtViewBank2 << 28u) | (0x35u << 22u);
+    constexpr std::uint32_t kInsertKey = 0x0D400000u; // viewIdx=0, passId=0x35
+
+    EntryT* const ext1_begin = std::lower_bound(first, last, kExtBank1Begin, cmp_key);
+    EntryT* const ext1_end = std::lower_bound(ext1_begin, last, kExtBank1End, cmp_key);
+    EntryT* const ext2_begin = std::lower_bound(ext1_end, last, kExtBank2Begin, cmp_key);
+    EntryT* const ext2_end = std::lower_bound(ext2_begin, last, kExtBank2End, cmp_key);
+
+    const bool has1 = (ext1_begin < ext1_end);
+    const bool has2 = (ext2_begin < ext2_end);
+    if (!has1 && !has2) {
+        return;
+    }
+
+    EntryT* insert_pos = std::lower_bound(first, ext1_begin, kInsertKey, cmp_key);
+    if (has1 && has2 && ext1_end == ext2_begin) {
+        if (insert_pos < ext1_begin) {
+            std::rotate(insert_pos, ext1_begin, ext2_end);
+        }
+        return;
+    }
+    if (has1 && insert_pos < ext1_begin) {
+        std::rotate(insert_pos, ext1_begin, ext1_end);
+        insert_pos += (ext1_end - ext1_begin);
+    }
+    if (has2 && insert_pos < ext2_begin) {
+        std::rotate(insert_pos, ext2_begin, ext2_end);
+    }
+}
+
+/// Counts visible world-aligned cubemap faces (`1..6`) against the 6 main-camera frustum planes
+/// (`dot(pl.xyz, P) + pl.w <= 0` = inside) using the exact 5-vertex 90-degree pyramid test,
+/// `1.05x` reach, and `0.60 m` conservative margin from `LocalShadowFaceCullHook`.
+[[nodiscard]] inline int CountVisibleCubemapFaces(const float pos[3], float radius,
+                                                  const float planes[6][4]) noexcept {
+    const float reach = std::max(0.1f, radius) * 1.05f;
+    const float ox = pos[0];
+    const float oy = pos[1];
+    const float oz = pos[2];
+    constexpr float kMarginM = 0.60f;
+    // 6 world-aligned cubemap faces (+X, -X, +Y, -Y, +Z, -Z): each face pyramid has apex O and
+    // 4 far corners C +- R +- U spanning the face of the cube [O - reach, O + reach]^3.
+    static constexpr float kAxes[6][3][3] = {
+        {{1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 0.f, 1.f}},  // +X
+        {{-1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 0.f, 1.f}}, // -X
+        {{0.f, 1.f, 0.f}, {1.f, 0.f, 0.f}, {0.f, 0.f, 1.f}},  // +Y
+        {{0.f, -1.f, 0.f}, {1.f, 0.f, 0.f}, {0.f, 0.f, 1.f}}, // -Y
+        {{0.f, 0.f, 1.f}, {1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}},  // +Z
+        {{0.f, 0.f, -1.f}, {1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}}, // -Z
+    };
+    int visible = 0;
+    for (int f = 0; f < 6; ++f) {
+        const float cx = ox + kAxes[f][0][0] * reach;
+        const float cy = oy + kAxes[f][0][1] * reach;
+        const float cz = oz + kAxes[f][0][2] * reach;
+        const float rx = kAxes[f][1][0] * reach;
+        const float ry = kAxes[f][1][1] * reach;
+        const float rz = kAxes[f][1][2] * reach;
+        const float ux = kAxes[f][2][0] * reach;
+        const float uy = kAxes[f][2][1] * reach;
+        const float uz = kAxes[f][2][2] * reach;
+
+        const float vx[5] = {ox, cx + rx + ux, cx - rx + ux, cx + rx - ux, cx - rx - ux};
+        const float vy[5] = {oy, cy + ry + uy, cy - ry + uy, cy + ry - uy, cy - ry - uy};
+        const float vz[5] = {oz, cz + rz + uz, cz - rz + uz, cz + rz - uz, cz - rz - uz};
+
+        bool outside = false;
+        for (int j = 0; j < 6; ++j) {
+            const float pa = planes[j][0];
+            const float pb = planes[j][1];
+            const float pc = planes[j][2];
+            const float pd = planes[j][3];
+            bool all_out = true;
+            for (int k = 0; k < 5; ++k) {
+                if (pa * vx[k] + pb * vy[k] + pc * vz[k] + pd <= kMarginM) {
+                    all_out = false;
+                    break;
+                }
+            }
+            if (all_out) {
+                outside = true;
+                break;
+            }
+        }
+        if (!outside) {
+            ++visible;
+        }
+    }
+    return std::clamp(visible, 1, 6);
+}
+
+/// Computes target simultaneous cubemap budget for Enhanced Dynamic Shadows:
+/// - Extended faces active (`144` faces / `24` cubemaps, or `96` / `16` on low-VRAM):
+///   Balanced (`mode == 3`) = 12, Enhanced Low/Default (`sq <= 2`) = 12,
+///   Enhanced High (`sq == 3`) = 16, Enhanced Ultra (`sq >= 4`) = 24 (clamped to `pool_cap`).
+/// - Stock 48-face fallback (`BB_DYN_SHADOW_EXT_FACES=0` or unexpanded pool):
+///   `sq <= 1` -> 5, `sq == 2` -> 6, `sq >= 3` -> 7.
+[[nodiscard]] constexpr int ComputeEnhancedDynShadowMaxTotal(int mode, int shadow_quality,
+                                                             int pool_cap_cubes,
+                                                             bool ext_faces_active) noexcept {
+    if (!ext_faces_active) {
+        const int base = (shadow_quality <= 1) ? 5 : ((shadow_quality == 2) ? 6 : 7);
+        return std::clamp(base, 1, std::max(1, pool_cap_cubes));
+    }
+    const bool balanced = (mode == 3);
+    int budget = 12;
+    if (balanced) {
+        budget = 12;
+    } else if (shadow_quality >= 4) {
+        budget = 24;
+    } else if (shadow_quality == 3) {
+        budget = 16;
+    } else {
+        budget = 12;
+    }
+    return std::clamp(budget, 1, std::max(1, pool_cap_cubes));
 }
 
 } // namespace BbDynShadow

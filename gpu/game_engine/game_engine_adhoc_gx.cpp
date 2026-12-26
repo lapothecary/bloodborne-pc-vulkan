@@ -24,6 +24,7 @@
 
 #include "game_engine/game_engine_runtime.h"
 #include "render/gpu_skinning_types.h"
+#include "shim/bbport_dyn_shadow_policy.h"
 
 namespace Vulkan {
 void NoteLegacyGbufTexBind(bool used_ovr) noexcept;
@@ -1748,7 +1749,7 @@ void PS4_SYSV_ABI GameEngine_GXDrawBucketMap_EnsureKey(u8* mgr, std::uint32_t so
         (void)do_insert;
 
         auto& max_bucket = *reinterpret_cast<std::uint32_t*>(mgr + 0x150);
-        if (max_bucket < bucket) {
+        if (BbDynShadow::ShouldUpdateRenderJobHighestSortKey(bucket) && max_bucket < bucket) {
             max_bucket = bucket;
         }
         if (NativeOptActive()) {
@@ -6814,10 +6815,13 @@ void PS4_SYSV_ABI GameEngine_ModelDraw_FilterAndDispatch(u8* obj, u8* pass_ctx, 
     if (Vulkan::GpuSkinningEnabledGlobal()) [[unlikely]] {
         const bool is_audit = (Vulkan::GetGpuSkinningMode() == Vulkan::GpuSkinningMode::Audit);
         const std::uint32_t view_idx = *reinterpret_cast<const std::uint32_t*>(pass_ctx + 0x110);
+        const bool is_local_shadow_view = BbDynShadow::IsLocalShadowViewPass(view_idx, pass_id);
         const std::uint32_t shadow_mat_mask =
             (view_idx == 0u && pass_id == 0x3du && layer == 2u)
                 ? 0x85u
-                : ((view_idx == 0u && pass_id >= 1u && pass_id <= 0x34u && layer != 0x24u)
+                : ((((view_idx == 0u && pass_id >= 1u && pass_id <= 0x34u) ||
+                     is_local_shadow_view) &&
+                    layer != 0x24u)
                        ? 0x87u
                        : 0u);
         const bool want_collect =
@@ -6840,10 +6844,14 @@ void PS4_SYSV_ABI GameEngine_ModelDraw_FilterAndDispatch(u8* obj, u8* pass_ctx, 
             const bool allow_mixed_skip =
                 (shadow_mat_mask != 0u && emit_params != nullptr && render_sys_ptr != nullptr &&
                  render_sys_ptr[0x78c2] == 0u);
+            const std::uint32_t mapped_pass_slot =
+                BbDynShadow::ShadowPassSlotIndex(view_idx, pass_id);
+            const std::uint32_t collect_pass_id =
+                (mapped_pass_slot != 0xFFFFFFFFu) ? mapped_pass_slot : pass_id;
             const Vulkan::GpuSkinShadowCollectResult skin_sh_res =
                 Vulkan::CollectGpuSkinningModelGlobal(
                     obj, model_res, skin_cache, custom_hook, cloth_hook_vtbl, disp_lo, disp_hi,
-                    pass_id, static_cast<std::uint64_t>(g_ge_image_base), requested_lod,
+                    collect_pass_id, static_cast<std::uint64_t>(g_ge_image_base), requested_lod,
                     shadow_mat_mask, vis_lo, vis_hi, allow_mixed_skip, emit_params, draw_param_src);
             if (shadow_mat_mask != 0u) {
                 if (skin_sh_res.skip_entire_shadow_emit) {

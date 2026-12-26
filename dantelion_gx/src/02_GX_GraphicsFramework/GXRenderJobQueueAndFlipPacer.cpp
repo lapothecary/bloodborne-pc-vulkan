@@ -32,6 +32,7 @@
 #include <algorithm>
 #include "gx_runtime_vma_and_tls.h"
 #include "gx_fast_sync.h"
+#include "gx_csm_shadow_layout.h"
 
 extern "C" {
 __attribute__((visibility("hidden"), aligned(64))) uint32_t g_gx_job_queue_spinlocks[16 * 16]{};
@@ -744,6 +745,42 @@ void GXRenderJobQueue_SortJobsByKey(GXRenderJobQueue* self) {
 
     GXRenderJobSort_StableSortRecursive(first, last, count, &sortCtx);
 
+    // Phase 1 (144-face local shadows): rotate extended local-shadow jobs
+    // (`viewIdx in {8, 9}`, `passId in [5..0x34]`) from the high sort-key tail right before
+    // `sortKey >= 0x0D400000u` (passId=0x35 reflections / 0x3d CSM overlay / 0x3e main scene).
+    if (count >= 2) {
+        auto cmpKey = [](const GXRenderJobEntry& e, uint32_t k) noexcept { return e.sortKey < k; };
+        constexpr uint32_t kExtBank1Begin = (gx_csm::kLocalShadowExtViewBank1 << 28u) | (5u << 22u);
+        constexpr uint32_t kExtBank1End   = (gx_csm::kLocalShadowExtViewBank1 << 28u) | (0x35u << 22u);
+        constexpr uint32_t kExtBank2Begin = (gx_csm::kLocalShadowExtViewBank2 << 28u) | (5u << 22u);
+        constexpr uint32_t kExtBank2End   = (gx_csm::kLocalShadowExtViewBank2 << 28u) | (0x35u << 22u);
+        constexpr uint32_t kInsertKey     = 0x0D400000u;
+
+        GXRenderJobEntry* const ext1Begin = std::lower_bound(first, last, kExtBank1Begin, cmpKey);
+        GXRenderJobEntry* const ext1End   = std::lower_bound(ext1Begin, last, kExtBank1End, cmpKey);
+        GXRenderJobEntry* const ext2Begin = std::lower_bound(ext1End, last, kExtBank2Begin, cmpKey);
+        GXRenderJobEntry* const ext2End   = std::lower_bound(ext2Begin, last, kExtBank2End, cmpKey);
+
+        const bool has1 = (ext1Begin < ext1End);
+        const bool has2 = (ext2Begin < ext2End);
+        if (has1 || has2) {
+            GXRenderJobEntry* insertPos = std::lower_bound(first, ext1Begin, kInsertKey, cmpKey);
+            if (has1 && has2 && ext1End == ext2Begin) {
+                if (insertPos < ext1Begin) {
+                    std::rotate(insertPos, ext1Begin, ext2End);
+                }
+            } else {
+                if (has1 && insertPos < ext1Begin) {
+                    std::rotate(insertPos, ext1Begin, ext1End);
+                    insertPos += (ext1End - ext1Begin);
+                }
+                if (has2 && insertPos < ext2Begin) {
+                    std::rotate(insertPos, ext2Begin, ext2End);
+                }
+            }
+        }
+    }
+
     if (sortCtx.inlineBuf.begin != nullptr) {
         reinterpret_cast<void (*)(void*)>(GX_VMA(0x2bbe588ULL))(sortCtx.inlineBuf.begin);
     }
@@ -784,7 +821,7 @@ bool GXRenderJobQueue_EnqueueJobType1(
         entry->sortKey = sortKey;
         payload = reinterpret_cast<void**>(pkt + 4 + padBytes);
 
-        if (self->highestSortKey < sortKey) {
+        if (gx_csm::ShouldUpdateRenderJobHighestSortKey(sortKey) && self->highestSortKey < sortKey) {
             self->highestSortKey = sortKey;
         }
     }
@@ -837,7 +874,7 @@ bool GXRenderJobQueue_EnqueueJobType0(
         entry->sortKey = sortKey;
         payload = reinterpret_cast<void**>(pkt + 4 + padBytes);
 
-        if (self->highestSortKey < sortKey) {
+        if (gx_csm::ShouldUpdateRenderJobHighestSortKey(sortKey) && self->highestSortKey < sortKey) {
             self->highestSortKey = sortKey;
         }
     }
@@ -987,6 +1024,12 @@ void GXRenderJobQueue_Initialize(
     GX_InitDLMutex(&self->jobQueueMutex);
     GX_InitDLMutex(&self->payloadMutex);
 
+    // Phase 1 (144-face local shadows): stock PS4 passes maxJobs=108..2048; raise minimum
+    // capacity floor to 4096 (paired with GXContextStateShadowPool_Initialize) so 144 simultaneous
+    // local shadow faces never drop a deferred DCB packet.
+    if (maxJobs > 0u && maxJobs < 4096u) {
+        maxJobs = 4096u;
+    }
     if (maxJobs > 0u) {
         size_t count = static_cast<size_t>(maxJobs);
         if (count > 0xFFFFFFFFFFFFFFFULL) {
@@ -1218,6 +1261,11 @@ void GXContextStateShadowPool_Initialize(
 
     GX_InitDLMutex(&self->poolMutex);
 
+    // Phase 1 (144-face local shadows): pair pool capacity floor (>= 4096) with
+    // GXRenderJobQueue_Initialize because sub_2194340 acquires one 0xF0 shadow-state slot per job.
+    if (poolSize > 0u && poolSize < 4096u) {
+        poolSize = 4096u;
+    }
     if (poolSize > 0u) {
         size_t count = static_cast<size_t>(poolSize);
         if (count > 0x111111111111111ULL) {

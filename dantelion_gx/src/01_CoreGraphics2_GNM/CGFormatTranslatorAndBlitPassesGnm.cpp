@@ -126,13 +126,15 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_local_shadow_st
     args.dim      = static_cast<uint32_t>((packedMeta >> 16) & 0xFFFFu);
     args.flags    = static_cast<uint32_t>((packedMeta >> 32) & 0xFFFFFFFFu);
     args.cam_hash = camHash;
-    const uint32_t rtPassId = *reinterpret_cast<const uint32_t*>(renderBytes + 0x114);
+    const uint32_t rtViewIdx = *reinterpret_cast<const uint32_t*>(renderBytes + 0x110);
+    const uint32_t rtPassId  = *reinterpret_cast<const uint32_t*>(renderBytes + 0x114);
+    const uint32_t rtPassSlot = gx_csm::ShadowPassSlotIndex(rtViewIdx, rtPassId);
     if (args.action == static_cast<uint32_t>(gx_direct_vk::LocalShadowStaticAction::LoadStatic) ||
         args.action == static_cast<uint32_t>(gx_direct_vk::LocalShadowStaticAction::LoadFull) ||
         args.action == static_cast<uint32_t>(gx_direct_vk::LocalShadowStaticAction::BeginBuild)) {
-        // Clear any stale per-passId skip state before draws (or before ShadowMdiDraw sets 0x1e).
-        if (rtPassId < 64u) {
-            __atomic_store_n(&gx_csm::g_rt_pass_mdi_max_subpass[rtPassId], 0u, __ATOMIC_RELEASE);
+        // Clear any stale per-pass-slot skip state before draws (or before ShadowMdiDraw sets 0x1e).
+        if (rtPassSlot < gx_csm::kMaxShadowPassSlots) {
+            __atomic_store_n(&gx_csm::g_rt_pass_mdi_max_subpass[rtPassSlot], 0u, __ATOMIC_RELEASE);
         }
     } else if (args.action == static_cast<uint32_t>(gx_direct_vk::LocalShadowStaticAction::SaveStatic) ||
                args.action == static_cast<uint32_t>(gx_direct_vk::LocalShadowStaticAction::SaveFull)) {
@@ -153,9 +155,10 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_shadow_mdi_draw
     uint8_t* renderBytes = static_cast<uint8_t*>(pRenderCtx);
     const uint32_t rtViewIdx = *reinterpret_cast<const uint32_t*>(renderBytes + 0x110);
     const uint32_t rtPassId  = *reinterpret_cast<const uint32_t*>(renderBytes + 0x114);
+    const uint32_t rtPassSlot = gx_csm::ShadowPassSlotIndex(rtViewIdx, rtPassId);
     if (!gx_direct_vk::IsShadowMdiSkipAllowed()) {
-        if (rtPassId < 64u) {
-            __atomic_store_n(&gx_csm::g_rt_pass_mdi_max_subpass[rtPassId], 0u, __ATOMIC_RELEASE);
+        if (rtPassSlot < gx_csm::kMaxShadowPassSlots) {
+            __atomic_store_n(&gx_csm::g_rt_pass_mdi_max_subpass[rtPassSlot], 0u, __ATOMIC_RELEASE);
         }
         return;
     }
@@ -179,11 +182,14 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_shadow_mdi_draw
     args.flags    = static_cast<uint32_t>(packedDimFlags >> 32);
     void* gnmx_ctx = gnmx_ctx_wrapper + 0x10;
     gx_direct_vk::EmitShadowMdiDraw(gnmx_ctx, args);
-    // Arm per-passId Render-Thread MixedMdi skipping strictly for this shadow pass (view 0, pass 1..0x34).
+    // Arm per-pass-slot Render-Thread MixedMdi skipping strictly for this shadow pass
+    // (view 0 pass 1..0x34, or extended local-shadow viewIdx 8/9 pass 5..0x34).
     // Local Decision::Build sets maxSubPass=0x1e (protects dynEnts in [0x20..0x3d]); Normal & CSM set 0x3e.
-    if (rtViewIdx == 0u && rtPassId >= 1u && rtPassId <= 0x34u) {
+    if (rtPassSlot < gx_csm::kMaxShadowPassSlots &&
+        ((rtViewIdx == 0u && rtPassId >= 1u && rtPassId <= 0x34u) ||
+         gx_csm::IsLocalShadowViewPass(rtViewIdx, rtPassId))) {
         const bool isLocalBuild = ((args.flags & 0x8000u) == 0u) && ((args.flags & 1u) != 0u);
-        __atomic_store_n(&gx_csm::g_rt_pass_mdi_max_subpass[rtPassId],
+        __atomic_store_n(&gx_csm::g_rt_pass_mdi_max_subpass[rtPassSlot],
                          isLocalBuild ? 0x1eu : 0x3eu, __ATOMIC_RELEASE);
     }
     const uint64_t delta = __atomic_exchange_n(&gx_csm::g_rt_mixed_submeshes_skipped, 0ULL, __ATOMIC_ACQ_REL);
@@ -196,9 +202,11 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_end_shadow_mdi_skip(
     void* pRenderCtx, uint64_t clearPassFlag, uint64_t /*unused1*/) noexcept {
     if (clearPassFlag != 0ULL && pRenderCtx != nullptr) {
         const auto* renderBytes = static_cast<const uint8_t*>(pRenderCtx);
-        const uint32_t rtPassId = *reinterpret_cast<const uint32_t*>(renderBytes + 0x114);
-        if (rtPassId < 64u) {
-            __atomic_store_n(&gx_csm::g_rt_pass_mdi_max_subpass[rtPassId], 0u, __ATOMIC_RELEASE);
+        const uint32_t rtViewIdx = *reinterpret_cast<const uint32_t*>(renderBytes + 0x110);
+        const uint32_t rtPassId  = *reinterpret_cast<const uint32_t*>(renderBytes + 0x114);
+        const uint32_t rtPassSlot = gx_csm::ShadowPassSlotIndex(rtViewIdx, rtPassId);
+        if (rtPassSlot < gx_csm::kMaxShadowPassSlots) {
+            __atomic_store_n(&gx_csm::g_rt_pass_mdi_max_subpass[rtPassSlot], 0u, __ATOMIC_RELEASE);
         }
     }
     const uint64_t delta = __atomic_exchange_n(&gx_csm::g_rt_mixed_submeshes_skipped, 0ULL, __ATOMIC_ACQ_REL);

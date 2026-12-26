@@ -309,7 +309,7 @@ void ClearSkinGbufHandoffRingsGlobal() noexcept {
     }
 }
 // Per-passId armed Skinned Shadow MDI view index (`0` = unarmed, `view_idx + 1` = armed).
-std::array<std::atomic<u32>, 64u> g_armed_shadow_view_by_pass{};
+std::array<std::atomic<u32>, kMaxGpuSkinShadowViewsPerFrame> g_armed_shadow_view_by_pass{};
 // Nesting depth inside `GameEngine_ScenePass_Execute` (`0x0ec4ec0`) so frame sealing defers until
 // AFTER `ParFor` (`0x21b6f10`) joins CSM (`sub_229cb70`) and Main Scene (`sub_2297000`).
 std::atomic<u32> g_scene_pass_nesting{0u};
@@ -1619,7 +1619,8 @@ bool BeginGpuSkinShadowViewGlobal(const GpuSkinShadowViewDesc& desc, u64& out_sn
                                   u32& out_view_idx) noexcept {
     out_snap_seq = 0ULL;
     out_view_idx = 0u;
-    if (!IsGpuSkinningShadowMdiActiveGlobal() || desc.pass_id == 0u || desc.pass_id >= 64u) {
+    if (!IsGpuSkinningShadowMdiActiveGlobal() || desc.pass_id == 0u ||
+        desc.pass_id >= kMaxGpuSkinShadowViewsPerFrame) {
         return false;
     }
     std::scoped_lock lk(g_cpu1_stage.mutex);
@@ -1636,7 +1637,7 @@ bool BeginGpuSkinShadowViewGlobal(const GpuSkinShadowViewDesc& desc, u64& out_sn
 }
 
 u32 EndGpuSkinShadowViewGlobal(u32 pass_id, u32 view_idx) noexcept {
-    if (pass_id < 64u) {
+    if (pass_id < kMaxGpuSkinShadowViewsPerFrame) {
         g_armed_shadow_view_by_pass[pass_id].store(0u, std::memory_order_release);
     }
     if (!GpuSkinningEnabledGlobal()) {
@@ -1681,8 +1682,12 @@ GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
         }
     }
 
-    // Collect across Main Scene (`0x3e`), CSM DynamicOverlay (`0x3d`), and Shadow passes (`1..0x34`).
-    if (pass_id != 0x3eu && pass_id != 0x3du && (pass_id < 1u || pass_id > 0x34u)) {
+    // Collect across Main Scene (`0x3e`), CSM DynamicOverlay (`0x3d`), and Shadow pass slots
+    // (`1..0x34` for viewIdx 0, plus `64..159` for extended local-shadow viewIdx banks 8/9).
+    const bool is_valid_pass_slot =
+        (pass_id == 0x3eu || pass_id == 0x3du || (pass_id >= 1u && pass_id <= 0x34u) ||
+         (pass_id >= 64u && pass_id < kMaxGpuSkinShadowViewsPerFrame));
+    if (!is_valid_pass_slot) {
         if (is_audit) {
             std::scoped_lock alk(g_audit_cov.mutex);
             ++g_audit_cov.rej_pass;
@@ -1705,7 +1710,7 @@ GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
     }
 
     auto note_rigid_if_armed = [&]() noexcept {
-        if (shadow_mat_mask != 0u && pass_id < 64u &&
+        if (shadow_mat_mask != 0u && pass_id < kMaxGpuSkinShadowViewsPerFrame &&
             g_armed_shadow_view_by_pass[pass_id].load(std::memory_order_relaxed) != 0u) {
             g_sh_rej_rigid_mdl.fetch_add(1u, std::memory_order_relaxed);
         }
@@ -1844,7 +1849,7 @@ GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
     // succeeded, so omitting a live `Force Legacy` re-check here keeps an already-armed cascade
     // atomically consistent even if `Force Legacy` flips mid-frame.
     u32 armed_view_idx = 0xFFFFFFFFu;
-    if (shadow_mat_mask != 0u && pass_id < 64u) {
+    if (shadow_mat_mask != 0u && pass_id < kMaxGpuSkinShadowViewsPerFrame) {
         const u32 enc = g_armed_shadow_view_by_pass[pass_id].load(std::memory_order_acquire);
         if (enc != 0u) {
             armed_view_idx = enc - 1u;

@@ -684,8 +684,8 @@ struct GpuSkinShadowSortKey {
     return cur_lod;
 }
 
-/// Maximum shadow views served per frame by Skinned Shadow MDI (CSM Q0..Q3 + overlay + local faces).
-inline constexpr u32 kMaxGpuSkinShadowViewsPerFrame = 64u;
+/// Maximum shadow views served per frame by Skinned Shadow MDI (CSM Q0..Q3 + overlay + 144 local faces via viewIdx 0/8/9).
+inline constexpr u32 kMaxGpuSkinShadowViewsPerFrame = 160u;
 
 /// Shadow target kind for Skinned Shadow MDI (Step 3.2A).
 enum class GpuSkinShadowViewKind : u8 {
@@ -705,7 +705,7 @@ struct GpuSkinShadowViewDesc {
     float depth_bias_const{0.0f};
     float depth_bias_slope{0.0f};
     u32 viewport_dim{0u};     ///< Local face dim (64..512) or CSM atlas width
-    u32 pass_id{0u};          ///< Engine passId (`1..0x34` or `0x3d`)
+    u32 pass_id{0u};          ///< Shadow pass slot (`ShadowPassSlotIndex(view_idx, pass_id)`: `1..0x34, 0x3d` or `64..159` for ext banks 8/9)
     u32 cascade_idx{0u};      ///< CSM quadrant `0..3` (0 for local shadows)
     u32 kind{0u};             ///< `GpuSkinShadowViewKind`
 };

@@ -173,8 +173,8 @@ public:
     /// Step C (Split Static/Dynamic Local Shadow Cubemaps): Per-slot 512/256/128 backing pool
     /// storing immutable static `<Map` + stationary `<Obj` linear depth (`R16G16Sfloat`) and
     /// hardware depth (`D32Sfloat`) so stationary lights replay only dynamic casters (`~3-6` draws).
-    static constexpr u32 kMaxLocalShadowStaticSlots = 96u;
-    static constexpr u32 kMaxLocalShadowFullSlots = 96u;
+    static constexpr u32 kMaxLocalShadowStaticSlots = 192u;
+    static constexpr u32 kMaxLocalShadowFullSlots = 192u;
     struct LocalShadowGpuStats {
         u64 saves_ok;
         u64 saves_fail;

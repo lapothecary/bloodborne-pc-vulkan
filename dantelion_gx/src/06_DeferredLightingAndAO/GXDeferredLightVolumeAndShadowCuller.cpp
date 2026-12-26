@@ -26,7 +26,7 @@ void (*g_bb_sub_2293060_record)(uint64_t fn_va, uint64_t cycles, uint32_t kind, 
 
 namespace gx_csm {
 __attribute__((visibility("hidden"))) constinit GxRtMixedSkipEntry g_rt_mixed_skip_table[kRtMixedSkipSlots] = {};
-__attribute__((visibility("hidden"))) constinit uint32_t g_rt_pass_mdi_max_subpass[64] = {};
+__attribute__((visibility("hidden"))) constinit uint32_t g_rt_pass_mdi_max_subpass[gx_csm::kMaxShadowPassSlots] = {};
 __attribute__((visibility("hidden"))) constinit uint32_t g_rt_mixed_cur_frame = 1u;
 __attribute__((visibility("hidden"))) constinit uint64_t g_rt_mixed_submeshes_skipped = 0ULL;
 __attribute__((visibility("hidden"))) constinit GxRtMixedSkipEntry g_rt_gbuf_skip_table[kRtMixedSkipSlots] = {};
@@ -5083,8 +5083,9 @@ static inline bool isLocalShadowSolidCasterEntity(const uint8_t* entity,
     return (entMask & 0x2ULL) != 0ULL;
 }
 
-static inline const uint8_t* resolveLocalShadowFaceEntry(uint32_t passId) noexcept {
-    if (passId < 5u || passId > 0x34u) {
+static inline const uint8_t* resolveLocalShadowFaceEntry(uint32_t viewIdx, uint32_t passId) noexcept {
+    const uint32_t faceIdx = gx_csm::LocalShadowFaceIndex(viewIdx, passId);
+    if (faceIdx >= gx_csm::kMaxLocalShadowFaces) {
         return nullptr;
     }
     const auto* ppSceneMgr = reinterpret_cast<uint8_t* const*>(GX_VMA(0x5540dd8ULL));
@@ -5104,7 +5105,7 @@ static inline const uint8_t* resolveLocalShadowFaceEntry(uint32_t passId) noexce
     if (!isSaneGuestPtr(entriesBegin) || entriesEnd <= entriesBegin) {
         return nullptr;
     }
-    const size_t byteOff = static_cast<size_t>(passId - 5u) * 0x680ULL;
+    const size_t byteOff = static_cast<size_t>(faceIdx) * 0x680ULL;
     const uint8_t* entry = entriesBegin + byteOff;
     if (entry + 0x680ULL > entriesEnd) {
         return nullptr;
@@ -5122,13 +5123,15 @@ static inline bool isLocalShadowBit0Pass(const uint8_t* visBytes, uint64_t visMa
     if (passCtx == nullptr) {
         return false;
     }
-    const uint32_t passId = *reinterpret_cast<const uint32_t*>(passCtx + 0x114);
-    if (passId < 5u || passId > 0x34u) {
+    const uint32_t viewIdx = *reinterpret_cast<const uint32_t*>(passCtx + 0x110);
+    const uint32_t passId  = *reinterpret_cast<const uint32_t*>(passCtx + 0x114);
+    if (!gx_csm::IsLocalShadowViewPass(viewIdx, passId)) {
         return false;
     }
     // Sealed from sub_22b5b10 (0x22b5b52..0x22b5b6e): passCtx+0x3f8 holds the MAIN camera;
-    // the actual per-face local shadow camera (0x680 B) is at pLightQueue+0x168 + (passId-5)*0x680.
-    const uint8_t* pFaceCam = resolveLocalShadowFaceEntry(passId);
+    // the actual per-face local shadow camera (0x680 B) is at pLightQueue+0x168 + faceIdx*0x680
+    // where faceIdx = LocalShadowFaceIndex(viewIdx, passId) in [0..143].
+    const uint8_t* pFaceCam = resolveLocalShadowFaceEntry(viewIdx, passId);
     if (pFaceCam != nullptr) {
         const uint32_t vpW = *reinterpret_cast<const uint32_t*>(pFaceCam + 0x5c);
         const uint32_t vpH = *reinterpret_cast<const uint32_t*>(pFaceCam + 0x60);
@@ -6061,10 +6064,10 @@ struct LocalShadowFullSlot {
     bool     hasGpuBackup;
 };
 
-constexpr uint32_t kMaxLocalShadowSlots = 96u;
-constexpr uint32_t kMaxLocalFullSlots   = 96u;
-constexpr uint32_t kMaxLocalRecentCams  = 128u;
-constexpr uint32_t kMaxLocalBuildsPerFrame = 18u;
+constexpr uint32_t kMaxLocalShadowSlots = 192u;
+constexpr uint32_t kMaxLocalFullSlots   = 192u;
+constexpr uint32_t kMaxLocalRecentCams  = 256u;
+constexpr uint32_t kMaxLocalBuildsPerFrame = 32u;
 
 __attribute__((visibility("hidden"))) constinit uint32_t g_local_static_lock = 0u;
 __attribute__((visibility("hidden"))) constinit LocalShadowStaticSlot g_local_static_slots[kMaxLocalShadowSlots] = {};
@@ -6524,7 +6527,7 @@ static inline void flushCmdQueueIfNearlyFull(uint8_t* pCmdQueue) noexcept {
 }
 
 static inline void remapCmdQueueSubPass(uint8_t* pCmdQueue, const void* beforeBuf,
-                                        uint32_t beforeCount, uint32_t passId,
+                                        uint32_t beforeCount, uint32_t viewIdx, uint32_t passId,
                                         uint32_t subPassMin, uint32_t subPassMax,
                                         bool& splitAborted, uint64_t& sp0Remapped) noexcept {
     if (pCmdQueue == nullptr) {
@@ -6549,8 +6552,9 @@ static inline void remapCmdQueueSubPass(uint8_t* pCmdQueue, const void* beforeBu
         if (h.bFlag1 != 0u) {
             continue;
         }
+        const uint32_t hView = (h.packedWord >> 28) & 0xFu;
         const uint32_t hPass = (h.packedWord >> 22) & 0x3fu;
-        if (hPass != passId) {
+        if (hView != viewIdx || hPass != passId) {
             continue;
         }
         const uint32_t origSp = (h.packedWord >> 16) & 0x3fu;
@@ -6599,7 +6603,8 @@ static inline uint64_t computeLocalFaceCamHash(const uint8_t* pCam, uint64_t vis
 }
 
 static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes,
-                                           uint8_t* passCtx, uint32_t passId) noexcept {
+                                           uint8_t* passCtx, uint32_t viewIdx,
+                                           uint32_t passId) noexcept {
     if (!gx_direct_vk::LocalShadowStaticCacheAllowed() || visBytes == nullptr ||
         passCtx == nullptr ||
         *reinterpret_cast<const uintptr_t*>(visBytes) !=
@@ -6608,10 +6613,10 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
         return false;
     }
     // Sealed from sub_22b5b10 (0x22b5b52..0x22b5b6e, 0x22b637c):
-    //   - lightEntry = *(pLightQueue + 0x168) + (passId - 5) * 0x680
+    //   - lightEntry = *(pLightQueue + 0x168) + faceIdx * 0x680 (faceIdx in 0..143 via viewIdx 0/8/9)
     //   - lightEntry+0x00..0x84 = face GXCsmCameraParams (camToWorld, fovY=pi/2, nearZ, farZ, vpW, vpH)
     //   - lightEntry+0x378 != 6 -> sub_2266b40 (emits ClearColor+ClearDepth with bFlag1=0 at subPass=0, phase=3)
-    const uint8_t* pCam = resolveLocalShadowFaceEntry(passId);
+    const uint8_t* pCam = resolveLocalShadowFaceEntry(viewIdx, passId);
     if (!isSaneGuestPtr(pCam)) {
         return false;
     }
@@ -6793,7 +6798,8 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
     const uint64_t camHash = computeLocalFaceCamHash(pCam, tc.visMask, vpW);
     const uint64_t staticSig = collect.staticXor ^ mix64(static_cast<uint64_t>(collect.staticCount));
     const uint32_t gpuEpoch = gx_direct_vk::LocalShadowStaticEpoch();
-    const uint32_t faceIdx = (passId >= 5u) ? ((passId - 5u) % 6u) : 0u;
+    const uint32_t globalFaceIdx = gx_csm::LocalShadowFaceIndex(viewIdx, passId);
+    const uint32_t faceIdx = (globalFaceIdx < gx_csm::kMaxLocalShadowFaces) ? (globalFaceIdx % 6u) : 0u;
 
     // Staggered ~60 Hz time-slicing eligibility (strict safety guards):
     //   - OFF when BB_LOCAL_SHADOW_TIMESLICE=0, Shadow Bisector active, or FPS < ~87 (stride == 1)
@@ -7096,11 +7102,14 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
         return true;
     }
 
-    const uint32_t passViewIdx = *reinterpret_cast<const uint32_t*>(passCtx + 0x110);
+    const uint32_t passViewIdx = viewIdx;
+    const uint32_t passSlot = gx_csm::ShadowPassSlotIndex(passViewIdx, passId);
     auto armLocalSkinShadowView = [&](uint64_t& outSeq, uint32_t& outViewIdx) noexcept -> bool {
         outSeq = 0ULL;
         outViewIdx = 0u;
-        if (passViewIdx != 0u || collect.dynCount == 0u || !gx_direct_vk::GpuSkinShadowActive()) {
+        if (!gx_csm::IsLocalShadowViewPass(passViewIdx, passId) ||
+            passSlot >= gx_csm::kMaxShadowPassSlots || collect.dynCount == 0u ||
+            !gx_direct_vk::GpuSkinShadowActive()) {
             return false;
         }
         const uint8_t* pCullVol = pCam + 0x3b0u;
@@ -7121,7 +7130,7 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
         sv.depth_bias_const = 0.0f;
         sv.depth_bias_slope = 0.0f;
         sv.viewport_dim = vpW;
-        sv.pass_id = passId;
+        sv.pass_id = passSlot;
         sv.cascade_idx = 0u;
         sv.kind = 0u; // LocalShadow
         return gx_direct_vk::GpuSkinShadowBeginView(&sv, outSeq, outViewIdx) && outSeq != 0ULL;
@@ -7142,11 +7151,11 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
             void* beforeBuf = *reinterpret_cast<void**>(pCmdQueue + 0x70);
             const uint32_t beforeCnt = *reinterpret_cast<const uint32_t*>(pCmdQueue + 0x7c);
             emitEntity(collect.dynEnts[i], collect.dynFlags[i]);
-            remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passId,
+            remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passViewIdx, passId,
                                  1u, 0x3du, hitAborted, localSp0);
         }
         if (hitSkinArmed) {
-            if (gx_direct_vk::GpuSkinShadowEndView(passId, hitSkinViewIdx) > 0u) {
+            if (gx_direct_vk::GpuSkinShadowEndView(passSlot, hitSkinViewIdx) > 0u) {
                 emitSkinShadowMdiDrawPacket(passCtx, 0u, 6u, hitSkinSeq, hitSkinViewIdx,
                                             vpW & 0xFFFFu);
             }
@@ -7270,7 +7279,7 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
             void* beforeBuf = *reinterpret_cast<void**>(pCmdQueue + 0x70);
             const uint32_t beforeCnt = *reinterpret_cast<const uint32_t*>(pCmdQueue + 0x7c);
             emitEntity(collect.staticEnts[i], collect.staticFlags[i]);
-            remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passId,
+            remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passViewIdx, passId,
                                  1u, 0x1eu, splitAborted, localSp0);
         }
         if (void* pStaticInst = *reinterpret_cast<void**>(passCtx + gx_csm::kPassCtxInstMgrOffset)) {
@@ -7303,11 +7312,11 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
             void* beforeBuf = *reinterpret_cast<void**>(pCmdQueue + 0x70);
             const uint32_t beforeCnt = *reinterpret_cast<const uint32_t*>(pCmdQueue + 0x7c);
             emitEntity(collect.dynEnts[i], collect.dynFlags[i]);
-            remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passId,
+            remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passViewIdx, passId,
                                  0x20u, 0x3du, splitAborted, localSp0);
         }
         if (buildSkinArmed) {
-            if (gx_direct_vk::GpuSkinShadowEndView(passId, buildSkinViewIdx) > 0u) {
+            if (gx_direct_vk::GpuSkinShadowEndView(passSlot, buildSkinViewIdx) > 0u) {
                 emitSkinShadowMdiDrawPacket(passCtx, 0x1fu, 1u, buildSkinSeq, buildSkinViewIdx,
                                             vpW & 0xFFFFu);
             }
@@ -7371,7 +7380,7 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
             void* beforeBuf = *reinterpret_cast<void**>(pCmdQueue + 0x70);
             const uint32_t beforeCnt = *reinterpret_cast<const uint32_t*>(pCmdQueue + 0x7c);
             emitEntity(collect.staticEnts[i], collect.staticFlags[i]);
-            remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passId,
+            remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passViewIdx, passId,
                                  1u, 0x3du, saveFullAborted, localSp0);
         }
         uint64_t normSkinSeq = 0ULL;
@@ -7382,11 +7391,11 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
             void* beforeBuf = *reinterpret_cast<void**>(pCmdQueue + 0x70);
             const uint32_t beforeCnt = *reinterpret_cast<const uint32_t*>(pCmdQueue + 0x7c);
             emitEntity(collect.dynEnts[i], collect.dynFlags[i]);
-            remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passId,
+            remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passViewIdx, passId,
                                  1u, 0x3du, saveFullAborted, localSp0);
         }
         if (normSkinArmed) {
-            if (gx_direct_vk::GpuSkinShadowEndView(passId, normSkinViewIdx) > 0u) {
+            if (gx_direct_vk::GpuSkinShadowEndView(passSlot, normSkinViewIdx) > 0u) {
                 emitSkinShadowMdiDrawPacket(passCtx, 0u, 6u, normSkinSeq, normSkinViewIdx,
                                             vpW & 0xFFFFu);
             }
@@ -7432,7 +7441,7 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
         emitEntity(collect.dynEnts[i], collect.dynFlags[i]);
     }
     if (plainSkinArmed) {
-        if (gx_direct_vk::GpuSkinShadowEndView(passId, plainSkinViewIdx) > 0u) {
+        if (gx_direct_vk::GpuSkinShadowEndView(passSlot, plainSkinViewIdx) > 0u) {
             emitSkinShadowMdiDrawPacket(passCtx, 0u, 6u, plainSkinSeq, plainSkinViewIdx,
                                         vpW & 0xFFFFu);
         }
@@ -9053,11 +9062,14 @@ void sub_2295500(void* pSelf, void* pContext) {
     uint8_t* visitorPassCtx = isSceneVisitor
         ? *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(pContext) + 0x80)
         : nullptr;
+    const uint32_t visitorViewIdx = isSaneGuestPtr(visitorPassCtx)
+        ? *reinterpret_cast<const uint32_t*>(visitorPassCtx + 0x110)
+        : 0u;
     const uint32_t passId = isSaneGuestPtr(visitorPassCtx)
         ? *reinterpret_cast<const uint32_t*>(visitorPassCtx + 0x114)
         : 0u;
     const bool isLocalShadowPass = isSceneVisitor && isSaneGuestPtr(visitorPassCtx) &&
-                                   (passId >= 5u && passId <= 0x34u);
+                                   gx_csm::IsLocalShadowViewPass(visitorViewIdx, passId);
     if (csmFilterMode != gx_csm::kCsmFilterFull) {
         gx_direct_vk::LocalShadowTimeSliceInfo tsInfo{};
         gx_direct_vk::GetLocalShadowTimeSliceInfo(tsInfo);
@@ -9068,11 +9080,11 @@ void sub_2295500(void* pSelf, void* pContext) {
     uint8_t* selfBytes = static_cast<uint8_t*>(pSelf);
     if (isLocalShadowPass &&
         tryExecuteLocalShadowSplitPass(selfBytes, static_cast<uint8_t*>(pContext),
-                                       visitorPassCtx, passId)) {
+                                       visitorPassCtx, visitorViewIdx, passId)) {
         return;
     }
     if (isLocalShadowPass && gx_direct_vk::GpuShadowMdiMode() == 1u &&
-        resolveLocalShadowFaceEntry(passId) != nullptr) {
+        resolveLocalShadowFaceEntry(visitorViewIdx, passId) != nullptr) {
         // Non-split local shadow pass (e.g. spotlight faceType==6 or collect overflow):
         // clear per-passId RT MixedMdi skip state before any draws of this pass run.
         emitShadowMdiSkipEndPacket(visitorPassCtx, 0u, 4u, /*clearPass=*/true);
