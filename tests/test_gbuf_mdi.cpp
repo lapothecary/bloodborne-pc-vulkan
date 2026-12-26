@@ -1723,14 +1723,38 @@ static void TestStep42GpuLodSelectionAndDistanceCulling() {
 
 static void TestStep32dSkinVelMdiParityAndSkip() {
     // 1. Sealed binary ABI parity (`GpuSkinVelDrawDesc` = 16 B, `GpuSkinVelFrameUbo` = 176 B,
-    //    `GpuSkinVelFrameSubmit` = 96 B matching `gx_csm::GxSkinVelFrameSubmit`).
+    //    `GpuSkinVelFrameSubmit` = 200 B matching `gx_csm::GxSkinVelFrameSubmit`).
     static_assert(sizeof(GpuSkinVelDrawDesc) == 16u);
     static_assert(sizeof(GpuSkinVelFrameUbo) == 176u);
+    static_assert(sizeof(GpuSkinVelFrameSubmit) == 200u);
     static_assert(sizeof(GpuSkinVelFrameSubmit) == sizeof(gx_csm::GxSkinVelFrameSubmit));
     static_assert(offsetof(GpuSkinVelFrameSubmit, vp_row0) ==
                   offsetof(gx_csm::GxSkinVelFrameSubmit, vp_row0));
     static_assert(offsetof(GpuSkinVelFrameSubmit, eye_xyz) ==
                   offsetof(gx_csm::GxSkinVelFrameSubmit, eye_xyz));
+    static_assert(offsetof(GpuSkinVelFrameSubmit, vel_rt_regs) == 0x60u);
+    static_assert(offsetof(GpuSkinVelFrameSubmit, vel_rt_regs) ==
+                  offsetof(gx_csm::GxSkinVelFrameSubmit, vel_rt_regs));
+    static_assert(offsetof(GpuSkinVelFrameSubmit, depth_rt_regs) == 0x8cu);
+    static_assert(offsetof(GpuSkinVelFrameSubmit, depth_rt_regs) ==
+                  offsetof(gx_csm::GxSkinVelFrameSubmit, depth_rt_regs));
+    static_assert(offsetof(GpuSkinVelFrameSubmit, targets_valid) == 0xc0u);
+    static_assert(offsetof(GpuSkinVelFrameSubmit, targets_valid) ==
+                  offsetof(gx_csm::GxSkinVelFrameSubmit, targets_valid));
+
+    // 1b. Defense-in-depth half-res `(velWrap, halfDepth)` target guard:
+    //     MUST accept all valid half-res pairs (incl. GNM 8-px tile-padded odd resolutions)
+    //     and MUST reject full-res HDR scene buffers, mismatched color/depth sizes, and 0 dims.
+    static_assert(IsValidGpuSkinVelHalfResTarget(960u, 540u, 960u, 540u, 1920u, 1080u));
+    static_assert(IsValidGpuSkinVelHalfResTarget(1280u, 720u, 1280u, 720u, 2560u, 1440u));
+    static_assert(IsValidGpuSkinVelHalfResTarget(1920u, 1080u, 1920u, 1080u, 3840u, 2160u));
+    static_assert(IsValidGpuSkinVelHalfResTarget(840u, 528u, 840u, 528u, 1680u, 1050u));
+    static_assert(IsValidGpuSkinVelHalfResTarget(688u, 384u, 688u, 384u, 1366u, 768u));
+    static_assert(!IsValidGpuSkinVelHalfResTarget(2560u, 1440u, 2560u, 1440u, 2560u, 1440u));
+    static_assert(!IsValidGpuSkinVelHalfResTarget(1920u, 1080u, 1920u, 1080u, 1920u, 1080u));
+    static_assert(!IsValidGpuSkinVelHalfResTarget(1920u, 1080u, 1920u, 1080u, 2560u, 1440u));
+    static_assert(!IsValidGpuSkinVelHalfResTarget(1280u, 720u, 2560u, 1440u, 2560u, 1440u));
+    static_assert(!IsValidGpuSkinVelHalfResTarget(0u, 720u, 0u, 720u, 2560u, 1440u));
 
     // 2. Exact `ps_749e4f9e` / `ps_b25e4fae` velocity encoding parity (`enc_scale=4.0`, Q4.4
     //    `obj_fps_scale`, clamp `[0, 1]`, `depth_norm = cur_w / (10.0 + cur_w)`, `alpha = 1.0`).

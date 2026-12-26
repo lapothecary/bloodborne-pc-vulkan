@@ -811,6 +811,15 @@ static_assert(offsetof(gx_csm::GxSkinVelFrameSubmit, vp_row0) ==
 static_assert(offsetof(gx_csm::GxSkinVelFrameSubmit, eye_xyz) ==
                   offsetof(Vulkan::GpuSkinVelFrameSubmit, eye_xyz),
               "GxSkinVelFrameSubmit eye_xyz offset mismatch");
+static_assert(offsetof(gx_csm::GxSkinVelFrameSubmit, vel_rt_regs) ==
+                  offsetof(Vulkan::GpuSkinVelFrameSubmit, vel_rt_regs),
+              "GxSkinVelFrameSubmit vel_rt_regs offset mismatch");
+static_assert(offsetof(gx_csm::GxSkinVelFrameSubmit, depth_rt_regs) ==
+                  offsetof(Vulkan::GpuSkinVelFrameSubmit, depth_rt_regs),
+              "GxSkinVelFrameSubmit depth_rt_regs offset mismatch");
+static_assert(offsetof(gx_csm::GxSkinVelFrameSubmit, targets_valid) ==
+                  offsetof(Vulkan::GpuSkinVelFrameSubmit, targets_valid),
+              "GxSkinVelFrameSubmit targets_valid offset mismatch");
 
 std::int32_t GX_SYSV_ABI bb_direct_vk_skin_vel_mdi_active() noexcept {
     return Vulkan::IsGpuSkinVelMdiActiveGlobal() ? 1 : 0;

@@ -972,8 +972,9 @@ struct alignas(16) GpuSkinVelFrameUbo {
 static_assert(sizeof(GpuSkinVelFrameUbo) == 176u);
 static_assert(alignof(GpuSkinVelFrameUbo) == 16u);
 
-/// 96-byte POD camera packet submitted on CPU 2 (`bb_gx_emit_skin_vel_mdi_draw`) at
-/// `(subPass=0x2f, phase=1)` completely independently of `Skinned G-Buffer` (`BB_GPU_SKIN_GBUF=0`).
+/// 200-byte POD camera + explicit Pass `0x2e` `velWrap`/`halfDepth` GNM descriptor packet
+/// submitted on CPU 2 (`bb_gx_emit_skin_vel_mdi_draw`) at `(subPass=0x2f, phase=1)` completely
+/// independently of `Skinned G-Buffer` (`BB_GPU_SKIN_GBUF=0`) and CPU 2's lazy OM cache flush.
 struct GpuSkinVelFrameSubmit {
     u64 snap_seq{0u};
     float vp_row0[4]{};
@@ -982,10 +983,47 @@ struct GpuSkinVelFrameSubmit {
     float vp_row3[4]{};
     float eye_xyz[3]{};
     u32 flags{0u};
+    u32 scene_width{0u};       ///< Main scene width from camCb dw 4 (half-res guard fallback)
+    u32 scene_height{0u};      ///< Main scene height from camCb dw 5 (half-res guard fallback)
+    u32 vel_rt_regs[11]{};     ///< Raw 11-dword Gnm::RenderTarget at `*(viewBytes+0xd10)+0x10`
+    u32 depth_rt_regs[13]{};   ///< Raw 13-dword Gnm::DepthRenderTarget at `*(viewBytes+0xd20)+0x10`
+    u32 targets_valid{0u};     ///< 1 when both `velWrap` and `halfDepth` descriptors were captured
     u32 pad0{0u};
-    u32 pad1{0u};
 };
-static_assert(sizeof(GpuSkinVelFrameSubmit) == 96u);
+static_assert(sizeof(GpuSkinVelFrameSubmit) == 200u);
+static_assert(offsetof(GpuSkinVelFrameSubmit, vel_rt_regs) == 0x60u);
+static_assert(offsetof(GpuSkinVelFrameSubmit, depth_rt_regs) == 0x8cu);
+static_assert(offsetof(GpuSkinVelFrameSubmit, targets_valid) == 0xc0u);
+
+/// Unpacked explicit Pass `0x2e` raw target registers peeked by `DirectSkinVelMdiDraw` on CPU 3.
+struct GpuSkinVelRawTargets {
+    u32 vel_rt_regs[11]{};
+    u32 depth_rt_regs[13]{};
+    u32 scene_width{0u};
+    u32 scene_height{0u};
+    bool valid{false};
+};
+
+/// Defense-in-depth guard ensuring `DirectSkinVelMdiDraw` ONLY ever renders to matching half-res
+/// `(velWrap, halfDepth)` attachments and can NEVER accidentally paint onto the full-res HDR scene.
+[[nodiscard]] constexpr bool IsValidGpuSkinVelHalfResTarget(u32 color_w, u32 color_h, u32 depth_w,
+                                                            u32 depth_h, u32 main_scene_w,
+                                                            u32 main_scene_h) noexcept {
+    if (color_w == 0u || color_h == 0u || color_w != depth_w || color_h != depth_h) {
+        return false;
+    }
+    if (main_scene_w > 0u && main_scene_h > 0u) {
+        if (color_w >= main_scene_w || color_h >= main_scene_h) {
+            return false;
+        }
+        // Allow up to +16 px tolerance on 2x dimensions for odd resolutions / GNM 8-px tile padding
+        // (e.g. 1680x1050 -> 840x528, 1366x768 -> 688x384).
+        if (color_w * 2u > main_scene_w + 16u || color_h * 2u > main_scene_h + 16u) {
+            return false;
+        }
+    }
+    return true;
+}
 
 inline constexpr u32 kMaxGpuSkinVelDrawsPerFrame = 4'096u;
 

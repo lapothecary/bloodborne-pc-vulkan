@@ -3655,19 +3655,56 @@ void Rasterizer::DirectSkinVelMdiDraw(const BbCp::DirectVk::SkinVelMdiDrawArgs& 
         }
     };
 
-    const auto& regs = Regs();
-    const auto& cb0 = regs.color_buffers[0];
-    const auto& db = regs.depth_buffer;
-    if (!cb0 || cb0.Address() == 0u || cb0.GetDataFmt() == Gcn::DataFormat::FormatInvalid ||
-        !db.DepthValid() || db.DepthAddress() == 0u) {
+    auto bail_target_miss = [&]() {
         gpu_skinning_pass->NoteVelTargetMiss();
+        gpu_skinning_pass->ConsumeEmptyVelFrame(args.snap_seq);
+    };
+
+    // Unpack explicit Pass `0x2e` `velWrap` (`*(viewBytes+0xd10)+0x10`) and `halfDepth`
+    // (`*(viewBytes+0xd20)+0x10`) raw GNM descriptors captured on CPU 1 -> CPU 2.
+    // NEVER read stale `Regs().color_buffers[0]` / `Regs().depth_buffer`: Bloodborne's
+    // `OMSetRenderTargets(velWrap, halfDepth)` at `(0x2e, 3)` only dirties CPU 2's lazy
+    // `CGOutputMergerCacheGnm` and does NOT emit `SetRenderTarget`/`SetDepthRenderTarget`
+    // until the first legacy `0x2f` draw runs!
+    GpuSkinVelRawTargets raw_targets{};
+    if (!gpu_skinning_pass->PeekVelTargetsForSeq(args.snap_seq, raw_targets) ||
+        !raw_targets.valid) {
+        bail_target_miss();
         return;
     }
 
-    VideoCore::TextureCache::ImageDesc cb0_desc{cb0, CbExtent(0u)};
+    Gcn::ColorBuffer cb0{};
+    static_assert(sizeof(cb0) >= 11u * sizeof(u32));
+    std::memcpy(&cb0, raw_targets.vel_rt_regs, 11u * sizeof(u32));
+    Gcn::CbDbExtent cb0_ext{};
+    cb0_ext.raw = raw_targets.vel_rt_regs[6];
+
+    Gcn::DepthBuffer db{};
+    static_assert(sizeof(db) == 8u * sizeof(u32));
+    std::memcpy(&db, raw_targets.depth_rt_regs, 8u * sizeof(u32));
+    Gcn::DepthView db_view_reg{};
+    static_assert(sizeof(db_view_reg) == sizeof(u32));
+    std::memcpy(&db_view_reg, &raw_targets.depth_rt_regs[8], sizeof(u32));
+    const VAddr htile_addr = static_cast<VAddr>(raw_targets.depth_rt_regs[9]) << 8u;
+    Gcn::CbDbExtent db_ext{};
+    db_ext.raw = raw_targets.depth_rt_regs[12];
+
+    Gcn::DepthControl vel_depth_ctrl{};
+    vel_depth_ctrl.depth_enable = 1u;
+    vel_depth_ctrl.depth_write_enable = 1u;
+    vel_depth_ctrl.stencil_enable = 0u;
+    vel_depth_ctrl.depth_func = Gcn::CompareFunc::LessEqual;
+
+    if (!cb0 || cb0.Address() == 0u || cb0.GetDataFmt() == Gcn::DataFormat::FormatInvalid ||
+        !db.DepthValid() || db.DepthAddress() == 0u) {
+        bail_target_miss();
+        return;
+    }
+
+    VideoCore::TextureCache::ImageDesc cb0_desc{cb0, cb0_ext};
     const VideoCore::ImageId cb0_id = texture_cache.FindImage(cb0_desc);
     if (!cb0_id) {
-        gpu_skinning_pass->NoteVelTargetMiss();
+        bail_target_miss();
         return;
     }
     texture_cache.UpdateImage(cb0_id);
@@ -3677,17 +3714,15 @@ void Rasterizer::DirectSkinVelMdiDraw(const BbCp::DirectVk::SkinVelMdiDrawArgs& 
     }
     const auto& cb0_view = texture_cache.FindRenderTarget(cb0_id, cb0_desc);
     if (!cb0_view.image_view) {
-        gpu_skinning_pass->NoteVelTargetMiss();
+        bail_target_miss();
         return;
     }
     const VideoCore::ImageViewInfo cb0_vinfo = cb0_view.info;
 
-    const VAddr htile_addr = regs.depth_htile_data_base.GetAddress();
-    VideoCore::TextureCache::ImageDesc db_desc{db, regs.depth_view, regs.depth_control, htile_addr,
-                                               DbExtent()};
+    VideoCore::TextureCache::ImageDesc db_desc{db, db_view_reg, vel_depth_ctrl, htile_addr, db_ext};
     const VideoCore::ImageId db_id = texture_cache.FindImage(db_desc);
     if (!db_id) {
-        gpu_skinning_pass->NoteVelTargetMiss();
+        bail_target_miss();
         return;
     }
     texture_cache.UpdateImage(db_id);
@@ -3697,16 +3732,42 @@ void Rasterizer::DirectSkinVelMdiDraw(const BbCp::DirectVk::SkinVelMdiDrawArgs& 
     }
     const auto& db_view = texture_cache.FindDepthTarget(db_id, db_desc);
     if (!db_view.image_view) {
-        gpu_skinning_pass->NoteVelTargetMiss();
+        bail_target_miss();
         return;
     }
 
     const u32 cb0_mip = cb0_vinfo.range.base.level;
     const u32 cb0_slice = cb0_vinfo.range.base.layer;
-    const u32 base_w = std::min<u32>(std::max(cb0_img.info.size.width >> cb0_mip, 1u),
-                                     std::max(db_img.info.size.width, 1u));
-    const u32 base_h = std::min<u32>(std::max(cb0_img.info.size.height >> cb0_mip, 1u),
-                                     std::max(db_img.info.size.height, 1u));
+    const u32 cb0_w = std::max(cb0_img.info.size.width >> cb0_mip, 1u);
+    const u32 cb0_h = std::max(cb0_img.info.size.height >> cb0_mip, 1u);
+    const u32 db_w = std::max(db_img.info.size.width, 1u);
+    const u32 db_h = std::max(db_img.info.size.height, 1u);
+
+    // Hard Defense-in-Depth Guard: guarantee `(velWrap, halfDepth)` match in extent AND are
+    // strictly half-resolution relative to the main scene (mathematically impossible to touch
+    // the full-resolution HDR scene color / full-res depth buffer).
+    u32 main_scene_w = 0u;
+    u32 main_scene_h = 0u;
+    if (last_scene_depth_id) {
+        const auto& sc_d = texture_cache.GetImageUntouched(last_scene_depth_id);
+        main_scene_w = sc_d.info.size.width;
+        main_scene_h = sc_d.info.size.height;
+    } else if (scene_targets && scene_targets->BaseSize().width > 0u &&
+               scene_targets->BaseSize().height > 0u) {
+        main_scene_w = scene_targets->BaseSize().width;
+        main_scene_h = scene_targets->BaseSize().height;
+    } else {
+        main_scene_w = raw_targets.scene_width;
+        main_scene_h = raw_targets.scene_height;
+    }
+    if ((last_scene_depth_id && db_id == last_scene_depth_id) ||
+        !IsValidGpuSkinVelHalfResTarget(cb0_w, cb0_h, db_w, db_h, main_scene_w, main_scene_h)) {
+        bail_target_miss();
+        return;
+    }
+
+    const u32 base_w = cb0_w;
+    const u32 base_h = cb0_h;
 
     bool use_reduced_proxy = false;
     SceneResolution::Size proxy_size{};
@@ -3744,7 +3805,7 @@ void Rasterizer::DirectSkinVelMdiDraw(const BbCp::DirectVk::SkinVelMdiDrawArgs& 
         const vk::Format proxy_dfmt =
             db_img.backing ? db_img.backing->image.image_ci.format : vk::Format::eUndefined;
         if (proxy_cfmt == vk::Format::eUndefined || proxy_dfmt == vk::Format::eUndefined) {
-            gpu_skinning_pass->NoteVelTargetMiss();
+            bail_target_miss();
             return;
         }
         const auto c_tgt = scene_targets->Attachment(cb0_id, cb0_desc.view_info, cb0_is_clear);
@@ -3752,7 +3813,7 @@ void Rasterizer::DirectSkinVelMdiDraw(const BbCp::DirectVk::SkinVelMdiDrawArgs& 
                                                      /*discard_depth=*/false,
                                                      /*readonly_depth=*/false);
         if (!c_tgt.view || !d_tgt.view) {
-            gpu_skinning_pass->NoteVelTargetMiss();
+            bail_target_miss();
             return;
         }
         texture_cache.TouchMeta(cmask_addr, cb0_slice, false);
@@ -3771,7 +3832,7 @@ void Rasterizer::DirectSkinVelMdiDraw(const BbCp::DirectVk::SkinVelMdiDrawArgs& 
         rt.valid = true;
     } else {
         if (!cb0_img.backing || !db_img.backing) {
-            gpu_skinning_pass->NoteVelTargetMiss();
+            bail_target_miss();
             return;
         }
         const vk::Format raw_cfmt = static_cast<vk::Format>(
@@ -3781,7 +3842,7 @@ void Rasterizer::DirectSkinVelMdiDraw(const BbCp::DirectVk::SkinVelMdiDrawArgs& 
         const vk::Format dfmt = db_img.backing->image.image_ci.format;
         if (cfmt == vk::Format::eUndefined || dfmt == vk::Format::eUndefined || base_w == 0u ||
             base_h == 0u) {
-            gpu_skinning_pass->NoteVelTargetMiss();
+            bail_target_miss();
             return;
         }
         if (cb0_img.backing->pending_clear.kind ==

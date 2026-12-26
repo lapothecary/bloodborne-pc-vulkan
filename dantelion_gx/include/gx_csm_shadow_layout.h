@@ -973,10 +973,17 @@ struct GxSkinVelFrameSubmit {
     float vp_row3[4];                   // +0x38 (16 B)
     float eye_xyz[3];                   // +0x48 (12 B)
     uint32_t flags;                     // +0x54 (4 B)
-    uint32_t pad0;                      // +0x58 (4 B)
-    uint32_t pad1;                      // +0x5c (4 B)
+    uint32_t scene_width;               // +0x58 (4 B) main scene width from camCb dw 4
+    uint32_t scene_height;              // +0x5c (4 B) main scene height from camCb dw 5
+    uint32_t vel_rt_regs[11];           // +0x60 (44 B) Gnm::RenderTarget at *(viewBytes+0xd10)+0x10
+    uint32_t depth_rt_regs[13];         // +0x8c (52 B) Gnm::DepthRenderTarget at *(viewBytes+0xd20)+0x10
+    uint32_t targets_valid;             // +0xc0 (4 B) 1 when both velWrap & halfDepth descriptors valid
+    uint32_t pad0;                      // +0xc4 (4 B)
 };
-static_assert(sizeof(GxSkinVelFrameSubmit) == 96u);
+static_assert(sizeof(GxSkinVelFrameSubmit) == 200u);
+static_assert(offsetof(GxSkinVelFrameSubmit, vel_rt_regs) == 0x60u);
+static_assert(offsetof(GxSkinVelFrameSubmit, depth_rt_regs) == 0x8cu);
+static_assert(offsetof(GxSkinVelFrameSubmit, targets_valid) == 0xc0u);
 
 struct alignas(16) GxShadowCullViewPod {
     float frustum_planes[6][4];
@@ -1417,6 +1424,13 @@ struct GparamCb9Cache {
 };
 
 __attribute__((visibility("hidden"))) extern GparamCb9Cache g_last_gparam_cb9;
+
+// Captured on CPU 1 right before `sub_22a0a30` for the primary main scene view
+// (`passId == 0x3eu && !isChildView`): exact `velWrap` (`*(viewBytes+0xd10)`) and
+// `halfDepth` (`*(viewBytes+0xd20)`) target objects (nullptr when Pass 0x2e is inactive).
+// Accessed strictly via `__atomic_store_n(..., __ATOMIC_RELEASE)` / `__atomic_load_n(..., __ATOMIC_ACQUIRE)`.
+__attribute__((visibility("hidden"))) extern const void* g_main_scene_vel_rtv;
+__attribute__((visibility("hidden"))) extern const void* g_main_scene_vel_dsv;
 
 static inline void PublishGparamCb9(float globalSpecScale, float lmPowMin, float lmDirBias,
                                     float lmPowExp, float lmIntScale) noexcept {

@@ -15,6 +15,11 @@
 // Target: decolied files/06_DeferredLightingAndAO/GXDeferredLightingAndAmbientOcclusionPass.cpp
 // ============================================================================
 
+namespace gx_csm {
+__attribute__((visibility("hidden"))) const void* g_main_scene_vel_rtv = nullptr;
+__attribute__((visibility("hidden"))) const void* g_main_scene_vel_dsv = nullptr;
+} // namespace gx_csm
+
 namespace {
 
 // Serializes `sub_22a0a30` ONLY across views with `viewBytes[+0x68] != 0` (main scene `0x3e` and
@@ -870,6 +875,22 @@ __attribute__((noinline)) void sub_229e990(void* pSelf, void* pRenderDev, void* 
     if ((viewBytes[0x2970] != 0u || viewBytes[0x2971] != 0u) &&
         viewBytes[0x2969] != 0u && selfBytes[0x78b0] == 0u) [[unlikely]] {
         gx_direct_vk::NoteVelocitySilhouetteMask();
+    }
+
+    if (passId == 0x3eu && !isChildView) {
+        // Capture exact Pass 0x2e `velWrap` (`*(viewBytes+0xd10)`) and `halfDepth`
+        // (`*(viewBytes+0xd20)`) target pointers (verified from `sub_22a0a30` @ `0x22ab0ef..0x22ab104`)
+        // so CPU 2 forwards their raw GNM descriptors explicitly into `DirectSkinVelMdiDraw`
+        // without relying on CPU 2's lazy `CGOutputMergerCacheGnm` state flush.
+        const bool velPassActive = (viewBytes[0x2969] != 0u && selfBytes[0x78b0] == 0u);
+        const void* velRtv = velPassActive
+            ? *reinterpret_cast<const void* const*>(viewBytes + 0xd10)
+            : nullptr;
+        const void* halfDsv = velPassActive
+            ? *reinterpret_cast<const void* const*>(viewBytes + 0xd20)
+            : nullptr;
+        __atomic_store_n(&gx_csm::g_main_scene_vel_rtv, velRtv, __ATOMIC_RELEASE);
+        __atomic_store_n(&gx_csm::g_main_scene_vel_dsv, halfDsv, __ATOMIC_RELEASE);
     }
 
     struct PassDispatchBlock {

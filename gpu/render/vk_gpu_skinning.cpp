@@ -7309,6 +7309,25 @@ void VkGpuSkinningPass::ClearActiveVelState() noexcept {
     prev_vel_cam_valid_ = false;
 }
 
+bool VkGpuSkinningPass::PeekVelTargetsForSeq(u64 snap_seq,
+                                             GpuSkinVelRawTargets& out) const noexcept {
+    out = GpuSkinVelRawTargets{};
+    if (snap_seq == 0ULL) {
+        return false;
+    }
+    std::scoped_lock lk(g_skin_vel_frame_ring_mutex);
+    const auto& slot = g_skin_vel_frame_ring[snap_seq & (kGpuSkinningSeqRingSlots - 1u)];
+    if (!slot.valid || slot.seq != snap_seq) {
+        return false;
+    }
+    std::memcpy(out.vel_rt_regs, slot.frame.vel_rt_regs, sizeof(out.vel_rt_regs));
+    std::memcpy(out.depth_rt_regs, slot.frame.depth_rt_regs, sizeof(out.depth_rt_regs));
+    out.scene_width = slot.frame.scene_width;
+    out.scene_height = slot.frame.scene_height;
+    out.valid = (slot.frame.targets_valid != 0u);
+    return true;
+}
+
 void VkGpuSkinningPass::ConsumeEmptyVelFrame(u64 snap_seq) noexcept {
     bool frame_found = false;
     GpuSkinVelFrameSubmit fsub{};

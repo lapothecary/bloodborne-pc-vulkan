@@ -429,6 +429,11 @@ public:
         return snap_seq != 0ULL && active_vel_snap_seq_ == snap_seq && !active_vel_draws_.empty();
     }
 
+    /// Peeks the explicit Pass `0x2e` `velWrap`/`halfDepth` raw GNM registers submitted on CPU 2
+    /// for `snap_seq` without consuming the ring slot (`ExecuteVelMdi` / `ConsumeEmptyVelFrame`
+    /// consumes it). Returns false if no matching frame packet is queued.
+    [[nodiscard]] bool PeekVelTargetsForSeq(u64 snap_seq, GpuSkinVelRawTargets& out) const noexcept;
+
     /// Consumes an empty velocity frame's camera CB (`prev_vel_*` tracking) without touching render targets.
     void ConsumeEmptyVelFrame(u64 snap_seq) noexcept;
 

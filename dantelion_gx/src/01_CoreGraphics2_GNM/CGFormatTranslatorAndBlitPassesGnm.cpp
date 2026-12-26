@@ -366,6 +366,30 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_skin_vel_mdi_dr
     fsub.eye_xyz[1] = camCb[gx_csm::kCamCbEyeYDw];
     fsub.eye_xyz[2] = camCb[gx_csm::kCamCbEyeZDw];
     fsub.flags = static_cast<uint32_t>(flags & 0xFFFFFFFFULL);
+    const float scW = camCb[gx_csm::kCamCbScreenSizeDw + 0u];
+    const float scH = camCb[gx_csm::kCamCbScreenSizeDw + 1u];
+    if (scW >= 64.0f && scH >= 64.0f && scW <= 16384.0f && scH <= 16384.0f) {
+        fsub.scene_width = static_cast<uint32_t>(scW + 0.5f);
+        fsub.scene_height = static_cast<uint32_t>(scH + 0.5f);
+    }
+
+    auto isSanePtr = [](const void* p) noexcept -> bool {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+        return a >= 0x10000ULL && a < 0x0000800000000000ULL && ((a & 7ULL) == 0ULL);
+    };
+    const void* pVelRtv = __atomic_load_n(&gx_csm::g_main_scene_vel_rtv, __ATOMIC_ACQUIRE);
+    const void* pHalfDsv = __atomic_load_n(&gx_csm::g_main_scene_vel_dsv, __ATOMIC_ACQUIRE);
+    if (isSanePtr(pVelRtv) && isSanePtr(pHalfDsv)) {
+        const auto* gnmRt = static_cast<const uint8_t*>(pVelRtv) + 0x10;
+        const auto* gnmDt = static_cast<const uint8_t*>(pHalfDsv) + 0x10;
+        std::memcpy(fsub.vel_rt_regs, gnmRt, 11u * sizeof(uint32_t));
+        std::memcpy(fsub.depth_rt_regs, gnmDt, 13u * sizeof(uint32_t));
+        fsub.targets_valid =
+            (fsub.vel_rt_regs[0] != 0u &&
+             (fsub.depth_rt_regs[2] != 0u || fsub.depth_rt_regs[3] != 0u))
+                ? 1u
+                : 0u;
+    }
 
     if (!gx_direct_vk::SkinVelSubmitFrame(&fsub)) {
         return;
