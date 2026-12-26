@@ -778,6 +778,22 @@ inline constexpr u32 kMaxGpuSkinGbufDrawsPerFrame = 4'096u;
 inline constexpr u32 kMaxGpuSkinGbufEntitiesPerFrame = 1'024u;
 inline constexpr u32 kMaxGpuSkinEnvCubeSlots = 32u;  ///< Slot 0 = permanent 1x1x6 black fallback
 inline constexpr u32 kMaxGpuSkinPaintTexSlots = 64u; ///< Slot 0 = (0,0,0,1) albedo no-op, Slot 1 = (0,0,0,0) spec no-op
+inline constexpr u32 kMaxGpuSkinPaintSlotsPerEntity = 4u; ///< `GXPaintDecalTarget::paint_pairs[0..3]` (`+0x20..+0x38`)
+/// Sealed `resolvedMat + 0xe4` (`0xe58540` / `0xede050` `"[PaintDecal] SlotNo"`, range `0..3`).
+inline constexpr std::size_t kResolvedMatPaintSlotOffset = 0xe4u;
+inline constexpr u32 kGpuSkinPaintNoopPair = (1u << 16u); ///< low16=0 (alb no-op), high16=1 (spec no-op)
+
+[[nodiscard]] constexpr u8 SelectGpuSkinPaintSlot(u32 raw_slot) noexcept {
+    return (raw_slot < kMaxGpuSkinPaintSlotsPerEntity)
+               ? static_cast<u8>(raw_slot)
+               : static_cast<u8>(kMaxGpuSkinPaintSlotsPerEntity);
+}
+
+[[nodiscard]] constexpr u32 ResolveGpuSkinPaintPairForSlot(
+    const u32 slot_pairs[kMaxGpuSkinPaintSlotsPerEntity], u8 slot_idx) noexcept {
+    return (slot_idx < kMaxGpuSkinPaintSlotsPerEntity) ? slot_pairs[slot_idx]
+                                                       : kGpuSkinPaintNoopPair;
+}
 
 /// Result returned by `CollectGpuSkinningGbufGlobal` to `0x224df10` for safe legacy G-Buffer skip.
 struct GpuSkinGbufCollectResult {

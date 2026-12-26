@@ -165,6 +165,18 @@ vec4 sample_bindless_grad(uint tex_slot, uint samp_idx, vec2 uv, vec2 ddx, vec2 
     }
 }
 
+vec4 sample_paint_grad(uint tex_slot, uint samp_idx, vec2 uv, vec2 ddx, vec2 ddy) {
+    if (samp_idx == 0u) {
+        return textureGrad(sampler2D(paint_texs[nonuniformEXT(tex_slot)], g_bindless_samplers[0]), uv, ddx, ddy);
+    } else if (samp_idx == 1u) {
+        return textureGrad(sampler2D(paint_texs[nonuniformEXT(tex_slot)], g_bindless_samplers[1]), uv, ddx, ddy);
+    } else if (samp_idx == 2u) {
+        return textureGrad(sampler2D(paint_texs[nonuniformEXT(tex_slot)], g_bindless_samplers[2]), uv, ddx, ddy);
+    } else {
+        return textureGrad(sampler2D(paint_texs[nonuniformEXT(tex_slot)], g_bindless_samplers[3]), uv, ddx, ddy);
+    }
+}
+
 void main() {
     const GpuSkinGbufDrawDesc dd = draw_descs[in_draw_idx];
     const GpuSkinGbufEntityCb ec = entity_cbs[dd.entity_cb_idx];
@@ -229,10 +241,8 @@ void main() {
     mediump vec4 det_alb = vec4(0.0, 0.0, 0.0, 1.0);
     mediump vec2 det_gs = vec2(0.0);
     if (det_w != 0.0 && (paint_alb_slot != 0u || paint_spec_slot != 1u)) {
-        det_alb = textureGrad(sampler2D(paint_texs[nonuniformEXT(paint_alb_slot)], env_paint_samp),
-                              uv1, ddx_uv1, ddy_uv1);
-        det_gs = textureGrad(sampler2D(paint_texs[nonuniformEXT(paint_spec_slot)], env_paint_samp),
-                             uv1, ddx_uv1, ddy_uv1).xy;
+        det_alb = sample_paint_grad(paint_alb_slot, samp_base, uv1, ddx_uv1, ddy_uv1);
+        det_gs = sample_paint_grad(paint_spec_slot, samp_base, uv1, ddx_uv1, ddy_uv1).xy;
     }
 
     const vec2 uv_norm0 = xform_uv(mat.uv_scale23.xy, uv0);

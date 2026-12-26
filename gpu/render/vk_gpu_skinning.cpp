@@ -1423,27 +1423,53 @@ void ExtractEntityGbufShadingCpu1(const u8* emit_params, const u8* draw_param_sr
         }
     }
 
-    // 4. Dynamic `PaintTex` (blood/mud `PaintAlbedo` & `PaintGlossSpec`, sealed `0x22102f0..0x221055b`).
+    // 4. Dynamic `PaintTex` (4-slot `GXPaintDecalTarget::paint_pairs[0..3]` @ `+0x20..+0x38`,
+    //    indexed per-material by `*(u32*)(resolved_mat + 0xe4)` `"[PaintDecal] SlotNo"`, sealed
+    //    `0x2212350`, `0xe58540`, `0xede050`). Inside EACH `pair` (`pair[0x50] != 0`), `+0x08` is
+    //    `PaintAlbedo` (`RGBA8_SRGB`) and `+0x10` is `PaintGlossSpec` (`RGBA8_UNORM`).
     if (IsSaneGuestPtr(p48_extra_cb) &&
         reinterpret_cast<u64>(p48_extra_cb) != (ge_image_base + kVmaDefaultEmptyPaintExtraCb) &&
         *reinterpret_cast<const u64*>(p48_extra_cb) == (ge_image_base + kVmaVtblPaintDecalExtraCb)) {
         const auto* p48_b = static_cast<const u8*>(p48_extra_cb);
         const u8* p_target = *reinterpret_cast<const u8* const*>(p48_b + 0x08u);
         if (IsSaneGuestPtr(p_target)) {
-            const u8* pair_alb = *reinterpret_cast<const u8* const*>(p_target + 0x20u);
-            const u8* pair_spec = *reinterpret_cast<const u8* const*>(p_target + 0x28u);
-            if (IsSaneGuestPtr(pair_alb) && pair_alb[0x50u] != 0u) {
-                void* tex_alb = *reinterpret_cast<void* const*>(pair_alb + 0x08u);
-                if (ExtractTextureTSharpFromGuestTexObj(tex_alb, expected_srv_vtbl,
-                                                        out.paint_alb_tsharp)) {
-                    out.has_paint_alb = 1u;
+            std::array<const u8*, kMaxGpuSkinPaintSlotsPerEntity> seen_pairs{};
+            for (u32 s = 0u; s < kMaxGpuSkinPaintSlotsPerEntity; ++s) {
+                const u8* pair =
+                    *reinterpret_cast<const u8* const*>(p_target + 0x20u + static_cast<std::size_t>(s) * 8u);
+                seen_pairs[s] = pair;
+                if (!IsSaneGuestPtr(pair)) {
+                    continue;
                 }
-            }
-            if (IsSaneGuestPtr(pair_spec) && pair_spec[0x50u] != 0u) {
-                void* tex_spec = *reinterpret_cast<void* const*>(pair_spec + 0x10u);
+                // Fast-path dedup for NPCs with `use_shared_rt = 1` (`0x2210486`) where all 4
+                // slots point to the exact same `GXPaintTexturePair*`.
+                bool copied = false;
+                for (u32 prev = 0u; prev < s; ++prev) {
+                    if (seen_pairs[prev] == pair) {
+                        out.has_paint_alb[s] = out.has_paint_alb[prev];
+                        out.has_paint_spec[s] = out.has_paint_spec[prev];
+                        if (out.has_paint_alb[s] != 0u) {
+                            std::memcpy(out.paint_alb_tsharp[s], out.paint_alb_tsharp[prev], 32u);
+                        }
+                        if (out.has_paint_spec[s] != 0u) {
+                            std::memcpy(out.paint_spec_tsharp[s], out.paint_spec_tsharp[prev], 32u);
+                        }
+                        copied = true;
+                        break;
+                    }
+                }
+                if (copied || pair[0x50u] == 0u) {
+                    continue;
+                }
+                void* tex_alb = *reinterpret_cast<void* const*>(pair + 0x08u);
+                if (ExtractTextureTSharpFromGuestTexObj(tex_alb, expected_srv_vtbl,
+                                                        out.paint_alb_tsharp[s])) {
+                    out.has_paint_alb[s] = 1u;
+                }
+                void* tex_spec = *reinterpret_cast<void* const*>(pair + 0x10u);
                 if (ExtractTextureTSharpFromGuestTexObj(tex_spec, expected_srv_vtbl,
-                                                        out.paint_spec_tsharp)) {
-                    out.has_paint_spec = 1u;
+                                                        out.paint_spec_tsharp[s])) {
+                    out.has_paint_spec[s] = 1u;
                 }
             }
         }
@@ -2754,6 +2780,9 @@ GpuSkinGbufCollectResult CollectGpuSkinningGbufGlobal(
         // Step 3.2B-2: Admit to Active Skinned G-Buffer MDI ONLY after Bindless material textures
         // have warmed up (100% resolved on CPU 3, preventing any frame-1 placeholder pop!).
         if (active_gbuf_entity_ok && m < 128 && IsGbufMatReadyGlobal(cand.mat_key_hash)) {
+            const u32 raw_pslot =
+                *reinterpret_cast<const u32*>(mat + kResolvedMatPaintSlotOffset);
+            const u8 paint_slot_idx = SelectGpuSkinPaintSlot(raw_pslot);
             for (u32 si = 0u; si < ib_matched; ++si) {
                 const SubIbRec& sr = sub_ibs[si];
                 GpuSkinGbufCpuDraw dr{};
@@ -2770,6 +2799,7 @@ GpuSkinGbufCollectResult CollectGpuSkinningGbufGlobal(
                 dr.stencil_ref = stencil_ref;
                 dr.cull_none = sr.cull_none;
                 dr.is_u32 = sr.is_u32;
+                dr.paint_slot_idx = paint_slot_idx;
                 loc_draws.push_back(dr);
             }
             ++covered_gbuf_sub_cnt;
@@ -4008,6 +4038,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                 rd.bucket = gd.bucket;
                 rd.cull_none = gd.cull_none;
                 rd.stencil_ref = gd.stencil_ref;
+                rd.paint_slot_idx = gd.paint_slot_idx;
 
                 GpuSkinGbufDrawDesc& dd = rd.gpu_desc;
                 dd.src_vb0_bda = vb0_bda;
@@ -5559,7 +5590,8 @@ bool VkGpuSkinningPass::ExecuteGbufMdi(u64 snap_seq, const GbufMdiRenderTargets&
         return static_cast<u16>(slot);
     };
 
-    auto intern_paint = [&](const u32 raw[8], u8 has_flag, u16 fallback_slot) -> u16 {
+    auto intern_paint = [&](const u32 raw[8], u8 has_flag, u16 fallback_slot,
+                            bool is_spec) -> u16 {
         if (has_flag == 0u) {
             return fallback_slot;
         }
@@ -5579,7 +5611,11 @@ bool VkGpuSkinningPass::ExecuteGbufMdi(u64 snap_seq, const GbufMdiRenderTargets&
             ++stats_.gbuf_paint_fb;
             return fallback_slot;
         }
-        ++stats_.gbuf_paint_ok;
+        if (is_spec) {
+            ++stats_.gbuf_paint_spec_ok;
+        } else {
+            ++stats_.gbuf_paint_alb_ok;
+        }
         const u32 slot = paint_count++;
         paint_keys[slot] = k;
         paint_infos[slot].imageView = iv;
@@ -5592,16 +5628,21 @@ bool VkGpuSkinningPass::ExecuteGbufMdi(u64 snap_seq, const GbufMdiRenderTargets&
         std::min<u32>(static_cast<u32>(active_gbuf_draws_.size()), kMaxGpuSkinGbufDrawsPerFrame);
 
     std::vector<u32> ent_env_pairs(ent_count, 0u);
-    std::vector<u32> ent_paint_pairs(ent_count, (1u << 16u));
+    std::vector<u32> ent_paint_pairs(
+        static_cast<std::size_t>(ent_count) * kMaxGpuSkinPaintSlotsPerEntity,
+        kGpuSkinPaintNoopPair);
     std::vector<GpuSkinGbufEntityCb> gpu_ents(ent_count);
     for (u32 e = 0u; e < ent_count; ++e) {
         const GpuSkinGbufCpuEntity& ce = active_gbuf_entities_[e];
         const u16 e0 = intern_env(ce.env0_tsharp, ce.has_env0);
         const u16 e1 = intern_env(ce.env1_tsharp, ce.has_env1);
-        const u16 pa = intern_paint(ce.paint_alb_tsharp, ce.has_paint_alb, 0u);
-        const u16 ps = intern_paint(ce.paint_spec_tsharp, ce.has_paint_spec, 1u);
         ent_env_pairs[e] = static_cast<u32>(e0) | (static_cast<u32>(e1) << 16u);
-        ent_paint_pairs[e] = static_cast<u32>(pa) | (static_cast<u32>(ps) << 16u);
+        for (u32 s = 0u; s < kMaxGpuSkinPaintSlotsPerEntity; ++s) {
+            const u16 pa = intern_paint(ce.paint_alb_tsharp[s], ce.has_paint_alb[s], 0u, false);
+            const u16 ps = intern_paint(ce.paint_spec_tsharp[s], ce.has_paint_spec[s], 1u, true);
+            ent_paint_pairs[static_cast<std::size_t>(e) * kMaxGpuSkinPaintSlotsPerEntity + s] =
+                static_cast<u32>(pa) | (static_cast<u32>(ps) << 16u);
+        }
 
         GpuSkinGbufEntityCb& ge = gpu_ents[e];
         std::memcpy(ge.sh_r, ce.sh_r, 16u);
@@ -5645,7 +5686,10 @@ bool VkGpuSkinningPass::ExecuteGbufMdi(u64 snap_seq, const GbufMdiRenderTargets&
         GpuSkinGbufDrawDesc dd = active_gbuf_draws_[di].gpu_desc;
         if (dd.entity_cb_idx < ent_count) {
             dd.env_cube_pair = ent_env_pairs[dd.entity_cb_idx];
-            dd.paint_tex_pair = ent_paint_pairs[dd.entity_cb_idx];
+            dd.paint_tex_pair = ResolveGpuSkinPaintPairForSlot(
+                &ent_paint_pairs[static_cast<std::size_t>(dd.entity_cb_idx) *
+                                 kMaxGpuSkinPaintSlotsPerEntity],
+                active_gbuf_draws_[di].paint_slot_idx);
         }
         dst_descs[di] = dd;
         frame_indices += dd.index_count;
@@ -5990,7 +6034,7 @@ void VkGpuSkinningPass::LogGbufAuditStats(const char* tag) const {
         "cache=%zu hit=%llu miss=%llu ret=%llu) | "
         "tgt(%ux%u proxy=%u mrt=0x%02x c=%u d=%u s=%u rt7_mv=%u[%llu/%llu] "
         "st=0x%02x/0x%02x en=%u bad=%llu) | "
-        "env(ok=%llu fb=%llu) paint(ok=%llu fb=%llu) | "
+        "env(ok=%llu fb=%llu) paint(alb=%llu spec=%llu fb=%llu) | "
         "obs(cm=%llu blood_nz=%llu tex_ovr=%llu param_ovr=%llu mod_lst=%llu)\n"
         "[VkGpuSkinning][gbuf_rej][%s] layer=%llu cloth=%llu chrmake=%llu noskin=%llu "
         "vfmt_uv=%llu mat=%llu spx=%llu stencil=%llu mod=%llu ib=%llu bud=%llu bind_pend=%llu\n",
@@ -6024,7 +6068,8 @@ void VkGpuSkinningPass::LogGbufAuditStats(const char* tag) const {
         static_cast<unsigned long long>(stats_.gbuf_tgt_stencil_bad),
         static_cast<unsigned long long>(stats_.gbuf_env_ok),
         static_cast<unsigned long long>(stats_.gbuf_env_fb),
-        static_cast<unsigned long long>(stats_.gbuf_paint_ok),
+        static_cast<unsigned long long>(stats_.gbuf_paint_alb_ok),
+        static_cast<unsigned long long>(stats_.gbuf_paint_spec_ok),
         static_cast<unsigned long long>(stats_.gbuf_paint_fb),
         static_cast<unsigned long long>(ga.obs_cm_spx),
         static_cast<unsigned long long>(ga.obs_blood_nonzero),

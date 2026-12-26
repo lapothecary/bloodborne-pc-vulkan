@@ -108,12 +108,12 @@ struct GpuSkinGbufCpuEntity {
     u32 fallback_mat_id_u8{0u}; ///< Static `EnvProbeMap` fallback `probe+0x08`
     u32 env0_tsharp[8]{};
     u32 env1_tsharp[8]{};
-    u32 paint_alb_tsharp[8]{};
-    u32 paint_spec_tsharp[8]{};
+    u32 paint_alb_tsharp[kMaxGpuSkinPaintSlotsPerEntity][8]{};
+    u32 paint_spec_tsharp[kMaxGpuSkinPaintSlotsPerEntity][8]{};
     u8 has_env0{0u};
     u8 has_env1{0u};
-    u8 has_paint_alb{0u};
-    u8 has_paint_spec{0u};
+    u8 has_paint_alb[kMaxGpuSkinPaintSlotsPerEntity]{};
+    u8 has_paint_spec[kMaxGpuSkinPaintSlotsPerEntity]{};
 };
 
 /// Step 3.2B-2: CPU-1 captured per-FaceSet Skinned G-Buffer MDI draw referencing `snap.gbuf_entities`
@@ -133,6 +133,7 @@ struct GpuSkinGbufCpuDraw {
     u8 stencil_ref{0x09u};
     u8 cull_none{0u};
     u8 is_u32{0u};
+    u8 paint_slot_idx{0u}; ///< `SelectGpuSkinPaintSlot(*(u32*)(resolved_mat + 0xe4))`
 };
 
 /// Complete CPU-1 per-frame skinned submesh snapshot passed via `GpuSkinningSeqRing<16>`.
@@ -477,6 +478,7 @@ private:
         u8 bucket{0u};
         u8 cull_none{0u};
         u8 stencil_ref{0x09u};
+        u8 paint_slot_idx{0u};
         GpuSkinGbufDrawDesc gpu_desc{};
     };
 
@@ -542,7 +544,8 @@ private:
         u64 gbuf_total_indices{0u};
         u64 gbuf_env_ok{0u};
         u64 gbuf_env_fb{0u};
-        u64 gbuf_paint_ok{0u};
+        u64 gbuf_paint_alb_ok{0u};
+        u64 gbuf_paint_spec_ok{0u};
         u64 gbuf_paint_fb{0u};
         u32 last_gpu_tasks{0u};
         u32 last_gpu_verts{0u};

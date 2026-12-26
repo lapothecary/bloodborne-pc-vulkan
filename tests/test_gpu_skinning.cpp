@@ -1548,9 +1548,47 @@ static void TestStep32B2ActiveSkinGbufMdi() {
         assert(!IsValidGcnCompSwizzle(255u));
     }
 
+    // 6. 4-slot `GXPaintDecalTarget::paint_pairs[0..3]` slot selector (`resolvedMat + 0xe4`):
+    //    - Hunter `use_shared_rt = 0`: slot 0 holds both `alb` & `spec`, slots 1..3 are no-op.
+    //    - Multi-slot models (`0..3`): each slot selects its own `(alb, spec)` pair.
+    //    - OOB (`>= 4`): safely returns `kGpuSkinPaintNoopPair` (`(1u << 16u)`).
+    {
+        const u32 hunter_pairs[kMaxGpuSkinPaintSlotsPerEntity] = {
+            (3u << 16u) | 2u,
+            kGpuSkinPaintNoopPair,
+            kGpuSkinPaintNoopPair,
+            kGpuSkinPaintNoopPair,
+        };
+        assert(SelectGpuSkinPaintSlot(0u) == 0u);
+        assert(SelectGpuSkinPaintSlot(1u) == 1u);
+        assert(SelectGpuSkinPaintSlot(3u) == 3u);
+        assert(SelectGpuSkinPaintSlot(4u) == kMaxGpuSkinPaintSlotsPerEntity);
+        assert(SelectGpuSkinPaintSlot(0xFFFFFFFFu) == kMaxGpuSkinPaintSlotsPerEntity);
+        assert(ResolveGpuSkinPaintPairForSlot(hunter_pairs, SelectGpuSkinPaintSlot(0u)) ==
+               ((3u << 16u) | 2u));
+        assert(ResolveGpuSkinPaintPairForSlot(hunter_pairs, SelectGpuSkinPaintSlot(1u)) ==
+               kGpuSkinPaintNoopPair);
+        assert(ResolveGpuSkinPaintPairForSlot(hunter_pairs, SelectGpuSkinPaintSlot(4u)) ==
+               kGpuSkinPaintNoopPair);
+
+        const u32 multi_pairs[kMaxGpuSkinPaintSlotsPerEntity] = {
+            (3u << 16u) | 2u,
+            (5u << 16u) | 4u,
+            (7u << 16u) | 6u,
+            (9u << 16u) | 8u,
+        };
+        for (u32 s = 0u; s < kMaxGpuSkinPaintSlotsPerEntity; ++s) {
+            const u32 expected = ((3u + s * 2u) << 16u) | (2u + s * 2u);
+            assert(ResolveGpuSkinPaintPairForSlot(multi_pairs, SelectGpuSkinPaintSlot(s)) ==
+                   expected);
+        }
+        assert(ResolveGpuSkinPaintPairForSlot(multi_pairs, SelectGpuSkinPaintSlot(99u)) ==
+               kGpuSkinPaintNoopPair);
+    }
+
     std::printf(
         "[test_gpu_skinning] 6. Step 3.2B-2 Active Skinned G-Buffer MDI PASS "
-        "(ABI packing, PaintTex no-op/blood blend, PSO/stencil/IB sort, live Force-Legacy gate, "
+        "(ABI packing, PaintTex 4-slot + no-op/blood blend, PSO/stencil/IB sort, live Force-Legacy, "
         "GCN CompSwizzle 0..7)\n");
 }
 
