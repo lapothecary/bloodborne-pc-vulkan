@@ -2071,14 +2071,18 @@ void CollectGpuSkinningGbufAuditGlobal(const void* entity_id, const u8* model_re
             continue;
         }
 
-        // 5. Verify exact G-Buffer Main Scene stencil_ref (`0x09` default; special bits stay legacy).
+        // 5. Compute exact Main Scene G-Buffer stencil_ref (`0x08..0x0f`, verified 1:1 from
+        //    `eboot.bin` `0x225278d` [SetupEnv sets `draw_ctx[0x178] |= 4` unconditionally on
+        //    `shader_pass == 5`] and `0x0e578f0` [`Material_BindShadersAndStates`]).
+        //    Step 3.2B-2 handles all `0x08..0x0f` via `VK_DYNAMIC_STATE_STENCIL_REFERENCE` with
+        //    zero extra pipelines, so we admit all valid G-Buffer refs and histogram them in `st_hist`.
         const bool no_shadow_recv =
             IsSaneGuestPtr(flver_mat) && (flver_mat[kFlverMatNoShadowRecvOffset] != 0u);
         const bool mat25 = (mat[kResolvedMatStencilBit2Offset] != 0u);
         const bool mat29 = (mat[kResolvedMatStencilBit4Offset] != 0u);
         const u8 stencil_ref =
             ComputeBloodborneGbufStencilRef(/*recv_shadow_flag=*/true, no_shadow_recv, mat25, mat29);
-        if (stencil_ref != 0x09u) {
+        if (!IsValidBloodborneGbufStencilRef(stencil_ref)) {
             ++loc.rej_special_stencil;
             continue;
         }
@@ -2187,6 +2191,7 @@ void CollectGpuSkinningGbufAuditGlobal(const void* entity_id, const u8* model_re
         } else {
             ++loc.eligible_cutout;
         }
+        ++loc.st_hist[static_cast<std::size_t>(stencil_ref - 0x08u)];
         loc_cands.push_back(cand);
     }
 
@@ -2210,6 +2215,9 @@ void CollectGpuSkinningGbufAuditGlobal(const void* entity_id, const u8* model_re
     dst.obs_tex_ovr += loc.obs_tex_ovr;
     dst.obs_param_ovr += loc.obs_param_ovr;
     dst.obs_mod_listener += loc.obs_mod_listener;
+    for (std::size_t si = 0u; si < dst.st_hist.size(); ++si) {
+        dst.st_hist[si] += loc.st_hist[si];
+    }
     if (!loc_cands.empty()) {
         g_cpu1_stage.snap.gbuf_candidates.insert(g_cpu1_stage.snap.gbuf_candidates.end(),
                                                  loc_cands.begin(), loc_cands.end());
@@ -2923,6 +2931,9 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
         ga.obs_tex_ovr += sa.obs_tex_ovr;
         ga.obs_param_ovr += sa.obs_param_ovr;
         ga.obs_mod_listener += sa.obs_mod_listener;
+        for (std::size_t si = 0u; si < ga.st_hist.size(); ++si) {
+            ga.st_hist[si] += sa.st_hist[si];
+        }
     }
 
     ++skin_frame_idx_;
@@ -3129,10 +3140,12 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                 continue;
             }
             u32 mat_id = kBindlessDefaultMaterialSlot;
+            u64 mat_first_seen = skin_frame_idx_;
             auto mit = gbuf_mat_cache_.find(cand.mat_key_hash);
             if (mit != gbuf_mat_cache_.end()) {
                 mit->second.last_used_frame = skin_frame_idx_;
                 mat_id = mit->second.bindless_mat_id;
+                mat_first_seen = mit->second.first_seen_frame;
                 ++stats_.gbuf_mat_cache_hits;
             } else {
                 GpuMaterialEntry base = MakeDefaultGpuMaterialEntry();
@@ -3164,8 +3177,9 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                 mat_id = bindless_->AcquireMaterial(base, cand.tex_guest_addrs, cand.tex_srgb_mask,
                                                     cand.tex_present_mask);
                 if (mat_id != kBindlessDefaultMaterialSlot) {
-                    gbuf_mat_cache_.emplace(cand.mat_key_hash,
-                                            CachedGbufMaterial{mat_id, skin_frame_idx_});
+                    gbuf_mat_cache_.emplace(
+                        cand.mat_key_hash,
+                        CachedGbufMaterial{mat_id, skin_frame_idx_, skin_frame_idx_});
                 }
                 ++stats_.gbuf_mat_cache_misses;
             }
@@ -3192,8 +3206,25 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                 ++stats_.gbuf_audit.rej_bindless_pend;
             }
 
-            if (gbuf_mat_logged_count_ < 3u &&
-                gbuf_mat_logged_keys_.emplace(cand.mat_key_hash).second) {
+            // One-shot post-warmup dump of up to 5 unique skinned materials (waits for Bindless
+            // texture materialization or 10 frames fallback, and reserves priority slots so
+            // `st=0x0c/0x0d`, `blood_nz`, or `tex_ovr` materials are always surfaced if seen).
+            const bool warmed_up = (present_cnt > 0u && resolved_cnt == present_cnt) ||
+                                   (skin_frame_idx_ >= mat_first_seen + 10ULL);
+            const bool is_special_blood = ((cand.obs_flags & 2u) != 0u) && !gbuf_mat_logged_blood_;
+            const bool is_special_ovr = ((cand.obs_flags & 4u) != 0u) && !gbuf_mat_logged_tex_ovr_;
+            const bool is_special_st0c =
+                ((cand.stencil_ref & 0x04u) != 0u) && !gbuf_mat_logged_st0c_;
+            const bool want_log_mat =
+                warmed_up &&
+                (gbuf_mat_logged_count_ < 3u ||
+                 (gbuf_mat_logged_count_ < 5u &&
+                  (is_special_blood || is_special_ovr || is_special_st0c)) ||
+                 (gbuf_mat_logged_count_ < 5u && skin_frame_idx_ >= 60ULL));
+            if (want_log_mat && gbuf_mat_logged_keys_.emplace(cand.mat_key_hash).second) {
+                if ((cand.obs_flags & 2u) != 0u) gbuf_mat_logged_blood_ = true;
+                if ((cand.obs_flags & 4u) != 0u) gbuf_mat_logged_tex_ovr_ = true;
+                if ((cand.stencil_ref & 0x04u) != 0u) gbuf_mat_logged_st0c_ = true;
                 const u32 idx = ++gbuf_mat_logged_count_;
                 const GpuSkinGbufVfmt vf = UnpackGpuSkinGbufVfmtMeta(cand.vfmt_meta);
                 const char* bname =
@@ -4254,6 +4285,7 @@ void VkGpuSkinningPass::LogGbufAuditStats(const char* tag) const {
         stderr,
         "[VkGpuSkinning][gbuf_audit][%s] elig=%llu/%llu (%.1f%% | %.1f/f %.1fkIdx/f | "
         "OpaqueIbl=%llu CutoutIbl=%llu) prev_valid=%.1f%% | "
+        "st_hist(8=%llu 9=%llu a=%llu b=%llu c=%llu d=%llu e=%llu f=%llu) | "
         "bindless(avail=%u mat_ready=%llu/%llu tex=%llu/%llu[%.1f%% pend=%llu] "
         "cache=%zu hit=%llu miss=%llu ret=%llu) | "
         "tgt(%ux%u proxy=%u mrt=0x%02x c=%u d=%u s=%u rt7_mv=%u[%llu/%llu] "
@@ -4265,6 +4297,14 @@ void VkGpuSkinningPass::LogGbufAuditStats(const char* tag) const {
         static_cast<unsigned long long>(ga.gbuf_submeshes_total), elig_pct, elig_per_f, kidx_per_f,
         static_cast<unsigned long long>(ga.eligible_opaque),
         static_cast<unsigned long long>(ga.eligible_cutout), prev_pct,
+        static_cast<unsigned long long>(ga.st_hist[0]),
+        static_cast<unsigned long long>(ga.st_hist[1]),
+        static_cast<unsigned long long>(ga.st_hist[2]),
+        static_cast<unsigned long long>(ga.st_hist[3]),
+        static_cast<unsigned long long>(ga.st_hist[4]),
+        static_cast<unsigned long long>(ga.st_hist[5]),
+        static_cast<unsigned long long>(ga.st_hist[6]),
+        static_cast<unsigned long long>(ga.st_hist[7]),
         (bindless_ && bindless_->IsAvailable()) ? 1u : 0u,
         static_cast<unsigned long long>(stats_.gbuf_mat_ready),
         static_cast<unsigned long long>(stats_.gbuf_mat_checked),

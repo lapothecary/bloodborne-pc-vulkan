@@ -432,11 +432,15 @@ private:
 
     struct CachedGbufMaterial {
         u32 bindless_mat_id{0u};
+        u64 first_seen_frame{0u};
         u64 last_used_frame{0u};
     };
     std::unordered_map<u64, CachedGbufMaterial> gbuf_mat_cache_;
     std::unordered_set<u64> gbuf_mat_logged_keys_;
     u32 gbuf_mat_logged_count_{0u};
+    bool gbuf_mat_logged_blood_{false};
+    bool gbuf_mat_logged_tex_ovr_{false};
+    bool gbuf_mat_logged_st0c_{false};
     GpuSkinGbufTargetAudit gbuf_target_audit_{};
 
     bool gpu_ready_{false};

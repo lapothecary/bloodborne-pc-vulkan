@@ -1381,12 +1381,34 @@ static void TestStep32B1GbufContractsAndAudit() {
         }
     }
 
-    // 5. Sealed Main Scene G-Buffer `stencil_ref` (`game_engine_adhoc_gx.cpp:4862-4872`).
+    // 5. Sealed Main Scene G-Buffer `stencil_ref` (`game_engine_adhoc_gx.cpp:4862-4872`,
+    //    `boot.bin` `0x225278d` + `0x0e578f0`) — all `0x08..0x0f` admitted via dynamic stencil ref.
     assert(ComputeBloodborneGbufStencilRef(true, false, false, false) == 0x09u);
     assert(ComputeBloodborneGbufStencilRef(true, true, false, false) == 0x08u);
     assert(ComputeBloodborneGbufStencilRef(true, false, true, false) == 0x0bu);
+    assert(ComputeBloodborneGbufStencilRef(true, true, true, false) == 0x0au);
+    assert(ComputeBloodborneGbufStencilRef(true, true, false, true) == 0x0cu);
     assert(ComputeBloodborneGbufStencilRef(true, false, true, true) == 0x0du);
     assert(ComputeBloodborneGbufStencilRef(false, false, false, false) == 0x08u);
+
+    for (u32 r = 0u; r < 256u; ++r) {
+        const bool expected = (r >= 0x08u && r <= 0x0fu);
+        assert(IsValidBloodborneGbufStencilRef(static_cast<u8>(r)) == expected);
+    }
+    {
+        GpuSkinGbufAuditStats st_check{};
+        const std::array<u8, 6> samples{0x08u, 0x09u, 0x0au, 0x0bu, 0x0cu, 0x0du};
+        for (u8 r : samples) {
+            assert(IsValidBloodborneGbufStencilRef(r));
+            ++st_check.eligible_opaque;
+            ++st_check.st_hist[static_cast<std::size_t>(r - 0x08u)];
+        }
+        u64 hist_sum = 0u;
+        for (u64 c : st_check.st_hist) hist_sum += c;
+        assert(hist_sum == st_check.eligible_opaque + st_check.eligible_cutout);
+        assert(st_check.st_hist[0] == 1u && st_check.st_hist[1] == 1u &&
+               st_check.st_hist[4] == 1u && st_check.st_hist[5] == 1u);
+    }
 
     // 6. Deterministic per-vertex Character Motion Vectors (`RT7` `0xBF` `RG32UI` contract).
     {

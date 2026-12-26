@@ -637,6 +637,12 @@ enum class GpuSkinGbufBucket : u8 {
     return ref;
 }
 
+/// Valid Main Scene G-Buffer (`pass_kind == 0xf`) stencil reference (`0x08..0x0f`).
+/// Step 3.2B-2 uses `VK_DYNAMIC_STATE_STENCIL_REFERENCE` to emit all values with 0 extra pipelines.
+[[nodiscard]] constexpr bool IsValidBloodborneGbufStencilRef(u8 ref) noexcept {
+    return (ref & 0xF8u) == 0x08u;
+}
+
 [[nodiscard]] inline bool GpuSkinU16ContainsAscii(const char16_t* s, std::size_t slen,
                                                   const char* needle) noexcept {
     if (!s || !needle) {
@@ -777,6 +783,7 @@ struct GpuSkinGbufAuditStats {
     u64 obs_tex_ovr{0u};
     u64 obs_param_ovr{0u};
     u64 obs_mod_listener{0u};
+    std::array<u64, 8> st_hist{}; ///< Histogram of eligible G-Buffer stencil refs `0x08..0x0f`
 };
 
 /// Live G-Buffer target state observed on CPU 3 (`6-MRT 0x3F` vs `7-MRT 0xBF` ObjectMotion).
