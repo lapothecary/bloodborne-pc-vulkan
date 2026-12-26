@@ -540,6 +540,10 @@ private:
         u64 gbuf_tgt_motion_frames{0u};
         u64 gbuf_tgt_stencil_bad{0u};
         u64 gbuf_total_indices{0u};
+        u64 gbuf_env_ok{0u};
+        u64 gbuf_env_fb{0u};
+        u64 gbuf_paint_ok{0u};
+        u64 gbuf_paint_fb{0u};
         u32 last_gpu_tasks{0u};
         u32 last_gpu_verts{0u};
         u32 last_gpu_oob_clamps{0u};

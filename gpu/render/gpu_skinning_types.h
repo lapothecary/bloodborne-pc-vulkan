@@ -794,6 +794,12 @@ struct GpuSkinGbufCollectResult {
            !gbuf_force_legacy;
 }
 
+/// Valid PS4 GCN `DST_SEL` component swizzle (`gpu/gcn/formats.h:97-104`, 1:1 `vk_bindless_registry.cpp`):
+/// `0=Zero, 1=One, 4=Red, 5=Green, 6=Blue, 7=Alpha` (`2` and `3` are reserved/invalid).
+[[nodiscard]] constexpr bool IsValidGcnCompSwizzle(u32 sel) noexcept {
+    return sel <= 7u && sel != 2u && sel != 3u;
+}
+
 /// Pure sort-key comparator for Skinned G-Buffer MDI draws: orders strictly by
 /// `(bucket, cull_none, stencil_ref, ib_handle_raw, ib_offset, is_u32)` to minimize PSO binds,
 /// `vkCmdSetStencilReference`, and IB rebinds inside a single pass.

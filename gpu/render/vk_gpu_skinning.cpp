@@ -5486,14 +5486,18 @@ bool VkGpuSkinningPass::ExecuteGbufMdi(u64 snap_seq, const GbufMdiRenderTargets&
     bool any_tex_transit = false;
 
     auto resolve_raw_tsharp = [&](const u32 raw[8], bool is_cube) -> vk::ImageView {
+        static_assert(static_cast<u32>(Gcn::CompSwizzle::Alpha) == 7u);
         Gcn::Image tsharp{};
         std::memcpy(&tsharp, raw, 32u);
-        if (tsharp.Address() == 0u || tsharp.GetType() == Gcn::ImageType::Invalid) {
+        reinterpret_cast<u32*>(&tsharp)[7] = 0u;
+        if (!tsharp.Valid() || tsharp.Address() == 0u ||
+            tsharp.GetType() == Gcn::ImageType::Invalid || tsharp.IsMsaa()) {
             return VK_NULL_HANDLE;
         }
-        auto valid_swz = [](auto s) noexcept { return static_cast<u32>(s) <= 5u; };
-        if (!valid_swz(tsharp.dst_sel_x) || !valid_swz(tsharp.dst_sel_y) ||
-            !valid_swz(tsharp.dst_sel_z) || !valid_swz(tsharp.dst_sel_w)) {
+        if (!IsValidGcnCompSwizzle(static_cast<u32>(tsharp.dst_sel_x)) ||
+            !IsValidGcnCompSwizzle(static_cast<u32>(tsharp.dst_sel_y)) ||
+            !IsValidGcnCompSwizzle(static_cast<u32>(tsharp.dst_sel_z)) ||
+            !IsValidGcnCompSwizzle(static_cast<u32>(tsharp.dst_sel_w))) {
             return VK_NULL_HANDLE;
         }
         if (GcnToVk::TrySurfaceFormat(tsharp.GetDataFmt(), tsharp.GetNumberFmt()) ==
@@ -5540,12 +5544,15 @@ bool VkGpuSkinningPass::ExecuteGbufMdi(u64 snap_seq, const GbufMdiRenderTargets&
             }
         }
         if (env_count >= kMaxGpuSkinEnvCubeSlots) {
+            ++stats_.gbuf_env_fb;
             return 0u;
         }
         const vk::ImageView iv = resolve_raw_tsharp(raw, /*is_cube=*/true);
         if (!iv) {
+            ++stats_.gbuf_env_fb;
             return 0u;
         }
+        ++stats_.gbuf_env_ok;
         const u32 slot = env_count++;
         env_keys[slot] = k;
         env_infos[slot].imageView = iv;
@@ -5564,12 +5571,15 @@ bool VkGpuSkinningPass::ExecuteGbufMdi(u64 snap_seq, const GbufMdiRenderTargets&
             }
         }
         if (paint_count >= kMaxGpuSkinPaintTexSlots) {
+            ++stats_.gbuf_paint_fb;
             return fallback_slot;
         }
         const vk::ImageView iv = resolve_raw_tsharp(raw, /*is_cube=*/false);
         if (!iv) {
+            ++stats_.gbuf_paint_fb;
             return fallback_slot;
         }
+        ++stats_.gbuf_paint_ok;
         const u32 slot = paint_count++;
         paint_keys[slot] = k;
         paint_infos[slot].imageView = iv;
@@ -5980,6 +5990,7 @@ void VkGpuSkinningPass::LogGbufAuditStats(const char* tag) const {
         "cache=%zu hit=%llu miss=%llu ret=%llu) | "
         "tgt(%ux%u proxy=%u mrt=0x%02x c=%u d=%u s=%u rt7_mv=%u[%llu/%llu] "
         "st=0x%02x/0x%02x en=%u bad=%llu) | "
+        "env(ok=%llu fb=%llu) paint(ok=%llu fb=%llu) | "
         "obs(cm=%llu blood_nz=%llu tex_ovr=%llu param_ovr=%llu mod_lst=%llu)\n"
         "[VkGpuSkinning][gbuf_rej][%s] layer=%llu cloth=%llu chrmake=%llu noskin=%llu "
         "vfmt_uv=%llu mat=%llu spx=%llu stencil=%llu mod=%llu ib=%llu bud=%llu bind_pend=%llu\n",
@@ -6011,6 +6022,10 @@ void VkGpuSkinningPass::LogGbufAuditStats(const char* tag) const {
         static_cast<u32>(t.live_stencil_ref), static_cast<u32>(t.live_stencil_wmask),
         t.live_stencil_enable ? 1u : 0u,
         static_cast<unsigned long long>(stats_.gbuf_tgt_stencil_bad),
+        static_cast<unsigned long long>(stats_.gbuf_env_ok),
+        static_cast<unsigned long long>(stats_.gbuf_env_fb),
+        static_cast<unsigned long long>(stats_.gbuf_paint_ok),
+        static_cast<unsigned long long>(stats_.gbuf_paint_fb),
         static_cast<unsigned long long>(ga.obs_cm_spx),
         static_cast<unsigned long long>(ga.obs_blood_nonzero),
         static_cast<unsigned long long>(ga.obs_tex_ovr),

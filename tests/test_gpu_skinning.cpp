@@ -1538,9 +1538,20 @@ static void TestStep32B2ActiveSkinGbufMdi() {
                                               false));
     }
 
+    // 5. PS4 GCN CompSwizzle DST_SEL validation (`0=Zero, 1=One, 4=Red, 5=Green, 6=Blue, 7=Alpha`).
+    {
+        constexpr std::array<bool, 8> kExpected{true, true, false, false, true, true, true, true};
+        for (u32 s = 0u; s < 8u; ++s) {
+            assert(IsValidGcnCompSwizzle(s) == kExpected[s]);
+        }
+        assert(!IsValidGcnCompSwizzle(8u));
+        assert(!IsValidGcnCompSwizzle(255u));
+    }
+
     std::printf(
         "[test_gpu_skinning] 6. Step 3.2B-2 Active Skinned G-Buffer MDI PASS "
-        "(ABI packing, PaintTex no-op/blood blend, PSO/stencil/IB sort, live Force-Legacy gate)\n");
+        "(ABI packing, PaintTex no-op/blood blend, PSO/stencil/IB sort, live Force-Legacy gate, "
+        "GCN CompSwizzle 0..7)\n");
 }
 
 int main() {
