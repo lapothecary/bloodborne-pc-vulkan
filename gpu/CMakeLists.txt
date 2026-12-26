@@ -212,6 +212,7 @@ add_own_shader(render/shaders/clustered_lights_shade.vert clustered_lights_shade
 add_own_shader(render/shaders/clustered_lights_shade.frag clustered_lights_shade_frag)
 add_own_shader(render/shaders/gpu_skinning.comp gpu_skinning_comp)
 add_own_shader(render/shaders/gbuf_hiz_build.comp gbuf_hiz_build_comp)
+add_own_shader(render/shaders/point_light_hiz_cull.comp point_light_hiz_cull_comp)
 add_own_shader(render/shaders/gbuf_mdi.vert gbuf_mdi_vert)
 add_own_shader(render/shaders/gbuf_mdi_1l.frag gbuf_mdi_1l_frag)
 add_own_shader(render/shaders/gbuf_mdi_2l_alb.frag gbuf_mdi_2l_alb_frag)

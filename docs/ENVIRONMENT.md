@@ -127,7 +127,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 | `BB_WINDOW_MODE` | =fullscreen / borderless / windowed: startup window mode |
 
-## Tuning (371)
+## Tuning (372)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -215,6 +215,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DYN_SHADOW_ALL_CASTERS` | =0: restrict Enhanced local shadow passes to vanilla VSM-only casters (bit 2) instead of all solid CSM/VSM props/urns/destructibles (0x6, default 1) |
 | `BB_DYN_SHADOW_ENEMY_TORCH_NEAR` | Cubemap near clip plane in meters for enemy-held Torches in Enhanced mode (default 0.28) |
 | `BB_DYN_SHADOW_EXT_FACES` | =0: keep stock 48-face (8 cubemap) local shadow limit instead of extending to 144 faces (24 cubemaps) via viewIdx banks 0/8/9 in Enhanced mode (default 1) |
+| `BB_DYN_SHADOW_HIZ_CULL` | =0: disable GPU Hi-Z point-light sphere occlusion culling for wall-occluded promoted lights in Enhanced mode (default 1) |
 | `BB_DYN_SHADOW_LANTERN_NEAR` | Cubemap near clip plane in meters for player Hand Lantern in Enhanced mode (default 0.22) |
 | `BB_DYN_SHADOW_LANTERN_SKIP_PLAYER` | =0: disable excluding local Player Chr/equipment/lantern-cage self-casters from the waist Hand Lantern shadow cubemap in Enhanced mode (default 1) |
 | `BB_DYN_SHADOW_POOL` | =0: keep vanilla 256pxx2 local cubemap shadow pool instead of upgrading to 512pxx4/256pxx8/128pxx8/64pxx4 (default 1) |

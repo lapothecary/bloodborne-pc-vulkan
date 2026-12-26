@@ -9,7 +9,9 @@
 #include <mutex>
 
 #include <fmt/format.h>
+#include <vk_mem_alloc.h>
 
+#include "bbport_guest_hooks.h"
 #include "bbport_settings.h"
 #include "bbgpu/shaders/gbuf_cull_comp.h"
 #include "bbgpu/shaders/gbuf_hiz_build_comp.h"
@@ -18,6 +20,7 @@
 #include "bbgpu/shaders/gbuf_mdi_2l_full_frag.h"
 #include "bbgpu/shaders/gbuf_mdi_cutout_1l_frag.h"
 #include "bbgpu/shaders/gbuf_mdi_vert.h"
+#include "bbgpu/shaders/point_light_hiz_cull_comp.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_bindless_registry.h"
@@ -52,6 +55,27 @@ struct GbufHiZBuildPushConstants {
 };
 static_assert(sizeof(GbufHiZBuildPushConstants) == 32u);
 
+struct alignas(16) PointLightHiZSlotGpu {
+    float vp_row0[4];
+    float vp_row1[4];
+    float vp_row2[4];
+    float vp_row3[4];
+    float eye_xyz_valid[4];
+    u32 dims_mips_count_gen[4];
+    float spheres[64][4];
+    u32 vis_lo;
+    u32 vis_hi;
+    u32 out_gen;
+    u32 out_count;
+    u32 in_gen;
+    u32 pad_in[3];
+    u8 pad_tail[2048u - 0x480u];
+};
+static_assert(sizeof(PointLightHiZSlotGpu) == 2048u, "PointLightHiZSlotGpu is 2048 B");
+static_assert(offsetof(PointLightHiZSlotGpu, spheres) == 0x060u);
+static_assert(offsetof(PointLightHiZSlotGpu, vis_lo) == 0x460u);
+static_assert(offsetof(PointLightHiZSlotGpu, in_gen) == 0x470u);
+
 std::mutex g_gbuf_mdi_inst_mutex;
 VkGbufMdiPass* g_gbuf_mdi_active = nullptr;
 
@@ -75,7 +99,291 @@ VkGbufMdiPass::~VkGbufMdiPass() {
     if (stats_.frames_culled > 0u || stats_.target_misses > 0u) {
         LogSummary("shutdown");
     }
+    DestroyPointLightHiZResourcesImmediate();
     DestroyHiZResourcesImmediate();
+}
+
+void VkGbufMdiPass::DestroyPointLightHiZResourcesImmediate() {
+    pl_hiz_pipeline_.reset();
+    pl_hiz_pipe_layout_.reset();
+    pl_hiz_dsl_.reset();
+    if (pl_hiz_ring_buf_ && pl_hiz_ring_alloc_) {
+        vmaDestroyBuffer(instance.GetAllocator(), static_cast<VkBuffer>(pl_hiz_ring_buf_),
+                         pl_hiz_ring_alloc_);
+    }
+    pl_hiz_ring_buf_ = vk::Buffer{};
+    pl_hiz_ring_alloc_ = nullptr;
+    pl_hiz_ring_mapped_ = nullptr;
+    pl_hiz_slots_ = {};
+    pl_hiz_next_slot_ = 0u;
+    pl_hiz_ready_ = false;
+}
+
+bool VkGbufMdiPass::EnsurePointLightHiZResources() {
+    if (pl_hiz_ready_) {
+        return true;
+    }
+    if (pl_hiz_failed_) {
+        return false;
+    }
+    const vk::Device dev = instance.GetDevice();
+    if (!dev || !instance.GetAllocator()) {
+        pl_hiz_failed_ = true;
+        return false;
+    }
+
+    const std::array<vk::DescriptorSetLayoutBinding, 2> bindings{{
+        {
+            .binding = 0u,
+            .descriptorType = vk::DescriptorType::eSampledImage,
+            .descriptorCount = 1u,
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        },
+        {
+            .binding = 1u,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .descriptorCount = 1u,
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        },
+    }};
+    {
+        auto [res, dsl] = dev.createDescriptorSetLayoutUnique(vk::DescriptorSetLayoutCreateInfo{
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = static_cast<u32>(bindings.size()),
+            .pBindings = bindings.data(),
+        });
+        if (res != vk::Result::eSuccess) {
+            pl_hiz_failed_ = true;
+            return false;
+        }
+        pl_hiz_dsl_ = std::move(dsl);
+    }
+    {
+        const vk::DescriptorSetLayout set0 = *pl_hiz_dsl_;
+        auto [res, pl] = dev.createPipelineLayoutUnique(vk::PipelineLayoutCreateInfo{
+            .setLayoutCount = 1u,
+            .pSetLayouts = &set0,
+            .pushConstantRangeCount = 0u,
+            .pPushConstantRanges = nullptr,
+        });
+        if (res != vk::Result::eSuccess) {
+            DestroyPointLightHiZResourcesImmediate();
+            pl_hiz_failed_ = true;
+            return false;
+        }
+        pl_hiz_pipe_layout_ = std::move(pl);
+    }
+    {
+        const vk::ShaderModule cs_mod = CompileSPV(POINT_LIGHT_HIZ_CULL_COMP, dev);
+        if (!cs_mod) {
+            DestroyPointLightHiZResourcesImmediate();
+            pl_hiz_failed_ = true;
+            return false;
+        }
+        auto [res, pipe] = dev.createComputePipelineUnique(
+            {}, vk::ComputePipelineCreateInfo{
+                    .stage =
+                        {
+                            .stage = vk::ShaderStageFlagBits::eCompute,
+                            .module = cs_mod,
+                            .pName = "main",
+                        },
+                    .layout = *pl_hiz_pipe_layout_,
+                });
+        dev.destroyShaderModule(cs_mod);
+        if (res != vk::Result::eSuccess) {
+            DestroyPointLightHiZResourcesImmediate();
+            pl_hiz_failed_ = true;
+            return false;
+        }
+        pl_hiz_pipeline_ = std::move(pipe);
+        Vulkan::SetObjectName(dev, *pl_hiz_pipeline_, "DynShadowPointLightHiZCullPipeline");
+    }
+
+    const VkBufferCreateInfo buf_ci{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = sizeof(PointLightHiZSlotGpu) * kPointLightHiZRingSlots,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    const VmaAllocationCreateInfo alloc_ci{
+        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO,
+        .requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    };
+    VkBuffer raw_buf{};
+    VmaAllocationInfo alloc_info{};
+    if (vmaCreateBuffer(instance.GetAllocator(), &buf_ci, &alloc_ci, &raw_buf, &pl_hiz_ring_alloc_,
+                        &alloc_info) != VK_SUCCESS ||
+        !alloc_info.pMappedData) {
+        DestroyPointLightHiZResourcesImmediate();
+        pl_hiz_failed_ = true;
+        return false;
+    }
+    pl_hiz_ring_buf_ = vk::Buffer{raw_buf};
+    pl_hiz_ring_mapped_ = static_cast<u8*>(alloc_info.pMappedData);
+    std::memset(pl_hiz_ring_mapped_, 0, sizeof(PointLightHiZSlotGpu) * kPointLightHiZRingSlots);
+    Vulkan::SetObjectName(dev, pl_hiz_ring_buf_, "DynShadowPointLightHiZRing");
+    pl_hiz_ready_ = true;
+    return true;
+}
+
+void VkGbufMdiPass::PollPointLightHiZReadbacks() {
+    if (!pl_hiz_ready_ || !pl_hiz_ring_mapped_) {
+        return;
+    }
+    int best_idx = -1;
+    u64 best_gen = 0ull;
+    u64 best_vis_mask = ~0ull;
+    u32 best_count = 0u;
+    for (u32 i = 0u; i < kPointLightHiZRingSlots; ++i) {
+        auto& slot = pl_hiz_slots_[i];
+        if (!slot.in_flight) {
+            continue;
+        }
+        if (slot.submit_tick != 0ull && !scheduler.IsFree(slot.submit_tick)) {
+            continue;
+        }
+        slot.in_flight = false;
+        slot.submit_tick = 0ull;
+        const auto* gpu_slot = reinterpret_cast<const PointLightHiZSlotGpu*>(
+            pl_hiz_ring_mapped_ + static_cast<size_t>(i) * sizeof(PointLightHiZSlotGpu));
+        const u32 out_gen = gpu_slot->out_gen;
+        const u32 out_count = gpu_slot->out_count;
+        if (slot.count > 0u && slot.count <= 64u &&
+            out_gen == static_cast<u32>(slot.query_gen) && out_count == slot.count) {
+            if (slot.query_gen > best_gen) {
+                best_gen = slot.query_gen;
+                best_idx = static_cast<int>(i);
+                best_vis_mask =
+                    static_cast<u64>(gpu_slot->vis_lo) | (static_cast<u64>(gpu_slot->vis_hi) << 32);
+                best_count = slot.count;
+            }
+        }
+    }
+    if (best_idx >= 0 && best_gen > pl_hiz_last_published_gen_) {
+        pl_hiz_last_published_gen_ = best_gen;
+        BbGuestHooks::DynShadowHizResult res{};
+        res.query_gen = best_gen;
+        res.vis_mask = best_vis_mask;
+        res.count = best_count;
+        res.slot_ids = pl_hiz_slots_[static_cast<size_t>(best_idx)].slot_ids;
+        BbGuestHooks::PublishDynShadowHizResult(res);
+    }
+}
+
+void VkGbufMdiPass::RecordPointLightHiZCull(const GbufMdiFrameSubmit& frame,
+                                            const std::array<float, 3>& cur_eye) {
+    PollPointLightHiZReadbacks();
+    if (!hiz_pyramid_in_read_layout_ || !hiz_full_view_ || hiz_dims_.mip0_w == 0u ||
+        hiz_dims_.mip0_h == 0u || hiz_dims_.mip_count == 0u) {
+        return;
+    }
+    BbGuestHooks::DynShadowHizQueryBatch query{};
+    if (!BbGuestHooks::ConsumeDynShadowHizQuery(query) || query.count == 0u) {
+        return;
+    }
+    if (!EnsurePointLightHiZResources()) {
+        return;
+    }
+    u32 chosen = kPointLightHiZRingSlots;
+    for (u32 step = 0u; step < kPointLightHiZRingSlots; ++step) {
+        const u32 idx = (pl_hiz_next_slot_ + step) % kPointLightHiZRingSlots;
+        if (!pl_hiz_slots_[idx].in_flight) {
+            chosen = idx;
+            break;
+        }
+    }
+    if (chosen >= kPointLightHiZRingSlots) {
+        return; // All 8 ring slots still in-flight -> skip cleanly without ever stalling CPU 3.
+    }
+
+    const u32 count = std::min<u32>(query.count, 64u);
+    const vk::DeviceSize slot_offset =
+        static_cast<vk::DeviceSize>(chosen) * sizeof(PointLightHiZSlotGpu);
+    auto* gpu_slot = reinterpret_cast<PointLightHiZSlotGpu*>(pl_hiz_ring_mapped_ + slot_offset);
+    std::memcpy(gpu_slot->vp_row0, frame.vp_row0, 16u);
+    std::memcpy(gpu_slot->vp_row1, frame.vp_row1, 16u);
+    std::memcpy(gpu_slot->vp_row2, frame.vp_row2, 16u);
+    std::memcpy(gpu_slot->vp_row3, frame.vp_row3, 16u);
+    gpu_slot->eye_xyz_valid[0] = cur_eye[0];
+    gpu_slot->eye_xyz_valid[1] = cur_eye[1];
+    gpu_slot->eye_xyz_valid[2] = cur_eye[2];
+    gpu_slot->eye_xyz_valid[3] = 1.0f;
+    gpu_slot->dims_mips_count_gen[0] = hiz_dims_.mip0_w;
+    gpu_slot->dims_mips_count_gen[1] = hiz_dims_.mip0_h;
+    gpu_slot->dims_mips_count_gen[2] = hiz_dims_.mip_count - 1u;
+    gpu_slot->dims_mips_count_gen[3] = count;
+    std::memcpy(gpu_slot->spheres, query.spheres.data(), static_cast<size_t>(count) * 16u);
+    gpu_slot->vis_lo = 0u;
+    gpu_slot->vis_hi = 0u;
+    gpu_slot->out_gen = 0u;
+    gpu_slot->out_count = 0u;
+    gpu_slot->in_gen = static_cast<u32>(query.query_gen);
+
+    if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
+        prof->Mark(0x9A720B06ULL,
+                   [] { return std::string{"DynShadow:HiZPointCull [VULKAN-NATIVE]"}; });
+    }
+
+    const vk::Pipeline pl_pipe = *pl_hiz_pipeline_;
+    const vk::PipelineLayout pl_layout = *pl_hiz_pipe_layout_;
+    const vk::ImageView hiz_view = hiz_full_view_;
+    const vk::Buffer ring_buf = pl_hiz_ring_buf_;
+    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        const vk::MemoryBarrier2 host_to_cs{
+            .srcStageMask = vk::PipelineStageFlagBits2::eHost,
+            .srcAccessMask = vk::AccessFlagBits2::eHostWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
+                             vk::AccessFlagBits2::eShaderStorageWrite,
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .memoryBarrierCount = 1u,
+            .pMemoryBarriers = &host_to_cs,
+        });
+
+        const vk::DescriptorImageInfo hiz_info{
+            VK_NULL_HANDLE, hiz_view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorBufferInfo buf_info{
+            ring_buf, slot_offset, sizeof(PointLightHiZSlotGpu)};
+        const std::array<vk::WriteDescriptorSet, 2> writes{{
+            {
+                .dstBinding = 0u,
+                .descriptorCount = 1u,
+                .descriptorType = vk::DescriptorType::eSampledImage,
+                .pImageInfo = &hiz_info,
+            },
+            {
+                .dstBinding = 1u,
+                .descriptorCount = 1u,
+                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .pBufferInfo = &buf_info,
+            },
+        }};
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pl_pipe);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, pl_layout, 0u, writes);
+        cmdbuf.dispatch(1u, 1u, 1u);
+
+        const vk::MemoryBarrier2 cs_to_host{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+            .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .memoryBarrierCount = 1u,
+            .pMemoryBarriers = &cs_to_host,
+        });
+    });
+
+    auto& slot = pl_hiz_slots_[chosen];
+    slot.in_flight = true;
+    slot.submit_tick = scheduler.CurrentTick();
+    slot.query_gen = query.query_gen;
+    slot.count = count;
+    slot.slot_ids = query.slot_ids;
+    pl_hiz_next_slot_ = (chosen + 1u) % kPointLightHiZRingSlots;
 }
 
 void VkGbufMdiPass::DestroyHiZResourcesImmediate() {
@@ -1001,6 +1309,7 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
 
 bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_audit,
                                  const GbufMdiRenderTargets* render_targets) {
+    PollPointLightHiZReadbacks();
     if (!IsEnabled()) {
         return false;
     }
@@ -1662,6 +1971,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                            render_targets->depth_layout, render_targets->depth_aspect_mask,
                            render_targets->depth_base_layer, w, h, 0x9A720B03ULL,
                            "GbufMdi:HiZBuild [VULKAN-NATIVE]");
+            RecordPointLightHiZCull(frame, cur_eye);
 
             if (use_prev_hiz) {
                 GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_GBuf_WorldAndChr);

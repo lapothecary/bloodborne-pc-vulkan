@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Enhanced Dynamic Shadows Phase 2: Conservative GPU Hi-Z Point-Light Sphere Occlusion Culler.
+//
+// Tests up to 64 promoted point-light influence spheres (world-space AABB around padded sphere
+// `r_test = radius * 1.10 + 0.50`) against VkGbufMdiPass's current-frame Forward-Z Max-Z Hi-Z
+// pyramid (`1024x512`, 11 mips) using 1:1 projection math with `gbuf_cull.comp`.
+//
+// Strict fail-open contract:
+//   - Camera inside padded box `[bmin - 0.75, bmax + 0.75]` -> VISIBLE.
+//   - Any of the 8 corners with `cw <= 0.05` or `box_min_z <= 0.0` -> VISIBLE.
+//   - Entire projected box off-screen (handled by CPU frustum cull) -> VISIBLE.
+//   - Occluded ONLY when `box_min_z > hiz_max + 1e-5` across the entire covered 2x2 PoT mip footprint.
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D hiz_tex;
+
+layout(std430, set = 0, binding = 1) buffer PointLightHiZBuf {
+    vec4 vp_row0;
+    vec4 vp_row1;
+    vec4 vp_row2;
+    vec4 vp_row3;
+    vec4 eye_xyz_valid;        // .xyz = camera world pos, .w = 1.0 valid
+    uvec4 dims_mips_count_gen; // x=mip0_w, y=mip0_h, z=max_mip, w=count
+    vec4 spheres[64];          // xyz = world center, w = r_test
+    uint vis_lo;               // bits 0..31 (cleared to 0 on CPU before dispatch)
+    uint vis_hi;               // bits 32..63 (cleared to 0 on CPU before dispatch)
+    uint out_gen;              // echoed in_gen by thread 0
+    uint out_count;            // echoed clamped count by thread 0
+    uint in_gen;               // query generation low 32 bits written by CPU
+    uint pad_in0;
+    uint pad_in1;
+    uint pad_in2;
+} buf;
+
+bool IsSphereVisibleInHiZ(vec3 center, float r_test) {
+    if (buf.eye_xyz_valid.w <= 0.5 ||
+        buf.dims_mips_count_gen.x == 0u || buf.dims_mips_count_gen.y == 0u ||
+        !(r_test > 0.0)) {
+        return true;
+    }
+
+    const vec3 eye = buf.eye_xyz_valid.xyz;
+    const vec3 bmin = center - vec3(r_test);
+    const vec3 bmax = center + vec3(r_test);
+
+    // Near-camera safety: if camera lies inside padded box [bmin - 0.75, bmax + 0.75] -> VISIBLE.
+    const vec3 guard_min = bmin - vec3(0.75);
+    const vec3 guard_max = bmax + vec3(0.75);
+    if (all(greaterThanEqual(eye, guard_min)) && all(lessThanEqual(eye, guard_max))) {
+        return true;
+    }
+
+    vec2 uv_min = vec2(1e30);
+    vec2 uv_max = vec2(-1e30);
+    float box_min_z = 1.0;
+
+    // Project all 8 world-space AABB corners with camera-relative ViewProj (1:1 with gbuf_cull.comp).
+    for (int i = 0; i < 8; ++i) {
+        const vec3 corner = vec3(
+            ((i & 1) != 0) ? bmax.x : bmin.x,
+            ((i & 2) != 0) ? bmax.y : bmin.y,
+            ((i & 4) != 0) ? bmax.z : bmin.z);
+        const vec3 r = corner - eye;
+        const float cw = fma(r.x, buf.vp_row3.x,
+                             fma(r.y, buf.vp_row3.y,
+                                 fma(r.z, buf.vp_row3.z, buf.vp_row3.w)));
+        if (cw <= 0.05) {
+            return true;
+        }
+        const float cx = fma(r.x, buf.vp_row0.x,
+                             fma(r.y, buf.vp_row0.y,
+                                 fma(r.z, buf.vp_row0.z, buf.vp_row0.w)));
+        const float cy = fma(r.x, buf.vp_row1.x,
+                             fma(r.y, buf.vp_row1.y,
+                                 fma(r.z, buf.vp_row1.z, buf.vp_row1.w)));
+        const float cz = fma(r.x, buf.vp_row2.x,
+                             fma(r.y, buf.vp_row2.y,
+                                 fma(r.z, buf.vp_row2.z, buf.vp_row2.w)));
+        const float inv_w = 1.0 / cw;
+        const float ndc_x = cx * inv_w;
+        const float ndc_y = cy * inv_w;
+        const float ndc_z = cz * inv_w;
+        // Y-flipped PS4 GCN viewport (`height = -h`): uv.y = 0.5 - 0.5 * ndc.y.
+        const vec2 uv = vec2(ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5);
+        uv_min = min(uv_min, uv);
+        uv_max = max(uv_max, uv);
+        box_min_z = min(box_min_z, ndc_z);
+    }
+
+    // Off-screen (CPU frustum handles off-screen) or touching near plane -> conservatively VISIBLE.
+    if (uv_max.x < 0.0 || uv_min.x > 1.0 || uv_max.y < 0.0 || uv_min.y > 1.0 || box_min_z <= 0.0) {
+        return true;
+    }
+
+    const ivec2 mip0_sz = ivec2(buf.dims_mips_count_gen.xy);
+    const int max_mip = int(buf.dims_mips_count_gen.z);
+    const vec2 fmin = clamp(uv_min, vec2(0.0), vec2(1.0)) * vec2(mip0_sz);
+    const vec2 fmax = clamp(uv_max, vec2(0.0), vec2(1.0)) * vec2(mip0_sz);
+    // Conservative +-0.5 mip0 texel margin absorbs TAA/FSR sub-pixel jitter and edge rounding.
+    const ivec2 p0_min = clamp(ivec2(floor(fmin - 0.5)), ivec2(0), mip0_sz - ivec2(1));
+    const ivec2 p0_max = clamp(ivec2(floor(fmax + 0.5)), ivec2(0), mip0_sz - ivec2(1));
+
+    // Exact smallest PoT mip where 2x2 fetch covers 100% of [p0_min..p0_max] (at most +1 bump).
+    const int span = max(p0_max.x - p0_min.x, p0_max.y - p0_min.y);
+    int mip = clamp((span > 0) ? findMSB(span) : 0, 0, max_mip);
+    if (mip < max_mip &&
+        (((p0_max.x >> mip) - (p0_min.x >> mip)) > 1 ||
+         ((p0_max.y >> mip) - (p0_min.y >> mip)) > 1)) {
+        mip += 1;
+    }
+
+    const ivec2 mip_max = max((mip0_sz >> mip) - ivec2(1), ivec2(0));
+    const ivec2 tmin = clamp(p0_min >> mip, ivec2(0), mip_max);
+    const ivec2 tmax = clamp(p0_max >> mip, ivec2(0), mip_max);
+
+    const float d00 = texelFetch(hiz_tex, ivec2(tmin.x, tmin.y), mip).r;
+    const float d10 = texelFetch(hiz_tex, ivec2(tmax.x, tmin.y), mip).r;
+    const float d01 = texelFetch(hiz_tex, ivec2(tmin.x, tmax.y), mip).r;
+    const float d11 = texelFetch(hiz_tex, ivec2(tmax.x, tmax.y), mip).r;
+    const float hiz_max = max(max(d00, d10), max(d01, d11));
+
+    // Forward-Z (`eLessOrEqual`, 0 = near, 1 = far/sky): occluded ONLY when the closest point
+    // on the inflated influence sphere box lies strictly behind the farthest occluder pixel.
+    return !(box_min_z > hiz_max + 1e-5);
+}
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint count = min(buf.dims_mips_count_gen.w, 64u);
+    if (idx == 0u) {
+        buf.out_gen = buf.in_gen;
+        buf.out_count = count;
+    }
+    if (idx >= count) {
+        return;
+    }
+    const vec4 sp = buf.spheres[idx];
+    if (IsSphereVisibleInHiZ(sp.xyz, sp.w)) {
+        if (idx < 32u) {
+            atomicOr(buf.vis_lo, 1u << idx);
+        } else {
+            atomicOr(buf.vis_hi, 1u << (idx - 32u));
+        }
+    }
+}

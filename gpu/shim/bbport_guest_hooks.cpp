@@ -2454,6 +2454,8 @@ struct DynamicShadowTrackSlot {
     bool idle_locked = false;
     bool was_lod0 = false;
     bool is_hand_lantern = false;
+    bool was_hiz_occluded_last_frame = false;
+    u8 hiz_occluded_frames = 0u;
     u64 last_frame_id = 0;
     u64 last_seen_us = 0;
     u64 moving_until_us = 0;
@@ -2501,6 +2503,17 @@ float g_dyn_shadow_dt = 1.0f / 60.0f;
 float g_dyn_shadow_smooth_dt = 1.0f / 60.0f;
 bool g_dyn_has_prev_player = false;
 float g_dyn_prev_player[3]{0.0f, 0.0f, 0.0f};
+bool g_dyn_has_prev_cam = false;
+float g_dyn_prev_cam_eye[3]{0.0f, 0.0f, 0.0f};
+float g_dyn_prev_cam_fwd[3]{0.0f, 0.0f, 1.0f};
+u64 g_dyn_hiz_last_applied_gen = 0ull;
+std::atomic<bool> g_dyn_hiz_active_logged{false};
+std::mutex g_dyn_hiz_query_mutex;
+std::atomic<bool> g_dyn_hiz_query_pending{false};
+BbGuestHooks::DynShadowHizQueryBatch g_dyn_hiz_query_box{};
+std::mutex g_dyn_hiz_result_mutex;
+std::atomic<bool> g_dyn_hiz_result_valid{false};
+BbGuestHooks::DynShadowHizResult g_dyn_hiz_result_box{};
 int g_dyn_shadow_last_mode = -1;
 u64 g_dyn_shadow_instant_until_us = 0ull;
 
@@ -2638,6 +2651,13 @@ inline bool DynShadowLanternSkipPlayerEnabled() noexcept {
     static const bool enabled = []() noexcept {
         const char* env = std::getenv("BB_DYN_SHADOW_LANTERN_SKIP_PLAYER");
         return !env || (env[0] != '0');
+    }();
+    return enabled;
+}
+
+inline bool DynShadowHizCullEnabled() noexcept {
+    static const bool enabled = []() noexcept {
+        return BbDynShadow::ParseDynShadowHizCullEnv(std::getenv("BB_DYN_SHADOW_HIZ_CULL"));
     }();
     return enabled;
 }
@@ -3249,6 +3269,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         bool is_hand_lantern = false;
         bool is_warm = false;
         bool balanced_blocked = false;
+        bool hiz_blocked = false;
+        bool exiting_hiz_occl = false;
         bool in_frustum = true;
         float orig_world[4]{};
         float radius = 0.0f;
@@ -3390,6 +3412,67 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     if (mode_changed || long_pause || player_teleported) {
         g_dyn_shadow_instant_until_us = now_us + 500000ull;
     }
+
+    // Phase 2: GPU Hi-Z Point-Light Sphere Occlusion Culling (CPU 1 consumer & query producer).
+    // Fail-open on rapid camera turns (> ~10 deg/frame), camera teleports (> 1.5 m), stale GPU
+    // readbacks (> 6 frames or BB_GPU_GBUF_MDI=0 / hiz_active=0), or BB_DYN_SHADOW_HIZ_CULL=0.
+    float cam_fwd_dot = 1.0f;
+    float cam_step_m = 0.0f;
+    if (have_cam_basis && g_dyn_has_prev_cam) {
+        cam_fwd_dot = cam_fwd_w[0] * g_dyn_prev_cam_fwd[0] +
+                      cam_fwd_w[1] * g_dyn_prev_cam_fwd[1] +
+                      cam_fwd_w[2] * g_dyn_prev_cam_fwd[2];
+        const float cdx = cam_eye_w[0] - g_dyn_prev_cam_eye[0];
+        const float cdy = cam_eye_w[1] - g_dyn_prev_cam_eye[1];
+        const float cdz = cam_eye_w[2] - g_dyn_prev_cam_eye[2];
+        cam_step_m = std::sqrt(cdx * cdx + cdy * cdy + cdz * cdz);
+    }
+    const bool cam_hiz_guard = BbDynShadow::IsDynShadowHizCameraGuardTriggered(
+        have_cam_basis, g_dyn_has_prev_cam, cam_fwd_dot, cam_step_m);
+    if (have_cam_basis) {
+        g_dyn_prev_cam_eye[0] = cam_eye_w[0];
+        g_dyn_prev_cam_eye[1] = cam_eye_w[1];
+        g_dyn_prev_cam_eye[2] = cam_eye_w[2];
+        g_dyn_prev_cam_fwd[0] = cam_fwd_w[0];
+        g_dyn_prev_cam_fwd[1] = cam_fwd_w[1];
+        g_dyn_prev_cam_fwd[2] = cam_fwd_w[2];
+        g_dyn_has_prev_cam = true;
+    } else {
+        g_dyn_has_prev_cam = false;
+    }
+    const bool hiz_cull_enabled = (mode >= 2) && allow_promote && DynShadowHizCullEnabled();
+    BbGuestHooks::DynShadowHizResult hiz_res{};
+    const bool have_hiz_res = hiz_cull_enabled && BbGuestHooks::ReadDynShadowHizResult(hiz_res);
+    const bool hiz_fresh =
+        have_hiz_res && (hiz_res.query_gen <= fid) &&
+        ((fid - hiz_res.query_gen) <= BbDynShadow::kDynShadowHizMaxStaleFrames);
+    const bool hiz_fail_open =
+        !hiz_cull_enabled || !hiz_fresh || cam_hiz_guard || player_teleported || long_pause ||
+        mode_changed;
+    if (hiz_fail_open) {
+        for (auto& sl : g_dyn_shadow_tracks) {
+            sl.hiz_occluded_frames = 0u;
+        }
+    } else if (hiz_res.query_gen > g_dyn_hiz_last_applied_gen) {
+        g_dyn_hiz_last_applied_gen = hiz_res.query_gen;
+        if (!g_dyn_hiz_active_logged.exchange(true, std::memory_order_relaxed)) {
+            std::printf("[DynShadow] GPU Hi-Z point-light occlusion culling active "
+                        "(reusing VkGbufMdiPass 1024x512 Max-Z pyramid, r_pad=1.10x+0.50m, "
+                        "6-frame hyst)\n");
+        }
+        const u32 n_res = std::min<u32>(hiz_res.count, u32(BbGuestHooks::kDynShadowHizMaxLights));
+        for (u32 k = 0u; k < n_res; ++k) {
+            const u16 sid = hiz_res.slot_ids[k];
+            if (sid < kDynShadowTrackCapacity && g_dyn_shadow_tracks[sid].active) {
+                const bool vis = ((hiz_res.vis_mask >> k) & 1ull) != 0ull;
+                g_dyn_shadow_tracks[sid].hiz_occluded_frames =
+                    BbDynShadow::UpdateDynShadowHizOcclusionFrames(
+                        g_dyn_shadow_tracks[sid].hiz_occluded_frames, vis, false);
+            }
+        }
+    }
+    BbGuestHooks::DynShadowHizQueryBatch hiz_query{};
+    int hiz_occl_count = 0;
 
     const bool do_dump =
         DynShadowDumpEnabled() &&
@@ -3744,6 +3827,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             slot.promoted_last_frame = false;
             slot.was_lod0 = false;
             slot.is_hand_lantern = false;
+            slot.was_hiz_occluded_last_frame = false;
+            slot.hiz_occluded_frames = 0u;
             slot.promo_fade = 0.0f;
             push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, light_energy, is_warm,
                          2u, false, skip_reason);
@@ -3767,6 +3852,13 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             is_player_held, !is_new && slot.is_hand_lantern, horiz_d, dy);
         slot.is_hand_lantern = is_hand_lantern;
 
+        // If this light just re-entered the camera frustum (was not seen on the previous frame),
+        // reset Hi-Z occlusion hysteresis so turning toward a doorway has 0-frame lag.
+        if (is_new || (prev_fid + 1ull != fid)) {
+            slot.hiz_occluded_frames = 0u;
+            slot.was_hiz_occluded_last_frame = false;
+        }
+
         // Enhanced (Balanced) [mode == 3]: keep player-held Torch/Hand Lantern and all stationary
         // world lights (lamps, candles, fireplaces, streetlamps, bonfires), while skipping moving /
         // non-stationary enemy/NPC torches (with smooth 0.25 s fade-out if previously promoted).
@@ -3775,11 +3867,56 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         if (balanced_blocked && slot.promo_fade <= 0.01f) {
             slot.promoted_last_frame = false;
             slot.was_lod0 = false;
+            slot.was_hiz_occluded_last_frame = false;
+            slot.hiz_occluded_frames = 0u;
             slot.promo_fade = 0.0f;
             push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, light_energy, is_warm,
                          2u, false, "balanced_npc");
             continue;
         }
+
+        // Phase 2: GPU Hi-Z Point-Light Sphere Occlusion Culling (strictly for promoted lights
+        // outside near-player fail-open zone; always re-queried every frame even while occluded so
+        // stepping around a corner disoccludes in 0 frames).
+        const bool bypass_hiz =
+            !hiz_cull_enabled ||
+            BbDynShadow::ShouldBypassDynShadowHizCull(is_player_held, d_player, radius);
+        if (bypass_hiz || hiz_fail_open || balanced_blocked) {
+            slot.hiz_occluded_frames = 0u;
+        } else if (hiz_query.count < BbGuestHooks::kDynShadowHizMaxLights) {
+            const u32 qi = hiz_query.count++;
+            hiz_query.spheres[qi * 4u + 0u] = orig_world[0];
+            hiz_query.spheres[qi * 4u + 1u] = orig_world[1];
+            hiz_query.spheres[qi * 4u + 2u] = orig_world[2];
+            hiz_query.spheres[qi * 4u + 3u] = BbDynShadow::ComputeDynShadowHizTestRadius(radius);
+            hiz_query.slot_ids[qi] = static_cast<u16>(sidx);
+        } else {
+            slot.hiz_occluded_frames = 0u; // Batch cap overflow -> fail-open
+        }
+        const bool hiz_blocked =
+            !bypass_hiz && !hiz_fail_open && !balanced_blocked &&
+            (slot.hiz_occluded_frames >= BbDynShadow::kDynShadowHizHideFrames);
+        const bool exiting_hiz_occl = !hiz_blocked && slot.was_hiz_occluded_last_frame;
+        if (hiz_blocked) {
+            ++hiz_occl_count;
+            if (!slot.promoted_last_frame || slot.promo_fade <= 0.01f) {
+                slot.promoted_last_frame = false;
+                slot.was_lod0 = false;
+                slot.was_hiz_occluded_last_frame = true;
+                slot.promo_fade = 0.0f;
+                push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, light_energy,
+                             is_warm, 2u, false, "hiz_occl");
+                if (do_dump && d_player < 25.0f) {
+                    std::printf("  [skip:hiz_occl] b=%#x r=%.2f d=%.2f hd=%.2f dy=%.2f luma=%.2f "
+                                "stat=%d\n",
+                                bucket, radius, d_player, horiz_d, dy, light_energy,
+                                int(slot.is_stationary_world));
+                }
+                continue;
+            }
+        }
+        slot.was_hiz_occluded_last_frame = hiz_blocked;
+        const bool soft_blocked = balanced_blocked || hiz_blocked;
 
         float cand_max_pd = -1.0f;
         float cand_cos_v = 1.0f;
@@ -3792,8 +3929,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         const float score_rad =
             (slot.smooth_radius > 0.01f) ? slot.smooth_radius : radius;
         float score = 0.0f;
-        if (balanced_blocked) {
-            // Sort strictly below active lights so fading-out NPC torches never displace real lights.
+        if (soft_blocked) {
+            // Sort strictly below active lights so fading-out NPC/Hi-Z-occluded lights never displace visible lights.
             score = -100.0f + slot.promo_fade;
         } else if (is_player_held) {
             score = 10000.0f + score_luma * 100.0f;
@@ -3813,7 +3950,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             }
         }
         // Strong 1.45x stickiness on EMA-smoothed luma/radius prevents ~1.5 s bonfire pulse oscillation.
-        if (was_promoted && !balanced_blocked) {
+        if (was_promoted && !soft_blocked) {
             score *= 1.45f;
         }
 
@@ -3828,6 +3965,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         c.is_hand_lantern = is_hand_lantern;
         c.is_warm = is_warm;
         c.balanced_blocked = balanced_blocked;
+        c.hiz_blocked = hiz_blocked;
+        c.exiting_hiz_occl = exiting_hiz_occl;
         c.in_frustum = cand_in_frustum;
         if (is_player_held) {
             has_player_held = true;
@@ -3841,6 +3980,11 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         c.diff_luma = light_energy;
         c.spec_luma = spec_luma;
         c.score = score;
+    }
+
+    if (hiz_cull_enabled && hiz_query.count > 0u) {
+        hiz_query.query_gen = fid;
+        BbGuestHooks::PublishDynShadowHizQuery(hiz_query);
     }
 
     // Pass 1.5: Sort active vanilla shadowed lights — visible/near (`!behind_cam`) first, distant
@@ -3857,7 +4001,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     int visible_promo_want = 0;
     for (size_t ci = 0; ci < num_candidates; ++ci) {
         const auto& c = candidates[ci];
-        if (!c.balanced_blocked && (c.is_player_held || c.in_frustum)) {
+        if (!c.balanced_blocked && !c.hiz_blocked && (c.is_player_held || c.in_frustum)) {
             ++visible_promo_want;
         }
     }
@@ -3911,6 +4055,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         s.last_seen_us = now_us;
         s.promoted_last_frame = false;
         s.is_hand_lantern = false;
+        s.was_hiz_occluded_last_frame = false;
+        s.hiz_occluded_frames = 0u;
         s.raw_pos[0] = nc.orig_world[0];
         s.raw_pos[1] = nc.orig_world[1];
         s.raw_pos[2] = nc.orig_world[2];
@@ -3996,7 +4142,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     // 48-face pool headroom (using all 8 slots on Ultra when total lights fit without overflow!).
     int eligible_candidates = 0;
     for (size_t ci = 0; ci < num_candidates; ++ci) {
-        if (!candidates[ci].balanced_blocked) {
+        if (!candidates[ci].balanced_blocked && !candidates[ci].hiz_blocked) {
             ++eligible_candidates;
         }
     }
@@ -4034,7 +4180,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         int sim_faces = used_faces;
         for (size_t ci = 0; ci < num_candidates; ++ci) {
             const auto& c = candidates[ci];
-            if (c.balanced_blocked || sim_active >= active_budget || (sim_faces + 6 > face_cap)) {
+            if (c.balanced_blocked || c.hiz_blocked || sim_active >= active_budget ||
+                (sim_faces + 6 > face_cap)) {
                 continue;
             }
             ++sim_active;
@@ -4066,21 +4213,21 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         auto& s = g_dyn_shadow_tracks[size_t(c.slot_idx)];
 
         const bool has_face_headroom = (used_faces + 6 <= face_cap);
-        const bool in_active =
-            !c.balanced_blocked && (promoted_this_frame < active_budget) && has_face_headroom;
+        const bool in_active = !c.balanced_blocked && !c.hiz_blocked &&
+                               (promoted_this_frame < active_budget) && has_face_headroom;
         if (in_active) {
             // Smart promo_fade ramp-in:
             // - On-screen light re-entering after budget/balanced eviction ramps in smoothly over
             //   0.22 s (continuing smoothly across frames until `promo_fade >= 0.999f`, 0 pop-in).
-            // - Player Torch/Lantern, mode toggle, >0.5 s pause, >10 m teleport, far-distance entry
-            //   (already faded by `dist_fade = 0.0625`), and offscreen -> visible camera turns
-            //   activate immediately (0 ms lag).
+            // - Player Torch/Lantern, Hi-Z disocclusion (stepping around corner / opening door),
+            //   mode toggle, >0.5 s pause, >10 m teleport, far-distance entry (already faded by
+            //   `dist_fade = 0.0625`), and offscreen -> visible camera turns activate immediately.
             const bool was_onscreen_unpromoted =
                 !c.is_new && (c.prev_frame_id + 1ull == fid) && !c.was_promoted;
             const bool still_ramping_in =
                 !c.is_new && c.was_promoted && (s.promo_fade < 0.999f);
             const bool force_instant =
-                c.is_player_held || (now_us < g_dyn_shadow_instant_until_us);
+                c.is_player_held || c.exiting_hiz_occl || (now_us < g_dyn_shadow_instant_until_us);
             const bool instant_activate =
                 force_instant || (!was_onscreen_unpromoted && !still_ramping_in);
             s.promo_fade = BbDynShadow::StepDynShadowPromoFade(s.promo_fade, dt, /*in_active=*/true,
@@ -4249,11 +4396,12 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     if (do_dump) {
         const int ext_bank_faces = std::max(0, used_faces - 48);
         std::printf("  [SUMMARY] face_cap=%d used_faces=%d ext_bank_faces=%d "
-                    "cubes=%d/%d (native=%d promo=%d fade=%d spots=%d) max_total=%d ext=%d\n",
+                    "cubes=%d/%d (native=%d promo=%d fade=%d spots=%d) max_total=%d ext=%d "
+                    "hiz_occl=%d\n",
                     face_cap, used_faces, ext_bank_faces,
                     native_shadow_count + promoted_this_frame + fadeout_this_frame,
                     pool_avail_cubes, native_shadow_count, promoted_this_frame, fadeout_this_frame,
-                    spot_shadow_faces, max_total, int(ext_faces_active));
+                    spot_shadow_faces, max_total, int(ext_faces_active), hiz_occl_count);
     }
 
     if ((ts_pub.flags & (BbDynShadow::kLocalShadowFlagHasPlayerTorch |
@@ -7895,6 +8043,54 @@ std::uint64_t ConsumeLastClusteredLightSnapSeqOnThread() noexcept {
     const std::uint64_t seq = g_clustered_last_snap_seq;
     g_clustered_last_snap_seq = 0ull;
     return seq;
+}
+
+void PublishDynShadowHizQuery(const DynShadowHizQueryBatch& batch) noexcept {
+    if (batch.count == 0u || batch.count > kDynShadowHizMaxLights) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_dyn_hiz_query_mutex);
+    g_dyn_hiz_query_box = batch;
+    g_dyn_hiz_query_pending.store(true, std::memory_order_release);
+}
+
+bool ConsumeDynShadowHizQuery(DynShadowHizQueryBatch& out) noexcept {
+    if (!g_dyn_hiz_query_pending.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_dyn_hiz_query_mutex);
+    if (!g_dyn_hiz_query_pending.load(std::memory_order_relaxed) ||
+        g_dyn_hiz_query_box.count == 0u) {
+        g_dyn_hiz_query_pending.store(false, std::memory_order_relaxed);
+        return false;
+    }
+    out = g_dyn_hiz_query_box;
+    g_dyn_hiz_query_pending.store(false, std::memory_order_release);
+    return true;
+}
+
+void PublishDynShadowHizResult(const DynShadowHizResult& result) noexcept {
+    if (result.count == 0u || result.count > kDynShadowHizMaxLights) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_dyn_hiz_result_mutex);
+    if (result.query_gen >= g_dyn_hiz_result_box.query_gen) {
+        g_dyn_hiz_result_box = result;
+        g_dyn_hiz_result_valid.store(true, std::memory_order_release);
+    }
+}
+
+bool ReadDynShadowHizResult(DynShadowHizResult& out) noexcept {
+    if (!g_dyn_hiz_result_valid.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_dyn_hiz_result_mutex);
+    if (!g_dyn_hiz_result_valid.load(std::memory_order_relaxed) ||
+        g_dyn_hiz_result_box.count == 0u) {
+        return false;
+    }
+    out = g_dyn_hiz_result_box;
+    return true;
 }
 } // namespace BbGuestHooks
 

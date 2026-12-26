@@ -424,4 +424,57 @@ inline constexpr float kHandLanternPlayerMaxHalfExtentM = 1.50f;
            (cy <= player_pos[1] + kHandLanternPlayerMaxDyM);
 }
 
+// ============================================================================
+// Phase 2 Enhanced Dynamic Shadows: GPU Hi-Z Point-Light Sphere Occlusion Policy
+// ============================================================================
+inline constexpr std::uint8_t kDynShadowHizHideFrames = 6u;
+inline constexpr std::uint64_t kDynShadowHizMaxStaleFrames = 6ull;
+inline constexpr float kDynShadowHizCamTurnDotMin = 0.985f; // ~10 deg/frame guard
+inline constexpr float kDynShadowHizCamStepMaxM = 1.50f;
+
+/// Conservative padded sphere radius (`r_test = radius * 1.10 + 0.50 m`) so any light whose
+/// illumination or shadow spills around a corner or through a doorway projects onto visible pixels.
+[[nodiscard]] constexpr float ComputeDynShadowHizTestRadius(float radius) noexcept {
+    return std::max(0.0f, radius) * 1.10f + 0.50f;
+}
+
+/// Hard fail-open bypass: never Hi-Z-cull player-held lights (Torch / Hand Lantern) or lights
+/// close to the Hunter (`d_player <= 4.0 m` or `d_player <= radius + 1.5 m`).
+[[nodiscard]] constexpr bool ShouldBypassDynShadowHizCull(bool is_player_held, float d_player,
+                                                          float radius) noexcept {
+    return is_player_held || (d_player <= 4.0f) || (d_player <= (radius + 1.5f));
+}
+
+/// Fail-open camera guard: rapid camera rotation (`dot < 0.985`, > ~10 deg/frame), camera teleport
+/// (`cam_step > 1.5 m`), or missing camera basis immediately resets occlusion hysteresis.
+[[nodiscard]] constexpr bool IsDynShadowHizCameraGuardTriggered(bool have_cam_basis,
+                                                                bool has_prev_cam,
+                                                                float fwd_dot,
+                                                                float cam_step_m) noexcept {
+    if (!have_cam_basis) {
+        return true;
+    }
+    if (!has_prev_cam) {
+        return false;
+    }
+    return (fwd_dot < kDynShadowHizCamTurnDotMin) || (cam_step_m > kDynShadowHizCamStepMaxM);
+}
+
+/// Parses `BB_DYN_SHADOW_HIZ_CULL` env value (default ON; `"0"` disables).
+[[nodiscard]] constexpr bool ParseDynShadowHizCullEnv(const char* raw) noexcept {
+    return !raw || (raw[0] != '0');
+}
+
+/// Asymmetric occlusion hysteresis:
+///   - Show (`visible == true` or `fail_open == true`): instant reset to `0` (0-frame pop-in lag!).
+///   - Hide (`visible == false`): saturating increment up to `255` (occluded once `>= 6` consecutive).
+[[nodiscard]] constexpr std::uint8_t UpdateDynShadowHizOcclusionFrames(std::uint8_t cur_frames,
+                                                                       bool visible,
+                                                                       bool fail_open) noexcept {
+    if (fail_open || visible) {
+        return 0u;
+    }
+    return (cur_frames < 255u) ? static_cast<std::uint8_t>(cur_frames + 1u) : 255u;
+}
+
 } // namespace BbDynShadow

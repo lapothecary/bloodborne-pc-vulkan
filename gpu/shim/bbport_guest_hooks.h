@@ -5,6 +5,8 @@
 // is checked byte for byte against the expected code (another game version: not installed).
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -95,4 +97,27 @@ void GetLocalShadowTimeSliceInfo(LocalShadowTimeSliceInfo& out) noexcept;
 /// `sub_22a0a30` (`0x22a5ccd`/`0x22a6037`) so `dantelion_gx` can emit an exact per-frame
 /// `DirectVk::Op::ClusteredLightBind` packet into the command queue before `LightAcc`.
 std::uint64_t ConsumeLastClusteredLightSnapSeqOnThread() noexcept;
+
+/// Phase 2 Enhanced Dynamic Shadows: GPU Hi-Z Point-Light Sphere Occlusion Culling mailbox
+/// between CPU 1 (`PreShadowLoopHook`) and CPU 3 (`VkGbufMdiPass`).
+inline constexpr std::size_t kDynShadowHizMaxLights = 64u;
+
+struct DynShadowHizQueryBatch {
+    std::uint64_t query_gen = 0ull; // Monotonic PreShadowLoopHook frame ID (`fid`)
+    std::uint32_t count = 0u;       // <= kDynShadowHizMaxLights
+    std::array<float, kDynShadowHizMaxLights * 4u> spheres{}; // [i*4 + 0..3] = {x, y, z, r_test}
+    std::array<std::uint16_t, kDynShadowHizMaxLights> slot_ids{};
+};
+
+struct DynShadowHizResult {
+    std::uint64_t query_gen = 0ull; // Echoed `fid` from matching query batch
+    std::uint64_t vis_mask = ~0ull; // Bit `i` == 1 -> sphere `i` is VISIBLE (0 -> OCCLUDED)
+    std::uint32_t count = 0u;       // <= kDynShadowHizMaxLights
+    std::array<std::uint16_t, kDynShadowHizMaxLights> slot_ids{};
+};
+
+void PublishDynShadowHizQuery(const DynShadowHizQueryBatch& batch) noexcept;
+bool ConsumeDynShadowHizQuery(DynShadowHizQueryBatch& out) noexcept;
+void PublishDynShadowHizResult(const DynShadowHizResult& result) noexcept;
+bool ReadDynShadowHizResult(DynShadowHizResult& out) noexcept;
 } // namespace BbGuestHooks

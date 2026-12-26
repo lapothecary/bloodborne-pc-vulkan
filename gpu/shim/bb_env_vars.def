@@ -293,6 +293,7 @@ BB_ENV(BB_DYN_SHADOW_TORCH_NEAR, TUNING, "Cubemap near clip plane in meters for 
 BB_ENV(BB_DYN_SHADOW_ENEMY_TORCH_NEAR, TUNING, "Cubemap near clip plane in meters for enemy-held Torches in Enhanced mode (default 0.28)")
 BB_ENV(BB_DYN_SHADOW_LANTERN_NEAR, TUNING, "Cubemap near clip plane in meters for player Hand Lantern in Enhanced mode (default 0.22)")
 BB_ENV(BB_DYN_SHADOW_LANTERN_SKIP_PLAYER, TUNING, "=0: disable excluding local Player Chr/equipment/lantern-cage self-casters from the waist Hand Lantern shadow cubemap in Enhanced mode (default 1)")
+BB_ENV(BB_DYN_SHADOW_HIZ_CULL, TUNING, "=0: disable GPU Hi-Z point-light sphere occlusion culling for wall-occluded promoted lights in Enhanced mode (default 1)")
 BB_ENV(BB_DYN_SHADOW_WORLD_NEAR, TUNING, "Cubemap near clip plane in meters for world/enemy point lights in Enhanced mode (default 0.14)")
 BB_ENV(BB_TORCH_INSTANT_EXTINGUISH, TUNING, "=0: keep vanilla floating flame & 1.0 s light fade-out after unequipping or hiding the Torch (default 1)")
 BB_ENV(BB_TORCH_FADEOUT_FRAMES, TUNING, "30 Hz frames for Torch PointLight smooth fade-out on unequip/hide (0..30; default 10 = 0.33 s matching equip fade-in)")

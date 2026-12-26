@@ -1628,6 +1628,50 @@ int main() {
             assert(!ClassifyPlayerHandLantern(true, true, 0.87f, 0.92f));  // Torch still false even if sticky
             assert(!ClassifyPlayerHandLantern(false, true, 0.20f, 0.98f)); // non-player-held always false
         }
+
+        //    6e. Phase 2 GPU Hi-Z Point-Light Sphere Occlusion Culling policy:
+        {
+            // Conservative padded sphere radius: r_test = r * 1.10 + 0.50 m.
+            assert(std::fabs(ComputeDynShadowHizTestRadius(0.0f) - 0.50f) < 1e-5f);
+            assert(std::fabs(ComputeDynShadowHizTestRadius(6.0f) - 7.10f) < 1e-5f);
+            assert(std::fabs(ComputeDynShadowHizTestRadius(10.0f) - 11.50f) < 1e-5f);
+
+            // Fail-open bypass: player-held, d <= 4.0 m, or d <= radius + 1.5 m -> ALWAYS bypass.
+            assert(ShouldBypassDynShadowHizCull(true, 12.0f, 4.0f));   // Torch/Lantern
+            assert(ShouldBypassDynShadowHizCull(false, 4.0f, 1.5f));   // d <= 4.0 m
+            assert(ShouldBypassDynShadowHizCull(false, 7.5f, 6.0f));   // d == r + 1.5 m
+            assert(ShouldBypassDynShadowHizCull(false, 11.0f, 10.0f)); // d < r + 1.5 m
+            assert(!ShouldBypassDynShadowHizCull(false, 7.6f, 6.0f));  // outside r + 1.5 m -> eligible
+            assert(!ShouldBypassDynShadowHizCull(false, 12.0f, 6.0f)); // distant wall-occluded lamp -> eligible
+
+            // Asymmetric hysteresis: 6 consecutive occluded frames to hide, 0 frames to re-appear!
+            std::uint8_t occ = 0u;
+            for (int f = 1; f <= 5; ++f) {
+                occ = UpdateDynShadowHizOcclusionFrames(occ, /*visible=*/false, /*fail_open=*/false);
+                assert(occ == static_cast<std::uint8_t>(f));
+                assert(occ < kDynShadowHizHideFrames);
+            }
+            occ = UpdateDynShadowHizOcclusionFrames(occ, /*visible=*/false, /*fail_open=*/false);
+            assert(occ == kDynShadowHizHideFrames); // 6th frame -> occluded!
+            assert(UpdateDynShadowHizOcclusionFrames(255u, false, false) == 255u); // saturates cleanly
+            // Instant 6 -> 0 reset on visibility (0-frame lag stepping around corner / opening door):
+            assert(UpdateDynShadowHizOcclusionFrames(occ, /*visible=*/true, /*fail_open=*/false) == 0u);
+            // Instant 6 -> 0 reset on fail-open (camera snap / stale readback / BB_DYN_SHADOW_HIZ_CULL=0):
+            assert(UpdateDynShadowHizOcclusionFrames(occ, /*visible=*/false, /*fail_open=*/true) == 0u);
+
+            // Rapid camera turn (`dot < 0.985`, > ~10 deg/frame) and camera teleport (`step > 1.5 m`) guards:
+            assert(IsDynShadowHizCameraGuardTriggered(false, true, 1.0f, 0.0f));    // missing basis -> fail-open
+            assert(!IsDynShadowHizCameraGuardTriggered(true, false, 0.0f, 100.0f)); // first frame -> no spurious trigger
+            assert(!IsDynShadowHizCameraGuardTriggered(true, true, 0.995f, 0.25f)); // smooth walk/turn -> allow
+            assert(IsDynShadowHizCameraGuardTriggered(true, true, 0.980f, 0.10f));  // sharp turn -> fail-open!
+            assert(IsDynShadowHizCameraGuardTriggered(true, true, 0.999f, 1.60f));  // camera snap/teleport -> fail-open!
+
+            // Env switch `BB_DYN_SHADOW_HIZ_CULL`: default ON, `"0"` disables.
+            assert(ParseDynShadowHizCullEnv(nullptr));
+            assert(ParseDynShadowHizCullEnv(""));
+            assert(ParseDynShadowHizCullEnv("1"));
+            assert(!ParseDynShadowHizCullEnv("0"));
+        }
     }
 
     unlink(path);

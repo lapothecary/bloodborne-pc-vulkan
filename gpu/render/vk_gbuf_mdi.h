@@ -140,6 +140,11 @@ private:
     bool EnsurePipelines();
     bool EnsureHiZPyramid(u32 src_w, u32 src_h);
     void DestroyHiZResourcesImmediate();
+    bool EnsurePointLightHiZResources();
+    void DestroyPointLightHiZResourcesImmediate();
+    void PollPointLightHiZReadbacks();
+    void RecordPointLightHiZCull(const GbufMdiFrameSubmit& frame,
+                                 const std::array<float, 3>& cur_eye);
     void RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sampled_view,
                         vk::ImageLayout depth_layout, vk::ImageAspectFlags depth_aspect_mask,
                         u32 depth_base_layer, u32 src_w, u32 src_h, u64 prof_key,
@@ -203,6 +208,28 @@ private:
     u32 prev_hiz_src_w_{0};
     u32 prev_hiz_src_h_{0};
     bool prev_hiz_proxy_active_{false};
+
+    // Enhanced Dynamic Shadows Phase 2: GPU Hi-Z Point-Light Sphere Occlusion Culling
+    // (lazy 16 KiB 8-slot host-visible coherent ring; 0 B VRAM / 0 GPU work when unused).
+    static constexpr u32 kPointLightHiZRingSlots = 8u;
+    struct PointLightHiZRingSlot {
+        bool in_flight{false};
+        u64 submit_tick{0};
+        u64 query_gen{0};
+        u32 count{0};
+        std::array<u16, 64> slot_ids{};
+    };
+    vk::UniqueDescriptorSetLayout pl_hiz_dsl_;
+    vk::UniquePipelineLayout pl_hiz_pipe_layout_;
+    vk::UniquePipeline pl_hiz_pipeline_;
+    vk::Buffer pl_hiz_ring_buf_{};
+    VmaAllocation pl_hiz_ring_alloc_{nullptr};
+    u8* pl_hiz_ring_mapped_{nullptr};
+    std::array<PointLightHiZRingSlot, kPointLightHiZRingSlots> pl_hiz_slots_{};
+    u32 pl_hiz_next_slot_{0};
+    u64 pl_hiz_last_published_gen_{0};
+    bool pl_hiz_ready_{false};
+    bool pl_hiz_failed_{false};
 
     // Graphics Pipeline Layout Contract (strictly preserved across Tier 2 and Stage 2 RT):
     //   Set 0 = GbufMdi push descriptors, Set 1 = Empty (Character Motion Vectors), Set 2 = Bindless.
