@@ -475,12 +475,13 @@ enum DisplayItem : int {
     DispItemDisplayHud,
     DispItemSubtitles,
     DispItemPerfHud,
-    // System -> Graphics (12 rendering/quality items, scrolls smoothly via PortScrollBarV):
+    // System -> Graphics (12-13 rendering/quality items, scrolls smoothly via PortScrollBarV):
     DispItemAntiAliasing,
     DispItemUpscaler,
     DispItemUpscalerMode,
     DispItemSharpness,
     DispItemFrameGeneration,
+    DispItemObjectMotion,
     DispItemTextureQuality,
     DispItemShadowQuality,
     DispItemAnisotropic,
@@ -492,12 +493,18 @@ enum DisplayItem : int {
 };
 constexpr int DisplayPageItemCount = DispItemAntiAliasing; // 13 items (0..12)
 constexpr int GraphicsPageFirstItem = DispItemAntiAliasing; // 13
-constexpr int GraphicsPageItemCount = TotalDisplayItems - GraphicsPageFirstItem; // 12 items (13..24)
+constexpr int GraphicsPageMaxItems = TotalDisplayItems - GraphicsPageFirstItem; // up to 13 items
 constexpr int kHdrPaperWhiteSteps[] = {100, 140, 180, 200, 220, 250, 280, 320, 360, 400, 450, 500};
 constexpr int kHdrPaperWhiteCount = int(sizeof(kHdrPaperWhiteSteps) / sizeof(kHdrPaperWhiteSteps[0]));
-bool active_display_is_graphics = false; ///< false = System->Display (13), true = System->Graphics (12)
+bool active_display_is_graphics = false; ///< false = System->Display (13), true = System->Graphics (12-13)
+bool IsDispTemporalMotionMode() noexcept;
+int BuildVisibleGraphicsList(int (&out)[GraphicsPageMaxItems]);
 int ActiveDisplayItemCount() {
-    return active_display_is_graphics ? GraphicsPageItemCount : DisplayPageItemCount;
+    if (!active_display_is_graphics) {
+        return DisplayPageItemCount;
+    }
+    int tmp[GraphicsPageMaxItems];
+    return BuildVisibleGraphicsList(tmp);
 }
 int ActiveDisplaySlotCount() {
     return DisplaySlotCount;
@@ -2683,10 +2690,32 @@ int GetDisplayItemSliderValue(int item_idx) {
     return -1;
 }
 
+bool IsDispTemporalMotionMode() noexcept {
+    return disp_upscaler_choice != DispUpOff || disp_aa_mode == AaTaa ||
+           disp_aa_mode == AaDlaa || disp_aa_mode == AaDlaaCnn ||
+           disp_aa_mode == AaSmaaT2x ||
+           BbSettings::EffectiveFrameGen() != BbSettings::FrameGenOff;
+}
+
+int BuildVisibleGraphicsList(int (&out)[GraphicsPageMaxItems]) {
+    int n = 0;
+    const bool show_motion = IsDispTemporalMotionMode();
+    for (int id = GraphicsPageFirstItem; id < TotalDisplayItems; ++id) {
+        if (id == DispItemObjectMotion && !show_motion) {
+            continue;
+        }
+        out[n++] = id;
+    }
+    return n;
+}
+
 int ResolveDisplayItem(int slot) {
-    const int base = ActiveDisplayFirstItem();
-    const int cnt = ActiveDisplayItemCount();
-    return base + std::clamp(display_scroll + slot, 0, cnt - 1);
+    if (!active_display_is_graphics) {
+        return std::clamp(display_scroll + slot, 0, DisplayPageItemCount - 1);
+    }
+    int items[GraphicsPageMaxItems];
+    const int cnt = BuildVisibleGraphicsList(items);
+    return items[std::clamp(display_scroll + slot, 0, cnt - 1)];
 }
 
 bool CurrentDisplayHudEnabled() {
@@ -2746,7 +2775,8 @@ bool IsDisplayInlineOnOffToggle(int item_idx) noexcept {
     // every 3+ choice option and non-On/Off selector opens the native pop-up box on Confirm.
     if (item_idx == DispItemHdr10 || item_idx == DispItemTrueBlack ||
         item_idx == DispItemDisplayHud || item_idx == DispItemSubtitles ||
-        item_idx == DispItemUiUpscale || item_idx == DispItemUiInterp) {
+        item_idx == DispItemObjectMotion || item_idx == DispItemUiUpscale ||
+        item_idx == DispItemUiInterp) {
         return true;
     }
     if (item_idx == DispItemLowLatency) {
@@ -3187,6 +3217,13 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         return;
     }
 
+    if (item_idx == DispItemObjectMotion) {
+        add_choice("Off", "Выкл");
+        add_choice("On", "Вкл");
+        out_selected_idx = s.object_motion.load(std::memory_order_relaxed) ? 1 : 0;
+        return;
+    }
+
     if (item_idx == DispItemTextureQuality) {
         add_choice("Default", "Стандарт");
         add_choice("Medium", "Среднее");
@@ -3548,6 +3585,19 @@ void RefreshDisplaySlotTexts(int slot) {
                        "Требуется видеокарта с поддержкой FSR 3.1 или NVIDIA RTX 40+ для DLSS-G");
             SetDynamic(val_id, "Unavailable", "Недоступно");
         }
+        return;
+    }
+
+    if (item_idx == DispItemObjectMotion) {
+        SetDynamic(name_id, "Character Motion Vectors", "Векторы движения персонажей");
+        SetDynamic(
+            help_id,
+            "Accurate motion vectors for characters, cloaks, and weapons to eliminate ghosting "
+            "in DLSS, DLAA, FSR, TAA, SMAA T2x, and Frame Generation (applies live; Off saves ~130 MB VRAM)",
+            "Точные векторы движения персонажей, плащей и оружия без шлейфов в DLSS, DLAA, FSR, "
+            "TAA, SMAA T2x и генерации кадров (применяется сразу; Выкл экономит ~130 МБ VRAM)");
+        const bool on = s.object_motion.load(std::memory_order_relaxed);
+        SetDynamic(val_id, on ? "On" : "Off", on ? "Вкл" : "Выкл");
         return;
     }
 
@@ -3936,8 +3986,7 @@ void ApplyDisplaySlotChoiceIndex(u8* row, int slot, int choice_idx) {
             disp_aa_mode = new_mode;
             MarkDisplayHeavyDirty();
         }
-        RefreshDisplaySlotTexts(slot);
-        UpdateDisplaySlotRowDisplay(row, slot);
+        RefreshDisplayPage();
         return;
     }
 
@@ -3991,6 +4040,20 @@ void ApplyDisplaySlotChoiceIndex(u8* row, int slot, int choice_idx) {
             }
         }
         RefreshDisplayPage();
+        return;
+    }
+
+    if (item_idx == DispItemObjectMotion) {
+        const bool want = (choice_idx != 0);
+        if (want != s.object_motion.load(std::memory_order_relaxed) ||
+            !s.object_motion_chosen.load(std::memory_order_relaxed)) {
+            s.object_motion.store(want, std::memory_order_relaxed);
+            s.object_motion_chosen.store(true, std::memory_order_relaxed);
+            BbSettings::Save();
+            BbSysInfo::LogSettingsIfChanged();
+        }
+        RefreshDisplaySlotTexts(slot);
+        UpdateDisplaySlotRowDisplay(row, slot);
         return;
     }
 
@@ -5507,6 +5570,8 @@ void ResetDisplayPageToDefaults() {
         CommitDebouncedDisplaySettings(s, true);
         SetSharpnessStep(4, false);
         s.frame_generation = BbSettings::FrameGenOff;
+        s.object_motion = true;
+        s.object_motion_chosen = false;
         s.texture_quality = 0;
         s.texture_quality_chosen = false;
         s.shadow_quality = 2;

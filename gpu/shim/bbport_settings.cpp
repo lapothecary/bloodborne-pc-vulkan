@@ -410,6 +410,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.reactive = i != 0;
     } else if (key == "object_motion") {
         v.object_motion = i != 0;
+    } else if (key == "object_motion_chosen") {
+        v.object_motion_chosen = i != 0;
     } else if (key == "reactive_scale") {
         v.reactive_scale = Clamp(f, 0.0f, 16.0f);
     } else if (key == "reactive_threshold") {
@@ -1403,6 +1405,8 @@ void Load() {
         v.effects[e] = Effects[e].default_on;
     }
     v.menu_language = MenuLanguage::English;
+    v.object_motion = true;
+    v.object_motion_chosen = false;
     SetFlyHotkey("");
     if (FILE* file = std::fopen(Path(), "r")) {
         char line[256];
@@ -1468,6 +1472,14 @@ void Load() {
             Set(v, key, value);
         }
     }
+    if (std::getenv("BB_OBJECT_MOTION")) {
+        v.object_motion_chosen = true;
+    }
+    if (!v.object_motion_chosen.load(std::memory_order_relaxed)) {
+        // One-time migration from pre-v1.3.8 bbport.ini where Save() wrote legacy default
+        // `object_motion=0` for users who never explicitly disabled Character Motion Vectors.
+        v.object_motion = true;
+    }
     if (const char* env = std::getenv("BB_ANISO")) {
         Set(v, "anisotropic", env);
     }
@@ -1524,7 +1536,6 @@ void Load() {
     BbFrameRate::SetBackgroundLimit(v.background_fps_limit.load());
     v.startup_preset = v.preset;
     v.startup_upscaler = v.upscaler;
-    v.startup_object_motion = v.object_motion;
     for (int e = 0; e < EffectCount; ++e) {
         v.startup_effects[e] = v.effects[e];
     }
@@ -1742,6 +1753,13 @@ int EffectiveUpscaler() {
     return UpscalerOff;
 }
 
+bool TemporalMotionNeeded() noexcept {
+    const auto& v = Get();
+    return EffectiveUpscaler() != UpscalerOff ||
+           v.aa_mode.load(std::memory_order_relaxed) == AaSmaaT2x ||
+           EffectiveFrameGen() != FrameGenOff;
+}
+
 void SetNativePostFxPipelineAvailable(bool available) noexcept {
     Get().native_postfx_pipeline_available.store(available, std::memory_order_relaxed);
 }
@@ -1813,6 +1831,9 @@ void Save() {
     put("jitter", flag(v.jitter));
     put("reactive", flag(v.reactive));
     put("object_motion", flag(v.object_motion));
+    if (v.object_motion_chosen.load(std::memory_order_relaxed)) {
+        put("object_motion_chosen", "1");
+    }
     put("reactive_scale", fixed(v.reactive_scale, 2));
     put("reactive_threshold", fixed(v.reactive_threshold, 2));
     put("reactive_max", fixed(v.reactive_max, 2));

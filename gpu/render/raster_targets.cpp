@@ -623,8 +623,7 @@ bool Rasterizer::InspectMtPassTargets(
         return fail(3);
     }
     const bool has_motion_mv =
-        key.motion_vectors != 0u && ((upscaler && upscaler->Enabled()) ||
-                                     (camera_motion && camera_motion->DebugOverlay()));
+        key.motion_vectors != 0u && object_motion && object_motion->Enabled();
     if (key.motion_vectors != 0u && !has_motion_mv) {
         return fail(3);
     }
@@ -1553,9 +1552,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         const auto* depth = db_desc.first ? &texture_cache.GetImage(db_desc.first).info : nullptr;
         FrameCapture::BeginPass(colors.data(), state.num_color_attachments, depth);
     }
-    if (key.motion_vectors &&
-        (ObjectMotion::IsRuntimeActive(upscaler.get(), camera_motion.get()) ||
-         (object_motion && object_motion->Enabled()))) {
+    if (key.motion_vectors && object_motion && object_motion->Enabled()) {
         object_motion->Attach(state, state.width, state.height); // the G-buffer's motion target
     }
     return state;

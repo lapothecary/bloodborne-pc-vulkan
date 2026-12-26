@@ -1,20 +1,68 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Exercise the actual SPIR-V backend without opening a window or loading the game.
 // Output is validated by spirv-val (see docs/upscaler.md).
+#include <cassert>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <setjmp.h>
+#include <span>
 #include "shader/backend/spirv/emit_spirv.h"
 #include "shader/ir/ir_emitter.h"
 
+namespace {
+
+bool HasDescriptorSet1Binding0(std::span<const u32> spv) {
+    constexpr u32 kMagic = 0x07230203u;
+    constexpr u32 kOpFunction = 54u;
+    constexpr u32 kOpDecorate = 71u;
+    constexpr u32 kDecoBinding = 33u;
+    constexpr u32 kDecoDescriptorSet = 34u;
+    if (spv.size() < 5u || spv[0] != kMagic) {
+        return false;
+    }
+    u32 set1_var = 0u;
+    for (size_t pos = 5u; pos < spv.size();) {
+        const u32 wc = spv[pos] >> 16;
+        const u32 op = spv[pos] & 0xFFFFu;
+        if (wc == 0u || pos + wc > spv.size() || op == kOpFunction) {
+            break;
+        }
+        if (op == kOpDecorate && wc == 4u && spv[pos + 2] == kDecoDescriptorSet &&
+            spv[pos + 3] == 1u) {
+            set1_var = spv[pos + 1];
+            break;
+        }
+        pos += wc;
+    }
+    if (set1_var == 0u) {
+        return false;
+    }
+    for (size_t pos = 5u; pos < spv.size();) {
+        const u32 wc = spv[pos] >> 16;
+        const u32 op = spv[pos] & 0xFFFFu;
+        if (wc == 0u || pos + wc > spv.size() || op == kOpFunction) {
+            break;
+        }
+        if (op == kOpDecorate && wc == 4u && spv[pos + 1] == set1_var &&
+            spv[pos + 2] == kDecoBinding && spv[pos + 3] == 0u) {
+            return true;
+        }
+        pos += wc;
+    }
+    return false;
+}
+
+} // namespace
 
 int main(int argc, char** argv) {
     using namespace Shader;
     const std::filesystem::path dir = argc > 1 ? argv[1] : ".";
     std::filesystem::create_directories(dir);
-    MotionVectors::params_address = 0x10000;
-    MotionVectors::positions_address = 0x20000;
+    // Session-independent Set 1 UBO: must emit valid SPIR-V even with zero global addresses.
+    MotionVectors::params_address = 0;
+    MotionVectors::positions_address = 0;
     for (bool vertex : {true, false}) {
         for (bool motion : {false, true}) {
             Info info{};
@@ -52,6 +100,19 @@ int main(int argc, char** argv) {
             profile.support_int64 = true;
             Backend::Bindings bindings{};
             const auto code = Backend::SPIRV::EmitSPIRV(profile, runtime, program, bindings);
+            if (vertex) {
+                const bool has_set1 = HasDescriptorSet1Binding0(code);
+                if (motion && !has_set1) {
+                    std::fprintf(stderr,
+                                 "FAIL: vertex-motion.spv missing OpDecorate DescriptorSet 1 / Binding 0\n");
+                    return 1;
+                }
+                if (!motion && has_set1) {
+                    std::fprintf(stderr,
+                                 "FAIL: vertex-plain.spv unexpectedly contains DescriptorSet 1\n");
+                    return 1;
+                }
+            }
             const auto path = dir / (std::string(vertex ? "vertex" : "fragment") +
                                       (motion ? "-motion.spv" : "-plain.spv"));
             std::ofstream out(path, std::ios::binary);
@@ -59,4 +120,5 @@ int main(int argc, char** argv) {
             if (!out) { return 1; }
         }
     }
+    std::puts("PASS: motion-shader-test (Set 1 Binding 0 UBO emitted with zero global addresses)");
 }

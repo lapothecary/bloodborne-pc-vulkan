@@ -8,6 +8,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <mutex>
 #include "upscale/motion_history.h"
 
@@ -30,12 +31,28 @@ public:
 
     /// Canonical runtime predicate for 7-MRT (`0xBF`) Object Motion Vectors shared across
     /// `PipelineCache`, `Rasterizer::BeginRenderingFull`, and `VkGbufMdiPass` so 6-MRT vs 8-MRT
-    /// attachment selection never disagrees across FXAA, TAA, DLAA, FSR, DLSS, or Debug Overlay.
+    /// attachment selection never disagrees across FXAA, TAA, DLAA, FSR, DLSS, SMAA T2x, FG, or
+    /// Debug Overlay. Frame-latched by `SyncRuntimeState()` at display-pass boundaries.
     [[nodiscard]] static bool IsRuntimeActive(const TemporalUpscaler* upscaler,
                                               const CameraMotion* camera_motion) noexcept;
+    [[nodiscard]] static bool IsRuntimeActiveFast() noexcept {
+        return s_runtime_active.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] static bool IsSupportedFast() noexcept {
+        return s_supported.load(std::memory_order_acquire);
+    }
 
+    [[nodiscard]] bool Supported() const noexcept {
+        return supported;
+    }
     [[nodiscard]] bool Enabled() const noexcept {
-        return enabled;
+        return active.load(std::memory_order_acquire);
+    }
+    /// Permanent Set 1 descriptor set pointing to the 16-byte host-mapped `addr_buffer`
+    /// (`{params_bda, positions_bda}`, `{0, 0}` when dormant). Always valid while `ObjectMotion`
+    /// lives so cached `vs.motion_vectors` pipelines can bind Set 1 unconditionally.
+    [[nodiscard]] vk::DescriptorSet AddrSet() const noexcept {
+        return addr_set;
     }
 
     using DrawInfo = Motion::Draw;
@@ -66,8 +83,14 @@ public:
     /// whose `BeginRendering` was subsequently skipped (so the next pass still clears slot 7).
     void RollbackUnrenderedClear(u32 width, u32 height) noexcept;
 
-    /// Start of a frame (display pass).
-    void OnFrameStart();
+    /// Synchronize active/dormant state at frame boundary: lazily allocates ~65/129 MiB buffers
+    /// on first activation and reclaims VRAM via `scheduler.DeferOperation` after >= 60 idle frames.
+    /// Returns true if the active state transitioned (`OFF -> ON` or `ON -> OFF`).
+    /// Must be called unconditionally once per frame (even when `CameraMotion::Enabled()` is false).
+    bool SyncRuntimeState(bool temporal_consumer_available, bool debug_overlay);
+    /// Start of a frame (display pass). Calls `SyncRuntimeState` then prepares the active ring.
+    /// Returns true if the active state transitioned.
+    bool OnFrameStart(bool temporal_consumer_available = true, bool debug_overlay = false);
     void InvalidateHistory() {
         std::scoped_lock lk{mt_mutex};
         history.NextFrame();
@@ -113,28 +136,47 @@ private:
     /// destroyed once the GPU is done with it, without waiting).
     Target& GetTarget(u32 width, u32 height);
     void AdvanceCpuHistoryToFlipLocked(u32 flip_epoch);
+    bool AllocateBuffers();
+    void TryReclaimDormantResources();
 
     const Instance& instance;
     Scheduler& scheduler;
-    bool enabled = false;
+    bool supported = false;
+    std::atomic<bool> active{false};
+    static inline std::atomic<bool> s_runtime_active{false};
+    static inline std::atomic<bool> s_supported{false};
 
     // Parameter ring (host visible): FrameSlots frames of ParamsPerFrame entries (two u32x4),
     // element 0 all zero (motion off).
     static constexpr u32 FrameSlots = 4;
     static constexpr u32 ParamsPerFrame = 8192;
     // Positions (device local): two halves (current/previous frame) of vec4; element 0 is reserved.
-    static constexpr u32 PositionsPerFrame = 4u << 20;
+    // Compact 2M-vertex profile (~64 MiB) on <= 6.5 GiB GPUs saves 64 MiB DeviceLocal (refs #81).
+    static constexpr u32 DefaultPositionsPerFrame = 4u << 20;
+    static constexpr u32 CompactPositionsPerFrame = 2u << 20;
+    static constexpr u32 IdleReclaimFrames = 60;
+    u32 positions_per_frame = DefaultPositionsPerFrame;
     mutable std::mutex mt_mutex;
-    Motion::History history{PositionsPerFrame};
+    Motion::History history;
     Motion::IndexRangeCache index_ranges;
     std::array<u64, FrameSlots> params_ticks{};
     std::array<u32, FrameSlots> slot_params_used{};
     u32 cpu_flip_epoch{~0u};
+    u32 idle_frames = 0;
+    u32 last_idle_flip_epoch{~0u};
+    // Permanent 16-byte Set 1 UBO ({params_bda, positions_bda}) created in constructor.
+    vk::Buffer addr_buffer{};
+    VmaAllocation addr_allocation{};
+    u64* addr_mapped = nullptr;
+    vk::UniqueDescriptorPool addr_pool{};
+    vk::DescriptorSet addr_set{};
+    // Lazily allocated heavy buffers (~1 MiB params + ~64/128 MiB positions).
     vk::Buffer params_buffer{};
     VmaAllocation params_allocation{};
-    u32* params_mapped{};
+    u32* params_mapped = nullptr;
     vk::Buffer positions_buffer{};
     VmaAllocation positions_allocation{};
+    bool alloc_failed_logged = false;
 
     u64 frame = 0;
     std::array<Target, MaxTargets> targets;

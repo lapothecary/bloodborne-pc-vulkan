@@ -128,6 +128,7 @@ Instance::~Instance() {
     if (auto* dlss = Dlss::Get()) {
         dlss->Shutdown();
     }
+    motion_addr_set_layout.reset();
     for (VmaPool& pool : world_bc_pools) {
         if (pool) {
             vmaDestroyPool(allocator, pool);
@@ -800,6 +801,17 @@ void Instance::CreateDevice() {
     }
     device = Check<"create the Vulkan device">(std::move(created));
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
+    const vk::DescriptorSetLayoutBinding motion_addr_binding{
+        .binding = 0u,
+        .descriptorType = vk::DescriptorType::eUniformBuffer,
+        .descriptorCount = 1u,
+        .stageFlags = vk::ShaderStageFlagBits::eVertex,
+    };
+    motion_addr_set_layout = Check<"create motion address set layout">(
+        device->createDescriptorSetLayoutUnique({
+            .bindingCount = 1u,
+            .pBindings = &motion_addr_binding,
+        }));
     // An extension the driver lists and enables but whose commands it does not resolve counts
     // as missing: calling them jumped to address 0 (NVIDIA 595, #161; Intel ANV, #177).
     const auto& dispatch = VULKAN_HPP_DEFAULT_DISPATCHER;

@@ -676,7 +676,32 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
     info.Deserialize(ar);
     spec.info = &info;
     spec.NormalizeUnboundDefaults(profile);
-    return !(info.hw_stage == Shader::HwStage::Vertex && spec.runtime_info.hw.vs.motion_vectors);
+    return true;
+}
+
+// Verify a cached `vs.motion_vectors` SPIR-V module uses the session-independent Set 1
+// (`DescriptorSet 1`) UBO for motion buffer addresses instead of legacy hardcoded BDA literals.
+bool IsMotionVsSet1UboSpv(std::span<const u32> spv) noexcept {
+    constexpr u32 kMagic = 0x07230203u;
+    constexpr u32 kOpFunction = 54u;
+    constexpr u32 kOpDecorate = 71u;
+    constexpr u32 kDecoDescriptorSet = 34u;
+    if (spv.size() < 5u || spv[0] != kMagic) {
+        return false;
+    }
+    for (size_t pos = 5u; pos < spv.size();) {
+        const u32 wc = spv[pos] >> 16;
+        const u32 op = spv[pos] & 0xFFFFu;
+        if (wc == 0u || pos + wc > spv.size() || op == kOpFunction) {
+            break;
+        }
+        if (op == kOpDecorate && wc == 4u && spv[pos + 2] == kDecoDescriptorSet &&
+            spv[pos + 3] == 1u) {
+            return true;
+        }
+        pos += wc;
+    }
+    return false;
 }
 
 // Verify a cached `fs.motion_vectors` SPIR-V module writes the packed RG32UI (`uvec2`)
@@ -1600,6 +1625,11 @@ void PipelineCache::WarmUp() {
                     if (Shader::Backend::SPIRV::EnsureClipDistanceInitializedInSpv(spv)) {
                         upgraded_from_raw = !bypass_opt_cache;
                     }
+                    if (item.program->info.hw_stage == Shader::HwStage::Vertex &&
+                        item.spec.runtime_info.hw.vs.motion_vectors &&
+                        !IsMotionVsSet1UboSpv(spv)) {
+                        continue;
+                    }
                     if (item.program->info.hw_stage == Shader::HwStage::Fragment &&
                         item.spec.runtime_info.hw.fs.motion_vectors && !IsMotionFsRg32uiSpv(spv)) {
                         continue;
@@ -2115,6 +2145,11 @@ void PipelineCache::WarmUp() {
                     }
                     if (Shader::Backend::SPIRV::EnsureClipDistanceInitializedInSpv(spv)) {
                         upgraded = !bypass_opt_cache;
+                    }
+                    if (item.program->info.hw_stage == Shader::HwStage::Vertex &&
+                        item.spec.runtime_info.hw.vs.motion_vectors &&
+                        !IsMotionVsSet1UboSpv(spv)) {
+                        continue;
                     }
                     if (item.program->info.hw_stage == Shader::HwStage::Fragment &&
                         item.spec.runtime_info.hw.fs.motion_vectors && !IsMotionFsRg32uiSpv(spv)) {

@@ -67,40 +67,68 @@ void ConvertPositionToClipSpace(EmitContext& ctx) {
 
 // Object motion vectors (runtime_info.h, MotionVectors). The vertex shader stores its
 // clip position for this frame and loads the one of the previous frame (same draw, same
-// vertex), both by buffer device address. Disabled accesses are branched around: a shared
-// scratch element would race between all the inactive vertex invocations.
+// vertex), using base pointers from the Set 1 UBO (`motion_addr_ubo`) so the SPIR-V binary
+// is 100% session-independent and disk-cacheable. Static/still draws (`param_index == 0`)
+// short-circuit before touching the UBO or BDA buffers.
 void EmitVertexMotion(EmitContext& ctx) {
     const Id u32_type = ctx.U32[1];
+    const Id bool_type = ctx.U1[1];
     const Id position = ctx.OpLoad(ctx.F32[4], ctx.output_position);
-    const Id param_ptr = ctx.OpAccessChain(ctx.TypePointer(spv::StorageClass::PushConstant, u32_type),
-                                           ctx.push_data_block,
-                                           ctx.ConstU32(PushData::MotionParamIndex));
+    const Id default_prev =
+        ctx.OpCompositeInsert(ctx.F32[4], ctx.f32_zero_value, position, 2u);
+    const Id param_ptr = ctx.OpAccessChain(
+        ctx.TypePointer(spv::StorageClass::PushConstant, u32_type), ctx.push_data_block,
+        ctx.ConstU32(PushData::MotionParamIndex));
     const Id param_index = ctx.OpLoad(u32_type, param_ptr);
-    const auto address = [&](u64 base, Id index, u32 stride) {
-        return ctx.OpIAdd(ctx.U64, ctx.Constant(ctx.U64, base),
+
+    // Emit camera-motion fallback first; active animated draws overwrite `motion_out_prev` on load.
+    ctx.OpStore(ctx.motion_out_cur, position);
+    ctx.OpStore(ctx.motion_out_prev, default_prev);
+
+    const Id has_param = ctx.OpINotEqual(bool_type, param_index, ctx.u32_zero_value);
+    const Id active_label = ctx.OpLabel();
+    const Id active_merge = ctx.OpLabel();
+    ctx.OpSelectionMerge(active_merge, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(has_param, active_label, active_merge);
+    ctx.AddLabel(active_label);
+
+    const Id ubo_u64_ptr = ctx.TypePointer(spv::StorageClass::Uniform, ctx.U64);
+    const Id params_base = ctx.OpLoad(
+        ctx.U64, ctx.OpAccessChain(ubo_u64_ptr, ctx.motion_addr_ubo, ctx.u32_zero_value));
+    const Id positions_base = ctx.OpLoad(
+        ctx.U64, ctx.OpAccessChain(ubo_u64_ptr, ctx.motion_addr_ubo, ctx.u32_one_value));
+    const Id addrs_valid = ctx.OpLogicalAnd(
+        bool_type, ctx.OpINotEqual(bool_type, params_base, ctx.u64_zero_value),
+        ctx.OpINotEqual(bool_type, positions_base, ctx.u64_zero_value));
+
+    const Id valid_label = ctx.OpLabel();
+    const Id valid_merge = ctx.OpLabel();
+    ctx.OpSelectionMerge(valid_merge, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(addrs_valid, valid_label, valid_merge);
+    ctx.AddLabel(valid_label);
+
+    const auto address = [&](Id base, Id index, u32 stride) {
+        return ctx.OpIAdd(ctx.U64, base,
                           ctx.OpIMul(ctx.U64, ctx.OpUConvert(ctx.U64, index),
                                      ctx.Constant(ctx.U64, u64(stride))));
     };
     const Id u32x4_ptr = ctx.TypePointer(spv::StorageClass::PhysicalStorageBuffer, ctx.U32[4]);
     const Id f32x4_ptr = ctx.TypePointer(spv::StorageClass::PhysicalStorageBuffer, ctx.F32[4]);
-    const Id params = ctx.OpLoad(
-        ctx.U32[4],
-        ctx.OpConvertUToPtr(u32x4_ptr, address(MotionVectors::params_address, param_index, 32)),
-        spv::MemoryAccessMask::Aligned, 16u);
+    const Id params_addr = address(params_base, param_index, 32);
+    const Id params = ctx.OpLoad(ctx.U32[4], ctx.OpConvertUToPtr(u32x4_ptr, params_addr),
+                                 spv::MemoryAccessMask::Aligned, 16u);
     const Id store_base = ctx.OpCompositeExtract(u32_type, params, 0u);
     const Id load_base = ctx.OpCompositeExtract(u32_type, params, 1u);
     const Id vertices = ctx.OpCompositeExtract(u32_type, params, 2u);
     const Id flags = ctx.OpCompositeExtract(u32_type, params, 3u);
-    const Id offsets = ctx.OpLoad(
-        ctx.U32[4], ctx.OpConvertUToPtr(u32x4_ptr,
-            address(MotionVectors::params_address + 16, param_index, 32)),
-        spv::MemoryAccessMask::Aligned, 16u);
+    const Id offsets_addr = ctx.OpIAdd(ctx.U64, params_addr, ctx.Constant(ctx.U64, u64(16)));
+    const Id offsets = ctx.OpLoad(ctx.U32[4], ctx.OpConvertUToPtr(u32x4_ptr, offsets_addr),
+                                  spv::MemoryAccessMask::Aligned, 16u);
     const Id first_vertex = ctx.OpCompositeExtract(u32_type, offsets, 0u);
     const Id first_instance = ctx.OpCompositeExtract(u32_type, offsets, 1u);
     const Id instances = ctx.OpCompositeExtract(u32_type, offsets, 2u);
     const Id vertex = ctx.OpISub(u32_type, ctx.OpLoad(u32_type, ctx.vertex_index), first_vertex);
     const Id instance = ctx.OpISub(u32_type, ctx.OpLoad(u32_type, ctx.instance_id), first_instance);
-    const Id bool_type = ctx.U1[1];
     const Id in_range = ctx.OpLogicalAnd(bool_type, ctx.OpULessThan(bool_type, vertex, vertices),
                                          ctx.OpULessThan(bool_type, instance, instances));
     const Id slot = ctx.OpIAdd(u32_type, vertex, ctx.OpIMul(u32_type, instance, vertices));
@@ -117,8 +145,7 @@ void EmitVertexMotion(EmitContext& ctx) {
     ctx.OpSelectionMerge(store_merge, spv::SelectionControlMask::MaskNone);
     ctx.OpBranchConditional(do_store, store_label, store_merge);
     ctx.AddLabel(store_label);
-    const Id store_address = address(MotionVectors::positions_address,
-                                     ctx.OpIAdd(u32_type, store_base, slot), 16);
+    const Id store_address = address(positions_base, ctx.OpIAdd(u32_type, store_base, slot), 16);
     // Every indexed-draw invocation for the same vertex produces the identical clip position,
     // so one aligned 16-byte vec4 store eliminates 4x Device-scope L2/VRAM atomic stalls.
     ctx.OpStore(ctx.OpConvertUToPtr(f32x4_ptr, store_address), position,
@@ -132,16 +159,21 @@ void EmitVertexMotion(EmitContext& ctx) {
     ctx.OpBranchConditional(do_load, load_label, load_merge);
     ctx.AddLabel(load_label);
     const Id loaded = ctx.OpLoad(
-        ctx.F32[4], ctx.OpConvertUToPtr(f32x4_ptr, address(MotionVectors::positions_address,
-            ctx.OpIAdd(u32_type, load_base, slot), 16)), spv::MemoryAccessMask::Aligned, 16u);
+        ctx.F32[4],
+        ctx.OpConvertUToPtr(f32x4_ptr,
+                            address(positions_base, ctx.OpIAdd(u32_type, load_base, slot), 16)),
+        spv::MemoryAccessMask::Aligned, 16u);
+    const Id valid_prev =
+        ctx.OpCompositeInsert(ctx.F32[4], ctx.Constant(ctx.F32[1], 1.0f), loaded, 2u);
+    ctx.OpStore(ctx.motion_out_prev, valid_prev);
     ctx.OpBranch(load_merge);
     ctx.AddLabel(load_merge);
-    Id previous = ctx.OpPhi(ctx.F32[4], position, store_merge, loaded, load_label);
-    const Id valid = ctx.OpSelect(ctx.F32[1], do_load, ctx.Constant(ctx.F32[1], 1.0f),
-                                  ctx.Constant(ctx.F32[1], 0.0f));
-    previous = ctx.OpCompositeInsert(ctx.F32[4], valid, previous, 2u);
-    ctx.OpStore(ctx.motion_out_cur, position);
-    ctx.OpStore(ctx.motion_out_prev, previous);
+
+    ctx.OpBranch(valid_merge);
+    ctx.AddLabel(valid_merge);
+
+    ctx.OpBranch(active_merge);
+    ctx.AddLabel(active_merge);
 }
 
 // Screen-space motion (previous minus current, pixels) through the viewport scale; z = valid.

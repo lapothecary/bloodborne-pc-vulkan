@@ -317,7 +317,10 @@ struct Values {
     std::atomic<float> sharpness{0.80f};
     std::atomic<bool> jitter{true};
     std::atomic<bool> reactive{false};
-    std::atomic<bool> object_motion{false};
+    std::atomic<bool> object_motion{true};
+    std::atomic<bool> object_motion_chosen{false};
+    /// Runtime GPU capability for ObjectMotion (`0 = pre-init`, `1 = unsupported`, `2 = supported`).
+    std::atomic<std::uint8_t> object_motion_support_state{0};
     std::atomic<float> reactive_scale{1.0f};
     std::atomic<float> reactive_threshold{0.2f};
     std::atomic<float> reactive_max{0.9f};
@@ -635,7 +638,6 @@ struct Values {
     /// Startup settings for the explicit BB_RENDER_RES compatibility patch only.
     int startup_preset = NativeAA;
     int startup_upscaler = UpscalerFsr3;
-    bool startup_object_motion = true;
     bool startup_effects[EffectCount]{};
     int startup_model_lod = 0;
     /// The output the startup patch was made for (BB_OUTPUT_RES), else 0x0.
@@ -663,6 +665,9 @@ void ConfigureVramDefaults(std::uint64_t vram_bytes);
 /// Startup-patched scene dimensions cannot change until run.sh prepares a new image.
 bool FixedRenderSession();
 int EffectiveUpscaler();
+/// True whenever any temporal consumer that uses motion vectors is active:
+/// DLSS / DLAA / FSR 3.1 / FSR 4 / FSR 4.1.1 / TAA, SMAA T2x, or standalone Frame Generation.
+bool TemporalMotionNeeded() noexcept;
 /// True only when Native Vulkan PostFX is both enabled in settings and active at runtime
 /// (DirectVk V5 NativePostFX sub-feature enabled and 04_SceneRenderer dispatch hook installed).
 /// Returns false under legacy PM4 bisection (`BB_DIRECT_VULKAN=0` or skipped 04_SceneRenderer).

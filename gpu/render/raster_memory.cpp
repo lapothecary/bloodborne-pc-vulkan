@@ -2264,7 +2264,7 @@ void Rasterizer::DrawCsmDynamicOverlay(const GraphicsPipeline* pipeline,
     Runtime::NoteCsmDynamicOverlay();
 
     *patched_img_info = saved_img_info;
-    bound_graphics_pipeline = vk::Pipeline{};
+    InvalidateBoundGraphicsState();
     // `overlay_pipe` omits VK_DYNAMIC_STATE_VERTEX_INPUT_EXT, disturbing prior
     // vkCmdSetVertexInputEXT state; bump the descriptor/vertex state epoch so
     // EmitVertexBuffers re-emits vertex input state on the next draw.
@@ -2465,7 +2465,7 @@ bool Rasterizer::DrawCsmNormalShadow(const GraphicsPipeline* pipeline,
                     cb0_img.info.size.width, cb0_img.info.size.height, y_flip);
     }
 
-    bound_graphics_pipeline = vk::Pipeline{};
+    InvalidateBoundGraphicsState();
     scheduler.BumpDescriptorStateEpoch();
     scheduler.GetDynamicState().Invalidate();
     return true;
@@ -2606,10 +2606,7 @@ void Rasterizer::DirectNativePostProcess(const BbCp::DirectVk::NativePostProcess
     }
     if (native_postfx->Execute(args, upscaler.get(), last_scene_depth_id, last_scene_depth_uid,
                                camera_motion.get(), FrameMbFpsQ4())) {
-        bound_graphics_pipeline = nullptr;
-        bound_graphics_epoch = 0;
-        bound_bucket_pipeline.fill(nullptr);
-        bound_bucket_epoch.fill(0);
+        InvalidateBoundGraphicsState();
     }
 }
 
@@ -2624,10 +2621,7 @@ void Rasterizer::DirectGenerateMipsSpd(const BbCp::DirectVk::GenerateMipsSpdArgs
         FlushPendingHleCopies(*this);
     }
     if (ssr_spd->Execute(args)) {
-        bound_graphics_pipeline = nullptr;
-        bound_graphics_epoch = 0;
-        bound_bucket_pipeline.fill(nullptr);
-        bound_bucket_epoch.fill(0);
+        InvalidateBoundGraphicsState();
     }
 }
 
@@ -2831,10 +2825,7 @@ void Rasterizer::DirectShadowMdiDraw(const BbCp::DirectVk::ShadowMdiDrawArgs& ar
             prepared_pass.valid = false;
             native_stage_a_pass.valid = false;
             native_stage_a_pass.has_dyn = false;
-            bound_graphics_epoch = 0;
-            bound_graphics_pipeline = nullptr;
-            bound_bucket_pipeline.fill(nullptr);
-            bound_bucket_epoch.fill(0);
+            InvalidateBoundGraphicsState();
             scheduler.BumpDescriptorStateEpoch();
             scheduler.GetDynamicState().Invalidate();
             if (native_consumer) {
@@ -2871,10 +2862,7 @@ void Rasterizer::DirectShadowMdiDraw(const BbCp::DirectVk::ShadowMdiDrawArgs& ar
         prepared_pass.valid = false;
         native_stage_a_pass.valid = false;
         native_stage_a_pass.has_dyn = false;
-        bound_graphics_epoch = 0;
-        bound_graphics_pipeline = nullptr;
-        bound_bucket_pipeline.fill(nullptr);
-        bound_bucket_epoch.fill(0);
+        InvalidateBoundGraphicsState();
         scheduler.BumpDescriptorStateEpoch();
         scheduler.GetDynamicState().Invalidate();
         if (native_consumer) {
@@ -3434,16 +3422,13 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
     }
 
     if (executed) {
-        // ExecuteFrame calls `scheduler.EndRendering()` (and in Active mode binds native 6-MRT
-        // G-Buffer pipelines/dynamic state/Set 2): invalidate ALL cached pass, pipeline, and
-        // dynamic-state memos so the following legacy draw rebinds cleanly with zero corruption.
+        // ExecuteFrame calls `scheduler.EndRendering()` (and in Active mode binds native 6/7-MRT
+        // G-Buffer pipelines/dynamic state/empty Set 1/Set 2): invalidate ALL cached pass, pipeline,
+        // Set 1 motion layout, and dynamic-state memos so the following legacy draw rebinds cleanly.
         begin_memo.valid = false;
         prepared_pass.valid = false;
         native_stage_a_pass.valid = false;
-        bound_graphics_epoch = 0;
-        bound_graphics_pipeline = nullptr;
-        bound_bucket_pipeline.fill(nullptr);
-        bound_bucket_epoch.fill(0);
+        InvalidateBoundGraphicsState();
         scheduler.BumpDescriptorStateEpoch();
         scheduler.GetDynamicState().Invalidate();
         if (native_consumer) {

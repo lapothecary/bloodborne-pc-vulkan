@@ -3393,16 +3393,44 @@ void DrawSettingsTabBody(bool& keep_open) {
         }
         ImGui::EndDisabled();
         ImGui::EndDisabled();
-        Checkbox(BbSettings::MenuText("Character motion vectors", "Векторы движения персонажей"),
-                 s.object_motion);
+        const bool temporal_needed = BbSettings::TemporalMotionNeeded();
+        const bool debug_motion =
+            s.debug_view.load(std::memory_order_relaxed) == BbSettings::DebugMotion;
+        const u8 om_sup = s.object_motion_support_state.load(std::memory_order_relaxed);
+        const bool om_unsupported = (om_sup == 1u);
+        ImGui::BeginDisabled(om_unsupported || (!temporal_needed && !debug_motion));
+        bool om_val = s.object_motion.load(std::memory_order_relaxed);
+        if (ImGui::Checkbox(
+                BbSettings::MenuText("Character motion vectors", "Векторы движения персонажей"),
+                &om_val)) {
+            s.object_motion.store(om_val, std::memory_order_relaxed);
+            s.object_motion_chosen.store(true, std::memory_order_relaxed);
+            BbSettings::Save();
+            BbSysInfo::LogSettingsIfChanged();
+        }
+        ImGui::EndDisabled();
+        if (om_unsupported) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f), "%s",
+                               BbSettings::MenuText("[unsupported]", "[не поддерживается]"));
+        } else if (!temporal_needed && !debug_motion) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", BbSettings::MenuText(
+                                          "[dormant on FXAA/SMAA/Off]",
+                                          "[неактивно при FXAA/SMAA/Выкл]"));
+        } else if (om_val) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.45f, 1.0f), "%s",
+                               BbSettings::MenuText("[active]", "[активно]"));
+        }
         Hint(BbSettings::MenuText(
-            "Accurate vectors for animated objects: clothing and weapons break up less "
-            "during movement. The static scene does not get an additional pass. "
-            "Changes apply after restarting the game.",
-            "Точные векторы для анимированных объектов: одежда и оружие меньше рассыпаются "
-            "при движении. Статичная сцена не получает дополнительный проход. "
-            "Изменение применяется после перезапуска игры."));
-        ImGui::BeginDisabled(!temporal_on);
+            "Accurate motion vectors for characters, cloaks, and weapons to eliminate ghosting "
+            "in DLSS, DLAA, FSR, TAA, SMAA T2x, and Frame Generation. Applies live (dormant with "
+            "0 MB VRAM on FXAA / SMAA 1x / Off; Off saves ~130 MB VRAM).",
+            "Точные векторы движения персонажей, плащей и оружия без шлейфов в DLSS, DLAA, FSR, "
+            "TAA, SMAA T2x и генерации кадров. Применяется сразу (неактивно и 0 МБ VRAM при "
+            "FXAA / SMAA 1x / Выкл; Выкл экономит ~130 МБ VRAM)."));
+        ImGui::BeginDisabled(!temporal_needed);
         bool show_motion = s.debug_view == BbSettings::DebugMotion;
         if (ImGui::Checkbox(BbSettings::MenuText("Show motion vectors (debug)",
                                                  "Показать векторы движения (отладка)"),
@@ -4097,8 +4125,7 @@ void DrawSettingsTabBody(bool& keep_open) {
     }
     BbGuestHooks::ApplyGameEffects();
 
-    bool restart =
-        s.object_motion != s.startup_object_motion || BbSettings::ResolutionNeedsRestart();
+    bool restart = BbSettings::ResolutionNeedsRestart();
     for (int e = 0; e < BbSettings::EffectCount; ++e) {
         restart |= !BbSettings::IsHotEffect(e) && s.effects[e] != s.startup_effects[e];
     }

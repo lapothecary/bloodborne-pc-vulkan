@@ -1009,6 +1009,7 @@ bool VkMtDirectRecorder::BeginWorkerPass(u32 worker_id, const MtPassInheritanceD
     w.recorded_draws = 0;
     ++w.desc_epoch_counter;
     w.bound_pipeline = vk::Pipeline{};
+    w.bound_motion_set1_layout = vk::PipelineLayout{};
     w.push_tracker.InvalidateAll();
     w.pso_state.ResetForPass();
     w.local_stats.Reset();
@@ -1055,6 +1056,7 @@ vk::CommandBuffer VkMtDirectRecorder::EndWorkerPass(u32 worker_id, u64* out_cmd_
     w->active_occ_block_id = 0xFFFFu;
     w->is_recording = false;
     w->bound_pipeline = vk::Pipeline{};
+    w->bound_motion_set1_layout = vk::PipelineLayout{};
     w->push_tracker.InvalidateAll();
     return cmdbuf;
 }
@@ -1082,6 +1084,7 @@ void VkMtDirectRecorder::AbortWorkerPass(u32 worker_id) noexcept {
     w->is_recording = false;
     w->recorded_draws = 0;
     w->bound_pipeline = vk::Pipeline{};
+    w->bound_motion_set1_layout = vk::PipelineLayout{};
     w->push_tracker.InvalidateAll();
 }
 
@@ -1188,7 +1191,8 @@ vk::Sampler VkMtDirectRecorder::ResolveSampler(u32 worker_id, const Gcn::Sampler
 
 void VkMtDirectRecorder::PushGraphicsResources(
     u32 worker_id, vk::PipelineLayout layout, bool uses_push_descriptors,
-    const Shader::PushData& push_data, std::span<const vk::WriteDescriptorSet> set_writes) {
+    const Shader::PushData& push_data, std::span<const vk::WriteDescriptorSet> set_writes,
+    bool has_motion_set1) {
     if (worker_id >= kMaxWorkers) {
         return;
     }
@@ -1196,6 +1200,24 @@ void VkMtDirectRecorder::PushGraphicsResources(
     if (!w || !w->is_recording || !w->active_cmdbuf) {
         return;
     }
+
+    const auto sync_motion_set1 = [&]() {
+        if (!has_motion_set1) {
+            if (w->bound_motion_set1_layout != layout) {
+                w->bound_motion_set1_layout = vk::PipelineLayout{};
+            }
+            return;
+        }
+        if (w->bound_motion_set1_layout != layout) {
+            if (auto* om = rasterizer.GetObjectMotion()) {
+                if (const vk::DescriptorSet motion_set1 = om->AddrSet()) {
+                    w->active_cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout,
+                                                        1u, 1u, &motion_set1, 0u, nullptr);
+                    w->bound_motion_set1_layout = layout;
+                }
+            }
+        }
+    };
 
     static const bool delta_push_safe = [this] {
         if (const char* env = std::getenv("BB_DELTA_PUSH_DESC")) {
@@ -1215,6 +1237,7 @@ void VkMtDirectRecorder::PushGraphicsResources(
             }
             w->local_stats.desc_push_total += total_slots;
         }
+        sync_motion_set1();
         return;
     }
 
@@ -1232,6 +1255,7 @@ void VkMtDirectRecorder::PushGraphicsResources(
     }
 
     if (!uses_push_descriptors || set_writes.empty()) {
+        sync_motion_set1();
         return;
     }
 
@@ -1300,6 +1324,7 @@ void VkMtDirectRecorder::PushGraphicsResources(
         w->active_cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, layout, 0,
                                               set_writes);
         w->local_stats.desc_push_total += total_slots;
+        sync_motion_set1();
         return;
     }
 
@@ -1310,6 +1335,7 @@ void VkMtDirectRecorder::PushGraphicsResources(
             vk::PipelineBindPoint::eGraphics, layout, 0,
             std::span<const vk::WriteDescriptorSet>{delta_writes.data(), delta_cnt});
     }
+    sync_motion_set1();
 }
 
 void VkMtDirectRecorder::ExecuteSecondaryBuffers(
@@ -4504,7 +4530,8 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                     PushGraphicsResources(
                         worker_id, pso->GetLayout(), pso->UsesPushDescriptors(), push_data,
                         std::span<const vk::WriteDescriptorSet>{desc_writes.data(),
-                                                                num_desc_writes});
+                                                                num_desc_writes},
+                        pso->HasMotionSet1());
 
                     // Bind Vertex Buffers
                     const u32 num_vbs = static_cast<u32>(guest_vbs.size());

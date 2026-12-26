@@ -822,7 +822,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 }
                 const bool track_vs_motion =
                     r.motion_draw && stage->sw_stage == Shader::SwStage::Vertex &&
-                    (r.upscaler->Enabled() || r.camera_motion->DebugOverlay());
+                    r.object_motion && r.object_motion->Enabled();
                 for (u32 i = 0; i < bh.num_cbs; ++i) {
                     const auto& cb = cb_ptr[i];
                     const auto& desc = stage->buffers[cb.slot];
@@ -1224,7 +1224,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
             // directly from `SetVertexBuffers` + VS `NativeConstBinding` (zero `Gcn::Regs`).
             if (r.motion_draw && r.motion_geometry) {
                 r.push_data.motion_param = 0;
-                if (r.upscaler->Enabled() || r.camera_motion->DebugOverlay()) {
+                if (r.object_motion && r.object_motion->Enabled()) {
                     BB_SECTION(Motion);
                     const u32 index_size = vb_index32 ? 4u : 2u;
                     const VAddr index_address = is_indexed ? vb_hdr.index_va : 0u;
@@ -1376,6 +1376,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 pipeline->BindResources({r.set_writes.data(), r.set_write_index}, r.push_data,
                                         {r.image_infos.data(), r.image_infos.size()},
                                         {r.buffer_infos.data(), r.buffer_infos.size()}, true);
+                r.SyncMotionSet1Binding(pipeline);
             }
             {
                 BB_SECTION(BDrawEmit);
@@ -2071,7 +2072,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
             }
             const bool track_vs_motion =
                 r.motion_draw && stage->sw_stage == Shader::SwStage::Vertex &&
-                (r.upscaler->Enabled() || r.camera_motion->DebugOverlay());
+                r.object_motion && r.object_motion->Enabled();
             const VAddr pgm_base = st_ovr ? st_ovr->pgm_base : stage->pgm_base;
             const bool ovr_prebuilt_ring = (st_ovr != nullptr && !st_ovr->collect_ring_bindings);
             u32 fast_buf_hits = 0u;
@@ -2584,7 +2585,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
 
     if (r.motion_draw && r.motion_geometry) {
         r.push_data.motion_param = 0;
-        if (r.upscaler->Enabled() || r.camera_motion->DebugOverlay()) {
+        if (r.object_motion && r.object_motion->Enabled()) {
             BB_SECTION(Motion);
             const VAddr index_address = is_indexed ? idx_va : 0u;
             if (!motion_gated || r.object_motion->Moving({.shader = vs_info.pgm_hash,
@@ -2724,6 +2725,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         pipeline->BindResources({r.set_writes.data(), r.set_write_index}, r.push_data,
                                 {r.image_infos.data(), r.image_infos.size()},
                                 {r.buffer_infos.data(), r.buffer_infos.size()}, true);
+        r.SyncMotionSet1Binding(pipeline);
     }
     {
         BB_SECTION(BDrawEmit);

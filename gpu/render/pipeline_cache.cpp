@@ -478,7 +478,8 @@ struct PipelineCache::FastSelect {
 
     u64 last_sig_epoch = 0;
     DrawIndirectParams last_params{};
-    VAddr last_positions_addr = 0;
+    bool last_motion_active = false;
+    bool last_temporal_needed = false;
     bool last_obj_motion = false;
     int last_upscaler = -1;
     size_t last_set_base = 0;
@@ -1346,12 +1347,14 @@ u32 BuildFastSelectSig(const Gcn::Regs& regs, const DrawIndirectParams& params,
     std::memcpy(&out[4], &regs.reg_array[0x2C48], 4 * sizeof(u32)); // VS address + settings
 
     const bool obj_motion = BbSettings::Get().object_motion.load(std::memory_order_relaxed);
+    const bool motion_active = ObjectMotion::IsRuntimeActiveFast();
+    const bool temporal_needed = BbSettings::TemporalMotionNeeded();
     const int upscaler = BbSettings::EffectiveUpscaler();
-    const bool has_pos = (Shader::MotionVectors::positions_address != 0);
 
     out[8] = u32(params.vertex_sgpr_offset) | (u32(params.instance_sgpr_offset) << 16);
     out[9] = u32(obj_motion) |
-             (u32(has_pos) << 1) |
+             (u32(motion_active) << 1) |
+             (u32(temporal_needed) << 2) |
              (u32(upscaler & 0xFF) << 4) |
              (u32(regs.stage_enable.raw & 0x7u) << 9) |
              (u32(!regs.depth_render_override.disable_viewport_clamp) << 12) |
@@ -1658,7 +1661,8 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
     const bool can_cache_flat = liverpool->current_draw_is_direct_vk;
     const u64 cur_inv_epoch = can_cache_flat ? liverpool->flat_invalidation_epoch : 0ULL;
     const bool audit = BbCp::Diagnostics::DcbStatsEnabled();
-    const VAddr cur_pos_addr = Shader::MotionVectors::positions_address;
+    const bool cur_motion_active = ObjectMotion::IsRuntimeActiveFast();
+    const bool cur_temporal_needed = BbSettings::TemporalMotionNeeded();
     const bool cur_obj_motion = BbSettings::Get().object_motion.load(std::memory_order_relaxed);
     const int cur_upscaler = BbSettings::EffectiveUpscaler();
 
@@ -1859,8 +1863,9 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
     };
 
     if (fast_bypass_env_ok && f.last_winning_way != nullptr &&
-        f.last_sig_epoch == cur_sig_epoch && f.last_positions_addr == cur_pos_addr &&
-        f.last_obj_motion == cur_obj_motion && f.last_upscaler == cur_upscaler &&
+        f.last_sig_epoch == cur_sig_epoch && f.last_motion_active == cur_motion_active &&
+        f.last_temporal_needed == cur_temporal_needed && f.last_obj_motion == cur_obj_motion &&
+        f.last_upscaler == cur_upscaler &&
         std::memcmp(&f.last_params, &params, sizeof(params)) == 0) [[likely]] {
         if (const auto* hit = try_fast_winning_way(*f.last_winning_way)) [[likely]] {
             return hit;
@@ -1875,8 +1880,9 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
     {
         BB_SECTION(AFpsoSig);
         if (f.last_sig_epoch == cur_sig_epoch && f.last_first_match != nullptr &&
-            f.last_positions_addr == cur_pos_addr && f.last_obj_motion == cur_obj_motion &&
-            f.last_upscaler == cur_upscaler &&
+            f.last_motion_active == cur_motion_active &&
+            f.last_temporal_needed == cur_temporal_needed &&
+            f.last_obj_motion == cur_obj_motion && f.last_upscaler == cur_upscaler &&
             std::memcmp(&f.last_params, &params, sizeof(params)) == 0) {
             set_base = f.last_set_base;
             first_match = f.last_first_match;
@@ -1922,9 +1928,10 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
                                          : (regs.num_interp ? regs.reg_array[0xA191] : 0u);
                     const u32 null_ps_mask =
                         (pair_ps == 0u) ? (regs.color_shader_mask.raw & 0xFu) : 0u;
-                    pair_env = u64(cur_pos_addr != 0) | (u64(cur_obj_motion) << 1) |
-                               (u64(cur_upscaler & 0xFF) << 4) | (u64(null_ps_mask) << 12) |
-                               (u64(regs.num_interp) << 16) | (u64(hi32) << 32);
+                    pair_env = u64(cur_motion_active) | (u64(cur_obj_motion) << 1) |
+                               (u64(cur_temporal_needed) << 2) | (u64(cur_upscaler & 0xFF) << 4) |
+                               (u64(null_ps_mask) << 12) | (u64(regs.num_interp) << 16) |
+                               (u64(hi32) << 32);
                     if (auto* slot = f.pair_cache.Lookup(
                             pair_vs, pair_ps, pair_vs_rsrc1, pair_ps_rsrc1, pair_state_key,
                             pair_env, pair_state_ids)) {
@@ -1934,7 +1941,8 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
                         matching_ways_mask = slot->matching_ways_mask;
                         f.last_sig_epoch = cur_sig_epoch;
                         f.last_params = params;
-                        f.last_positions_addr = cur_pos_addr;
+                        f.last_motion_active = cur_motion_active;
+                        f.last_temporal_needed = cur_temporal_needed;
                         f.last_obj_motion = cur_obj_motion;
                         f.last_upscaler = cur_upscaler;
                         f.last_set_base = set_base;
@@ -1993,7 +2001,8 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
                 }
                 f.last_sig_epoch = cur_sig_epoch;
                 f.last_params = params;
-                f.last_positions_addr = cur_pos_addr;
+                f.last_motion_active = cur_motion_active;
+                f.last_temporal_needed = cur_temporal_needed;
                 f.last_obj_motion = cur_obj_motion;
                 f.last_upscaler = cur_upscaler;
                 f.last_set_base = set_base;
@@ -3691,8 +3700,7 @@ const GraphicsPipeline* PipelineCache::SelectGraphicsPipelineMt(const Gcn::Regs&
         entry->num_stages = static_cast<u8>(worker_state.prep_worker.stages.size());
         entry->motion = worker_state.sel.motion;
         entry->motion_possible =
-            BbSettings::Get().object_motion.load(std::memory_order_relaxed) &&
-            Shader::MotionVectors::positions_address != 0 &&
+            ObjectMotion::IsRuntimeActiveFast() &&
             regs.color_buffers[0] && regs.color_buffers[1] && regs.color_buffers[2] &&
             regs.depth_buffer.DepthValid();
         std::memcpy(entry->sig.data(), sig.data(), sig_len * sizeof(u32));

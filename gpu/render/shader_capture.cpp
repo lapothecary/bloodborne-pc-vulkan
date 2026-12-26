@@ -83,9 +83,9 @@ void Write(const Shader::Info& in_info, const Shader::RuntimeInfo& runtime_info,
     Out out;
     out.Raw("BBSC", 4);
     out.Value(u32{2}); // format version
-    // Globals the backend reads (object motion vectors).
-    out.Value(Shader::MotionVectors::params_address);
-    out.Value(Shader::MotionVectors::positions_address);
+    // Legacy v2 capture header placeholders (motion addresses now live in Set 1 UBO).
+    out.Value(u64{0});
+    out.Value(u64{0});
     out.Value(u32(in_info.hw_stage));
     out.Value(u32(in_info.sw_stage));
     out.Value(in_info.pgm_hash);

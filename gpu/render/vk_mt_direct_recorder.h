@@ -230,10 +230,12 @@ public:
     }
 
     /// Emits single-pass delta `vkCmdPushConstants` + `vkCmdPushDescriptorSetKHR` directly into
-    /// `worker_id`'s active secondary `vk::CommandBuffer` using its private `GfxPushStateTracker`.
+    /// `worker_id`'s active secondary `vk::CommandBuffer` using its private `GfxPushStateTracker`,
+    /// and binds Set 1 (`ObjectMotion::AddrSet()`) when `has_motion_set1` is true.
     void PushGraphicsResources(u32 worker_id, vk::PipelineLayout layout,
                                bool uses_push_descriptors, const Shader::PushData& push_data,
-                               std::span<const vk::WriteDescriptorSet> set_writes);
+                               std::span<const vk::WriteDescriptorSet> set_writes,
+                               bool has_motion_set1 = false);
 
     /// Stage B: executes finished worker secondary command buffers inside the open primary
     /// Dynamic Rendering pass (`eContentsSecondaryCommandBuffers`), stamps the exact `(worker_id,
@@ -356,6 +358,7 @@ private:
         u32 recorded_draws{0};
         u64 desc_epoch_counter{1};
         vk::Pipeline bound_pipeline{};
+        vk::PipelineLayout bound_motion_set1_layout{};
 
         void ReclaimCompletedPools(const Instance& instance, Scheduler& scheduler);
         vk::CommandBuffer AcquireSecondaryBuffer(const Instance& instance, Scheduler& scheduler);

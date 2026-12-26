@@ -328,10 +328,6 @@ bool RecipeCatalog::ParseStreamBytes(const u8* data, size_t size, bool store_rec
                 rec.spec.Deserialize(ar);
                 reader.Read(rec.flattened_ud_buf);
 
-                if (rec.hw_stage == Shader::HwStage::Vertex &&
-                    rec.spec.runtime_info.hw.vs.motion_vectors) {
-                    break; // Session-local BDA motion VS: never cache/pre-bake.
-                }
                 rec.spec_digest =
                     ComputeCanonicalStageDigest(rec.pgm_hash, rec.hw_stage, rec.sw_stage, rec.spec);
                 if (known_stage_digests_.insert(rec.spec_digest).second && store_recipes) {
@@ -485,10 +481,6 @@ void RecipeCatalog::CaptureStageIfUnknown(const Shader::Info& info,
                                           size_t perm_idx) {
     if (!initialized_.load(std::memory_order_acquire) ||
         !capture_enabled_.load(std::memory_order_relaxed)) {
-        return;
-    }
-    // Skip session-local BDA motion-vector vertex shaders.
-    if (info.hw_stage == Shader::HwStage::Vertex && spec.runtime_info.hw.vs.motion_vectors) {
         return;
     }
 

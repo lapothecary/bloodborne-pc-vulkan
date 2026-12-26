@@ -182,6 +182,21 @@ void EmitContext::DefineArithmeticTypes() {
 
 void EmitContext::DefineInterfaces() {
     DefinePushDataBlock();
+    if (VertexMotion()) {
+        const Id struct_type{Name(TypeStruct(U64, U64), "MotionAddresses")};
+        Decorate(struct_type, spv::Decoration::Block);
+        MemberName(struct_type, 0U, "params_address");
+        MemberDecorate(struct_type, 0U, spv::Decoration::Offset, 0U);
+        MemberName(struct_type, 1U, "positions_address");
+        MemberDecorate(struct_type, 1U, spv::Decoration::Offset, 8U);
+        const Id ptr_type{TypePointer(spv::StorageClass::Uniform, struct_type)};
+        motion_addr_ubo = AddGlobalVariable(ptr_type, spv::StorageClass::Uniform);
+        Decorate(motion_addr_ubo, spv::Decoration::DescriptorSet, 1U);
+        Decorate(motion_addr_ubo, spv::Decoration::Binding, 0U);
+        Decorate(motion_addr_ubo, spv::Decoration::NonWritable);
+        Name(motion_addr_ubo, "motion_addr");
+        interfaces.push_back(motion_addr_ubo);
+    }
     DefineInputs();
     DefineOutputs();
 }

@@ -1062,6 +1062,24 @@ private:
     u64 bound_graphics_epoch = 0;
     std::array<vk::Pipeline, Scheduler::kNumReorderBuckets> bound_bucket_pipeline{};
     std::array<u64, Scheduler::kNumReorderBuckets> bound_bucket_epoch{};
+    vk::PipelineLayout bound_motion_set1_layout{};
+    u64 bound_motion_set1_epoch = 0;
+    std::array<vk::PipelineLayout, Scheduler::kNumReorderBuckets> bound_bucket_motion_set1_layout{};
+    std::array<u64, Scheduler::kNumReorderBuckets> bound_bucket_motion_set1_epoch{};
+    void InvalidateBoundGraphicsState() noexcept {
+        bound_graphics_epoch = 0;
+        bound_graphics_pipeline = nullptr;
+        bound_bucket_pipeline.fill(nullptr);
+        bound_bucket_epoch.fill(0);
+        bound_motion_set1_layout = vk::PipelineLayout{};
+        bound_motion_set1_epoch = 0;
+        bound_bucket_motion_set1_layout.fill(vk::PipelineLayout{});
+        bound_bucket_motion_set1_epoch.fill(0);
+    }
+    /// Binds Set 1 (`ObjectMotion::AddrSet()`) after Set 0 when `pipeline->HasMotionSet1()`, and
+    /// tracks Vulkan §14.2.2/§14.2.7 layout compatibility across primary & reorder-bucket draws.
+    void SyncMotionSet1Binding(const GraphicsPipeline* pipeline,
+                               u8 reorder_bucket = Scheduler::kNumReorderBuckets);
     /// The prepared sharps of `stage` in the current prepared draw, if they fit it.
     const PreparedStage* FindPreparedStage(const Shader::Info& stage) const;
     /// Whether the helper may bind textures for this pipeline at all (fixed descriptor layout,

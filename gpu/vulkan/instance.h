@@ -45,6 +45,11 @@ public:
     vk::Device GetDevice() const {
         return *device;
     }
+    /// Immutable Set 1 descriptor set layout (`binding 0`, 16-byte vertex-stage UBO) for
+    /// Character Motion Vectors (`ObjectMotion`). Always valid for the lifetime of `VkDevice`.
+    [[nodiscard]] vk::DescriptorSetLayout GetMotionAddrSetLayout() const noexcept {
+        return *motion_addr_set_layout;
+    }
     VmaAllocator GetAllocator() const {
         return allocator;
     }
@@ -546,6 +551,7 @@ private:
     vk::UniqueDebugUtilsMessengerEXT debug_callback;
     vk::PhysicalDevice physical_device;
     vk::UniqueDevice device;
+    vk::UniqueDescriptorSetLayout motion_addr_set_layout;
     VmaAllocator allocator{};
     std::array<VmaPool, 2> world_bc_pools{};
     mutable std::atomic<u32> active_world_bc_pool{0};

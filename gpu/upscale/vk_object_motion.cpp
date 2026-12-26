@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include <vk_mem_alloc.h>
 #include <xxhash.h>
@@ -51,68 +52,315 @@ bool CreateBuffer(const Instance& instance, vk::DeviceSize size, bool host, vk::
     return address != 0;
 }
 
+bool CreateAddrUboBuffer(const Instance& instance, vk::Buffer& buffer, VmaAllocation& allocation,
+                         u64*& mapped) {
+    const VkBufferCreateInfo buffer_ci{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 16u,
+        .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+    };
+    const VmaAllocationCreateInfo alloc_ci{
+        .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                 VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO,
+        .requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    };
+    VkBuffer raw{};
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &raw, &allocation, &info) !=
+            VK_SUCCESS ||
+        !info.pMappedData) {
+        if (raw) {
+            vmaDestroyBuffer(instance.GetAllocator(), raw, allocation);
+            allocation = nullptr;
+        }
+        return false;
+    }
+    buffer = raw;
+    mapped = static_cast<u64*>(info.pMappedData);
+    mapped[0] = 0u;
+    mapped[1] = 0u;
+    return true;
+}
+
 } // namespace
 
-bool ObjectMotion::IsRuntimeActive(const TemporalUpscaler* upscaler,
-                                   const CameraMotion* camera_motion) noexcept {
-    static const bool env_upscaler_allowed = [] {
-        const char* env = std::getenv("BB_UPSCALER");
-        return !(env && std::strcmp(env, "none") == 0);
-    }();
-    static const bool env_debug_motion = [] {
-        const char* env = std::getenv("BB_DEBUG_MOTION");
-        return env && env[0] == '1';
-    }();
-    const bool upscaler_enabled = upscaler ? upscaler->Enabled() : env_upscaler_allowed;
-    const bool debug_overlay = camera_motion ? camera_motion->DebugOverlay() : env_debug_motion;
-    return IsObjectMotionRuntimeActive(
-        Shader::MotionVectors::positions_address != 0u,
-        BbSettings::Get().object_motion.load(std::memory_order_relaxed),
-        BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff,
-        upscaler_enabled,
-        debug_overlay);
+bool ObjectMotion::IsRuntimeActive(const TemporalUpscaler*, const CameraMotion*) noexcept {
+    return s_runtime_active.load(std::memory_order_acquire);
 }
 
 ObjectMotion::ObjectMotion(const Instance& instance_, Scheduler& scheduler_)
-    : instance{instance_}, scheduler{scheduler_} {
-    // Pipeline selection limits the extra attachment and vertex stores to likely
-    // animated draws, and PipelineCache gates motion_possible on EffectiveUpscaler() != Off
-    // (including DLAA/TAA and live DLSS/FSR toggles, refs #55).
-    if (!BbSettings::Get().object_motion) {
-        std::puts("Object motion: off (enable in menu or BB_OBJECT_MOTION=1)");
-        return;
-    }
+    : instance{instance_}, scheduler{scheduler_},
+      positions_per_frame{instance_.IsTightVramDevice() ? CompactPositionsPerFrame
+                                                        : DefaultPositionsPerFrame},
+      history{positions_per_frame} {
+    // SPIR-V reads runtime BDA pointers from Set 1 UBO (`addr_buffer`), never hardcoded literals.
+    Shader::MotionVectors::params_address = 0u;
+    Shader::MotionVectors::positions_address = 0u;
+    s_runtime_active.store(false, std::memory_order_release);
+
     const auto& features = instance.GetPhysicalDevice().getFeatures();
-    if (!features.vertexPipelineStoresAndAtomics) {
+    supported = (features.vertexPipelineStoresAndAtomics != VK_FALSE);
+    s_supported.store(supported, std::memory_order_release);
+
+    // Unconditionally allocate the permanent 16-byte Set 1 UBO and descriptor set so cached
+    // `vs.motion_vectors` pipelines always have a valid Set 1 binding even while dormant.
+    if (CreateAddrUboBuffer(instance, addr_buffer, addr_allocation, addr_mapped)) {
+        const auto device = instance.GetDevice();
+        const vk::DescriptorPoolSize pool_size{
+            .type = vk::DescriptorType::eUniformBuffer,
+            .descriptorCount = 1u,
+        };
+        auto [pr, pool] = device.createDescriptorPoolUnique({
+            .maxSets = 1u,
+            .poolSizeCount = 1u,
+            .pPoolSizes = &pool_size,
+        });
+        if (pr == vk::Result::eSuccess && pool) {
+            const vk::DescriptorSetLayout layout = instance.GetMotionAddrSetLayout();
+            auto [sr, sets] = device.allocateDescriptorSets({
+                .descriptorPool = *pool,
+                .descriptorSetCount = 1u,
+                .pSetLayouts = &layout,
+            });
+            if (sr == vk::Result::eSuccess && !sets.empty()) {
+                addr_pool = std::move(pool);
+                addr_set = sets[0];
+                const vk::DescriptorBufferInfo buf_info{
+                    .buffer = addr_buffer,
+                    .offset = 0u,
+                    .range = 16u,
+                };
+                const vk::WriteDescriptorSet write{
+                    .dstSet = addr_set,
+                    .dstBinding = 0u,
+                    .dstArrayElement = 0u,
+                    .descriptorCount = 1u,
+                    .descriptorType = vk::DescriptorType::eUniformBuffer,
+                    .pBufferInfo = &buf_info,
+                };
+                device.updateDescriptorSets(1u, &write, 0u, nullptr);
+            }
+        }
+    }
+
+    if (!supported) {
+        BbSettings::Get().object_motion_support_state.store(1u, std::memory_order_relaxed);
         std::printf("Object motion: vertexPipelineStoresAndAtomics unsupported, off\n");
         return;
     }
-    void* mapped = nullptr;
-    u64 params_address = 0, positions_address = 0;
-    if (!CreateBuffer(instance, vk::DeviceSize(1 + FrameSlots * ParamsPerFrame) * 32, true,
-                      params_buffer, params_allocation, &mapped, params_address) ||
-        !CreateBuffer(instance, vk::DeviceSize(1 + 2 * PositionsPerFrame) * 16, false,
-                      positions_buffer, positions_allocation, nullptr, positions_address)) {
-        std::printf("Object motion: buffer creation failed, off\n");
+    if (!addr_set || !addr_mapped) {
+        supported = false;
+        s_supported.store(false, std::memory_order_release);
+        BbSettings::Get().object_motion_support_state.store(1u, std::memory_order_relaxed);
+        std::printf("Object motion: Set 1 address UBO setup failed, off\n");
         return;
     }
-    params_mapped = static_cast<u32*>(mapped);
-    std::memset(params_mapped, 0, 32);
-    Shader::MotionVectors::params_address = params_address;
-    Shader::MotionVectors::positions_address = positions_address;
-    enabled = true;
-    std::printf("Object motion: on (%u vertices per frame)\n", PositionsPerFrame);
+    BbSettings::Get().object_motion_support_state.store(2u, std::memory_order_relaxed);
+    std::printf("Object motion: ready (lazy, %uM verts/frame%s, off until temporal AA/upscaler/FG active)\n",
+                positions_per_frame >> 20u,
+                positions_per_frame == CompactPositionsPerFrame ? " compact <=6.5GiB" : "");
 }
 
 ObjectMotion::~ObjectMotion() {
+    active.store(false, std::memory_order_release);
+    s_runtime_active.store(false, std::memory_order_release);
     scheduler.Finish();
     const auto allocator = instance.GetAllocator();
     if (params_buffer) {
         vmaDestroyBuffer(allocator, params_buffer, params_allocation);
+        params_buffer = vk::Buffer{};
+        params_allocation = nullptr;
+        params_mapped = nullptr;
     }
     if (positions_buffer) {
         vmaDestroyBuffer(allocator, positions_buffer, positions_allocation);
+        positions_buffer = vk::Buffer{};
+        positions_allocation = nullptr;
     }
+    addr_pool.reset();
+    addr_set = vk::DescriptorSet{};
+    if (addr_buffer) {
+        vmaDestroyBuffer(allocator, addr_buffer, addr_allocation);
+        addr_buffer = vk::Buffer{};
+        addr_allocation = nullptr;
+        addr_mapped = nullptr;
+    }
+}
+
+bool ObjectMotion::AllocateBuffers() {
+    if (params_buffer && positions_buffer && params_mapped) {
+        return true;
+    }
+    void* mapped = nullptr;
+    u64 params_address = 0, positions_address = 0;
+    vk::Buffer new_params{};
+    VmaAllocation new_params_alloc{};
+    vk::Buffer new_positions{};
+    VmaAllocation new_positions_alloc{};
+    const vk::DeviceSize params_bytes = vk::DeviceSize(1 + FrameSlots * ParamsPerFrame) * 32u;
+    const vk::DeviceSize positions_bytes = vk::DeviceSize(1 + 2 * positions_per_frame) * 16u;
+    if (!CreateBuffer(instance, params_bytes, true, new_params, new_params_alloc, &mapped,
+                      params_address) ||
+        !CreateBuffer(instance, positions_bytes, false, new_positions, new_positions_alloc, nullptr,
+                      positions_address)) {
+        const auto allocator = instance.GetAllocator();
+        if (new_params) {
+            vmaDestroyBuffer(allocator, new_params, new_params_alloc);
+        }
+        if (new_positions) {
+            vmaDestroyBuffer(allocator, new_positions, new_positions_alloc);
+        }
+        if (!alloc_failed_logged) {
+            alloc_failed_logged = true;
+            std::printf("Object motion: lazy buffer creation failed, staying dormant\n");
+        }
+        return false;
+    }
+    std::memset(mapped, 0, 32u);
+    {
+        std::scoped_lock lk{mt_mutex};
+        params_buffer = new_params;
+        params_allocation = new_params_alloc;
+        params_mapped = static_cast<u32*>(mapped);
+        positions_buffer = new_positions;
+        positions_allocation = new_positions_alloc;
+        params_ticks.fill(0u);
+        slot_params_used.fill(0u);
+        if (addr_mapped) {
+            addr_mapped[0] = params_address;
+            addr_mapped[1] = positions_address;
+        }
+    }
+    alloc_failed_logged = false;
+    std::printf("Object motion: active (lazy alloc %uM verts/frame, ~%u MiB)\n",
+                positions_per_frame >> 20u,
+                static_cast<u32>((params_bytes + positions_bytes) >> 20u));
+    return true;
+}
+
+void ObjectMotion::TryReclaimDormantResources() {
+    bool has_any_target = false;
+    for (const auto& t : targets) {
+        if (t.image) {
+            has_any_target = true;
+            break;
+        }
+    }
+    if (!params_buffer && !positions_buffer && !has_any_target) {
+        idle_frames = 0;
+        return;
+    }
+    const u32 cur_flip = TemporalUpscaler::StageBFlipsRetiredForMt();
+    if (cur_flip != last_idle_flip_epoch) {
+        last_idle_flip_epoch = cur_flip;
+        if (idle_frames < IdleReclaimFrames) {
+            ++idle_frames;
+        }
+    }
+    if (idle_frames < IdleReclaimFrames) {
+        return;
+    }
+
+    vk::Buffer old_params{};
+    VmaAllocation old_params_alloc{};
+    vk::Buffer old_positions{};
+    VmaAllocation old_positions_alloc{};
+    std::vector<std::pair<VideoCore::HostImage, vk::UniqueImageView>> old_targets;
+    {
+        std::scoped_lock lk{mt_mutex};
+        if (active.load(std::memory_order_relaxed)) {
+            return;
+        }
+        for (u64 tick : params_ticks) {
+            if (tick != 0u && !scheduler.IsFree(tick)) {
+                return;
+            }
+        }
+        if (addr_mapped) {
+            addr_mapped[0] = 0u;
+            addr_mapped[1] = 0u;
+        }
+        old_params = std::exchange(params_buffer, vk::Buffer{});
+        old_params_alloc = std::exchange(params_allocation, nullptr);
+        params_mapped = nullptr;
+        old_positions = std::exchange(positions_buffer, vk::Buffer{});
+        old_positions_alloc = std::exchange(positions_allocation, nullptr);
+        params_ticks.fill(0u);
+        slot_params_used.fill(0u);
+        cpu_flip_epoch = ~0u;
+        read_target = nullptr;
+        for (auto& t : targets) {
+            if (t.image || t.view) {
+                old_targets.emplace_back(std::move(t.image), std::move(t.view));
+            }
+            t.width = 0;
+            t.height = 0;
+            t.written = false;
+            t.layout = vk::ImageLayout::eUndefined;
+            t.used_frame = 0;
+        }
+    }
+    idle_frames = 0;
+    const VmaAllocator allocator = instance.GetAllocator();
+    scheduler.DeferOperation([allocator, old_params, old_params_alloc, old_positions,
+                              old_positions_alloc,
+                              old_targets = std::move(old_targets)]() mutable {
+        for (auto& [img, view] : old_targets) {
+            view.reset();
+            img.Destroy();
+        }
+        if (old_params) {
+            vmaDestroyBuffer(allocator, old_params, old_params_alloc);
+        }
+        if (old_positions) {
+            vmaDestroyBuffer(allocator, old_positions, old_positions_alloc);
+        }
+    });
+    std::printf("Object motion: dormant >= %u frames, reclaimed buffers cleanly\n",
+                IdleReclaimFrames);
+}
+
+bool ObjectMotion::SyncRuntimeState(bool temporal_consumer_available, bool debug_overlay) {
+    const bool ready = supported && addr_mapped != nullptr && bool(addr_set);
+    const bool want = IsObjectMotionRuntimeActive(
+        ready, BbSettings::Get().object_motion.load(std::memory_order_relaxed),
+        BbSettings::TemporalMotionNeeded(), temporal_consumer_available, debug_overlay);
+    const bool was_active = active.load(std::memory_order_relaxed);
+    if (want && !was_active) {
+        if (!AllocateBuffers()) {
+            return false;
+        }
+        {
+            std::scoped_lock lk{mt_mutex};
+            history.NextFrame();
+            history.NextFrame();
+            slot_params_used.fill(0u);
+            active.store(true, std::memory_order_release);
+            s_runtime_active.store(true, std::memory_order_release);
+        }
+        idle_frames = 0;
+        last_idle_flip_epoch = ~0u;
+        return true;
+    }
+    if (!want && was_active) {
+        {
+            std::scoped_lock lk{mt_mutex};
+            active.store(false, std::memory_order_release);
+            s_runtime_active.store(false, std::memory_order_release);
+        }
+        for (auto& target : targets) {
+            target.written = false;
+        }
+        read_target = nullptr;
+        idle_frames = 1;
+        last_idle_flip_epoch = TemporalUpscaler::StageBFlipsRetiredForMt();
+        return true;
+    }
+    if (!want && !was_active) {
+        TryReclaimDormantResources();
+    }
+    return false;
 }
 
 void ObjectMotion::AdvanceCpuHistoryToFlipLocked(u32 flip_epoch) {
@@ -128,7 +376,7 @@ void ObjectMotion::AdvanceCpuHistoryToFlipLocked(u32 flip_epoch) {
                     (unsigned long long)s.loaded, (unsigned long long)s.unmatched,
                     (unsigned long long)s.exhausted, (unsigned long long)s.invalid,
                     (unsigned long long)s.still,
-                    history.Used(), PositionsPerFrame, (unsigned long long)index_ranges.stats.hits,
+                    history.Used(), positions_per_frame, (unsigned long long)index_ranges.stats.hits,
                     (unsigned long long)index_ranges.stats.scans,
                     (unsigned long long)index_ranges.stats.stale, index_ranges.Size());
         index_ranges.stats = {};
@@ -144,9 +392,10 @@ void ObjectMotion::AdvanceCpuHistoryToFlipLocked(u32 flip_epoch) {
     cpu_flip_epoch = flip_epoch;
 }
 
-void ObjectMotion::OnFrameStart() {
-    if (!enabled) {
-        return;
+bool ObjectMotion::OnFrameStart(bool temporal_consumer_available, bool debug_overlay) {
+    const bool transitioned = SyncRuntimeState(temporal_consumer_available, debug_overlay);
+    if (!active.load(std::memory_order_acquire)) {
+        return transitioned;
     }
     const u32 next_stage_b_flip = TemporalUpscaler::StageBFlipsRetiredForMt() + 1u;
     const u32 slot = u32(next_stage_b_flip % FrameSlots);
@@ -177,14 +426,18 @@ void ObjectMotion::OnFrameStart() {
         };
         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
     });
+    return transitioned;
 }
 
 u32 ObjectMotion::PrepareDraw(const DrawInfo& draw) {
-    if (!enabled || BbToggle::Disabled(1u << 29)) {
+    if (!active.load(std::memory_order_acquire) || BbToggle::Disabled(1u << 29)) {
         return 0;
     }
     const u32 cur_stage_b_flip = TemporalUpscaler::StageBFlipsRetiredForMt();
     std::scoped_lock lk{mt_mutex};
+    if (!active.load(std::memory_order_relaxed) || !params_mapped) {
+        return 0;
+    }
     if (cpu_flip_epoch == ~0u) {
         AdvanceCpuHistoryToFlipLocked(cur_stage_b_flip);
     } else if (cur_stage_b_flip != cpu_flip_epoch) {
@@ -221,10 +474,14 @@ u32 ObjectMotion::PrepareDrawMt(u32 guest_flip_epoch, bool gated,
                                 u32 num_instances, u32 first_instance, const void* index_cpu_ptr,
                                 u32& out_slot) noexcept {
     out_slot = ~0u;
-    if (!enabled || BbToggle::Disabled(1u << 29) || index_count == 0u || num_instances == 0u) {
+    if (!active.load(std::memory_order_acquire) || BbToggle::Disabled(1u << 29) ||
+        index_count == 0u || num_instances == 0u) {
         return 0;
     }
     std::scoped_lock lk{mt_mutex};
+    if (!active.load(std::memory_order_relaxed) || !params_mapped) {
+        return 0;
+    }
     if (cpu_flip_epoch == ~0u || static_cast<s32>(guest_flip_epoch - cpu_flip_epoch) > 0) {
         AdvanceCpuHistoryToFlipLocked(guest_flip_epoch);
     } else if (guest_flip_epoch != cpu_flip_epoch) {
@@ -299,10 +556,13 @@ u32 ObjectMotion::PrepareDrawMt(u32 guest_flip_epoch, bool gated,
 }
 
 void ObjectMotion::NoteSlotSubmittedOnStageB(u32 slot) noexcept {
-    if (!enabled || slot >= FrameSlots) {
+    if (!active.load(std::memory_order_acquire) || slot >= FrameSlots) {
         return;
     }
     std::scoped_lock lk{mt_mutex};
+    if (!active.load(std::memory_order_relaxed)) {
+        return;
+    }
     params_ticks[slot] = scheduler.CurrentTick();
 }
 

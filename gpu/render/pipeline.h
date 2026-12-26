@@ -103,6 +103,10 @@ public:
         return is_compute;
     }
 
+    [[nodiscard]] bool HasMotionSet1() const noexcept {
+        return has_motion_set1;
+    }
+
     [[nodiscard]] u16 GetNativePsoId() const noexcept {
         return native_pso_id;
     }
@@ -149,6 +153,7 @@ protected:
     u32 desc_template_slots{0};
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool uses_push_descriptors{};
+    bool has_motion_set1{};
     bool is_compute;
     mutable u16 native_pso_id{0};
 };

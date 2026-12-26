@@ -256,6 +256,7 @@ public:
     Id instance_id{};
     Id push_data_block{};
     // Object motion vectors (runtime_info.h, MotionVectors).
+    Id motion_addr_ubo{};
     Id motion_out_cur{};
     Id motion_out_prev{};
     Id motion_in_cur{};
@@ -263,7 +264,7 @@ public:
     Id motion_frag_out{};
     [[nodiscard]] bool VertexMotion() const {
         return sw_stage == SwStage::Vertex && hw_stage == HwStage::Vertex &&
-               runtime_info.hw.vs.motion_vectors && MotionVectors::positions_address != 0;
+               runtime_info.hw.vs.motion_vectors;
     }
     [[nodiscard]] bool FragmentMotion() const {
         return sw_stage == SwStage::Fragment && runtime_info.hw.fs.motion_vectors;

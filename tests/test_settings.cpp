@@ -1124,6 +1124,90 @@ int main() {
         assert(s.dbg_auto_hud_log_15s.load());
     }
 
+    // Character Motion Vectors: TemporalMotionNeeded() across all AA/Upscaler/FG combinations +
+    // one-time migration of legacy auto-saved `object_motion=0` + explicit persistence.
+    {
+        s.dlss_supported = true;
+        s.fsr4_supported = true;
+        s.fsr411_supported = true;
+        s.dlssg_supported = true;
+        s.upscaler = BbSettings::UpscalerOff;
+        s.frame_generation = BbSettings::FrameGenOff;
+
+        // Non-temporal modes: Off, FXAA, SMAA 1x -> false.
+        s.aa_mode = BbSettings::AaOff;
+        assert(!BbSettings::TemporalMotionNeeded());
+        s.aa_mode = BbSettings::AaFxaa;
+        assert(!BbSettings::TemporalMotionNeeded());
+        s.aa_mode = BbSettings::AaSmaa;
+        assert(!BbSettings::TemporalMotionNeeded());
+
+        // Temporal AA modes (with UpscalerOff, FrameGenOff) -> true.
+        s.aa_mode = BbSettings::AaSmaaT2x;
+        assert(BbSettings::TemporalMotionNeeded());
+        s.aa_mode = BbSettings::AaTaa;
+        assert(BbSettings::TemporalMotionNeeded());
+        s.aa_mode = BbSettings::AaDlaa;
+        assert(BbSettings::TemporalMotionNeeded());
+        s.aa_mode = BbSettings::AaDlaaCnn;
+        assert(BbSettings::TemporalMotionNeeded());
+
+        // Upscalers (with FXAA, FrameGenOff) -> true.
+        s.aa_mode = BbSettings::AaFxaa;
+        s.upscaler = BbSettings::UpscalerFsr3;
+        assert(BbSettings::TemporalMotionNeeded());
+        s.upscaler = BbSettings::UpscalerFsr4;
+        assert(BbSettings::TemporalMotionNeeded());
+        s.upscaler = BbSettings::UpscalerDlss;
+        assert(BbSettings::TemporalMotionNeeded());
+
+        // Standalone Frame Generation (with FXAA, UpscalerOff) -> true.
+        s.upscaler = BbSettings::UpscalerOff;
+        s.frame_generation = BbSettings::FrameGenFsr3;
+        assert(BbSettings::TemporalMotionNeeded());
+        s.frame_generation = BbSettings::FrameGenDlss2x;
+        assert(BbSettings::TemporalMotionNeeded());
+        s.frame_generation = BbSettings::FrameGenOff;
+        assert(!BbSettings::TemporalMotionNeeded());
+
+        // Legacy pre-v1.3.8 INI with auto-saved `object_motion=0` (no `object_motion_chosen`)
+        // migrates cleanly to `true` once.
+        unsetenv("BB_OBJECT_MOTION");
+        {
+            std::ofstream f(path, std::ios::trunc);
+            f << "upscaler=off\naa_mode=fxaa\nobject_motion=0\n";
+        }
+        BbSettings::Load();
+        assert(s.object_motion.load() == true);
+        assert(s.object_motion_chosen.load() == false);
+
+        // Explicit user Off persists via `object_motion=0` + `object_motion_chosen=1`.
+        s.object_motion = false;
+        s.object_motion_chosen = true;
+        BbSettings::Save();
+        const std::string om_saved = Read(path);
+        assert(om_saved.find("object_motion=0\n") != std::string::npos);
+        assert(om_saved.find("object_motion_chosen=1\n") != std::string::npos);
+        BbSettings::Load();
+        assert(s.object_motion.load() == false);
+        assert(s.object_motion_chosen.load() == true);
+
+        // Explicit `BB_OBJECT_MOTION=0` env override beats default even without `object_motion_chosen`.
+        {
+            std::ofstream f(path, std::ios::trunc);
+            f << "upscaler=off\naa_mode=fxaa\n";
+        }
+        setenv("BB_OBJECT_MOTION", "0", 1);
+        BbSettings::Load();
+        assert(s.object_motion.load() == false);
+        assert(s.object_motion_chosen.load() == true);
+        setenv("BB_OBJECT_MOTION", "1", 1);
+        BbSettings::Load();
+        assert(s.object_motion.load() == true);
+        assert(s.object_motion_chosen.load() == true);
+        unsetenv("BB_OBJECT_MOTION");
+    }
+
     // Background INI watcher lifecycle: starts cleanly, stays quiet on unchanged file, stops cleanly.
     assert(!BbSettings::ConsumeExternalIniDirty());
     BbSettings::StartExternalWatcher();

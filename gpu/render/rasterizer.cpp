@@ -1229,12 +1229,13 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         Finish();
     });
     scene_targets = std::make_unique<SceneTargets>(instance, scheduler, runtime, texture_cache);
-    // Object motion first: it fixes the buffer addresses the motion shader variants embed.
+    // Object motion creates its permanent 16-byte Set 1 UBO lazily (0 MiB until temporal active).
     object_motion = std::make_unique<ObjectMotion>(instance, scheduler);
     camera_motion = std::make_unique<CameraMotion>(instance, scheduler, texture_cache, runtime);
     camera_motion->SetObjectMotion(object_motion.get());
     upscaler = std::make_unique<TemporalUpscaler>(instance, scheduler, texture_cache, runtime,
                                                   *camera_motion, *scene_targets);
+    object_motion->SyncRuntimeState(upscaler->Enabled(), camera_motion->DebugOverlay());
     prompts = std::make_unique<ButtonPrompts>(instance, scheduler, buffer_cache);
     portrait_studio = std::make_unique<PortraitStudio>(instance, scheduler, texture_cache);
     texture_cache.SetImageDeletedCallback([this](u64 uid) {
@@ -2199,7 +2200,7 @@ void Rasterizer::ExecuteSecondaryCmdBuf(u32 worker_id, u64 cmd_seq, u32 recorded
         }
     }
 
-    bound_graphics_pipeline = vk::Pipeline{};
+    InvalidateBoundGraphicsState();
     scheduler.GetDynamicState().Invalidate();
 
     const vk::CommandBuffer sec_cmd = meta->sec_cmd;
@@ -3338,13 +3339,30 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 last_begin_memo_hit = false;
             }
             camera_motion->SetJitter(upscaler->Jitter());
-            object_motion->OnFrameStart();
+            if (object_motion->OnFrameStart(upscaler->Enabled(), camera_motion->DebugOverlay())) {
+                begin_memo.valid = false;
+                last_begin_memo_hit = false;
+                prepared_pass.valid = false;
+                native_stage_a_pass.valid = false;
+                if (native_consumer) {
+                    native_consumer->InvalidatePassKeepDyn();
+                }
+            }
             NoteFrameStart();
             static const char* scene_debug = std::getenv("BB_SCENE_DEBUG");
             scene_debug_frame = scene_debug && std::remove(scene_debug) == 0;
             scene_targets->debug = scene_debug_frame;
         } else {
             camera_motion->ResetPassCameraWhenDisabled();
+            if (object_motion && object_motion->SyncRuntimeState(false, false)) {
+                begin_memo.valid = false;
+                last_begin_memo_hit = false;
+                prepared_pass.valid = false;
+                native_stage_a_pass.valid = false;
+                if (native_consumer) {
+                    native_consumer->InvalidatePassKeepDyn();
+                }
+            }
         }
     }
     // BB_SKIP_PS=hash[,hash...] (diagnostics): draws with these pixel shaders are left out.
@@ -5088,7 +5106,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     if (motion_draw && motion_geometry) {
         push_data.motion_param = 0;
-        if (upscaler->Enabled() || camera_motion->DebugOverlay()) {
+        if (object_motion && object_motion->Enabled()) {
             BB_SECTION(Motion);
             const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
             const auto [base_vertex, first_instance] =
@@ -5465,6 +5483,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         EmitIndexBuffer();
     }
     BeginDraw(pipeline, state, is_indexed, jitter_eligible, draw_prepared, index_offset, true);
+    SyncMotionSet1Binding(pipeline, gbuf_reorder_bucket);
 
     const u32 num_indices = regs.num_indices;
     const u32 num_instances = regs.num_instances.NumInstances();
@@ -5769,10 +5788,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     buffer_infos[ssbo2_slot], d1_dw, proxy_img, proxy_w, proxy_h,
                     comp_ps_layouts[1], comp_ps_layouts[0], comp_ps_layouts[2],
                     ssgi_normal_layout);
-                bound_graphics_pipeline = nullptr;
-                bound_graphics_epoch = 0;
-                bound_bucket_pipeline.fill(nullptr);
-                bound_bucket_epoch.fill(0);
+                InvalidateBoundGraphicsState();
                 last_begin_memo_hit = false;
                 begin_memo.valid = false;
             }
@@ -5812,10 +5828,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     native_ssr->Execute(cb0_img, state.color_attachments[0].image_view,
                                         native_ssr_inputs, ssr_mode, spec_ao_on, ssr_cam,
                                         proxy_img, proxy_w, proxy_h);
-                    bound_graphics_pipeline = nullptr;
-                    bound_graphics_epoch = 0;
-                    bound_bucket_pipeline.fill(nullptr);
-                    bound_bucket_epoch.fill(0);
+                    InvalidateBoundGraphicsState();
                     last_begin_memo_hit = false;
                     begin_memo.valid = false;
                 }
@@ -6820,6 +6833,42 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     }
 }
 
+void Rasterizer::SyncMotionSet1Binding(const GraphicsPipeline* pipeline, u8 reorder_bucket) {
+    if (!pipeline) {
+        return;
+    }
+    const u64 cur_epoch = scheduler.DescriptorStateEpoch();
+    const bool in_bucket = (reorder_bucket < Scheduler::kNumReorderBuckets);
+    vk::PipelineLayout& tracked_layout =
+        in_bucket ? bound_bucket_motion_set1_layout[reorder_bucket] : bound_motion_set1_layout;
+    u64& tracked_epoch =
+        in_bucket ? bound_bucket_motion_set1_epoch[reorder_bucket] : bound_motion_set1_epoch;
+    const vk::PipelineLayout p_layout = pipeline->GetLayout();
+    if (!pipeline->HasMotionSet1()) {
+        // Vulkan §14.2.2: binding/pushing Set 0 with a different pipeline layout disturbs Set 1.
+        if (tracked_layout != p_layout) {
+            tracked_layout = vk::PipelineLayout{};
+            tracked_epoch = 0;
+        }
+        return;
+    }
+    if (!object_motion) {
+        return;
+    }
+    const vk::DescriptorSet motion_set1 = object_motion->AddrSet();
+    if (!motion_set1) {
+        return;
+    }
+    if (tracked_epoch != cur_epoch || tracked_layout != p_layout) {
+        tracked_layout = p_layout;
+        tracked_epoch = cur_epoch;
+        scheduler.Record([p_layout, motion_set1](vk::CommandBuffer cmdbuf) {
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, p_layout, 1u, 1u,
+                                      &motion_set1, 0u, nullptr);
+        });
+    }
+}
+
 static u64 CopyRangeMask(VAddr begin, VAddr end) {
     constexpr u64 Shift = 16;
     const u64 first = begin >> Shift;
@@ -7065,6 +7114,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
 
     ScaleToTarget(pipeline);
     BeginDraw(pipeline, state, is_indexed, true);
+    SyncMotionSet1Binding(pipeline);
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                  : sizeof(VkDrawIndirectCommand)));

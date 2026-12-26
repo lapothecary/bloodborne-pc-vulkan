@@ -75,12 +75,14 @@ struct SharedLayoutKey {
     VkDevice device{};
     vk::ShaderStageFlags push_stages{};
     bool uses_push_descriptors{};
+    bool has_motion_set1{};
     bool is_compute{};
     std::vector<vk::DescriptorSetLayoutBinding> bindings;
 
     bool operator==(const SharedLayoutKey& o) const noexcept {
         if (device != o.device || push_stages != o.push_stages ||
-            uses_push_descriptors != o.uses_push_descriptors || is_compute != o.is_compute ||
+            uses_push_descriptors != o.uses_push_descriptors ||
+            has_motion_set1 != o.has_motion_set1 || is_compute != o.is_compute ||
             bindings.size() != o.bindings.size()) {
             return false;
         }
@@ -174,6 +176,7 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
         .device = static_cast<VkDevice>(device),
         .push_stages = push_stages,
         .uses_push_descriptors = uses_push_descriptors,
+        .has_motion_set1 = has_motion_set1,
         .is_compute = is_compute,
         .bindings = {bindings.begin(), bindings.end()},
     };
@@ -277,10 +280,11 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
         .offset = 0,
         .size = sizeof(Shader::PushData),
     };
-    const vk::DescriptorSetLayout set = *set_layout;
+    const std::array<vk::DescriptorSetLayout, 2> sets{*set_layout,
+                                                      instance.GetMotionAddrSetLayout()};
     auto [layout_result, layout] = device.createPipelineLayoutUnique({
-        .setLayoutCount = 1U,
-        .pSetLayouts = &set,
+        .setLayoutCount = has_motion_set1 ? 2U : 1U,
+        .pSetLayouts = sets.data(),
         .pushConstantRangeCount = 1U,
         .pPushConstantRanges = &push_constants,
     });
@@ -1195,6 +1199,7 @@ GraphicsPipeline::GraphicsPipeline(
         static_cast<bool>(vs_mod) &&
         Shader::Backend::SPIRV::IsNativeShaderModule(
             static_cast<u64>(reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(vs_mod))));
+    has_motion_set1 = (key.motion_vectors != 0u);
     RebuildNativeStreamMeta();
     const auto debug_name = GetDebugString();
     CreateLayouts(AllGraphicsStageBits, "Graphics", debug_name, preloading || allow_failure);
