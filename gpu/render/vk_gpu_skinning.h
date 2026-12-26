@@ -22,6 +22,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "buffers/buffer.h"
@@ -106,6 +107,9 @@ void AuditObservePlaybackDrawGlobal(GpuSkinAuditDrawSrc src, const u8* model_res
 /// Seals the CPU-1 frame snapshot into `GpuSkinningSeqRing<16>` and returns its monotonic `snap_seq`
 /// (`>= 1`, or `0` when `BB_GPU_SKINNING == 0`).
 [[nodiscard]] u64 SealGpuSkinningFrameGlobal() noexcept;
+
+/// Consumes a sealed snapshot by `snap_seq` for unit testing (`test_gpu_skinning.cpp`).
+[[nodiscard]] std::optional<GpuSkinningCpuSnapshot> FetchGpuSkinningSnapshotForTest(u64 seq);
 
 /// Thread-safe monotonic telemetry snapshot exported for God Menu & `[AB-SNAPSHOT]`.
 struct GpuSkinningGlobalTelemetry {
@@ -209,6 +213,7 @@ private:
         u64 fb_unresolved_vb{0u};
         u64 total_verts_skinned{0u};
         u64 total_bones_uploaded{0u};
+        u64 total_models_collected{0u};
         u64 single_stream_tasks{0u};
         u64 dual_stream_tasks{0u};
         u64 u16_bone_idx_tasks{0u};
@@ -237,7 +242,8 @@ private:
     bool gpu_ready_{false};
     bool gpu_init_failed_{false};
     bool audit_banner_logged_{false};
-    bool audit_verify_completed_{false};
+    bool audit_verify_1s_done_{false};
+    bool audit_verify_2s_done_{false};
 
     vk::UniqueDescriptorSetLayout dsl_;
     vk::UniquePipelineLayout pipe_layout_;

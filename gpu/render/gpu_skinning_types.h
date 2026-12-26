@@ -562,6 +562,28 @@ private:
 };
 
 // ============================================================================
+// Sealed Per-Submesh Skinning Predicate (`eboot.bin` `0x21d10b1`/`0x21d10de`)
+// ============================================================================
+// IMPORTANT: `resolvedMat[0x1d]` (`flverMat[0xa5]`) is NOT `is_skinned` — per `eboot.bin`
+// `0x21d0735` vs `0x21d0809`, `mat[0x1d]` only selects dual-SRV bone binding (`vtbl[+0x40/+0x48]`,
+// mostly cloth/special materials), while standard skinned characters/enemies/Hunter armor have
+// `mat[0x1d] == 0 && mat[0x2c] == 0` and bind the regular bone CB (`vtbl[+0x30/+0x38]`).
+// The true per-submesh skinning flags (matching `gx_csm_shadow_layout.h:324,328`) are:
+//   - `me[0x04] != 0` (FLVER2 `Mesh::dynamic` / `hasInvBind`), OR
+//   - `*(u16*)(me + 0x18) != 0` (`paletteCount`).
+constexpr std::size_t kGpuSkinMeshEntryHasInvBindOffset = 0x04u;
+constexpr std::size_t kGpuSkinMeshEntryPaletteCountOffset = 0x18u;
+
+[[nodiscard]] inline bool IsGpuSkinMeshEntrySkinned(const u8* me) noexcept {
+    if (me == nullptr) {
+        return false;
+    }
+    u16 pal_cnt = 0u;
+    std::memcpy(&pal_cnt, me + kGpuSkinMeshEntryPaletteCountOffset, sizeof(u16));
+    return (me[kGpuSkinMeshEntryHasInvBindOffset] != 0u) || (pal_cnt != 0u);
+}
+
+// ============================================================================
 // 1:1 CPU Reference Packing & Skinning Math (matches `gpu_skinning.comp`)
 // ============================================================================
 

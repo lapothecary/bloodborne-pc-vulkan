@@ -30,6 +30,7 @@
 #include "buffers/buffer.h"
 #include "render/gpu_skinning_types.h"
 #include "render/scheduler.h"
+#include "render/vk_gpu_skinning.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
 
@@ -286,6 +287,157 @@ static void TestPerSubmeshXpbdClothFilter() {
         "[test_gpu_skinning] 2b. Per-submesh ClothXPBD & custom_hook (0x224df10) filter PASS\n");
 }
 
+static void TestMeshEntrySkinnedPredicateAndCollector(Vulkan::Instance& instance,
+                                                      Vulkan::Scheduler& scheduler) {
+    // 1. Pure predicate checks (`eboot.bin` `0x21d10b1`/`0x21d10de`, independent of `mat[0x1d]`).
+    assert(!IsGpuSkinMeshEntrySkinned(nullptr));
+    alignas(16) std::array<u8, 0x48u> me_probe{};
+    assert(!IsGpuSkinMeshEntrySkinned(me_probe.data())); // rigid: me[0x04]==0 && palCnt==0
+    me_probe[kGpuSkinMeshEntryHasInvBindOffset] = 1u;
+    assert(IsGpuSkinMeshEntrySkinned(me_probe.data()));  // standard skinned: me[0x04]!=0
+    me_probe[kGpuSkinMeshEntryHasInvBindOffset] = 0u;
+    *reinterpret_cast<u16*>(me_probe.data() + kGpuSkinMeshEntryPaletteCountOffset) = 12u;
+    assert(IsGpuSkinMeshEntrySkinned(me_probe.data()));  // palette skinned: palCnt!=0
+
+    // 2. End-to-end `CollectGpuSkinningModelGlobal` test proving `me[0x04] != 0` and `palCnt != 0`
+    //    are collected even when `resolvedMat[0x1d] == 0` (standard mobs/Hunter armor, `0x21d0809`),
+    //    while rigid submeshes (`me[0x04] == 0 && palCnt == 0`) and null `skin_cache` are rejected!
+    const char* prev_env = std::getenv("BB_GPU_SKINNING");
+    const std::string saved_env = prev_env ? std::string{prev_env} : std::string{};
+    const bool had_env = (prev_env != nullptr);
+    setenv("BB_GPU_SKINNING", "2", 1);
+
+    {
+        VkGpuSkinningPass pass(instance, scheduler);
+        assert(pass.IsEnabled() && pass.Mode() == GpuSkinningMode::Audit);
+        assert(GpuSkinningEnabledGlobal() && GetGpuSkinningMode() == GpuSkinningMode::Audit);
+
+        // Synthetic 1-stream skinned layout: Pos@0 (f6), Nrm@12 (f30), Tan@16 (f30), BI@24 (f30), BW@28 (f28)
+        constexpr std::size_t kElemStride = 0x1cu;
+        alignas(16) std::array<u8, 5u * kElemStride> elems{};
+        auto set_elem = [&](u32 idx, u32 sem, u32 sidx, u32 fmt, u32 boff) {
+            u8* e = elems.data() + static_cast<std::size_t>(idx) * kElemStride;
+            *reinterpret_cast<u32*>(e + 0x00u) = sem;
+            *reinterpret_cast<u32*>(e + 0x04u) = sidx;
+            *reinterpret_cast<u32*>(e + 0x08u) = fmt;
+            *reinterpret_cast<u32*>(e + 0x10u) = boff;
+        };
+        set_elem(0u, 0u, 0u, kFlverDxgiPosR32G32B32Float, 0u);
+        set_elem(1u, 3u, 0u, kFlverDxgiUintU8x4, 12u);
+        set_elem(2u, 6u, 0u, kFlverDxgiUintU8x4, 16u);
+        set_elem(3u, 2u, 0u, kFlverDxgiUintU8x4, 24u);
+        set_elem(4u, 1u, 0u, kFlverDxgiUnormU8x4, 28u);
+
+        alignas(16) std::array<u8, 0x18u> layout_table{};
+        *reinterpret_cast<const u8**>(layout_table.data() + 0x00u) = elems.data();
+        *reinterpret_cast<u32*>(layout_table.data() + 0x08u) = 5u;
+
+        // Synthetic GPU ref buffer (`vb0_gpu_obj`: base VA @+0x20, req size @+0x2c, mutable @+0x40=0)
+        alignas(16) std::array<u8, 0x50u> vb_gpu_obj{};
+        *reinterpret_cast<u64*>(vb_gpu_obj.data() + 0x20u) = 0x12340000ULL;
+        *reinterpret_cast<u32*>(vb_gpu_obj.data() + 0x2cu) = 4096u;
+        vb_gpu_obj[0x40u] = 0u;
+
+        // Synthetic VB entry (stride 0x90): layoutIdx=0, stride=44, baseVtx=0, gpuObj, byteOff=0, vtxCnt=32
+        alignas(16) std::array<u8, 0x90u> vb_table{};
+        *reinterpret_cast<u32*>(vb_table.data() + 0x64u) = 0u;
+        *reinterpret_cast<u32*>(vb_table.data() + 0x68u) = 44u;
+        *reinterpret_cast<u32*>(vb_table.data() + 0x6cu) = 0u;
+        *reinterpret_cast<const u8**>(vb_table.data() + 0x70u) = vb_gpu_obj.data();
+        *reinterpret_cast<u32*>(vb_table.data() + 0x78u) = 0u;
+        *reinterpret_cast<u32*>(vb_table.data() + 0x7cu) = 32u;
+
+        std::array<s32, 2> vb_idx_arr{0, -1};
+
+        // Resolved material with `mat[0x1d] == 0` (standard mob/Hunter armor, NOT dual-SRV cloth!)
+        alignas(16) std::array<u8, 0x40u> mat_std{};
+        *reinterpret_cast<u64*>(mat_std.data() + 0x08u) = ~0ULL; // dispMask lo
+        *reinterpret_cast<u64*>(mat_std.data() + 0x10u) = ~0ULL; // dispMask hi
+        mat_std[0x1du] = 0u; // Explicitly 0! Must STILL be collected via `me[0x04]` / `palCnt`!
+        std::array<void*, 1> mat_table{mat_std.data()};
+
+        // 3 submeshes on a 4-bone skinned character:
+        //   submesh 0: `me[0x04] = 1`, `palCnt = 0`, `mat[0x1d] = 0` -> COLLECTED
+        //   submesh 1: `me[0x04] = 0`, `palCnt = 0`, `mat[0x1d] = 0` -> REJECTED (rigid)
+        //   submesh 2: `me[0x04] = 0`, `palCnt = 4`, `mat[0x1d] = 0` -> COLLECTED
+        alignas(16) std::array<u8, 3u * 0x48u> mesh_table{};
+        auto init_mesh = [&](u32 idx, u8 has_inv_bind, u16 pal_cnt) {
+            u8* me = mesh_table.data() + static_cast<std::size_t>(idx) * 0x48u;
+            *reinterpret_cast<u16*>(me + 0x00u) = 0u; // mat_idx
+            *reinterpret_cast<u16*>(me + 0x02u) = static_cast<u16>(idx);
+            me[0x04u] = has_inv_bind;
+            *reinterpret_cast<u32*>(me + 0x10u) = 1u; // visible flag
+            *reinterpret_cast<u16*>(me + 0x14u) = 1u; // LOD0
+            *reinterpret_cast<u16*>(me + 0x18u) = pal_cnt;
+            *reinterpret_cast<u16*>(me + 0x2au) = 1u; // num_vbs = 1
+            *reinterpret_cast<const s32**>(me + 0x38u) = vb_idx_arr.data();
+        };
+        init_mesh(0u, 1u, 0u);
+        init_mesh(1u, 0u, 0u);
+        init_mesh(2u, 0u, 4u);
+
+        alignas(16) std::array<u8, 0x300u> model_res{};
+        *reinterpret_cast<s32*>(model_res.data() + 0x1cu) = 4; // bone_count
+        *reinterpret_cast<s32*>(model_res.data() + 0xa0u) = 3; // mesh_count
+        *reinterpret_cast<const u8**>(model_res.data() + 0xa8u) = mesh_table.data();
+        *reinterpret_cast<const u8**>(model_res.data() + 0x170u) = vb_table.data();
+        *reinterpret_cast<u32*>(model_res.data() + 0x190u) = 1u; // layout_count
+        *reinterpret_cast<const u8**>(model_res.data() + 0x198u) = layout_table.data();
+        model_res[0x200u] = 1u; // is_global_bone
+        *reinterpret_cast<void***>(model_res.data() + 0x220u) = mat_table.data();
+        *reinterpret_cast<void***>(model_res.data() + 0x228u) =
+            mat_table.data() + mat_table.size();
+        model_res[0x2ccu] = 1u; // gpu_ready
+
+        std::array<GpuSkinBone3x4, 4> shadow_bones{};
+        for (u32 b = 0u; b < 4u; ++b) {
+            shadow_bones[b] = MakeRigidBone(0.0f, 0.0f, 0.0f, static_cast<float>(b), 0.0f, 0.0f);
+        }
+        alignas(16) std::array<u8, 0xc0u> skin_cache{};
+        *reinterpret_cast<const float**>(skin_cache.data() + 0x20u) =
+            reinterpret_cast<const float*>(shadow_bones.data());
+        *reinterpret_cast<s32*>(skin_cache.data() + 0x98u) = 0; // cur_slot
+        *reinterpret_cast<s32*>(skin_cache.data() + 0x9cu) = 2; // ring_cap
+        *reinterpret_cast<const u8**>(skin_cache.data() + 0xb0u) = model_res.data();
+
+        alignas(16) std::array<u8, 0x40u> dummy_entity{};
+        *reinterpret_cast<u64*>(dummy_entity.data()) = 0x53a0070ULL; // SprjAsmModelDrawEntity vtbl
+
+        // Case A: null `skin_cache` fast-rejects without collecting anything.
+        CollectGpuSkinningModelGlobal(dummy_entity.data(), model_res.data(), nullptr, nullptr, 0ULL,
+                                      ~0ULL, ~0ULL, 0x3eu, 0ULL);
+        const u64 seq_null = SealGpuSkinningFrameGlobal();
+        auto snap_null = FetchGpuSkinningSnapshotForTest(seq_null);
+        assert(snap_null.has_value() && snap_null->unique_models == 0u && snap_null->tasks.empty());
+
+        // Case B: valid `skin_cache` + `mat[0x1d] == 0` -> collects submeshes 0 & 2, skips rigid 1!
+        CollectGpuSkinningModelGlobal(dummy_entity.data(), model_res.data(), skin_cache.data(),
+                                      nullptr, 0ULL, ~0ULL, ~0ULL, 0x3eu, 0ULL);
+        const u64 seq_ok = SealGpuSkinningFrameGlobal();
+        auto snap_ok = FetchGpuSkinningSnapshotForTest(seq_ok);
+        assert(snap_ok.has_value());
+        assert(snap_ok->unique_models == 1u);
+        assert(snap_ok->total_skinned_submeshes == 2u);
+        assert(snap_ok->covered_submeshes == 2u);
+        assert(snap_ok->tasks.size() == 2u);
+        assert(snap_ok->tasks[0].key.mesh_idx == 0u);
+        assert(snap_ok->tasks[1].key.mesh_idx == 2u);
+        assert(snap_ok->single_stream_tasks == 2u && snap_ok->dual_stream_tasks == 0u);
+        assert(snap_ok->bones.size() == 4u); // Deduplicated once across both submeshes!
+        assert(snap_ok->fb_unsupported_vfmt == 0u && snap_ok->fb_no_bone_palette == 0u);
+    }
+
+    if (had_env) {
+        setenv("BB_GPU_SKINNING", saved_env.c_str(), 1);
+    } else {
+        unsetenv("BB_GPU_SKINNING");
+    }
+
+    std::printf(
+        "[test_gpu_skinning] 2c. me[0x04]/palCnt skinning predicate (mat[0x1d]==0) & collector "
+        "PASS\n");
+}
+
 static void TestSpirvVal() {
     if (std::system("command -v spirv-val >/dev/null 2>&1") != 0) {
         std::printf("[test_gpu_skinning] 3. spirv-val not in PATH (skipped)\n");
@@ -318,6 +470,7 @@ static void TestVulkanComputeSkinning() {
     d.init(instance.GetInstance());
     d.init(instance.GetDevice());
     Vulkan::Scheduler scheduler(instance);
+    TestMeshEntrySkinnedPredicateAndCollector(instance, scheduler);
     const vk::Device dev = instance.GetDevice();
 
     const std::array<vk::DescriptorSetLayoutBinding, 4> bindings{{
