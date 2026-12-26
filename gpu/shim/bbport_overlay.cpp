@@ -10731,12 +10731,17 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             out,
             "[ClusteredLights] mode=%s | cull/shade=%llu/%llu cpu1Cmp=%llu | "
             "lights/f=%.1f (unsh=%.1f) | grid(nonEmpty=%.1f/%u avgPerNE=%.2f peakMax=%u ovf=+%llu) | "
-            "skip_legacy/f=%.2f | ring_waits=+%llu snap_miss=+%llu\n",
+            "skip_legacy/f=%.2f | seq_sync=%llu/%llu(fb=%llu) drop=+%llu ring_waits=+%llu snap_miss=+%llu\n",
             cl_str, static_cast<unsigned long long>(d_fc), static_cast<unsigned long long>(d_fs),
             static_cast<unsigned long long>(d_c1), lights_pf, unsh_pf, avg_ne,
             Vulkan::kTotalClusters, avg_per_ne, cb.peak_lights_per_cluster,
             static_cast<unsigned long long>(d64(cb.total_overflow_events, ca.total_overflow_events)),
-            skip_pf, static_cast<unsigned long long>(d64(cb.ring_waits, ca.ring_waits)),
+            skip_pf,
+            static_cast<unsigned long long>(d64(cb.seq_sync_hits, ca.seq_sync_hits)),
+            static_cast<unsigned long long>(d64(cb.seq_sync_misses, ca.seq_sync_misses)),
+            static_cast<unsigned long long>(d64(cb.seq_fallback_latest, ca.seq_fallback_latest)),
+            static_cast<unsigned long long>(d64(cb.snap_overwrites, ca.snap_overwrites)),
+            static_cast<unsigned long long>(d64(cb.ring_waits, ca.ring_waits)),
             static_cast<unsigned long long>(d64(cb.snap_misses, ca.snap_misses)));
     }
 

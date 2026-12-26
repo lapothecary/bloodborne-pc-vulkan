@@ -3018,7 +3018,8 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
                     task == &BbCp::Tasks::EventWriteEosTask ||
                     task == &BbCp::Tasks::WriteDataTask ||
                     task == &BbCp::Tasks::DirectVkFillTask ||
-                    task == &BbCp::Tasks::DirectVkOcclusionQueryTask;
+                    task == &BbCp::Tasks::DirectVkOcclusionQueryTask ||
+                    task == &BbCp::Tasks::DirectVkClusteredLightBindTask;
                 if (vsm_blur_batcher->HasDeferredCopy() && !is_benign_meta_task) [[unlikely]] {
                     FlushDeferredVsmCopy();
                 }
@@ -3039,7 +3040,8 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
                 task == &BbCp::Tasks::DirectVkReleaseU32LabelsBatchTask ||
                 task == &BbCp::Tasks::DirectVkTimestampQueryTask ||
                 task == &BbCp::Tasks::EventWriteEopTask ||
-                task == &BbCp::Tasks::WriteDataTask;
+                task == &BbCp::Tasks::WriteDataTask ||
+                task == &BbCp::Tasks::DirectVkClusteredLightBindTask;
             const bool was_rendering = scheduler.IsRendering();
             const u64 pre_desc_epoch = scheduler.DescriptorStateEpoch();
             {
@@ -3207,7 +3209,8 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                 task.task == &BbCp::Tasks::EventWriteEosTask ||
                 task.task == &BbCp::Tasks::WriteDataTask ||
                 task.task == &BbCp::Tasks::DirectVkFillTask ||
-                task.task == &BbCp::Tasks::DirectVkOcclusionQueryTask;
+                task.task == &BbCp::Tasks::DirectVkOcclusionQueryTask ||
+                task.task == &BbCp::Tasks::DirectVkClusteredLightBindTask;
             if (self.vsm_blur_batcher->HasDeferredCopy() && !is_benign_meta_task) [[unlikely]] {
                 self.FlushDeferredVsmCopy();
             }

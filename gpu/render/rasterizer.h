@@ -50,6 +50,7 @@ struct GenerateMipsSpdArgs;
 struct LocalShadowStaticOpArgs;
 struct ShadowMdiDrawArgs;
 struct GbufMdiDrawArgs;
+struct ClusteredLightBindArgs;
 }
 
 namespace Vulkan {
@@ -441,6 +442,7 @@ public:
     void DirectLocalShadowStaticOp(const BbCp::DirectVk::LocalShadowStaticOpArgs& args);
     void DirectShadowMdiDraw(const BbCp::DirectVk::ShadowMdiDrawArgs& args);
     void DirectGbufMdiDraw(const BbCp::DirectVk::GbufMdiDrawArgs& args);
+    void DirectClusteredLightBind(const BbCp::DirectVk::ClusteredLightBindArgs& args);
     [[nodiscard]] bool HasPendingGbufMdi() const noexcept {
         return pending_gbuf_mdi_active_;
     }
@@ -448,6 +450,7 @@ public:
     [[nodiscard]] bool HasClusteredLightPassEnabled() const noexcept {
         return clustered_light_pass_enabled_;
     }
+    bool PrepareClusteredSsaoForIblDraw();
     bool TryExecuteClusteredLightCullForCurrentDraw(const GraphicsPipeline* pipeline);
     void TryExecuteClusteredLightShadeAfterIbl(const vk::ImageView ps_imgs[8],
                                                const vk::ImageLayout ps_img_layouts[8],
@@ -2008,6 +2011,16 @@ private:
     std::unique_ptr<class VkGbufMdiPass> gbuf_mdi_pass;             ///< GPU-Driven Tier 2 static G-Buffer MDI executor
     std::unique_ptr<class VkClusteredLightPass> clustered_light_pass; ///< Stage 2 Forward+ 3D Clustered Light Culler
     bool clustered_light_pass_enabled_{false};
+    VideoCore::ImageId clustered_ssao_target_id_{};
+    u64 clustered_ssao_target_uid_{0u};
+    VideoCore::SubresourceRange clustered_ssao_target_range_{};
+    bool clustered_ssao_captured_this_frame_{false};
+    bool clustered_ssao_prepared_this_frame_{false};
+    vk::ImageView clustered_ssao_view_{};
+    vk::ImageLayout clustered_ssao_layout_{vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::Format clustered_ssao_fmt_{vk::Format::eUndefined};
+    u32 clustered_ssao_w_{0u};
+    u32 clustered_ssao_h_{0u};
     /// Submissions (prepared draws) kept alive until stage B reaches the position.
     std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
     std::unique_ptr<DrawPipe> draw_pipe;

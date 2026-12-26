@@ -87,4 +87,9 @@ struct LocalShadowTimeSliceInfo {
     std::uint32_t flags = 0u;  // bit 0 = has_player_pos, bit 1 = has_player_torch
 };
 void GetLocalShadowTimeSliceInfo(LocalShadowTimeSliceInfo& out) noexcept;
+
+/// Consumes and clears the thread-local clustered-light snapshot `seq` published by CPU 1 inside
+/// `sub_22a0a30` (`0x22a5ccd`/`0x22a6037`) so `dantelion_gx` can emit an exact per-frame
+/// `DirectVk::Op::ClusteredLightBind` packet into the command queue before `LightAcc`.
+std::uint64_t ConsumeLastClusteredLightSnapSeqOnThread() noexcept;
 } // namespace BbGuestHooks

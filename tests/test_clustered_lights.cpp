@@ -636,9 +636,82 @@ static void TestVulkanComputeClusterCull() {
         "[clustered-lights-test] Vulkan compute cull (DeviceLocal+LDS+WG-prefix parity, SpotLegacy far-rim, overflow OOB, cap64) PASS\n");
 }
 
+void TestSeqRingSyncAndNoDoublePush() {
+    struct MockSnap {
+        u64 seq{0u};
+        u32 cam_frame{0u};
+        u32 light_count{0u};
+    };
+
+    ClusteredLightSeqRing<MockSnap, 16u> ring;
+    using FetchRes = ClusteredLightSeqRing<MockSnap, 16u>::FetchResult;
+
+    MockSnap out{};
+    assert(ring.FetchBySeq(1u, out) == FetchRes::Empty);
+    assert(ring.FetchBySeq(0u, out) == FetchRes::Empty);
+
+    // 1. CPU 1 running 3 frames ahead of CPU 3: exact `seq` sync returns exact camera frame (0 lag).
+    const u64 s1 = ring.Publish(MockSnap{.cam_frame = 101u, .light_count = 40u});
+    const u64 s2 = ring.Publish(MockSnap{.cam_frame = 102u, .light_count = 41u});
+    const u64 s3 = ring.Publish(MockSnap{.cam_frame = 103u, .light_count = 42u});
+    const u64 s4 = ring.Publish(MockSnap{.cam_frame = 104u, .light_count = 43u});
+    assert(s1 == 1u && s2 == 2u && s3 == 3u && s4 == 4u);
+
+    assert(ring.FetchBySeq(s1, out) == FetchRes::ExactSeq);
+    assert(out.seq == s1 && out.cam_frame == 101u && out.light_count == 40u);
+    assert(ring.FetchBySeq(s2, out) == FetchRes::ExactSeq);
+    assert(out.seq == s2 && out.cam_frame == 102u);
+
+    // 2. Interleaved unrendered menu/loading frames (5 frames skipped by LightAcc):
+    // jumping directly from `s2` to `s10` returns exact `s10` with 0 FIFO backlog lag and 0 drops!
+    for (u32 k = 0u; k < 5u; ++k) {
+        (void)ring.Publish(MockSnap{.cam_frame = 200u + k, .light_count = 0u});
+    }
+    const u64 s_resume = ring.Publish(MockSnap{.cam_frame = 300u, .light_count = 77u});
+    assert(ring.FetchBySeq(s_resume, out) == FetchRes::ExactSeq);
+    assert(out.seq == s_resume && out.cam_frame == 300u && out.light_count == 77u);
+    assert(ring.Overwrites() == 0u);
+
+    // 3. Unbound fallback (`target_seq == 0`, e.g. module 06 disabled) MUST grab NEWEST, never oldest!
+    const u64 s_new1 = ring.Publish(MockSnap{.cam_frame = 301u, .light_count = 11u});
+    const u64 s_new2 = ring.Publish(MockSnap{.cam_frame = 302u, .light_count = 22u});
+    assert(ring.FetchBySeq(0u, out) == FetchRes::LatestUnbound);
+    assert(out.seq == s_new2 && out.cam_frame == 302u && out.light_count == 22u);
+    (void)s_new1;
+
+    // 4. Evicted `target_seq` (>16 frames old) returns `MissFallbackLatest` with NEWEST snapshot.
+    u64 newest_seq = 0u;
+    for (u32 k = 0u; k < 20u; ++k) {
+        newest_seq = ring.Publish(MockSnap{.cam_frame = 400u + k, .light_count = k});
+    }
+    assert(ring.FetchBySeq(s1, out) == FetchRes::MissFallbackLatest);
+    assert(out.seq == newest_seq && out.cam_frame == 419u);
+
+    // 5. No-double-push state machine (`0x22a5ccd` compacts `count -> 0`, jumps to `0x22a6037`):
+    u64 captured_rbp = 0u;
+    constexpr u64 kFrameRbp = 0x7ffe00123400ULL;
+    // Main capture at 0x22a5ccd records `captured_rbp` and compacts count -> 0.
+    captured_rbp = kFrameRbp;
+    // Fall-through to 0x22a6037 on the same stack frame MUST suppress the duplicate empty push
+    // and reset `captured_rbp` to 0.
+    assert(ShouldSuppressEmptyClusteredCapture(captured_rbp, kFrameRbp) == true);
+    assert(captured_rbp == 0u);
+    // Next frame at the EXACT same `rbp` with genuinely 0 lights (skipping 0x22a5ccd) MUST NOT be
+    // suppressed so the true 0-light snapshot is published.
+    assert(ShouldSuppressEmptyClusteredCapture(captured_rbp, kFrameRbp) == false);
+    assert(captured_rbp == 0u);
+    // Different `rbp` never falsely suppresses either.
+    captured_rbp = kFrameRbp;
+    assert(ShouldSuppressEmptyClusteredCapture(captured_rbp, kFrameRbp + 0x100ULL) == false);
+    assert(captured_rbp == kFrameRbp);
+
+    std::printf("[clustered-lights-test] seq-ring sync & no-double-push guard PASS\n");
+}
+
 int main() {
     TestEnvVramAndAbi();
     TestLiveShadeGating();
+    TestSeqRingSyncAndNoDoublePush();
     TestLogarithmicZSlicing();
     TestGeometryAndSpotExtraction();
     TestSpirvValidation();

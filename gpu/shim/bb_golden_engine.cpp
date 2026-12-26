@@ -738,6 +738,10 @@ void GX_SYSV_ABI bb_direct_vk_static_mesh_seal_cull_batch_kind(std::uint32_t pas
     Vulkan::StaticMeshRegistry::SealActiveCullBatchByKindGlobal(pass_kind);
 }
 
+std::uint64_t GX_SYSV_ABI bb_direct_vk_consume_last_clustered_light_seq() noexcept {
+    return BbGuestHooks::ConsumeLastClusteredLightSnapSeqOnThread();
+}
+
 void GX_SYSV_ABI bb_direct_vk_log_local_shadow_static_stats(const std::uint64_t* stats19) noexcept {
     if (!stats19 || stats19[0] == 0) {
         return;

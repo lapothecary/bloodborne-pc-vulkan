@@ -30,6 +30,7 @@
 #include "buffers/buffer.h"
 #include "common/types.h"
 #include "render/clustered_light_types.h"
+#include "textures/image.h"
 #include "vulkan/vk_common.h"
 
 namespace Vulkan {
@@ -77,8 +78,9 @@ struct ClusteredLightCpuSnapshot {
 [[nodiscard]] u32 ClusteredLightsMaxLightsGlobal() noexcept;
 [[nodiscard]] ClusteredLightsMode GetClusteredLightsMode() noexcept;
 
-/// Thread-safe CPU-1 -> CPU-3 snapshot handoff (bounded 8-slot FIFO, overwrites oldest on overflow).
-void PublishClusteredLightSnapshotGlobal(ClusteredLightCpuSnapshot&& snapshot);
+/// Thread-safe CPU-1 -> CPU-3 snapshot handoff (16-slot `seq`-indexed ring buffer).
+/// Returns the assigned monotonic `snap_seq` (`>= 1`, or `0` when Clustered Lights is Off).
+u64 PublishClusteredLightSnapshotGlobal(ClusteredLightCpuSnapshot&& snapshot);
 
 /// Legacy `LightAcc` Vulkan draw categories observed on CPU 3 for audit & CPU-3 transition skipping.
 enum class LegacyLightAccCategory : u8 {
@@ -93,8 +95,8 @@ enum class LegacyLightAccCategory : u8 {
 
 [[nodiscard]] LegacyLightAccCategory ClassifyLegacyLightAccPsHash(u64 ps_hash) noexcept;
 
-/// G-Buffer + AO + Scene CB inputs captured from `ps_3fe9e964` (GXLightDeferredAO) on the open
-/// 2-MRT HDR LightAcc RenderPass for single-pass clustered shading.
+/// G-Buffer + AO (`g_SSAOTexture`, slot=33) + Scene CB inputs captured for `ps_3fe9e964`
+/// (GXLightDeferredAO) on the open 2-MRT HDR LightAcc RenderPass for single-pass clustered shading.
 struct ClusteredLightShadeInputs {
     vk::ImageView depth_view{};
     vk::ImageLayout depth_layout{vk::ImageLayout::eDepthStencilReadOnlyOptimal};
@@ -106,12 +108,19 @@ struct ClusteredLightShadeInputs {
     vk::ImageLayout spec_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
     vk::ImageView ao_view{};
     vk::ImageLayout ao_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
+    u32 ao_img_index{0u};
+    vk::Format ao_format{vk::Format::eUndefined};
+    u32 ao_width{0u};
+    u32 ao_height{0u};
+    bool ao_from_slot33{false};
     vk::DescriptorBufferInfo ssbo1_info{};
     u32 d0_dword_offset{0u};
     vk::Format rt0_format{vk::Format::eB10G11R11UfloatPack32};
     vk::Format rt1_format{vk::Format::eR8G8B8A8Unorm};
     vk::Format depth_format{vk::Format::eUndefined};
     vk::Format stencil_format{vk::Format::eUndefined};
+    vk::Viewport viewport{};
+    vk::Rect2D scissor{};
     bool viewport_y_flip{true};
     u32 target_w{0u};
     u32 target_h{0u};
@@ -124,6 +133,10 @@ struct ClusteredLightPassStats {
     u64 readbacks_completed{0u};
     u64 ring_waits{0u};
     u64 snap_misses{0u};
+    u64 seq_sync_hits{0u};
+    u64 seq_sync_misses{0u};
+    u64 seq_fallback_latest{0u};
+    u64 snap_overwrites{0u};
     u64 total_overflow_events{0u};
     u64 skipped_legacy_draws{0u};
     u64 cpu1_compacted_frames{0u};
@@ -174,15 +187,25 @@ public:
     /// Resets per-frame latches and archives the previous frame's legacy `LightAcc` draw counters.
     void OnFrameStart() noexcept;
 
+    /// Binds the exact CPU-1 `snap_seq` delivered in stream order by `DirectVk::Op::ClusteredLightBind`
+    /// right before the frame's 2-MRT HDR `LightAcc` pass (`subPass=0x0e, phase=0x01`).
+    void BindPendingSnapSeq(u64 snap_seq) noexcept {
+        if (snap_seq != 0u) {
+            pending_snap_seq_ = snap_seq;
+        }
+    }
+
     /// Records a legacy 2-MRT HDR `LightAcc` Vulkan draw for audit correlation (no-op when Off).
     void NoteLegacyLightAccDraw(u64 ps_hash) noexcept;
 
     /// Records a legacy unshadowed `LightAcc` draw skipped on CPU 3 (warm-up / transition frame).
     void NoteSkippedLegacyLightAccDraw(u64 ps_hash) noexcept;
 
-    /// Optional one-shot verification that a legacy local-light draw binds the exact same
-    /// `fs_img4` AO `VkImageView` that `ps_3fe9e964` bound at `ps_imgs[4]`.
-    void NoteLegacyLocalLightAoViewForAudit(vk::ImageView ao_view) noexcept;
+    /// One-shot verification that a legacy local-light draw binds the exact same `g_SSAOTexture`
+    /// (`slot=33`) `VkImage` & `VkImageView` that `ClusteredLights:Shade` sampled.
+    void NoteLegacyLocalLightAoViewForAudit(vk::ImageView ao_view, u32 img_index,
+                                            vk::Format img_format, u32 img_w, u32 img_h,
+                                            u64 ps_hash, u32 shader_img_idx) noexcept;
 
     /// Runs `cluster_light_cull.comp` once per main-scene frame before the first 2-MRT HDR
     /// `LightAcc` draw. Returns `true` iff compute commands were recorded (which ends any active
@@ -317,6 +340,12 @@ private:
     bool one_shot_ao_match_logged_{false};
     bool one_shot_rb_audit_pending_{false};
     vk::ImageView last_shade_ao_view_{};
+    u32 last_shade_ao_img_index_{0u};
+    vk::Format last_shade_ao_fmt_{vk::Format::eUndefined};
+    u32 last_shade_ao_w_{0u};
+    u32 last_shade_ao_h_{0u};
+    bool last_shade_ao_from_slot33_{false};
+    u64 pending_snap_seq_{0u};
 
     // Overflow auto-fallback health latch.
     bool recent_overflow_{false};
@@ -332,6 +361,9 @@ private:
     vk::UniqueShaderModule shade_fs_mod_;
     vk::UniqueSampler point_sampler_;
     vk::UniqueSampler linear_sampler_;
+    VideoCore::HostImage white_1x1_img_;
+    vk::UniqueImageView white_1x1_view_;
+    bool white_1x1_cleared_{false};
     std::vector<CachedShadePipeline> shade_pipelines_;
 
     std::array<RingSlot, kClusteredLightFramesInFlight> ring_{};

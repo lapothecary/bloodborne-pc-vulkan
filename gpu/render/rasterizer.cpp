@@ -4176,6 +4176,30 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     }
 
+    // Stage 2 (v1.3.8): Capture Bloodborne's full-res R8Unorm `g_SSAOTexture` (`slot=33`, written
+    // by `ps_c45c51cb` in SSAO=Default AND replaced in-place by `NativeAo` in XeGTAO/VBAO) so
+    // `VkClusteredLightPass::ExecuteShade` samples the exact same SSAO texture as legacy local
+    // lights — NEVER `ps_3fe9e964`'s `g_ShadowTexture` (`slot=32`, CSM shadow in `.x`).
+    if (clustered_light_pass_enabled_ && cb_descs[0].first) {
+        const auto* ao_cap_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        if (ao_cap_ps && ao_cap_ps->pgm_hash == 0x00000000c45c51cbULL) [[unlikely]] {
+            const auto& ao_dst_img = texture_cache.GetImage(cb_descs[0].first);
+            const auto base_sz = scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
+            const bool is_main_ao =
+                (base_sz.width == 0u || base_sz.height == 0u) ||
+                SceneTargets::MatchesGnmSceneDim(ao_dst_img.info.size.width,
+                                                 ao_dst_img.info.size.height, base_sz.width,
+                                                 base_sz.height);
+            if (is_main_ao) {
+                clustered_ssao_target_id_ = cb_descs[0].first;
+                clustered_ssao_target_uid_ = ao_dst_img.image_uid;
+                clustered_ssao_target_range_ = cb_descs[0].second.view_info.range;
+                clustered_ssao_captured_this_frame_ = true;
+                clustered_ssao_prepared_this_frame_ = false;
+            }
+        }
+    }
+
     // Native Vulkan 1.3 Full-Resolution Compute AO Suite (VBAO / Full-Res XeGTAO / HBAO+ / Temporal VBAO).
     // Step A (ps_cbbca5dc / ps_83da8467): capture exact Bloodborne invProj, world->view normal
     // matrix, GPARAM ao_scale/ao_bias/radius, and current-frame G-Buffer normal target; skip the
@@ -8145,6 +8169,9 @@ void Rasterizer::NoteFrameStart() {
     if (clustered_light_pass) {
         clustered_light_pass->OnFrameStart();
     }
+    clustered_ssao_captured_this_frame_ = false;
+    clustered_ssao_prepared_this_frame_ = false;
+    clustered_ssao_view_ = VK_NULL_HANDLE;
     frame_fx_mask_valid = false;
     {
         // Latch Pass 0x2e / NativePostFX Q4.4 FPS scale once per frame so ST draws, MT worker

@@ -3440,6 +3440,111 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
     return false;
 }
 
+void Rasterizer::DirectClusteredLightBind(const BbCp::DirectVk::ClusteredLightBindArgs& args) {
+    if (clustered_light_pass_enabled_ && clustered_light_pass) {
+        clustered_light_pass->BindPendingSnapSeq(args.snap_seq);
+    }
+}
+
+namespace {
+
+/// Exact sampled-image descriptor index of `g_SSAOTexture` (`slot=33`) inside Bloodborne's legacy
+/// local-light fragment shaders (verified directly from `Filter_GXLightAcc_*.ppo.asm`).
+[[nodiscard]] u32 LegacyLightAccSsaoImageIndex(u64 ps_hash) noexcept {
+    switch (ps_hash) {
+    // DPointLightShadowed1..4: [binding=21] user_sgpr[12]->load(+1056) -> img_idx=5
+    case 0x00000000f40da260ULL:
+    case 0x00000000b5b52d63ULL:
+    case 0x00000000bb2ac1cbULL:
+    case 0x00000000205c82b3ULL:
+        return 5u;
+    // LegacyDPointLightShadowed1..4: [binding=18] user_sgpr[12]->load(+1056) -> img_idx=2
+    case 0x00000000e96447c3ULL:
+    case 0x00000000a22c7f71ULL:
+    case 0x000000006b42fc89ULL:
+    case 0x000000000ef50047ULL:
+        return 2u;
+    // DSpotLightShadowed1..4 + all unshadowed DPointLight/LegacyDPointLight/DSpotLight:
+    // [binding=20] -> img_idx=4
+    default:
+        return 4u;
+    }
+}
+
+} // namespace
+
+bool Rasterizer::PrepareClusteredSsaoForIblDraw() {
+    if (clustered_ssao_prepared_this_frame_) {
+        return false;
+    }
+    clustered_ssao_prepared_this_frame_ = true;
+    clustered_ssao_view_ = VK_NULL_HANDLE;
+    clustered_ssao_layout_ = vk::ImageLayout::eShaderReadOnlyOptimal;
+    clustered_ssao_fmt_ = vk::Format::eUndefined;
+    clustered_ssao_w_ = 0u;
+    clustered_ssao_h_ = 0u;
+
+    if (!clustered_ssao_captured_this_frame_ || !clustered_ssao_target_id_) {
+        return false; // SSAO = Off -> ExecuteShade binds its 1x1 white R8Unorm fallback.
+    }
+    auto* ssao_img =
+        texture_cache.TryGetImage(clustered_ssao_target_id_, clustered_ssao_target_uid_);
+    if (!ssao_img || !ssao_img->backing) {
+        return false;
+    }
+
+    VideoCore::ImageViewInfo vinfo{};
+    vinfo.type = Gcn::ImageType::Color2D;
+    vinfo.format = ssao_img->info.pixel_format;
+    vinfo.range = clustered_ssao_target_range_;
+    vinfo.is_storage = false;
+    // Reuse the component mapping of any existing sampled view on `ssao_img` (created by
+    // Bloodborne's local-light T# slot 33) so both Vulkan image AND VkImageView match 1:1.
+    for (const auto vid : ssao_img->backing->image_view_ids) {
+        const auto& iv = texture_cache.GetImageView(vid);
+        if (!iv.info.is_storage && iv.info.type == Gcn::ImageType::Color2D &&
+            iv.info.format == vinfo.format && iv.info.range == vinfo.range) {
+            vinfo.mapping = iv.info.mapping;
+            break;
+        }
+    }
+
+    const bool was_rendering = scheduler.IsRendering();
+    if (scene_targets && scene_targets->Reduced()) {
+        if (const auto proxy = scene_targets->SampleProxy(*ssao_img, vinfo)) {
+            const auto psz = scene_targets->ProxySize(*ssao_img, vinfo.range.base.level);
+            clustered_ssao_view_ = proxy->view;
+            clustered_ssao_layout_ = proxy->layout;
+            clustered_ssao_fmt_ = ssao_img->info.pixel_format;
+            clustered_ssao_w_ = psz.width;
+            clustered_ssao_h_ = psz.height;
+            return was_rendering && !scheduler.IsRendering();
+        }
+    }
+
+    const vk::ImageView sv = *ssao_img->FindView(vinfo).image_view;
+    if (!sv) {
+        return false;
+    }
+    bool broke_pass = false;
+    if (ssao_img->backing->state.layout != vk::ImageLayout::eShaderReadOnlyOptimal) {
+        if (scheduler.IsRendering()) {
+            scheduler.EndRendering();
+            broke_pass = true;
+        }
+        runtime.Transit(ssao_img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eFragmentShader,
+                        vk::AccessFlagBits2::eShaderRead, vinfo.range);
+        runtime.FlushBarriers();
+    }
+    clustered_ssao_view_ = sv;
+    clustered_ssao_layout_ = ssao_img->backing->state.layout;
+    clustered_ssao_fmt_ = ssao_img->info.pixel_format;
+    clustered_ssao_w_ = ssao_img->info.size.width;
+    clustered_ssao_h_ = ssao_img->info.size.height;
+    return broke_pass;
+}
+
 bool Rasterizer::TryExecuteClusteredLightCullForCurrentDraw(const GraphicsPipeline* pipeline) {
     if (!clustered_light_pass_enabled_ || !clustered_light_pass || !pipeline) {
         return false;
@@ -3482,10 +3587,20 @@ bool Rasterizer::TryExecuteClusteredLightCullForCurrentDraw(const GraphicsPipeli
         clustered_light_pass->NoteLegacyLightAccDraw(ps_hash);
     }
 
-    if (clustered_light_pass->DispatchedThisFrame()) {
-        return false;
+    bool did_work = false;
+    if (!clustered_light_pass->DispatchedThisFrame()) {
+        if (clustered_light_pass->ExecuteCull(w, h)) {
+            did_work = true;
+        }
     }
-    if (!clustered_light_pass->ExecuteCull(w, h)) {
+    // Prepare & transition true `g_SSAOTexture` (`slot=33`) cleanly outside any open RenderPass
+    // right before `ps_3fe9e964` (`GXLightDeferredAO`) opens its 2-MRT HDR pass.
+    if (ps_hash == 0x000000003fe9e964ULL || did_work) {
+        if (PrepareClusteredSsaoForIblDraw()) {
+            did_work = true;
+        }
+    }
+    if (!did_work) {
         return false;
     }
 
@@ -3540,11 +3655,16 @@ void Rasterizer::TryExecuteClusteredLightShadeAfterIbl(const vk::ImageView ps_im
         }
     }
 
-    const auto& vps = scheduler.GetDynamicState().CurrentViewports();
+    const auto& dyn = scheduler.GetDynamicState();
+    const auto& vps = dyn.CurrentViewports();
+    const auto& scs = dyn.CurrentScissors();
     const bool y_flip = !vps.empty() && (vps[0].height < 0.0f);
 
     // ps_3fe9e964 (GXLightDeferredAO) binds: [0]=mat(gloss/trans), [1]=depth, [2]=normal,
-    // [3]=spec, [4]=ao, buffer_infos[0]=ssbo_1 (cbSceneParam: InvProj + View 3x3).
+    // [3]=spec, buffer_infos[0]=ssbo_1 (cbSceneParam: InvProj + View 3x3).
+    // NOTE: ps_imgs[4] is `g_ShadowTexture` (`slot=32`, CSM shadow in `.x`), NOT `g_SSAOTexture`!
+    // We bind `clustered_ssao_view_` (`g_SSAOTexture`, `slot=33`, captured from `ps_c45c51cb`/
+    // `NativeAo`), or null -> 1x1 white R8Unorm fallback when SSAO is Off.
     ClusteredLightShadeInputs in{};
     in.depth_view = ps_imgs[1];
     in.depth_layout = ps_img_layouts[1];
@@ -3554,14 +3674,25 @@ void Rasterizer::TryExecuteClusteredLightShadeAfterIbl(const vk::ImageView ps_im
     in.mat_layout = ps_img_layouts[0];
     in.spec_view = ps_imgs[3];
     in.spec_layout = ps_img_layouts[3];
-    in.ao_view = ps_imgs[4];
-    in.ao_layout = ps_img_layouts[4];
+    in.ao_view = clustered_ssao_view_;
+    in.ao_layout = clustered_ssao_layout_;
+    in.ao_img_index = clustered_ssao_view_ ? clustered_ssao_target_id_.index : 0u;
+    in.ao_format = clustered_ssao_fmt_;
+    in.ao_width = clustered_ssao_w_;
+    in.ao_height = clustered_ssao_h_;
+    in.ao_from_slot33 = bool(clustered_ssao_view_);
     in.ssbo1_info = buffer_infos[0];
     in.d0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
     in.rt0_format = rt0_fmt;
     in.rt1_format = rt1_fmt;
     in.depth_format = depth_fmt;
     in.stencil_format = stencil_fmt;
+    if (!vps.empty()) {
+        in.viewport = vps[0];
+    }
+    if (!scs.empty()) {
+        in.scissor = scs[0];
+    }
     in.viewport_y_flip = y_flip;
     in.target_w = active_state.width;
     in.target_h = active_state.height;
@@ -3618,14 +3749,53 @@ bool Rasterizer::ShouldSkipClusteredLegacyLightAccDraw(const GraphicsPipeline* p
 
     if (cat == LegacyLightAccCategory::ShadowedPoint ||
         cat == LegacyLightAccCategory::ShadowedSpot) {
-        // One-shot verification that legacy local-light `fs_img4` matches `ps_3fe9e964`'s `ao_view`.
+        // One-shot verification that legacy local-light `g_SSAOTexture` (`slot=33`) matches
+        // `ClusteredLights:Shade`'s bound AO image & view 1:1.
+        const u32 target_img_idx = LegacyLightAccSsaoImageIndex(ps_hash);
         u32 img_idx = 0u;
         for (u32 wi = 0u; wi < set_write_index; ++wi) {
             const auto& w = set_writes[wi];
             if (w.descriptorType == vk::DescriptorType::eSampledImage && w.pImageInfo) {
-                if (img_idx == 4u) {
+                if (img_idx == target_img_idx) {
+                    const vk::ImageView leg_view = w.pImageInfo->imageView;
+                    u32 leg_img_index = 0u;
+                    vk::Format leg_fmt = vk::Format::eUndefined;
+                    u32 leg_w = 0u;
+                    u32 leg_h = 0u;
+                    for (const auto bid : bound_images) {
+                        if (!bid) {
+                            continue;
+                        }
+                        const auto* img = texture_cache.TryGetImage(bid, 0u);
+                        if (!img || !img->backing) {
+                            continue;
+                        }
+                        bool owns = scene_targets && scene_targets->OwnsView(img->image_uid, leg_view);
+                        bool is_proxy = owns;
+                        if (!owns) {
+                            for (const auto vid : img->backing->image_view_ids) {
+                                if (*texture_cache.GetImageView(vid).image_view == leg_view) {
+                                    owns = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (owns) {
+                            leg_img_index = bid.index;
+                            leg_fmt = img->info.pixel_format;
+                            if (is_proxy && scene_targets) {
+                                const auto psz = scene_targets->ProxySize(*img, 0u);
+                                leg_w = psz.width;
+                                leg_h = psz.height;
+                            } else {
+                                leg_w = img->info.size.width;
+                                leg_h = img->info.size.height;
+                            }
+                            break;
+                        }
+                    }
                     clustered_light_pass->NoteLegacyLocalLightAoViewForAudit(
-                        w.pImageInfo->imageView);
+                        leg_view, leg_img_index, leg_fmt, leg_w, leg_h, ps_hash, target_img_idx);
                     break;
                 }
                 ++img_idx;

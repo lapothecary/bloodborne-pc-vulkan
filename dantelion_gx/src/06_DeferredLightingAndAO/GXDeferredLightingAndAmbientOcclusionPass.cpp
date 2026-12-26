@@ -920,6 +920,56 @@ __attribute__((noinline)) void sub_229e990(void* pSelf, void* pRenderDev, void* 
         uint32_t viewHeight = *reinterpret_cast<uint32_t*>(viewBytes + 0x1c);
         sub_22d4d30(passCtx, pRenderDev, viewIdx, 0x3e, pCamera, nullptr, viewWidth, viewHeight, 0, 0);
 
+        if (!isChildView) {
+            // Stage 2 (v1.3.8): Enqueue exact per-frame clustered-light snapshot `snap_seq` right
+            // before `LightAcc` (`subPass=0x0e, phase=0x01 < 0x07`) on the freshly opened `passCtx`
+            // so CPU 3 always reads the exact matching camera/light frame (0 lag).
+            const uint64_t clSnapSeq = gx_direct_vk::ConsumeLastClusteredLightSnapSeq();
+            void* pClCmdQueue =
+                (clSnapSeq != 0ULL) ? *reinterpret_cast<void**>(passCtx + 0x450) : nullptr;
+            if (pClCmdQueue != nullptr) {
+                passCtx[0x400] = 1u;
+                passCtx[0x401] = 1u;
+                passCtx[0x402] = 0u;
+                passCtx[0x403] = 0u;
+                *reinterpret_cast<uint32_t*>(passCtx + 0x118) = 0x0eu; // LightAcc subPass
+                *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0x01u; // Before LightAcc phase 0x07
+                auto* pClPkt = static_cast<uint8_t*>(sub_2289bb0(pClCmdQueue, 4u, 0x18u, 4u));
+                const uint8_t clFlag = passCtx[0x401];
+                if (pClPkt != nullptr) {
+                    if (clFlag != 0u) {
+                        CmdPacketHeader hdr{};
+                        hdr.packedWord = packCmdQueueHeader(
+                            *reinterpret_cast<uint64_t*>(passCtx + 0x110),
+                            *reinterpret_cast<uint64_t*>(passCtx + 0x118));
+                        hdr.bFlag0 = 0u;
+                        hdr.bFlag1 = 0u;
+                        hdr.pPayload = pClPkt;
+                        sub_2289ca0(pClCmdQueue, &hdr);
+                        passCtx[0x401] = 0u;
+                    }
+                    uint8_t* pClSlot = pClPkt + pClPkt[1] + 4u;
+                    *reinterpret_cast<uint64_t*>(pClSlot + 0x00) =
+                        reinterpret_cast<uintptr_t>(&bb_gx_emit_clustered_light_bind);
+                    *reinterpret_cast<uint64_t*>(pClSlot + 0x08) = clSnapSeq;
+                    *reinterpret_cast<uint64_t*>(pClSlot + 0x10) = 0ULL;
+                    passCtx[0x400] = 0u;
+                    passCtx[0x403] = 0u;
+                    passCtx[0x402] = 0u;
+                    sub_2289bb0(pClCmdQueue, 0xffu, 0u, 4u);
+                } else {
+                    passCtx[0x400] = 0u;
+                    passCtx[0x403] = 0u;
+                    passCtx[0x402] = 0u;
+                    if (clFlag == 0u) {
+                        sub_2289bb0(pClCmdQueue, 0xffu, 0u, 4u);
+                    }
+                }
+                *reinterpret_cast<uint32_t*>(passCtx + 0x118) = 0u;
+                *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0u;
+            }
+        }
+
         alignas(16) uint8_t evalBuf[0x240];
 
         if (bRunStandardEnv) {

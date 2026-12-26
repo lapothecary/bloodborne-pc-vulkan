@@ -1646,6 +1646,9 @@ __attribute__((visibility("hidden"))) bool bb_gx_read_main_cam_lod_params(
 // captures live Camera CB (+0x15d0), true PS CB9 (g_last_gparam_cb9), default tint CB, frustum planes,
 // and emits Op::GbufMdiDraw (deferred on CPU 3 until the first 6-MRT G-Buffer draw of pass 0x3e).
 __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(void* pRenderCtx, uint64_t visMask64, uint64_t packedFrameFlags) noexcept;
+// Stage 2 (v1.3.8): Render-Thread callback at main scene (passId=0x3e, subPass=0x0e, phase=0x01)
+// emitting `DirectVk::Op::ClusteredLightBind(snapSeq)` right before the frame's `LightAcc` draws.
+__attribute__((visibility("hidden"))) void bb_gx_emit_clustered_light_bind(void* pRenderCtx, uint64_t snapSeq, uint64_t unused) noexcept;
 // Resolves per-frame compacted `LightEnvTable` indices (`0..223`, `0xFF` = static fallback when
 // `uniqueCnt == 0`) + 2-bit source tags (`0=dir, 1=ex, 2=k0, 3=miss`) for all live static G-Buffer
 // MDI entities. `outStats7` = `{active, resolved, sample_id, fb_exact, fb_k0, miss, unique_cnt}`.

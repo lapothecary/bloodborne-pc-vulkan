@@ -4442,6 +4442,9 @@ bool InstallDynamicShadowHooks() {
 //     when `count == 0` (`je 0x22a6037` skipped `0x22a5ccd`).
 //   - Strict zero-overhead early-out (~1 ns) when `BB_GPU_CLUSTERED_LIGHTS=0`.
 // =================================================================================================
+thread_local u64 g_clustered_captured_rbp{0ull};
+thread_local u64 g_clustered_last_snap_seq{0ull};
+
 void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool expect_empty) {
     if (!Vulkan::ClusteredLightsEnabledGlobal()) {
         return;
@@ -4461,6 +4464,15 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
         return;
     }
 
+    if (expect_empty) {
+        // Suppress redundant empty capture when `0x22a5ccd` already captured this exact
+        // `sub_22a0a30` call (including when CPU-1 compaction reduced `[rbp-0xc00]` down to 0
+        // and `0x22a5d6f` branched to `0x22a6037`).
+        if (Vulkan::ShouldSuppressEmptyClusteredCapture(g_clustered_captured_rbp, r->rbp)) {
+            return;
+        }
+    }
+
     const u32 count = *reinterpret_cast<const u32*>(r->rbp - 0xc00ull);
     if (expect_empty) {
         if (count != 0u) {
@@ -4471,6 +4483,13 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
             return;
         }
     }
+
+    auto publish_and_track = [&](Vulkan::ClusteredLightCpuSnapshot&& s) {
+        if (!expect_empty) {
+            g_clustered_captured_rbp = r->rbp;
+        }
+        g_clustered_last_snap_seq = Vulkan::PublishClusteredLightSnapshotGlobal(std::move(s));
+    };
 
     const u64 render_ctx_addr = r->rbp - 0x8b0ull;
     Vulkan::ClusteredLightCpuSnapshot snap{};
@@ -4498,7 +4517,7 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
     if (count > 0u) {
         const u64 ptrs_addr = *reinterpret_cast<const u64*>(r->rbp - 0xc08ull);
         if (ptrs_addr < 0x10000ull) {
-            Vulkan::PublishClusteredLightSnapshotGlobal(std::move(snap));
+            publish_and_track(std::move(snap));
             return;
         }
         const u32 max_captured_lights =
@@ -4784,7 +4803,7 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
         }
     }
 
-    Vulkan::PublishClusteredLightSnapshotGlobal(std::move(snap));
+    publish_and_track(std::move(snap));
 }
 
 void PS4_SYSV_ABI ClusteredLightCaptureHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
@@ -7496,6 +7515,13 @@ void GetLocalShadowTimeSliceInfo(LocalShadowTimeSliceInfo& out) noexcept {
     }
     out = {};
     out.stride = 1u;
+}
+
+std::uint64_t ConsumeLastClusteredLightSnapSeqOnThread() noexcept {
+    g_clustered_captured_rbp = 0ull;
+    const std::uint64_t seq = g_clustered_last_snap_seq;
+    g_clustered_last_snap_seq = 0ull;
+    return seq;
 }
 } // namespace BbGuestHooks
 

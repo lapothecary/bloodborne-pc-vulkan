@@ -663,6 +663,12 @@ void DirectVkGbufMdiDrawTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     rasterizer.DirectGbufMdiDraw(args);
 }
 
+void DirectVkClusteredLightBindTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
+    DirectVk::ClusteredLightBindArgs args{};
+    std::memcpy(&args, data, sizeof(args));
+    rasterizer.DirectClusteredLightBind(args);
+}
+
 } // namespace Tasks
 
 } // namespace BbCp

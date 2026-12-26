@@ -489,6 +489,7 @@ enum class Op : u32 {
     LocalShadowStaticOp = 39u,
     ShadowMdiDraw = 40u,
     GbufMdiDraw = 41u,
+    ClusteredLightBind = 42u,
 };
 inline constexpr u32 kContextRegFromDirectState = 0x80000000u;
 inline constexpr u32 kUdFlagSpecInvariant = 1u << 16;
@@ -764,6 +765,10 @@ struct GbufMdiDrawArgs {
     u32 flags; // bit 0 = dry_run_audit
 };
 static_assert(sizeof(GbufMdiDrawArgs) == 8);
+struct ClusteredLightBindArgs {
+    u64 snap_seq;
+};
+static_assert(sizeof(ClusteredLightBindArgs) == 8);
 } // namespace DirectVk
 
 template <typename Write, typename Irq>

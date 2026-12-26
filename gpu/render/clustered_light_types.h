@@ -441,4 +441,104 @@ inline void ExtractSpotConeFromProjRows(const float row0[4], const float row1[4]
     out_dir_cos[3] = std::isfinite(cos_outer) ? std::clamp(cos_outer, 0.0f, 0.9999f) : -1.0f;
 }
 
+/// Per-call CPU-1 double-push guard between `0x22a5ccd` (main capture) and `0x22a6037` (empty
+/// merge). When CPU-1 compacts `count -> 0` inside `0x22a5ccd`, `0x22a5d6f` jumps directly to
+/// `0x22a6037` on the same `rbp` frame; this helper suppresses the redundant empty push and resets
+/// `captured_rbp` so the next `sub_22a0a30` call starts clean.
+[[nodiscard]] inline bool ShouldSuppressEmptyClusteredCapture(uint64_t& captured_rbp,
+                                                              uint64_t cur_rbp) noexcept {
+    if (captured_rbp != 0u && captured_rbp == cur_rbp) {
+        captured_rbp = 0u;
+        return true;
+    }
+    return false;
+}
+
+/// Fixed power-of-two `seq`-indexed ring buffer for exact CPU-1 -> CPU-3 frame handoff (`0` lag).
+/// Unlike a blind `pop_front()` FIFO, CPU 1 running ahead or skipping menu/loading frames never
+/// shifts clustered lighting behind CPU 3's active camera.
+template <typename SnapshotT, std::size_t Capacity = 16u>
+class ClusteredLightSeqRing {
+    static_assert((Capacity & (Capacity - 1u)) == 0u && Capacity >= 4u,
+                  "Capacity must be a power of two >= 4");
+
+public:
+    enum class FetchResult : uint8_t {
+        ExactSeq = 0,
+        MissFallbackLatest = 1,
+        LatestUnbound = 2,
+        Empty = 3,
+    };
+
+    uint64_t Publish(SnapshotT&& snap) {
+        const uint64_t seq = ++next_seq_;
+        snap.seq = seq;
+        auto& dst = slots_[seq & (Capacity - 1u)];
+        if (dst.seq != 0u && dst.seq > last_consumed_seq_) {
+            ++overwrites_;
+        }
+        dst = std::move(snap);
+        latest_seq_ = seq;
+        return seq;
+    }
+
+    FetchResult FetchBySeq(uint64_t target_seq, SnapshotT& out) {
+        if (latest_seq_ == 0u) {
+            return FetchResult::Empty;
+        }
+        if (target_seq != 0u) {
+            const auto& slot = slots_[target_seq & (Capacity - 1u)];
+            if (slot.seq == target_seq) {
+                out = slot;
+                if (target_seq > last_consumed_seq_) {
+                    last_consumed_seq_ = target_seq;
+                }
+                return FetchResult::ExactSeq;
+            }
+            const auto& latest = slots_[latest_seq_ & (Capacity - 1u)];
+            if (latest.seq == latest_seq_) {
+                out = latest;
+                if (latest_seq_ > last_consumed_seq_) {
+                    last_consumed_seq_ = latest_seq_;
+                }
+                return FetchResult::MissFallbackLatest;
+            }
+            return FetchResult::Empty;
+        }
+        const auto& latest = slots_[latest_seq_ & (Capacity - 1u)];
+        if (latest.seq == latest_seq_) {
+            out = latest;
+            if (latest_seq_ > last_consumed_seq_) {
+                last_consumed_seq_ = latest_seq_;
+            }
+            return FetchResult::LatestUnbound;
+        }
+        return FetchResult::Empty;
+    }
+
+    void Clear() {
+        for (auto& s : slots_) {
+            s = SnapshotT{};
+        }
+        latest_seq_ = 0u;
+        last_consumed_seq_ = 0u;
+        overwrites_ = 0u;
+    }
+
+    [[nodiscard]] uint64_t Overwrites() const noexcept {
+        return overwrites_;
+    }
+
+    [[nodiscard]] uint64_t LatestSeq() const noexcept {
+        return latest_seq_;
+    }
+
+private:
+    std::array<SnapshotT, Capacity> slots_{};
+    uint64_t next_seq_{0u};
+    uint64_t latest_seq_{0u};
+    uint64_t last_consumed_seq_{0u};
+    uint64_t overwrites_{0u};
+};
+
 } // namespace Vulkan

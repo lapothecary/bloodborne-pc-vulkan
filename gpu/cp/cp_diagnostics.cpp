@@ -228,6 +228,7 @@ const char* DirectVkOpShortName(u32 op) {
     case DirectVk::Op::LocalShadowStaticOp: return "LocalShdStat";
     case DirectVk::Op::ShadowMdiDraw: return "ShadowMdi";
     case DirectVk::Op::GbufMdiDraw: return "GbufMdi";
+    case DirectVk::Op::ClusteredLightBind: return "ClustLightBind";
     default: return "Op?";
     }
 }

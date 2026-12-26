@@ -11,7 +11,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <mutex>
 #include <string>
 
@@ -36,10 +35,7 @@ std::atomic<u32> g_clustered_lights_max_lights{1024u};
 std::atomic<u8> g_clustered_lights_mode{static_cast<u8>(ClusteredLightsMode::Off)};
 
 std::mutex g_clustered_snap_mutex;
-constexpr size_t kMaxQueuedSnapshots = 8u;
-std::deque<ClusteredLightCpuSnapshot> g_clustered_snap_fifo;
-u64 g_clustered_snap_dropped = 0u;
-u64 g_clustered_snap_seq = 0u;
+ClusteredLightSeqRing<ClusteredLightCpuSnapshot, 16u> g_clustered_snap_ring;
 
 std::mutex g_clustered_telem_mutex;
 ClusteredLightsGlobalTelemetry g_clustered_telem{};
@@ -78,20 +74,17 @@ ClusteredLightsGlobalTelemetry g_clustered_telem{};
     return "Other";
 }
 
-[[nodiscard]] bool PopFifoClusteredLightSnapshot(ClusteredLightCpuSnapshot& out) {
+[[nodiscard]] ClusteredLightSeqRing<ClusteredLightCpuSnapshot, 16u>::FetchResult
+FetchClusteredLightSnapshot(u64 target_seq, ClusteredLightCpuSnapshot& out, u64& out_overwrites) {
     std::scoped_lock lk{g_clustered_snap_mutex};
-    if (g_clustered_snap_fifo.empty()) {
-        return false;
-    }
-    out = std::move(g_clustered_snap_fifo.front());
-    g_clustered_snap_fifo.pop_front();
-    return true;
+    const auto res = g_clustered_snap_ring.FetchBySeq(target_seq, out);
+    out_overwrites = g_clustered_snap_ring.Overwrites();
+    return res;
 }
 
 void ClearSnapshotQueue() {
     std::scoped_lock lk{g_clustered_snap_mutex};
-    g_clustered_snap_fifo.clear();
-    g_clustered_snap_dropped = 0u;
+    g_clustered_snap_ring.Clear();
 }
 
 } // namespace
@@ -113,17 +106,12 @@ ClusteredLightsMode GetClusteredLightsMode() noexcept {
         g_clustered_lights_mode.load(std::memory_order_relaxed));
 }
 
-void PublishClusteredLightSnapshotGlobal(ClusteredLightCpuSnapshot&& snapshot) {
+u64 PublishClusteredLightSnapshotGlobal(ClusteredLightCpuSnapshot&& snapshot) {
     if (!g_clustered_lights_enabled.load(std::memory_order_relaxed)) {
-        return;
+        return 0u;
     }
     std::scoped_lock lk{g_clustered_snap_mutex};
-    snapshot.seq = ++g_clustered_snap_seq;
-    if (g_clustered_snap_fifo.size() >= kMaxQueuedSnapshots) {
-        g_clustered_snap_fifo.pop_front();
-        ++g_clustered_snap_dropped;
-    }
-    g_clustered_snap_fifo.push_back(std::move(snapshot));
+    return g_clustered_snap_ring.Publish(std::move(snapshot));
 }
 
 ClusteredLightsGlobalTelemetry VkClusteredLightPass::SnapshotTelemetryGlobal() noexcept {
@@ -294,6 +282,9 @@ VkClusteredLightPass::~VkClusteredLightPass() {
         slot.lights_buf.reset();
     }
     shade_pipelines_.clear();
+    white_1x1_view_.reset();
+    white_1x1_img_ = {};
+    white_1x1_cleared_ = false;
     linear_sampler_.reset();
     point_sampler_.reset();
     shade_fs_mod_.reset();
@@ -343,6 +334,7 @@ void VkClusteredLightPass::OnFrameStart() noexcept {
     shaded_unshadowed_this_frame_ = false;
     active_snap_valid_ = false;
     active_cpu1_compacted_ = false;
+    pending_snap_seq_ = 0u;
     UpdateCpu1CompactGate();
 }
 
@@ -385,16 +377,28 @@ void VkClusteredLightPass::NoteSkippedLegacyLightAccDraw(u64 /*ps_hash*/) noexce
     ++stats_.skipped_legacy_draws;
 }
 
-void VkClusteredLightPass::NoteLegacyLocalLightAoViewForAudit(vk::ImageView ao_view) noexcept {
+void VkClusteredLightPass::NoteLegacyLocalLightAoViewForAudit(vk::ImageView ao_view, u32 img_index,
+                                                              vk::Format img_format, u32 img_w,
+                                                              u32 img_h, u64 ps_hash,
+                                                              u32 shader_img_idx) noexcept {
     if (one_shot_ao_match_logged_ || !last_shade_ao_view_ || !ao_view) {
         return;
     }
     one_shot_ao_match_logged_ = true;
+    const u32 same_view = (last_shade_ao_view_ == ao_view) ? 1u : 0u;
+    const u32 same_img =
+        (last_shade_ao_img_index_ != 0u && img_index != 0u && last_shade_ao_img_index_ == img_index)
+            ? 1u
+            : 0u;
     std::fprintf(stderr,
-                 "[VkClusteredLightPass][audit-ao] shade_ao_view=%p legacy_local_fs_img4=%p match=%u\n",
+                 "[VkClusteredLightPass][audit-ao] shade_ao_view=%p(%s) legacy_ao_view=%p "
+                 "match=%u same_img=%u(%u,%u) fmt=(%s,%s) dim=(%ux%u,%ux%u) ps=0x%08llx img_idx=%u\n",
                  static_cast<const void*>(last_shade_ao_view_),
-                 static_cast<const void*>(ao_view),
-                 (last_shade_ao_view_ == ao_view) ? 1u : 0u);
+                 last_shade_ao_from_slot33_ ? "slot33" : "fb_slot32",
+                 static_cast<const void*>(ao_view), same_view, same_img, last_shade_ao_img_index_,
+                 img_index, vk::to_string(last_shade_ao_fmt_).c_str(),
+                 vk::to_string(img_format).c_str(), last_shade_ao_w_, last_shade_ao_h_, img_w,
+                 img_h, static_cast<unsigned long long>(ps_hash), shader_img_idx);
 }
 
 bool VkClusteredLightPass::EnsureGpuResources() {
@@ -562,6 +566,30 @@ bool VkClusteredLightPass::EnsureShadeResources() {
         .minLod = 0.0f,
         .maxLod = 0.0f,
     }));
+
+    // 1x1 R8Unorm white (1.0) fallback for `g_SSAOTexture` (`slot=33`) when SSAO is disabled
+    // (`ps_c45c51cb` does not run). Matches Bloodborne's 1x1 white default texture 1:1 without
+    // ever falling back to `ps_3fe9e964`'s `g_ShadowTexture` (`slot=32`, CSM shadow in `.x`).
+    white_1x1_img_ = VideoCore::HostImage{dev, instance.GetAllocator()};
+    white_1x1_img_.Create(vk::ImageCreateInfo{
+        .imageType = vk::ImageType::e2D,
+        .format = vk::Format::eR8Unorm,
+        .extent = {1u, 1u, 1u},
+        .mipLevels = 1u,
+        .arrayLayers = 1u,
+        .samples = vk::SampleCountFlagBits::e1,
+        .tiling = vk::ImageTiling::eOptimal,
+        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+        .initialLayout = vk::ImageLayout::eUndefined,
+    });
+    SetObjectName(dev, vk::Image(white_1x1_img_), "ClusteredLights::white_1x1_ao");
+    white_1x1_view_ = Check(dev.createImageViewUnique({
+        .image = vk::Image(white_1x1_img_),
+        .viewType = vk::ImageViewType::e2D,
+        .format = vk::Format::eR8Unorm,
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u},
+    }));
+    white_1x1_cleared_ = false;
 
     shade_res_ready_ = true;
     return true;
@@ -753,7 +781,24 @@ bool VkClusteredLightPass::ExecuteCull(u32 target_w, u32 target_h) {
 
     ClusteredLightCpuSnapshot snap{};
     bool fresh_snap = false;
-    if (PopFifoClusteredLightSnapshot(snap)) {
+    const u64 target_seq = pending_snap_seq_;
+    pending_snap_seq_ = 0u;
+    u64 ring_overwrites = 0u;
+    using RingFetch = ClusteredLightSeqRing<ClusteredLightCpuSnapshot, 16u>::FetchResult;
+    const RingFetch fetch_res = FetchClusteredLightSnapshot(target_seq, snap, ring_overwrites);
+    stats_.snap_overwrites = ring_overwrites;
+    if (fetch_res == RingFetch::ExactSeq) {
+        ++stats_.seq_sync_hits;
+        last_snapshot_ = snap;
+        has_last_snapshot_ = true;
+        fresh_snap = true;
+    } else if (fetch_res == RingFetch::MissFallbackLatest) {
+        ++stats_.seq_sync_misses;
+        last_snapshot_ = snap;
+        has_last_snapshot_ = true;
+        fresh_snap = true;
+    } else if (fetch_res == RingFetch::LatestUnbound) {
+        ++stats_.seq_fallback_latest;
         last_snapshot_ = snap;
         has_last_snapshot_ = true;
         fresh_snap = true;
@@ -882,10 +927,49 @@ bool VkClusteredLightPass::ExecuteCull(u32 target_w, u32 target_h) {
     const vk::Buffer stats_rb_h = slot.stats_rb_buf->Handle();
     const vk::Pipeline pipe = *cull_pipeline_;
     const vk::PipelineLayout layout = *cull_pipe_layout_;
+    const bool do_init_white_ao = shade_res_ready_ && !white_1x1_cleared_ && bool(vk::Image(white_1x1_img_));
+    const vk::Image white_ao_img_h = do_init_white_ao ? vk::Image(white_1x1_img_) : VK_NULL_HANDLE;
+    if (do_init_white_ao) {
+        white_1x1_cleared_ = true;
+    }
     constexpr u32 kGroupsX =
         (kTotalClusters + kClusterCullWorkgroupSize - 1u) / kClusterCullWorkgroupSize;
 
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        if (do_init_white_ao) {
+            const vk::ImageSubresourceRange rng{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
+            const vk::ImageMemoryBarrier2 to_dst{
+                .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
+                .srcAccessMask = {},
+                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                .image = white_ao_img_h,
+                .subresourceRange = rng,
+            };
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .imageMemoryBarrierCount = 1u,
+                .pImageMemoryBarriers = &to_dst,
+            });
+            const vk::ClearColorValue white_val{std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f}};
+            cmdbuf.clearColorImage(white_ao_img_h, vk::ImageLayout::eTransferDstOptimal, &white_val,
+                                   1u, &rng);
+            const vk::ImageMemoryBarrier2 to_ro{
+                .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                .image = white_ao_img_h,
+                .subresourceRange = rng,
+            };
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .imageMemoryBarrierCount = 1u,
+                .pImageMemoryBarriers = &to_ro,
+            });
+        }
         cmdbuf.fillBuffer(stats_dev_h, 0u, sizeof(GpuClusterCullStats), 0u);
         const vk::MemoryBarrier2 pre_barrier{
             .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
@@ -1038,7 +1122,7 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
         return false;
     }
 
-    if (!in.depth_view || !in.normal_view || !in.mat_view || !in.spec_view || !in.ao_view ||
+    if (!in.depth_view || !in.normal_view || !in.mat_view || !in.spec_view ||
         !in.ssbo1_info.buffer) {
         return false;
     }
@@ -1051,6 +1135,15 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
     };
     const vk::Pipeline pipe = GetOrCreateShadePipeline(pkey);
     if (!pipe) {
+        return false;
+    }
+
+    const bool use_white_ao = !in.ao_view;
+    const vk::ImageView eff_ao_view =
+        use_white_ao ? (white_1x1_cleared_ ? *white_1x1_view_ : VK_NULL_HANDLE) : in.ao_view;
+    const vk::ImageLayout eff_ao_layout =
+        use_white_ao ? vk::ImageLayout::eShaderReadOnlyOptimal : in.ao_layout;
+    if (!eff_ao_view) {
         return false;
     }
 
@@ -1073,13 +1166,32 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
                                    ? (1.0f / active_depth_params_.log_far_over_near)
                                    : 0.0f;
 
-    GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Def_DirectLocalPbr);
+    // Inline markers ONLY: we are inside `ps_3fe9e964`'s already-open 2-MRT HDR RenderPass, so
+    // neither `HudMarkPass` nor `prof->Mark` may call `scheduler.EndRendering()` before `draw()`.
+    GpuProfiler::HudOnSubPassChange(&scheduler, BbStats::GpuSub_Def_DirectLocalPbr);
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-        prof->Mark(0x9A730C02ULL,
-                   [] { return std::string{"ClusteredLights:Shade [VULKAN-NATIVE]"}; });
+        prof->MarkInline(0x9A730C02ULL,
+                         [] { return std::string{"ClusteredLights:Shade [VULKAN-NATIVE]"}; });
     }
 
     const vk::PipelineLayout layout = *shade_pipe_layout_;
+    const vk::Viewport draw_vp =
+        (std::fabs(in.viewport.width) > 0.5f && std::fabs(in.viewport.height) > 0.5f)
+            ? in.viewport
+            : vk::Viewport{
+                  .x = 0.0f,
+                  .y = in.viewport_y_flip ? static_cast<float>(in.target_h) : 0.0f,
+                  .width = static_cast<float>(in.target_w),
+                  .height = in.viewport_y_flip ? -static_cast<float>(in.target_h)
+                                               : static_cast<float>(in.target_h),
+                  .minDepth = 0.0f,
+                  .maxDepth = 1.0f,
+              };
+    const vk::Rect2D draw_scissor =
+        (in.scissor.extent.width > 0u && in.scissor.extent.height > 0u)
+            ? in.scissor
+            : vk::Rect2D{.offset = {0, 0}, .extent = {in.target_w, in.target_h}};
+
     const std::array<vk::DescriptorBufferInfo, 5> buf_infos{{
         {slot.lights_buf->Handle(), 0u, VK_WHOLE_SIZE},
         {slot.grid_buf->Handle(), 0u, VK_WHOLE_SIZE},
@@ -1092,7 +1204,7 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
         {.imageView = in.normal_view, .imageLayout = in.normal_layout},
         {.imageView = in.mat_view, .imageLayout = in.mat_layout},
         {.imageView = in.spec_view, .imageLayout = in.spec_layout},
-        {.imageView = in.ao_view, .imageLayout = in.ao_layout},
+        {.imageView = eff_ao_view, .imageLayout = eff_ao_layout},
         {.sampler = *point_sampler_},
         {.sampler = *linear_sampler_},
     }};
@@ -1129,6 +1241,8 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
         };
 
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe);
+        cmdbuf.setViewport(0u, draw_vp);
+        cmdbuf.setScissor(0u, draw_scissor);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, layout, 0u, writes);
         cmdbuf.pushConstants(layout,
                              vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
@@ -1139,7 +1253,12 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
     // Keep the active ring slot alive until this shade submission completes as well.
     slot.last_used_tick = scheduler.CurrentTick();
     shaded_unshadowed_this_frame_ = true;
-    last_shade_ao_view_ = in.ao_view;
+    last_shade_ao_view_ = eff_ao_view;
+    last_shade_ao_img_index_ = use_white_ao ? 0u : in.ao_img_index;
+    last_shade_ao_fmt_ = use_white_ao ? vk::Format::eR8Unorm : in.ao_format;
+    last_shade_ao_w_ = use_white_ao ? 1u : in.ao_width;
+    last_shade_ao_h_ = use_white_ao ? 1u : in.ao_height;
+    last_shade_ao_from_slot33_ = !use_white_ao && in.ao_from_slot33;
     ++stats_.frames_shaded;
     ++periodic_.shaded_frames;
 
@@ -1147,12 +1266,16 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
         one_shot_shade_audit_logged_ = true;
         std::fprintf(stderr,
                      "[VkClusteredLightPass][audit-shade] tgt=%ux%u unsh=%u/%u spots=%u "
-                     "d0=%u yFlip=%u zNeg=%u rt=(%d,%d) ds=(%d,%d) ao_view=%p cpu1Compact=%u\n",
+                     "d0=%u yFlip=%u zNeg=%u rt=(%d,%d) ds=(%d,%d) ao_view=%p(%s %s %ux%u) "
+                     "cpu1Compact=%u\n",
                      in.target_w, in.target_h, active_unsh_light_count_, active_light_count_,
                      active_spot_proj_count_, in.d0_dword_offset, in.viewport_y_flip ? 1u : 0u,
                      active_z_neg_forward_ ? 1u : 0u, static_cast<int>(in.rt0_format),
                      static_cast<int>(in.rt1_format), static_cast<int>(in.depth_format),
-                     static_cast<int>(in.stencil_format), static_cast<const void*>(in.ao_view),
+                     static_cast<int>(in.stencil_format), static_cast<const void*>(eff_ao_view),
+                     use_white_ao ? "white1x1(ssaoOff)"
+                                  : (in.ao_from_slot33 ? "slot33(ssao)" : "fb"),
+                     vk::to_string(last_shade_ao_fmt_).c_str(), last_shade_ao_w_, last_shade_ao_h_,
                      active_cpu1_compacted_ ? 1u : 0u);
     }
 
@@ -1288,7 +1411,7 @@ void VkClusteredLightPass::LogSummary(const char* reason) {
     u64 dropped_snaps = 0u;
     {
         std::scoped_lock lk{g_clustered_snap_mutex};
-        dropped_snaps = g_clustered_snap_dropped;
+        dropped_snaps = g_clustered_snap_ring.Overwrites();
     }
     const bool force_legacy =
         BbSettings::Get().dbg_clustered_lights_force_legacy.load(std::memory_order_relaxed);
@@ -1298,7 +1421,7 @@ void VkClusteredLightPass::LogSummary(const char* reason) {
                  "lights/f=%.1f(unshPt=%.1fP+%.1fL shPt=%.1fP+%.1fL sp=%.1f+%.1fsh line=%.1f muted=%.1f skip=%.1f trunc=%llu+%llusp) | "
                  "grid(rb=%llu nonEmpty=%.1f/%u idx=%.1f/%u avgPerNE=%.2f peakMax=%u ovf=%llu clamp=%llu) | "
                  "legacyAcc/f(dirIbl=%.1f unshPt=%.1f shPt=%.1f sp=%.1f line=%.1f oth=%.1f skip=%.1f) | "
-                 "ring_waits=%llu snap_miss=%llu drop=%llu\n",
+                 "seq_sync=%llu/%llu(fb=%llu) ring_waits=%llu snap_miss=%llu drop=%llu\n",
                  reason, ModeName(mode_), force_legacy ? "(ForceLegacy)" : "",
                  static_cast<unsigned long long>(periodic_.frames),
                  static_cast<unsigned long long>(stats_.frames_culled),
@@ -1328,6 +1451,9 @@ void VkClusteredLightPass::LogSummary(const char* reason) {
                  static_cast<double>(periodic_.legacy_line) / nlf,
                  static_cast<double>(periodic_.legacy_other) / nlf,
                  static_cast<double>(periodic_.legacy_skipped) / nlf,
+                 static_cast<unsigned long long>(stats_.seq_sync_hits),
+                 static_cast<unsigned long long>(stats_.seq_sync_misses),
+                 static_cast<unsigned long long>(stats_.seq_fallback_latest),
                  static_cast<unsigned long long>(stats_.ring_waits),
                  static_cast<unsigned long long>(stats_.snap_misses),
                  static_cast<unsigned long long>(dropped_snaps));
