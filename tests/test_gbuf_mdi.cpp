@@ -789,10 +789,22 @@ static void TestGoldenEngineLightEnvHookAllowed() {
     assert(!BbGoldenEngine::IsGxModuleVmaSpanAllowed("01_CoreGraphics2_GNM", 0x26a8080ULL));
 
     // Scan live gx_decomp_registry.h to prove all 3 cross-span hooks are present and 0 entries are out-of-span.
-    const std::filesystem::path reg_path =
+    // Match test_shader_ids.cpp path resolution so relative __FILE__ builds (Podman / CI) find the header.
+    const std::filesystem::path reg_candidates[] = {
+        std::filesystem::path("dantelion_gx") / "include" / "gx_decomp_registry.h",
+        std::filesystem::path("..") / "dantelion_gx" / "include" / "gx_decomp_registry.h",
+        std::filesystem::path("..") / ".." / "dantelion_gx" / "include" / "gx_decomp_registry.h",
         std::filesystem::path(__FILE__).parent_path().parent_path() /
-        "dantelion_gx" / "include" / "gx_decomp_registry.h";
-    std::ifstream in(reg_path);
+            "dantelion_gx" / "include" / "gx_decomp_registry.h",
+    };
+    std::ifstream in;
+    for (const auto& candidate : reg_candidates) {
+        in.open(candidate);
+        if (in.is_open()) {
+            break;
+        }
+        in.clear();
+    }
     assert(in.is_open());
 
     std::size_t total_entries = 0;
