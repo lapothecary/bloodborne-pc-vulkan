@@ -3621,6 +3621,219 @@ void Rasterizer::DirectSkinGbufMdiDraw(const BbCp::DirectVk::SkinGbufMdiDrawArgs
     pending_skin_gbuf_mdi_flags_ = args.flags;
 }
 
+void Rasterizer::DirectSkinVelMdiDraw(const BbCp::DirectVk::SkinVelMdiDrawArgs& args) {
+    if (!gpu_skinning_pass_enabled_ || !gpu_skinning_pass ||
+        gpu_skinning_pass->Mode() != GpuSkinningMode::Active) {
+        return;
+    }
+    if (BbSettings::Get().dbg_skin_vel_force_legacy.load(std::memory_order_relaxed) ||
+        !BbSettings::NativePostFxActive()) {
+        gpu_skinning_pass->ClearActiveVelState();
+        return;
+    }
+    if (!gpu_skinning_pass->HasVelDrawsForSeq(args.snap_seq)) {
+        gpu_skinning_pass->ConsumeEmptyVelFrame(args.snap_seq);
+        return;
+    }
+    if (!pending_tex_copies.empty()) {
+        FlushPendingTextureRegionCopies();
+    }
+    if (HasPendingHleCopies()) {
+        FlushPendingHleCopies(*this);
+    }
+
+    auto invalidate_after_draw = [this]() {
+        begin_memo.valid = false;
+        prepared_pass.valid = false;
+        native_stage_a_pass.valid = false;
+        native_stage_a_pass.has_dyn = false;
+        InvalidateBoundGraphicsState();
+        scheduler.BumpDescriptorStateEpoch();
+        scheduler.GetDynamicState().Invalidate();
+        if (native_consumer) {
+            native_consumer->InvalidatePass();
+        }
+    };
+
+    const auto& regs = Regs();
+    const auto& cb0 = regs.color_buffers[0];
+    const auto& db = regs.depth_buffer;
+    if (!cb0 || cb0.Address() == 0u || cb0.GetDataFmt() == Gcn::DataFormat::FormatInvalid ||
+        !db.DepthValid() || db.DepthAddress() == 0u) {
+        gpu_skinning_pass->NoteVelTargetMiss();
+        return;
+    }
+
+    VideoCore::TextureCache::ImageDesc cb0_desc{cb0, CbExtent(0u)};
+    const VideoCore::ImageId cb0_id = texture_cache.FindImage(cb0_desc);
+    if (!cb0_id) {
+        gpu_skinning_pass->NoteVelTargetMiss();
+        return;
+    }
+    texture_cache.UpdateImage(cb0_id);
+    auto& cb0_img = texture_cache.GetImage(cb0_id);
+    if (VideoCore::True(cb0_img.flags & VideoCore::ImageFlagBits::DirectImmutable)) {
+        texture_cache.DemoteDirectImmutable(cb0_id);
+    }
+    const auto& cb0_view = texture_cache.FindRenderTarget(cb0_id, cb0_desc);
+    if (!cb0_view.image_view) {
+        gpu_skinning_pass->NoteVelTargetMiss();
+        return;
+    }
+    const VideoCore::ImageViewInfo cb0_vinfo = cb0_view.info;
+
+    const VAddr htile_addr = regs.depth_htile_data_base.GetAddress();
+    VideoCore::TextureCache::ImageDesc db_desc{db, regs.depth_view, regs.depth_control, htile_addr,
+                                               DbExtent()};
+    const VideoCore::ImageId db_id = texture_cache.FindImage(db_desc);
+    if (!db_id) {
+        gpu_skinning_pass->NoteVelTargetMiss();
+        return;
+    }
+    texture_cache.UpdateImage(db_id);
+    auto& db_img = texture_cache.GetImage(db_id);
+    if (VideoCore::True(db_img.flags & VideoCore::ImageFlagBits::DirectImmutable)) {
+        texture_cache.DemoteDirectImmutable(db_id);
+    }
+    const auto& db_view = texture_cache.FindDepthTarget(db_id, db_desc);
+    if (!db_view.image_view) {
+        gpu_skinning_pass->NoteVelTargetMiss();
+        return;
+    }
+
+    const u32 cb0_mip = cb0_vinfo.range.base.level;
+    const u32 cb0_slice = cb0_vinfo.range.base.layer;
+    const u32 base_w = std::min<u32>(std::max(cb0_img.info.size.width >> cb0_mip, 1u),
+                                     std::max(db_img.info.size.width, 1u));
+    const u32 base_h = std::min<u32>(std::max(cb0_img.info.size.height >> cb0_mip, 1u),
+                                     std::max(db_img.info.size.height, 1u));
+
+    bool use_reduced_proxy = false;
+    SceneResolution::Size proxy_size{};
+    if (scene_targets && upscaler && upscaler->RasterScaling() && scene_targets->Reduced() &&
+        scene_started && cb0.NumSamples() <= 1u) {
+        if (scene_targets->Eligible(cb0_img) && !cb0_img.binding.is_bound &&
+            !cb0_img.binding.needs_rebind && cb0_slice == 0u &&
+            scene_targets->Eligible(db_img)) {
+            const auto cb_ps = scene_targets->ProxySize(cb0_img, cb0_mip);
+            const auto db_ps = scene_targets->ProxySize(db_img, 0u);
+            if (cb_ps == db_ps && cb_ps.width > 0u && cb_ps.height > 0u) {
+                use_reduced_proxy = true;
+                proxy_size = cb_ps;
+            }
+        }
+    }
+
+    GpuSkinVelRenderTargets rt{};
+    rt.has_stencil = db_img.info.props.has_stencil;
+    rt.mb_fps_q4 = FrameMbFpsQ4();
+    rt.native_postfx = BbSettings::NativePostFxActive();
+
+    const VAddr cmask_addr = cb0.CmaskAddress();
+    bool cb0_is_clear = texture_cache.IsMetaCleared(cmask_addr, cb0_slice);
+    const bool cmask_was_clear = cb0_is_clear;
+    vk::ClearValue cb0_clear_val =
+        cb0_is_clear ? GcnToVk::ColorBufferClearValue(cb0) : vk::ClearValue{};
+    bool folded_cb0_clear = false;
+    VideoCore::Image::BackingImage::PendingClear saved_cb0_clear{};
+
+    if (use_reduced_proxy) {
+        const vk::Format proxy_cfmt = cb0_desc.view_info.format;
+        const vk::Format proxy_dfmt =
+            db_img.backing ? db_img.backing->image.image_ci.format : vk::Format::eUndefined;
+        if (proxy_cfmt == vk::Format::eUndefined || proxy_dfmt == vk::Format::eUndefined) {
+            gpu_skinning_pass->NoteVelTargetMiss();
+            return;
+        }
+        const auto c_tgt = scene_targets->Attachment(cb0_id, cb0_desc.view_info, cb0_is_clear);
+        const auto d_tgt = scene_targets->Attachment(db_id, db_desc.view_info,
+                                                     /*discard_depth=*/false,
+                                                     /*readonly_depth=*/false);
+        if (!c_tgt.view || !d_tgt.view) {
+            gpu_skinning_pass->NoteVelTargetMiss();
+            return;
+        }
+        texture_cache.TouchMeta(cmask_addr, cb0_slice, false);
+        cb0_img.usage.render_target = 1u;
+        db_img.usage.depth_target = true;
+        rt.color_view = c_tgt.view;
+        rt.color_layout = c_tgt.layout;
+        rt.color_format = proxy_cfmt;
+        rt.color_clear_value = cb0_clear_val.color;
+        rt.color_is_clear = cb0_is_clear;
+        rt.depth_view = d_tgt.view;
+        rt.depth_layout = d_tgt.layout;
+        rt.depth_format = proxy_dfmt;
+        rt.width = proxy_size.width;
+        rt.height = proxy_size.height;
+        rt.valid = true;
+    } else {
+        if (!cb0_img.backing || !db_img.backing) {
+            gpu_skinning_pass->NoteVelTargetMiss();
+            return;
+        }
+        const vk::Format raw_cfmt = static_cast<vk::Format>(
+            SelectAttachmentViewFormatRaw(static_cast<u32>(cb0_vinfo.format),
+                                          static_cast<u32>(cb0_img.info.pixel_format)));
+        const vk::Format cfmt = instance.GetSupportedFormat(raw_cfmt, cb0_img.format_features);
+        const vk::Format dfmt = db_img.backing->image.image_ci.format;
+        if (cfmt == vk::Format::eUndefined || dfmt == vk::Format::eUndefined || base_w == 0u ||
+            base_h == 0u) {
+            gpu_skinning_pass->NoteVelTargetMiss();
+            return;
+        }
+        if (cb0_img.backing->pending_clear.kind ==
+                VideoCore::Image::BackingImage::PendingClear::Kind::Color &&
+            cb0_img.backing->pending_clear.base_level == cb0_mip &&
+            cb0_img.backing->pending_clear.base_layer == cb0_slice &&
+            cb0_img.backing->pending_clear.level_count == 1u &&
+            cb0_img.backing->pending_clear.layer_count == 1u &&
+            cb0_vinfo.range.extent.levels == 1u && cb0_vinfo.range.extent.layers == 1u) {
+            saved_cb0_clear = cb0_img.backing->pending_clear;
+            folded_cb0_clear = true;
+            cb0_clear_val.color.uint32 = cb0_img.backing->pending_clear.color;
+            cb0_is_clear = true;
+            cb0_img.backing->pending_clear = {};
+        }
+        texture_cache.TouchMeta(cmask_addr, cb0_slice, false);
+        runtime.Transit(&cb0_img, vk::ImageLayout::eColorAttachmentOptimal,
+                        vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                        vk::AccessFlagBits2::eColorAttachmentWrite |
+                            vk::AccessFlagBits2::eColorAttachmentRead,
+                        cb0_desc.view_info.range);
+        runtime.Transit(&db_img, vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                        vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                            vk::PipelineStageFlagBits2::eLateFragmentTests,
+                        vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                            vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                        db_desc.view_info.range);
+        cb0_img.usage.render_target = 1u;
+        db_img.usage.depth_target = true;
+        rt.color_view = *cb0_view.image_view;
+        rt.color_layout = cb0_img.backing->state.layout;
+        rt.color_format = cfmt;
+        rt.color_clear_value = cb0_clear_val.color;
+        rt.color_is_clear = cb0_is_clear;
+        rt.depth_view = *db_view.image_view;
+        rt.depth_layout = db_img.backing->state.layout;
+        rt.depth_format = dfmt;
+        rt.width = base_w;
+        rt.height = base_h;
+        rt.valid = true;
+    }
+
+    if (gpu_skinning_pass->ExecuteVelMdi(args.snap_seq, rt)) {
+        invalidate_after_draw();
+    } else {
+        if (folded_cb0_clear && cb0_img.backing) {
+            cb0_img.backing->pending_clear = saved_cb0_clear;
+        }
+        if (cmask_was_clear) {
+            texture_cache.TouchMeta(cmask_addr, cb0_slice, true);
+        }
+    }
+}
+
 namespace {
 
 /// Exact sampled-image descriptor index of `g_SSAOTexture` (`slot=33`) inside Bloodborne's legacy

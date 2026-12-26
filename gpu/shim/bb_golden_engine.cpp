@@ -803,6 +803,29 @@ std::int32_t GX_SYSV_ABI bb_direct_vk_skin_gbuf_submit_frame(const void* frame_p
                : 0;
 }
 
+static_assert(sizeof(gx_csm::GxSkinVelFrameSubmit) == sizeof(Vulkan::GpuSkinVelFrameSubmit),
+              "GxSkinVelFrameSubmit size mismatch");
+static_assert(offsetof(gx_csm::GxSkinVelFrameSubmit, vp_row0) ==
+                  offsetof(Vulkan::GpuSkinVelFrameSubmit, vp_row0),
+              "GxSkinVelFrameSubmit vp_row0 offset mismatch");
+static_assert(offsetof(gx_csm::GxSkinVelFrameSubmit, eye_xyz) ==
+                  offsetof(Vulkan::GpuSkinVelFrameSubmit, eye_xyz),
+              "GxSkinVelFrameSubmit eye_xyz offset mismatch");
+
+std::int32_t GX_SYSV_ABI bb_direct_vk_skin_vel_mdi_active() noexcept {
+    return Vulkan::IsGpuSkinVelMdiActiveGlobal() ? 1 : 0;
+}
+
+std::int32_t GX_SYSV_ABI bb_direct_vk_skin_vel_submit_frame(const void* frame_pod) noexcept {
+    if (!frame_pod) {
+        return 0;
+    }
+    return Vulkan::SubmitGpuSkinVelFrameGlobal(
+               *static_cast<const Vulkan::GpuSkinVelFrameSubmit*>(frame_pod))
+               ? 1
+               : 0;
+}
+
 void GX_SYSV_ABI bb_direct_vk_log_local_shadow_static_stats(const std::uint64_t* stats19) noexcept {
     if (!stats19 || stats19[0] == 0) {
         return;

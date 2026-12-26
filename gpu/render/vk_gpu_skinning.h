@@ -136,6 +136,37 @@ struct GpuSkinGbufCpuDraw {
     u8 paint_slot_idx{0u}; ///< `SelectGpuSkinPaintSlot(*(u32*)(resolved_mat + 0xe4))`
 };
 
+/// Step 3.2D: CPU-1 captured per-FaceSet 720p Skinned Velocity MDI draw (`Pass 0x2e` / `0x2f`).
+struct GpuSkinVelCpuDraw {
+    u32 task_idx{0u};
+    u64 ib_va{0u};
+    u32 ib_bytes{0u};
+    u32 first_index{0u};
+    u32 index_count{0u};
+    u8 cull_none{0u};
+    u8 is_u32{0u};
+};
+
+/// Resolved CPU-3 render targets passed from `Rasterizer::DirectSkinVelMdiDraw` to `ExecuteVelMdi`.
+struct GpuSkinVelRenderTargets {
+    vk::ImageView color_view{VK_NULL_HANDLE};
+    vk::ImageLayout color_layout{vk::ImageLayout::eColorAttachmentOptimal};
+    vk::Format color_format{vk::Format::eUndefined};
+    vk::ClearColorValue color_clear_value{};
+    bool color_is_clear{false};
+
+    vk::ImageView depth_view{VK_NULL_HANDLE};
+    vk::ImageLayout depth_layout{vk::ImageLayout::eDepthStencilAttachmentOptimal};
+    vk::Format depth_format{vk::Format::eUndefined};
+    bool has_stencil{false};
+
+    u32 width{0u};
+    u32 height{0u};
+    u8 mb_fps_q4{16u};
+    bool native_postfx{true};
+    bool valid{false};
+};
+
 /// Complete CPU-1 per-frame skinned submesh snapshot passed via `GpuSkinningSeqRing<16>`.
 struct GpuSkinningCpuSnapshot {
     u64 seq{0u};
@@ -159,6 +190,9 @@ struct GpuSkinningCpuSnapshot {
     u32 gbuf_draws_recorded{0u};
     u32 gbuf_skip_cpu1_submeshes{0u};
     u32 gbuf_skip_cpu1_full_models{0u};
+    u32 vel_draws_recorded{0u};
+    u32 vel_skip_cpu1_submeshes{0u};
+    u32 vel_skip_cpu1_full_models{0u};
     GpuSkinShadowRejStats shadow_rej{};
     GpuSkinGbufAuditStats gbuf_audit{};
 
@@ -171,6 +205,7 @@ struct GpuSkinningCpuSnapshot {
     std::vector<GpuSkinGbufCpuCandidate> gbuf_candidates;
     std::vector<GpuSkinGbufCpuEntity> gbuf_entities;
     std::vector<GpuSkinGbufCpuDraw> gbuf_draws;
+    std::vector<GpuSkinVelCpuDraw> vel_draws;
 };
 
 /// Fast atomic queries for CPU-1 guest hooks (~1 ns when Off).
@@ -191,6 +226,24 @@ struct GpuSkinningCpuSnapshot {
 /// (`LightEnvTable::CompactAndAssignIndices`) to capture camera + PS CB9 + live `mat_id_u8`s.
 [[nodiscard]] bool SubmitGpuSkinGbufFrameGlobal(const GpuSkinGbufFrameSubmit& frame,
                                                 const u8* light_mgr) noexcept;
+
+/// True iff `BB_GPU_SKINNING == 1`, `BB_GPU_SKIN_VEL != 0`, NativePostFX is active, AND live
+/// God Menu `Skinned Velocity: Force Legacy (A/B)` is unchecked. Independent of `BB_GPU_SKIN_GBUF`.
+[[nodiscard]] bool IsGpuSkinVelMdiActiveGlobal() noexcept;
+/// True iff `BB_GPU_SKIN_VEL` env kill-switch is enabled (regardless of live Force Legacy toggle).
+[[nodiscard]] bool IsGpuSkinVelEnvEnabledGlobal() noexcept;
+/// Invoked on CPU 2 (`bb_gx_emit_skin_vel_mdi_draw`) at `(subPass=0x2f, phase=1)` to capture the
+/// frame's camera CB independently of Skinned G-Buffer MDI.
+[[nodiscard]] bool SubmitGpuSkinVelFrameGlobal(const GpuSkinVelFrameSubmit& frame) noexcept;
+
+/// Step 3.2D: CPU-1 720p Skinned Velocity MDI collector & safe selective legacy skip invoked from
+/// `GameEngine_ModelDraw_FilterAndDispatch` (`0x224df10:7057`) strictly on Main Scene (`pass_id ==
+/// 0x3e`, `view_idx == 0`, `pass_ctx[0x52d] != 0`). Returns full/partial skip masks for
+/// `b_vel{0x2fu, 7u, 0xffu}` while keeping Havok cloth, hybrid meshes, and rigid props on legacy.
+[[nodiscard]] GpuSkinVelCollectResult CollectGpuSkinningVelGlobal(
+    const void* entity_id, const u8* model_res, const u8* skin_cache, const u8* emit_params,
+    const u8* draw_param_src, u64 cloth_hook_vtbl, u32 layer, u64 disp_lo, u64 disp_hi, u64 vis_lo,
+    u64 vis_hi, u32 requested_lod, bool allow_mixed_skip) noexcept;
 
 /// Step 3.2B-2: CPU-1 Skinned G-Buffer MDI collector & Audit observer invoked from
 /// `GameEngine_ModelDraw_FilterAndDispatch` (`0x224df10`) strictly on Main Scene (`pass_id == 0x3e`,
@@ -305,6 +358,16 @@ struct GpuSkinningGlobalTelemetry {
     u64 gb_drop_pipe{0u};
     u64 gb_drop_unexec{0u};
     u64 gb_drop_seq{0u};
+    u64 vel_mdi_draws{0u};
+    u64 vel_mdi_indices{0u};
+    u64 vel_draws_recorded{0u};
+    u64 vel_skip_cpu1_submeshes{0u};
+    u64 vel_skip_cpu1_full_models{0u};
+    u64 vel_drop_ib{0u};
+    u64 vel_drop_vtx{0u};
+    u64 vel_drop_tgt{0u};
+    u64 vel_drop_unexec{0u};
+    u64 vel_drop_seq{0u};
     u32 used_verts{0u};
     u32 max_verts{0u};
     u32 active_slots{0u};
@@ -356,8 +419,28 @@ public:
     /// Clears queued Skinned G-Buffer draws cleanly on live Force-Legacy toggle (no false drops).
     void ClearActiveGbufState() noexcept;
 
+    /// Step 3.2D: Draws all covered 720p Skinned Motion Blur / Object-Velocity submeshes (`Pass 0x2e`
+    /// / `subPass=0x2f`) immediately inside `Rasterizer::DirectSkinVelMdiDraw` directly from
+    /// `curr_skinned_vb` & `prev_skinned_vb` (0 textures, 0 Set 1/2, <= 2 PSO binds).
+    bool ExecuteVelMdi(u64 snap_seq, const GpuSkinVelRenderTargets& render_targets);
+
+    /// Fast query before resolving targets in `DirectSkinVelMdiDraw` (preserves pending clears when 0 draws).
+    [[nodiscard]] bool HasVelDrawsForSeq(u64 snap_seq) const noexcept {
+        return snap_seq != 0ULL && active_vel_snap_seq_ == snap_seq && !active_vel_draws_.empty();
+    }
+
+    /// Consumes an empty velocity frame's camera CB (`prev_vel_*` tracking) without touching render targets.
+    void ConsumeEmptyVelFrame(u64 snap_seq) noexcept;
+
+    /// Clears queued Skinned Velocity draws cleanly on live Force-Legacy toggle (no false drops).
+    void ClearActiveVelState() noexcept;
+
     void NoteShadowTargetMiss() noexcept { ++stats_.shadow_target_misses; }
     void NoteGbufTargetMiss() noexcept { ++stats_.gbuf_target_misses; }
+    void NoteVelTargetMiss() noexcept {
+        ++stats_.vel_drop_tgt;
+        PublishTelemetry();
+    }
 
     /// Read-only accessors for Phase B consumers (G-Buffer / Shadows / MV / RT BLAS).
     [[nodiscard]] vk::Buffer CurrSkinnedVb() const noexcept {
@@ -493,6 +576,41 @@ private:
         GpuSkinGbufDrawDesc gpu_desc{};
     };
 
+    // Step 3.2D: 720p Skinned Velocity MDI ring, pipeline cache, and resolved draw structs.
+    struct VelRingSlot {
+        std::unique_ptr<VideoCore::Buffer> draws_buf; ///< Stream: `GpuSkinVelDrawDesc[4096]`
+        std::unique_ptr<VideoCore::Buffer> ubo_buf;   ///< Stream: `GpuSkinVelFrameUbo` (176 B)
+        vk::DescriptorSet set0{VK_NULL_HANDLE};
+        u64 last_used_tick{0u};
+    };
+
+    struct VelPipeKey {
+        vk::Format color_fmt{vk::Format::eUndefined};
+        vk::Format depth_fmt{vk::Format::eUndefined};
+        u8 cull_none{0u};
+        u8 has_stencil{0u};
+        bool operator==(const VelPipeKey& o) const noexcept = default;
+    };
+
+    struct VelPipeKeyHash {
+        std::size_t operator()(const VelPipeKey& k) const noexcept {
+            u64 h = static_cast<u64>(static_cast<u32>(k.color_fmt)) * 0x9e3779b97f4a7c15ULL;
+            h ^= static_cast<u64>(static_cast<u32>(k.depth_fmt)) * 0xbf58476d1ce4e5b9ULL;
+            h ^= (static_cast<u64>(k.cull_none) << 1u) | static_cast<u64>(k.has_stencil);
+            return static_cast<std::size_t>(h ^ (h >> 27u));
+        }
+    };
+
+    struct ResolvedVelDraw {
+        vk::Buffer ib_handle{VK_NULL_HANDLE};
+        u64 ib_offset{0u};
+        u32 first_index{0u};
+        u32 index_count{0u};
+        u8 is_u32{0u};
+        u8 cull_none{0u};
+        GpuSkinVelDrawDesc gpu_desc{};
+    };
+
     struct Telemetry {
         u64 frames_dispatched{0u};
         u64 empty_frames{0u};
@@ -541,6 +659,16 @@ private:
         u64 gb_drop_pipe{0u};
         u64 gb_drop_unexec{0u};
         u64 gb_drop_seq{0u};
+        u64 vel_mdi_draws{0u};
+        u64 vel_mdi_indices{0u};
+        u64 vel_draws_recorded{0u};
+        u64 vel_skip_cpu1_submeshes{0u};
+        u64 vel_skip_cpu1_full_models{0u};
+        u64 vel_drop_ib{0u};
+        u64 vel_drop_vtx{0u};
+        u64 vel_drop_tgt{0u};
+        u64 vel_drop_unexec{0u};
+        u64 vel_drop_seq{0u};
         GpuSkinShadowRejStats sh_rej{};
         GpuSkinGbufAuditStats gbuf_audit{};
         u64 gbuf_mat_checked{0u};
@@ -582,6 +710,9 @@ private:
     bool EnsureGbufResources();
     const GbufPipeSet* GetOrCreateGbufPipelines(const std::array<vk::Format, 6>& color_fmts,
                                                 vk::Format depth_fmt, bool motion_mrt);
+    bool EnsureVelResources();
+    vk::Pipeline GetOrCreateVelPipeline(vk::Format color_fmt, vk::Format depth_fmt,
+                                        bool has_stencil, bool cull_none);
     void DrainCompletedReadbacks(bool force_wait);
     void MaybeLogPeriodicStats(u64 now_ns);
     void LogGbufAuditStats(const char* tag) const;
@@ -618,6 +749,9 @@ private:
     bool shadow_cutout_res_failed_{false};
     bool gbuf_res_ready_{false};
     bool gbuf_res_failed_{false};
+    bool vel_env_enabled_{true};
+    bool vel_res_ready_{false};
+    bool vel_res_failed_{false};
     bool gbuf_fallbacks_initialized_{false};
     bool audit_banner_logged_{false};
     bool audit_verify_1s_done_{false};
@@ -689,6 +823,26 @@ private:
     float prev_gbuf_eye_[3]{};
     u64 prev_gbuf_skin_frame_idx_{0u};
     bool prev_gbuf_cam_valid_{false};
+
+    // Step 3.2D: 720p Skinned Velocity MDI layout (Set 0 ONLY: curr_vb, prev_vb, draws, ubo).
+    vk::UniqueDescriptorSetLayout vel_set0_dsl_;
+    vk::UniqueDescriptorPool vel_desc_pool_;
+    vk::UniquePipelineLayout vel_pipe_layout_;
+    vk::UniqueShaderModule vel_vs_mod_;
+    vk::UniqueShaderModule vel_fs_mod_;
+    std::unordered_map<VelPipeKey, vk::UniquePipeline, VelPipeKeyHash> vel_pipelines_;
+    std::array<VelRingSlot, kGpuSkinningFramesInFlight> vel_ring_{};
+    u32 vel_ring_cursor_{0u};
+    u64 active_vel_snap_seq_{0u};
+    bool active_vel_executed_{false};
+    std::vector<ResolvedVelDraw> active_vel_draws_;
+    float prev_vel_vp_row0_[4]{};
+    float prev_vel_vp_row1_[4]{};
+    float prev_vel_vp_row2_[4]{};
+    float prev_vel_vp_row3_[4]{};
+    float prev_vel_eye_[3]{};
+    u64 prev_vel_skin_frame_idx_{0u};
+    bool prev_vel_cam_valid_{false};
 
     // Persistent DeviceLocal ping-pong skinned vertex pool (`curr` = `curr_bank_`, `prev` = `curr_bank_^1`).
     std::array<std::unique_ptr<VideoCore::Buffer>, 2> vb_pool_{};

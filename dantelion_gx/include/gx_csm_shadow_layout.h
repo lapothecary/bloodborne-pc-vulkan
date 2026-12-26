@@ -965,6 +965,19 @@ struct GxSkinGbufFrameSubmit {
 };
 static_assert(sizeof(GxSkinGbufFrameSubmit) == 104u);
 
+struct GxSkinVelFrameSubmit {
+    uint64_t snap_seq;                  // +0x00 (8 B)
+    float vp_row0[4];                   // +0x08 (16 B)
+    float vp_row1[4];                   // +0x18 (16 B)
+    float vp_row2[4];                   // +0x28 (16 B)
+    float vp_row3[4];                   // +0x38 (16 B)
+    float eye_xyz[3];                   // +0x48 (12 B)
+    uint32_t flags;                     // +0x54 (4 B)
+    uint32_t pad0;                      // +0x58 (4 B)
+    uint32_t pad1;                      // +0x5c (4 B)
+};
+static_assert(sizeof(GxSkinVelFrameSubmit) == 96u);
+
 struct alignas(16) GxShadowCullViewPod {
     float frustum_planes[6][4];
     float light_pos_range[4];
@@ -1687,6 +1700,9 @@ __attribute__((visibility("hidden"))) void bb_gx_emit_skin_shadow_mdi_draw(void*
 // Stage 3 Phase B (Step 3.2B-2): Serial Render-Thread callback at (viewIdx=0, passId=0x3e, subPass=4,
 // phase=1) submitting live camera + PS CB9 + post-0x2219540 LightEnvTable and emitting `SkinGbufMdiDraw`.
 __attribute__((visibility("hidden"))) void bb_gx_emit_skin_gbuf_mdi_draw(void* pRenderCtx, uint64_t snapSeq, uint64_t flags) noexcept;
+// Stage 3 Phase B (Step 3.2D): Serial Render-Thread callback at (viewIdx=0, passId=0x3e,
+// subPass=0x2f, phase=1) submitting live camera CB and emitting `SkinVelMdiDraw` (independent of SkinGbuf).
+__attribute__((visibility("hidden"))) void bb_gx_emit_skin_vel_mdi_draw(void* pRenderCtx, uint64_t snapSeq, uint64_t flags) noexcept;
 // Resolves per-frame compacted `LightEnvTable` indices (`0..223`, `0xFF` = static fallback when
 // `uniqueCnt == 0`) + 2-bit source tags (`0=dir, 1=ex, 2=k0, 3=miss`) for all live static G-Buffer
 // MDI entities. `outStats7` = `{active, resolved, sample_id, fb_exact, fb_k0, miss, unique_cnt}`.

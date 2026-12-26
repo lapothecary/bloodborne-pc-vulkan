@@ -232,6 +232,7 @@ const char* DirectVkOpShortName(u32 op) {
     case DirectVk::Op::GpuSkinningDispatch: return "GpuSkinDisp";
     case DirectVk::Op::SkinShadowMdiDraw: return "SkinShdMdi";
     case DirectVk::Op::SkinGbufMdiDraw: return "SkinGbufMdi";
+    case DirectVk::Op::SkinVelMdiDraw: return "SkinVelMdi";
     default: return "Op?";
     }
 }

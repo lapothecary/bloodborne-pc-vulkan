@@ -78,6 +78,7 @@ void DirectVkClusteredLightBindTask(Vulkan::Rasterizer& rasterizer, const u8* da
 void DirectVkGpuSkinningDispatchTask(Vulkan::Rasterizer& rasterizer, const u8* data);
 void DirectVkSkinShadowMdiDrawTask(Vulkan::Rasterizer& rasterizer, const u8* data);
 void DirectVkSkinGbufMdiDrawTask(Vulkan::Rasterizer& rasterizer, const u8* data);
+void DirectVkSkinVelMdiDrawTask(Vulkan::Rasterizer& rasterizer, const u8* data);
 
 /// An end-of-pipe fence now (no draw recording thread).
 void SignalEop(const EventWriteEop& eop, u64 seq);

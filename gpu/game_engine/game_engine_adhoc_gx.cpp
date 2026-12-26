@@ -39,6 +39,11 @@ GpuSkinGbufCollectResult CollectGpuSkinningGbufGlobal(
     const u8* draw_param_src, void* p30_light_env, void* p48_extra_cb, u64 cloth_hook_vtbl,
     u32 pass_mode, u32 layer, u64 disp_lo, u64 disp_hi, u64 vis_lo, u64 vis_hi, u32 requested_lod,
     u64 ge_image_base, bool allow_mixed_skip) noexcept;
+bool IsGpuSkinVelMdiActiveGlobal() noexcept;
+GpuSkinVelCollectResult CollectGpuSkinningVelGlobal(
+    const void* entity_id, const u8* model_res, const u8* skin_cache, const u8* emit_params,
+    const u8* draw_param_src, u64 cloth_hook_vtbl, u32 layer, u64 disp_lo, u64 disp_hi, u64 vis_lo,
+    u64 vis_hi, u32 requested_lod, bool allow_mixed_skip) noexcept;
 void EnterScenePassExecuteGlobal() noexcept;
 u64 LeaveScenePassExecuteAndSealIfPendingGlobal() noexcept;
 GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
@@ -7057,7 +7062,51 @@ void PS4_SYSV_ABI GameEngine_ModelDraw_FilterAndDispatch(u8* obj, u8* pass_ctx, 
         if (pass_ctx[0x52d] != 0u && (flags2[1] != 0u || emit_params[0x06] != 0u) &&
             layer != 0x18u && layer != 0x1du) {
             const ModelEmitBucket b_vel{0x2fu, 7u, 0xffu};
-            emit_buckets(&b_vel, 1u, depth_bias);
+            Vulkan::GpuSkinVelCollectResult skin_vel_res{};
+            if (Vulkan::IsGpuSkinVelMdiActiveGlobal() && pass_id == 0x3eu &&
+                model_res != nullptr) [[unlikely]] {
+                const std::uint32_t vel_view_idx =
+                    *reinterpret_cast<const std::uint32_t*>(pass_ctx + 0x110);
+                if (vel_view_idx == 0u) {
+                    const std::uint64_t vel_disp_lo =
+                        draw_param_src
+                            ? *reinterpret_cast<const std::uint64_t*>(draw_param_src + 0xd0)
+                            : ~0ULL;
+                    const std::uint64_t vel_disp_hi =
+                        draw_param_src
+                            ? *reinterpret_cast<const std::uint64_t*>(draw_param_src + 0xd8)
+                            : ~0ULL;
+                    const std::uint32_t vel_req_lod =
+                        emit_params ? *reinterpret_cast<const std::uint32_t*>(emit_params + 0x00)
+                                    : 0u;
+                    const std::uint64_t vel_cloth_vtbl =
+                        static_cast<std::uint64_t>(ResolveVma(0x52f54b0ULL));
+                    const u8* const vel_render_sys = *GuestPtr<const u8*>(0x5540dd8ULL);
+                    const bool allow_vel_mixed_skip =
+                        (emit_params != nullptr && vel_render_sys != nullptr &&
+                         vel_render_sys[0x78c2] == 0u);
+                    skin_vel_res = Vulkan::CollectGpuSkinningVelGlobal(
+                        obj, model_res, skin_cache, emit_params, draw_param_src, vel_cloth_vtbl,
+                        layer, vel_disp_lo, vel_disp_hi, vis_lo, vis_hi, vel_req_lod,
+                        allow_vel_mixed_skip);
+                }
+            }
+            const Vulkan::GpuSkinVelSkipApplyOut skip_vel = Vulkan::ApplySkinVelSelectiveSkip(
+                bundle.p38_vis_lo, bundle.p40_vis_hi, skin_vel_res);
+            if (!skip_vel.skip_entire) {
+                if (skip_vel.partial_mask) {
+                    ModelEmitBundle vel_bundle = bundle;
+                    vel_bundle.p38_vis_lo = skip_vel.remaining_vis_lo;
+                    vel_bundle.p40_vis_hi = skip_vel.remaining_vis_hi;
+                    alignas(16) u8 local_ep_vel[0xb0];
+                    std::memcpy(local_ep_vel, emit_params, sizeof(local_ep_vel));
+                    local_ep_vel[0x07] = 0u; // Force SingleModelDraw_Op3 (honors vis_lo/hi)
+                    vel_bundle.p10_emit_params = local_ep_vel;
+                    emit_buckets_with(&b_vel, 1u, depth_bias, vel_bundle);
+                } else {
+                    emit_buckets(&b_vel, 1u, depth_bias);
+                }
+            }
         }
         return;
     }

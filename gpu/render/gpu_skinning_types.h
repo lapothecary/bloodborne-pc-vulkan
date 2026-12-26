@@ -106,6 +106,16 @@ enum class GpuSkinGbufMode : u8 {
     return ParseGpuSkinShadowCutoutString(std::getenv("BB_GPU_SKIN_SHADOW_CUTOUT"));
 }
 
+/// Optional isolation kill-switch `BB_GPU_SKIN_VEL` (Step 3.2D): defaults to `true` whenever
+/// `BB_GPU_SKINNING=1`; set `0`/`off`/`false` to disable only 720p Skinned Velocity MDI.
+[[nodiscard]] inline bool ParseGpuSkinVelString(const char* raw) noexcept {
+    return ParseGpuSkinShadowCutoutString(raw);
+}
+
+[[nodiscard]] inline bool ParseGpuSkinVelEnv() noexcept {
+    return ParseGpuSkinVelString(std::getenv("BB_GPU_SKIN_VEL"));
+}
+
 /// Deterministic fallback reasons tracked per skinned submesh in CPU-1 / CPU-3 audit telemetry.
 enum class GpuSkinningFallbackReason : u8 {
     None = 0,
@@ -927,6 +937,180 @@ struct GpuSkinGbufCollectResult {
                                                            bool gbuf_force_legacy) noexcept {
     return (skin_mode == GpuSkinningMode::Active) && (gbuf_mode == GpuSkinGbufMode::Active) &&
            !gbuf_force_legacy;
+}
+
+// ============================================================================
+// Step 3.2D: 720p Skinned Motion Blur / Object-Velocity Pass MDI (`Pass 0x2e` / `subPass=0x2f`)
+// ============================================================================
+
+/// Compact 16-byte per-draw descriptor for `skin_vel_mdi.vert` (Set 0 binding 2, std430).
+struct alignas(16) GpuSkinVelDrawDesc {
+    u32 skinned_vtx_off{0u}; ///< +0x00 (4 B): Shared base vertex index in `curr` & `prev` skinned VBs
+    u32 draw_flags{0u};      ///< +0x04 (4 B): bit 0 = prev_valid
+    u32 pad0{0u};            ///< +0x08 (4 B)
+    u32 pad1{0u};            ///< +0x0c (4 B)
+};
+static_assert(sizeof(GpuSkinVelDrawDesc) == 16u);
+static_assert(alignof(GpuSkinVelDrawDesc) == 16u);
+static_assert(offsetof(GpuSkinVelDrawDesc, skinned_vtx_off) == 0u);
+static_assert(offsetof(GpuSkinVelDrawDesc, draw_flags) == 4u);
+
+/// 176-byte std140 per-frame UBO for `skin_vel_mdi.{vert,frag}` (Set 0 binding 3).
+struct alignas(16) GpuSkinVelFrameUbo {
+    float cur_vp_row0[4]{};
+    float cur_vp_row1[4]{};
+    float cur_vp_row2[4]{};
+    float cur_vp_row3[4]{};
+    float prev_vp_row0[4]{};
+    float prev_vp_row1[4]{};
+    float prev_vp_row2[4]{};
+    float prev_vp_row3[4]{};
+    float cur_eye_pad[4]{0.0f, 0.0f, 0.0f, 0.0f};    ///< xyz = cur_eye, w = 0
+    float prev_eye_valid[4]{0.0f, 0.0f, 0.0f, 0.0f}; ///< xyz = prev_eye, w = prev_cam_valid (1/0)
+    float vel_params[4]{4.0f, 4.0f, 1.0f, 0.0f};     ///< xy = enc_scale, z = obj_fps_scale, w = 0
+};
+static_assert(sizeof(GpuSkinVelFrameUbo) == 176u);
+static_assert(alignof(GpuSkinVelFrameUbo) == 16u);
+
+/// 96-byte POD camera packet submitted on CPU 2 (`bb_gx_emit_skin_vel_mdi_draw`) at
+/// `(subPass=0x2f, phase=1)` completely independently of `Skinned G-Buffer` (`BB_GPU_SKIN_GBUF=0`).
+struct GpuSkinVelFrameSubmit {
+    u64 snap_seq{0u};
+    float vp_row0[4]{};
+    float vp_row1[4]{};
+    float vp_row2[4]{};
+    float vp_row3[4]{};
+    float eye_xyz[3]{};
+    u32 flags{0u};
+    u32 pad0{0u};
+    u32 pad1{0u};
+};
+static_assert(sizeof(GpuSkinVelFrameSubmit) == 96u);
+
+inline constexpr u32 kMaxGpuSkinVelDrawsPerFrame = 4'096u;
+
+/// Result returned by `CollectGpuSkinningVelGlobal` to `0x224df10` (`game_engine_adhoc_gx.cpp:7057`)
+/// for safe full or partial selective skip of `b_vel{0x2fu, 7u, 0xffu}`.
+struct GpuSkinVelCollectResult {
+    bool skip_entire_vel_emit{false}; ///< Every visible `b_vel` submesh covered -> skip `emit_buckets`
+    u64 clear_vis_lo{0ULL};           ///< Covered submesh bits [0..63] to mask out of `vel_bundle`
+    u64 clear_vis_hi{0ULL};           ///< Covered submesh bits [64..127] to mask out of `vel_bundle`
+};
+
+/// Pure live-A/B gate: true iff 720p Skinned Velocity MDI rendering & CPU-1 skip are armed.
+[[nodiscard]] constexpr bool IsGpuSkinVelMdiSkipEffective(GpuSkinningMode skin_mode,
+                                                          bool vel_env_enabled,
+                                                          bool native_postfx_active,
+                                                          bool vel_force_legacy) noexcept {
+    return (skin_mode == GpuSkinningMode::Active) && vel_env_enabled && native_postfx_active &&
+           !vel_force_legacy;
+}
+
+/// Sealed `shader_pass == 7` (`pass_kind == 1`, `b_vel{0x2fu, 7u, 0xffu}`) material predicate for
+/// GPU-skinned character/enemy/weapon meshes on `layer == 2u`: admits opaque (`0x01`), cutout
+/// (`0x04`), and emissive (`0x80`) character materials (all of which emit `vs 855f61b6` ->
+/// `ps_749e4f9e` / `ps_b25e4fae` solid silhouettes in Pass `0x2e`), while keeping translucent
+/// (`0x02`), special (`0x08`/`0x40`), and non-standard `.spx` materials cleanly on legacy.
+[[nodiscard]] inline bool IsGpuSkinVelMaterial(const char16_t* spx, std::size_t slen,
+                                               u32 mat_flags) noexcept {
+    if (mat_flags != 1u && mat_flags != 4u && mat_flags != 0x80u) {
+        return false;
+    }
+    if (!spx || slen == 0u) {
+        return false;
+    }
+    const bool is_excluded =
+        GpuSkinU16ContainsAscii(spx, slen, "Ghost") ||
+        GpuSkinU16ContainsAscii(spx, slen, "Water") ||
+        GpuSkinU16ContainsAscii(spx, slen, "Displacement") ||
+        GpuSkinU16ContainsAscii(spx, slen, "SOPos") ||
+        GpuSkinU16ContainsAscii(spx, slen, "FRPG_") ||
+        GpuSkinU16ContainsAscii(spx, slen, "Grass") ||
+        GpuSkinU16ContainsAscii(spx, slen, "Snow");
+    return !is_excluded;
+}
+
+/// Pure sort-key comparator for 720p Skinned Velocity MDI draws: orders strictly by
+/// `(cull_none, ib_handle_raw, ib_offset, is_u32)` -> at most 2 PSO binds (`CullBack`, `CullNone`).
+struct GpuSkinVelSortKey {
+    u8 cull_none{0u};
+    u8 is_u32{0u};
+    u64 ib_handle_raw{0u};
+    u64 ib_offset{0u};
+};
+
+[[nodiscard]] constexpr bool GpuSkinVelSortLess(const GpuSkinVelSortKey& a,
+                                                const GpuSkinVelSortKey& b) noexcept {
+    if (a.cull_none != b.cull_none) return a.cull_none < b.cull_none;
+    if (a.ib_handle_raw != b.ib_handle_raw) return a.ib_handle_raw < b.ib_handle_raw;
+    if (a.ib_offset != b.ib_offset) return a.ib_offset < b.ib_offset;
+    return a.is_u32 < b.is_u32;
+}
+
+/// Pure selective-skip decision helper for `b_vel{0x2fu, 7u, 0xffu}` (mirrors `0x224df10:7057`).
+struct GpuSkinVelSkipApplyOut {
+    bool skip_entire{false};
+    bool partial_mask{false};
+    bool force_op3_single{false};
+    u64 remaining_vis_lo{0ULL};
+    u64 remaining_vis_hi{0ULL};
+};
+
+[[nodiscard]] constexpr GpuSkinVelSkipApplyOut ApplySkinVelSelectiveSkip(
+    u64 orig_vis_lo, u64 orig_vis_hi, const GpuSkinVelCollectResult& res) noexcept {
+    GpuSkinVelSkipApplyOut out{};
+    out.remaining_vis_lo = orig_vis_lo;
+    out.remaining_vis_hi = orig_vis_hi;
+    if (res.skip_entire_vel_emit) {
+        out.skip_entire = true;
+        out.remaining_vis_lo = 0ULL;
+        out.remaining_vis_hi = 0ULL;
+        return out;
+    }
+    if ((res.clear_vis_lo | res.clear_vis_hi) != 0ULL) {
+        out.partial_mask = true;
+        out.force_op3_single = true;
+        out.remaining_vis_lo = orig_vis_lo & ~res.clear_vis_lo;
+        out.remaining_vis_hi = orig_vis_hi & ~res.clear_vis_hi;
+    }
+    return out;
+}
+
+/// Exact 1:1 CPU reference for `skin_vel_mdi.{vert,frag}` + `ps_749e4f9e.frag` / `ps_b25e4fae.frag`
+/// encoding (matches `Rasterizer::FrameMbFpsQ4()` Q4.4 quantization and `!prev_valid` guard).
+struct GpuSkinVelPixelOut {
+    float r{0.5f};
+    float g{0.5f};
+    float b{0.0f};
+    float a{1.0f};
+};
+
+[[nodiscard]] inline float DecodeMbFpsScaleFromQ4(u8 mb_fps_q4) noexcept {
+    const float fps_q = static_cast<float>(mb_fps_q4) * 0.0625f;
+    return (fps_q >= 1.0f) ? fps_q : 1.0f;
+}
+
+[[nodiscard]] inline GpuSkinVelPixelOut EvaluateSkinVelPixelCpu(
+    const float cur_clip[4], const float prev_clip_in[4], const float enc_scale[2], u8 mb_fps_q4,
+    bool draw_prev_valid, bool cam_prev_valid) noexcept {
+    const float obj_fps_scale = DecodeMbFpsScaleFromQ4(mb_fps_q4);
+    const float cw = cur_clip[3];
+    const float cur_ndc_x = (cw > 1e-5f) ? (cur_clip[0] / cw) : 0.0f;
+    const float cur_ndc_y = (cw > 1e-5f) ? (cur_clip[1] / cw) : 0.0f;
+    float prev_ndc_x = cur_ndc_x;
+    float prev_ndc_y = cur_ndc_y;
+    if (draw_prev_valid && cam_prev_valid && prev_clip_in[3] > 1e-5f) {
+        prev_ndc_x = prev_clip_in[0] / prev_clip_in[3];
+        prev_ndc_y = prev_clip_in[1] / prev_clip_in[3];
+    }
+    const float vx =
+        std::clamp((enc_scale[0] * (cur_ndc_x - prev_ndc_x) * obj_fps_scale) * 0.5f + 0.5f, 0.0f,
+                   1.0f);
+    const float vy =
+        std::clamp((enc_scale[1] * (cur_ndc_y - prev_ndc_y) * obj_fps_scale) * 0.5f + 0.5f, 0.0f,
+                   1.0f);
+    const float depth_norm = cw / (10.0f + cw);
+    return GpuSkinVelPixelOut{vx, vy, depth_norm, 1.0f};
 }
 
 /// Valid PS4 GCN `DST_SEL` component swizzle (`gpu/gcn/formats.h:97-104`, 1:1 `vk_bindless_registry.cpp`):

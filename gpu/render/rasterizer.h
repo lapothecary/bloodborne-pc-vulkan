@@ -54,6 +54,7 @@ struct ClusteredLightBindArgs;
 struct GpuSkinningDispatchArgs;
 struct SkinShadowMdiDrawArgs;
 struct SkinGbufMdiDrawArgs;
+struct SkinVelMdiDrawArgs;
 }
 
 namespace Vulkan {
@@ -449,6 +450,7 @@ public:
     void DirectGpuSkinningDispatch(const BbCp::DirectVk::GpuSkinningDispatchArgs& args);
     void DirectSkinShadowMdiDraw(const BbCp::DirectVk::SkinShadowMdiDrawArgs& args);
     void DirectSkinGbufMdiDraw(const BbCp::DirectVk::SkinGbufMdiDrawArgs& args);
+    void DirectSkinVelMdiDraw(const BbCp::DirectVk::SkinVelMdiDrawArgs& args);
     [[nodiscard]] bool HasPendingGbufMdi() const noexcept {
         return pending_gbuf_mdi_active_ || pending_skin_gbuf_target_audit_ ||
                pending_skin_gbuf_mdi_active_;

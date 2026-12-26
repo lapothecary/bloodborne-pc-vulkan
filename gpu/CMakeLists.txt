@@ -229,6 +229,8 @@ add_own_shader(render/shaders/skin_gbuf_mdi_opaque.frag skin_gbuf_mdi_opaque_fra
 add_own_shader(render/shaders/skin_gbuf_mdi_opaque.frag skin_gbuf_mdi_opaque_mv_frag WRITE_OBJ_MOTION=1)
 add_own_shader(render/shaders/skin_gbuf_mdi_cutout.frag skin_gbuf_mdi_cutout_frag)
 add_own_shader(render/shaders/skin_gbuf_mdi_cutout.frag skin_gbuf_mdi_cutout_mv_frag WRITE_OBJ_MOTION=1)
+add_own_shader(render/shaders/skin_vel_mdi.vert skin_vel_mdi_vert)
+add_own_shader(render/shaders/skin_vel_mdi.frag skin_vel_mdi_frag)
 add_own_shader(render/shaders/shadow_mdi_pcss.frag shadow_mdi_pcss_frag)
 add_own_shader(render/shaders/shadow_mdi_vsm.frag shadow_mdi_vsm_frag)
 add_own_shader(render/shaders/light_cmb_albedo.comp light_cmb_albedo_comp)

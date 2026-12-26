@@ -6389,6 +6389,59 @@ static inline void emitSkinGbufMdiDrawPacket(uint8_t* passCtx, uint32_t subPass,
     *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0u;
 }
 
+static inline void emitSkinVelMdiDrawPacket(uint8_t* passCtx, uint32_t subPass, uint32_t phase,
+                                            uint64_t snapSeq, uint64_t flags) noexcept {
+    using FnAllocPkt  = void* (GX_SYSV_ABI *)(void*, uint32_t, uint32_t, uint32_t);
+    using FnCommitHdr = void (GX_SYSV_ABI *)(void*, const void*);
+    auto* fnAlloc  = reinterpret_cast<FnAllocPkt>(GX_VMA(0x2289bb0ULL));
+    auto* fnCommit = reinterpret_cast<FnCommitHdr>(GX_VMA(0x2289ca0ULL));
+
+    void* pCmdQueue = *reinterpret_cast<void**>(passCtx + 0x450);
+    if (pCmdQueue == nullptr || snapSeq == 0ULL) {
+        return;
+    }
+    passCtx[0x400] = 1u;
+    passCtx[0x401] = 1u;
+    passCtx[0x402] = 0u;
+    passCtx[0x403] = 0u; // Serial main-loop barrier packet
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = subPass;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = phase;
+    auto* pPkt = static_cast<uint8_t*>(fnAlloc(pCmdQueue, 4u, 0x18u, 4u));
+    const uint8_t bFlag = passCtx[0x401];
+    if (pPkt != nullptr) {
+        if (bFlag != 0u) {
+            GxCmdHeader24 hdr{};
+            hdr.packedWord = packLocalCmdKey(
+                *reinterpret_cast<const uint32_t*>(passCtx + 0x110),
+                *reinterpret_cast<const uint32_t*>(passCtx + 0x114),
+                subPass, phase);
+            hdr.bFlag0 = 0u;
+            hdr.bFlag1 = 0u;
+            hdr.pPayload = pPkt;
+            fnCommit(pCmdQueue, &hdr);
+            passCtx[0x401] = 0u;
+        }
+        uint8_t* pSlot = pPkt + pPkt[1] + 4u;
+        *reinterpret_cast<uint64_t*>(pSlot + 0x00) =
+            reinterpret_cast<uintptr_t>(&bb_gx_emit_skin_vel_mdi_draw);
+        *reinterpret_cast<uint64_t*>(pSlot + 0x08) = snapSeq;
+        *reinterpret_cast<uint64_t*>(pSlot + 0x10) = flags;
+        passCtx[0x400] = 0u;
+        passCtx[0x403] = 0u;
+        passCtx[0x402] = 0u;
+        fnAlloc(pCmdQueue, 0xffu, 0u, 4u);
+    } else {
+        passCtx[0x400] = 0u;
+        passCtx[0x403] = 0u;
+        passCtx[0x402] = 0u;
+        if (bFlag == 0u) {
+            fnAlloc(pCmdQueue, 0xffu, 0u, 4u);
+        }
+    }
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = 0u;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0u;
+}
+
 static inline void emitShadowMdiSkipEndPacket(uint8_t* passCtx, uint32_t subPass, uint32_t phase,
                                               bool clearPass) noexcept {
     using FnAllocPkt  = void* (GX_SYSV_ABI *)(void*, uint32_t, uint32_t, uint32_t);
@@ -9070,6 +9123,23 @@ void sub_2295500(void* pSelf, void* pContext) {
         if (curSkinSeq != 0ULL &&
             __atomic_exchange_n(&s_skin_gbuf_last_seq, curSkinSeq, __ATOMIC_ACQ_REL) != curSkinSeq) {
             emitSkinGbufMdiDrawPacket(visitorPassCtx, 4u, 1u, curSkinSeq, 1ULL);
+        }
+    }
+    // Stage 3 Phase B (Step 3.2D): Independent 720p Skinned Velocity MDI packet on Main Scene
+    // (`passId == 0x3e, viewIdx == 0, subPass=0x2f, phase=1`, 100% independent of `BB_GPU_SKIN_GBUF`).
+    // Executes right after `(0x2e, 1..5)` (clear velWrap + bind RT0/DB + depth downsample + viewport)
+    // and strictly before `(0x30, 0)` `sub_e64430` consumer.
+    const bool isMainSceneSkinVel =
+        isSceneVisitor && isSaneGuestPtr(visitorPassCtx) && passId == 0x3eu &&
+        (*reinterpret_cast<const uint32_t*>(visitorPassCtx + 0x110) == 0u) &&
+        (visitorPassCtx[0x52d] != 0u) &&
+        gx_direct_vk::GpuSkinVelActive();
+    if (isMainSceneSkinVel) {
+        static uint64_t s_skin_vel_last_seq = 0ULL;
+        const uint64_t curSkinSeq = gx_direct_vk::GpuSkinCurrentSnapSeq();
+        if (curSkinSeq != 0ULL &&
+            __atomic_exchange_n(&s_skin_vel_last_seq, curSkinSeq, __ATOMIC_ACQ_REL) != curSkinSeq) {
+            emitSkinVelMdiDrawPacket(visitorPassCtx, 0x2fu, 1u, curSkinSeq, 1ULL);
         }
     }
     void** pCur = *reinterpret_cast<void***>(selfBytes + 0x18);

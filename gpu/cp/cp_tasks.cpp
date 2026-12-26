@@ -687,6 +687,12 @@ void DirectVkSkinGbufMdiDrawTask(Vulkan::Rasterizer& rasterizer, const u8* data)
     rasterizer.DirectSkinGbufMdiDraw(args);
 }
 
+void DirectVkSkinVelMdiDrawTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
+    DirectVk::SkinVelMdiDrawArgs args{};
+    std::memcpy(&args, data, sizeof(args));
+    rasterizer.DirectSkinVelMdiDraw(args);
+}
+
 } // namespace Tasks
 
 } // namespace BbCp

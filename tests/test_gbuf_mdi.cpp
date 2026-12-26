@@ -22,6 +22,7 @@
 
 #include "../dantelion_gx/include/gx_csm_shadow_layout.h"
 #include "render/bindless_registry_types.h"
+#include "render/gpu_skinning_types.h"
 #include "render/static_mesh_registry_types.h"
 #include "shim/bb_golden_engine.h"
 
@@ -1720,6 +1721,135 @@ static void TestStep42GpuLodSelectionAndDistanceCulling() {
     }
 }
 
+static void TestStep32dSkinVelMdiParityAndSkip() {
+    // 1. Sealed binary ABI parity (`GpuSkinVelDrawDesc` = 16 B, `GpuSkinVelFrameUbo` = 176 B,
+    //    `GpuSkinVelFrameSubmit` = 96 B matching `gx_csm::GxSkinVelFrameSubmit`).
+    static_assert(sizeof(GpuSkinVelDrawDesc) == 16u);
+    static_assert(sizeof(GpuSkinVelFrameUbo) == 176u);
+    static_assert(sizeof(GpuSkinVelFrameSubmit) == sizeof(gx_csm::GxSkinVelFrameSubmit));
+    static_assert(offsetof(GpuSkinVelFrameSubmit, vp_row0) ==
+                  offsetof(gx_csm::GxSkinVelFrameSubmit, vp_row0));
+    static_assert(offsetof(GpuSkinVelFrameSubmit, eye_xyz) ==
+                  offsetof(gx_csm::GxSkinVelFrameSubmit, eye_xyz));
+
+    // 2. Exact `ps_749e4f9e` / `ps_b25e4fae` velocity encoding parity (`enc_scale=4.0`, Q4.4
+    //    `obj_fps_scale`, clamp `[0, 1]`, `depth_norm = cur_w / (10.0 + cur_w)`, `alpha = 1.0`).
+    assert(std::fabs(DecodeMbFpsScaleFromQ4(0u) - 1.0f) < 1e-6f);
+    assert(std::fabs(DecodeMbFpsScaleFromQ4(15u) - 1.0f) < 1e-6f);
+    assert(std::fabs(DecodeMbFpsScaleFromQ4(16u) - 1.0f) < 1e-6f);
+    assert(std::fabs(DecodeMbFpsScaleFromQ4(32u) - 2.0f) < 1e-6f);
+    assert(std::fabs(DecodeMbFpsScaleFromQ4(48u) - 3.0f) < 1e-6f);
+
+    const float enc4[2] = {4.0f, 4.0f};
+    {
+        // cur_ndc = (0.2, -0.1), prev_ndc = (0.15, -0.05) -> delta = (+0.05, -0.05)
+        // With q4=32 (`obj_fps_scale=2.0`), enc=4.0:
+        //   r = 4.0 * (+0.05) * 2.0 * 0.5 + 0.5 = 0.70
+        //   g = 4.0 * (-0.05) * 2.0 * 0.5 + 0.5 = 0.30
+        //   b = 10.0 / (10.0 + 10.0) = 0.50, a = 1.0
+        const float cur[4] = {2.0f, -1.0f, 5.0f, 10.0f};
+        const float prev[4] = {1.5f, -0.5f, 5.0f, 10.0f};
+        const GpuSkinVelPixelOut px = EvaluateSkinVelPixelCpu(cur, prev, enc4, 32u, true, true);
+        assert(std::fabs(px.r - 0.70f) < 1e-5f);
+        assert(std::fabs(px.g - 0.30f) < 1e-5f);
+        assert(std::fabs(px.b - 0.50f) < 1e-5f);
+        assert(std::fabs(px.a - 1.0f) < 1e-6f);
+    }
+    {
+        // Clamping saturation at extreme motion (delta = +1.0 / -1.0 -> r = 1.0, g = 0.0).
+        const float cur[4] = {5.0f, -5.0f, 1.0f, 5.0f};
+        const float prev[4] = {0.0f, 0.0f, 1.0f, 5.0f};
+        const GpuSkinVelPixelOut px = EvaluateSkinVelPixelCpu(cur, prev, enc4, 16u, true, true);
+        assert(std::fabs(px.r - 1.0f) < 1e-6f);
+        assert(std::fabs(px.g - 0.0f) < 1e-6f);
+        assert(std::fabs(px.b - (5.0f / 15.0f)) < 1e-5f);
+        assert(std::fabs(px.a - 1.0f) < 1e-6f);
+    }
+
+    // 3. First-frame / teleport / `!prev_valid` / behind-camera `prev_w <= 1e-5` guard:
+    //    MUST output exact `(0.5, 0.5, depth_norm, 1.0)` (zero streak/NaN spikes, silhouette kept).
+    {
+        const float cur[4] = {1.2f, -0.8f, 2.0f, 4.0f};
+        const float prev[4] = {-3.0f, 2.5f, 2.0f, 4.0f};
+        const float expected_depth = 4.0f / 14.0f;
+
+        const GpuSkinVelPixelOut p_no_draw =
+            EvaluateSkinVelPixelCpu(cur, prev, enc4, 32u, /*draw_prev_valid=*/false, true);
+        assert(std::fabs(p_no_draw.r - 0.5f) < 1e-6f && std::fabs(p_no_draw.g - 0.5f) < 1e-6f);
+        assert(std::fabs(p_no_draw.b - expected_depth) < 1e-6f && p_no_draw.a == 1.0f);
+
+        const GpuSkinVelPixelOut p_no_cam =
+            EvaluateSkinVelPixelCpu(cur, prev, enc4, 32u, true, /*cam_prev_valid=*/false);
+        assert(std::fabs(p_no_cam.r - 0.5f) < 1e-6f && std::fabs(p_no_cam.g - 0.5f) < 1e-6f);
+        assert(std::fabs(p_no_cam.b - expected_depth) < 1e-6f && p_no_cam.a == 1.0f);
+
+        const float prev_neg_w[4] = {1.0f, 1.0f, 0.0f, -0.25f};
+        const GpuSkinVelPixelOut p_neg_w =
+            EvaluateSkinVelPixelCpu(cur, prev_neg_w, enc4, 32u, true, true);
+        assert(std::fabs(p_neg_w.r - 0.5f) < 1e-6f && std::fabs(p_neg_w.g - 0.5f) < 1e-6f);
+        assert(std::fabs(p_neg_w.b - expected_depth) < 1e-6f && p_neg_w.a == 1.0f);
+    }
+
+    // 4. Selective partial-model `vis_lo/hi` skip (`ApplySkinVelSelectiveSkip`):
+    //    - Full model covered -> skip `emit_buckets(&b_vel)` completely.
+    //    - Partial model (e.g. character body covered, Havok cloth cape bits 3 & 70 uncovered) ->
+    //      clears ONLY covered bits and forces `SingleModelDraw_Op3` (`local_ep_vel[0x07] = 0`).
+    //    - Uncovered model -> leaves `vis_lo/hi` intact and preserves instancing path.
+    {
+        const u64 orig_lo = 0b11111ULL;
+        const u64 orig_hi = (1ULL << 6u) | (1ULL << 2u); // bits 70 and 66
+
+        const GpuSkinVelCollectResult full_res{true, orig_lo, orig_hi};
+        const GpuSkinVelSkipApplyOut full_out = ApplySkinVelSelectiveSkip(orig_lo, orig_hi, full_res);
+        assert(full_out.skip_entire && !full_out.partial_mask && !full_out.force_op3_single);
+        assert(full_out.remaining_vis_lo == 0ULL && full_out.remaining_vis_hi == 0ULL);
+
+        const GpuSkinVelCollectResult part_res{false, 0b10111ULL, (1ULL << 2u)}; // keeps bit 3 & 70
+        const GpuSkinVelSkipApplyOut part_out = ApplySkinVelSelectiveSkip(orig_lo, orig_hi, part_res);
+        assert(!part_out.skip_entire && part_out.partial_mask && part_out.force_op3_single);
+        assert(part_out.remaining_vis_lo == 0b01000ULL);
+        assert(part_out.remaining_vis_hi == (1ULL << 6u));
+
+        const GpuSkinVelCollectResult none_res{};
+        const GpuSkinVelSkipApplyOut none_out = ApplySkinVelSelectiveSkip(orig_lo, orig_hi, none_res);
+        assert(!none_out.skip_entire && !none_out.partial_mask && !none_out.force_op3_single);
+        assert(none_out.remaining_vis_lo == orig_lo && none_out.remaining_vis_hi == orig_hi);
+    }
+
+    // 5. Live A/B gate (`dbg_skin_vel_force_legacy`), env kill-switch (`BB_GPU_SKIN_VEL=0`),
+    //    and `NativePostFxActive` fallback gate.
+    assert(ParseGpuSkinVelString(nullptr) == true);
+    assert(ParseGpuSkinVelString("") == true);
+    assert(ParseGpuSkinVelString("1") == true);
+    assert(ParseGpuSkinVelString("0") == false);
+    assert(ParseGpuSkinVelString("off") == false);
+    assert(IsGpuSkinVelMdiSkipEffective(GpuSkinningMode::Active, true, true, false) == true);
+    assert(IsGpuSkinVelMdiSkipEffective(GpuSkinningMode::Active, true, true, true) == false);
+    assert(IsGpuSkinVelMdiSkipEffective(GpuSkinningMode::Active, false, true, false) == false);
+    assert(IsGpuSkinVelMdiSkipEffective(GpuSkinningMode::Active, true, false, false) == false);
+    assert(IsGpuSkinVelMdiSkipEffective(GpuSkinningMode::Audit, true, true, false) == false);
+    assert(IsGpuSkinVelMdiSkipEffective(GpuSkinningMode::Off, true, true, false) == false);
+
+    // 6. Material classifier & sort-key order (`CullBack` before `CullNone`).
+    const std::u16string spx_ibl = u"GXFlver_ColDifSpcBumpIbl";
+    const std::u16string spx_sss = u"GXFlver_SkinSSSIbl_Bloody";
+    const std::u16string spx_hair = u"GXFlver_HairIbl";
+    const std::u16string spx_ghost = u"GXFlver_GhostIbl";
+    assert(IsGpuSkinVelMaterial(spx_ibl.c_str(), spx_ibl.size(), 1u) == true);
+    assert(IsGpuSkinVelMaterial(spx_ibl.c_str(), spx_ibl.size(), 4u) == true);
+    assert(IsGpuSkinVelMaterial(spx_sss.c_str(), spx_sss.size(), 1u) == true);
+    assert(IsGpuSkinVelMaterial(spx_hair.c_str(), spx_hair.size(), 4u) == true);
+    assert(IsGpuSkinVelMaterial(spx_ibl.c_str(), spx_ibl.size(), 0x80u) == true);
+    assert(IsGpuSkinVelMaterial(spx_ibl.c_str(), spx_ibl.size(), 2u) == false);
+    assert(IsGpuSkinVelMaterial(spx_ibl.c_str(), spx_ibl.size(), 8u) == false);
+    assert(IsGpuSkinVelMaterial(spx_ibl.c_str(), spx_ibl.size(), 0x40u) == false);
+    assert(IsGpuSkinVelMaterial(spx_ghost.c_str(), spx_ghost.size(), 1u) == false);
+
+    const GpuSkinVelSortKey k_back{0u, 0u, 0x2000ULL, 0u};
+    const GpuSkinVelSortKey k_none{1u, 0u, 0x1000ULL, 0u};
+    assert(GpuSkinVelSortLess(k_back, k_none) && !GpuSkinVelSortLess(k_none, k_back));
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -1747,6 +1877,7 @@ int main() {
     TestGbufFrameEntityStateSnapshotAndDeferredRelease();
     TestStep41cHiZTextureGatherAndLocklessDispX();
     TestStep42GpuLodSelectionAndDistanceCulling();
+    TestStep32dSkinVelMdiParityAndSkip();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

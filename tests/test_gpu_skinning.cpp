@@ -38,6 +38,8 @@
 #include "bbgpu/shaders/skin_shadow_cutout_pcss_frag.h"
 #include "bbgpu/shaders/skin_shadow_cutout_vsm_frag.h"
 #include "bbgpu/shaders/skin_shadow_mdi_vert.h"
+#include "bbgpu/shaders/skin_vel_mdi_frag.h"
+#include "bbgpu/shaders/skin_vel_mdi_vert.h"
 #include "buffers/buffer.h"
 #include "render/gpu_skinning_types.h"
 #include "render/runtime.h"
@@ -865,9 +867,11 @@ static void TestSpirvVal() {
               sizeof(SKIN_GBUF_MDI_CUTOUT_FRAG));
     check_spv("bb_skin_gbuf_mdi_cutout_mv_frag.spv", SKIN_GBUF_MDI_CUTOUT_MV_FRAG,
               sizeof(SKIN_GBUF_MDI_CUTOUT_MV_FRAG));
+    check_spv("bb_skin_vel_mdi_vert.spv", SKIN_VEL_MDI_VERT, sizeof(SKIN_VEL_MDI_VERT));
+    check_spv("bb_skin_vel_mdi_frag.spv", SKIN_VEL_MDI_FRAG, sizeof(SKIN_VEL_MDI_FRAG));
     std::printf(
         "[test_gpu_skinning] 3. spirv-val --target-env vulkan1.3 (GPU_SKINNING_COMP + "
-        "SKIN_SHADOW_MDI_VERT + 4x SKIN_SHADOW_CUTOUT_* + 6x SKIN_GBUF_MDI_*) PASS\n");
+        "SKIN_SHADOW_MDI_VERT + 4x SKIN_SHADOW_CUTOUT_* + 6x SKIN_GBUF_MDI_* + 2x SKIN_VEL_MDI_*) PASS\n");
 }
 
 static void TestVulkanComputeSkinning() {

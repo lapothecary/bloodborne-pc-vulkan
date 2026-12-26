@@ -182,6 +182,8 @@ GX_HOST_IMPORT int32_t bb_direct_vk_gpu_skin_gbuf_active() noexcept;
 GX_HOST_IMPORT uint64_t bb_direct_vk_gpu_skin_current_snap_seq() noexcept;
 GX_HOST_IMPORT int32_t bb_direct_vk_skin_gbuf_submit_frame(const void* frame_pod,
                                                            const void* light_mgr) noexcept;
+GX_HOST_IMPORT int32_t bb_direct_vk_skin_vel_mdi_active() noexcept;
+GX_HOST_IMPORT int32_t bb_direct_vk_skin_vel_submit_frame(const void* frame_pod) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_submit_frame(const void* frame_pod) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_shadow_mdi_skip_enabled() noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_skip_enabled() noexcept;
@@ -474,6 +476,17 @@ inline bool SkinGbufSubmitFrame(const void* frame_pod, const void* light_mgr) no
         return false;
     }
     return bb_direct_vk_skin_gbuf_submit_frame(frame_pod, light_mgr) != 0;
+}
+
+inline bool GpuSkinVelActive() noexcept {
+    return bb_direct_vk_skin_vel_mdi_active && (bb_direct_vk_skin_vel_mdi_active() != 0);
+}
+
+inline bool SkinVelSubmitFrame(const void* frame_pod) noexcept {
+    if (!bb_direct_vk_skin_vel_submit_frame || !frame_pod) {
+        return false;
+    }
+    return bb_direct_vk_skin_vel_submit_frame(frame_pod) != 0;
 }
 
 inline bool GbufMdiSubmitFrame(const void* frame_pod) noexcept {
@@ -1079,6 +1092,8 @@ enum class Op : uint32_t {
     SkinShadowMdiDraw        = 44u,
     // Stage 3 Phase B (v1.3.8): Draw covered skinned G-Buffer submeshes + RT7 Character MV
     SkinGbufMdiDraw          = 45u,
+    // Stage 3 Phase B (Step 3.2D): Draw covered skinned 720p Object-Velocity submeshes (`Pass 0x2e`)
+    SkinVelMdiDraw           = 46u,
 };
 
 // Stage 3C-1 / 4C: Flag bit in `Op::SetStageUserData` `pkt[2]` (`op_word`) proving that this
@@ -1686,6 +1701,18 @@ static_assert(sizeof(SkinGbufMdiDrawArgs) == 16, "SkinGbufMdiDrawArgs is 4 dword
 inline bool EmitSkinGbufMdiDraw(void* dcb_raw, uint64_t snap_seq, uint32_t flags) noexcept {
     const SkinGbufMdiDrawArgs args{snap_seq, flags, 0u};
     return EmitFixedPacket<Op::SkinGbufMdiDraw>(dcb_raw, args);
+}
+
+struct SkinVelMdiDrawArgs {
+    uint64_t snap_seq;
+    uint32_t flags;
+    uint32_t pad;
+};
+static_assert(sizeof(SkinVelMdiDrawArgs) == 16, "SkinVelMdiDrawArgs is 4 dwords");
+
+inline bool EmitSkinVelMdiDraw(void* dcb_raw, uint64_t snap_seq, uint32_t flags) noexcept {
+    const SkinVelMdiDrawArgs args{snap_seq, flags, 0u};
+    return EmitFixedPacket<Op::SkinVelMdiDraw>(dcb_raw, args);
 }
 
 // ============================================================================

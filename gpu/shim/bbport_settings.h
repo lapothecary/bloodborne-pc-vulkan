@@ -543,6 +543,7 @@ struct Values {
     std::atomic<bool> dbg_clustered_lights_force_legacy{false};
     std::atomic<bool> dbg_gpu_skinning_force_legacy{false};
     std::atomic<bool> dbg_skin_gbuf_force_legacy{false};
+    std::atomic<bool> dbg_skin_vel_force_legacy{false};
     std::atomic<bool> dbg_auto_hud_log_15s{true};
     std::atomic<bool> dbg_ab_snapshot_active{false};
     // Tier 2 Static G-Buffer MDI Draw Bisector & Texture Slot Inspector (0.000 ms when OFF).
