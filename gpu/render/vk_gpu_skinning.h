@@ -167,6 +167,7 @@ struct GpuSkinningCpuSnapshot {
     std::vector<GpuSkinShadowViewDesc> shadow_views;
     std::vector<u32> shadow_view_draw_counts;
     std::vector<GpuSkinShadowCpuDraw> shadow_draws;
+    std::vector<GpuSkinGbufCpuCandidate> shadow_mat_candidates;
     std::vector<GpuSkinGbufCpuCandidate> gbuf_candidates;
     std::vector<GpuSkinGbufCpuEntity> gbuf_entities;
     std::vector<GpuSkinGbufCpuDraw> gbuf_draws;
@@ -219,7 +220,8 @@ struct GpuSkinningCpuSnapshot {
     const void* entity_id, const u8* model_res, const u8* skin_cache, const void* custom_hook,
     u64 cloth_hook_vtbl, u64 disp_lo, u64 disp_hi, u32 pass_id, u64 ge_image_base,
     u32 requested_lod = 0u, u32 shadow_mat_mask = 0u, u64 vis_lo = ~0ULL, u64 vis_hi = ~0ULL,
-    bool allow_mixed_skip = false) noexcept;
+    bool allow_mixed_skip = false, const u8* emit_params = nullptr,
+    const u8* draw_param_src = nullptr) noexcept;
 
 /// Playback source identifier for Audit-only (`BB_GPU_SKINNING == 2`) coverage comparison.
 enum class GpuSkinAuditDrawSrc : u8 {
@@ -280,6 +282,7 @@ struct GpuSkinningGlobalTelemetry {
     u64 ring_waits{0u};
     u64 shadow_mdi_views{0u};
     u64 shadow_mdi_draws{0u};
+    u64 shadow_mdi_cutout_draws{0u};
     u64 shadow_mdi_indices{0u};
     u64 shadow_draws_recorded{0u};
     u64 shadow_skip_cpu1_submeshes{0u};
@@ -424,9 +427,17 @@ private:
         u32 first_index{0u};
         u32 index_count{0u};
         s32 vertex_offset{0};
+        u32 cutout_desc_idx{0u};
         u8 is_u32{0u};
         u8 cull_none{0u};
-        u16 pad{0u};
+        u8 is_cutout{0u};
+        u8 pad{0u};
+    };
+
+    struct ShadowCutoutRingSlot {
+        std::unique_ptr<VideoCore::Buffer> descs_buf; ///< Stream: `GpuSkinShadowCutoutDrawDesc[16384]`
+        vk::DescriptorSet set0{VK_NULL_HANDLE};
+        u64 last_used_tick{0u};
     };
 
     struct ResolvedShadowView {
@@ -507,6 +518,7 @@ private:
         u64 mat_array_fallbacks{0u};
         u64 shadow_mdi_views{0u};
         u64 shadow_mdi_draws{0u};
+        u64 shadow_mdi_cutout_draws{0u};
         u64 shadow_mdi_indices{0u};
         u64 shadow_draws_recorded{0u};
         u64 shadow_skip_cpu1_submeshes{0u};
@@ -561,6 +573,12 @@ private:
     bool EnsureShadowBasePipelines();
     vk::Pipeline GetOrCreateShadowPipeline(vk::Format color_fmt, vk::Format depth_fmt,
                                            bool has_stencil, ShadowMode mode, bool cull_none);
+    bool EnsureShadowCutoutResources();
+    vk::Pipeline GetOrCreateShadowCutoutPipeline(vk::Format color_fmt, vk::Format depth_fmt,
+                                                 bool has_stencil, ShadowMode mode,
+                                                 bool cull_none);
+    void WarmupBindlessMaterial(const GpuSkinGbufCpuCandidate& cand, bool is_gbuf_audit,
+                                bool& out_acquired_new);
     bool EnsureGbufResources();
     const GbufPipeSet* GetOrCreateGbufPipelines(const std::array<vk::Format, 6>& color_fmts,
                                                 vk::Format depth_fmt, bool motion_mrt);
@@ -595,6 +613,9 @@ private:
     bool gpu_ready_{false};
     bool gpu_init_failed_{false};
     bool shadow_base_ready_{false};
+    bool shadow_cutout_enabled_{true};
+    bool shadow_cutout_res_ready_{false};
+    bool shadow_cutout_res_failed_{false};
     bool gbuf_res_ready_{false};
     bool gbuf_res_failed_{false};
     bool gbuf_fallbacks_initialized_{false};
@@ -612,6 +633,23 @@ private:
     vk::UniqueShaderModule shadow_fs_pcss_mod_;
     vk::UniqueShaderModule shadow_fs_vsm_mod_;
     std::unordered_map<ShadowPipeKey, vk::UniquePipeline, ShadowPipeKeyHash> shadow_pipelines_;
+
+    // Step 3.2C: Skinned Cutout Shadow MDI layout & 4-slot descriptor/SSBO ring (Set 0 -> 1 -> 2).
+    vk::UniqueDescriptorSetLayout shadow_cutout_set0_dsl_;
+    vk::UniqueDescriptorSetLayout shadow_cutout_set1_empty_dsl_;
+    vk::UniqueDescriptorPool shadow_cutout_desc_pool_;
+    vk::DescriptorSet shadow_cutout_set1_empty_set_{VK_NULL_HANDLE};
+    vk::UniquePipelineLayout shadow_cutout_pipe_layout_;
+    vk::UniqueShaderModule shadow_cutout_vs_mod_;
+    vk::UniqueShaderModule shadow_cutout_fs_csm_mod_;
+    vk::UniqueShaderModule shadow_cutout_fs_pcss_mod_;
+    vk::UniqueShaderModule shadow_cutout_fs_vsm_mod_;
+    std::unordered_map<ShadowPipeKey, vk::UniquePipeline, ShadowPipeKeyHash>
+        shadow_cutout_pipelines_;
+    std::array<ShadowCutoutRingSlot, kGpuSkinningFramesInFlight> shadow_cutout_ring_{};
+    u32 shadow_cutout_ring_cursor_{0u};
+    u32 active_shadow_cutout_slot_{0u};
+    bool active_shadow_cutout_valid_{false};
 
     // Step 3.2B-2: Skinned G-Buffer MDI graphics layout (Set 0 ring, Set 1 empty, Set 2 Bindless).
     vk::UniqueDescriptorSetLayout gbuf_set0_dsl_;

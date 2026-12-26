@@ -10840,7 +10840,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             out,
             "[GpuSkinning] mode=%s gbuf=%s | frames=%llu cov=%llu/%llu (%.1f%%) prev_valid=%.1f%% | "
             "verts/f=%.0f bones/f=%.0f (1s=%llu 2s=%llu u16b=%llu) | "
-            "sh_mdi(draws=%llu rec=%llu skip_cpu1=%llu views=%llu) | "
+            "sh_mdi(draws=%llu cut=%llu rec=%llu skip_cpu1=%llu views=%llu) | "
             "sh_drop(ib=%llu vtx=%llu unexec_v=%llu unexec_d=%llu seq=%llu) | "
             "gb_mdi(draws=%llu rec=%llu skip_cpu1=%llu rt7=%llu) | "
             "gb_drop(ib=%llu vtx=%llu pipe=%llu unexec=%llu seq=%llu) | "
@@ -10853,6 +10853,8 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             static_cast<unsigned long long>(d64(sb.dual_stream_tasks, sa.dual_stream_tasks)),
             static_cast<unsigned long long>(d64(sb.u16_bone_idx_tasks, sa.u16_bone_idx_tasks)),
             static_cast<unsigned long long>(d64(sb.shadow_mdi_draws, sa.shadow_mdi_draws)),
+            static_cast<unsigned long long>(
+                d64(sb.shadow_mdi_cutout_draws, sa.shadow_mdi_cutout_draws)),
             static_cast<unsigned long long>(
                 d64(sb.shadow_draws_recorded, sa.shadow_draws_recorded)),
             static_cast<unsigned long long>(

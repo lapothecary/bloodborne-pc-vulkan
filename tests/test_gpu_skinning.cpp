@@ -33,6 +33,10 @@
 #include "bbgpu/shaders/skin_gbuf_mdi_opaque_frag.h"
 #include "bbgpu/shaders/skin_gbuf_mdi_opaque_mv_frag.h"
 #include "bbgpu/shaders/skin_gbuf_mdi_vert.h"
+#include "bbgpu/shaders/skin_shadow_cutout_csm_frag.h"
+#include "bbgpu/shaders/skin_shadow_cutout_mdi_vert.h"
+#include "bbgpu/shaders/skin_shadow_cutout_pcss_frag.h"
+#include "bbgpu/shaders/skin_shadow_cutout_vsm_frag.h"
 #include "bbgpu/shaders/skin_shadow_mdi_vert.h"
 #include "buffers/buffer.h"
 #include "render/gpu_skinning_types.h"
@@ -699,7 +703,8 @@ static void TestMeshEntrySkinnedPredicateAndCollector(Vulkan::Instance& instance
         assert(snap_sh->fb_over_budget == 1u);
         assert(snap_sh->shadow_models_skipped_full == 1u);
         assert(snap_sh->shadow_submeshes_skipped_total == 3u);
-        assert(snap_sh->shadow_rej.alpha == 1u); // info8c==1 cutout submesh in mr_mixed
+        assert(snap_sh->shadow_rej.cut_nobindless == 1u); // info8c==1 cutout submesh (bindless=nullptr)
+        assert(snap_sh->shadow_rej.alpha == 0u);
         assert(snap_sh->shadow_rej.matflg == 0u);
         assert(snap_sh->shadow_rej.notask == 1u); // over-budget mr_huge had 0 admitted tasks
         assert(snap_sh->shadow_rej.unarmed == 0u);
@@ -842,6 +847,14 @@ static void TestSpirvVal() {
     };
     check_spv("bb_gpu_skinning_comp.spv", GPU_SKINNING_COMP, sizeof(GPU_SKINNING_COMP));
     check_spv("bb_skin_shadow_mdi_vert.spv", SKIN_SHADOW_MDI_VERT, sizeof(SKIN_SHADOW_MDI_VERT));
+    check_spv("bb_skin_shadow_cutout_mdi_vert.spv", SKIN_SHADOW_CUTOUT_MDI_VERT,
+              sizeof(SKIN_SHADOW_CUTOUT_MDI_VERT));
+    check_spv("bb_skin_shadow_cutout_csm_frag.spv", SKIN_SHADOW_CUTOUT_CSM_FRAG,
+              sizeof(SKIN_SHADOW_CUTOUT_CSM_FRAG));
+    check_spv("bb_skin_shadow_cutout_pcss_frag.spv", SKIN_SHADOW_CUTOUT_PCSS_FRAG,
+              sizeof(SKIN_SHADOW_CUTOUT_PCSS_FRAG));
+    check_spv("bb_skin_shadow_cutout_vsm_frag.spv", SKIN_SHADOW_CUTOUT_VSM_FRAG,
+              sizeof(SKIN_SHADOW_CUTOUT_VSM_FRAG));
     check_spv("bb_skin_gbuf_mdi_vert.spv", SKIN_GBUF_MDI_VERT, sizeof(SKIN_GBUF_MDI_VERT));
     check_spv("bb_skin_gbuf_mdi_mv_vert.spv", SKIN_GBUF_MDI_MV_VERT, sizeof(SKIN_GBUF_MDI_MV_VERT));
     check_spv("bb_skin_gbuf_mdi_opaque_frag.spv", SKIN_GBUF_MDI_OPAQUE_FRAG,
@@ -854,7 +867,7 @@ static void TestSpirvVal() {
               sizeof(SKIN_GBUF_MDI_CUTOUT_MV_FRAG));
     std::printf(
         "[test_gpu_skinning] 3. spirv-val --target-env vulkan1.3 (GPU_SKINNING_COMP + "
-        "SKIN_SHADOW_MDI_VERT + 6x SKIN_GBUF_MDI_*) PASS\n");
+        "SKIN_SHADOW_MDI_VERT + 4x SKIN_SHADOW_CUTOUT_* + 6x SKIN_GBUF_MDI_*) PASS\n");
 }
 
 static void TestVulkanComputeSkinning() {
@@ -1592,6 +1605,124 @@ static void TestStep32B2ActiveSkinGbufMdi() {
         "GCN CompSwizzle 0..7)\n");
 }
 
+static void TestStep32CSkinnedShadowCutout() {
+    // 1. Env toggle `BB_GPU_SKIN_SHADOW_CUTOUT` (defaults to true when unset/empty).
+    assert(ParseGpuSkinShadowCutoutString(nullptr));
+    assert(ParseGpuSkinShadowCutoutString(""));
+    assert(ParseGpuSkinShadowCutoutString("1"));
+    assert(ParseGpuSkinShadowCutoutString("on"));
+    assert(!ParseGpuSkinShadowCutoutString("0"));
+    assert(!ParseGpuSkinShadowCutoutString("off"));
+    assert(!ParseGpuSkinShadowCutoutString("OFF"));
+    assert(!ParseGpuSkinShadowCutoutString("false"));
+    assert(!ParseGpuSkinShadowCutoutString("FALSE"));
+
+    // 2. Sealed 48-byte `GpuSkinShadowCutoutDrawDesc` ABI (std430 1:1 with `skin_shadow_cutout_mdi.vert`).
+    static_assert(sizeof(GpuSkinShadowCutoutDrawDesc) == 48u);
+    static_assert(alignof(GpuSkinShadowCutoutDrawDesc) == 16u);
+    static_assert(offsetof(GpuSkinShadowCutoutDrawDesc, src_vb0_bda) == 0u);
+    static_assert(offsetof(GpuSkinShadowCutoutDrawDesc, src_vb1_bda) == 8u);
+    static_assert(offsetof(GpuSkinShadowCutoutDrawDesc, skinned_vtx_off) == 16u);
+    static_assert(offsetof(GpuSkinShadowCutoutDrawDesc, bindless_mat_id) == 20u);
+    static_assert(offsetof(GpuSkinShadowCutoutDrawDesc, vfmt_meta) == 24u);
+    static_assert(offsetof(GpuSkinShadowCutoutDrawDesc, vb_strides_packed) == 28u);
+    static_assert(offsetof(GpuSkinShadowCutoutDrawDesc, draw_flags) == 32u);
+    static_assert(offsetof(GpuSkinShadowCutoutDrawDesc, pad) == 36u);
+
+    // 3. `IsGpuSkinShadowCutoutMaterial`: admits `ColDifSpcBumpIbl` cutout variants (incl.
+    //    `_Bloody`, `_BlC`, `_Cm`, `_Df`, `_Cloth`) while rejecting Hair/Eye/TrIbl/Mul/Ghost/Opaque.
+    auto check_cut = [](const std::u16string& s, u32 mf, u32 aflag) {
+        return IsGpuSkinShadowCutoutMaterial(s.c_str(), s.size(), mf, aflag);
+    };
+    assert(check_cut(u"GXFlver_ColDifSpcBumpIbl.spx", 4u, 0u));
+    assert(check_cut(u"GXFlver_ColDifSpcBumpIbl_Bloody.spx", 4u, 0u));
+    assert(check_cut(u"GXFlver_ColDifSpcBumpIbl_BlC.spx", 4u, 0u));
+    assert(check_cut(u"GXFlver_ColDifSpcBumpIbl_Bloody_Cm.spx", 4u, 0u));
+    assert(check_cut(u"GXFlver_ColDifSpcBumpIbl_Bloody_Df_Cm.spx", 4u, 0u));
+    assert(check_cut(u"GXFlver_ColDifSpcBumpIbl_Bloody_Cm_Cloth.spx", 4u, 0u));
+    assert(check_cut(u"GXFlver_ColDifSpcBumpIbl_Bloody.spx", 1u, 1u));
+    assert(check_cut(u"GXFlver_ColDifSpcBumpIbl_Emi.spx", 0x80u, 1u));
+
+    // Opaque & non-cutout mat_flags MUST return false (handled by opaque path or legacy).
+    assert(!check_cut(u"GXFlver_ColDifSpcBumpIbl_Bloody.spx", 1u, 0u));
+    assert(!check_cut(u"GXFlver_ColDifSpcBumpIbl_Emi.spx", 0x80u, 0u));
+    assert(!check_cut(u"GXFlver_ColDifSpcBumpIbl_Bloody.spx", 2u, 0u));
+    assert(!check_cut(u"GXFlver_ColDifSpcBumpIbl_Bloody.spx", 8u, 0u));
+    assert(!IsGpuSkinShadowCutoutMaterial(nullptr, 0u, 4u, 0u));
+
+    // Excluded `.spx` shaders (vertex-alpha hair/eyes/translucent/special) stay on legacy.
+    const std::array<std::u16string, 12> excluded_spx{
+        u"GXFlver_ColDifSpcBumpIbl_Hair.spx",
+        u"GXFlver_ColDifSpcBumpIbl_Eye.spx",
+        u"GXFlver_ColDifSpcBumpIbl_TrIbl.spx",
+        u"GXFlver_ColDifSpcBumpIbl_Mul.spx",
+        u"GXFlver_ColDifSpcBumpIbl_Ghost.spx",
+        u"GXFlver_ColDifSpcBumpIbl_Water.spx",
+        u"GXFlver_ColDifSpcBumpIbl_Grass.spx",
+        u"GXFlver_ColDifSpcBumpIbl_Snow.spx",
+        u"GXFlver_ColDifSpcBumpIbl_Displacement.spx",
+        u"GXFlver_ColDifSpcBumpIbl_SOPos.spx",
+        u"FRPG_ColDifSpcBumpIbl.spx",
+        u"GXFlver_ColDifSpcBumpDOL.spx",
+    };
+    for (const auto& s : excluded_spx) {
+        assert(!check_cut(s, 4u, 0u));
+        assert(!check_cut(s, 1u, 1u));
+    }
+
+    // 4. `ComputeGpuSkinShadowViewPipelineReqs`: mixed opaque + cutout + torch overlay ONLY on opaque!
+    {
+        struct FakeMixedShadowDraw {
+            u8 is_cutout{0u};
+            u8 cull_none{0u};
+            u32 index_count{0u};
+        };
+        // Cutout local draw with `index_count == 3306` MUST NOT trigger opaque torch overlay!
+        const std::array<FakeMixedShadowDraw, 1> cut_3306{{{1u, 0u, 3306u}}};
+        const auto req_cut_only = ComputeGpuSkinShadowViewPipelineReqs(cut_3306, /*is_local=*/true);
+        assert(!req_cut_only.need_back && !req_cut_only.need_none);
+        assert(req_cut_only.need_cutout_back && !req_cut_only.need_cutout_none);
+        assert(req_cut_only.cutout_draws == 1u && req_cut_only.total_indices == 3306u);
+
+        // Mixed local view: opaque torch (3306 -> back + none) + cutout back + cutout none.
+        const std::array<FakeMixedShadowDraw, 3> mixed{{
+            {0u, 0u, 3306u},
+            {1u, 0u, 900u},
+            {1u, 1u, 450u},
+        }};
+        const auto req_mix = ComputeGpuSkinShadowViewPipelineReqs(mixed, /*is_local=*/true);
+        assert(req_mix.need_back && req_mix.need_none);
+        assert(req_mix.need_cutout_back && req_mix.need_cutout_none);
+        assert(req_mix.cutout_draws == 2u && req_mix.total_indices == 4656u);
+    }
+
+    // 5. `GpuSkinShadowDrawSortLess`: strictly orders all opaque (`is_cutout=0`) BEFORE all cutout
+    //    (`is_cutout=1`), then `cull_none`, `ib_handle_raw`, `ib_offset`, `is_u32`.
+    {
+        std::vector<GpuSkinShadowSortKey> keys{
+            {1u, 1u, 1u, 0x200ULL, 0x0u},
+            {0u, 1u, 0u, 0x100ULL, 0x0u},
+            {1u, 0u, 0u, 0x300ULL, 0x0u},
+            {0u, 0u, 1u, 0x100ULL, 0x40u},
+            {1u, 0u, 0u, 0x100ULL, 0x80u},
+            {0u, 0u, 0u, 0x100ULL, 0x40u},
+        };
+        std::sort(keys.begin(), keys.end(), GpuSkinShadowDrawSortLess);
+        assert(keys[0].is_cutout == 0u && keys[0].cull_none == 0u && keys[0].is_u32 == 0u);
+        assert(keys[1].is_cutout == 0u && keys[1].cull_none == 0u && keys[1].is_u32 == 1u);
+        assert(keys[2].is_cutout == 0u && keys[2].cull_none == 1u);
+        assert(keys[3].is_cutout == 1u && keys[3].cull_none == 0u &&
+               keys[3].ib_handle_raw == 0x100ULL);
+        assert(keys[4].is_cutout == 1u && keys[4].cull_none == 0u &&
+               keys[4].ib_handle_raw == 0x300ULL);
+        assert(keys[5].is_cutout == 1u && keys[5].cull_none == 1u);
+    }
+
+    std::printf(
+        "[test_gpu_skinning] 7. Step 3.2C Skinned Cutout Shadow MDI PASS "
+        "(env, 48B ABI, cutout SPX classifier, opaque+cutout pipe reqs, shadow sort order)\n");
+}
+
 int main() {
     TestEnvVramAndAbi();
     TestSlotAllocatorAndSeqRing();
@@ -1600,6 +1731,7 @@ int main() {
     TestVulkanComputeSkinning();
     TestStep32B1GbufContractsAndAudit();
     TestStep32B2ActiveSkinGbufMdi();
+    TestStep32CSkinnedShadowCutout();
     std::printf("[test_gpu_skinning] ALL TESTS PASSED!\n");
     return 0;
 }

@@ -45,7 +45,8 @@ GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
     const void* entity_id, const u8* model_res, const u8* skin_cache, const void* custom_hook,
     u64 cloth_hook_vtbl, u64 disp_lo, u64 disp_hi, u32 pass_id, u64 ge_image_base,
     u32 requested_lod = 0u, u32 shadow_mat_mask = 0u, u64 vis_lo = ~0ULL, u64 vis_hi = ~0ULL,
-    bool allow_mixed_skip = false) noexcept;
+    bool allow_mixed_skip = false, const u8* emit_params = nullptr,
+    const u8* draw_param_src = nullptr) noexcept;
 enum class GpuSkinAuditDrawSrc : u8;
 void AuditObservePlaybackDrawGlobal(GpuSkinAuditDrawSrc src, const u8* model_res,
                                     u64 entity_vtbl_rva, s32 pass_type, u32 count, u64 disp_lo,
@@ -6838,7 +6839,7 @@ void PS4_SYSV_ABI GameEngine_ModelDraw_FilterAndDispatch(u8* obj, u8* pass_ctx, 
                 Vulkan::CollectGpuSkinningModelGlobal(
                     obj, model_res, skin_cache, custom_hook, cloth_hook_vtbl, disp_lo, disp_hi,
                     pass_id, static_cast<std::uint64_t>(g_ge_image_base), requested_lod,
-                    shadow_mat_mask, vis_lo, vis_hi, allow_mixed_skip);
+                    shadow_mat_mask, vis_lo, vis_hi, allow_mixed_skip, emit_params, draw_param_src);
             if (shadow_mat_mask != 0u) {
                 if (skin_sh_res.skip_entire_shadow_emit) {
                     return;

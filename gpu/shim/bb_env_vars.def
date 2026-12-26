@@ -381,6 +381,7 @@ BB_ENV(BB_GPU_BINDLESS, TUNING, "=0 / 1 / 2: GPU-Driven Tier 2 Set 2 Bindless Te
 BB_ENV(BB_GPU_GBUF_MDI, TUNING, "=0 / 1 / 2: GPU-Driven Tier 2 Static G-Buffer compute culling and MDI (0=off, 1=active [default], 2=dry-run audit)")
 BB_ENV(BB_GPU_CLUSTERED_LIGHTS, TUNING, "=0 / 1 / 2: Stage 2 Forward+ 3D Clustered Light Culling + single-pass unshadowed deferred PBR lighting (0=off, 1=active [default], 2=dry-run audit)")
 BB_ENV(BB_GPU_SKINNING, TUNING, "=0 / 1 / 2: Stage 3 GPU Compute Skinning + ping-pong curr/prev vertex pool (0=off [default], 1=active, 2=dry-run audit)")
+BB_ENV(BB_GPU_SKIN_SHADOW_CUTOUT, TUNING, "=0 / 1: Stage 3 Step 3.2C Skinned Cutout Shadows MDI via Set 2 Bindless (1=on [default when BB_GPU_SKINNING=1], 0=disable cutout shadows only)")
 BB_ENV(BB_GPU_SKIN_GBUF, TUNING, "=0 / 1 / 2: Stage 3 Step 3.2B Skinned G-Buffer MDI & deterministic Character MV (0=off [default], 1=active, 2=dry-run audit)")
 BB_ENV(BB_GPU_GBUF_HIZ, TUNING, "=0 / 1: Two-Phase Forward-Z Max-Z Hi-Z GPU occlusion culling for Static G-Buffer MDI (1=on [default], 0=off)")
 BB_ENV(BB_GPU_GBUF_LOD, TUNING, "=0 / 1: GPU-driven LOD 0/1/2 selection and distance culling for Static G-Buffer & Shadow MDI (1=on [default], 0=off -> CPU LOD)")

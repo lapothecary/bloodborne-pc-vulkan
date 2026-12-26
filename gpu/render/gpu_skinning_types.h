@@ -88,6 +88,24 @@ enum class GpuSkinGbufMode : u8 {
     return ParseGpuSkinGbufModeString(std::getenv("BB_GPU_SKIN_GBUF"));
 }
 
+/// Optional isolation toggle `BB_GPU_SKIN_SHADOW_CUTOUT` (Step 3.2C): defaults to `true` when
+/// `BB_GPU_SKINNING=1`; set `0`/`off`/`false` to disable only Skinned Cutout Shadows MDI.
+[[nodiscard]] inline bool ParseGpuSkinShadowCutoutString(const char* raw) noexcept {
+    if (!raw || raw[0] == '\0') {
+        return true;
+    }
+    if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "off") == 0 ||
+        std::strcmp(raw, "OFF") == 0 || std::strcmp(raw, "false") == 0 ||
+        std::strcmp(raw, "FALSE") == 0) {
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool ParseGpuSkinShadowCutoutEnv() noexcept {
+    return ParseGpuSkinShadowCutoutString(std::getenv("BB_GPU_SKIN_SHADOW_CUTOUT"));
+}
+
 /// Deterministic fallback reasons tracked per skinned submesh in CPU-1 / CPU-3 audit telemetry.
 enum class GpuSkinningFallbackReason : u8 {
     None = 0,
@@ -350,14 +368,96 @@ struct GpuSkinningPoolProfile {
     return (mode == GpuSkinningMode::Active) && !force_legacy;
 }
 
+[[nodiscard]] inline bool GpuSkinU16ContainsAscii(const char16_t* s, std::size_t slen,
+                                                  const char* needle) noexcept {
+    if (!s || !needle) {
+        return false;
+    }
+    std::size_t nlen = 0u;
+    while (needle[nlen] != '\0') {
+        ++nlen;
+    }
+    if (nlen == 0u || nlen > slen) {
+        return false;
+    }
+    for (std::size_t i = 0u; i + nlen <= slen; ++i) {
+        bool ok = true;
+        for (std::size_t j = 0u; j < nlen; ++j) {
+            if (s[i + j] != static_cast<char16_t>(static_cast<u8>(needle[j]))) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Sealed `resolvedMat + 0x18` (`mat_flags`) opaque shadow predicate (`eboot.bin` `0xe57b8d..0xe57be9`):
 /// `0x01` is standard Opaque (`flverMat[0x8c] == 0`), and `0x80` (`'Emi'`, `flverMat[0xa7] != 0`)
 /// is also opaque in shadow passes (`shadow_mat_mask = 0x87 / 0x85`) whenever `flverMat[0x8c] == 0`.
-/// Alpha-cutout (`0x04` or `0x80` with `info8c != 0`) and special/water (`0x02`) stay on legacy.
+/// Alpha-cutout (`0x04` or `0x80` with `info8c != 0`) is handled by `IsGpuSkinShadowCutoutMaterial`.
 [[nodiscard]] constexpr bool IsGpuSkinShadowOpaqueMaterial(u32 mat_flags,
                                                            u32 flver_alpha_test_flag) noexcept {
     return (mat_flags == 1u || mat_flags == 0x80u) && (flver_alpha_test_flag == 0u);
 }
+
+/// Step 3.2C: Sealed Skinned Cutout Shadow material predicate (`ps_9ce84451` CSM & `ps_1f654729`
+/// Local PCSS/VSM). Admits standard character cutout materials (`mat_flags == 4` or `1/0x80` with
+/// `flverMat[0x8c] != 0`) whose `.spx` contains `"ColDifSpcBumpIbl"` (including `_Bloody`, `_BlC`,
+/// `_Cm`, `_Df`, `_Cloth`) while excluding vertex-alpha / special shaders (`Hair`, `Eye`, `TrIbl`,
+/// `Mul`, `Ghost`, `Water`, `Grass`, `Snow`, `Displacement`, `SOPos`, `FRPG_`).
+[[nodiscard]] inline bool IsGpuSkinShadowCutoutMaterial(const char16_t* spx, std::size_t slen,
+                                                        u32 mat_flags,
+                                                        u32 flver_alpha_test_flag) noexcept {
+    const bool is_cutout_flags =
+        (mat_flags == 4u) ||
+        ((mat_flags == 1u || mat_flags == 0x80u) && flver_alpha_test_flag != 0u);
+    if (!is_cutout_flags || !spx || slen == 0u) {
+        return false;
+    }
+    if (!GpuSkinU16ContainsAscii(spx, slen, "ColDifSpcBumpIbl")) {
+        return false;
+    }
+    const bool is_excluded =
+        GpuSkinU16ContainsAscii(spx, slen, "Hair") || GpuSkinU16ContainsAscii(spx, slen, "Eye") ||
+        GpuSkinU16ContainsAscii(spx, slen, "TrIbl") || GpuSkinU16ContainsAscii(spx, slen, "Mul") ||
+        GpuSkinU16ContainsAscii(spx, slen, "Ghost") ||
+        GpuSkinU16ContainsAscii(spx, slen, "Water") ||
+        GpuSkinU16ContainsAscii(spx, slen, "Grass") || GpuSkinU16ContainsAscii(spx, slen, "Snow") ||
+        GpuSkinU16ContainsAscii(spx, slen, "Displacement") ||
+        GpuSkinU16ContainsAscii(spx, slen, "SOPos") || GpuSkinU16ContainsAscii(spx, slen, "FRPG_");
+    return !is_excluded;
+}
+
+/// 48-byte GPU per-draw descriptor for Skinned Cutout Shadow MDI (`skin_shadow_cutout_mdi.vert`,
+/// `Set 0, binding 1`, std430). Pulls skinned `pos` from `curr_skinned_vb[skinned_vtx_off + v]`
+/// and `uv0` directly via BDA from `src_vb0_bda` / `src_vb1_bda` (`0 B` added to `GpuSkinnedVertex`).
+struct alignas(16) GpuSkinShadowCutoutDrawDesc {
+    u64 src_vb0_bda{0u};       ///< +0x00 (8 B): Folded source VB stream 0 BDA
+    u64 src_vb1_bda{0u};       ///< +0x08 (8 B): Folded source VB stream 1 BDA (0 if 1-stream)
+    u32 skinned_vtx_off{0u};   ///< +0x10 (4 B): Base vertex index in `curr_skinned_vb`
+    u32 bindless_mat_id{0u};   ///< +0x14 (4 B): Set 2 `GpuMaterialEntry` slot
+    u32 vfmt_meta{0u};         ///< +0x18 (4 B): `PackGpuSkinGbufVfmtMeta(...)`
+    u32 vb_strides_packed{0u}; ///< +0x1c (4 B): low16 = vb0_stride, high16 = vb1_stride
+    u32 draw_flags{0u};        ///< +0x20 (4 B): b0 = cull_none
+    u32 pad[3]{};              ///< +0x24..0x2f (12 B)
+};
+static_assert(sizeof(GpuSkinShadowCutoutDrawDesc) == 48u);
+static_assert(alignof(GpuSkinShadowCutoutDrawDesc) == 16u);
+static_assert(offsetof(GpuSkinShadowCutoutDrawDesc, src_vb0_bda) == 0u);
+static_assert(offsetof(GpuSkinShadowCutoutDrawDesc, src_vb1_bda) == 8u);
+static_assert(offsetof(GpuSkinShadowCutoutDrawDesc, skinned_vtx_off) == 16u);
+static_assert(offsetof(GpuSkinShadowCutoutDrawDesc, bindless_mat_id) == 20u);
+static_assert(offsetof(GpuSkinShadowCutoutDrawDesc, vfmt_meta) == 24u);
+static_assert(offsetof(GpuSkinShadowCutoutDrawDesc, vb_strides_packed) == 28u);
+static_assert(offsetof(GpuSkinShadowCutoutDrawDesc, draw_flags) == 32u);
+static_assert(offsetof(GpuSkinShadowCutoutDrawDesc, pad) == 36u);
+
+/// Maximum Skinned Cutout Shadow draws across all shadow views in one frame (768 KiB/ring slot).
+inline constexpr u32 kMaxGpuSkinShadowCutoutDrawsPerFrame = 16'384u;
 
 /// Handle-only guest index-buffer resolution result (`vkCmdBindIndexBuffer` does NOT need BDA).
 struct GpuSkinResolvedIbHandle {
@@ -385,16 +485,21 @@ struct GpuSkinResolvedIbHandle {
 
 /// Per-frame shadow-branch rejection diagnostics (`[VkGpuSkinning][sh_rej]`).
 struct GpuSkinShadowRejStats {
-    u64 unarmed{0u};    ///< Skinned model in shadow pass while pass_id had no armed shadow view
-    u64 notask{0u};     ///< Armed shadow view, but model had 0 admitted skinning tasks
-    u64 layer24{0u};    ///< Model had `model_res[0x250] != 0`
-    u64 matflg{0u};     ///< Shadow submesh had non-opaque `mat_flags` (e.g. 0x04 cutout / 0x02)
-    u64 alpha{0u};      ///< Opaque `mat_flags` (0x01/0x80) with `flverMat[0x8c] != 0` or bad ptr
-    u64 sub_noskin{0u}; ///< Opaque shadow submesh had no admitted skinning task (cloth/ChrMake/rigid)
-    u64 lod_miss{0u};   ///< No FaceSet IB matched `effective_lod`
-    u64 ib_unsup{0u};   ///< Unsupported IB topology/format/cull/wrapper/range
-    u64 not_mixed{0u};  ///< Partially covered model with `allow_mixed_skip == false`
-    u64 rigid_mdl{0u};  ///< Non-skinned (rigid `<Obj>` / `<Map>`) model in armed shadow view
+    u64 unarmed{0u};        ///< Skinned model in shadow pass while pass_id had no armed shadow view
+    u64 notask{0u};         ///< Armed shadow view, but model had 0 admitted skinning tasks
+    u64 layer24{0u};        ///< Model had `model_res[0x250] != 0`
+    u64 matflg{0u};         ///< Shadow submesh had unsupported `mat_flags` (e.g. 0x02 or cutout off)
+    u64 alpha{0u};          ///< Opaque `mat_flags` (0x01/0x80) with bad flverMat or cutout disabled
+    u64 sub_noskin{0u};     ///< Shadow submesh had no admitted skinning task (cloth/ChrMake/rigid)
+    u64 lod_miss{0u};       ///< No FaceSet IB matched `effective_lod`
+    u64 ib_unsup{0u};       ///< Unsupported IB topology/format/cull/wrapper/range
+    u64 not_mixed{0u};      ///< Partially covered model with `allow_mixed_skip == false`
+    u64 rigid_mdl{0u};      ///< Non-skinned (rigid `<Obj>` / `<Map>`) model in armed shadow view
+    u64 cut_spx{0u};        ///< Cutout shadow submesh had excluded `.spx` (Hair/Eye/TrIbl/etc.)
+    u64 cut_uv{0u};         ///< Cutout shadow submesh lacked supported FLVER2 UV0 (`DXGI 14/38`)
+    u64 cut_ovr{0u};        ///< Cutout shadow submesh had non-identity VS UV or tex/param/mod override
+    u64 cut_pend{0u};       ///< Cutout shadow material still warming up in Bindless (frame 1)
+    u64 cut_nobindless{0u}; ///< Cutout shadow skipped because Bindless Set 2 was unavailable
 };
 
 /// Pure audit helper counting unexecuted shadow views that had >= 1 resolved draw.
@@ -424,10 +529,13 @@ template <typename ViewRange>
     return is_local && cull_none == 0u && (index_count == 3306u || index_count == 708u);
 }
 
-/// Pipeline cull-mode requirements for a resolved Skinned Shadow MDI view.
+/// Pipeline cull-mode requirements for a resolved Skinned Shadow MDI view (opaque + cutout).
 struct GpuSkinShadowViewPipelineReqs {
     bool need_back{false};
     bool need_none{false};
+    bool need_cutout_back{false};
+    bool need_cutout_none{false};
+    u32 cutout_draws{0u};
     u64 total_indices{0u};
 };
 
@@ -436,7 +544,21 @@ template <typename DrawRange>
     const DrawRange& draws, bool is_local) noexcept {
     GpuSkinShadowViewPipelineReqs req{};
     for (const auto& d : draws) {
-        if (d.cull_none != 0u) {
+        const bool is_cutout = [&]() noexcept {
+            if constexpr (requires { d.is_cutout; }) {
+                return d.is_cutout != 0u;
+            } else {
+                return false;
+            }
+        }();
+        if (is_cutout) {
+            if (d.cull_none != 0u) {
+                req.need_cutout_none = true;
+            } else {
+                req.need_cutout_back = true;
+            }
+            ++req.cutout_draws;
+        } else if (d.cull_none != 0u) {
             req.need_none = true;
         } else {
             req.need_back = true;
@@ -447,6 +569,26 @@ template <typename DrawRange>
         req.total_indices += d.index_count;
     }
     return req;
+}
+
+/// Pure sort-key comparator for Skinned Shadow MDI draws inside one view:
+/// orders strictly by `(is_cutout, cull_none, ib_handle_raw, ib_offset, is_u32)` so all opaque
+/// draws execute first (0 descriptor sets), followed by all cutout draws in the same RenderPass.
+struct GpuSkinShadowSortKey {
+    u8 is_cutout{0u};
+    u8 cull_none{0u};
+    u8 is_u32{0u};
+    u64 ib_handle_raw{0u};
+    u64 ib_offset{0u};
+};
+
+[[nodiscard]] constexpr bool GpuSkinShadowDrawSortLess(const GpuSkinShadowSortKey& a,
+                                                       const GpuSkinShadowSortKey& b) noexcept {
+    if (a.is_cutout != b.is_cutout) return a.is_cutout < b.is_cutout;
+    if (a.cull_none != b.cull_none) return a.cull_none < b.cull_none;
+    if (a.ib_handle_raw != b.ib_handle_raw) return a.ib_handle_raw < b.ib_handle_raw;
+    if (a.ib_offset != b.ib_offset) return a.ib_offset < b.ib_offset;
+    return a.is_u32 < b.is_u32;
 }
 
 /// Exact FLVER2 LOD resolution matching `GameEngine_InstancedDraw_RecordPass` (`0x2254a10:2294`)
@@ -503,7 +645,7 @@ struct GpuSkinShadowViewDesc {
 };
 static_assert(sizeof(GpuSkinShadowViewDesc) == 104u);
 
-/// CPU-1 captured opaque skinned shadow draw referencing a task inside `snap.tasks`.
+/// CPU-1 captured opaque or cutout skinned shadow draw referencing a task inside `snap.tasks`.
 struct GpuSkinShadowCpuDraw {
     u32 view_idx{0u};
     u32 task_idx{0u};
@@ -511,9 +653,13 @@ struct GpuSkinShadowCpuDraw {
     u32 ib_bytes{0u};
     u32 first_index{0u};
     u32 index_count{0u};
+    u64 mat_key_hash{0u};
+    u32 vfmt_meta{0u};
+    u32 strides_packed{0u};
     u8 is_u32{0u};
     u8 cull_none{0u};
-    u16 pad{0u};
+    u8 is_cutout{0u};
+    u8 pad{0u};
 };
 
 // ============================================================================
@@ -641,33 +787,6 @@ enum class GpuSkinGbufBucket : u8 {
 /// Step 3.2B-2 uses `VK_DYNAMIC_STATE_STENCIL_REFERENCE` to emit all values with 0 extra pipelines.
 [[nodiscard]] constexpr bool IsValidBloodborneGbufStencilRef(u8 ref) noexcept {
     return (ref & 0xF8u) == 0x08u;
-}
-
-[[nodiscard]] inline bool GpuSkinU16ContainsAscii(const char16_t* s, std::size_t slen,
-                                                  const char* needle) noexcept {
-    if (!s || !needle) {
-        return false;
-    }
-    std::size_t nlen = 0u;
-    while (needle[nlen] != '\0') {
-        ++nlen;
-    }
-    if (nlen == 0u || nlen > slen) {
-        return false;
-    }
-    for (std::size_t i = 0u; i + nlen <= slen; ++i) {
-        bool ok = true;
-        for (std::size_t j = 0u; j < nlen; ++j) {
-            if (s[i + j] != static_cast<char16_t>(static_cast<u8>(needle[j]))) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) {
-            return true;
-        }
-    }
-    return false;
 }
 
 /// Pure classifier for Skinned G-Buffer `.spx` shaders (sealed from `allmaterialbnd.mtdbnd.dcx`):
