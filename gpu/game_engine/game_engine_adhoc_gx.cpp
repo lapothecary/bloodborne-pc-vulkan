@@ -29,6 +29,9 @@ void NoteLegacyGbufTexBind(bool used_ovr) noexcept;
 void RecordLegacyGbufPlainProbe(u64 diff0_va, u64 norm0_va, u32 flags) noexcept;
 void RecordLegacyGbufOvrProbe(u64 ovr_diff0_va, u64 ovr_norm0_va, u64 slot_diff0_va,
                               u64 slot_norm0_va, u32 flags) noexcept;
+bool GpuSkinningEnabledGlobal() noexcept;
+void CollectGpuSkinningModelGlobal(const u8* model_ins, const u8* model_res,
+                                   const u8* skin_cache, u32 pass_id) noexcept;
 } // namespace Vulkan
 
 namespace BbGameEngine {
@@ -5454,6 +5457,9 @@ void PS4_SYSV_ABI GameEngine_MapModelObj_EmitToPass(u8* self, u8* pass_ctx,
         ResolveFn<Emit224df10Fn>(0x224df10ULL)(self, pass_ctx, flags2, draw_item_ctx + 0xa0,
                                                draw_item_ctx, sphere_and_mat, radius, emit_params,
                                                r8_50, r9_a0);
+    }
+    if (Vulkan::GpuSkinningEnabledGlobal()) [[unlikely]] {
+        Vulkan::CollectGpuSkinningModelGlobal(self, r8_50, r9_a0, pass_id);
     }
     if (sample) [[unlikely]] {
         const std::uint64_t t1 = __rdtsc();

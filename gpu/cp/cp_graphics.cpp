@@ -1649,6 +1649,16 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
                     }
                     break;
                 }
+                case DirectVk::Op::GpuSkinningDispatch: {
+                    constexpr u32 kExpectedWords =
+                        2u + static_cast<u32>(sizeof(DirectVk::GpuSkinningDispatchArgs) / 4u);
+                    if (rasterizer && body_words == kExpectedWords) {
+                        rasterizer->RunInOrder(&Tasks::DirectVkGpuSkinningDispatchTask, body + 2u,
+                                               sizeof(DirectVk::GpuSkinningDispatchArgs),
+                                               BbToggle::PipelinedMemoryWrites, true);
+                    }
+                    break;
+                }
                 case DirectVk::Op::DrawIndexAddr: {
                     if (rasterizer && body_words == 6u) {
                         const auto* prepared =

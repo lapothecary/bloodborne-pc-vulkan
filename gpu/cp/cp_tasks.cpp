@@ -669,6 +669,12 @@ void DirectVkClusteredLightBindTask(Vulkan::Rasterizer& rasterizer, const u8* da
     rasterizer.DirectClusteredLightBind(args);
 }
 
+void DirectVkGpuSkinningDispatchTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
+    DirectVk::GpuSkinningDispatchArgs args{};
+    std::memcpy(&args, data, sizeof(args));
+    rasterizer.DirectGpuSkinningDispatch(args);
+}
+
 } // namespace Tasks
 
 } // namespace BbCp

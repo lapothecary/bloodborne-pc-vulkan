@@ -26,6 +26,7 @@
 #include "render/vk_shadow_mdi.h"
 #include "render/vk_bindless_registry.h"
 #include "render/vk_gbuf_mdi.h"
+#include "render/vk_gpu_skinning.h"
 #include "render/vk_clustered_lights.h"
 #include "render/vk_static_mesh_registry.h"
 #include "shader/bb_shader_ids.h"
@@ -1329,6 +1330,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                                                     *static_mesh_registry, *bindless_registry);
     clustered_light_pass = std::make_unique<VkClusteredLightPass>(instance, scheduler);
     clustered_light_pass_enabled_ = clustered_light_pass && clustered_light_pass->IsEnabled();
+    gpu_skinning_pass = std::make_unique<VkGpuSkinningPass>(instance, scheduler);
+    gpu_skinning_pass_enabled_ = gpu_skinning_pass && gpu_skinning_pass->IsEnabled();
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         // work_semaphore.NextTick() has already advanced CurrentTick() to (submitted + 1).
         // Pin BufferCache's active recording tick to `submitted` while pre-submit buffer copies
@@ -1354,6 +1357,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 
 Rasterizer::~Rasterizer() {
     texture_cache.SetImageDeletedCallback({});
+    gpu_skinning_pass_enabled_ = false;
+    gpu_skinning_pass.reset();
     clustered_light_pass_enabled_ = false;
     clustered_light_pass.reset();
     gbuf_mdi_pass.reset();
@@ -8168,6 +8173,9 @@ void Rasterizer::NoteFrameStart() {
     pending_gbuf_mdi_active_ = false;
     if (clustered_light_pass) {
         clustered_light_pass->OnFrameStart();
+    }
+    if (gpu_skinning_pass) {
+        gpu_skinning_pass->OnFrameStart();
     }
     clustered_ssao_captured_this_frame_ = false;
     clustered_ssao_prepared_this_frame_ = false;

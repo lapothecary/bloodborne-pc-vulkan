@@ -62,6 +62,7 @@ GPU_TESTS=(
     bindless-registry-test
     gbuf-mdi-test
     clustered-lights-test
+    gpu-skinning-test
 )
 
 echo "[ci-tests] Building ${#GPU_TESTS[@]} GPU unit tests..."

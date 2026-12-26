@@ -1649,6 +1649,9 @@ __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(void* pRende
 // Stage 2 (v1.3.8): Render-Thread callback at main scene (passId=0x3e, subPass=0x0e, phase=0x01)
 // emitting `DirectVk::Op::ClusteredLightBind(snapSeq)` right before the frame's `LightAcc` draws.
 __attribute__((visibility("hidden"))) void bb_gx_emit_clustered_light_bind(void* pRenderCtx, uint64_t snapSeq, uint64_t unused) noexcept;
+// Stage 3 (v1.3.8): Serial pre-frame Render-Thread callback at (viewIdx=0, passId=0, subPass=0,
+// phase=1) emitting `DirectVk::Op::GpuSkinningDispatch(snapSeq)` BEFORE Shadows, G-Buffer & MV.
+__attribute__((visibility("hidden"))) void bb_gx_emit_gpu_skinning_dispatch(void* pRenderCtx, uint64_t snapSeq, uint64_t unused) noexcept;
 // Resolves per-frame compacted `LightEnvTable` indices (`0..223`, `0xFF` = static fallback when
 // `uniqueCnt == 0`) + 2-bit source tags (`0=dir, 1=ex, 2=k0, 3=miss`) for all live static G-Buffer
 // MDI entities. `outStats7` = `{active, resolved, sample_id, fb_exact, fb_k0, miss, unique_cnt}`.

@@ -14,6 +14,7 @@
 #include "render/vk_bilateral_blur.h"
 #include "render/vk_bindless_registry.h"
 #include "render/vk_gbuf_mdi.h"
+#include "render/vk_gpu_skinning.h"
 #include "render/vk_clustered_lights.h"
 #include "render/vk_native_postfx.h"
 #include "render/vk_shadow_mdi.h"
@@ -3443,6 +3444,12 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
 void Rasterizer::DirectClusteredLightBind(const BbCp::DirectVk::ClusteredLightBindArgs& args) {
     if (clustered_light_pass_enabled_ && clustered_light_pass) {
         clustered_light_pass->BindPendingSnapSeq(args.snap_seq);
+    }
+}
+
+void Rasterizer::DirectGpuSkinningDispatch(const BbCp::DirectVk::GpuSkinningDispatchArgs& args) {
+    if (gpu_skinning_pass_enabled_ && gpu_skinning_pass) {
+        (void)gpu_skinning_pass->ExecuteCompute(args.snap_seq, direct_buffers, buffer_cache);
     }
 }
 

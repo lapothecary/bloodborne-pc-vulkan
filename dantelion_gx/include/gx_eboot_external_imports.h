@@ -24042,6 +24042,7 @@ __attribute__((weak, visibility("hidden"))) int bb_direct_vk_static_mesh_enqueue
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_static_mesh_seal_cull_batch(uint32_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_static_mesh_seal_cull_batch_kind(uint32_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) uint64_t bb_direct_vk_consume_last_clustered_light_seq() noexcept { return 0ULL; }
+__attribute__((weak, visibility("hidden"))) uint64_t bb_direct_vk_seal_gpu_skinning_frame() noexcept { return 0ULL; }
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_gbuf_mdi_submit_frame(const void*) noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_shadow_mdi_skip_enabled() noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_gbuf_mdi_skip_enabled() noexcept { return 0; }

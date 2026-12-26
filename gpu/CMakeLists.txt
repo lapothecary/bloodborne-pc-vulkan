@@ -210,6 +210,7 @@ add_own_shader(render/shaders/gbuf_cull.comp gbuf_cull_comp)
 add_own_shader(render/shaders/cluster_light_cull.comp cluster_light_cull_comp)
 add_own_shader(render/shaders/clustered_lights_shade.vert clustered_lights_shade_vert)
 add_own_shader(render/shaders/clustered_lights_shade.frag clustered_lights_shade_frag)
+add_own_shader(render/shaders/gpu_skinning.comp gpu_skinning_comp)
 add_own_shader(render/shaders/gbuf_hiz_build.comp gbuf_hiz_build_comp)
 add_own_shader(render/shaders/gbuf_mdi.vert gbuf_mdi_vert)
 add_own_shader(render/shaders/gbuf_mdi_1l.frag gbuf_mdi_1l_frag)
@@ -806,3 +807,10 @@ target_include_directories(clustered-lights-test PRIVATE . shim ${SHADER_INCLUDE
 target_compile_options(clustered-lights-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
 target_link_libraries(clustered-lights-test PRIVATE bbgpu)
 add_dependencies(clustered-lights-test host_shaders)
+
+add_executable(gpu-skinning-test EXCLUDE_FROM_ALL ../tests/test_gpu_skinning.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(gpu-skinning-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_compile_options(gpu-skinning-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
+target_link_libraries(gpu-skinning-test PRIVATE bbgpu)
+add_dependencies(gpu-skinning-test host_shaders)

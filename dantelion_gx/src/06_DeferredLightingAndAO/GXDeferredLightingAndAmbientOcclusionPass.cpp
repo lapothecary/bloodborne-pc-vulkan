@@ -968,6 +968,49 @@ __attribute__((noinline)) void sub_229e990(void* pSelf, void* pRenderDev, void* 
                 *reinterpret_cast<uint32_t*>(passCtx + 0x118) = 0u;
                 *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0u;
             }
+
+            // Stage 3 (v1.3.8): Seal per-frame GPU Compute Skinning snapshot on CPU 1 and enqueue
+            // a serial pre-frame callback at `(viewIdx=0, passId=0, subPass=0, phase=1)` so CPU 3
+            // runs `gpu_skinning.comp` strictly ONCE BEFORE Shadows, G-Buffer, and Velocity.
+            const uint64_t skinSnapSeq = gx_direct_vk::SealGpuSkinningFrame();
+            void* pSkinCmdQueue =
+                (skinSnapSeq != 0ULL) ? *reinterpret_cast<void**>(passCtx + 0x450) : nullptr;
+            if (pSkinCmdQueue != nullptr) {
+                passCtx[0x400] = 1u;
+                passCtx[0x401] = 1u;
+                passCtx[0x402] = 0u;
+                passCtx[0x403] = 0u;
+                auto* pSkinPkt = static_cast<uint8_t*>(sub_2289bb0(pSkinCmdQueue, 4u, 0x18u, 4u));
+                const uint8_t skinFlag = passCtx[0x401];
+                if (pSkinPkt != nullptr) {
+                    if (skinFlag != 0u) {
+                        CmdPacketHeader hdr{};
+                        // viewIdx=0, passId=0, subPass=0, phase=1 -> packedWord = 0x00000001
+                        hdr.packedWord = packCmdQueueHeader(0ULL, (1ULL << 32u));
+                        hdr.bFlag0 = 0u;
+                        hdr.bFlag1 = 0u;
+                        hdr.pPayload = pSkinPkt;
+                        sub_2289ca0(pSkinCmdQueue, &hdr);
+                        passCtx[0x401] = 0u;
+                    }
+                    uint8_t* pSkinSlot = pSkinPkt + pSkinPkt[1] + 4u;
+                    *reinterpret_cast<uint64_t*>(pSkinSlot + 0x00) =
+                        reinterpret_cast<uintptr_t>(&bb_gx_emit_gpu_skinning_dispatch);
+                    *reinterpret_cast<uint64_t*>(pSkinSlot + 0x08) = skinSnapSeq;
+                    *reinterpret_cast<uint64_t*>(pSkinSlot + 0x10) = 0ULL;
+                    passCtx[0x400] = 0u;
+                    passCtx[0x403] = 0u;
+                    passCtx[0x402] = 0u;
+                    sub_2289bb0(pSkinCmdQueue, 0xffu, 0u, 4u);
+                } else {
+                    passCtx[0x400] = 0u;
+                    passCtx[0x403] = 0u;
+                    passCtx[0x402] = 0u;
+                    if (skinFlag == 0u) {
+                        sub_2289bb0(pSkinCmdQueue, 0xffu, 0u, 4u);
+                    }
+                }
+            }
         }
 
         alignas(16) uint8_t evalBuf[0x240];

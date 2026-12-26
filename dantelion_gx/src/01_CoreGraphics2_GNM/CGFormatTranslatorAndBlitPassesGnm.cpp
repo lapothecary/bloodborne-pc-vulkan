@@ -234,6 +234,28 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_clustered_light
     (void)gx_direct_vk::EmitClusteredLightBind(gnmx_ctx_wrapper + 0x10, snapSeq);
 }
 
+extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gpu_skinning_dispatch(
+    void* pRenderCtx, uint64_t snapSeq, uint64_t /*unused*/) noexcept {
+    if (!pRenderCtx || snapSeq == 0ULL) {
+        return;
+    }
+    uint8_t* renderBytes = static_cast<uint8_t*>(pRenderCtx);
+    uint8_t* gnmx_ctx_wrapper = *reinterpret_cast<uint8_t**>(renderBytes + 0x438);
+    if (!gnmx_ctx_wrapper) {
+        uint8_t* pDevCtx = *reinterpret_cast<uint8_t**>(renderBytes + 0x430);
+        if (!pDevCtx) {
+            pDevCtx = *reinterpret_cast<uint8_t**>(renderBytes + 0x730);
+        }
+        if (pDevCtx) {
+            gnmx_ctx_wrapper = *reinterpret_cast<uint8_t**>(pDevCtx + 0x08);
+        }
+    }
+    if (!gnmx_ctx_wrapper) {
+        return;
+    }
+    (void)gx_direct_vk::EmitGpuSkinningDispatch(gnmx_ctx_wrapper + 0x10, snapSeq);
+}
+
 extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     void* pRenderCtx, uint64_t visMask64, uint64_t packedFrameFlags) noexcept {
     const uint32_t gbufMode = gx_direct_vk::GpuGbufMdiMode();

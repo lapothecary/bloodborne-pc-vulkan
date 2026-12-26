@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage 3 (v1.3.8): GPU Compute Skinning + Dynamic/Skinned MDI — Phase A (`VkGpuSkinningPass`).
+//
+// Phase A (Step 3.1):
+//   - Collects all visible skinned character/enemy/boss/weapon FLVER2 submeshes on CPU 1 inside
+//     `GameEngine_MapModelObj_EmitToPass` (`0x1d6f9d0`), deduplicated per-frame by deterministic
+//     `(GXModelIns*, GXModelMeshResource*, meshIdx)` identity with bone-palette deduplication per
+//     `(GXModelIns*, GXModelMeshResource*)`.
+//   - Enforces ironclad compatibility guards for `ClothXPBD` (`GXModelIns+0x490` -> `+0x40` /
+//     `resolvedMat[0x2c]`) and `ChrMake / FaceGen` morphs (`GXModelIns+0x498`, mutable VB
+//     `vbGpuObj[0x40] != 0`, or active Character Creator preview).
+//   - Seals the per-frame snapshot into a 16-slot `seq`-indexed ring (`GpuSkinningSeqRing<16>`)
+//     and emits `DirectVk::Op::GpuSkinningDispatch = 43u` at `(viewIdx=0, passId=0, subPass=0,
+//     phase=1)` so CPU 3 executes `gpu_skinning.comp` strictly ONCE per frame BEFORE Shadows,
+//     G-Buffer, and Velocity (`drop=0`, `lag=0`).
+//   - Manages a persistent DeviceLocal ping-pong vertex pool (`curr/prev`, 32 B `GpuSkinnedVertex`
+//     with `pos` at offset 0 for G-Buffer, Shadows, Character MV, and `v1.3.9` Dynamic RT BLAS)
+//     via `GpuSkinSlotAllocator` with clean frame-age retirement (zero VRAM leaks on warp/despawn).
+//   - Strictly `Set 0` push descriptors ONLY — never touches `Set 1` (Character MV) or `Set 2` (Bindless).
+//   - Default in Step 3.1: `BB_GPU_SKINNING=0` (0 B VRAM, 0.000 ms CPU/GPU, 0 legacy changes).
+#pragma once
+
+#include <array>
+#include <memory>
+#include <vector>
+
+#include "buffers/buffer.h"
+#include "common/types.h"
+#include "render/gpu_skinning_types.h"
+#include "vulkan/vk_common.h"
+
+namespace VideoCore {
+class BufferCache;
+namespace DirectBuffers {
+class Manager;
+} // namespace DirectBuffers
+} // namespace VideoCore
+
+namespace Vulkan {
+
+class Instance;
+class Scheduler;
+
+/// CPU-1 captured skinned submesh entry awaiting CPU-3 BDA resolution & slot assignment.
+struct GpuSkinningCpuTask {
+    GpuSkinEntityKey key{};
+    u64 src_vb0_va{0u};
+    u64 src_vb1_va{0u};
+    u32 src_vb0_bytes{0u};
+    u32 src_vb1_bytes{0u};
+    u32 bone_base_idx{0u};
+    u32 bone_count{0u};
+    u32 strides_packed{0u};
+    u32 attr_pack0{0u};
+    u32 attr_pack1{0u};
+    u32 entity_hash_lo{0u};
+};
+
+/// Complete CPU-1 per-frame skinned submesh snapshot passed via `GpuSkinningSeqRing<16>`.
+struct GpuSkinningCpuSnapshot {
+    u64 seq{0u};
+    u32 total_skinned_submeshes{0u};
+    u32 covered_submeshes{0u};
+    u32 fb_xpbd_cloth{0u};
+    u32 fb_chrmake_morph{0u};
+    u32 fb_unsupported_vfmt{0u};
+    u32 fb_no_bone_palette{0u};
+    u32 fb_over_budget{0u};
+    u32 single_stream_tasks{0u};
+    u32 dual_stream_tasks{0u};
+    u32 u16_bone_idx_tasks{0u};
+    u32 unique_models{0u};
+    u32 shadow_buf_bone_hits{0u};
+    u32 mat_array_bone_fallbacks{0u};
+
+    std::vector<GpuSkinningCpuTask> tasks;
+    std::vector<GpuSkinBone3x4> bones;
+};
+
+/// Fast atomic queries for CPU-1 guest hooks (~1 ns when Off).
+[[nodiscard]] bool GpuSkinningEnabledGlobal() noexcept;
+[[nodiscard]] GpuSkinningMode GetGpuSkinningMode() noexcept;
+
+/// CPU-1 thread-safe collector invoked from `GameEngine_MapModelObj_EmitToPass` (`0x1d6f9d0`).
+/// Fast-rejects non-skinned models lock-free; collects & deduplicates skinned submeshes per frame.
+void CollectGpuSkinningModelGlobal(const u8* model_ins, const u8* model_res,
+                                   const u8* skin_cache, u32 pass_id) noexcept;
+
+/// Seals the CPU-1 frame snapshot into `GpuSkinningSeqRing<16>` and returns its monotonic `snap_seq`
+/// (`>= 1`, or `0` when `BB_GPU_SKINNING == 0`).
+[[nodiscard]] u64 SealGpuSkinningFrameGlobal() noexcept;
+
+/// CPU-3 Vulkan executor for Stage 3 GPU Compute Skinning (Phase A: compute + ping-pong pool + audit).
+class VkGpuSkinningPass {
+public:
+    VkGpuSkinningPass(const Instance& instance, Scheduler& scheduler);
+    ~VkGpuSkinningPass();
+
+    VkGpuSkinningPass(const VkGpuSkinningPass&) = delete;
+    VkGpuSkinningPass& operator=(const VkGpuSkinningPass&) = delete;
+
+    [[nodiscard]] bool IsEnabled() const noexcept { return mode_ != GpuSkinningMode::Off; }
+    [[nodiscard]] GpuSkinningMode Mode() const noexcept { return mode_; }
+    [[nodiscard]] const GpuSkinningPoolProfile& PoolProfile() const noexcept { return pool_; }
+
+    /// Called once at the start of every rendered frame on CPU 3.
+    void OnFrameStart() noexcept;
+
+    /// Executes `gpu_skinning.comp` once for the exact CPU-1 `snap_seq` delivered in-band by
+    /// `DirectVk::Op::GpuSkinningDispatch = 43u` BEFORE Shadows, G-Buffer, and Velocity.
+    bool ExecuteCompute(u64 snap_seq, VideoCore::DirectBuffers::Manager& direct_buffers,
+                        VideoCore::BufferCache& buffer_cache);
+
+    /// Read-only accessors for Phase B consumers (G-Buffer / Shadows / MV / RT BLAS).
+    [[nodiscard]] vk::Buffer CurrSkinnedVb() const noexcept {
+        return vb_pool_[curr_bank_] ? vb_pool_[curr_bank_]->Handle() : VK_NULL_HANDLE;
+    }
+    [[nodiscard]] vk::Buffer PrevSkinnedVb() const noexcept {
+        return vb_pool_[curr_bank_ ^ 1u] ? vb_pool_[curr_bank_ ^ 1u]->Handle() : VK_NULL_HANDLE;
+    }
+    [[nodiscard]] vk::DeviceAddress CurrSkinnedVbBda() const noexcept {
+        return vb_pool_[curr_bank_] ? vb_pool_[curr_bank_]->buffer.bda_addr : 0u;
+    }
+    [[nodiscard]] vk::DeviceAddress PrevSkinnedVbBda() const noexcept {
+        return vb_pool_[curr_bank_ ^ 1u] ? vb_pool_[curr_bank_ ^ 1u]->buffer.bda_addr : 0u;
+    }
+
+private:
+    struct FrameRingSlot {
+        std::unique_ptr<VideoCore::Buffer> tasks_buf;     ///< Stream: `GpuSkinDispatchTask[max_tasks]`
+        std::unique_ptr<VideoCore::Buffer> bones_buf;     ///< Stream: `GpuSkinBone3x4[max_bones]`
+        std::unique_ptr<VideoCore::Buffer> stats_dev_buf; ///< DeviceLocal: `GpuSkinStatsGpu` (32 B)
+        std::unique_ptr<VideoCore::Buffer> stats_rb_buf;  ///< HostCached: throttled stats readback
+        u64 last_used_tick{0u};
+        bool pending_readback{false};
+    };
+
+    struct PendingAuditVerify {
+        bool active{false};
+        bool has_vb1{false};
+        u64 gpu_tick{0u};
+        u32 sample_vtx_count{0u};
+        u64 src0_bytes{0u};
+        u64 src1_bytes{0u};
+        GpuSkinDispatchTask task{};
+        std::vector<GpuSkinBone3x4> bones;
+    };
+
+    struct Telemetry {
+        u64 frames_dispatched{0u};
+        u64 empty_frames{0u};
+        u64 seq_ok{0u};
+        u64 seq_miss{0u};
+        u64 ring_waits{0u};
+        u64 total_submeshes{0u};
+        u64 covered_submeshes{0u};
+        u64 prev_valid_submeshes{0u};
+        u64 fb_xpbd_cloth{0u};
+        u64 fb_chrmake_morph{0u};
+        u64 fb_unsupported_vfmt{0u};
+        u64 fb_no_bone_palette{0u};
+        u64 fb_over_budget{0u};
+        u64 fb_unresolved_vb{0u};
+        u64 total_verts_skinned{0u};
+        u64 total_bones_uploaded{0u};
+        u64 single_stream_tasks{0u};
+        u64 dual_stream_tasks{0u};
+        u64 u16_bone_idx_tasks{0u};
+        u64 shadow_buf_hits{0u};
+        u64 mat_array_fallbacks{0u};
+        u32 last_gpu_tasks{0u};
+        u32 last_gpu_verts{0u};
+        u32 last_gpu_oob_clamps{0u};
+        u32 last_gpu_zero_weights{0u};
+        u32 peak_frame_verts{0u};
+        u32 peak_frame_tasks{0u};
+        u32 peak_frame_bones{0u};
+        u64 last_log_ns{0u};
+    };
+
+    bool EnsureGpuResources();
+    void DrainCompletedReadbacks(bool force_wait);
+    void MaybeLogPeriodicStats(u64 now_ns);
+
+    const Instance& instance;
+    Scheduler& scheduler;
+    GpuSkinningMode mode_{GpuSkinningMode::Off};
+    GpuSkinningPoolProfile pool_{};
+
+    bool gpu_ready_{false};
+    bool gpu_init_failed_{false};
+    bool audit_banner_logged_{false};
+    bool audit_verify_completed_{false};
+
+    vk::UniqueDescriptorSetLayout dsl_;
+    vk::UniquePipelineLayout pipe_layout_;
+    vk::UniquePipeline compute_pipeline_;
+
+    // Persistent DeviceLocal ping-pong skinned vertex pool (`curr` = `curr_bank_`, `prev` = `curr_bank_^1`).
+    std::array<std::unique_ptr<VideoCore::Buffer>, 2> vb_pool_{};
+    std::array<FrameRingSlot, kGpuSkinningFramesInFlight> ring_{};
+    std::unique_ptr<VideoCore::Buffer> audit_verify_rb_buf_;
+    std::unique_ptr<VideoCore::Buffer> audit_src0_rb_buf_;
+    std::unique_ptr<VideoCore::Buffer> audit_src1_rb_buf_;
+
+    GpuSkinSlotAllocator slot_allocator_;
+    u64 skin_frame_idx_{0u};
+    u32 curr_bank_{0u};
+    u32 ring_cursor_{0u};
+    u64 last_rb_copy_ns_{0u};
+
+    PendingAuditVerify pending_verify_{};
+    Telemetry stats_{};
+};
+
+} // namespace Vulkan

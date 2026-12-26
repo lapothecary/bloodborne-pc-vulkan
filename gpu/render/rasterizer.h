@@ -51,6 +51,7 @@ struct LocalShadowStaticOpArgs;
 struct ShadowMdiDrawArgs;
 struct GbufMdiDrawArgs;
 struct ClusteredLightBindArgs;
+struct GpuSkinningDispatchArgs;
 }
 
 namespace Vulkan {
@@ -443,6 +444,7 @@ public:
     void DirectShadowMdiDraw(const BbCp::DirectVk::ShadowMdiDrawArgs& args);
     void DirectGbufMdiDraw(const BbCp::DirectVk::GbufMdiDrawArgs& args);
     void DirectClusteredLightBind(const BbCp::DirectVk::ClusteredLightBindArgs& args);
+    void DirectGpuSkinningDispatch(const BbCp::DirectVk::GpuSkinningDispatchArgs& args);
     [[nodiscard]] bool HasPendingGbufMdi() const noexcept {
         return pending_gbuf_mdi_active_;
     }
@@ -2011,6 +2013,8 @@ private:
     std::unique_ptr<class VkGbufMdiPass> gbuf_mdi_pass;             ///< GPU-Driven Tier 2 static G-Buffer MDI executor
     std::unique_ptr<class VkClusteredLightPass> clustered_light_pass; ///< Stage 2 Forward+ 3D Clustered Light Culler
     bool clustered_light_pass_enabled_{false};
+    std::unique_ptr<class VkGpuSkinningPass> gpu_skinning_pass;       ///< Stage 3 GPU Compute Skinning (Phase A)
+    bool gpu_skinning_pass_enabled_{false};
     VideoCore::ImageId clustered_ssao_target_id_{};
     u64 clustered_ssao_target_uid_{0u};
     VideoCore::SubresourceRange clustered_ssao_target_range_{};

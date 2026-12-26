@@ -18,6 +18,7 @@
 #include "render/scheduler.h"
 #include "render/vk_obj_vel_cull.h"
 #include "render/vk_bindless_registry.h"
+#include "render/vk_gpu_skinning.h"
 #include "render/vk_static_mesh_registry.h"
 
 #define GX_HOST_PROVIDES_CYG_PROFILE 1
@@ -740,6 +741,10 @@ void GX_SYSV_ABI bb_direct_vk_static_mesh_seal_cull_batch_kind(std::uint32_t pas
 
 std::uint64_t GX_SYSV_ABI bb_direct_vk_consume_last_clustered_light_seq() noexcept {
     return BbGuestHooks::ConsumeLastClusteredLightSnapSeqOnThread();
+}
+
+std::uint64_t GX_SYSV_ABI bb_direct_vk_seal_gpu_skinning_frame() noexcept {
+    return Vulkan::SealGpuSkinningFrameGlobal();
 }
 
 void GX_SYSV_ABI bb_direct_vk_log_local_shadow_static_stats(const std::uint64_t* stats19) noexcept {

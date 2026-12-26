@@ -171,6 +171,7 @@ GX_HOST_IMPORT int bb_direct_vk_static_mesh_enqueue_cull_view(uint32_t frame_id,
 GX_HOST_IMPORT void bb_direct_vk_static_mesh_seal_cull_batch(uint32_t batch_id) noexcept;
 GX_HOST_IMPORT void bb_direct_vk_static_mesh_seal_cull_batch_kind(uint32_t pass_kind) noexcept;
 GX_HOST_IMPORT uint64_t bb_direct_vk_consume_last_clustered_light_seq() noexcept;
+GX_HOST_IMPORT uint64_t bb_direct_vk_seal_gpu_skinning_frame() noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_submit_frame(const void* frame_pod) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_shadow_mdi_skip_enabled() noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_skip_enabled() noexcept;
@@ -421,6 +422,12 @@ inline void StaticMeshSealActiveCullBatchByKind(uint32_t pass_kind) noexcept {
 inline uint64_t ConsumeLastClusteredLightSnapSeq() noexcept {
     return bb_direct_vk_consume_last_clustered_light_seq
                ? bb_direct_vk_consume_last_clustered_light_seq()
+               : 0ULL;
+}
+
+inline uint64_t SealGpuSkinningFrame() noexcept {
+    return bb_direct_vk_seal_gpu_skinning_frame
+               ? bb_direct_vk_seal_gpu_skinning_frame()
                : 0ULL;
 }
 
@@ -1021,6 +1028,8 @@ enum class Op : uint32_t {
     GbufMdiDraw              = 41u,
     // Stage 2 (v1.3.8): Bind exact per-frame CPU-1 clustered-light snapshot `snap_seq` on CPU 3
     ClusteredLightBind       = 42u,
+    // Stage 3 (v1.3.8): Execute per-frame GPU Compute Skinning `snap_seq` BEFORE Shadows & G-Buffer
+    GpuSkinningDispatch      = 43u,
 };
 
 // Stage 3C-1 / 4C: Flag bit in `Op::SetStageUserData` `pkt[2]` (`op_word`) proving that this
@@ -1593,6 +1602,16 @@ static_assert(sizeof(ClusteredLightBindArgs) == 8, "ClusteredLightBindArgs is 2 
 inline bool EmitClusteredLightBind(void* dcb_raw, uint64_t snap_seq) noexcept {
     const ClusteredLightBindArgs args{snap_seq};
     return EmitFixedPacket<Op::ClusteredLightBind>(dcb_raw, args);
+}
+
+struct GpuSkinningDispatchArgs {
+    uint64_t snap_seq;
+};
+static_assert(sizeof(GpuSkinningDispatchArgs) == 8, "GpuSkinningDispatchArgs is 2 dwords");
+
+inline bool EmitGpuSkinningDispatch(void* dcb_raw, uint64_t snap_seq) noexcept {
+    const GpuSkinningDispatchArgs args{snap_seq};
+    return EmitFixedPacket<Op::GpuSkinningDispatch>(dcb_raw, args);
 }
 
 // ============================================================================
