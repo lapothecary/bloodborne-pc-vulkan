@@ -16,6 +16,7 @@
 #include "gpu/common/thread.h"
 #include "gpu/game_engine/game_engine_movemap.h"
 #include "gpu/shim/bbport_camera_follow.h"
+#include "gpu/shim/bbport_dyn_shadow_policy.h"
 #include "gpu/shim/bbport_lamp_bonfire.h"
 #include "gpu/shim/bbport_settings.h"
 
@@ -1223,6 +1224,73 @@ int main() {
     assert(!BbSettings::ConsumeExternalIniDirty());
     BbSettings::StopExternalWatcher();
     BbSettings::StopExternalWatcher(); // idempotent
+
+    // Enhanced Dynamic Shadows pop-off/pop-in policy helpers (`bbport_dyn_shadow_policy.h`):
+    {
+        using namespace BbDynShadow;
+        // 1. Radius-aware effective distance (`r <= 5 m -> 0`, `r = 10 m -> +2.5 m`, `r = 20 m -> +5 m` cap).
+        assert(std::fabs(ComputeDynShadowEffectiveDist(12.0f, 3.0f) - 12.0f) < 1e-5f);
+        assert(std::fabs(ComputeDynShadowEffectiveDist(12.0f, 5.0f) - 12.0f) < 1e-5f);
+        assert(std::fabs(ComputeDynShadowEffectiveDist(17.1f, 10.0f) - 14.6f) < 1e-5f);
+        assert(std::fabs(ComputeDynShadowEffectiveDist(12.0f, 20.0f) - 7.0f) < 1e-5f);
+        assert(std::fabs(ComputeDynShadowEffectiveDist(2.0f, 20.0f) - 0.0f) < 1e-5f);
+
+        // 2. Initial & hysteretic tiering across all 4 tiers (`512/256/128/64px`) with zero oscillation.
+        assert(InitialDynShadowTier(4.0f, 0) == 0);
+        assert(InitialDynShadowTier(4.0f, 1) == 1);
+        assert(InitialDynShadowTier(12.0f, 0) == 1);
+        assert(InitialDynShadowTier(20.0f, 0) == 2);
+        assert(InitialDynShadowTier(30.0f, 0) == 3);
+        // Inside deadbands `[9.0..10.5]`, `[15.0..17.0]`, `[28.0..31.0]`: tier MUST stay sticky!
+        assert(UpdateDynShadowHysteresisTier(0, 10.0f, 0) == 0);
+        assert(UpdateDynShadowHysteresisTier(1, 10.0f, 0) == 1);
+        assert(UpdateDynShadowHysteresisTier(0, 10.6f, 0) == 1);
+        assert(UpdateDynShadowHysteresisTier(1, 8.9f, 0) == 0);
+        assert(UpdateDynShadowHysteresisTier(1, 16.5f, 0) == 1);
+        assert(UpdateDynShadowHysteresisTier(2, 16.5f, 0) == 2);
+        assert(UpdateDynShadowHysteresisTier(1, 17.1f, 0) == 2);
+        assert(UpdateDynShadowHysteresisTier(2, 14.9f, 0) == 1);
+        assert(UpdateDynShadowHysteresisTier(2, 30.0f, 0) == 2);
+        assert(UpdateDynShadowHysteresisTier(3, 30.0f, 0) == 3);
+        assert(UpdateDynShadowHysteresisTier(2, 31.1f, 0) == 3);
+        assert(UpdateDynShadowHysteresisTier(3, 27.9f, 0) == 2);
+        assert(UpdateDynShadowHysteresisTier(0, 5.0f, 1) == 1);
+
+        // 3. Smooth distance fade (`1.0` at `<= 25 m`, `<= 0.07` at entry gate `32.5 m`, `0.0` at `>= 33 m`).
+        assert(std::fabs(ComputeDynShadowDistFade(10.0f, false) - 1.0f) < 1e-5f);
+        assert(std::fabs(ComputeDynShadowDistFade(25.0f, false) - 1.0f) < 1e-5f);
+        const float entry_fade = ComputeDynShadowDistFade(32.5f, false);
+        assert(entry_fade > 0.0f && entry_fade <= 0.07f);
+        assert(std::fabs(ComputeDynShadowDistFade(33.0f, false) - 0.0f) < 1e-5f);
+        assert(std::fabs(ComputeDynShadowDistFade(40.0f, false) - 0.0f) < 1e-5f);
+        assert(std::fabs(ComputeDynShadowDistFade(40.0f, true) - 1.0f) < 1e-5f);
+
+        // 4. Continuous frustum & rear-hemisphere weighting (zero step jump at `max_pd = 0` or `cos_v = -0.05`).
+        const float w_neg = ComputeDynShadowFrustumWeight(-0.01f, 3.0f, 0.8f, 10.0f);
+        const float w_zero = ComputeDynShadowFrustumWeight(0.0f, 3.0f, 0.8f, 10.0f);
+        const float w_pos = ComputeDynShadowFrustumWeight(+0.01f, 3.0f, 0.8f, 10.0f);
+        assert(std::fabs(w_neg - 2.6f) < 1e-5f);
+        assert(std::fabs(w_zero - 2.6f) < 1e-5f);
+        assert(std::fabs(w_pos - w_zero) < 0.02f);
+        assert(std::fabs(ComputeDynShadowFrustumWeight(20.0f, 10.0f, 0.5f, 10.0f) - 1.0f) < 1e-5f);
+        // Smooth rear-hemisphere rolloff (`cos_v = -0.05` -> no jump, full behind at `cos_v <= -0.5, d >= 5` -> 0.15x).
+        const float w_side = ComputeDynShadowFrustumWeight(10.0f, 5.0f, -0.05f, 10.0f);
+        const float w_side2 = ComputeDynShadowFrustumWeight(10.0f, 5.0f, -0.06f, 10.0f);
+        assert(std::fabs(w_side - 1.0f) < 1e-5f);
+        assert(std::fabs(w_side2 - w_side) < 0.02f);
+        assert(std::fabs(ComputeDynShadowFrustumWeight(10.0f, 5.0f, -0.6f, 6.0f) - 0.15f) < 1e-5f);
+        // Close behind player (`d_player <= 2.5 m`) stays unpenalized (casts Hunter shadow forward).
+        assert(std::fabs(ComputeDynShadowFrustumWeight(10.0f, 5.0f, -0.9f, 2.0f) - 1.0f) < 1e-5f);
+
+        // 5. Promo fade stepping (instant activate, smooth 0.22 s ramp-in, smooth 0.25 s fade-out).
+        assert(std::fabs(StepDynShadowPromoFade(0.0f, 0.016f, true, true) - 1.0f) < 1e-5f);
+        const float f1 = StepDynShadowPromoFade(0.0f, 0.022f, true, false);
+        assert(std::fabs(f1 - 0.10f) < 1e-4f);
+        assert(std::fabs(StepDynShadowPromoFade(0.95f, 0.05f, true, false) - 1.0f) < 1e-5f);
+        const float fo = StepDynShadowPromoFade(1.0f, 0.025f, false, false);
+        assert(std::fabs(fo - 0.90f) < 1e-4f);
+        assert(std::fabs(StepDynShadowPromoFade(0.05f, 0.05f, false, false) - 0.0f) < 1e-5f);
+    }
 
     unlink(path);
     std::puts("PASS: settings save keeps other keys, menu position, menu language, controls, HDR10, camera FOV/distance, and native CSOptionsData");
