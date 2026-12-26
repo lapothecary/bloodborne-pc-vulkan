@@ -7451,9 +7451,14 @@ bool VkGpuSkinningPass::ExecuteVelMdi(u64 snap_seq, const GpuSkinVelRenderTarget
     }
     vslot.draws_buf->Flush(0u, static_cast<u64>(draw_count) * sizeof(GpuSkinVelDrawDesc));
 
-    // 3. Upload 176-byte `GpuSkinVelFrameUbo`.
+    // 3. Upload 176-byte `GpuSkinVelFrameUbo` (with 50 m camera-cut / teleport guard).
+    const float edx = fsub.eye_xyz[0] - prev_vel_eye_[0];
+    const float edy = fsub.eye_xyz[1] - prev_vel_eye_[1];
+    const float edz = fsub.eye_xyz[2] - prev_vel_eye_[2];
+    const float eye_jump_sq = edx * edx + edy * edy + edz * edz;
     const bool cam_prev_ok =
-        prev_vel_cam_valid_ && (prev_vel_skin_frame_idx_ + 1u == skin_frame_idx_);
+        prev_vel_cam_valid_ && (prev_vel_skin_frame_idx_ + 1u == skin_frame_idx_) &&
+        (eye_jump_sq < 2500.0f);
     GpuSkinVelFrameUbo ubo{};
     std::memcpy(ubo.cur_vp_row0, fsub.vp_row0, 16u);
     std::memcpy(ubo.cur_vp_row1, fsub.vp_row1, 16u);

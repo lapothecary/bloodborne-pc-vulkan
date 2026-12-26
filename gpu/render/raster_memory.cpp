@@ -3737,6 +3737,8 @@ void Rasterizer::DirectSkinVelMdiDraw(const BbCp::DirectVk::SkinVelMdiDrawArgs& 
     bool folded_cb0_clear = false;
     VideoCore::Image::BackingImage::PendingClear saved_cb0_clear{};
 
+    scheduler.EndRendering();
+
     if (use_reduced_proxy) {
         const vk::Format proxy_cfmt = cb0_desc.view_info.format;
         const vk::Format proxy_dfmt =
@@ -3801,7 +3803,10 @@ void Rasterizer::DirectSkinVelMdiDraw(const BbCp::DirectVk::SkinVelMdiDrawArgs& 
                         vk::AccessFlagBits2::eColorAttachmentWrite |
                             vk::AccessFlagBits2::eColorAttachmentRead,
                         cb0_desc.view_info.range);
-        runtime.Transit(&db_img, vk::ImageLayout::eDepthStencilAttachmentOptimal,
+        const vk::ImageLayout dlayout = rt.has_stencil
+                                            ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                                            : vk::ImageLayout::eDepthAttachmentOptimal;
+        runtime.Transit(&db_img, dlayout,
                         vk::PipelineStageFlagBits2::eEarlyFragmentTests |
                             vk::PipelineStageFlagBits2::eLateFragmentTests,
                         vk::AccessFlagBits2::eDepthStencilAttachmentRead |
@@ -3821,6 +3826,8 @@ void Rasterizer::DirectSkinVelMdiDraw(const BbCp::DirectVk::SkinVelMdiDrawArgs& 
         rt.height = base_h;
         rt.valid = true;
     }
+
+    runtime.FlushImageBarriers();
 
     if (gpu_skinning_pass->ExecuteVelMdi(args.snap_seq, rt)) {
         invalidate_after_draw();
