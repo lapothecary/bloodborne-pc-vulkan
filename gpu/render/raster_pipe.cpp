@@ -754,7 +754,9 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                            boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out,
                            const Gcn::ComputeProgram* cs,
                            const BatchedLightStageOverride* st_ovr,
-                           Gcn::Buffer* out_vsharps) {
+                           Gcn::Buffer* out_vsharps,
+                           u64* out_motion_hashes,
+                           u64* out_motion_hash_mask) {
     if (stage.buffers.empty()) {
         return;
     }
@@ -785,6 +787,10 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
 
     const auto copy = [&](u32 index, const void* source, VAddr address, u64 size,
                           bool is_cue = false) {
+        const bool want_mhash =
+            out_motion_hashes != nullptr && out_motion_hash_mask != nullptr &&
+            index < Shader::NUM_BUFFERS && index < 64u &&
+            Motion::ClassifyBuffer(static_cast<u32>(size)) == Motion::BufferRole::SmallSkeleton;
         if (!source && !precise_readbacks && size >= 16 && size <= 4096) {
             struct RingMemo {
                 VAddr addr = 0;
@@ -815,6 +821,11 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             if (stamp != 0ULL && memo.addr == address && memo.size == size &&
                 memo.cue_epoch == cue_subm_epoch && memo.cue_stamp == stamp &&
                 cur_pos >= memo.start_pos && (cur_pos - memo.start_pos) < max_memo_age) [[likely]] {
+                if (want_mhash) {
+                    out_motion_hashes[index] =
+                        XXH3_64bits(reinterpret_cast<const void*>(address), size);
+                    *out_motion_hash_mask |= (1ull << index);
+                }
                 out.push_back({index, static_cast<u32>(size), memo.offset, address, 0, 0});
                 return true;
             }
@@ -831,6 +842,10 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                     (cur_pos - memo.start_pos) < max_memo_age) {
                     memo.cue_epoch = cue_subm_epoch;
                     memo.cue_stamp = stamp;
+                    if (want_mhash) {
+                        out_motion_hashes[index] = h;
+                        *out_motion_hash_mask |= (1ull << index);
+                    }
                     out.push_back({index, static_cast<u32>(size), memo.offset, address, 0, 0});
                     return true;
                 }
@@ -842,6 +857,11 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             u8* dst = constant_ring->Data(*offset);
             std::memcpy(dst, reinterpret_cast<const void*>(address), size);
             constant_ring->Flush(*offset, size);
+            if (want_mhash) {
+                out_motion_hashes[index] =
+                    h_valid ? h : XXH3_64bits(reinterpret_cast<const void*>(address), size);
+                *out_motion_hash_mask |= (1ull << index);
+            }
             memo.addr = address;
             memo.size = static_cast<u32>(size);
             memo.offset = static_cast<u32>(*offset);
@@ -861,9 +881,24 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         u8* dst = constant_ring->Data(*offset);
         if (source) {
             std::memcpy(dst, source, size);
+            if (want_mhash) {
+                out_motion_hashes[index] = XXH3_64bits(source, size);
+                *out_motion_hash_mask |= (1ull << index);
+            }
         } else if (!precise_readbacks) {
             // `size` was already clamped to the mapped region by ClampRangeSize.
             std::memcpy(dst, reinterpret_cast<const void*>(address), size);
+            if (want_mhash) {
+                out_motion_hashes[index] =
+                    XXH3_64bits(reinterpret_cast<const void*>(address), size);
+                *out_motion_hash_mask |= (1ull << index);
+            }
+        } else if (want_mhash && size <= 640u) {
+            alignas(16) u8 sparse_tmp[640];
+            memory->CopySparseMemory(address, sparse_tmp, size);
+            std::memcpy(dst, sparse_tmp, size);
+            out_motion_hashes[index] = XXH3_64bits(sparse_tmp, size);
+            *out_motion_hash_mask |= (1ull << index);
         } else {
             memory->CopySparseMemory(address, dst, size);
         }
@@ -1849,22 +1884,72 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                     }
                     n_ring.clear();
                     bool have_stage_vsharps = false;
+                    const bool is_vs_motion =
+                        (gkey.motion_vectors != 0u && stage->sw_stage == Shader::SwStage::Vertex);
+                    std::array<u64, Shader::NUM_BUFFERS> stage_motion_hashes{};
+                    u64 stage_motion_hash_mask = 0ull;
                     if (st_ovr && !st_ovr->collect_ring_bindings) {
                         n_ring.assign(st_ovr->ring_bindings.begin(), st_ovr->ring_bindings.end());
                     } else if (constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing)) {
                         CollectRingBindings(*stage, used_prepared, n_ring, nullptr, st_ovr,
-                                            stage_vsharps.data());
+                                            stage_vsharps.data(),
+                                            is_vs_motion ? stage_motion_hashes.data() : nullptr,
+                                            is_vs_motion ? &stage_motion_hash_mask : nullptr);
                         have_stage_vsharps = true;
                     } else {
                         untracked_reads_packet = draw_pipe->NextPacket();
                     }
+                    const std::span<const u32> st_flat =
+                        st_ovr ? st_ovr->flattened_ud_buf
+                               : std::span<const u32>{stage->flattened_ud_buf};
+                    const u32* const flat = st_flat.data();
+                    const VAddr pgm_base = st_ovr ? st_ovr->pgm_base : stage->pgm_base;
                     const u32 ud_m = stage->ud_mask.mask;
                     const u32 num_ud = static_cast<u32>(std::popcount(ud_m));
                     const u32 num_srvs = static_cast<u32>(stage->images.size());
                     const u32 num_smps = static_cast<u32>(stage->samplers.size());
                     const u32 num_cbs = static_cast<u32>(stage->buffers.size());
+                    std::array<s8, Shader::NUM_BUFFERS> ring_idx_by_slot;
+                    ring_idx_by_slot.fill(-1);
+                    for (u32 ri = 0; ri < static_cast<u32>(n_ring.size()); ++ri) {
+                        const u32 slot_i = n_ring[ri].index;
+                        if (slot_i < Shader::NUM_BUFFERS && ring_idx_by_slot[slot_i] < 0) {
+                            ring_idx_by_slot[slot_i] = static_cast<s8>(ri);
+                        }
+                    }
+                    u64 motion_hash_slot_mask = 0ull;
+                    u32 motion_hash_slots = 0u;
+                    if (is_vs_motion) {
+                        for (u32 b = 0; b < num_cbs && b < 64u; ++b) {
+                            const s8 ri = ring_idx_by_slot[b];
+                            if (ri < 0) {
+                                continue;
+                            }
+                            const RingBinding& rb = n_ring[static_cast<u32>(ri)];
+                            if (rb.offset == RingNotCopied) {
+                                continue;
+                            }
+                            const auto& desc = stage->buffers[b];
+                            if (desc.IsSpecial() ||
+                                Motion::ClassifyBuffer(rb.size) !=
+                                    Motion::BufferRole::SmallSkeleton) {
+                                continue;
+                            }
+                            if (rb.offset != RingPending &&
+                                ((stage_motion_hash_mask >> b) & 1ull) == 0ull) {
+                                continue;
+                            }
+                            const auto vsharp = have_stage_vsharps
+                                                    ? stage_vsharps[b]
+                                                    : desc.GetSharpDirect(flat, pgm_base);
+                            if (vsharp.Valid() && vsharp.GetStride() == 16u) {
+                                motion_hash_slot_mask |= (1ull << b);
+                                ++motion_hash_slots;
+                            }
+                        }
+                    }
                     const u16 b_dw = static_cast<u16>(1u + num_ud + num_srvs * 3u + num_smps +
-                                                      num_cbs * 6u);
+                                                      num_cbs * 6u + motion_hash_slots * 2u);
                     u32* bout = nw.Reserve(bb_native_stream::CmdOp::BindStageResources,
                                            static_cast<u8>(num_ud), b_dw);
                     if (!bout) {
@@ -1890,10 +1975,6 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                         }
                     }
 
-                    const std::span<const u32> st_flat =
-                        st_ovr ? st_ovr->flattened_ud_buf
-                               : std::span<const u32>{stage->flattened_ud_buf};
-                    const u32* const flat = st_flat.data();
                     const u32 img_contig =
                         (cur_slot < ns.img_contig_mask.size()) ? ns.img_contig_mask[cur_slot] : 0u;
                     for (u32 i = 0; i < num_srvs; ++i) {
@@ -2032,21 +2113,12 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                         break;
                     }
 
-                    const VAddr pgm_base = st_ovr ? st_ovr->pgm_base : stage->pgm_base;
                     const u64 ring_align = std::max<u64>(instance.StorageMinAlignment(),
                                                          instance.UniformMinAlignment());
-                    const bool is_vs_motion =
-                        (gkey.motion_vectors != 0u && stage->sw_stage == Shader::SwStage::Vertex);
                     const bool is_vs_occ =
                         (occ_gbuf_cand && stage->sw_stage == Shader::SwStage::Vertex);
-                    std::array<s8, Shader::NUM_BUFFERS> ring_idx_by_slot;
-                    ring_idx_by_slot.fill(-1);
-                    for (u32 ri = 0; ri < static_cast<u32>(n_ring.size()); ++ri) {
-                        const u32 slot_i = n_ring[ri].index;
-                        if (slot_i < Shader::NUM_BUFFERS && ring_idx_by_slot[slot_i] < 0) {
-                            ring_idx_by_slot[slot_i] = static_cast<s8>(ri);
-                        }
-                    }
+                    std::array<u64, Shader::NUM_BUFFERS> trailer_motion_hashes{};
+                    u32 trailer_motion_count = 0u;
                     for (u32 b = 0; b < num_cbs; ++b) {
                         const s8 ri = ring_idx_by_slot[b];
                         const RingBinding* hit_rb =
@@ -2149,21 +2221,33 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                                 cb.ring_id = static_cast<u8>(hit_rb->ring);
                             }
                             cb.flags = bb_native_stream::kNativeCbFlagRing;
-                            const bool need_stride16 =
-                                (is_vs_motion &&
-                                 Motion::ClassifyBuffer(hit_rb->size) !=
-                                     Motion::BufferRole::Other) ||
-                                (is_vs_occ &&
-                                 (hit_rb->size == 864u || hit_rb->size == 416u ||
-                                  (hit_rb->size >= 48u && hit_rb->size <= 32768u &&
-                                   ((hit_rb->size % 48u) == 0u ||
-                                    (hit_rb->size % 208u) == 0u))));
-                            if (need_stride16) {
-                                const auto vsharp = have_stage_vsharps
-                                                        ? stage_vsharps[b]
-                                                        : desc.GetSharpDirect(flat, pgm_base);
-                                if (vsharp.Valid() && vsharp.GetStride() == 16u) {
-                                    cb.flags |= bb_native_stream::kNativeCbFlagStride16;
+                            if (b < 64u && ((motion_hash_slot_mask >> b) & 1ull) != 0ull) {
+                                cb.flags |= bb_native_stream::kNativeCbFlagStride16 |
+                                            bb_native_stream::kNativeCbFlagMotionHash;
+                                if (hit_rb->offset != RingPending) {
+                                    cb.flags |= bb_native_stream::kNativeCbFlagMotionHashValid;
+                                    trailer_motion_hashes[trailer_motion_count++] =
+                                        stage_motion_hashes[b];
+                                } else {
+                                    trailer_motion_hashes[trailer_motion_count++] = 0ull;
+                                }
+                            } else {
+                                const bool need_stride16 =
+                                    (is_vs_motion &&
+                                     Motion::ClassifyBuffer(hit_rb->size) !=
+                                         Motion::BufferRole::Other) ||
+                                    (is_vs_occ &&
+                                     (hit_rb->size == 864u || hit_rb->size == 416u ||
+                                      (hit_rb->size >= 48u && hit_rb->size <= 32768u &&
+                                       ((hit_rb->size % 48u) == 0u ||
+                                        (hit_rb->size % 208u) == 0u))));
+                                if (need_stride16) {
+                                    const auto vsharp = have_stage_vsharps
+                                                            ? stage_vsharps[b]
+                                                            : desc.GetSharpDirect(flat, pgm_base);
+                                    if (vsharp.Valid() && vsharp.GetStride() == 16u) {
+                                        cb.flags |= bb_native_stream::kNativeCbFlagStride16;
+                                    }
                                 }
                             }
                         } else {
@@ -2183,6 +2267,11 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                         }
                         std::memcpy(bout, &cb, sizeof(cb));
                         bout += 6u;
+                    }
+                    if (n_ok && trailer_motion_count != 0u) {
+                        std::memcpy(bout, trailer_motion_hashes.data(),
+                                    trailer_motion_count * sizeof(u64));
+                        bout += trailer_motion_count * 2u;
                     }
                 }
 
@@ -3462,7 +3551,8 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
     // memo for persistent guest CBs, bounded strictly by `ConstantRing::MemoGuardBytes`.
     const auto copy_memoized = [&](VAddr key_addr, const void* src_ptr, u64 size,
                                    RingBinding& binding, bool& used_ring_out,
-                                   bool is_cue = false, u64 cue_epoch = 0ULL) {
+                                   bool is_cue = false, u64 cue_epoch = 0ULL,
+                                   u64* out_mhash = nullptr, bool* out_mhash_ok = nullptr) {
         if (!precise_readbacks && size >= 16 && size <= 4096) {
             const size_t slot =
                 ((key_addr >> 5) ^ (size << 3) ^ (key_addr >> 16)) & (kResolveMemoSize - 1);
@@ -3479,6 +3569,10 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
                 binding.offset = memo.offset;
                 binding.ring = 1 + worker;
                 used_ring_out = true;
+                if (out_mhash && out_mhash_ok) {
+                    *out_mhash = XXH3_64bits(src_ptr, size);
+                    *out_mhash_ok = true;
+                }
                 return true;
             }
             u64 h = 0;
@@ -3494,6 +3588,10 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
                     binding.offset = memo.offset;
                     binding.ring = 1 + worker;
                     used_ring_out = true;
+                    if (out_mhash && out_mhash_ok) {
+                        *out_mhash = h;
+                        *out_mhash_ok = true;
+                    }
                     return true;
                 }
             }
@@ -3507,6 +3605,10 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
             }
             std::memcpy(ring.Data(*offset), src_ptr, size);
             ring.Flush(*offset, size);
+            if (out_mhash && out_mhash_ok) {
+                *out_mhash = h_valid ? h : XXH3_64bits(src_ptr, size);
+                *out_mhash_ok = true;
+            }
             memo.key_addr = key_addr;
             memo.size = static_cast<u32>(size);
             memo.offset = static_cast<u32>(*offset);
@@ -3524,6 +3626,10 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
         if (const auto offset = ring.Allocate(size, alignment)) {
             std::memcpy(ring.Data(*offset), src_ptr, size);
             ring.Flush(*offset, size);
+            if (out_mhash && out_mhash_ok) {
+                *out_mhash = XXH3_64bits(src_ptr, size);
+                *out_mhash_ok = true;
+            }
             binding.offset = *offset;
             binding.ring = 1 + worker;
             used_ring_out = true;
@@ -3561,10 +3667,18 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
                 std::memcpy(&bh, stream + pos + 1u, sizeof(bh));
                 const u32 cb_off =
                     pos + 2u + u32(hdr.flags) + u32(bh.num_srvs) * 3u + u32(bh.num_samplers);
+                u32* const hash_base = stream + cb_off + u32(bh.num_cbs) * 6u;
+                u32 mhash_cursor = 0u;
                 for (u32 j = 0; j < bh.num_cbs; ++j) {
                     u32* cb_words = stream + cb_off + j * 6u;
                     bb_native_stream::NativeConstBinding cb{};
                     std::memcpy(&cb, cb_words, sizeof(cb));
+                    const bool has_mhash_slot =
+                        (cb.flags & bb_native_stream::kNativeCbFlagMotionHash) != 0u;
+                    const u32 mhash_slot = mhash_cursor;
+                    if (has_mhash_slot) {
+                        ++mhash_cursor;
+                    }
                     if (cb.ring_offset != bb_native_stream::kNativeRingPending) {
                         continue;
                     }
@@ -3574,12 +3688,16 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
                     tmp.address = address;
                     tmp.size = cb.byte_size;
                     tmp.offset = RingPending;
+                    u64 mhash = 0ull;
+                    bool mhash_ok = false;
                     bool copied_ok = false;
                     if (fast_cue_resolve && !cue_gpu_modified && !cue_has_const_ram &&
                         address >= cue_base && address < cue_end && (cue_end - address) >= sz) {
                         copied_ok = copy_memoized(address, reinterpret_cast<const void*>(address),
                                                   sz, tmp, used_ring, /*is_cue=*/true,
-                                                  pkt_cue_epoch);
+                                                  pkt_cue_epoch,
+                                                  has_mhash_slot ? &mhash : nullptr,
+                                                  has_mhash_slot ? &mhash_ok : nullptr);
                     } else {
                         static const bool n1_native_buf =
                             gx_direct_vk::EnabledNativeVk(gx_direct_vk::kN1_NativeBuffers);
@@ -3596,9 +3714,19 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
                                 sz <= (mapped_end - address)) {
                                 copied_ok = copy_memoized(
                                     address, reinterpret_cast<const void*>(address), sz, tmp,
-                                    used_ring);
+                                    used_ring, /*is_cue=*/false, 0ULL,
+                                    has_mhash_slot ? &mhash : nullptr,
+                                    has_mhash_slot ? &mhash_ok : nullptr);
                             } else if (const auto offset = ring.Allocate(sz, alignment)) {
-                                self.memory->CopySparseMemory(address, ring.Data(*offset), sz);
+                                if (has_mhash_slot && sz <= 640u) {
+                                    alignas(16) u8 sparse_tmp[640];
+                                    self.memory->CopySparseMemory(address, sparse_tmp, sz);
+                                    std::memcpy(ring.Data(*offset), sparse_tmp, sz);
+                                    mhash = XXH3_64bits(sparse_tmp, sz);
+                                    mhash_ok = true;
+                                } else {
+                                    self.memory->CopySparseMemory(address, ring.Data(*offset), sz);
+                                }
                                 ring.Flush(*offset, sz);
                                 tmp.offset = *offset;
                                 tmp.ring = 1 + worker;
@@ -3628,6 +3756,10 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
                     if (tmp.offset < RingNotCopied) {
                         cb.ring_offset = static_cast<u32>(tmp.offset);
                         cb.ring_id = static_cast<u8>(tmp.ring);
+                        if (has_mhash_slot && mhash_ok) {
+                            std::memcpy(hash_base + mhash_slot * 2u, &mhash, sizeof(mhash));
+                            cb.flags |= bb_native_stream::kNativeCbFlagMotionHashValid;
+                        }
                     } else {
                         cb.ring_offset = bb_native_stream::kNativeRingNotCopied;
                         cb.ring_id = 0xFFu;

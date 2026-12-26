@@ -264,6 +264,9 @@ static_assert(sizeof(DrawIndirectPayload) == 24u, "DrawIndirectPayload must be 2
 ///   - `num_srvs` x `NativeSrvBinding` (12 B each: `dw7_tag`, `dw0`, `dw1`)
 ///   - `num_samplers` x `uint32_t` packed `(slot << 16) | sampler_uid`
 ///   - `num_cbs` x `NativeConstBinding` (24 B each)
+///   - optional trailer: `K` x `uint64_t` precomputed `SmallSkeleton` `XXH3_64bits` hashes
+///     (one per CB carrying `kNativeCbFlagMotionHash`, populated from cacheable guest RAM by
+///     Stage A or ResolveWorker so Stage B never reads write-combined `ConstantRing` VRAM).
 struct BindStageResourcesHeader {
     uint8_t hw_stage; // 0=PS, 1=VS, 2=GS, 3=ES, 4=HS, 5=LS, 6=CS
     uint8_t num_srvs;
@@ -288,6 +291,8 @@ inline constexpr uint8_t kNativeCbFlagSpecialNull = 1u << 1; // ClipPlanes disab
 inline constexpr uint8_t kNativeCbFlagSpecialBind = 1u << 2; // BdaPagetable / FaultBuffer
 inline constexpr uint8_t kNativeCbFlagFormatted = 1u << 3;   // desc.is_formatted
 inline constexpr uint8_t kNativeCbFlagStride16 = 1u << 4;    // VS non-special buffer with stride == 16
+inline constexpr uint8_t kNativeCbFlagMotionHash = 1u << 5;  // Has 64-bit hash slot in BindStageResources trailer
+inline constexpr uint8_t kNativeCbFlagMotionHashValid = 1u << 6; // Trailer hash slot populated from cacheable RAM
 
 struct NativeConstBinding {
     uint64_t gpu_va;

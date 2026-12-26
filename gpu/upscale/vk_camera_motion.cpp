@@ -424,11 +424,17 @@ void CameraMotion::RecordMotion(vk::ImageView depth_view, vk::ImageView motion_v
                                         : *dummy_object_view;
     vk::ImageView vel_view = depth_view;
     vk::ImageLayout vel_layout = vk::ImageLayout::eGeneral;
+    // Bit-encoded `push.mode` for production `CAMERA_MOTION_COMP`:
+    //   bit 0      = `has_object_u32` (ObjectMotion RG32UI target valid for this frame)
+    //   bits 8..15 = `native_vel_fps_q4` (Pass 0x2e `velWrap` Q4.4 FPS factor when >= 16)
+    // Both sources are bound simultaneously so `camera_motion.comp` can reject occurrence-swap
+    // outliers or missing-history pixels in ObjectMotion and fall back cleanly to Pass 0x2e.
+    // (`overlay_pipeline` uses separate `CAMERA_MOTION_DEBUG_COMP` with modes 0..4.)
     u32 mode = object_valid ? 1u : 0u;
-    if (!object_valid && native_vel_view && native_vel_fps_q4 >= 16u) {
+    if (native_vel_view && native_vel_fps_q4 >= 16u) {
         vel_view = native_vel_view;
         vel_layout = native_vel_layout;
-        mode = native_vel_fps_q4;
+        mode |= std::min<u32>(native_vel_fps_q4, 255u) << 8u;
     }
     const PushConstants push{
         .reproject = Multiply(previous.view, current.inv_view),

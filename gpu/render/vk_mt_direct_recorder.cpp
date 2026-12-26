@@ -4208,6 +4208,7 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                             const u64 motion_geometry = XXH3_64bits(
                                 guest_vbs.data(), guest_vbs.size() * sizeof(Gcn::Buffer));
                             bool gated = !all_motion;
+                            bool has_palette = false;
                             u64 palette = 0ULL;
                             for (const auto& res : vs_stage->buffers) {
                                 if (res.IsSpecial()) {
@@ -4229,7 +4230,8 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                                     u32 pal_sz = 0u;
                                     if (resolve_cb_for_occ(&cb_ctx, bsharp, pal_ptr, pal_sz) &&
                                         pal_ptr && pal_sz >= bsz) {
-                                        palette = XXH3_64bits_withSeed(pal_ptr, bsz, palette);
+                                        Motion::FoldSmallSkeletonHash(palette, has_palette,
+                                                                      XXH3_64bits(pal_ptr, bsz));
                                     }
                                 }
                             }

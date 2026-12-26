@@ -50,6 +50,20 @@ inline BufferRole ClassifyBuffer(uint32_t size) {
     return size >= 96 && size % 48 == 0 ? BufferRole::SmallSkeleton : BufferRole::Other;
 }
 
+/// Folds an individual `SmallSkeleton` CB content hash (`XXH3_64bits`) into the draw's combined
+/// `palette` fingerprint so Stage-A/ResolveWorker prehashed ring CBs and direct-read CBs produce
+/// bit-for-bit identical palette keys without ever reading write-combined `ConstantRing` VRAM.
+inline void FoldSmallSkeletonHash(uint64_t& palette, bool& has_palette,
+                                  uint64_t cb_hash) noexcept {
+    if (!has_palette) {
+        palette = cb_hash;
+        has_palette = true;
+    } else {
+        palette = (palette * 0x9E3779B97F4A7C15ULL) ^
+                  (cb_hash + 0xBF58476D1CE4E5B9ULL + (palette << 6) + (palette >> 2));
+    }
+}
+
 // Scanning and hashing the index list of every stored draw each frame took ~10% of the GPU
 // thread. Static meshes keep their index buffers, so a result is reused and fully verified
 // again every `Revalidate` frames. A stale result only costs camera-quality vectors: the

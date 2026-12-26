@@ -90,7 +90,10 @@ void main() {
     imageStore(color_img, pixel, vec4(mix(current.rgb, mv_color, 0.75), current.a));
 #else
     vec2 result = motion;
-    if (mode == 1u) {
+    const bool has_object_u32 = (mode & 1u) != 0u;
+    const uint native_vel_fps_q4 = (mode >> 8u) & 0xFFu;
+    bool used_obj = false;
+    if (has_object_u32) {
         const uvec2 obj_raw = texelFetch(object_tex_u32, pixel, 0).rg;
         const float obj_depth = uintBitsToFloat(obj_raw.y);
         // A later ordinary draw may have covered this pixel without touching the motion
@@ -101,12 +104,21 @@ void main() {
         if (obj_depth >= 0.0 && abs(obj_depth - depth) < depth_threshold) {
             const vec2 obj_mv = unpackHalf2x16(obj_raw.x);
             if (!any(isnan(obj_mv)) && !any(isinf(obj_mv))) {
-                result = obj_mv;
+                // Outlier / occurrence-swap guard: groups of identical NPCs (`vs 3deaa573`)
+                // can swap draw-order occurrence indices between frames, producing a huge
+                // bogus jump relative to camera motion. Reject implausible self-motion spikes
+                // so the pixel falls back cleanly to native Pass 0x2e (`velWrap`).
+                const float max_self_px = max(36.0, min(size.x, size.y) * 0.045);
+                if (length(obj_mv - motion) <= max_self_px) {
+                    result = obj_mv;
+                    used_obj = true;
+                }
             }
         }
-    } else if (mode >= 16u && !sky) {
+    }
+    if (!used_obj && native_vel_fps_q4 >= 16u && !sky) {
         // Native Bloodborne Pass 0x2e (`velWrap`, half-res RGBA8 UNORM) per-object velocity:
-        // `mode` carries exact Q4.4 `fps_q4_int` (`fps_q4 = float(mode) * 0.0625`).
+        // `native_vel_fps_q4` carries exact Q4.4 `fps_q4_int` (`fps_q4 = float(...) * 0.0625`).
         // Subtracting depth-reprojected camera NDC velocity isolates pure skinned/cloth/weapon
         // self-motion and adds it onto full-precision FP32 `motion`, with a 2x2 foreground depth
         // guard so half-res object edges never bleed onto background cobblestones.
@@ -129,7 +141,7 @@ void main() {
                 const bool on_foreground =
                     ((d_bg - d_fg) <= edge_span) || (depth <= mix(d_fg, d_bg, 0.35));
                 if (on_foreground) {
-                    const float fps_q4 = float(mode) * 0.0625;
+                    const float fps_q4 = float(native_vel_fps_q4) * 0.0625;
                     const vec2 obj_raw = obj.xy * 2.0 - 1.0;
                     const float sat = max(abs(obj_raw.x), abs(obj_raw.y));
                     const float sat_fade = 1.0 - smoothstep(0.90, 0.98, sat);

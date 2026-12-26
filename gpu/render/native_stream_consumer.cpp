@@ -436,6 +436,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
         return value && value[0] == '1';
     }();
     bool motion_gated = !all_motion;
+    bool has_motion_palette = false;
     u64 motion_palette = 0ull;
     u32 ps_first_srv_dw7 = 0u;
 
@@ -823,8 +824,17 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 const bool track_vs_motion =
                     r.motion_draw && stage->sw_stage == Shader::SwStage::Vertex &&
                     r.object_motion && r.object_motion->Enabled();
+                const u32* const motion_hash_trailer =
+                    reinterpret_cast<const u32*>(cb_ptr + bh.num_cbs);
+                u32 mhash_cursor = 0u;
                 for (u32 i = 0; i < bh.num_cbs; ++i) {
                     const auto& cb = cb_ptr[i];
+                    const bool has_mhash_slot =
+                        (cb.flags & bb_native_stream::kNativeCbFlagMotionHash) != 0u;
+                    const u32 mhash_slot = mhash_cursor;
+                    if (has_mhash_slot) {
+                        ++mhash_cursor;
+                    }
                     const auto& desc = stage->buffers[cb.slot];
                     if ((cb.flags & bb_native_stream::kNativeCbFlagSpecialNull) != 0u) {
                         r.buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
@@ -878,13 +888,27 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                                     motion_gated = false;
                                 } else if (role == Motion::BufferRole::SmallSkeleton &&
                                            motion_gated) {
-                                    const u8* pal_ptr =
-                                        cb.ring_id == 0u
-                                            ? r.constant_ring->Data(cb.ring_offset)
-                                            : r.worker_rings[cb.ring_id - 1u]->Data(cb.ring_offset);
-                                    if (pal_ptr) {
-                                        motion_palette = XXH3_64bits_withSeed(
-                                            pal_ptr, cb.byte_size, motion_palette);
+                                    // Consume the Stage-A / ResolveWorker precomputed hash from
+                                    // cacheable guest RAM — NEVER read write-combined ConstantRing
+                                    // PCIe BAR VRAM on the CPU!
+                                    if (has_mhash_slot &&
+                                        (cb.flags & bb_native_stream::kNativeCbFlagMotionHashValid) !=
+                                            0u) [[likely]] {
+                                        u64 cb_hash = 0ull;
+                                        std::memcpy(&cb_hash,
+                                                    motion_hash_trailer + mhash_slot * 2u,
+                                                    sizeof(cb_hash));
+                                        Motion::FoldSmallSkeletonHash(motion_palette,
+                                                                      has_motion_palette, cb_hash);
+                                    } else if (cb.gpu_va != 0u &&
+                                               !r.buffer_cache.IsConstRamRange(cb.gpu_va,
+                                                                               cb.byte_size) &&
+                                               r.memory->ClampRangeSize(cb.gpu_va, cb.byte_size) ==
+                                                   cb.byte_size) {
+                                        const u64 cb_hash = XXH3_64bits(
+                                            reinterpret_cast<const void*>(cb.gpu_va), cb.byte_size);
+                                        Motion::FoldSmallSkeletonHash(motion_palette,
+                                                                      has_motion_palette, cb_hash);
                                     }
                                 }
                             }
@@ -917,8 +941,9 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                                     pal_ptr = reinterpret_cast<const u8*>(cb.gpu_va);
                                 }
                                 if (pal_ptr) {
-                                    motion_palette = XXH3_64bits_withSeed(
-                                        pal_ptr, cb.byte_size, motion_palette);
+                                    Motion::FoldSmallSkeletonHash(
+                                        motion_palette, has_motion_palette,
+                                        XXH3_64bits(pal_ptr, cb.byte_size));
                                 }
                             }
                         }
@@ -2042,6 +2067,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     };
 
     bool motion_gated = !all_motion;
+    bool has_motion_palette = false;
     u64 motion_palette = 0ull;
     u32 ps_first_srv_dw7 = 0u;
 
@@ -2187,8 +2213,9 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                                         const u8* pal_ptr = r.direct_buffers.TryGetCpuMirrorPtr(
                                             address, unclamped_sz);
                                         if (pal_ptr) {
-                                            motion_palette = XXH3_64bits_withSeed(
-                                                pal_ptr, unclamped_sz, motion_palette);
+                                            Motion::FoldSmallSkeletonHash(
+                                                motion_palette, has_motion_palette,
+                                                XXH3_64bits(pal_ptr, unclamped_sz));
                                         }
                                     }
                                 }
@@ -2201,6 +2228,8 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                                 bound_fast_direct = true;
                             }
                         }
+                        const u8* cached_ring_src = nullptr;
+                        alignas(16) u8 sparse_motion_tmp[640];
                         if (!bound_fast_direct && use_const_ring && address != 0u &&
                             unclamped_sz > 0u) {
                             if (fast_cue_ring && !cue_gpu_modified && !cue_has_const_ram &&
@@ -2213,6 +2242,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                                 if (csz > 0u && csz <= VideoCore::BufferCache::STREAM_THRESHOLD &&
                                     copy_to_ring(address, reinterpret_cast<const void*>(address),
                                                  csz, /*is_cue=*/true, ring_off)) {
+                                    cached_ring_src = reinterpret_cast<const u8*>(address);
                                     ring_sz = csz;
                                     bound_from_ring = true;
                                 }
@@ -2241,13 +2271,28 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                                         if (copy_to_ring(address,
                                                          reinterpret_cast<const void*>(address),
                                                          csz, /*is_cue=*/false, ring_off)) {
+                                            cached_ring_src = reinterpret_cast<const u8*>(address);
                                             ring_sz = csz;
                                             bound_from_ring = true;
                                         }
                                     } else if (const auto off =
                                                    r.constant_ring->Allocate(csz, ring_alignment)) {
-                                        r.memory->CopySparseMemory(
-                                            address, r.constant_ring->Data(*off), csz);
+                                        if (track_vs_motion && vsharp.Valid() &&
+                                            vsharp.GetStride() == 16u && motion_gated &&
+                                            Motion::ClassifyBuffer(static_cast<u32>(csz)) ==
+                                                Motion::BufferRole::SmallSkeleton &&
+                                            csz <= sizeof(sparse_motion_tmp)) {
+                                            // Copy into cacheable L1 stack buffer first so we hash
+                                            // without ever reading back from WC ConstantRing VRAM.
+                                            r.memory->CopySparseMemory(address, sparse_motion_tmp,
+                                                                       csz);
+                                            std::memcpy(r.constant_ring->Data(*off),
+                                                        sparse_motion_tmp, csz);
+                                            cached_ring_src = sparse_motion_tmp;
+                                        } else {
+                                            r.memory->CopySparseMemory(
+                                                address, r.constant_ring->Data(*off), csz);
+                                        }
                                         r.constant_ring->Flush(*off, csz);
                                         ring_off = static_cast<u32>(*off);
                                         ring_sz = csz;
@@ -2291,12 +2336,10 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                                 if (role == Motion::BufferRole::Skeleton) {
                                     motion_gated = false;
                                 } else if (role == Motion::BufferRole::SmallSkeleton &&
-                                           motion_gated) {
-                                    const u8* pal_ptr = r.constant_ring->Data(ring_off);
-                                    if (pal_ptr) {
-                                        motion_palette =
-                                            XXH3_64bits_withSeed(pal_ptr, ring_sz, motion_palette);
-                                    }
+                                           motion_gated && cached_ring_src) {
+                                    Motion::FoldSmallSkeletonHash(
+                                        motion_palette, has_motion_palette,
+                                        XXH3_64bits(cached_ring_src, ring_sz));
                                 }
                             }
                             r.push_data.AddOffset(binding.buffer, 0u);
@@ -2321,8 +2364,9 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                                         pal_ptr = reinterpret_cast<const u8*>(address);
                                     }
                                     if (pal_ptr) {
-                                        motion_palette = XXH3_64bits_withSeed(
-                                            pal_ptr, unclamped_sz, motion_palette);
+                                        Motion::FoldSmallSkeletonHash(
+                                            motion_palette, has_motion_palette,
+                                            XXH3_64bits(pal_ptr, unclamped_sz));
                                     }
                                 }
                             }

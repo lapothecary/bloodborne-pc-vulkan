@@ -91,17 +91,21 @@ int main() {
     };
     const auto run=[&](const char* label,float depth,float translation,float rotation,
                        float object_depth,u32 mode,float expected,bool jitter=false,
-                       float obj_r=2.f,float obj_g=0.f,float obj_b=1.f) {
+                       float obj_r=2.f,float obj_g=0.f,float obj_b=1.f,
+                       float vel_r=-1.f,float vel_g=0.5f,float vel_a=-1.f) {
         auto* pixels=static_cast<float*>(ai.pMappedData);
         auto* u32_pixels=reinterpret_cast<u32*>(pixels + N * 8);
         const u32 packed_mv = u32(f32_to_f16(obj_r)) | (u32(f32_to_f16(obj_g)) << 16);
         const float eff_depth = obj_b > 0.5f ? object_depth : -1.0f;
+        const float vr = vel_r >= 0.f ? vel_r : obj_r;
+        const float vg = vel_r >= 0.f ? vel_g : obj_g;
+        const float va = vel_a >= 0.f ? vel_a : object_depth;
         u32 depth_bits = 0;
         std::memcpy(&depth_bits, &eff_depth, 4);
         for (u32 p=0;p<N;++p) {
             pixels[p*4]=depth;
-            pixels[N*4+p*4]=obj_r; pixels[N*4+p*4+1]=obj_g;
-            pixels[N*4+p*4+2]=obj_b; pixels[N*4+p*4+3]=object_depth;
+            pixels[N*4+p*4]=vr; pixels[N*4+p*4+1]=vg;
+            pixels[N*4+p*4+2]=obj_b; pixels[N*4+p*4+3]=va;
             u32_pixels[p*2]=packed_mv;
             u32_pixels[p*2+1]=depth_bits;
         }
@@ -166,9 +170,15 @@ int main() {
     run("matching object vector",distant,0,0,distant,1,2);
     run("stale distant object vector",distant,0,0,0.9999f,1,0);
     run("cleared RG32UI sentinel ignored at depth 0",0.f,0,0,0.f,1,0,false,2.f,0.f,0.f);
-    run("Pass 0x2e moving Hunter self-motion",0.5f,0,0,1.f,32u,0.212625f,false,0.30f,0.50f,0.f);
-    run("Pass 0x2e static NPC cancels camera pan",distant,1000,0,1.f,32u,
+    run("Pass 0x2e moving Hunter self-motion",0.5f,0,0,1.f,32u<<8u,0.212625f,false,0.30f,0.50f,0.f);
+    run("Pass 0x2e static NPC cancels camera pan",distant,1000,0,1.f,32u<<8u,
         4.5f*1000*(1-distant)/0.05f,false,0.10f,0.50f,0.f);
+    run("Hybrid ObjectMotion accepts in-bounds object vector over Pass 0x2e",0.5f,0,0,0.5f,
+        1u|(32u<<8u),2.f,false,2.f,0.f,1.f,0.30f,0.50f,1.f);
+    run("Hybrid ObjectMotion outlier swap falls back to Pass 0x2e",0.5f,0,0,0.5f,
+        1u|(32u<<8u),0.212625f,false,80.f,0.f,1.f,0.30f,0.50f,1.f);
+    run("Hybrid ObjectMotion missing history falls back to Pass 0x2e",0.5f,0,0,0.5f,
+        1u|(32u<<8u),0.212625f,false,2.f,0.f,0.f,0.30f,0.50f,1.f);
 
     {
         const float theta = 0.25f;

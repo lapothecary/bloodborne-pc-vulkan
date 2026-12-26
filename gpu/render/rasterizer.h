@@ -928,7 +928,9 @@ private:
                              boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out,
                              const Gcn::ComputeProgram* cs = nullptr,
                              const BatchedLightStageOverride* st_ovr = nullptr,
-                             Gcn::Buffer* out_vsharps = nullptr);
+                             Gcn::Buffer* out_vsharps = nullptr,
+                             u64* out_motion_hashes = nullptr,
+                             u64* out_motion_hash_mask = nullptr);
     void PrintPipeStats();
     /// The registers of the draw being recorded: stage B's copy there, else Liverpool's.
     const Gcn::Regs& Regs() const;

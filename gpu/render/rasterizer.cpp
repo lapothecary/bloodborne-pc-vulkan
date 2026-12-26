@@ -5135,6 +5135,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     }
                 }
             }
+            bool has_palette = false;
             for (u32 b_idx = 0; b_idx < vs.buffers.size(); ++b_idx) {
                 const auto& resource = vs.buffers[b_idx];
                 if (resource.IsSpecial()) continue;
@@ -5155,7 +5156,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         pal_ptr = reinterpret_cast<const u8*>(address);
                     }
                     if (pal_ptr) {
-                        palette = XXH3_64bits_withSeed(pal_ptr, size, palette);
+                        Motion::FoldSmallSkeletonHash(palette, has_palette,
+                                                      XXH3_64bits(pal_ptr, size));
                     }
                 }
             }
