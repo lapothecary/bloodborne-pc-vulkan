@@ -71,13 +71,67 @@ enum class GpuSkinningMode : u8 {
 /// Deterministic fallback reasons tracked per skinned submesh in CPU-1 / CPU-3 audit telemetry.
 enum class GpuSkinningFallbackReason : u8 {
     None = 0,
-    XpbdCloth = 1,       ///< Active Havok/XPBD cloth hook (`GXModelIns+0x490` -> `+0x40`) or dual-skin mat.
+    XpbdCloth = 1,       ///< Per-submesh Havok/XPBD cloth override (`0xfd4710`: `cloth_begin[group_sub_idx] != nullptr`).
     ChrMakeMorph = 2,    ///< Active `GXModelIns+0x498` deform, mutable VB (`vbGpuObj[0x40] != 0`), or ChrMake preview.
     UnsupportedVfmt = 3, ///< Missing/unaligned Pos/Nrm/BoneI/BoneW or >2 vertex streams.
     NoBonePalette = 4,   ///< Missing bone matrices or `bone_count == 0`.
     OverBudget = 5,      ///< Frame task/bone/vertex pool capacity reached.
     UnresolvedSrcVb = 6, ///< Source guest VB VA not yet resident in DirectBuffers or BufferCache.
 };
+
+/// Maximum sanity limit for per-model Havok/XPBD cloth submesh override vector (`0x10498d0`).
+inline constexpr std::size_t kGpuSkinMaxClothSubmeshes = 512u;
+
+/// Sealed per-submesh Havok / XPBD Cloth StreamHook (`eboot.bin` `0xfd4710 -> 0x104a2b0 -> 0x10498d0`).
+/// A submesh `me` (`group_sub_idx = *(u16*)(me + 0x02)`) is cloth iff
+/// `group_sub_idx < count && begin[group_sub_idx] != nullptr`. Non-cloth submeshes of the same
+/// character (head, torso, arms, legs, boots, weapons) remain eligible for GPU compute skinning.
+struct GpuSkinClothVbProvider {
+    void* const* begin{nullptr};
+    std::size_t count{0u};
+
+    [[nodiscard]] bool IsSubmeshCloth(u16 group_sub_idx) const noexcept {
+        return begin != nullptr && static_cast<std::size_t>(group_sub_idx) < count &&
+               begin[group_sub_idx] != nullptr;
+    }
+};
+
+/// Resolves the per-submesh Havok/XPBD cloth VB provider from `GXModelIns`:
+///   `p490 = *(model_ins + 0x490)` -> `p40 = *(p490 + 0x40)` -> if `p40[0x6a] != 0`:
+///   `cloth_vb_prov = *(p40 + 0x38)` -> Dinkumware `std::vector<void*>` `[+0x20, +0x28)`.
+/// Safely returns empty provider (non-cloth) on null/disabled/malformed pointers (mirrors `0xfd4744`).
+template <typename IsSanePtrFn>
+[[nodiscard]] inline GpuSkinClothVbProvider ResolveGpuSkinClothVbProvider(
+    const u8* model_ins, IsSanePtrFn&& is_sane_ptr) noexcept {
+    GpuSkinClothVbProvider out{};
+    if (!is_sane_ptr(model_ins)) {
+        return out;
+    }
+    const u8* p490 = *reinterpret_cast<const u8* const*>(model_ins + 0x490u);
+    if (!is_sane_ptr(p490)) {
+        return out;
+    }
+    const u8* p40 = *reinterpret_cast<const u8* const*>(p490 + 0x40u);
+    if (!is_sane_ptr(p40) || p40[0x6au] == 0u) {
+        return out;
+    }
+    const u8* cloth_vb_prov = *reinterpret_cast<const u8* const*>(p40 + 0x38u);
+    if (!is_sane_ptr(cloth_vb_prov)) {
+        return out;
+    }
+    void* const* cloth_begin = *reinterpret_cast<void* const* const*>(cloth_vb_prov + 0x20u);
+    void* const* cloth_end = *reinterpret_cast<void* const* const*>(cloth_vb_prov + 0x28u);
+    if (!is_sane_ptr(cloth_begin) || !is_sane_ptr(cloth_end) || cloth_end < cloth_begin) {
+        return out;
+    }
+    const std::size_t n = static_cast<std::size_t>(cloth_end - cloth_begin);
+    if (n == 0u || n > kGpuSkinMaxClothSubmeshes) {
+        return out;
+    }
+    out.begin = cloth_begin;
+    out.count = n;
+    return out;
+}
 
 /// Frame-in-flight ring depth for CPU->GPU `MemoryType::Stream` task & bone uploads.
 inline constexpr u32 kGpuSkinningFramesInFlight = 4u;

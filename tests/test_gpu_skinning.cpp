@@ -190,6 +190,71 @@ static void TestSlotAllocatorAndSeqRing() {
     std::printf("[test_gpu_skinning] 2. SlotAllocator (curr/prev + coalescing) & SeqRing<16> PASS\n");
 }
 
+static void TestPerSubmeshXpbdClothFilter() {
+    auto sane = [](const void* p) noexcept -> bool { return p != nullptr; };
+
+    // Construct synthetic GXModelIns -> p490 -> p40 -> cloth_vb_prov -> vector<void*>
+    // mirroring exact eboot.bin offsets (`0xfd4710 -> 0x104a2b0 -> 0x10498d0`).
+    alignas(16) std::array<u8, 0x540u> model_ins{};
+    alignas(16) std::array<u8, 0x80u> p490{};
+    alignas(16) std::array<u8, 0x80u> p40{};
+    alignas(16) std::array<u8, 0x40u> cloth_vb_prov{};
+    int dummy_cloth_vb_obj = 42;
+    std::array<void*, 4> cloth_slots = {
+        nullptr,             // group_sub_idx 0: Hunter torso/head -> NOT cloth (GPU-skinned!)
+        &dummy_cloth_vb_obj, // group_sub_idx 1: Hunter cape/coat -> IS ClothXPBD (legacy!)
+        nullptr,             // group_sub_idx 2: Hunter boots/gloves -> NOT cloth (GPU-skinned!)
+        &dummy_cloth_vb_obj, // group_sub_idx 3: secondary cloth flap -> IS ClothXPBD (legacy!)
+    };
+
+    *reinterpret_cast<const u8**>(model_ins.data() + 0x490u) = p490.data();
+    *reinterpret_cast<const u8**>(p490.data() + 0x40u) = p40.data();
+    p40[0x6au] = 1u;
+    *reinterpret_cast<const u8**>(p40.data() + 0x38u) = cloth_vb_prov.data();
+    *reinterpret_cast<void* const**>(cloth_vb_prov.data() + 0x20u) = cloth_slots.data();
+    *reinterpret_cast<void* const**>(cloth_vb_prov.data() + 0x28u) =
+        cloth_slots.data() + cloth_slots.size();
+
+    // Active per-submesh cloth provider: cloth submeshes filtered out, body submeshes kept!
+    const GpuSkinClothVbProvider active = ResolveGpuSkinClothVbProvider(model_ins.data(), sane);
+    assert(active.count == 4u);
+    assert(!active.IsSubmeshCloth(0u)); // Body -> GPU-skinned
+    assert(active.IsSubmeshCloth(1u));  // Cape -> ClothXPBD fallback
+    assert(!active.IsSubmeshCloth(2u)); // Boots -> GPU-skinned
+    assert(active.IsSubmeshCloth(3u));  // Flap -> ClothXPBD fallback
+    assert(!active.IsSubmeshCloth(4u)); // Out of vector range -> safe non-cloth
+    assert(!active.IsSubmeshCloth(99u));
+
+    // Disabled p40[0x6a] == 0 -> no submesh rejected as cloth.
+    p40[0x6au] = 0u;
+    const GpuSkinClothVbProvider disabled = ResolveGpuSkinClothVbProvider(model_ins.data(), sane);
+    assert(disabled.count == 0u && !disabled.IsSubmeshCloth(1u));
+
+    // Null cloth_vb_prov (`0xfd4744: test rdi, rdi; je return 0`) -> safe non-cloth.
+    p40[0x6au] = 1u;
+    *reinterpret_cast<const u8**>(p40.data() + 0x38u) = nullptr;
+    const GpuSkinClothVbProvider null_prov = ResolveGpuSkinClothVbProvider(model_ins.data(), sane);
+    assert(null_prov.count == 0u && !null_prov.IsSubmeshCloth(1u));
+
+    // Corrupted end < begin or count > 512 -> safe non-cloth (0 crashes).
+    *reinterpret_cast<const u8**>(p40.data() + 0x38u) = cloth_vb_prov.data();
+    *reinterpret_cast<void* const**>(cloth_vb_prov.data() + 0x20u) = cloth_slots.data() + 3u;
+    *reinterpret_cast<void* const**>(cloth_vb_prov.data() + 0x28u) = cloth_slots.data() + 1u;
+    assert(ResolveGpuSkinClothVbProvider(model_ins.data(), sane).count == 0u);
+
+    *reinterpret_cast<void* const**>(cloth_vb_prov.data() + 0x20u) = cloth_slots.data();
+    *reinterpret_cast<void* const**>(cloth_vb_prov.data() + 0x28u) =
+        cloth_slots.data() + (kGpuSkinMaxClothSubmeshes + 1u);
+    assert(ResolveGpuSkinClothVbProvider(model_ins.data(), sane).count == 0u);
+
+    // Null p490 (enemy without cloth) -> non-cloth.
+    *reinterpret_cast<const u8**>(model_ins.data() + 0x490u) = nullptr;
+    assert(ResolveGpuSkinClothVbProvider(model_ins.data(), sane).count == 0u);
+
+    std::printf(
+        "[test_gpu_skinning] 2b. Per-submesh ClothXPBD StreamHook filter (0xfd4710) PASS\n");
+}
+
 static void TestSpirvVal() {
     if (std::system("command -v spirv-val >/dev/null 2>&1") != 0) {
         std::printf("[test_gpu_skinning] 3. spirv-val not in PATH (skipped)\n");
@@ -621,6 +686,7 @@ static void TestVulkanComputeSkinning() {
 int main() {
     TestEnvVramAndAbi();
     TestSlotAllocatorAndSeqRing();
+    TestPerSubmeshXpbdClothFilter();
     TestSpirvVal();
     TestVulkanComputeSkinning();
     std::printf("[test_gpu_skinning] ALL TESTS PASSED!\n");

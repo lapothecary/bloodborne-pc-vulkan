@@ -47,6 +47,7 @@ constexpr std::size_t kModelResMeshTableOffset = 0xa8u;
 constexpr std::size_t kModelResVbTableOffset = 0x170u;
 constexpr std::size_t kModelResLayoutCountOffset = 0x190u;
 constexpr std::size_t kModelResLayoutTableOffset = 0x198u;
+constexpr std::size_t kModelResHasInvBindOffset = 0x1ecu; // s32 != 0 (sub_21c8c50:850)
 constexpr std::size_t kModelResInvBindPtrOffset = 0x1f0u;
 constexpr std::size_t kModelResIsGlobalBoneOffset = 0x200u;
 constexpr std::size_t kModelResMatTableOffset = 0x220u;
@@ -55,6 +56,7 @@ constexpr std::size_t kModelResGpuReadyOffset = 0x2ccu;
 
 constexpr std::size_t kMeshEntryStride = 0x48u;
 constexpr std::size_t kMeshEntryMatIndexOffset = 0x00u;
+constexpr std::size_t kMeshEntryGroupSubIdxOffset = 0x02u; // u16 cloth/submesh slot (0xfd4769)
 constexpr std::size_t kMeshEntryHasInvBindOffset = 0x04u;
 constexpr std::size_t kMeshEntryFlagsOffset = 0x10u;
 constexpr std::size_t kMeshEntryLodMaskOffset = 0x14u;
@@ -87,7 +89,8 @@ constexpr std::size_t kRefBufIsMutableVbOffset = 0x40u;
 
 constexpr std::size_t kResolvedMatDispMaskOffset = 0x08u;
 constexpr std::size_t kResolvedMatIsSkinnedOffset = 0x1du;
-constexpr std::size_t kResolvedMatDualSkinOffset = 0x2cu;
+// Note: `resolvedMat[0x2c]` is a QWORD-copied `flverMat[0xa6]` (dual-buffer Motion Blur flag in
+// `sub_21d0640:2275`, NOT Havok cloth!). Per-submesh cloth is strictly `ResolveGpuSkinClothVbProvider`.
 
 constexpr std::size_t kSkinCacheShadowBufArrOffset = 0x20u;
 constexpr std::size_t kSkinCacheCurSlotOffset = 0x98u;
@@ -102,6 +105,9 @@ std::atomic<bool> g_gpu_skinning_enabled{false};
 std::atomic<u8> g_gpu_skinning_mode{static_cast<u8>(GpuSkinningMode::Off)};
 std::atomic<u32> g_gpu_skinning_max_tasks{2'048u};
 std::atomic<u32> g_gpu_skinning_max_bones{16'384u};
+std::atomic<bool> g_gpu_skinning_audit_bones_logged{false};
+std::atomic<bool> g_gpu_skinning_audit_bones_lag_logged{false};
+std::atomic<u32> g_gpu_skinning_audit_bones_checks{0u};
 
 struct ModelPairKey {
     u64 model_ins{0u};
@@ -394,10 +400,14 @@ void CollectGpuSkinningModelGlobal(const u8* model_ins, const u8* model_res,
     const u32 max_tasks = g_gpu_skinning_max_tasks.load(std::memory_order_relaxed);
     const u32 max_bones = g_gpu_skinning_max_bones.load(std::memory_order_relaxed);
 
-    // Ironclad model-level compatibility guards (`ClothXPBD` + `ChrMake/FaceGen`).
-    const u8* p_cloth = *reinterpret_cast<const u8* const*>(model_ins + kModelInsClothOffset);
-    const bool model_xpbd_cloth =
-        IsSaneGuestPtr(p_cloth) && (*reinterpret_cast<void* const*>(p_cloth + 0x40u) != nullptr);
+    // Ironclad compatibility guards:
+    //   - Guard 1 (`ClothXPBD`): strictly per-submesh via `0xfd4710 -> 0x104a2b0 -> 0x10498d0`
+    //     so non-cloth parts (head/torso/limbs/weapons) of caped characters remain GPU-skinned.
+    //   - Guard 2 (`ChrMake/FaceGen`): model-level deform (`+0x498`) / ChrMake preview + per-VB `[0x40]`.
+    const GpuSkinClothVbProvider cloth_provider =
+        ResolveGpuSkinClothVbProvider(model_ins, [](const void* p) noexcept {
+            return IsSaneGuestPtr(p);
+        });
     const bool model_chrmake_morph =
         (*reinterpret_cast<void* const*>(model_ins + kModelInsExtraDeformOffset) != nullptr) ||
         BbPortraitRemaster::IsChrMakePreviewActive();
@@ -405,6 +415,8 @@ void CollectGpuSkinningModelGlobal(const u8* model_ins, const u8* model_res,
     // Check whether `skin_cache` holds a ready-to-read pre-multiplied global bone array
     // (`shadow_buf = *(skin_cache + cur_slot * 8 + 0x20)` populated by `sub_21c8c50`).
     const bool is_global_bone = (model_res[kModelResIsGlobalBoneOffset] != 0u);
+    const bool model_has_inv_bind =
+        (*reinterpret_cast<const s32*>(model_res + kModelResHasInvBindOffset) != 0);
     const s32 model_bone_count = *reinterpret_cast<const s32*>(model_res + kModelResBoneCountOffset);
     const float* shadow_buf_bones = nullptr;
     if (is_global_bone && model_bone_count > 0 &&
@@ -442,7 +454,6 @@ void CollectGpuSkinningModelGlobal(const u8* model_ins, const u8* model_res,
     bool cached_global_bones_valid = false;
     u32 cached_global_bone_base = 0u;
     u32 cached_global_bone_count = 0u;
-    bool cached_global_has_inv_bind = false;
 
     for (s32 m = 0; m < mesh_count; ++m) {
         const u8* me = mesh_table + static_cast<std::size_t>(m) * kMeshEntryStride;
@@ -468,8 +479,9 @@ void CollectGpuSkinningModelGlobal(const u8* model_ins, const u8* model_res,
 
         ++g_cpu1_stage.snap.total_skinned_submeshes;
 
-        // Guard 1: Havok / XPBD Cloth (`GXModelIns+0x490` -> `+0x40` or dual-skin material).
-        if (model_xpbd_cloth || mat[kResolvedMatDualSkinOffset] != 0u) {
+        // Guard 1: Per-submesh Havok / XPBD Cloth (`0xfd4710`: `cloth_begin[group_sub_idx] != nullptr`).
+        const u16 group_sub_idx = *reinterpret_cast<const u16*>(me + kMeshEntryGroupSubIdxOffset);
+        if (cloth_provider.IsSubmeshCloth(group_sub_idx)) {
             ++g_cpu1_stage.snap.fb_xpbd_cloth;
             continue;
         }
@@ -584,8 +596,7 @@ void CollectGpuSkinningModelGlobal(const u8* model_ins, const u8* model_res,
                 continue;
             }
             const u32 bcnt = static_cast<u32>(model_bone_count);
-            if (cached_global_bones_valid &&
-                (shadow_buf_bones != nullptr || cached_global_has_inv_bind == mesh_has_inv_bind)) {
+            if (cached_global_bones_valid) {
                 task_bone_base = cached_global_bone_base;
                 task_bone_count = cached_global_bone_count;
             } else {
@@ -594,6 +605,79 @@ void CollectGpuSkinningModelGlobal(const u8* model_ins, const u8* model_res,
                     continue;
                 }
                 if (shadow_buf_bones != nullptr) {
+                    // Audit freshness check (`BB_GPU_SKINNING=2`): compare `shadow_buf` against
+                    // `mat_array` (* `inv_bind` when `model_res[0x1ec] != 0`, matching `sub_21c8c50:850`)
+                    // to verify whether `shadow_buf` is already updated at `0x1d6f9d0` or lags by 1 frame.
+                    if (GetGpuSkinningMode() == GpuSkinningMode::Audit &&
+                        IsSaneGuestPtr(mat_array_data) && mat_array_count >= bcnt &&
+                        (!model_has_inv_bind || IsSaneGuestPtr(inv_bind_base))) {
+                        const bool need_first =
+                            !g_gpu_skinning_audit_bones_logged.load(std::memory_order_relaxed);
+                        const bool need_motion_probe =
+                            !need_first &&
+                            !g_gpu_skinning_audit_bones_lag_logged.load(std::memory_order_relaxed) &&
+                            g_gpu_skinning_audit_bones_checks.load(std::memory_order_relaxed) < 600u;
+                        if (need_first || need_motion_probe) {
+                            g_gpu_skinning_audit_bones_checks.fetch_add(1u,
+                                                                        std::memory_order_relaxed);
+                            float max_abs_diff = 0.0f;
+                            float max_raw_diff = 0.0f;
+                            u32 diff_bones = 0u;
+                            for (u32 b = 0u; b < bcnt; ++b) {
+                                const float* sb_m = shadow_buf_bones + static_cast<std::size_t>(b) * 12u;
+                                const float* ma_m = mat_array_data + static_cast<std::size_t>(b) * 12u;
+                                GpuSkinBone3x4 expected{};
+                                if (model_has_inv_bind) {
+                                    MultiplyBone3x4(expected, ma_m,
+                                                    inv_bind_base + static_cast<std::size_t>(b) * 12u);
+                                } else {
+                                    std::memcpy(&expected, ma_m, sizeof(GpuSkinBone3x4));
+                                }
+                                const float* exp_f = expected.row0;
+                                float b_err = 0.0f;
+                                for (u32 k = 0u; k < 12u; ++k) {
+                                    const float e = std::fabs(sb_m[k] - exp_f[k]);
+                                    const float r = std::fabs(sb_m[k] - ma_m[k]);
+                                    if (e > b_err) b_err = e;
+                                    if (r > max_raw_diff) max_raw_diff = r;
+                                }
+                                if (b_err > max_abs_diff) {
+                                    max_abs_diff = b_err;
+                                }
+                                if (b_err > 1e-4f) {
+                                    ++diff_bones;
+                                }
+                            }
+                            if (need_first &&
+                                !g_gpu_skinning_audit_bones_logged.exchange(
+                                    true, std::memory_order_acq_rel)) {
+                                std::fprintf(
+                                    stderr,
+                                    "[VkGpuSkinning][audit-bones] bones=%u has_inv_bind(0x1ec)=%u "
+                                    "(mesh[0x04]=%u) | shadow_buf vs mat_array%s: "
+                                    "max_abs_diff=%.6e (diff_bones=%u/%u, raw_diff=%.6e) -> %s\n",
+                                    bcnt, model_has_inv_bind ? 1u : 0u,
+                                    mesh_has_inv_bind ? 1u : 0u,
+                                    model_has_inv_bind ? "*inv_bind" : "", max_abs_diff,
+                                    diff_bones, bcnt, max_raw_diff,
+                                    (max_abs_diff < 1e-4f) ? "IN-SYNC"
+                                                           : "DIFFERS (check lag/sub_21c8c50)");
+                            } else if (need_motion_probe && max_abs_diff > 1e-4f &&
+                                       !g_gpu_skinning_audit_bones_lag_logged.exchange(
+                                           true, std::memory_order_acq_rel)) {
+                                std::fprintf(
+                                    stderr,
+                                    "[VkGpuSkinning][audit-bones-motion] bones=%u "
+                                    "has_inv_bind(0x1ec)=%u | shadow_buf vs mat_array%s diverged "
+                                    "during motion: max_abs_diff=%.6e (diff_bones=%u/%u, "
+                                    "raw_diff=%.6e)\n",
+                                    bcnt, model_has_inv_bind ? 1u : 0u,
+                                    model_has_inv_bind ? "*inv_bind" : "", max_abs_diff,
+                                    diff_bones, bcnt, max_raw_diff);
+                            }
+                        }
+                    }
+
                     const u32 base_idx = static_cast<u32>(g_cpu1_stage.snap.bones.size());
                     g_cpu1_stage.snap.bones.resize(base_idx + bcnt);
                     std::memcpy(g_cpu1_stage.snap.bones.data() + base_idx, shadow_buf_bones,
@@ -603,13 +687,12 @@ void CollectGpuSkinningModelGlobal(const u8* model_ins, const u8* model_res,
                     cached_global_bones_valid = true;
                     cached_global_bone_base = base_idx;
                     cached_global_bone_count = bcnt;
-                    cached_global_has_inv_bind = mesh_has_inv_bind;
                     ++g_cpu1_stage.snap.shadow_buf_bone_hits;
                 } else if (IsSaneGuestPtr(mat_array_data) && mat_array_count >= bcnt &&
-                           (!mesh_has_inv_bind || IsSaneGuestPtr(inv_bind_base))) {
+                           (!model_has_inv_bind || IsSaneGuestPtr(inv_bind_base))) {
                     const u32 base_idx = static_cast<u32>(g_cpu1_stage.snap.bones.size());
                     g_cpu1_stage.snap.bones.resize(base_idx + bcnt);
-                    if (!mesh_has_inv_bind) {
+                    if (!model_has_inv_bind) {
                         std::memcpy(g_cpu1_stage.snap.bones.data() + base_idx, mat_array_data,
                                     static_cast<std::size_t>(bcnt) * sizeof(GpuSkinBone3x4));
                     } else {
@@ -624,7 +707,6 @@ void CollectGpuSkinningModelGlobal(const u8* model_ins, const u8* model_res,
                     cached_global_bones_valid = true;
                     cached_global_bone_base = base_idx;
                     cached_global_bone_count = bcnt;
-                    cached_global_has_inv_bind = mesh_has_inv_bind;
                     ++g_cpu1_stage.snap.mat_array_bone_fallbacks;
                 } else {
                     ++g_cpu1_stage.snap.fb_no_bone_palette;
@@ -775,6 +857,9 @@ VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& sched
     slot_allocator_.Reset(pool_.max_vertices, pool_.retire_grace_frames);
     g_gpu_skinning_max_tasks.store(pool_.max_tasks, std::memory_order_release);
     g_gpu_skinning_max_bones.store(pool_.max_bones, std::memory_order_release);
+    g_gpu_skinning_audit_bones_logged.store(false, std::memory_order_release);
+    g_gpu_skinning_audit_bones_lag_logged.store(false, std::memory_order_release);
+    g_gpu_skinning_audit_bones_checks.store(0u, std::memory_order_release);
     g_gpu_skinning_mode.store(static_cast<u8>(mode_), std::memory_order_release);
     g_gpu_skinning_enabled.store(true, std::memory_order_release);
 
