@@ -25,6 +25,7 @@
 #include "render/dynamic_state.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/vk_bindless_registry.h"
 #include "render/vk_gpu_profiler.h"
 #include "shim/bbport_portrait_remaster.h"
 #include "shim/bbport_settings.h"
@@ -111,8 +112,54 @@ constexpr std::size_t kRefBufIsMutableVbOffset = 0x40u;
 
 constexpr std::size_t kResolvedMatDispMaskOffset = 0x08u;
 constexpr std::size_t kResolvedMatFlagsOffset = 0x18u;
+constexpr std::size_t kResolvedMatStencilBit2Offset = 0x25u;
+constexpr std::size_t kResolvedMatStencilBit4Offset = 0x29u;
 constexpr std::size_t kResolvedMatFlverMatPtrOffset = 0x88u;
+constexpr std::size_t kResolvedMatTexBeginOffset = 0xb8u;
+constexpr std::size_t kResolvedMatTexEndOffset = 0xc0u;
+constexpr std::size_t kMatTexEntryStride = 0x38u;
+constexpr std::size_t kMatTexEntrySlotOffset = 0x00u;
+constexpr std::size_t kMatTexEntrySlotObjOffset = 0x08u;
+constexpr std::size_t kMatTexEntryTypeOffset = 0x10u;
+constexpr std::size_t kMatTexEntryUvScaleXOffset = 0x14u;
+constexpr std::size_t kMatTexEntryUvScaleYOffset = 0x18u;
+constexpr std::size_t kMatTexEntryWrapUOffset = 0x1cu;
+constexpr std::size_t kMatTexEntryWrapVOffset = 0x1du;
+constexpr std::size_t kMatTexEntrySemNameOffset = 0x20u;
+constexpr std::size_t kMatTexEntryOvrKeyOffset = 0x28u;
+constexpr u64 kVmaVtblCgShaderResourceView = 0x0535f460ULL;
+constexpr std::size_t kCgSrvTSharpOffset = 0x10u;
+constexpr std::size_t kFlverMatSpxStrDataOffset = 0x58u;
+constexpr std::size_t kFlverMatSpxStrLenOffset = 0x68u;
+constexpr std::size_t kFlverMatSpxStrCapOffset = 0x70u;
 constexpr std::size_t kFlverMatAlphaTestFlagOffset = 0x8cu;
+constexpr std::size_t kFlverMatNoShadowRecvOffset = 0x90u;
+constexpr std::size_t kFlverMatActiveParamBeginOffset = 0xb8u;
+constexpr std::size_t kFlverMatActiveParamEndOffset = 0xc0u;
+constexpr std::size_t kFlverMatCbStatePtrOffset = 0x128u;
+constexpr std::size_t kCbStateDataPtrOffset = 0x08u;
+constexpr std::size_t kCbStateRegCountOffset = 0x18u;
+constexpr u64 kMatParamVfn10Dispatch = 0x00e4c450ULL;
+constexpr u64 kMatParamVfn10ScaledColor = 0x00e4ca90ULL;
+constexpr u64 kMatParamVfn10SpecularPower = 0x022f86b0ULL;
+constexpr u64 kMatParamVfn10AlphaCutout = 0x022f78b0ULL;
+constexpr u64 kMatParamApplyFnBasic = 0x00e4c2e0ULL;
+constexpr std::size_t kMatParamApplyCbFnPtrOffset = 0x20u;
+constexpr std::size_t kMatParamRegIndexOffset = 0x30u;
+constexpr std::size_t kMatParamCompIndexOffset = 0x34u;
+constexpr std::size_t kMatParamElemCountOffset = 0x38u;
+constexpr std::size_t kMatParamValueVec4Offset = 0x50u;
+constexpr std::size_t kMatParamColorScaleOffset = 0x64u;
+constexpr std::size_t kMatParamSpecPowerVec3Offset = 0x10u;
+constexpr std::size_t kMatParamAlphaRefIntOffset = 0x10u;
+constexpr std::size_t kMatParamAlphaDitherIntOffset = 0x14u;
+constexpr std::size_t kMatParamAlphaRegIdxOffset = 0x18u;
+constexpr std::size_t kMatParamAlphaPassObjOffset = 0x20u;
+constexpr std::size_t kEmitParamsModListenerOffset = 0x10u;
+constexpr std::size_t kEmitParamsParamOvrOffset = 0x18u;
+constexpr std::size_t kEmitParamsCustomHookOffset = 0x20u;
+constexpr std::size_t kEmitParamsTexOvrOffset = 0xa0u;
+constexpr std::size_t kDrawParamInstAlphaOffset = 0xecu;
 // Note: `resolvedMat[0x1d]` (`flverMat[0xa5]`) is dual-SRV bone binding (`0x21d0735`), NOT `is_skinned`.
 // `resolvedMat[0x2c]` (`flverMat[0xa6]`) is dual-buffer Motion Blur (`sub_21d0640:2275`), NOT cloth.
 // Per-submesh cloth is strictly `ResolveGpuSkinClothVbProviderFromHook`.
@@ -137,9 +184,14 @@ static_assert(sizeof(SkinShadowPushConstants) == 80u);
 
 std::atomic<bool> g_gpu_skinning_enabled{false};
 std::atomic<u8> g_gpu_skinning_mode{static_cast<u8>(GpuSkinningMode::Off)};
+std::atomic<bool> g_gpu_skin_gbuf_enabled{false};
+std::atomic<u8> g_gpu_skin_gbuf_mode{static_cast<u8>(GpuSkinGbufMode::Off)};
 std::atomic<u32> g_gpu_skinning_max_verts{1'048'576u};
 std::atomic<u32> g_gpu_skinning_max_tasks{4'096u};
 std::atomic<u32> g_gpu_skinning_max_bones{32'768u};
+std::mutex g_gbuf_spx_rej_mutex;
+std::unordered_set<std::string> g_gbuf_spx_rej_logged;
+u32 g_gbuf_spx_rej_count{0u};
 // Per-passId armed Skinned Shadow MDI view index (`0` = unarmed, `view_idx + 1` = armed).
 std::array<std::atomic<u32>, 64u> g_armed_shadow_view_by_pass{};
 // Nesting depth inside `GameEngine_ScenePass_Execute` (`0x0ec4ec0`) so frame sealing defers until
@@ -311,6 +363,15 @@ GpuSkinningSeqRing<GpuSkinningCpuSnapshot, kGpuSkinningSeqRingSlots> g_skin_seq_
     return "Unknown";
 }
 
+[[nodiscard]] const char* GbufModeToString(GpuSkinGbufMode mode) noexcept {
+    switch (mode) {
+    case GpuSkinGbufMode::Off: return "Off";
+    case GpuSkinGbufMode::Active: return "Active(PhaseA-Audit)";
+    case GpuSkinGbufMode::Audit: return "Audit";
+    }
+    return "Unknown";
+}
+
 struct ParsedSkinnedVfmt {
     bool valid{false};
     bool has_tangent{false};
@@ -323,6 +384,7 @@ struct ParsedSkinnedVfmt {
     u8 bi_off{0u};
     u8 bw_off{0u};
     u16 flags{0u};
+    GpuSkinGbufVfmt gbuf{};
 };
 
 [[nodiscard]] ParsedSkinnedVfmt ParseSkinnedVertexLayout(const u8* layout_table, u32 layout_count,
@@ -355,6 +417,7 @@ struct ParsedSkinnedVfmt {
         if (!IsSaneGuestPtr(elems) || elem_count == 0u || elem_count > 32u) {
             return;
         }
+        ScanGpuSkinGbufVertexElems(elems, elem_count, stream_stride, is_stream1, out.gbuf);
         for (u32 ei = 0u; ei < elem_count; ++ei) {
             const u8* ve = elems + static_cast<std::size_t>(ei) * kVertexElemStride;
             const u32 sem = *reinterpret_cast<const u32*>(ve + kVertexElemSemanticOffset);
@@ -484,6 +547,449 @@ void LogAuditUnsupportedVfmt(const u8* model_res, s32 mesh_idx, const char* reas
         vb1_stride, l1.c_str());
 }
 
+// Sealed Step 3.2B-1 helper: extracts UTF-16LE SPX shader stem pointer & ASCII preview from `flverMat`.
+void ExtractFlverSpxStem(const u8* flver_mat, const char16_t*& out_ptr, std::size_t& out_len,
+                         char (&out_ascii)[48]) noexcept {
+    out_ptr = nullptr;
+    out_len = 0u;
+    out_ascii[0] = '\0';
+    if (!IsSaneGuestPtr(flver_mat)) {
+        return;
+    }
+    const u64 len = *reinterpret_cast<const u64*>(flver_mat + kFlverMatSpxStrLenOffset);
+    const u64 cap = *reinterpret_cast<const u64*>(flver_mat + kFlverMatSpxStrCapOffset);
+    if (len == 0u || len > 256u) {
+        return;
+    }
+    const char16_t* spx =
+        (cap >= 8u)
+            ? *reinterpret_cast<const char16_t* const*>(flver_mat + kFlverMatSpxStrDataOffset)
+            : reinterpret_cast<const char16_t*>(flver_mat + kFlverMatSpxStrDataOffset);
+    if (!IsSaneGuestPtr(spx)) {
+        return;
+    }
+    out_ptr = spx;
+    out_len = static_cast<std::size_t>(len);
+    std::size_t n = 0u;
+    while (n + 1u < sizeof(out_ascii) && n < out_len) {
+        const u16 ch = static_cast<u16>(spx[n]);
+        out_ascii[n++] = (ch >= 0x20u && ch < 0x7Fu) ? static_cast<char>(ch) : '?';
+    }
+    out_ascii[n] = '\0';
+}
+
+void LogGbufSpxRejectedOnce(const char* spx_ascii, u32 mat_flags, u32 info8c,
+                            s32 mesh_idx) noexcept {
+    const char* stem = (spx_ascii && spx_ascii[0] != '\0') ? spx_ascii : "<empty>";
+    u32 idx = 0u;
+    {
+        std::scoped_lock lk(g_gbuf_spx_rej_mutex);
+        if (g_gbuf_spx_rej_count >= 5u) {
+            return;
+        }
+        if (!g_gbuf_spx_rej_logged.emplace(stem).second) {
+            return;
+        }
+        idx = ++g_gbuf_spx_rej_count;
+    }
+    std::fprintf(stderr,
+                 "[VkGpuSkinning][gbuf_spx_rej] #%u spx=\"%s\" mat_flags=0x%x info8c=%u mesh=%d\n",
+                 idx, stem, mat_flags, info8c, mesh_idx);
+}
+
+template <std::size_t N>
+[[nodiscard]] bool U16EqualsAsciiSkin(const char16_t* str, const char (&lit)[N]) noexcept {
+    if (!str) {
+        return false;
+    }
+    constexpr std::size_t nlen = N - 1u;
+    for (std::size_t i = 0u; i < nlen; ++i) {
+        if (static_cast<u16>(str[i]) != static_cast<u8>(lit[i])) {
+            return false;
+        }
+    }
+    return str[nlen] == 0u;
+}
+
+[[nodiscard]] int MapSkinTextureSemanticToMatSlot(const char16_t* sem_name, u32 tex_type,
+                                                  s32 ps_slot) noexcept {
+    if (IsSaneGuestPtr(sem_name) && sem_name[0] != 0u) {
+        if (U16EqualsAsciiSkin(sem_name, "g_DiffuseTexture") ||
+            U16EqualsAsciiSkin(sem_name, "g_Diffuse")) {
+            return static_cast<int>(kMatTexDiffuse0);
+        }
+        if (U16EqualsAsciiSkin(sem_name, "g_BumpmapTexture")) {
+            return static_cast<int>(kMatTexNormal0);
+        }
+        if (U16EqualsAsciiSkin(sem_name, "g_SpecularTexture")) {
+            return static_cast<int>(kMatTexSpec0);
+        }
+        if (U16EqualsAsciiSkin(sem_name, "g_ShininessTexture")) {
+            return static_cast<int>(kMatTexShininess0);
+        }
+        if (U16EqualsAsciiSkin(sem_name, "g_DiffuseTexture2")) {
+            return static_cast<int>(kMatTexDiffuse1);
+        }
+        if (U16EqualsAsciiSkin(sem_name, "g_BumpmapTexture2")) {
+            return static_cast<int>(kMatTexNormal1);
+        }
+        if (U16EqualsAsciiSkin(sem_name, "g_SpecularTexture2")) {
+            return static_cast<int>(kMatTexSpec1);
+        }
+        if (U16EqualsAsciiSkin(sem_name, "g_ShininessTexture2")) {
+            return static_cast<int>(kMatTexShininess1);
+        }
+        if (U16EqualsAsciiSkin(sem_name, "g_BlendMaskTexture")) {
+            return static_cast<int>(kMatTexBlendMask);
+        }
+        if (U16EqualsAsciiSkin(sem_name, "g_DetailBumpmapTexture")) {
+            return static_cast<int>(kMatTexDetailBump);
+        }
+        return -1;
+    }
+    switch (tex_type) {
+    case 1u: return (ps_slot == 0) ? static_cast<int>(kMatTexDiffuse0) : -1;
+    case 2u: return (ps_slot == 1) ? static_cast<int>(kMatTexSpec0) : -1;
+    case 3u: return (ps_slot == 2) ? static_cast<int>(kMatTexShininess0) : -1;
+    case 5u: return (ps_slot == 3) ? static_cast<int>(kMatTexNormal0) : -1;
+    case 6u: return (ps_slot == 4) ? static_cast<int>(kMatTexDetailBump) : -1;
+    case 9u: return static_cast<int>(kMatTexBlendMask);
+    default: return -1;
+    }
+}
+
+[[nodiscard]] u32 EncodeFlverWrapModeSkin(u8 wrap_u, u8 wrap_v) noexcept {
+    if (wrap_u != 0u && wrap_v != 0u) return 0u;
+    if (wrap_u == 0u && wrap_v == 0u) return 1u;
+    return (wrap_u == 0u) ? 2u : 3u;
+}
+
+/// Sealed Step 3.2B-1 material texture + CB extractor (1:1 parity with Module 2 `extractMaterial`
+/// + `evalCb[24]` `g_BloodAmount`; uses `PS4_SYSV_ABI` on every guest vtable call!).
+void ExtractSkinnedGbufMaterialCpu1(const u8* resolved_mat, const u8* flver_mat, void* tex_ovr,
+                                    u64 ge_image_base, GpuSkinGbufCpuCandidate& out) noexcept {
+    u64 h = 0xcbf29ce484222325ULL;
+    auto mix64 = [&](u64 v) noexcept {
+        h ^= v;
+        h *= 0x100000001b3ULL;
+    };
+    auto mix_f32 = [&](float f) noexcept {
+        u32 bits = 0u;
+        std::memcpy(&bits, &f, 4u);
+        mix64(bits);
+    };
+
+    mix64(out.bucket);
+    mix64(out.mat_flags);
+    mix64(out.info8c);
+    mix64(out.cull_none);
+
+    // 1. Extract texture VAs, sRGB mask, UV scales, wrap modes & forward raw 8-dword T#s to Bindless.
+    if (IsSaneGuestPtr(resolved_mat) && ge_image_base != 0ULL) {
+        const u8* base =
+            *reinterpret_cast<const u8* const*>(resolved_mat + kResolvedMatTexBeginOffset);
+        const u8* end =
+            *reinterpret_cast<const u8* const*>(resolved_mat + kResolvedMatTexEndOffset);
+        if (IsSaneGuestPtr(base) && IsSaneGuestPtr(end) && end > base) {
+            const std::size_t count = static_cast<std::size_t>(end - base) / kMatTexEntryStride;
+            if (count > 0u && count <= 32u) {
+                const u64 expected_srv_vtbl = ge_image_base + kVmaVtblCgShaderResourceView;
+                using GetPtrFn = const u8*(PS4_SYSV_ABI*)(void*);
+                using GetTexOvrFn = const u8*(PS4_SYSV_ABI*)(void*, u32);
+                u8 group_wrap_set = 0u;
+                u32 collected_tsharps[12][8];
+                u32 collected_count = 0u;
+
+                for (std::size_t i = 0u; i < count; ++i) {
+                    const u8* entry = base + i * kMatTexEntryStride;
+                    const s32 ps_slot = *reinterpret_cast<const s32*>(entry + kMatTexEntrySlotOffset);
+                    const u32 tex_type = *reinterpret_cast<const u32*>(entry + kMatTexEntryTypeOffset);
+                    const char16_t* sem_name = *reinterpret_cast<const char16_t* const*>(
+                        entry + kMatTexEntrySemNameOffset);
+                    const int dst_idx = MapSkinTextureSemanticToMatSlot(sem_name, tex_type, ps_slot);
+                    if (dst_idx < 0 || dst_idx >= static_cast<int>(kMatTexSlotCount)) {
+                        continue;
+                    }
+
+                    const u32 wrap_mode = EncodeFlverWrapModeSkin(entry[kMatTexEntryWrapUOffset],
+                                                                  entry[kMatTexEntryWrapVOffset]);
+                    auto set_group_wrap = [&](u32 group, bool force) noexcept {
+                        const u8 bit = static_cast<u8>(1u << group);
+                        if (force || (group_wrap_set & bit) == 0u) {
+                            group_wrap_set |= bit;
+                            out.sampler_wrap_pack =
+                                (out.sampler_wrap_pack & ~(3u << (group * 2u))) |
+                                (wrap_mode << (group * 2u));
+                        }
+                    };
+                    const float sx = *reinterpret_cast<const float*>(entry + kMatTexEntryUvScaleXOffset);
+                    const float sy = *reinterpret_cast<const float*>(entry + kMatTexEntryUvScaleYOffset);
+                    const bool scale_ok =
+                        std::isfinite(sx) && std::isfinite(sy) && sx != 0.0f && sy != 0.0f;
+                    if (dst_idx == 0) {
+                        set_group_wrap(0u, true);
+                        if (scale_ok) { out.uv_scale01[0] = sx; out.uv_scale01[1] = sy; }
+                    } else if (dst_idx == 1) {
+                        set_group_wrap(0u, false);
+                        if (scale_ok) { out.uv_scale23[0] = sx; out.uv_scale23[1] = sy; }
+                    } else if (dst_idx == 2 || dst_idx == 3) {
+                        set_group_wrap(0u, false);
+                    } else if (dst_idx == 4) {
+                        set_group_wrap(1u, true);
+                        if (scale_ok) { out.uv_scale01[2] = sx; out.uv_scale01[3] = sy; }
+                    } else if (dst_idx == 5 || dst_idx == 6 || dst_idx == 7) {
+                        set_group_wrap(1u, false);
+                    } else if (dst_idx == 8) {
+                        set_group_wrap(1u, false);
+                        if (scale_ok) { out.uv_scale23[2] = sx; out.uv_scale23[3] = sy; }
+                    } else if (dst_idx == 9) {
+                        set_group_wrap(2u, true);
+                    }
+
+                    const u8* tex_wrap = nullptr;
+                    if (IsSaneGuestPtr(tex_ovr)) {
+                        const u32 ovr_key =
+                            *reinterpret_cast<const u32*>(entry + kMatTexEntryOvrKeyOffset);
+                        void* const* ovt = *reinterpret_cast<void* const* const*>(tex_ovr);
+                        if (IsSaneGuestPtr(ovt) && IsSaneGuestPtr(ovt[3])) {
+                            const u8* w = reinterpret_cast<GetTexOvrFn>(ovt[3])(tex_ovr, ovr_key);
+                            if (IsSaneGuestPtr(w)) {
+                                tex_wrap = w;
+                            }
+                        }
+                    }
+                    if (!tex_wrap) {
+                        void* slot_obj =
+                            *reinterpret_cast<void* const*>(entry + kMatTexEntrySlotObjOffset);
+                        if (!IsSaneGuestPtr(slot_obj)) {
+                            continue;
+                        }
+                        void* const* svt = *reinterpret_cast<void* const* const*>(slot_obj);
+                        if (!IsSaneGuestPtr(svt) || !IsSaneGuestPtr(svt[3])) {
+                            continue;
+                        }
+                        tex_wrap = reinterpret_cast<GetPtrFn>(svt[3])(slot_obj);
+                        if (!IsSaneGuestPtr(tex_wrap)) {
+                            continue;
+                        }
+                    }
+                    void* const* wvt = *reinterpret_cast<void* const* const*>(tex_wrap);
+                    if (!IsSaneGuestPtr(wvt) || !IsSaneGuestPtr(wvt[3])) {
+                        continue;
+                    }
+                    const u8* srv =
+                        reinterpret_cast<GetPtrFn>(wvt[3])(const_cast<u8*>(tex_wrap));
+                    if (!IsSaneGuestPtr(srv) ||
+                        *reinterpret_cast<const u64*>(srv) != expected_srv_vtbl) {
+                        continue;
+                    }
+                    const u64 q0 = *reinterpret_cast<const u64*>(srv + kCgSrvTSharpOffset);
+                    const u64 q1 = *reinterpret_cast<const u64*>(srv + kCgSrvTSharpOffset + 8u);
+                    if (((q1 >> 60u) & 0xFu) != 9u) { // Gcn::ImageType::Color2D
+                        continue;
+                    }
+                    const u64 guest_va = (q0 & ((1ULL << 38u) - 1ULL)) << 8u;
+                    if (guest_va == 0ULL) {
+                        continue;
+                    }
+                    const u32 data_fmt = static_cast<u32>((q0 >> 52u) & 0x3Fu);
+                    const u32 num_fmt = static_cast<u32>((q0 >> 58u) & 0xFu);
+                    const bool is_srgb =
+                        (num_fmt == 9u) &&
+                        (data_fmt == 1u || data_fmt == 3u || data_fmt == 10u || data_fmt == 35u ||
+                         data_fmt == 36u || data_fmt == 37u || data_fmt == 41u);
+                    out.tex_guest_addrs[dst_idx] = guest_va;
+                    out.tex_present_mask |= static_cast<u16>(1u << dst_idx);
+                    if (is_srgb) {
+                        out.tex_srgb_mask |= static_cast<u16>(1u << dst_idx);
+                    }
+                    if (collected_count < 12u) {
+                        std::memcpy(collected_tsharps[collected_count], srv + kCgSrvTSharpOffset, 32u);
+                        ++collected_count;
+                    }
+                }
+                if (collected_count > 0u) {
+                    BindlessRegistry::NoteMaterialTexTSharpsGlobal(&collected_tsharps[0][0],
+                                                                   collected_count);
+                }
+            }
+        }
+    }
+
+    // 2. Evaluate static `flverMat` CB constants (`diff`, `spec`, `gloss`, `alpha_ref`, `dither`,
+    //    `alpha_pass`, and `blood_amount = evalCb[24]`).
+    if (IsSaneGuestPtr(flver_mat)) {
+        const u8* cb_state =
+            *reinterpret_cast<const u8* const*>(flver_mat + kFlverMatCbStatePtrOffset);
+        if (IsSaneGuestPtr(cb_state)) {
+            const float* cb_data =
+                *reinterpret_cast<const float* const*>(cb_state + kCbStateDataPtrOffset);
+            const u32 reg_count = *reinterpret_cast<const u32*>(cb_state + kCbStateRegCountOffset);
+            if (IsSaneGuestPtr(cb_data) && reg_count > 0u && reg_count <= 64u) {
+                const u32 dwords = std::min<u32>(reg_count * 4u, 32u);
+                const u32 eval_regs = dwords / 4u;
+                float eval_cb[32]{};
+                std::memcpy(eval_cb, cb_data, static_cast<std::size_t>(dwords) * sizeof(float));
+
+                if (ge_image_base != 0ULL) {
+                    void* const* p_begin = *reinterpret_cast<void* const* const*>(
+                        flver_mat + kFlverMatActiveParamBeginOffset);
+                    void* const* p_end = *reinterpret_cast<void* const* const*>(
+                        flver_mat + kFlverMatActiveParamEndOffset);
+                    if (IsSaneGuestPtr(p_begin) && IsSaneGuestPtr(p_end) && p_end > p_begin) {
+                        const std::size_t param_count = static_cast<std::size_t>(p_end - p_begin);
+                        if (param_count <= 256u) {
+                            const u64 vfn_scaled = ge_image_base + kMatParamVfn10ScaledColor;
+                            const u64 vfn_dispatch = ge_image_base + kMatParamVfn10Dispatch;
+                            const u64 vfn_spec = ge_image_base + kMatParamVfn10SpecularPower;
+                            const u64 vfn_alpha = ge_image_base + kMatParamVfn10AlphaCutout;
+                            const u64 fn_basic = ge_image_base + kMatParamApplyFnBasic;
+                            for (std::size_t pi = 0u; pi < param_count; ++pi) {
+                                const auto* param = static_cast<const u8*>(p_begin[pi]);
+                                if (!IsSaneGuestPtr(param)) continue;
+                                const auto* vtbl = *reinterpret_cast<const u64* const*>(param);
+                                if (!IsSaneGuestPtr(vtbl)) continue;
+                                const u64 vfn10 = vtbl[2];
+                                if (vfn10 == vfn_scaled) {
+                                    const u32 reg_idx = *reinterpret_cast<const u32*>(
+                                        param + kMatParamRegIndexOffset);
+                                    if (reg_idx < eval_regs) {
+                                        const float scale = *reinterpret_cast<const float*>(
+                                            param + kMatParamColorScaleOffset);
+                                        const auto* vals = reinterpret_cast<const float*>(
+                                            param + kMatParamValueVec4Offset);
+                                        eval_cb[reg_idx * 4u + 0u] = vals[0] * scale;
+                                        eval_cb[reg_idx * 4u + 1u] = vals[1] * scale;
+                                        eval_cb[reg_idx * 4u + 2u] = vals[2] * scale;
+                                        eval_cb[reg_idx * 4u + 3u] = 1.0f;
+                                    }
+                                } else if (vfn10 == vfn_spec) {
+                                    if (2u < eval_regs) {
+                                        const auto* sp = reinterpret_cast<const float*>(
+                                            param + kMatParamSpecPowerVec3Offset);
+                                        eval_cb[8u] = sp[0];
+                                        eval_cb[9u] = sp[1];
+                                        eval_cb[10u] = sp[2];
+                                        eval_cb[11u] = 0.0f;
+                                    }
+                                } else if (vfn10 == vfn_alpha) {
+                                    const s32 reg_s = *reinterpret_cast<const s32*>(
+                                        param + kMatParamAlphaRegIdxOffset);
+                                    if (reg_s >= 0 && static_cast<u32>(reg_s) < eval_regs) {
+                                        const auto* p20 = *reinterpret_cast<const u8* const*>(
+                                            param + kMatParamAlphaPassObjOffset);
+                                        const float alpha_pass =
+                                            (IsSaneGuestPtr(p20) &&
+                                             *reinterpret_cast<const u32*>(p20 + 0x10u) != 0u)
+                                                ? 1.0f
+                                                : 0.0f;
+                                        const u32 p10 = *reinterpret_cast<const u32*>(
+                                            param + kMatParamAlphaRefIntOffset);
+                                        const u32 p14 = *reinterpret_cast<const u32*>(
+                                            param + kMatParamAlphaDitherIntOffset);
+                                        const u32 base_dw = static_cast<u32>(reg_s) * 4u;
+                                        if (p10 != 0u) {
+                                            eval_cb[base_dw + 0u] =
+                                                (static_cast<float>(p10) - 0.0001f) / 255.0f;
+                                            eval_cb[base_dw + 1u] = static_cast<float>(p14) / 255.0f;
+                                        } else {
+                                            eval_cb[base_dw + 0u] = -100.0f;
+                                            eval_cb[base_dw + 1u] = 0.0f;
+                                        }
+                                        eval_cb[base_dw + 2u] = alpha_pass;
+                                        eval_cb[base_dw + 3u] = 0.0f;
+                                    }
+                                } else if (vfn10 == vfn_dispatch) {
+                                    u64 apply_fn = *reinterpret_cast<const u64*>(
+                                        param + kMatParamApplyCbFnPtrOffset);
+                                    if ((apply_fn & 1ULL) != 0ULL) {
+                                        const std::ptrdiff_t adj =
+                                            *reinterpret_cast<const std::ptrdiff_t*>(
+                                                param + kMatParamApplyCbFnPtrOffset + 8u);
+                                        const auto* adj_obj = param + adj;
+                                        if (IsSaneGuestPtr(adj_obj)) {
+                                            const auto* adj_vtbl =
+                                                *reinterpret_cast<const u64* const*>(adj_obj);
+                                            if (IsSaneGuestPtr(adj_vtbl)) {
+                                                apply_fn = *reinterpret_cast<const u64*>(
+                                                    reinterpret_cast<const u8*>(adj_vtbl) +
+                                                    (apply_fn - 1ULL));
+                                            }
+                                        }
+                                    }
+                                    if (apply_fn == fn_basic) {
+                                        const u32 reg_idx = *reinterpret_cast<const u32*>(
+                                            param + kMatParamRegIndexOffset);
+                                        const u32 elem_cnt = *reinterpret_cast<const u32*>(
+                                            param + kMatParamElemCountOffset);
+                                        const auto* vals = reinterpret_cast<const float*>(
+                                            param + kMatParamValueVec4Offset);
+                                        if (reg_idx < eval_regs) {
+                                            if (elem_cnt >= 2u) {
+                                                std::memcpy(eval_cb + reg_idx * 4u, vals, 16u);
+                                            } else {
+                                                const u32 comp = *reinterpret_cast<const u32*>(
+                                                    param + kMatParamCompIndexOffset);
+                                                if (comp < 4u) {
+                                                    eval_cb[reg_idx * 4u + comp] = vals[0];
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (u32 i = 0u; i < 3u && i < dwords; ++i) {
+                    if (std::isfinite(eval_cb[i])) out.diffuse_tint[i] = eval_cb[i];
+                }
+                for (u32 i = 0u; i < 3u && (4u + i) < dwords; ++i) {
+                    if (std::isfinite(eval_cb[4u + i])) out.spec_tint[i] = eval_cb[4u + i];
+                }
+                if (8u < dwords && std::isfinite(eval_cb[8u])) {
+                    out.gloss_scale = eval_cb[8u] * 0.00390625f;
+                }
+                if (20u < dwords && std::isfinite(eval_cb[20u])) {
+                    out.alpha_ref = eval_cb[20u];
+                }
+                if (21u < dwords && std::isfinite(eval_cb[21u])) {
+                    out.dither_scale = eval_cb[21u];
+                }
+                if (22u < dwords && std::isfinite(eval_cb[22u])) {
+                    out.alpha_pass = eval_cb[22u];
+                }
+                if (24u < dwords && std::isfinite(eval_cb[24u])) {
+                    out.blood_amount = eval_cb[24u];
+                }
+            }
+        }
+    }
+
+    for (u32 i = 0u; i < kMatTexSlotCount; ++i) {
+        mix64(out.tex_guest_addrs[i]);
+    }
+    mix64((static_cast<u64>(out.tex_srgb_mask) << 16u) | out.tex_present_mask);
+    mix64(out.sampler_wrap_pack);
+    for (u32 i = 0u; i < 4u; ++i) {
+        mix_f32(out.uv_scale01[i]);
+        mix_f32(out.uv_scale23[i]);
+    }
+    for (u32 i = 0u; i < 3u; ++i) {
+        mix_f32(out.diffuse_tint[i]);
+        mix_f32(out.spec_tint[i]);
+    }
+    mix_f32(out.alpha_pass);
+    mix_f32(out.gloss_scale);
+    mix_f32(out.alpha_ref);
+    mix_f32(out.dither_scale);
+    h ^= h >> 33u;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33u;
+    out.mat_key_hash = (h != 0ULL) ? h : 1ULL;
+}
+
 } // namespace
 
 bool GpuSkinningEnabledGlobal() noexcept {
@@ -498,6 +1004,14 @@ bool IsGpuSkinningShadowMdiActiveGlobal() noexcept {
     return IsGpuSkinningShadowMdiSkipEffective(
         GetGpuSkinningMode(),
         BbSettings::Get().dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed));
+}
+
+bool GpuSkinGbufAuditEnabledGlobal() noexcept {
+    return g_gpu_skin_gbuf_enabled.load(std::memory_order_relaxed);
+}
+
+GpuSkinGbufMode GetGpuSkinGbufMode() noexcept {
+    return static_cast<GpuSkinGbufMode>(g_gpu_skin_gbuf_mode.load(std::memory_order_relaxed));
 }
 
 bool BeginGpuSkinShadowViewGlobal(const GpuSkinShadowViewDesc& desc, u64& out_snap_seq,
@@ -1063,6 +1577,7 @@ GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
                     PackGpuSkinAttr0(vfmt.pos_off, vfmt.nrm_off, vfmt.tan_off, vfmt.bi_off);
                 cpu_task.attr_pack1 = PackGpuSkinAttr1(vfmt.bw_off, vfmt.flags);
                 cpu_task.entity_hash_lo = ehash_lo;
+                cpu_task.gbuf_vfmt_meta = PackGpuSkinGbufVfmtMeta(vfmt.gbuf);
 
                 g_cpu1_stage.snap.tasks.push_back(cpu_task);
                 g_cpu1_stage.snap.total_verts_planned += eff_vert_cnt;
@@ -1332,6 +1847,375 @@ GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
     return shadow_res;
 }
 
+void CollectGpuSkinningGbufAuditGlobal(const void* entity_id, const u8* model_res,
+                                       const u8* skin_cache, const u8* emit_params,
+                                       const u8* draw_param_src, u64 cloth_hook_vtbl,
+                                       u32 pass_mode, u32 layer, u64 disp_lo, u64 disp_hi,
+                                       u64 vis_lo, u64 vis_hi, u32 requested_lod,
+                                       u64 ge_image_base) noexcept {
+    if (!GpuSkinGbufAuditEnabledGlobal() || !GpuSkinningEnabledGlobal()) [[likely]] {
+        return;
+    }
+    if (!IsSaneGuestPtr(entity_id) || !IsSaneGuestPtr(model_res) ||
+        model_res[kModelResGpuReadyOffset] == 0u) {
+        return;
+    }
+    // Lock-free fast-reject: rigid `<Map>` / `<Obj>` models exit in ~10 ns without a mutex.
+    const s32 pre_bone_count = *reinterpret_cast<const s32*>(model_res + kModelResBoneCountOffset);
+    if (!IsSaneGuestPtr(skin_cache) || pre_bone_count <= 0) {
+        return;
+    }
+    const s32 mesh_count = *reinterpret_cast<const s32*>(model_res + kModelResMeshCountOffset);
+    if (mesh_count <= 0 || mesh_count > 512) {
+        return;
+    }
+    const u8* mesh_table =
+        *reinterpret_cast<const u8* const*>(model_res + kModelResMeshTableOffset);
+    const u8* ib_table = *reinterpret_cast<const u8* const*>(model_res + kModelResIbTableOffset);
+    void* const* mat_table =
+        *reinterpret_cast<void* const* const*>(model_res + kModelResMatTableOffset);
+    void* const* mat_table_end =
+        *reinterpret_cast<void* const* const*>(model_res + kModelResMatTableEndOffset);
+    if (!IsSaneGuestPtr(mesh_table) || !IsSaneGuestPtr(ib_table) || !IsSaneGuestPtr(mat_table) ||
+        !IsSaneGuestPtr(mat_table_end) || mat_table_end < mat_table) {
+        return;
+    }
+    const std::size_t mat_table_count = static_cast<std::size_t>(mat_table_end - mat_table);
+
+    const u32 max_lod = *reinterpret_cast<const u32*>(model_res + kModelResMaxLodOffset);
+    const u32 lod_bitmask = *reinterpret_cast<const u32*>(model_res + kModelResLodBitmaskOffset);
+    const u32 effective_lod = ResolveFlverEffectiveLod(requested_lod, max_lod, lod_bitmask);
+
+    // Quick lock-free visible-skinned-submesh count (avoids mutex on rigid 1-bone props).
+    u32 vis_skinned_cnt = 0u;
+    for (s32 m = 0; m < mesh_count; ++m) {
+        const u8* me = mesh_table + static_cast<std::size_t>(m) * kMeshEntryStride;
+        if ((*reinterpret_cast<const u32*>(me + kMeshEntryFlagsOffset) & 1u) == 0u) continue;
+        const u16 entry_lod_mask = *reinterpret_cast<const u16*>(me + kMeshEntryLodMaskOffset);
+        if (effective_lod >= 16u || ((entry_lod_mask >> effective_lod) & 1u) == 0u) continue;
+        if (m < 64) {
+            if (((vis_lo >> static_cast<u32>(m)) & 1ULL) == 0ULL) continue;
+        } else if (m < 128) {
+            if (((vis_hi >> static_cast<u32>(m - 64)) & 1ULL) == 0ULL) continue;
+        }
+        const bool me_is_skinned =
+            (me[kMeshEntryHasInvBindOffset] != 0u) ||
+            (*reinterpret_cast<const u16*>(me + kMeshEntryPaletteCountOffset) != 0u);
+        if (!me_is_skinned) continue;
+        const u16 mat_idx = *reinterpret_cast<const u16*>(me + kMeshEntryMatIndexOffset);
+        if (mat_idx >= mat_table_count) continue;
+        const auto* mat = static_cast<const u8*>(mat_table[mat_idx]);
+        if (!IsSaneGuestPtr(mat)) continue;
+        const u64 mlo = *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset);
+        const u64 mhi = *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset + 8u);
+        if (((mlo & disp_lo) | (mhi & disp_hi)) == 0ULL) continue;
+        ++vis_skinned_cnt;
+    }
+    if (vis_skinned_cnt == 0u) {
+        return;
+    }
+
+    // Non-deferred or alpha-faded characters (`layer == 0x25` when `inst_alpha != 1.0`, or
+    // `layer == 0x1c / 0x24` / `pass_mode != 2`) stay on legacy forward/alpha passes.
+    if (pass_mode != 2u || layer != 2u) {
+        std::scoped_lock lk(g_cpu1_stage.mutex);
+        g_cpu1_stage.snap.gbuf_audit.gbuf_submeshes_total += vis_skinned_cnt;
+        g_cpu1_stage.snap.gbuf_audit.rej_layer += vis_skinned_cnt;
+        return;
+    }
+
+    const void* mod_listener =
+        IsSaneGuestPtr(emit_params)
+            ? *reinterpret_cast<void* const*>(emit_params + kEmitParamsModListenerOffset)
+            : nullptr;
+    const void* param_ovr =
+        IsSaneGuestPtr(emit_params)
+            ? *reinterpret_cast<void* const*>(emit_params + kEmitParamsParamOvrOffset)
+            : nullptr;
+    const void* custom_hook =
+        IsSaneGuestPtr(emit_params)
+            ? *reinterpret_cast<void* const*>(emit_params + kEmitParamsCustomHookOffset)
+            : nullptr;
+    void* tex_ovr = IsSaneGuestPtr(emit_params)
+                        ? *reinterpret_cast<void* const*>(emit_params + kEmitParamsTexOvrOffset)
+                        : nullptr;
+    const float inst_alpha =
+        IsSaneGuestPtr(draw_param_src)
+            ? *reinterpret_cast<const float*>(draw_param_src + kDrawParamInstAlphaOffset)
+            : 1.0f;
+
+    const GpuSkinCustomHookInfo hook_info = ClassifyGpuSkinCustomHook(
+        custom_hook, cloth_hook_vtbl, [](const void* p) noexcept { return IsSaneGuestPtr(p); });
+    const GpuSkinClothVbProvider cloth_provider = hook_info.cloth_provider;
+    const bool model_chrmake_morph =
+        (hook_info.kind == GpuSkinCustomHookKind::OtherDeform) ||
+        BbPortraitRemaster::IsChrMakePreviewActive();
+
+    const ModelPairKey pair_key{
+        reinterpret_cast<u64>(entity_id),
+        reinterpret_cast<u64>(model_res),
+    };
+
+    // Look up admitted tasks under lock, then extract material metadata outside lock to avoid
+    // calling guest vtables while holding `g_cpu1_stage.mutex`.
+    struct TaskMatch {
+        s32 mesh_idx{0};
+        u32 task_idx{0xFFFFFFFFu};
+        u32 vfmt_meta{0u};
+    };
+    std::vector<TaskMatch> model_tasks;
+    {
+        std::scoped_lock lk(g_cpu1_stage.mutex);
+        auto it = g_cpu1_stage.seen_models.find(pair_key);
+        if (it != g_cpu1_stage.seen_models.end() && it->second.task_count > 0u) {
+            model_tasks.reserve(it->second.task_count);
+            for (u32 ti = 0u; ti < it->second.task_count; ++ti) {
+                const u32 cand_idx = it->second.first_task_idx + ti;
+                const auto& t = g_cpu1_stage.snap.tasks[cand_idx];
+                model_tasks.push_back(TaskMatch{
+                    .mesh_idx = static_cast<s32>(t.key.mesh_idx),
+                    .task_idx = cand_idx,
+                    .vfmt_meta = t.gbuf_vfmt_meta,
+                });
+            }
+        }
+    }
+
+    GpuSkinGbufAuditStats loc{};
+    std::vector<GpuSkinGbufCpuCandidate> loc_cands;
+    loc_cands.reserve(vis_skinned_cnt);
+
+    for (s32 m = 0; m < mesh_count; ++m) {
+        const u8* me = mesh_table + static_cast<std::size_t>(m) * kMeshEntryStride;
+        if ((*reinterpret_cast<const u32*>(me + kMeshEntryFlagsOffset) & 1u) == 0u) continue;
+        const u16 entry_lod_mask = *reinterpret_cast<const u16*>(me + kMeshEntryLodMaskOffset);
+        if (effective_lod >= 16u || ((entry_lod_mask >> effective_lod) & 1u) == 0u) continue;
+        if (m < 64) {
+            if (((vis_lo >> static_cast<u32>(m)) & 1ULL) == 0ULL) continue;
+        } else if (m < 128) {
+            if (((vis_hi >> static_cast<u32>(m - 64)) & 1ULL) == 0ULL) continue;
+        }
+        const bool me_is_skinned =
+            (me[kMeshEntryHasInvBindOffset] != 0u) ||
+            (*reinterpret_cast<const u16*>(me + kMeshEntryPaletteCountOffset) != 0u);
+        if (!me_is_skinned) continue;
+
+        const u16 mat_idx = *reinterpret_cast<const u16*>(me + kMeshEntryMatIndexOffset);
+        if (mat_idx >= mat_table_count) continue;
+        const auto* mat = static_cast<const u8*>(mat_table[mat_idx]);
+        if (!IsSaneGuestPtr(mat)) continue;
+        const u64 mlo = *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset);
+        const u64 mhi = *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset + 8u);
+        if (((mlo & disp_lo) | (mhi & disp_hi)) == 0ULL) continue;
+
+        ++loc.gbuf_submeshes_total;
+
+        // 1. Cloth / ChrMake guards (exact 1:1 with `CollectGpuSkinningModelGlobal`).
+        const u16 group_sub_idx =
+            *reinterpret_cast<const u16*>(me + kMeshEntryGroupSubIdxOffset);
+        if (cloth_provider.IsSubmeshCloth(group_sub_idx)) {
+            ++loc.rej_cloth;
+            continue;
+        }
+        if (model_chrmake_morph) {
+            ++loc.rej_chrmake;
+            continue;
+        }
+
+        // 2. Locate admitted skinning task for this submesh.
+        u32 found_task_idx = 0xFFFFFFFFu;
+        u32 found_vfmt_meta = 0u;
+        for (const auto& tm : model_tasks) {
+            if (tm.mesh_idx == m) {
+                found_task_idx = tm.task_idx;
+                found_vfmt_meta = tm.vfmt_meta;
+                break;
+            }
+        }
+        if (found_task_idx == 0xFFFFFFFFu) {
+            ++loc.rej_noskin_task;
+            continue;
+        }
+
+        // 3. Verify FLVER2 UV0/UV1 presence (`DXGI 14` or `DXGI 38`, 99.83% of all chr/parts).
+        const GpuSkinGbufVfmt uv_vfmt = UnpackGpuSkinGbufVfmtMeta(found_vfmt_meta);
+        if (!uv_vfmt.has_uv) {
+            ++loc.rej_vfmt_uv;
+            continue;
+        }
+
+        // 4. Classify `.spx` & `mat_flags` (`OpaqueIbl` = `ps_e21e283a`, `CutoutIbl` = `ps_70bb42af`).
+        const u32 mat_flags = *reinterpret_cast<const u32*>(mat + kResolvedMatFlagsOffset);
+        const u8* flver_mat =
+            *reinterpret_cast<const u8* const*>(mat + kResolvedMatFlverMatPtrOffset);
+        const u32 info8c =
+            IsSaneGuestPtr(flver_mat)
+                ? *reinterpret_cast<const u32*>(flver_mat + kFlverMatAlphaTestFlagOffset)
+                : 0u;
+        const char16_t* spx_ptr = nullptr;
+        std::size_t spx_len = 0u;
+        char spx_ascii[48]{};
+        ExtractFlverSpxStem(flver_mat, spx_ptr, spx_len, spx_ascii);
+
+        GpuSkinGbufBucket bucket = GpuSkinGbufBucket::Fallback;
+        u8 rej_kind = 2u;
+        bool is_cm_spx = false;
+        ClassifyGpuSkinGbufSpx(spx_ptr, spx_len, mat_flags, info8c, bucket, rej_kind, is_cm_spx);
+        if (bucket == GpuSkinGbufBucket::Fallback) {
+            if (rej_kind == 1u) {
+                ++loc.rej_mat_unsup;
+            } else {
+                ++loc.rej_spx_unsup;
+                LogGbufSpxRejectedOnce(spx_ascii, mat_flags, info8c, m);
+            }
+            continue;
+        }
+
+        // 5. Verify exact G-Buffer Main Scene stencil_ref (`0x09` default; special bits stay legacy).
+        const bool no_shadow_recv =
+            IsSaneGuestPtr(flver_mat) && (flver_mat[kFlverMatNoShadowRecvOffset] != 0u);
+        const bool mat25 = (mat[kResolvedMatStencilBit2Offset] != 0u);
+        const bool mat29 = (mat[kResolvedMatStencilBit4Offset] != 0u);
+        const u8 stencil_ref =
+            ComputeBloodborneGbufStencilRef(/*recv_shadow_flag=*/true, no_shadow_recv, mat25, mat29);
+        if (stencil_ref != 0x09u) {
+            ++loc.rej_special_stencil;
+            continue;
+        }
+
+        // 6. Validate FaceSet IBs for `effective_lod` (TriangleList + u16/u32 + CullNone/CullBack).
+        const u16 num_ibs = *reinterpret_cast<const u16*>(me + kMeshEntryNumIbsOffset);
+        const s32* ib_idx_arr =
+            *reinterpret_cast<const s32* const*>(me + kMeshEntryIbIdxArrOffset);
+        if (num_ibs == 0u || num_ibs > 32u || !IsSaneGuestPtr(ib_idx_arr)) {
+            ++loc.rej_ib_unsup;
+            continue;
+        }
+        bool ib_bad = false;
+        u32 ib_matched = 0u;
+        u32 sub_indices = 0u;
+        u8 sub_cull_none = 0u;
+        for (u32 ii = 0u; ii < num_ibs; ++ii) {
+            const s32 ib_idx = ib_idx_arr[ii];
+            if (ib_idx < 0) continue;
+            const u8* ibe = ib_table + (static_cast<std::size_t>(ib_idx) << 5u);
+            const s32 ib_flags = *reinterpret_cast<const s32*>(ibe + kIbEntryFlagsOffset);
+            if (ib_flags < 0) continue;
+            const u32 entry_lod = (static_cast<u32>(ib_flags) >> 24u) & 0xFu;
+            if (entry_lod != effective_lod) continue;
+            const u32 topo = *reinterpret_cast<const u32*>(ibe + kIbEntryTopologyOffset);
+            const u32 fmt = *reinterpret_cast<const u32*>(ibe + kIbEntryFormatOffset);
+            const u32 cull = *reinterpret_cast<const u32*>(ibe + kIbEntryCullModeOffset);
+            const u32 idx_cnt = *reinterpret_cast<const u32*>(ibe + kIbEntryIndexCountOffset);
+            const u32 sub_start = *reinterpret_cast<const u32*>(ibe + kIbEntrySubStartIdxOffset);
+            const u8* ib_wrap =
+                *reinterpret_cast<const u8* const*>(ibe + kIbEntryWrapperPtrOffset);
+            if (topo != 4u || (fmt != 0x39u && fmt != 0x2au) || (cull != 0u && cull != 2u) ||
+                idx_cnt < 3u || !IsSaneGuestPtr(ib_wrap)) {
+                ib_bad = true;
+                break;
+            }
+            const u32 base_start =
+                *reinterpret_cast<const u32*>(ib_wrap + kIbWrapperBaseStartIdxOffset);
+            const u8* ib_gpu_obj =
+                *reinterpret_cast<const u8* const*>(ib_wrap + kIbWrapperGpuBufObjOffset);
+            if (!IsSaneGuestPtr(ib_gpu_obj)) {
+                ib_bad = true;
+                break;
+            }
+            const u64 ib_gpu_base = reinterpret_cast<u64>(
+                *reinterpret_cast<const void* const*>(ib_gpu_obj + kRefBufGpuBaseAddrOffset));
+            const u32 ib_req_size =
+                *reinterpret_cast<const u32*>(ib_gpu_obj + kRefBufRequestedSizeOffset);
+            const u64 byte_end =
+                (static_cast<u64>(base_start) + static_cast<u64>(sub_start) +
+                 static_cast<u64>(idx_cnt)) *
+                ((fmt == 0x2au) ? 4ULL : 2ULL);
+            if (ib_gpu_base == 0ULL || ib_req_size == 0u || byte_end > ib_req_size) {
+                ib_bad = true;
+                break;
+            }
+            sub_indices += idx_cnt;
+            if (cull == 0u) sub_cull_none = 1u;
+            ++ib_matched;
+        }
+        if (ib_bad || ib_matched == 0u) {
+            ++loc.rej_ib_unsup;
+            continue;
+        }
+
+        // 7. Observe modifier listener (`emit_params + 0x10`) and reject if present (strict safety).
+        if (mod_listener != nullptr) {
+            ++loc.obs_mod_listener;
+            ++loc.rej_mod_override;
+            continue;
+        }
+
+        GpuSkinGbufCpuCandidate cand{};
+        cand.task_idx = found_task_idx;
+        cand.mat_flags = mat_flags;
+        cand.info8c = info8c;
+        cand.vfmt_meta = found_vfmt_meta;
+        cand.index_count = sub_indices;
+        cand.bucket = static_cast<u8>(bucket);
+        cand.stencil_ref = stencil_ref;
+        cand.cull_none = sub_cull_none;
+        cand.inst_alpha = inst_alpha;
+        std::memcpy(cand.spx_name, spx_ascii, sizeof(cand.spx_name));
+
+        ExtractSkinnedGbufMaterialCpu1(mat, flver_mat, tex_ovr, ge_image_base, cand);
+
+        if (is_cm_spx) {
+            ++loc.obs_cm_spx;
+            cand.obs_flags |= 1u;
+        }
+        if (std::fabs(cand.blood_amount) > 1e-5f) {
+            ++loc.obs_blood_nonzero;
+            cand.obs_flags |= 2u;
+        }
+        if (tex_ovr != nullptr) {
+            ++loc.obs_tex_ovr;
+            cand.obs_flags |= 4u;
+        }
+        if (param_ovr != nullptr) {
+            ++loc.obs_param_ovr;
+            cand.obs_flags |= 8u;
+        }
+
+        if (bucket == GpuSkinGbufBucket::OpaqueIbl) {
+            ++loc.eligible_opaque;
+        } else {
+            ++loc.eligible_cutout;
+        }
+        loc_cands.push_back(cand);
+    }
+
+    std::scoped_lock lk(g_cpu1_stage.mutex);
+    auto& dst = g_cpu1_stage.snap.gbuf_audit;
+    dst.gbuf_submeshes_total += loc.gbuf_submeshes_total;
+    dst.eligible_opaque += loc.eligible_opaque;
+    dst.eligible_cutout += loc.eligible_cutout;
+    dst.rej_layer += loc.rej_layer;
+    dst.rej_cloth += loc.rej_cloth;
+    dst.rej_chrmake += loc.rej_chrmake;
+    dst.rej_vfmt_uv += loc.rej_vfmt_uv;
+    dst.rej_mat_unsup += loc.rej_mat_unsup;
+    dst.rej_spx_unsup += loc.rej_spx_unsup;
+    dst.rej_special_stencil += loc.rej_special_stencil;
+    dst.rej_mod_override += loc.rej_mod_override;
+    dst.rej_ib_unsup += loc.rej_ib_unsup;
+    dst.rej_noskin_task += loc.rej_noskin_task;
+    dst.obs_cm_spx += loc.obs_cm_spx;
+    dst.obs_blood_nonzero += loc.obs_blood_nonzero;
+    dst.obs_tex_ovr += loc.obs_tex_ovr;
+    dst.obs_param_ovr += loc.obs_param_ovr;
+    dst.obs_mod_listener += loc.obs_mod_listener;
+    if (!loc_cands.empty()) {
+        g_cpu1_stage.snap.gbuf_candidates.insert(g_cpu1_stage.snap.gbuf_candidates.end(),
+                                                 loc_cands.begin(), loc_cands.end());
+    }
+}
+
 namespace {
 
 [[nodiscard]] u64 SealCpu1StageLocked(GpuSkinningCpuSnapshot& out_sealed) noexcept {
@@ -1576,16 +2460,20 @@ void AuditObservePlaybackDrawGlobal(GpuSkinAuditDrawSrc src, const u8* model_res
 // ============================================================================
 
 VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& scheduler_,
-                                     Runtime& runtime_)
-    : instance{instance_}, scheduler{scheduler_}, runtime{runtime_} {
+                                     Runtime& runtime_, BindlessRegistry* bindless)
+    : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, bindless_{bindless} {
     const GpuSkinningMode requested = ParseGpuSkinningModeEnv();
+    const GpuSkinGbufMode requested_gbuf = ParseGpuSkinGbufModeEnv();
     const bool tight_vram = instance.IsTightVramDevice();
     pool_ = ComputeGpuSkinningPoolProfile(tight_vram);
 
     if (requested == GpuSkinningMode::Off) {
         mode_ = GpuSkinningMode::Off;
+        gbuf_mode_ = GpuSkinGbufMode::Off;
         g_gpu_skinning_enabled.store(false, std::memory_order_release);
         g_gpu_skinning_mode.store(static_cast<u8>(GpuSkinningMode::Off), std::memory_order_release);
+        g_gpu_skin_gbuf_enabled.store(false, std::memory_order_release);
+        g_gpu_skin_gbuf_mode.store(static_cast<u8>(GpuSkinGbufMode::Off), std::memory_order_release);
         PublishTelemetry();
         return;
     }
@@ -1594,17 +2482,26 @@ VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& sched
         std::fprintf(stderr,
                      "[VkGpuSkinning] GPU-Driven MDI/BDA unsupported on this device -> fallback Off\n");
         mode_ = GpuSkinningMode::Off;
+        gbuf_mode_ = GpuSkinGbufMode::Off;
         g_gpu_skinning_enabled.store(false, std::memory_order_release);
         g_gpu_skinning_mode.store(static_cast<u8>(GpuSkinningMode::Off), std::memory_order_release);
+        g_gpu_skin_gbuf_enabled.store(false, std::memory_order_release);
+        g_gpu_skin_gbuf_mode.store(static_cast<u8>(GpuSkinGbufMode::Off), std::memory_order_release);
         PublishTelemetry();
         return;
     }
 
     mode_ = requested;
+    gbuf_mode_ = requested_gbuf;
     slot_allocator_.Reset(pool_.max_vertices, pool_.retire_grace_frames);
     if (mode_ == GpuSkinningMode::Audit) {
         std::scoped_lock alk(g_audit_cov.mutex);
         g_audit_cov.ResetAll();
+    }
+    if (gbuf_mode_ != GpuSkinGbufMode::Off) {
+        std::scoped_lock slk(g_gbuf_spx_rej_mutex);
+        g_gbuf_spx_rej_logged.clear();
+        g_gbuf_spx_rej_count = 0u;
     }
     for (auto& s : g_armed_shadow_view_by_pass) {
         s.store(0u, std::memory_order_release);
@@ -1623,15 +2520,17 @@ VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& sched
     g_gpu_skinning_max_bones.store(pool_.max_bones, std::memory_order_release);
     g_gpu_skinning_mode.store(static_cast<u8>(mode_), std::memory_order_release);
     g_gpu_skinning_enabled.store(true, std::memory_order_release);
+    g_gpu_skin_gbuf_mode.store(static_cast<u8>(gbuf_mode_), std::memory_order_release);
+    g_gpu_skin_gbuf_enabled.store(gbuf_mode_ != GpuSkinGbufMode::Off, std::memory_order_release);
     PublishTelemetry();
 
     std::fprintf(stderr,
-                 "[VkGpuSkinning] initialized (mode=%s, profile=%s, max_verts=%u [cpu1_cap=%u], "
-                 "max_tasks=%u, max_bones=%u, vram=%.1f MiB [pingpong=%.1f MiB DeviceLocal, "
-                 "ring=%.1f MiB Stream], %s)\n",
-                 ModeToString(mode_), pool_.tight_vram ? "compact(<=6.5GiB)" : "full",
-                 pool_.max_vertices, Cpu1SafeVertexBudget(pool_.max_vertices), pool_.max_tasks,
-                 pool_.max_bones,
+                 "[VkGpuSkinning] initialized (mode=%s, gbuf=%s, profile=%s, max_verts=%u "
+                 "[cpu1_cap=%u], max_tasks=%u, max_bones=%u, vram=%.1f MiB [pingpong=%.1f MiB "
+                 "DeviceLocal, ring=%.1f MiB Stream], %s)\n",
+                 ModeToString(mode_), GbufModeToString(gbuf_mode_),
+                 pool_.tight_vram ? "compact(<=6.5GiB)" : "full", pool_.max_vertices,
+                 Cpu1SafeVertexBudget(pool_.max_vertices), pool_.max_tasks, pool_.max_bones,
                  static_cast<double>(pool_.TotalBudgetBytes()) / (1024.0 * 1024.0),
                  static_cast<double>(pool_.PingPongVramBytes()) / (1024.0 * 1024.0),
                  static_cast<double>(pool_.StreamRingBytes()) / (1024.0 * 1024.0),
@@ -1643,6 +2542,8 @@ VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& sched
 VkGpuSkinningPass::~VkGpuSkinningPass() {
     g_gpu_skinning_enabled.store(false, std::memory_order_release);
     g_gpu_skinning_mode.store(static_cast<u8>(GpuSkinningMode::Off), std::memory_order_release);
+    g_gpu_skin_gbuf_enabled.store(false, std::memory_order_release);
+    g_gpu_skin_gbuf_mode.store(static_cast<u8>(GpuSkinGbufMode::Off), std::memory_order_release);
     for (auto& s : g_armed_shadow_view_by_pass) {
         s.store(0u, std::memory_order_release);
     }
@@ -1705,8 +2606,12 @@ VkGpuSkinningPass::~VkGpuSkinningPass() {
             static_cast<unsigned long long>(slot_allocator_.TotalAllocs()),
             static_cast<unsigned long long>(slot_allocator_.TotalRetires()),
             slot_allocator_.ActiveSlotCount());
+        if (gbuf_mode_ != GpuSkinGbufMode::Off) {
+            LogGbufAuditStats("shutdown");
+        }
     }
 
+    RetireStaleGbufMaterials(/*release_all=*/true);
     if (gpu_ready_ || shadow_base_ready_) {
         scheduler.Finish();
     }
@@ -1997,11 +2902,37 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
     stats_.sh_rej.ib_unsup += snap.shadow_rej.ib_unsup;
     stats_.sh_rej.not_mixed += snap.shadow_rej.not_mixed;
     stats_.sh_rej.rigid_mdl += snap.shadow_rej.rigid_mdl;
+    if (gbuf_mode_ != GpuSkinGbufMode::Off) {
+        auto& ga = stats_.gbuf_audit;
+        const auto& sa = snap.gbuf_audit;
+        ga.gbuf_submeshes_total += sa.gbuf_submeshes_total;
+        ga.eligible_opaque += sa.eligible_opaque;
+        ga.eligible_cutout += sa.eligible_cutout;
+        ga.rej_layer += sa.rej_layer;
+        ga.rej_cloth += sa.rej_cloth;
+        ga.rej_chrmake += sa.rej_chrmake;
+        ga.rej_vfmt_uv += sa.rej_vfmt_uv;
+        ga.rej_mat_unsup += sa.rej_mat_unsup;
+        ga.rej_spx_unsup += sa.rej_spx_unsup;
+        ga.rej_special_stencil += sa.rej_special_stencil;
+        ga.rej_mod_override += sa.rej_mod_override;
+        ga.rej_ib_unsup += sa.rej_ib_unsup;
+        ga.rej_noskin_task += sa.rej_noskin_task;
+        ga.obs_cm_spx += sa.obs_cm_spx;
+        ga.obs_blood_nonzero += sa.obs_blood_nonzero;
+        ga.obs_tex_ovr += sa.obs_tex_ovr;
+        ga.obs_param_ovr += sa.obs_param_ovr;
+        ga.obs_mod_listener += sa.obs_mod_listener;
+    }
 
     ++skin_frame_idx_;
     curr_bank_ = static_cast<u32>(skin_frame_idx_ & 1ULL);
 
     if (snap.tasks.empty() || snap.bones.empty()) {
+        if (gbuf_mode_ != GpuSkinGbufMode::Off) {
+            stats_.gbuf_audit.rej_budget += snap.gbuf_candidates.size();
+            RetireStaleGbufMaterials(/*release_all=*/false);
+        }
         if (!snap.shadow_views.empty()) {
             active_shadow_views_.resize(snap.shadow_views.size());
             for (std::size_t v = 0u; v < snap.shadow_views.size(); ++v) {
@@ -2103,6 +3034,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
     std::vector<GpuSkinDispatchTask> gpu_tasks;
     gpu_tasks.reserve(std::min<std::size_t>(snap.tasks.size(), pool_.max_tasks));
     std::vector<u32> task_vtx_offsets(snap.tasks.size(), 0xFFFFFFFFu);
+    std::vector<u8> task_prev_valid(snap.tasks.size(), 0u);
 
     u32 total_verts = 0u;
     u32 frame_prev_valid = 0u;
@@ -2170,12 +3102,131 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
             }
         }
         task_vtx_offsets[i] = acq.vtx_offset;
+        task_prev_valid[i] = acq.prev_valid ? 1u : 0u;
         gpu_tasks.push_back(dt);
         total_verts += ct.key.vertex_count;
     }
 
     // Retire unseen character/part slots after grace period (0 VRAM leaks on warp/despawn).
     slot_allocator_.RetireStale(skin_frame_idx_);
+
+    // Step 3.2B-1 Phase A: Dry-Run Audit of eligible Skinned G-Buffer candidates (reuses Set 2
+    // BindlessRegistry material table with 120-frame retirement; zero G-Buffer rendering/skipping).
+    if (gbuf_mode_ != GpuSkinGbufMode::Off) {
+        const bool has_bindless = (bindless_ != nullptr && bindless_->IsAvailable());
+        for (const GpuSkinGbufCpuCandidate& cand : snap.gbuf_candidates) {
+            if (cand.task_idx >= task_vtx_offsets.size() ||
+                task_vtx_offsets[cand.task_idx] == 0xFFFFFFFFu) {
+                ++stats_.gbuf_audit.rej_budget;
+                continue;
+            }
+            if (task_prev_valid[cand.task_idx] != 0u) {
+                ++stats_.gbuf_audit.prev_valid_eligible;
+            }
+            stats_.gbuf_total_indices += cand.index_count;
+
+            if (!has_bindless) {
+                continue;
+            }
+            u32 mat_id = kBindlessDefaultMaterialSlot;
+            auto mit = gbuf_mat_cache_.find(cand.mat_key_hash);
+            if (mit != gbuf_mat_cache_.end()) {
+                mit->second.last_used_frame = skin_frame_idx_;
+                mat_id = mit->second.bindless_mat_id;
+                ++stats_.gbuf_mat_cache_hits;
+            } else {
+                GpuMaterialEntry base = MakeDefaultGpuMaterialEntry();
+                const bool is_cutout =
+                    (cand.bucket == static_cast<u8>(GpuSkinGbufBucket::CutoutIbl));
+                base.flags = static_cast<u32>(is_cutout ? GbufPsoBucket::AlphaCutout1L
+                                                        : GbufPsoBucket::Opaque1Layer) |
+                             (is_cutout ? kGpuMatFlagAlphaTest : 0u) |
+                             (cand.cull_none ? kGpuMatFlagCullNone : 0u);
+                base.flver_mat_flags = cand.mat_flags;
+                base.mat_key_hash = static_cast<u32>(cand.mat_key_hash);
+                base.alpha_cutoff = cand.alpha_ref;
+                base.albedo_scale[0] = cand.diffuse_tint[0];
+                base.albedo_scale[1] = cand.diffuse_tint[1];
+                base.albedo_scale[2] = cand.diffuse_tint[2];
+                base.albedo_scale[3] = cand.alpha_pass;
+                base.spec_rough_params[0] = cand.spec_tint[0];
+                base.spec_rough_params[1] = cand.spec_tint[1];
+                base.spec_rough_params[2] = cand.spec_tint[2];
+                base.spec_rough_params[3] = cand.gloss_scale;
+                for (u32 i = 0u; i < 4u; ++i) {
+                    base.uv_scale01[i] = cand.uv_scale01[i];
+                    base.uv_scale23[i] = cand.uv_scale23[i];
+                    base.sampler_slots[i] =
+                        static_cast<u16>((cand.sampler_wrap_pack >> (i * 2u)) & 3u);
+                }
+                base.extra_params[3] = cand.dither_scale;
+
+                mat_id = bindless_->AcquireMaterial(base, cand.tex_guest_addrs, cand.tex_srgb_mask,
+                                                    cand.tex_present_mask);
+                if (mat_id != kBindlessDefaultMaterialSlot) {
+                    gbuf_mat_cache_.emplace(cand.mat_key_hash,
+                                            CachedGbufMaterial{mat_id, skin_frame_idx_});
+                }
+                ++stats_.gbuf_mat_cache_misses;
+            }
+
+            const BindlessMaterialInspectInfo info = bindless_->InspectMaterialSlots(mat_id);
+            u32 present_cnt = 0u;
+            u32 resolved_cnt = 0u;
+            if (info.valid) {
+                for (u32 s = 0u; s < kMatTexSlotCount; ++s) {
+                    if (((cand.tex_present_mask >> s) & 1u) != 0u) {
+                        ++present_cnt;
+                        if (info.entry.tex_slots[s] >= kBindlessReservedTextureSlots) {
+                            ++resolved_cnt;
+                        }
+                    }
+                }
+            }
+            ++stats_.gbuf_mat_checked;
+            stats_.gbuf_tex_resolved += resolved_cnt;
+            stats_.gbuf_tex_pending += (present_cnt - resolved_cnt);
+            if (present_cnt > 0u && resolved_cnt == present_cnt) {
+                ++stats_.gbuf_mat_ready;
+            } else if (present_cnt > 0u) {
+                ++stats_.gbuf_audit.rej_bindless_pend;
+            }
+
+            if (gbuf_mat_logged_count_ < 3u &&
+                gbuf_mat_logged_keys_.emplace(cand.mat_key_hash).second) {
+                const u32 idx = ++gbuf_mat_logged_count_;
+                const GpuSkinGbufVfmt vf = UnpackGpuSkinGbufVfmtMeta(cand.vfmt_meta);
+                const char* bname =
+                    (cand.bucket == static_cast<u8>(GpuSkinGbufBucket::CutoutIbl)) ? "CutoutIbl"
+                                                                                   : "OpaqueIbl";
+                std::fprintf(
+                    stderr,
+                    "[VkGpuSkinning][gbuf_mat #%u] spx=\"%s\" bucket=%s mat_id=%u matFlags=0x%x "
+                    "info8c=%u st=0x%02x cull_none=%u | vfmt(uv=%s@%u[s%u] col=%s@%u[s%u,idx%u]) | "
+                    "tex(diff=%u[%ux%u] nrm=%u spc=%u shi=%u det=%u present=0x%03x srgb=0x%03x "
+                    "res=%u/%u) | cb(diff=(%.2f,%.2f,%.2f) spec=(%.2f,%.2f,%.2f) gloss=%.4f "
+                    "aref=%.3f dith=%.3f blood=%.3f alpha=%.2f) | ovr(tex=%u param=%u)\n",
+                    idx, cand.spx_name, bname, mat_id, cand.mat_flags, cand.info8c,
+                    static_cast<u32>(cand.stencil_ref), static_cast<u32>(cand.cull_none),
+                    vf.uv_is_pair ? "S16x4" : "S16x2", static_cast<u32>(vf.uv_off),
+                    vf.uv_stream1 ? 1u : 0u, vf.has_color ? "U8x4" : "none",
+                    static_cast<u32>(vf.color_off), vf.color_stream1 ? 1u : 0u,
+                    static_cast<u32>(vf.color_sidx), static_cast<u32>(info.entry.tex_slots[0]),
+                    info.slot_meta[0].width, info.slot_meta[0].height,
+                    static_cast<u32>(info.entry.tex_slots[1]),
+                    static_cast<u32>(info.entry.tex_slots[2]),
+                    static_cast<u32>(info.entry.tex_slots[3]),
+                    static_cast<u32>(info.entry.tex_slots[9]),
+                    static_cast<u32>(cand.tex_present_mask), static_cast<u32>(cand.tex_srgb_mask),
+                    resolved_cnt, present_cnt, cand.diffuse_tint[0], cand.diffuse_tint[1],
+                    cand.diffuse_tint[2], cand.spec_tint[0], cand.spec_tint[1], cand.spec_tint[2],
+                    cand.gloss_scale, cand.alpha_ref, cand.dither_scale, cand.blood_amount,
+                    cand.inst_alpha, (cand.obs_flags & 4u) ? 1u : 0u,
+                    (cand.obs_flags & 8u) ? 1u : 0u);
+            }
+        }
+        RetireStaleGbufMaterials(/*release_all=*/false);
+    }
 
     // Resolve Skinned Shadow MDI views & per-draw guest index buffers for this exact `snap_seq`.
     // Populate `active_shadow_views_` whenever `!snap.shadow_views.empty()` (even with 0 draws)
@@ -3142,6 +4193,113 @@ GpuSkinningGlobalTelemetry VkGpuSkinningPass::SnapshotTelemetryGlobal() noexcept
     return g_skin_telem;
 }
 
+void VkGpuSkinningPass::ObserveLiveGbufTargets(const GpuSkinGbufTargetAudit& audit) noexcept {
+    gbuf_target_audit_ = audit;
+    ++stats_.gbuf_tgt_frames;
+    if (audit.obj_motion_active) {
+        ++stats_.gbuf_tgt_motion_frames;
+    }
+    if (!audit.live_stencil_enable || audit.live_stencil_wmask != 0xFFu) {
+        ++stats_.gbuf_tgt_stencil_bad;
+    }
+}
+
+void VkGpuSkinningPass::RetireStaleGbufMaterials(bool release_all) noexcept {
+    if (!bindless_ || gbuf_mat_cache_.empty()) {
+        if (release_all) {
+            gbuf_mat_cache_.clear();
+        }
+        return;
+    }
+    constexpr u64 kGbufMatRetireGraceFrames = 120ULL;
+    const u64 tick = scheduler.CurrentTick();
+    for (auto it = gbuf_mat_cache_.begin(); it != gbuf_mat_cache_.end();) {
+        if (release_all ||
+            (skin_frame_idx_ > it->second.last_used_frame &&
+             skin_frame_idx_ - it->second.last_used_frame > kGbufMatRetireGraceFrames)) {
+            bindless_->ReleaseMaterial(it->second.bindless_mat_id, tick);
+            ++stats_.gbuf_mat_retired;
+            it = gbuf_mat_cache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void VkGpuSkinningPass::LogGbufAuditStats(const char* tag) const {
+    const auto& ga = stats_.gbuf_audit;
+    const u64 elig_total = ga.eligible_opaque + ga.eligible_cutout;
+    const double elig_pct =
+        (ga.gbuf_submeshes_total > 0u)
+            ? (100.0 * static_cast<double>(elig_total) /
+               static_cast<double>(ga.gbuf_submeshes_total))
+            : 0.0;
+    const double prev_pct =
+        (elig_total > 0u)
+            ? (100.0 * static_cast<double>(ga.prev_valid_eligible) /
+               static_cast<double>(elig_total))
+            : 0.0;
+    const u64 frames = std::max<u64>(1u, stats_.frames_dispatched + stats_.empty_frames);
+    const double elig_per_f = static_cast<double>(elig_total) / static_cast<double>(frames);
+    const double kidx_per_f =
+        static_cast<double>(stats_.gbuf_total_indices) / (1000.0 * static_cast<double>(frames));
+    const u64 tex_total = stats_.gbuf_tex_resolved + stats_.gbuf_tex_pending;
+    const double tex_pct =
+        (tex_total > 0u)
+            ? (100.0 * static_cast<double>(stats_.gbuf_tex_resolved) / static_cast<double>(tex_total))
+            : 0.0;
+    const auto& t = gbuf_target_audit_;
+
+    std::fprintf(
+        stderr,
+        "[VkGpuSkinning][gbuf_audit][%s] elig=%llu/%llu (%.1f%% | %.1f/f %.1fkIdx/f | "
+        "OpaqueIbl=%llu CutoutIbl=%llu) prev_valid=%.1f%% | "
+        "bindless(avail=%u mat_ready=%llu/%llu tex=%llu/%llu[%.1f%% pend=%llu] "
+        "cache=%zu hit=%llu miss=%llu ret=%llu) | "
+        "tgt(%ux%u proxy=%u mrt=0x%02x c=%u d=%u s=%u rt7_mv=%u[%llu/%llu] "
+        "st=0x%02x/0x%02x en=%u bad=%llu) | "
+        "obs(cm=%llu blood_nz=%llu tex_ovr=%llu param_ovr=%llu mod_lst=%llu)\n"
+        "[VkGpuSkinning][gbuf_rej][%s] layer=%llu cloth=%llu chrmake=%llu noskin=%llu "
+        "vfmt_uv=%llu mat=%llu spx=%llu stencil=%llu mod=%llu ib=%llu bud=%llu bind_pend=%llu\n",
+        tag, static_cast<unsigned long long>(elig_total),
+        static_cast<unsigned long long>(ga.gbuf_submeshes_total), elig_pct, elig_per_f, kidx_per_f,
+        static_cast<unsigned long long>(ga.eligible_opaque),
+        static_cast<unsigned long long>(ga.eligible_cutout), prev_pct,
+        (bindless_ && bindless_->IsAvailable()) ? 1u : 0u,
+        static_cast<unsigned long long>(stats_.gbuf_mat_ready),
+        static_cast<unsigned long long>(stats_.gbuf_mat_checked),
+        static_cast<unsigned long long>(stats_.gbuf_tex_resolved),
+        static_cast<unsigned long long>(tex_total), tex_pct,
+        static_cast<unsigned long long>(stats_.gbuf_tex_pending), gbuf_mat_cache_.size(),
+        static_cast<unsigned long long>(stats_.gbuf_mat_cache_hits),
+        static_cast<unsigned long long>(stats_.gbuf_mat_cache_misses),
+        static_cast<unsigned long long>(stats_.gbuf_mat_retired), t.width, t.height,
+        t.proxy_active ? 1u : 0u, t.mrt_mask, t.color_count, t.has_depth ? 1u : 0u,
+        t.has_stencil ? 1u : 0u, t.obj_motion_active ? 1u : 0u,
+        static_cast<unsigned long long>(stats_.gbuf_tgt_motion_frames),
+        static_cast<unsigned long long>(stats_.gbuf_tgt_frames),
+        static_cast<u32>(t.live_stencil_ref), static_cast<u32>(t.live_stencil_wmask),
+        t.live_stencil_enable ? 1u : 0u,
+        static_cast<unsigned long long>(stats_.gbuf_tgt_stencil_bad),
+        static_cast<unsigned long long>(ga.obs_cm_spx),
+        static_cast<unsigned long long>(ga.obs_blood_nonzero),
+        static_cast<unsigned long long>(ga.obs_tex_ovr),
+        static_cast<unsigned long long>(ga.obs_param_ovr),
+        static_cast<unsigned long long>(ga.obs_mod_listener), tag,
+        static_cast<unsigned long long>(ga.rej_layer),
+        static_cast<unsigned long long>(ga.rej_cloth),
+        static_cast<unsigned long long>(ga.rej_chrmake),
+        static_cast<unsigned long long>(ga.rej_noskin_task),
+        static_cast<unsigned long long>(ga.rej_vfmt_uv),
+        static_cast<unsigned long long>(ga.rej_mat_unsup),
+        static_cast<unsigned long long>(ga.rej_spx_unsup),
+        static_cast<unsigned long long>(ga.rej_special_stencil),
+        static_cast<unsigned long long>(ga.rej_mod_override),
+        static_cast<unsigned long long>(ga.rej_ib_unsup),
+        static_cast<unsigned long long>(ga.rej_budget),
+        static_cast<unsigned long long>(ga.rej_bindless_pend));
+}
+
 void VkGpuSkinningPass::PublishTelemetry() const noexcept {
     std::scoped_lock lk(g_skin_telem_mutex);
     g_skin_telem.mode = mode_;
@@ -3273,6 +4431,10 @@ void VkGpuSkinningPass::MaybeLogPeriodicStats(u64 now_ns) {
         static_cast<unsigned long long>(stats_.sh_rej.ib_unsup),
         static_cast<unsigned long long>(stats_.sh_rej.not_mixed),
         static_cast<unsigned long long>(stats_.sh_rej.rigid_mdl));
+
+    if (gbuf_mode_ != GpuSkinGbufMode::Off) {
+        LogGbufAuditStats("5s");
+    }
 
     if (mode_ == GpuSkinningMode::Audit) {
         u64 calls_tot, r_pass, r_null, r_rdy, r_bone, r_dup, r_f1, r_lod, r_disp, r_nodyn;

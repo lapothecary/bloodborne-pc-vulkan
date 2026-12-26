@@ -14,6 +14,9 @@
 //   - BoneIndices (sem=2):    98.3% DXGI 30 (`R8G8B8A8_UINT`, 4 B) + 1.7% DXGI 12
 //                            (`R16G16B16A16_UINT`, 8 B, large bosses with > 255 bones).
 //   - Streams: 66.5% 1-stream (28..52 B) + 33.5% 2-stream ([20 B, 28/32 B], [12 B, 24/32 B]).
+//   - UV0/UV1 (sem=5, idx=0): 98.36% DXGI 14 (`R16G16B16A16_SINT`, 8 B `{uv0, uv1}`) + 1.47%
+//                             DXGI 38 (`R16G16_SINT`, 4 B `{uv0}`), decoded via `* (1/2048)` (`vs_3deaa573`).
+//   - Color   (sem=10):       100.0% DXGI 28 (`R8G8B8A8_UNORM`, 4 B); 99.83% at `sem_idx == 1`!
 //   - Bone palette: row-major 3x4 affine matrices (3 x vec4 = 48 B/bone), world-space * invBind.
 #pragma once
 
@@ -66,6 +69,23 @@ enum class GpuSkinningMode : u8 {
 
 [[nodiscard]] inline GpuSkinningMode ParseGpuSkinningModeEnv() noexcept {
     return ParseGpuSkinningModeString(std::getenv("BB_GPU_SKINNING"));
+}
+
+/// Runtime mode for `BB_GPU_SKIN_GBUF` (Step 3.2B-1 default = `Off`, 0 B VRAM / 0.000 ms).
+/// Step 3.2B-1 runs Phase A Dry-Run Audit (no G-Buffer draws, no legacy skips) for `Audit`/`Active`.
+enum class GpuSkinGbufMode : u8 {
+    Off = 0,    ///< Disabled (default: zero G-Buffer audit/registration overhead).
+    Active = 1, ///< Reserved for Step 3.2B-2 live Skinned G-Buffer MDI (runs Dry-Run Audit in 3.2B-1).
+    Audit = 2,  ///< Dry-Run Audit: classifies `0x3e` skinned candidates, probes Bindless & targets.
+};
+
+[[nodiscard]] inline GpuSkinGbufMode ParseGpuSkinGbufModeString(const char* raw) noexcept {
+    const GpuSkinningMode m = ParseGpuSkinningModeString(raw);
+    return static_cast<GpuSkinGbufMode>(static_cast<u8>(m));
+}
+
+[[nodiscard]] inline GpuSkinGbufMode ParseGpuSkinGbufModeEnv() noexcept {
+    return ParseGpuSkinGbufModeString(std::getenv("BB_GPU_SKIN_GBUF"));
 }
 
 /// Deterministic fallback reasons tracked per skinned submesh in CPU-1 / CPU-3 audit telemetry.
@@ -191,8 +211,14 @@ inline constexpr u32 kGpuSkinFlagBoneWStream1 = 1u << 5; ///< 1 = BoneWeights in
 /// Sealed FLVER2 DXGI_FORMAT IDs from `eboot.bin` `sub_e4faa0` table (file 0x472ea80).
 inline constexpr u32 kFlverDxgiPosR32G32B32Float   = 6u;
 inline constexpr u32 kFlverDxgiBoneU16x4           = 12u;
-inline constexpr u32 kFlverDxgiUnormU8x4           = 28u;
-inline constexpr u32 kFlverDxgiUintU8x4            = 30u;
+inline constexpr u32 kFlverDxgiUvS16x4             = 14u; ///< `UVPair_S16x4` (8 B: `{uv0.xy, uv1.xy}`, 98.36%)
+inline constexpr u32 kFlverDxgiUnormU8x4           = 28u; ///< `BoneWeights` & `Color` (4 B, 100.0%)
+inline constexpr u32 kFlverDxgiUintU8x4            = 30u; ///< `Normal`, `Tangent`, `BoneIndices`
+inline constexpr u32 kFlverDxgiUvS16x2             = 38u; ///< `UV_S16x2` (4 B: `{uv0.xy}`, 1.47%)
+/// Exact UV fixed-point decode factor from `vs_3deaa573.vert:137` (`vec4(vs_in_attr6) * (1/2048)`).
+inline constexpr float kFlverUvInt16Scale          = 0.00048828125f;
+inline constexpr u32 kFlverSemanticUv              = 5u;
+inline constexpr u32 kFlverSemanticColor           = 10u;
 
 /// Compact 32-byte world-space skinned output vertex (`curr_skinned_vb` / `prev_skinned_vb`).
 ///   - `pos[3]` at offset `0` (`VK_FORMAT_R32G32B32_SFLOAT`, stride `32 B`) is directly consumable
@@ -489,6 +515,316 @@ struct GpuSkinShadowCpuDraw {
     u8 cull_none{0u};
     u16 pad{0u};
 };
+
+// ============================================================================
+// Step 3.2B-1 (Phase A): Sealed Skinned G-Buffer MDI & Character MV Contracts
+// ============================================================================
+// Verified across all 6,947 skinned FLVER2 meshes (`chr/` + `parts/`), `allmaterialbnd.mtdbnd.dcx`,
+// native shaders (`vs_3deaa573.vert`, `ps_e21e283a.frag`, `ps_70bb42af.frag`, `ps_50287a64.frag`,
+// `ps_998b035e.frag`, `ps_2140da2b.frag`), `game_engine_adhoc_gx.cpp:800-962, 4857-4873`, and
+// `native_shaders.cpp:1514-1540` (`InjectFragmentMotionRg32ui`, `RT7` `0xBF` `RG32UI`).
+
+/// Parsed UV0/UV1 and Color attribute metadata for BDA vertex pulling in Skinned G-Buffer VS
+/// (`0 B` added to `GpuSkinnedVertex` — `curr/prev_skinned_vb` stay strictly `32 B`/vertex).
+struct GpuSkinGbufVfmt {
+    bool has_uv{false};
+    bool uv_is_pair{false};   ///< true = DXGI 14 (`S16x4` `{uv0,uv1}`), false = DXGI 38 (`S16x2`)
+    bool uv_stream1{false};   ///< true = pull UV from `src_vb1_bda`, false = `src_vb0_bda`
+    u8 uv_off{0xFFu};         ///< 4-byte aligned byte offset in source VB
+    u8 uv_fmt{0u};            ///< 14 or 38
+    bool has_color{false};
+    bool color_stream1{false};
+    u8 color_sidx{0u};        ///< FLVER2 semantic index (1 on 99.83% of skinned meshes, 0 fallback)
+    u8 color_off{0xFFu};      ///< 4-byte aligned byte offset in source VB (`0xFF` = absent -> 1.0)
+};
+
+/// Packs `GpuSkinGbufVfmt` into a single 32-bit word stored in `GpuSkinGbufDrawDesc::vfmt_meta`.
+[[nodiscard]] constexpr u32 PackGpuSkinGbufVfmtMeta(const GpuSkinGbufVfmt& v) noexcept {
+    const u32 flags = (v.has_uv ? 1u : 0u) | (v.uv_is_pair ? 2u : 0u) |
+                      (v.uv_stream1 ? 4u : 0u) | (v.has_color ? 8u : 0u) |
+                      (v.color_stream1 ? 16u : 0u) | ((static_cast<u32>(v.color_sidx) & 7u) << 5u);
+    return static_cast<u32>(v.uv_off) | (static_cast<u32>(v.color_off) << 8u) | (flags << 16u) |
+           (static_cast<u32>(v.uv_fmt) << 24u);
+}
+
+[[nodiscard]] constexpr GpuSkinGbufVfmt UnpackGpuSkinGbufVfmtMeta(u32 packed) noexcept {
+    GpuSkinGbufVfmt v{};
+    v.uv_off = static_cast<u8>(packed & 0xFFu);
+    v.color_off = static_cast<u8>((packed >> 8u) & 0xFFu);
+    const u32 flags = (packed >> 16u) & 0xFFu;
+    v.has_uv = (flags & 1u) != 0u;
+    v.uv_is_pair = (flags & 2u) != 0u;
+    v.uv_stream1 = (flags & 4u) != 0u;
+    v.has_color = (flags & 8u) != 0u;
+    v.color_stream1 = (flags & 16u) != 0u;
+    v.color_sidx = static_cast<u8>((flags >> 5u) & 7u);
+    v.uv_fmt = static_cast<u8>((packed >> 24u) & 0xFFu);
+    return v;
+}
+
+/// Scans one FLVER2 runtime vertex-element table (`stride = 0x1c`, offsets `sem@0`, `sidx@4`,
+/// `fmt@8`, `boff@16`) to extract UV0/UV1 (`sem=5, sidx=0`) and Color (`sem=10`, preferring
+/// `sidx=1` [99.83% of Bloodborne chr/parts] with `sidx=0` fallback).
+inline void ScanGpuSkinGbufVertexElems(const u8* elems, u32 elem_count, u32 stream_stride,
+                                       bool is_stream1, GpuSkinGbufVfmt& io) noexcept {
+    if (!elems || elem_count == 0u || elem_count > 32u || stream_stride < 4u ||
+        stream_stride > 256u) {
+        return;
+    }
+    constexpr std::size_t kElemStride = 0x1cu;
+    for (u32 ei = 0u; ei < elem_count; ++ei) {
+        const u8* ve = elems + static_cast<std::size_t>(ei) * kElemStride;
+        u32 sem = 0u, sidx = 0u, fmt = 0u, boff = 0u;
+        std::memcpy(&sem, ve + 0x00u, 4u);
+        std::memcpy(&sidx, ve + 0x04u, 4u);
+        std::memcpy(&fmt, ve + 0x08u, 4u);
+        std::memcpy(&boff, ve + 0x10u, 4u);
+        if ((boff & 3u) != 0u || boff >= stream_stride || boff > 252u) {
+            continue;
+        }
+        if (sem == kFlverSemanticUv && sidx == 0u) {
+            if (fmt == kFlverDxgiUvS16x4 && boff + 8u <= stream_stride) {
+                io.has_uv = true;
+                io.uv_is_pair = true;
+                io.uv_stream1 = is_stream1;
+                io.uv_off = static_cast<u8>(boff);
+                io.uv_fmt = static_cast<u8>(kFlverDxgiUvS16x4);
+            } else if (fmt == kFlverDxgiUvS16x2 && boff + 4u <= stream_stride) {
+                io.has_uv = true;
+                io.uv_is_pair = false;
+                io.uv_stream1 = is_stream1;
+                io.uv_off = static_cast<u8>(boff);
+                io.uv_fmt = static_cast<u8>(kFlverDxgiUvS16x2);
+            }
+        } else if (sem == kFlverSemanticColor && fmt == kFlverDxgiUnormU8x4 &&
+                   boff + 4u <= stream_stride) {
+            // `vs_3deaa573` reads `COLOR1` (`sidx == 1`, present on 99.83% of skinned meshes);
+            // prefer `sidx == 1` over `sidx == 0` when both exist.
+            if (sidx == 1u || (!io.has_color && sidx == 0u)) {
+                io.has_color = true;
+                io.color_stream1 = is_stream1;
+                io.color_sidx = static_cast<u8>(sidx);
+                io.color_off = static_cast<u8>(boff);
+            }
+        }
+    }
+}
+
+/// Skinned G-Buffer MDI PSO bucket classification (`vs 3deaa573` + `ps_e21e283a` / `ps_70bb42af`).
+enum class GpuSkinGbufBucket : u8 {
+    Fallback = 0,  ///< SSS/Skin/Hair/Eye/Emi/Glow/Ghost/2-layer/Cloth/ChrMake/unsupported
+    OpaqueIbl = 1, ///< `ps_e21e283a_gbuf6` (64.5% of `3deaa573`: `matFlags == 1 && info8c == 0`)
+    CutoutIbl = 2, ///< `ps_70bb42af_gbuf6` (29.5% of `3deaa573`: `matFlags == 4 || info8c != 0`)
+};
+
+/// Sealed G-Buffer Main Scene (`pass_kind == 0xf`) stencil_ref formula (`game_engine_adhoc_gx.cpp:4862-4872`):
+///   - Bit 3 (`0x08`): pass_kind == 0xf (Main Scene G-Buffer)
+///   - Bit 0 (`0x01`): recv_shadow (`(draw_flags_178 & 4) != 0 && flverMat[0x90] == 0`)
+///   - Bit 2 (`0x04`): `resolvedMat[0x29] != 0` (takes priority over `mat[0x25]`)
+///   - Bit 1 (`0x02`): `resolvedMat[0x25] != 0` (when `mat[0x29] == 0`)
+[[nodiscard]] constexpr u8 ComputeBloodborneGbufStencilRef(bool recv_shadow_flag,
+                                                           bool flver_no_shadow_recv, bool mat25,
+                                                           bool mat29) noexcept {
+    u8 ref = 0x08u;
+    if (recv_shadow_flag && !flver_no_shadow_recv) {
+        ref |= 0x01u;
+    }
+    if (mat29) {
+        ref |= 0x04u;
+    } else if (mat25) {
+        ref |= 0x02u;
+    }
+    return ref;
+}
+
+[[nodiscard]] inline bool GpuSkinU16ContainsAscii(const char16_t* s, std::size_t slen,
+                                                  const char* needle) noexcept {
+    if (!s || !needle) {
+        return false;
+    }
+    std::size_t nlen = 0u;
+    while (needle[nlen] != '\0') {
+        ++nlen;
+    }
+    if (nlen == 0u || nlen > slen) {
+        return false;
+    }
+    for (std::size_t i = 0u; i + nlen <= slen; ++i) {
+        bool ok = true;
+        for (std::size_t j = 0u; j < nlen; ++j) {
+            if (s[i + j] != static_cast<char16_t>(static_cast<u8>(needle[j]))) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Pure classifier for Skinned G-Buffer `.spx` shaders (sealed from `allmaterialbnd.mtdbnd.dcx`):
+/// Admits strictly the standard character/armor/weapon IBL family (`GXFlver_ColDifSpcBumpIbl`,
+/// `_Bloody`, `_BlC`, `_Bloody_Cm`, `_Bloody_Cm_Cloth`) mapping to `ps_e21e283a` (`OpaqueIbl`) and
+/// `ps_70bb42af` (`CutoutIbl`), while cleanly excluding SSS/Skin/Hair/Eye/Emissive/Ghost/2-layer.
+/// `out_rej_kind`: 0=eligible, 1=mat_flags unsupported, 2=spx unsupported.
+inline void ClassifyGpuSkinGbufSpx(const char16_t* spx, std::size_t slen, u32 mat_flags, u32 info8c,
+                                   GpuSkinGbufBucket& out_bucket, u8& out_rej_kind,
+                                   bool& out_is_cm_spx) noexcept {
+    out_bucket = GpuSkinGbufBucket::Fallback;
+    out_rej_kind = 2u;
+    out_is_cm_spx = false;
+
+    const bool is_opaque_or_cutout = (mat_flags == 1u || mat_flags == 4u);
+    if (!is_opaque_or_cutout) {
+        out_rej_kind = 1u;
+        return;
+    }
+    if (!spx || slen == 0u) {
+        out_rej_kind = 2u;
+        return;
+    }
+    const bool is_excluded =
+        GpuSkinU16ContainsAscii(spx, slen, "SSS") || GpuSkinU16ContainsAscii(spx, slen, "Skin") ||
+        GpuSkinU16ContainsAscii(spx, slen, "Hair") || GpuSkinU16ContainsAscii(spx, slen, "Eye") ||
+        GpuSkinU16ContainsAscii(spx, slen, "FgFace") || GpuSkinU16ContainsAscii(spx, slen, "Emi") ||
+        GpuSkinU16ContainsAscii(spx, slen, "Glow") || GpuSkinU16ContainsAscii(spx, slen, "Ghost") ||
+        GpuSkinU16ContainsAscii(spx, slen, "TrIbl") || GpuSkinU16ContainsAscii(spx, slen, "_Df") ||
+        GpuSkinU16ContainsAscii(spx, slen, "Mul") || GpuSkinU16ContainsAscii(spx, slen, "Water") ||
+        GpuSkinU16ContainsAscii(spx, slen, "Displacement") ||
+        GpuSkinU16ContainsAscii(spx, slen, "SOPos") || GpuSkinU16ContainsAscii(spx, slen, "FRPG_") ||
+        GpuSkinU16ContainsAscii(spx, slen, "Grass") || GpuSkinU16ContainsAscii(spx, slen, "Snow") ||
+        GpuSkinU16ContainsAscii(spx, slen, "Pom") || GpuSkinU16ContainsAscii(spx, slen, "DOL");
+    if (is_excluded || !GpuSkinU16ContainsAscii(spx, slen, "ColDifSpcBumpIbl")) {
+        out_rej_kind = 2u;
+        return;
+    }
+
+    out_is_cm_spx = GpuSkinU16ContainsAscii(spx, slen, "_Cm");
+    const bool is_cutout = (mat_flags == 4u) || (info8c != 0u);
+    out_bucket = is_cutout ? GpuSkinGbufBucket::CutoutIbl : GpuSkinGbufBucket::OpaqueIbl;
+    out_rej_kind = 0u;
+}
+
+/// 64-byte GPU per-draw descriptor for Skinned G-Buffer MDI (Step 3.2B-2 ready, std430).
+/// Pulls `pos/nrm/tan` from `curr_skinned_vb[skinned_vtx_off + v]`, `prev_pos` from
+/// `prev_skinned_vb[skinned_vtx_off + v]` (deterministic Character MV, 0 occurrence collisions!),
+/// and `uv0/uv1/color` directly from `src_vb0_bda`/`src_vb1_bda` (`0 B` extra vertex VRAM).
+struct alignas(16) GpuSkinGbufDrawDesc {
+    u64 src_vb0_bda{0u};       ///< +0x00 (8 B): Folded source VB stream 0 BDA
+    u64 src_vb1_bda{0u};       ///< +0x08 (8 B): Folded source VB stream 1 BDA (0 if 1-stream)
+    u32 skinned_vtx_off{0u};   ///< +0x10 (4 B): Shared base vertex index in `curr` & `prev` VBs
+    u32 entity_cb_idx{0u};     ///< +0x14 (4 B): Index into `GpuSkinGbufEntityCb[]`
+    u32 bindless_mat_id{0u};   ///< +0x18 (4 B): Set 2 `GpuMaterialEntry` slot
+    u32 vfmt_meta{0u};         ///< +0x1c (4 B): `PackGpuSkinGbufVfmtMeta(...)`
+    u32 draw_flags{0u};        ///< +0x20 (4 B): b0=prev_valid b1=cull_none b2=cutout b3=blood [8:15]=st_ref [16:23]=mat_id
+    u32 index_count{0u};       ///< +0x24 (4 B)
+    u32 first_index{0u};       ///< +0x28 (4 B)
+    s32 base_vertex{0};        ///< +0x2c (4 B): Base vertex offset into skinned VB
+    u32 vb_strides_packed{0u}; ///< +0x30 (4 B): low16 = vb0_stride, high16 = vb1_stride
+    u32 env_cube_pair{0u};     ///< +0x34 (4 B): low16 = env0_idx, high16 = env1_idx
+    u32 paint_tex_pair{0u};    ///< +0x38 (4 B): low16 = paint_alb_slot, high16 = paint_spec_slot
+    u32 reserved{0u};          ///< +0x3c (4 B)
+};
+static_assert(sizeof(GpuSkinGbufDrawDesc) == 64u);
+static_assert(alignof(GpuSkinGbufDrawDesc) == 16u);
+static_assert(offsetof(GpuSkinGbufDrawDesc, src_vb0_bda) == 0u);
+static_assert(offsetof(GpuSkinGbufDrawDesc, skinned_vtx_off) == 16u);
+static_assert(offsetof(GpuSkinGbufDrawDesc, draw_flags) == 32u);
+static_assert(offsetof(GpuSkinGbufDrawDesc, vb_strides_packed) == 48u);
+
+/// 96-byte GPU per-entity G-Buffer shading CB (`game_engine_adhoc_gx.cpp:800-962` `FillInstanceRow`
+/// 1:1 parity: SH L1 + dual EnvMap weights + Blood/Alpha/RT1.z/Dither + live `LightEnvTable` `mat_id`).
+struct alignas(16) GpuSkinGbufEntityCb {
+    float sh_r[4]{};                   ///< +0x00 (16 B): L1 Spherical Harmonics Red (`out_inst_row + 0x90`)
+    float sh_g[4]{};                   ///< +0x10 (16 B): L1 Spherical Harmonics Green (`+0xa0`)
+    float sh_b[4]{};                   ///< +0x20 (16 B): L1 Spherical Harmonics Blue (`+0xb0`)
+    float env_w[4]{0.0f, 1.0f, 1.0f, 1.0f}; ///< +0x30 (16 B): `{blend, env1_s, env0_s, RT5.w}` (`item_env+0x14c`)
+    float blood_alpha_rt1z_dith[4]{0.0f, 1.0f, 1.0f, 0.0f}; ///< +0x40 (16 B): `{blood_amt, inst_alpha, rt1_z, dither_scale}`
+    u32 mat_id_u8{0u};                 ///< +0x50 (4 B): Live `LightEnvTable` `lset` (`RT3.w`)
+    u32 stencil_ref{0x09u};            ///< +0x54 (4 B): Sealed G-Buffer stencil reference (`0x09` default)
+    u32 flags{0u};                     ///< +0x58 (4 B): b0=prev_valid b1=blood_nz b2=tex_ovr b3=param_ovr b4=mod_lst
+    u32 reserved{0u};                  ///< +0x5c (4 B)
+};
+static_assert(sizeof(GpuSkinGbufEntityCb) == 96u);
+static_assert(alignof(GpuSkinGbufEntityCb) == 16u);
+static_assert(offsetof(GpuSkinGbufEntityCb, env_w) == 48u);
+static_assert(offsetof(GpuSkinGbufEntityCb, blood_alpha_rt1z_dith) == 64u);
+static_assert(offsetof(GpuSkinGbufEntityCb, mat_id_u8) == 80u);
+
+/// CPU-1 / CPU-3 Skinned G-Buffer Dry-Run Audit rejection & coverage breakdown (`[gbuf_audit]`).
+struct GpuSkinGbufAuditStats {
+    u64 gbuf_submeshes_total{0u};
+    u64 eligible_opaque{0u};
+    u64 eligible_cutout{0u};
+    u64 prev_valid_eligible{0u};
+    u64 rej_layer{0u};
+    u64 rej_cloth{0u};
+    u64 rej_chrmake{0u};
+    u64 rej_vfmt_uv{0u};
+    u64 rej_mat_unsup{0u};
+    u64 rej_spx_unsup{0u};
+    u64 rej_special_stencil{0u};
+    u64 rej_mod_override{0u};
+    u64 rej_ib_unsup{0u};
+    u64 rej_budget{0u};
+    u64 rej_not_skinned{0u};
+    u64 rej_noskin_task{0u};
+    u64 rej_bindless_pend{0u};
+    u64 obs_cm_spx{0u};
+    u64 obs_blood_nonzero{0u};
+    u64 obs_tex_ovr{0u};
+    u64 obs_param_ovr{0u};
+    u64 obs_mod_listener{0u};
+};
+
+/// Live G-Buffer target state observed on CPU 3 (`6-MRT 0x3F` vs `7-MRT 0xBF` ObjectMotion).
+struct GpuSkinGbufTargetAudit {
+    u32 width{0u};
+    u32 height{0u};
+    u32 mrt_mask{0u};
+    u32 color_count{0u};
+    bool proxy_active{false};
+    bool has_depth{false};
+    bool has_stencil{false};
+    bool obj_motion_active{false};
+    u8 live_stencil_ref{0u};
+    u8 live_stencil_wmask{0u};
+    bool live_stencil_enable{false};
+    bool valid{false};
+};
+
+/// Exact 1:1 CPU reference for deterministic per-vertex Character Motion Vectors written to
+/// `RT7` (`0xBF`, `VK_FORMAT_R32G32_UINT`, matching `InjectFragmentMotionRg32ui` in
+/// `native_shaders.cpp:1514-1540` and `camera_motion.comp:96-117`).
+/// When `prev_valid == false` or either clip `w <= 1e-5`, encodes `depth_bits = bit_cast<u32>(-1.0f)`
+/// so `camera_motion.comp` falls back cleanly to full-precision camera motion + Pass `0x2e` `velWrap`.
+struct GpuSkinMotionPixelOut {
+    float dx_px{0.0f};
+    float dy_px{0.0f};
+    u32 depth_bits{0xBF800000u}; ///< `-1.0f` when invalid, `bit_cast<u32>(frag_z)` when valid
+    bool valid{false};
+};
+
+[[nodiscard]] inline GpuSkinMotionPixelOut ComputeDeterministicMotionSampleCpu(
+    const float cur_clip[4], const float prev_clip[4], float xscale, float yscale, float frag_z,
+    bool prev_valid) noexcept {
+    GpuSkinMotionPixelOut out{};
+    constexpr float kEps = 1e-5f;
+    if (!prev_valid || cur_clip[3] <= kEps || prev_clip[3] <= kEps) {
+        return out;
+    }
+    const float ndc_cx = cur_clip[0] / cur_clip[3];
+    const float ndc_cy = cur_clip[1] / cur_clip[3];
+    const float ndc_px = prev_clip[0] / prev_clip[3];
+    const float ndc_py = prev_clip[1] / prev_clip[3];
+    out.dx_px = (ndc_px - ndc_cx) * xscale;
+    out.dy_px = (ndc_py - ndc_cy) * yscale;
+    std::memcpy(&out.depth_bits, &frag_z, sizeof(u32));
+    out.valid = true;
+    return out;
+}
 
 /// Result returned by `CollectGpuSkinningModelGlobal` to `0x224df10` for legacy shadow skip control.
 struct GpuSkinShadowCollectResult {

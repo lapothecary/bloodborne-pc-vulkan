@@ -24,10 +24,12 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "buffers/buffer.h"
 #include "common/types.h"
+#include "render/bindless_registry_types.h"
 #include "render/gpu_skinning_types.h"
 #include "vulkan/vk_common.h"
 
@@ -41,6 +43,7 @@ class Manager;
 
 namespace Vulkan {
 
+class BindlessRegistry;
 class Instance;
 class Runtime;
 class Scheduler;
@@ -58,6 +61,36 @@ struct GpuSkinningCpuTask {
     u32 attr_pack0{0u};
     u32 attr_pack1{0u};
     u32 entity_hash_lo{0u};
+    u32 gbuf_vfmt_meta{0u}; ///< Packed `GpuSkinGbufVfmt` (UV0/UV1 + Color BDA pulling metadata)
+};
+
+/// CPU-1 captured eligible Skinned G-Buffer candidate for Step 3.2B-1 Dry-Run Audit (zero legacy skip).
+struct GpuSkinGbufCpuCandidate {
+    u32 task_idx{0u};
+    u64 mat_key_hash{0u};
+    u64 tex_guest_addrs[kMatTexSlotCount]{};
+    u16 tex_srgb_mask{0u};
+    u16 tex_present_mask{0u};
+    u32 sampler_wrap_pack{0u};
+    float uv_scale01[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    float uv_scale23[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    float diffuse_tint[3]{1.0f, 1.0f, 1.0f};
+    float alpha_pass{0.0f};
+    float spec_tint[3]{1.0f, 1.0f, 1.0f};
+    float gloss_scale{0.0f};
+    float alpha_ref{0.0f};
+    float dither_scale{0.0f};
+    float blood_amount{0.0f};
+    float inst_alpha{1.0f};
+    u32 mat_flags{0u};
+    u32 info8c{0u};
+    u32 vfmt_meta{0u};
+    u32 index_count{0u};
+    u8 bucket{0u};      ///< `GpuSkinGbufBucket`
+    u8 stencil_ref{0x09u};
+    u8 cull_none{0u};
+    u8 obs_flags{0u};   ///< b0=cm_spx b1=blood_nz b2=tex_ovr b3=param_ovr b4=mod_lst
+    char spx_name[48]{};
 };
 
 /// Complete CPU-1 per-frame skinned submesh snapshot passed via `GpuSkinningSeqRing<16>`.
@@ -81,12 +114,14 @@ struct GpuSkinningCpuSnapshot {
     u32 shadow_models_skipped_full{0u};
     u32 shadow_submeshes_skipped_total{0u};
     GpuSkinShadowRejStats shadow_rej{};
+    GpuSkinGbufAuditStats gbuf_audit{};
 
     std::vector<GpuSkinningCpuTask> tasks;
     std::vector<GpuSkinBone3x4> bones;
     std::vector<GpuSkinShadowViewDesc> shadow_views;
     std::vector<u32> shadow_view_draw_counts;
     std::vector<GpuSkinShadowCpuDraw> shadow_draws;
+    std::vector<GpuSkinGbufCpuCandidate> gbuf_candidates;
 };
 
 /// Fast atomic queries for CPU-1 guest hooks (~1 ns when Off).
@@ -94,6 +129,19 @@ struct GpuSkinningCpuSnapshot {
 [[nodiscard]] GpuSkinningMode GetGpuSkinningMode() noexcept;
 /// True iff `BB_GPU_SKINNING == 1` (Active) AND live God Menu `Force Legacy (A/B)` is unchecked.
 [[nodiscard]] bool IsGpuSkinningShadowMdiActiveGlobal() noexcept;
+/// Step 3.2B-1: true iff `BB_GPU_SKINNING >= 1` AND `BB_GPU_SKIN_GBUF >= 1` (Phase A Dry-Run Audit).
+[[nodiscard]] bool GpuSkinGbufAuditEnabledGlobal() noexcept;
+[[nodiscard]] GpuSkinGbufMode GetGpuSkinGbufMode() noexcept;
+
+/// Step 3.2B-1 Phase A: Read-only CPU-1 Skinned G-Buffer Dry-Run Audit invoked from
+/// `GameEngine_ModelDraw_FilterAndDispatch` (`0x224df10`) strictly on Main Scene (`pass_id == 0x3e`,
+/// `view_idx == 0`). NEVER skips legacy G-Buffer draws.
+void CollectGpuSkinningGbufAuditGlobal(const void* entity_id, const u8* model_res,
+                                       const u8* skin_cache, const u8* emit_params,
+                                       const u8* draw_param_src, u64 cloth_hook_vtbl,
+                                       u32 pass_mode, u32 layer, u64 disp_lo, u64 disp_hi,
+                                       u64 vis_lo, u64 vis_hi, u32 requested_lod,
+                                       u64 ge_image_base) noexcept;
 
 /// Arms a shadow view (`passId` in `1..0x34` or `0x3d`) on CPU 1 so `CollectGpuSkinningModelGlobal`
 /// records opaque skinned shadow draws for this exact pass. Returns false if disabled/full.
@@ -191,7 +239,8 @@ struct GpuSkinningGlobalTelemetry {
 /// CPU-3 Vulkan executor for Stage 3 GPU Compute Skinning (Phase A compute + Phase B Skinned Shadow MDI).
 class VkGpuSkinningPass {
 public:
-    VkGpuSkinningPass(const Instance& instance, Scheduler& scheduler, Runtime& runtime);
+    VkGpuSkinningPass(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
+                      BindlessRegistry* bindless = nullptr);
     ~VkGpuSkinningPass();
 
     VkGpuSkinningPass(const VkGpuSkinningPass&) = delete;
@@ -199,7 +248,14 @@ public:
 
     [[nodiscard]] bool IsEnabled() const noexcept { return mode_ != GpuSkinningMode::Off; }
     [[nodiscard]] GpuSkinningMode Mode() const noexcept { return mode_; }
+    [[nodiscard]] bool IsGbufAuditEnabled() const noexcept {
+        return mode_ != GpuSkinningMode::Off && gbuf_mode_ != GpuSkinGbufMode::Off;
+    }
+    [[nodiscard]] GpuSkinGbufMode GbufMode() const noexcept { return gbuf_mode_; }
     [[nodiscard]] const GpuSkinningPoolProfile& PoolProfile() const noexcept { return pool_; }
+
+    /// Records the live 6-MRT / 7-MRT (`0xBF` ObjectMotion) G-Buffer target state observed on CPU 3.
+    void ObserveLiveGbufTargets(const GpuSkinGbufTargetAudit& audit) noexcept;
 
     /// Called once at the start of every rendered frame on CPU 3.
     void OnFrameStart() noexcept;
@@ -334,6 +390,18 @@ private:
         u64 sh_drop_unexec_draws{0u};
         u64 sh_drop_seq{0u};
         GpuSkinShadowRejStats sh_rej{};
+        GpuSkinGbufAuditStats gbuf_audit{};
+        u64 gbuf_mat_checked{0u};
+        u64 gbuf_mat_ready{0u};
+        u64 gbuf_tex_resolved{0u};
+        u64 gbuf_tex_pending{0u};
+        u64 gbuf_mat_cache_hits{0u};
+        u64 gbuf_mat_cache_misses{0u};
+        u64 gbuf_mat_retired{0u};
+        u64 gbuf_tgt_frames{0u};
+        u64 gbuf_tgt_motion_frames{0u};
+        u64 gbuf_tgt_stencil_bad{0u};
+        u64 gbuf_total_indices{0u};
         u32 last_gpu_tasks{0u};
         u32 last_gpu_verts{0u};
         u32 last_gpu_oob_clamps{0u};
@@ -350,13 +418,26 @@ private:
                                            bool has_stencil, ShadowMode mode, bool cull_none);
     void DrainCompletedReadbacks(bool force_wait);
     void MaybeLogPeriodicStats(u64 now_ns);
+    void LogGbufAuditStats(const char* tag) const;
+    void RetireStaleGbufMaterials(bool release_all) noexcept;
     void PublishTelemetry() const noexcept;
 
     const Instance& instance;
     Scheduler& scheduler;
     Runtime& runtime;
+    BindlessRegistry* bindless_{nullptr};
     GpuSkinningMode mode_{GpuSkinningMode::Off};
+    GpuSkinGbufMode gbuf_mode_{GpuSkinGbufMode::Off};
     GpuSkinningPoolProfile pool_{};
+
+    struct CachedGbufMaterial {
+        u32 bindless_mat_id{0u};
+        u64 last_used_frame{0u};
+    };
+    std::unordered_map<u64, CachedGbufMaterial> gbuf_mat_cache_;
+    std::unordered_set<u64> gbuf_mat_logged_keys_;
+    u32 gbuf_mat_logged_count_{0u};
+    GpuSkinGbufTargetAudit gbuf_target_audit_{};
 
     bool gpu_ready_{false};
     bool gpu_init_failed_{false};

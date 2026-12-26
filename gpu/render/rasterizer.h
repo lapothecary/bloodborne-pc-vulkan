@@ -448,7 +448,7 @@ public:
     void DirectGpuSkinningDispatch(const BbCp::DirectVk::GpuSkinningDispatchArgs& args);
     void DirectSkinShadowMdiDraw(const BbCp::DirectVk::SkinShadowMdiDrawArgs& args);
     [[nodiscard]] bool HasPendingGbufMdi() const noexcept {
-        return pending_gbuf_mdi_active_;
+        return pending_gbuf_mdi_active_ || pending_skin_gbuf_target_audit_;
     }
     bool TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* pipeline);
     [[nodiscard]] bool HasClusteredLightPassEnabled() const noexcept {
@@ -2098,6 +2098,7 @@ private:
     ShadowMdiLastTarget skin_shadow_last_depth_{};
     VideoCore::ImageId shadow_mdi_csm_atlas_id_{};
     bool pending_gbuf_mdi_active_{false};
+    bool pending_skin_gbuf_target_audit_{false};
     u32 pending_gbuf_mdi_frame_id_{0u};
     u32 pending_gbuf_mdi_flags_{0u};
     u64 gbuf_mdi_armed_window_{0u};

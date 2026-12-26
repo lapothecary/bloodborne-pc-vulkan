@@ -32,6 +32,13 @@ void RecordLegacyGbufOvrProbe(u64 ovr_diff0_va, u64 ovr_norm0_va, u64 slot_diff0
                               u64 slot_norm0_va, u32 flags) noexcept;
 bool GpuSkinningEnabledGlobal() noexcept;
 GpuSkinningMode GetGpuSkinningMode() noexcept;
+bool GpuSkinGbufAuditEnabledGlobal() noexcept;
+void CollectGpuSkinningGbufAuditGlobal(const void* entity_id, const u8* model_res,
+                                       const u8* skin_cache, const u8* emit_params,
+                                       const u8* draw_param_src, u64 cloth_hook_vtbl,
+                                       u32 pass_mode, u32 layer, u64 disp_lo, u64 disp_hi,
+                                       u64 vis_lo, u64 vis_hi, u32 requested_lod,
+                                       u64 ge_image_base) noexcept;
 void EnterScenePassExecuteGlobal() noexcept;
 u64 LeaveScenePassExecuteAndSealIfPendingGlobal() noexcept;
 GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
@@ -6864,6 +6871,29 @@ void PS4_SYSV_ABI GameEngine_ModelDraw_FilterAndDispatch(u8* obj, u8* pass_ctx, 
             bundle.p30_light_env = ResolveFn<Sub22193d0Fn>(0x022193d0ULL)(
                 render_sys + 0x5898, draw_param_src + 0x108, draw_param_src + 0x110,
                 draw_param_src + 0x120, draw_param_src + 0x128, f118, f130);
+        }
+    }
+
+    // Step 3.2B-1 (Phase A): Read-only Skinned G-Buffer Dry-Run Audit strictly on Main Scene
+    // (`pass_id == 0x3e && view_idx == 0`). Zero legacy skipping; ~1 ns when `BB_GPU_SKIN_GBUF=0`.
+    if (Vulkan::GpuSkinGbufAuditEnabledGlobal() && pass_id == 0x3eu && model_res != nullptr)
+        [[unlikely]] {
+        const std::uint32_t view_idx = *reinterpret_cast<const std::uint32_t*>(pass_ctx + 0x110);
+        if (view_idx == 0u) {
+            const std::uint64_t disp_lo =
+                draw_param_src ? *reinterpret_cast<const std::uint64_t*>(draw_param_src + 0xd0)
+                               : ~0ULL;
+            const std::uint64_t disp_hi =
+                draw_param_src ? *reinterpret_cast<const std::uint64_t*>(draw_param_src + 0xd8)
+                               : ~0ULL;
+            const std::uint32_t requested_lod =
+                emit_params ? *reinterpret_cast<const std::uint32_t*>(emit_params + 0x00) : 0u;
+            const std::uint64_t cloth_hook_vtbl =
+                static_cast<std::uint64_t>(ResolveVma(0x52f54b0ULL));
+            Vulkan::CollectGpuSkinningGbufAuditGlobal(
+                obj, model_res, skin_cache, emit_params, draw_param_src, cloth_hook_vtbl,
+                pass_mode, layer, disp_lo, disp_hi, vis_lo, vis_hi, requested_lod,
+                static_cast<std::uint64_t>(g_ge_image_base));
         }
     }
 

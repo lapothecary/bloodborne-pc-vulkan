@@ -1330,7 +1330,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                                                     *static_mesh_registry, *bindless_registry);
     clustered_light_pass = std::make_unique<VkClusteredLightPass>(instance, scheduler);
     clustered_light_pass_enabled_ = clustered_light_pass && clustered_light_pass->IsEnabled();
-    gpu_skinning_pass = std::make_unique<VkGpuSkinningPass>(instance, scheduler, runtime);
+    gpu_skinning_pass =
+        std::make_unique<VkGpuSkinningPass>(instance, scheduler, runtime, bindless_registry.get());
     gpu_skinning_pass_enabled_ = gpu_skinning_pass && gpu_skinning_pass->IsEnabled();
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         // work_semaphore.NextTick() has already advanced CurrentTick() to (submitted + 1).
@@ -2164,7 +2165,7 @@ void Rasterizer::ExecuteSecondaryCmdBuf(u32 worker_id, u64 cmd_seq, u32 recorded
     if (pending_cmb_albedo.active) [[unlikely]] {
         FinalizePendingCmbAlbedoOnBoundary();
     }
-    if (pending_gbuf_mdi_active_) [[unlikely]] {
+    if (HasPendingGbufMdi()) [[unlikely]] {
         TryExecutePendingGbufMdiForCurrentDraw(pipeline);
     }
     if (clustered_light_pass_enabled_) [[unlikely]] {
@@ -3925,7 +3926,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             bilateral_blur->FlushDeferredCopy();
         }
     }
-    if (pending_gbuf_mdi_active_) [[unlikely]] {
+    if (HasPendingGbufMdi()) [[unlikely]] {
         TryExecutePendingGbufMdiForCurrentDraw(pipeline);
     }
     if (clustered_light_pass_enabled_) [[unlikely]] {
@@ -7077,7 +7078,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             bilateral_blur->FlushDeferredCopy();
         }
     }
-    if (pending_gbuf_mdi_active_) [[unlikely]] {
+    if (HasPendingGbufMdi()) [[unlikely]] {
         TryExecutePendingGbufMdiForCurrentDraw(pipeline);
     }
     if (clustered_light_pass_enabled_) [[unlikely]] {

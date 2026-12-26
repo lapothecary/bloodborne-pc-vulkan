@@ -7,7 +7,7 @@ at its start (`Environment:` in the log) and warns about `BB_*` names it does no
 `=1: ...` / `=0: ...` / `=N: ...` say what that value does; `set: ...` means any value
 turns it on (even `0`).
 
-## Settings (109)
+## Settings (113)
 
 What players and the launchers set. The menu, bbport.ini and the launcher write most of them; set one by hand to override them.
 
@@ -20,8 +20,8 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_BBSC` | =1: seamless co-op (BBSC), the launcher's co-op switch |
 | `BB_BBSC_LOCAL_SERVER` | =1 / auto (default) / 0: the BBSC game server on this PC (scripts/bbsc_gameserver) |
 | `BB_BG_FPS_LIMIT` | =N (0=off, 15..5000): background FPS limit when unfocused or minimized |
-| `BB_BOOT_SPLASH` | =0: disable official sce_sys/pic1.png PS4 boot splash screen |
 | `BB_BOOT_BAKE` | =0: skip blocking shader precompilation on the Bloodborne boot logo when cache is cold/outdated |
+| `BB_BOOT_SPLASH` | =0: disable official sce_sys/pic1.png PS4 boot splash screen |
 | `BB_BUTTON_PROMPTS` | =0: the game's PlayStation button icons always |
 | `BB_CAMERA_DISTANCE` | =25..250: live gameplay camera arm distance in percent (default 100) |
 | `BB_CAMERA_FOLLOW` | =original/balanced/locked: gameplay camera follow physics mode |
@@ -38,6 +38,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_DLSS_MIP_OFFSET` | =auto/-2..0: alias for BB_UPSCALER_MIP_BIAS |
 | `BB_DMEM_EXTRA_MB` | =N (0-2048, default 1024): direct memory beyond the PS4's for the port's extras |
 | `BB_DMEM_MB` | =N: the game's direct memory size in MiB (PS4: 5056; raised for high resolutions and large heaps) |
+| `BB_DYNAMIC_SHADOWS_ENHANCED` | =0 / 2 / 3 (legacy 1=2): 0=Default, 2=Enhanced (Full), 3=Enhanced (Balanced: player torch & static world lights) |
 | `BB_EVDEV_TOUCHPAD` | =0: no DualSense/DualShock touchpad through evdev |
 | `BB_FFX_DIR` | the folder with AMD's FSR DLLs for Vulkan, amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll (upscaler fsr_amd; default <user>/fsr, then beside the game) |
 | `BB_FFX_FG_ML` | =1: AMD's ML frame generation (4.0.x) accepts any GPU (AMD ships it for RDNA4); =0: refuses it (FSR 3.1) |
@@ -111,20 +112,22 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_SKIP_GAME_CHECK` | =1: start with game files that did not pass the check |
 | `BB_SSAO_QUALITY` | =1 / 0: multi-scale GTAO/SSAO remaster enhancement |
 | `BB_SSGI` | =1: Horizon-Based Screen-Space Global Illumination (indirect fire/sky bounce lighting) |
-| `BB_SSR_QUALITY` | =1 / 0: high-precision SSR & 30Hz cubemap fix |
+| `BB_SSR_QUALITY` | =1 / 0: Native Vulkan 1.3 Compute Hi-Z SSR quality (1=Ultra full-res, 0=Standard half-res) |
 | `BB_TEXTURE_QUALITY` | texture quality over bbport.ini's texture_quality |
 | `BB_THD_ONLINE_ID` | The Hunter's Dream online name (the launcher's) |
 | `BB_THD_TOKEN` | The Hunter's Dream account token (the launcher's) |
 | `BB_TROPHY_KEY` | the trophy data key (from the environment or the port's .env) |
 | `BB_TRUE_BLACK_HDR` | =1 / 0: True Black / OLED contrast de-haze |
+| `BB_UI_INTERP` | =0 / 1: high-FPS smooth Scaleform GFx UI animation interpolation & FPS-invariant HUD HP/Stamina bars (default 1) |
 | `BB_UPNP` | =1: UPnP port forwarding for online play |
 | `BB_UPSCALER` | =none / fsr3 / fsr4 / dlss / ...: the upscaler over the menu's (scripts, A/B) |
 | `BB_UPSCALER_MIP_BIAS` | =auto/-2..0: extra negative G-buffer texture LOD bias under DLSS/FSR (default auto: -1.0 DLSS/FSR 4, -0.5 FSR 3.1) |
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
+| `BB_URN_INCENSE_FIX` | =0 / 1: Incense Urns Fix — replaces floating bare-lid urn candle flames with rising incense smoke & smooth fade-out on break (default 0) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 | `BB_WINDOW_MODE` | =fullscreen / borderless / windowed: startup window mode |
 
-## Tuning (338)
+## Tuning (367)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -209,6 +212,13 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DONT_CARE_OFF` | =1: disable G2.2 LOAD_OP_DONT_CARE for full-screen overwriting passes (default 0) |
 | `BB_DRAW_BUNDLE` | =1 / 0: opt-in fuse per-draw DirectVk state + draw packets into Op::DrawBundle (default 0) |
 | `BB_DRAW_PIPE` | =0 / N: the draw pipeline off, or its depth |
+| `BB_DYN_SHADOW_ALL_CASTERS` | =0: restrict Enhanced local shadow passes to vanilla VSM-only casters (bit 2) instead of all solid CSM/VSM props/urns/destructibles (0x6, default 1) |
+| `BB_DYN_SHADOW_ENEMY_TORCH_NEAR` | Cubemap near clip plane in meters for enemy-held Torches in Enhanced mode (default 0.28) |
+| `BB_DYN_SHADOW_LANTERN_NEAR` | Cubemap near clip plane in meters for player Hand Lantern in Enhanced mode to clip lantern housing/hip self-shadowing (default 0.30) |
+| `BB_DYN_SHADOW_POOL` | =0: keep vanilla 256pxx2 local cubemap shadow pool instead of upgrading to 512pxx4/256pxx6/128pxx4/64pxx2 (default 1) |
+| `BB_DYN_SHADOW_PROMOTE` | =0: disable Phase 2 Milestone 3 smart promotion of Torch/Lantern/Enemy/World point lights to shadowed cubemaps in Enhanced mode (default 1) |
+| `BB_DYN_SHADOW_TORCH_NEAR` | Cubemap near clip plane in meters for player-held Torch in Enhanced mode to clip torch stick/hand self-shadowing (default 0.26) |
+| `BB_DYN_SHADOW_WORLD_NEAR` | Cubemap near clip plane in meters for world/enemy point lights in Enhanced mode (default 0.14) |
 | `BB_EFFECT_STEP_GATE` | =0: off (default on): step particle emitter lifetimes on 1/30 s intervals above 30 FPS (fixes Ebrietas particle overflow) |
 | `BB_EVENT_FRAMES_FIX` | =0: off (default on): keep EMEVD scripted frame waits at 1/30 s above 30 FPS (fixes Doll level-up kneel) |
 | `BB_FAST_LOAD` | =0 / 1: host SIMD zlib .dcx decompression, 500 Hz loading-screen pacer, P-core loader affinity, and async save fsync (default 1) |
@@ -240,18 +250,18 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GC_SMALL_MARKS` | =P,C: pressure and critical marks in percent on small cards |
 | `BB_GPARAM_EMPTY_SNAP` | =0: without instant-snapping empty GParam banks (restores 0.5 s blend from defaults) |
 | `BB_GPARAM_LERP_FIX` | =0: without the GParam integer lerp >30 FPS truncation fix |
+| `BB_GPU_BINDLESS` | =0 / 1 / 2: GPU-Driven Tier 2 Set 2 Bindless Textures & Materials registry (auto-follows BB_GPU_GBUF_MDI [default 1=active], 0=off, 1=active, 2=dry-run audit) |
+| `BB_GPU_CLUSTERED_LIGHTS` | =0 / 1 / 2: Stage 2 Forward+ 3D Clustered Light Culling + single-pass unshadowed deferred PBR lighting (0=off, 1=active [default], 2=dry-run audit) |
 | `BB_GPU_COMMAND_WRITES` | =0: GPU command writes not done in place |
 | `BB_GPU_DATA_CHECK` | =0: GPU-written data not checked before CPU reads (#122) |
+| `BB_GPU_GBUF_HIZ` | =0 / 1: Two-Phase Forward-Z Max-Z Hi-Z GPU occlusion culling for Static G-Buffer MDI (1=on [default], 0=off) |
+| `BB_GPU_GBUF_LOD` | =0 / 1: GPU-driven LOD 0/1/2 selection and distance culling for Static G-Buffer & Shadow MDI (1=on [default], 0=off -> CPU LOD) |
+| `BB_GPU_GBUF_MDI` | =0 / 1 / 2: GPU-Driven Tier 2 Static G-Buffer compute culling and MDI (0=off, 1=active [default], 2=dry-run audit) |
 | `BB_GPU_LABELS` | =1 / 0: GPU-written labels on / off (default off on AMD GFX8) |
 | `BB_GPU_LABELS_PORTABLE` | =1: portable GPU label writes |
 | `BB_GPU_SHADOW_MDI` | =0 / 1 / 2: GPU-Driven Tier 1 batched shadow culling and MDI (0=off, 1=active [default], 2=dry-run audit) |
-| `BB_GPU_BINDLESS` | =0 / 1 / 2: GPU-Driven Tier 2 Set 2 Bindless Textures & Materials registry (auto-follows BB_GPU_GBUF_MDI [default 1=active], 0=off, 1=active, 2=dry-run audit) |
-| `BB_GPU_GBUF_MDI` | =0 / 1 / 2: GPU-Driven Tier 2 Static G-Buffer compute culling and MDI (0=off, 1=active [default], 2=dry-run audit) |
-| `BB_GPU_CLUSTERED_LIGHTS` | =0 / 1 / 2: Stage 2 Forward+ 3D Clustered Light Culling + single-pass unshadowed deferred PBR lighting (0=off, 1=active [default], 2=dry-run audit) |
 | `BB_GPU_SKINNING` | =0 / 1 / 2: Stage 3 GPU Compute Skinning + ping-pong curr/prev vertex pool (0=off [default], 1=active, 2=dry-run audit) |
-| `BB_GPU_GBUF_HIZ` | =0 / 1: Two-Phase Forward-Z Max-Z Hi-Z GPU occlusion culling for Static G-Buffer MDI (1=on [default], 0=off) |
-| `BB_GPU_GBUF_LOD` | =0 / 1: GPU-driven LOD 0/1/2 selection and distance culling for Static G-Buffer & Shadow MDI (1=on [default], 0=off -> CPU LOD) |
-| `BB_LOCAL_SHADOW_TIMESLICE` | =0 / 1: staggered ~60 Hz time-slicing + color-only FullFaceCache for distant (>4.5 m) local lights at high FPS (default 1) |
+| `BB_GPU_SKIN_GBUF` | =0 / 1 / 2: Stage 3 Step 3.2B Skinned G-Buffer MDI & deterministic Character MV (0=off [default], 1=active, 2=dry-run audit) |
 | `BB_GPU_SPIN_US` | =N: microseconds the GPU thread spins before sleeping (default 200 with 12+ threads) |
 | `BB_GPU_TIMESTAMPS` | =0: timestamps written by the CPU instead of the GPU |
 | `BB_GPU_WRITES_IN_PLACE` | =1: GPU-written buffers in place with write tracking, as before |
@@ -266,6 +276,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GUEST_VRAM_RANGES` | =lo-hi,...: physical ranges for BB_GUEST_VRAM (default: the graphics heaps) |
 | `BB_GX_COMMAND_HEAP` | =0: without the larger GX command heap patch (patches.py) |
 | `BB_GX_EXTRA_WORKERS` | =0..6: Override extra PC GXWorker threads beyond PS4 6 (auto-sized by core count in BB_GAME_ENGINE=2: <=12t->0, 13..19t->2, 20..27t->4, >=28t->6) |
+| `BB_GX_MAX_WORKERS` | =1..6: Cap primary GXWorker concurrency (default 4 on 5..6 hardware-thread CPUs to keep 2 cores free for DrawPipe, else 6) |
 | `BB_GX_MODULES` | =all / list: native C++20 GX engine module selection |
 | `BB_GX_QUERY_GUARD` | =0: without the GX query creation guard |
 | `BB_GX_REGION_MB` | =160..416 (default 160): Bloodborne in-game GX range allocator size in MiB (runtime upgrades cache to 1024 MiB via BB_RENDER_RESOURCE_CACHE_MB) |
@@ -334,6 +345,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_LIGHT_GRID_OPT` | =1 / 0: light grid optimization on / off, over the setting (tests) |
 | `BB_LIGHT_TILE_BATCH` | =0: disable Stage-A local-light tile quad batcher and allow MT compilation (default 1) |
 | `BB_LIVE_HYBRID` | =1: the startup resolution patch with live presets over it |
+| `BB_LOCAL_SHADOW_TIMESLICE` | =0 / 1: staggered ~60 Hz time-slicing + color-only FullFaceCache for distant (>4.5 m) local lights at high FPS (default 1) |
+| `BB_LOW_FPS_SIM_SPLIT` | =0: disable native SkipRender 30Hz+ simulation split for sub-30 FPS caps (default 1) |
 | `BB_MEM_SEMAPHORE_ORDER` | =0: memory semaphores without ordering |
 | `BB_MICRO_SHADOW_CULL` | =1 / 0: sub-texel shadow caster culling |
 | `BB_MIRROR_ALLOC_PERCENT` | =N (0 off): a mirror that would take device memory past N percent is refused |
@@ -386,24 +399,27 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PRECISE_VBLANK` | =0: off (default on): use high-precision sleep grid for <=120 Hz vblank-paced modes |
 | `BB_PRELOAD_BACKGROUND` | =0: cached pipelines loaded before the game starts instead of in the background |
 | `BB_PREP_WORKERS` | =N (0-16): draw preparation threads |
+| `BB_PRESENT_FRAMES` | =N (2..8): override Presenter intermediate Frame pool size (default frames_ahead+1 = 2 when BB_FRAMES_AHEAD>0, else max(swapchain+2,5)) |
+| `BB_PRESENT_GATE_POST_KHR` | =0/1: hold Draw(N+1) queue submission off-recorder until vkQueuePresentKHR(N) returns on uncapped AMD Windows Immediate/Mailbox to prevent WDDM cross-queue flip stalls (default auto) |
 | `BB_PRESENT_GPU_WAIT` | =0/1: wait for present blit GPU completion before vkQueuePresentKHR on uncapped frames (default 1 on AMD Windows proprietary driver, 0 elsewhere) |
 | `BB_PRESENT_MODE` | =Mailbox / Fifo / Immediate: swapchain present mode (default Mailbox) |
 | `BB_PRESENT_OWN_QUEUE` | =0/1: use a dedicated Vulkan present queue off graphics queue 0 so draw[N+1] cannot stall vkQueuePresentKHR (default 1 on AMD/Intel, 0 on NVIDIA) |
-| `BB_PRESENT_FRAMES` | =N (2..8): override Presenter intermediate Frame pool size (default `frames_ahead + 1 = 2` when `BB_FRAMES_AHEAD > 0`, else `max(swapchain + 2, 5)`) |
 | `BB_PRESENT_PACE` | =0: disable pipelined p98 / VBlank-safe output present pacing on bb:Present (default 1) |
 | `BB_PRESENT_POST_BLIT` | =0: legacy pre-blit pacing order (sleep before blit submit); default 1 submits present blit immediately before GPU wait and pacing sleep |
-| `BB_PRESENT_STRICT_ORDER` | =0: disable strict `Draw(N) -> Blit(N) -> Draw(N+1)` queue ordering gate on graphics queue 0 (default 1 on all GPUs; `vkQueuePresentKHR` keeps dedicated queue 1 when available) |
 | `BB_PRESENT_PRIORITY` | =1: opt-in (default off): raise Windows Present/Vblank threads to HIGHEST (never TIME_CRITICAL) |
+| `BB_PRESENT_STRICT_ORDER` | =0: disable strict Draw(N)->Blit(N)->Draw(N+1) queue ordering gate on graphics queue 0 (default 1 on all GPUs; vkQueuePresentKHR keeps dedicated queue 1 when available) |
 | `BB_PRESENT_THREAD` | =0: present on the vblank thread instead of its own |
 | `BB_PRESENT_TIMING` | =0: disable VK_EXT_present_timing hardware scanout timestamp feedback on supported GPUs (default 1) |
 | `BB_PRESENT_TIMING_GUARD` | =0: disable automatic stall watchdog for blocking vkGetPastPresentationTimingEXT driver calls (default 1) |
 | `BB_PRESENT_VBLANK_LOCK` | =0: disable Windows D3DKMTWaitForVerticalBlankEvent FIFO phase lock for integer-divisor FPS caps on non-VRR monitors (default 1) |
 | `BB_PREUPLOAD` | =0 / 1 / 2: background upload of guest GPU memory |
+| `BB_PREWARM_SYNC` | =1: finish V4.2 shader prewarm and UI SFX decode synchronously before entering guest code |
 | `BB_PRIVATE_GUEST_MEMORY` | =1 / 0: zero-bloat private CoW guest memory mapping |
 | `BB_PROMOTE_MB_PER_FRAME` | =N (0 none; default 32 on cards up to 4 GiB, else 256): VRAM copies per frame |
 | `BB_READBACKS` | =0 / 1 / 2: GPU readbacks off / relaxed (default) / precise |
 | `BB_READBACK_LINEAR` | =1: linear images read back to guest memory |
 | `BB_READBACK_QUEUE` | =0: no separate queue for readbacks |
+| `BB_RECORDER_SPIN_US` | =N: microseconds the Vulkan command recorder thread spins before sleeping |
 | `BB_REFLEX_CAP` | =factor (default 2.0, 0=legacy 20 ms): bound Reflex sleep timeout by factor * smoothed frame time |
 | `BB_REFLEX_GPU_WAKE` | =0: off (default on): wake NVIDIA Reflex sleep early once the just-submitted frame's GPU work completes |
 | `BB_REGS_FULL_RESET` | set: the whole register file reset, as before |
@@ -428,8 +444,10 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SOUND_HACK` | =0: saves left untouched (no sound settings fix) |
 | `BB_SPEC_MATCH` | =0: shader specializations always built and compared |
 | `BB_SPIRV_OPT` | =1 / 0: in-process SPIR-V optimizer and shader replacements |
+| `BB_SSR_GGX` | =0: disable SSR v2 stochastic Heitz GGX VNDF roughness sampling (default 1) |
 | `BB_SSR_SHADING_RATE` | =auto/2x2/2x1/1x2/1x1: VK_KHR_fragment_shading_rate block size for SSR raymarch pass (auto: 2x2 >=4K, 2x1 >=1440p) |
 | `BB_SSR_SPD` | =0: disable Phase 2 Vulkan Compute SPD (LDS) for SSR glossy mip pyramid (default 1) |
+| `BB_SSR_TEMPORAL` | =0: disable SSR v2 temporal reprojection & variance resolve (default 1) |
 | `BB_STAGE_A_OCC_CULL` | =0 / 1: Stage-A G-Buffer hardware occlusion skip before PostDraw (default 0: run on Stage B idle core with 0 ms Stage-A overhead; opt-in 1) |
 | `BB_STAGE_PRIORITY` | =0 (default) / 1 / 2: draw stage thread priority off / above normal / highest |
 | `BB_STAGING_KEEP_MB` | =N (default 512): upload staging kept when idle |
@@ -450,6 +468,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_THREAD_TOPOLOGY` | =1 / 0: hardware L3/CCD/Hybrid CPU topology scheduler |
 | `BB_TILE_BIND_VRAM` | =0: tiled data read in place over the bus instead of from a VRAM copy |
 | `BB_TIMELINE_POLL_US` | =N (default 50): timeline semaphore poll interval |
+| `BB_TORCH_FADEOUT_FRAMES` | 30 Hz frames for Torch PointLight smooth fade-out on unequip/hide (0..30; default 10 = 0.33 s matching equip fade-in) |
+| `BB_TORCH_INSTANT_EXTINGUISH` | =0: keep vanilla floating flame & 1.0 s light fade-out after unequipping or hiding the Torch (default 1) |
 | `BB_UFFD` | =0 / 1: Linux userfaultfd write tracking |
 | `BB_UI_UPSCALE_CACHE_MB` | =N (16-1024): byte cap for GPU-upscaled UI texture cache (default 64 low-VRAM / 256 normal) |
 | `BB_UNIFIED_MEMORY` | =1 / 0: treat the GPU as unified memory or not (over the device type) |
@@ -481,7 +501,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_WINDOW_POLL_DELAY` | =1: fall back to legacy 2 ms SDL_Delay window polling instead of event-driven SDL_WaitEventTimeout (default 0) |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (329)
+## Diagnostics (332)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -564,6 +584,8 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_DUMP_TRIGGER` | =file: creating it dumps the upscaler's inputs and outputs |
 | `BB_DYNAMIC_STATE_ALWAYS` | =1: all dynamic state set again at every draw |
 | `BB_DYNSTATE_CHECK` | =1: the scissor each command buffer really has, and who set it |
+| `BB_DYN_SHADOW_CASTER_MASK` | Override local shadow drawMask64 low bits in Enhanced mode (default 0x6 = CSM/VSM) |
+| `BB_DYN_SHADOW_DUMP` | =1: periodically log visible point lights and dynamic shadow promotion decisions every 3 seconds |
 | `BB_EFFECT_DUMP` | set: the game's effect options objects every 10 s |
 | `BB_EXPERIMENT_CYCLE` | =bits,bits,...:seconds: the experiment bits step through the list, over and over (test builds) |
 | `BB_EXP_BARRIER_ALL` | set (experiment): a full memory barrier before every draw and dispatch |
@@ -792,6 +814,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_TROPHY_TEST` | =id: that trophy's announcement once, nothing recorded |
 | `BB_UI_DRAWS` | =file: while it exists, one frame's UI draws (another aspect ratio, or the upscaler's UI phase) logged with their targets, stencil, blend, clip rects and redirection |
 | `BB_UI_DRAWS_PS` | =hex pixel shader hash: BB_UI_DRAWS also dumps that shader's draws' vertex streams, first constant buffer and indices |
+| `BB_UI_INTERP_DEBUG` | =1: print Scaleform UI interpolation summary counters on exit |
 | `BB_UI_TEXTURE_LOG` | =file: when it appears, the textures the UI binds over the next 2 s |
 | `BB_UI_TRACE` | set: draws of frames that ended without the output-size UI |
 | `BB_UI_TRIGGER_VS` | =hex hash: the vertex shader that starts the UI phase |
@@ -817,7 +840,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_WRITE_VERIFY` | =1: page protection to catch writes nothing announced |
 | `BB_ZERO_SCAN` | =seconds: that long after the first mapping, how much direct memory is zero |
 
-## Internal (31)
+## Internal (33)
 
 Passed between the launchers, run.py / run.sh and the game. Not meant to be set by hand.
 
@@ -826,6 +849,7 @@ Passed between the launchers, run.py / run.sh and the game. Not meant to be set 
 | `BB_BUNDLED_VK_DRIVER_FILES` | the package's own Vulkan driver manifests (set by the launcher) |
 | `BB_BUNDLED_VK_LAYER_PATH` | the package's own Vulkan layers, found before the host's (set by the launcher) |
 | `BB_CLIENT_VERSION` | the online client's name for the server (bbport VERSION, set by run.py) |
+| `BB_CRASH_SHM_NAME` | shared-memory name for the out-of-process crash black-box watcher (set by launcher) |
 | `BB_DATA_DIR` | the port's data folder (set by run.py) |
 | `BB_FSR411_OUT` | where the launcher's FSR 4.1.1 build puts its assets |
 | `BB_FSR4CAP_CLEAN` | =1: the FSR 4.1.1 build removes its work folder afterwards (set by the launcher) |
@@ -846,6 +870,7 @@ Passed between the launchers, run.py / run.sh and the game. Not meant to be set 
 | `BB_PATCHES_DIR` | the patches folder (default <data>/patches) |
 | `BB_PREBUILT` | =1: packaged build, run.sh builds nothing (set by the AppImage) |
 | `BB_PROBE` | path of bb-probe for run.py |
+| `BB_RECIPE_CATALOG` | explicit path to shader_recipes.bbrc catalog (set by RecompLauncher / scripts) |
 | `BB_SHADER_GAME_DIR` | the game's files the shader recipes' programs come from (set by run.py) |
 | `BB_SHADER_RECIPES` | the shader recipes pack (set by run.py) |
 | `BB_SKIP_NETWORK_CHOICE` | =1: no online choice at start (the launcher's) |

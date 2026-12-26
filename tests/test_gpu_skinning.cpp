@@ -1252,12 +1252,183 @@ static void TestVulkanComputeSkinning() {
         kTotalVerts, st.oob_bone_clamps, max_pos_err, max_nrm_err, max_tan_err);
 }
 
+static void TestStep32B1GbufContractsAndAudit() {
+    // 1. BB_GPU_SKIN_GBUF env parser (strict default Off = 0 in Step 3.2B-1).
+    assert(ParseGpuSkinGbufModeString(nullptr) == GpuSkinGbufMode::Off);
+    assert(ParseGpuSkinGbufModeString("") == GpuSkinGbufMode::Off);
+    assert(ParseGpuSkinGbufModeString("0") == GpuSkinGbufMode::Off);
+    assert(ParseGpuSkinGbufModeString("off") == GpuSkinGbufMode::Off);
+    assert(ParseGpuSkinGbufModeString("bogus") == GpuSkinGbufMode::Off);
+    assert(ParseGpuSkinGbufModeString("1") == GpuSkinGbufMode::Active);
+    assert(ParseGpuSkinGbufModeString("on") == GpuSkinGbufMode::Active);
+    assert(ParseGpuSkinGbufModeString("2") == GpuSkinGbufMode::Audit);
+    assert(ParseGpuSkinGbufModeString("audit") == GpuSkinGbufMode::Audit);
+    assert(ParseGpuSkinGbufModeString("dryrun") == GpuSkinGbufMode::Audit);
+
+    // 2. Sealed std430 ABI sizes & alignments (0 B added to GpuSkinnedVertex = 32 B).
+    static_assert(sizeof(GpuSkinnedVertex) == 32u);
+    static_assert(sizeof(GpuSkinGbufDrawDesc) == 64u);
+    static_assert(alignof(GpuSkinGbufDrawDesc) == 16u);
+    static_assert(sizeof(GpuSkinGbufEntityCb) == 96u);
+    static_assert(alignof(GpuSkinGbufEntityCb) == 16u);
+
+    // 3. FLVER2 UV0/UV1 & Color layout scanner (`DXGI 14` / `DXGI 38`, `COLOR1` priority over `COLOR0`).
+    auto make_ve = [](u32 sem, u32 sidx, u32 fmt, u32 boff) {
+        std::array<u8, 0x1cu> b{};
+        std::memcpy(b.data() + 0x00u, &sem, 4u);
+        std::memcpy(b.data() + 0x04u, &sidx, 4u);
+        std::memcpy(b.data() + 0x08u, &fmt, 4u);
+        std::memcpy(b.data() + 0x10u, &boff, 4u);
+        return b;
+    };
+    {
+        // 1-stream 44 B: UV S16x4@32 + COLOR0@24 + COLOR1@28 -> must pick COLOR1 (sidx=1@28)!
+        std::vector<u8> elems;
+        auto push = [&](const std::array<u8, 0x1cu>& e) {
+            elems.insert(elems.end(), e.begin(), e.end());
+        };
+        push(make_ve(0u, 0u, kFlverDxgiPosR32G32B32Float, 0u));
+        push(make_ve(kFlverSemanticColor, 0u, kFlverDxgiUnormU8x4, 24u));
+        push(make_ve(kFlverSemanticColor, 1u, kFlverDxgiUnormU8x4, 28u));
+        push(make_ve(kFlverSemanticUv, 0u, kFlverDxgiUvS16x4, 32u));
+
+        GpuSkinGbufVfmt vf{};
+        ScanGpuSkinGbufVertexElems(elems.data(), 4u, 44u, false, vf);
+        assert(vf.has_uv && vf.uv_is_pair && !vf.uv_stream1 && vf.uv_off == 32u &&
+               vf.uv_fmt == kFlverDxgiUvS16x4);
+        assert(vf.has_color && !vf.color_stream1 && vf.color_sidx == 1u && vf.color_off == 28u);
+
+        const u32 packed = PackGpuSkinGbufVfmtMeta(vf);
+        const GpuSkinGbufVfmt rt = UnpackGpuSkinGbufVfmtMeta(packed);
+        assert(rt.has_uv == vf.has_uv && rt.uv_is_pair == vf.uv_is_pair &&
+               rt.uv_stream1 == vf.uv_stream1 && rt.uv_off == vf.uv_off &&
+               rt.uv_fmt == vf.uv_fmt && rt.has_color == vf.has_color &&
+               rt.color_stream1 == vf.color_stream1 && rt.color_sidx == vf.color_sidx &&
+               rt.color_off == vf.color_off);
+    }
+    {
+        // 2-stream: Stream 0 has COLOR0 only, Stream 1 has DXGI 38 UV S16x2@8.
+        std::vector<u8> s0, s1;
+        auto e0 = make_ve(kFlverSemanticColor, 0u, kFlverDxgiUnormU8x4, 16u);
+        auto e1 = make_ve(kFlverSemanticUv, 0u, kFlverDxgiUvS16x2, 8u);
+        s0.insert(s0.end(), e0.begin(), e0.end());
+        s1.insert(s1.end(), e1.begin(), e1.end());
+
+        GpuSkinGbufVfmt vf{};
+        ScanGpuSkinGbufVertexElems(s0.data(), 1u, 24u, false, vf);
+        ScanGpuSkinGbufVertexElems(s1.data(), 1u, 16u, true, vf);
+        assert(vf.has_uv && !vf.uv_is_pair && vf.uv_stream1 && vf.uv_off == 8u &&
+               vf.uv_fmt == kFlverDxgiUvS16x2);
+        assert(vf.has_color && !vf.color_stream1 && vf.color_sidx == 0u && vf.color_off == 16u);
+        const GpuSkinGbufVfmt rt = UnpackGpuSkinGbufVfmtMeta(PackGpuSkinGbufVfmtMeta(vf));
+        assert(rt.uv_stream1 && !rt.uv_is_pair && rt.uv_off == 8u && rt.color_off == 16u);
+    }
+    {
+        // Missing UV -> rejected cleanly.
+        auto e0 = make_ve(0u, 0u, kFlverDxgiPosR32G32B32Float, 0u);
+        GpuSkinGbufVfmt vf{};
+        ScanGpuSkinGbufVertexElems(e0.data(), 1u, 20u, false, vf);
+        assert(!vf.has_uv && !vf.has_color);
+    }
+
+    // 4. `.spx` shader family classifier (`OpaqueIbl` / `CutoutIbl` vs SSS/Skin/Hair/Eye/Emi/DOL).
+    auto classify = [](const std::u16string& s, u32 mf, u32 i8c) {
+        GpuSkinGbufBucket b = GpuSkinGbufBucket::Fallback;
+        u8 rk = 99u;
+        bool cm = false;
+        ClassifyGpuSkinGbufSpx(s.c_str(), s.size(), mf, i8c, b, rk, cm);
+        return std::tuple{b, rk, cm};
+    };
+    {
+        auto [b, rk, cm] = classify(u"GXFlver_ColDifSpcBumpIbl.spx", 1u, 0u);
+        assert(b == GpuSkinGbufBucket::OpaqueIbl && rk == 0u && !cm);
+    }
+    {
+        auto [b, rk, cm] = classify(u"GXFlver_ColDifSpcBumpIbl_Bloody_Cm.spx", 1u, 0u);
+        assert(b == GpuSkinGbufBucket::OpaqueIbl && rk == 0u && cm);
+    }
+    {
+        auto [b, rk, cm] = classify(u"GXFlver_ColDifSpcBumpIbl_Bloody_Cm_Cloth.spx", 1u, 0u);
+        assert(b == GpuSkinGbufBucket::OpaqueIbl && rk == 0u && cm);
+    }
+    {
+        auto [b, rk, cm] = classify(u"GXFlver_ColDifSpcBumpIbl_Bloody.spx", 4u, 0u);
+        assert(b == GpuSkinGbufBucket::CutoutIbl && rk == 0u && !cm);
+    }
+    {
+        auto [b, rk, cm] = classify(u"GXFlver_ColDifSpcBumpIbl_BlC.spx", 1u, 1u);
+        assert(b == GpuSkinGbufBucket::CutoutIbl && rk == 0u && !cm);
+    }
+    {
+        // Excluded character shaders & static DOL shaders stay on legacy.
+        const std::array<std::u16string, 7> excluded{
+            u"GXFlver_ColDifSpcBumpIbl_SSS_Bloody.spx",
+            u"GXFlver_ColDifSpcBumpIbl_Skin.spx",
+            u"GXFlver_ColDifSpcBumpIbl_Hair.spx",
+            u"GXFlver_ColDifSpcBumpIbl_Eye.spx",
+            u"GXFlver_ColDifSpcBumpIbl_Emi.spx",
+            u"GXFlver_ColDifSpcBumpIbl_Ghost.spx",
+            u"GXFlver_ColDifSpcBumpDOL.spx",
+        };
+        for (const auto& spx : excluded) {
+            auto [b, rk, cm] = classify(spx, 1u, 0u);
+            assert(b == GpuSkinGbufBucket::Fallback && rk == 2u);
+        }
+        // Unsupported matFlags (`2` anim, `0x08` translucent, `0x80` emi).
+        for (u32 mf : {2u, 8u, 0x40u, 0x80u}) {
+            auto [b, rk, cm] = classify(u"GXFlver_ColDifSpcBumpIbl_Bloody.spx", mf, 0u);
+            assert(b == GpuSkinGbufBucket::Fallback && rk == 1u);
+        }
+    }
+
+    // 5. Sealed Main Scene G-Buffer `stencil_ref` (`game_engine_adhoc_gx.cpp:4862-4872`).
+    assert(ComputeBloodborneGbufStencilRef(true, false, false, false) == 0x09u);
+    assert(ComputeBloodborneGbufStencilRef(true, true, false, false) == 0x08u);
+    assert(ComputeBloodborneGbufStencilRef(true, false, true, false) == 0x0bu);
+    assert(ComputeBloodborneGbufStencilRef(true, false, true, true) == 0x0du);
+    assert(ComputeBloodborneGbufStencilRef(false, false, false, false) == 0x08u);
+
+    // 6. Deterministic per-vertex Character Motion Vectors (`RT7` `0xBF` `RG32UI` contract).
+    {
+        const float cur[4] = {0.25f, -0.5f, 0.5f, 1.0f};
+        const float prev[4] = {0.50f, -0.25f, 0.5f, 1.0f};
+        const auto invalid =
+            ComputeDeterministicMotionSampleCpu(cur, prev, 0.5f, 0.5f, 0.5f, /*prev_valid=*/false);
+        assert(!invalid.valid && invalid.depth_bits == 0xBF800000u && invalid.dx_px == 0.0f &&
+               invalid.dy_px == 0.0f);
+
+        const auto still =
+            ComputeDeterministicMotionSampleCpu(cur, cur, 0.5f, 0.5f, 0.5f, /*prev_valid=*/true);
+        assert(still.valid && std::fabs(still.dx_px) < 1e-6f && std::fabs(still.dy_px) < 1e-6f &&
+               still.depth_bits == 0x3F000000u);
+
+        const auto moved =
+            ComputeDeterministicMotionSampleCpu(cur, prev, 0.5f, -0.5f, 0.25f, /*prev_valid=*/true);
+        // prev_ndc - cur_ndc = (+0.25, +0.25); scaled by (0.5, -0.5) = (+0.125, -0.125).
+        assert(moved.valid);
+        assert(std::fabs(moved.dx_px - 0.125f) < 1e-5f);
+        assert(std::fabs(moved.dy_px + 0.125f) < 1e-5f);
+        assert(moved.depth_bits == 0x3E800000u); // 0.25f
+
+        const float behind[4] = {0.1f, 0.1f, 0.1f, -0.5f};
+        const auto bad_w =
+            ComputeDeterministicMotionSampleCpu(cur, behind, 0.5f, 0.5f, 0.5f, /*prev_valid=*/true);
+        assert(!bad_w.valid && bad_w.depth_bits == 0xBF800000u);
+    }
+
+    std::printf(
+        "[test_gpu_skinning] 5. Step 3.2B-1 Skinned G-Buffer MDI contracts PASS "
+        "(env=Off, UV S16x4/S16x2 + COLOR1 priority, 64B DrawDesc / 96B EntityCb, "
+        "SPX classifier, stencil=0x09, RT7 0xBF deterministic MV)\n");
+}
+
 int main() {
     TestEnvVramAndAbi();
     TestSlotAllocatorAndSeqRing();
     TestPerSubmeshXpbdClothFilter();
     TestSpirvVal();
     TestVulkanComputeSkinning();
+    TestStep32B1GbufContractsAndAudit();
     std::printf("[test_gpu_skinning] ALL TESTS PASSED!\n");
     return 0;
 }

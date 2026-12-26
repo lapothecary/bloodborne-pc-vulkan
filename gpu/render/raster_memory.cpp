@@ -2921,7 +2921,11 @@ void Rasterizer::DirectGbufMdiDraw(const BbCp::DirectVk::GbufMdiDrawArgs& args) 
 }
 
 bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* pipeline) {
-    if (!pending_gbuf_mdi_active_ || !gbuf_mdi_pass || !gbuf_mdi_pass->IsEnabled() || !pipeline) {
+    const bool run_gbuf_mdi =
+        pending_gbuf_mdi_active_ && gbuf_mdi_pass && gbuf_mdi_pass->IsEnabled();
+    const bool run_skin_gbuf_audit = pending_skin_gbuf_target_audit_ && gpu_skinning_pass &&
+                                     gpu_skinning_pass->IsGbufAuditEnabled();
+    if (!pipeline || (!run_gbuf_mdi && !run_skin_gbuf_audit)) {
         return false;
     }
     // Fire strictly on the first Main Scene 6-MRT G-Buffer draw (bits 0..5 >= 5 active MRTs in
@@ -2939,17 +2943,6 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
     }
     if (!regs.depth_buffer.DepthValid() || regs.depth_buffer.DepthAddress() == 0u) {
         return false;
-    }
-
-    pending_gbuf_mdi_active_ = false;
-    ++gbuf_mdi_exec_window_;
-    const u32 frame_id = pending_gbuf_mdi_frame_id_;
-
-    if (!pending_tex_copies.empty()) {
-        FlushPendingTextureRegionCopies();
-    }
-    if (HasPendingHleCopies()) {
-        FlushPendingHleCopies(*this);
     }
 
     GbufMdiTargetAudit audit{};
@@ -3011,6 +3004,38 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
     audit.valid =
         (audit.color_count >= 6u && audit.has_depth && audit.target_width > 0u &&
          audit.target_height > 0u);
+
+    if (run_skin_gbuf_audit) {
+        pending_skin_gbuf_target_audit_ = false;
+        GpuSkinGbufTargetAudit sk_tgt{};
+        sk_tgt.width = audit.target_width;
+        sk_tgt.height = audit.target_height;
+        sk_tgt.mrt_mask = audit.mrt_mask;
+        sk_tgt.color_count = audit.color_count;
+        sk_tgt.proxy_active = audit.proxy_active;
+        sk_tgt.has_depth = audit.has_depth;
+        sk_tgt.has_stencil = audit.has_stencil;
+        sk_tgt.obj_motion_active = audit.motion_mrt_active;
+        sk_tgt.live_stencil_ref = audit.live_stencil_op_val;
+        sk_tgt.live_stencil_wmask = audit.live_stencil_write_mask;
+        sk_tgt.live_stencil_enable = audit.live_stencil_enable;
+        sk_tgt.valid = audit.valid;
+        gpu_skinning_pass->ObserveLiveGbufTargets(sk_tgt);
+    }
+    if (!run_gbuf_mdi) {
+        return false;
+    }
+
+    pending_gbuf_mdi_active_ = false;
+    ++gbuf_mdi_exec_window_;
+    const u32 frame_id = pending_gbuf_mdi_frame_id_;
+
+    if (!pending_tex_copies.empty()) {
+        FlushPendingTextureRegionCopies();
+    }
+    if (HasPendingHleCopies()) {
+        FlushPendingHleCopies(*this);
+    }
 
     const bool force_legacy =
         BbSettings::Get().dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed);
@@ -3462,6 +3487,9 @@ void Rasterizer::DirectGpuSkinningDispatch(const BbCp::DirectVk::GpuSkinningDisp
             direct_buffers.ProcessEvents(memory);
         }
         (void)gpu_skinning_pass->ExecuteCompute(args.snap_seq, direct_buffers, buffer_cache);
+        if (gpu_skinning_pass->IsGbufAuditEnabled()) {
+            pending_skin_gbuf_target_audit_ = true;
+        }
     }
 }
 
