@@ -462,6 +462,12 @@ static_assert(offsetof(gx_direct_vk::LocalShadowTimeSliceInfo, stride) ==
 static_assert(offsetof(gx_direct_vk::LocalShadowTimeSliceInfo, flags) ==
                   offsetof(BbGuestHooks::LocalShadowTimeSliceInfo, flags),
               "LocalShadowTimeSliceInfo flags offset mismatch");
+static_assert(offsetof(gx_direct_vk::LocalShadowTimeSliceInfo, player_lantern_pos) ==
+                  offsetof(BbGuestHooks::LocalShadowTimeSliceInfo, player_lantern_pos),
+              "LocalShadowTimeSliceInfo player_lantern_pos offset mismatch");
+static_assert(offsetof(gx_direct_vk::LocalShadowTimeSliceInfo, player_disp_entity) ==
+                  offsetof(BbGuestHooks::LocalShadowTimeSliceInfo, player_disp_entity),
+              "LocalShadowTimeSliceInfo player_disp_entity offset mismatch");
 
 void GX_SYSV_ABI bb_direct_vk_local_shadow_timeslice_info(void* out_pod) noexcept {
     if (!out_pod) {
@@ -780,6 +786,13 @@ static_assert(gx_csm::kLocalShadowExtViewBank1 == BbDynShadow::kLocalShadowExtVi
               gx_csm::kMaxShadowPassSlots == BbDynShadow::kMaxShadowPassSlots &&
               gx_csm::kMaxShadowPassSlots == Vulkan::kMaxGpuSkinShadowViewsPerFrame,
               "Extended local shadow face constants mismatch between dantelion_gx and gpu");
+static_assert(gx_csm::kLocalShadowFlagHasPlayerLantern == BbDynShadow::kLocalShadowFlagHasPlayerLantern &&
+              gx_csm::kHandLanternFaceMatchRadiusM == BbDynShadow::kHandLanternFaceMatchRadiusM &&
+              gx_csm::kHandLanternPlayerMaxHorizM == BbDynShadow::kHandLanternPlayerMaxHorizM &&
+              gx_csm::kHandLanternPlayerMinDyM == BbDynShadow::kHandLanternPlayerMinDyM &&
+              gx_csm::kHandLanternPlayerMaxDyM == BbDynShadow::kHandLanternPlayerMaxDyM &&
+              gx_csm::kHandLanternPlayerMaxHalfExtentM == BbDynShadow::kHandLanternPlayerMaxHalfExtentM,
+              "Hand Lantern self-shadow filter constants mismatch between dantelion_gx and gpu");
 static_assert(offsetof(gx_csm::GxSkinGbufFrameSubmit, vp_row0) ==
                   offsetof(Vulkan::GpuSkinGbufFrameSubmit, vp_row0),
               "GxSkinGbufFrameSubmit vp_row0 offset mismatch");
@@ -905,6 +918,14 @@ void GX_SYSV_ABI bb_direct_vk_note_ext_shadow_rotate(std::uint32_t kind,
                          "(sortKey=0x%08llx)\n",
                          static_cast<unsigned long long>(val));
             std::fflush(stderr);
+        }
+    } else if (kind == 2u) {
+        static std::atomic<bool> logged_lantern_filter{false};
+        if (!logged_lantern_filter.exchange(true, std::memory_order_relaxed)) {
+            std::printf("[DynShadow] Hand Lantern player self-shadow filter active "
+                        "(skipping Player Chr/equip/lantern-cage in lantern cubemap; "
+                        "Map/Obj/Enemies preserved)\n");
+            std::fflush(stdout);
         }
     }
 }

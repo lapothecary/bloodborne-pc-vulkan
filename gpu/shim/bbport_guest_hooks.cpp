@@ -1973,6 +1973,35 @@ bool ReadLocalPlayerPhysicsPosForHooks(float& out_x, float& out_y, float& out_z,
     return true;
 }
 
+/// Reads the local PlayerIns root `SprjFD4ModelDispEntity*` (vtable `0x053a0820`):
+/// `WorldChrMan (*(u64*)(ImageBase + 0x0553E878)) -> +0x60 (PlayerIns) -> +0x48 (ChrModelHolder)
+///  -> +0x18 (SprjFD4ModelDispEntity*)` (verified at `0x18f3ec0` in CUSA03173 v1.09 `eboot.bin`).
+u64 ReadLocalPlayerDispEntityForHooks() noexcept {
+    constexpr u64 kWorldChrManPtr = 0x0553E878ull;
+    constexpr u64 kVtblSprjModelDispEntity = 0x053a0820ull;
+    const u64 chr_man = *reinterpret_cast<const volatile u64*>(ImageBase + kWorldChrManPtr);
+    if (!IsReadableGuestRange(chr_man, 0x68u)) {
+        return 0ull;
+    }
+    const u64 player = *reinterpret_cast<const volatile u64*>(chr_man + 0x60u);
+    if (!IsReadableGuestRange(player, 0x50u)) {
+        return 0ull;
+    }
+    const u64 model_holder = *reinterpret_cast<const volatile u64*>(player + 0x48u);
+    if (!IsReadableGuestRange(model_holder, 0x20u)) {
+        return 0ull;
+    }
+    const u64 disp_ent = *reinterpret_cast<const volatile u64*>(model_holder + 0x18u);
+    if (!IsReadableGuestRange(disp_ent, 0x220u)) {
+        return 0ull;
+    }
+    const u64 vtbl = *reinterpret_cast<const volatile u64*>(disp_ent);
+    if (vtbl != (ImageBase + kVtblSprjModelDispEntity)) {
+        return 0ull;
+    }
+    return disp_ent;
+}
+
 // Exact camera angle snap armed by offline Coordinate Teleport (`Insert -> Travel`).
 // Consumed inside `ChrExFollowCam::Update` at 0x143ce67 (zero overhead when `g_cam_snap_frames == 0`).
 std::atomic<int> g_cam_snap_frames{0};
@@ -2424,6 +2453,7 @@ struct DynamicShadowTrackSlot {
     bool has_prev_raw = false;
     bool idle_locked = false;
     bool was_lod0 = false;
+    bool is_hand_lantern = false;
     u64 last_frame_id = 0;
     u64 last_seen_us = 0;
     u64 moving_until_us = 0;
@@ -2600,8 +2630,16 @@ inline float DynShadowEnemyTorchNearM() noexcept {
 }
 
 inline float DynShadowLanternNearM() noexcept {
-    static const float v = DynShadowEnvFloat("BB_DYN_SHADOW_LANTERN_NEAR", 0.30f, 0.01f, 0.60f);
+    static const float v = DynShadowEnvFloat("BB_DYN_SHADOW_LANTERN_NEAR", 0.22f, 0.01f, 0.60f);
     return v;
+}
+
+inline bool DynShadowLanternSkipPlayerEnabled() noexcept {
+    static const bool enabled = []() noexcept {
+        const char* env = std::getenv("BB_DYN_SHADOW_LANTERN_SKIP_PLAYER");
+        return !env || (env[0] != '0');
+    }();
+    return enabled;
 }
 
 inline float DynShadowWorldNearM() noexcept {
@@ -3705,6 +3743,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         if (skip_reason != nullptr) {
             slot.promoted_last_frame = false;
             slot.was_lod0 = false;
+            slot.is_hand_lantern = false;
             slot.promo_fade = 0.0f;
             push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, light_energy, is_warm,
                          2u, false, skip_reason);
@@ -3724,7 +3763,9 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         const bool is_player_held =
             have_player_pos && !slot.is_stationary_world && !slot.ever_far_from_player && is_warm &&
             horiz_d <= 1.65f && dy >= -0.25f && dy <= 2.50f && radius >= 1.5f && radius <= 22.0f;
-        const bool is_hand_lantern = is_player_held && horiz_d < 0.44f && dy >= 0.55f && dy <= 1.30f;
+        const bool is_hand_lantern = BbDynShadow::ClassifyPlayerHandLantern(
+            is_player_held, !is_new && slot.is_hand_lantern, horiz_d, dy);
+        slot.is_hand_lantern = is_hand_lantern;
 
         // Enhanced (Balanced) [mode == 3]: keep player-held Torch/Hand Lantern and all stationary
         // world lights (lamps, candles, fireplaces, streetlamps, bonfires), while skipping moving /
@@ -3869,6 +3910,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         s.last_frame_id = fid;
         s.last_seen_us = now_us;
         s.promoted_last_frame = false;
+        s.is_hand_lantern = false;
         s.raw_pos[0] = nc.orig_world[0];
         s.raw_pos[1] = nc.orig_world[1];
         s.raw_pos[2] = nc.orig_world[2];
@@ -4017,6 +4059,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
 
     int promoted_this_frame = 0;
     int fadeout_this_frame = 0;
+    u64 local_player_disp_ent = 0ull;
+    bool queried_player_disp_ent = false;
     for (size_t ci = 0; ci < num_candidates; ++ci) {
         const auto& c = candidates[ci];
         auto& s = g_dyn_shadow_tracks[size_t(c.slot_idx)];
@@ -4127,11 +4171,23 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                 UpdateRadiusStabilizer(s, c.radius);
             }
         }
-        if (c.is_player_held) {
+        if (c.is_hand_lantern) {
+            if (DynShadowLanternSkipPlayerEnabled()) {
+                if (!queried_player_disp_ent) {
+                    local_player_disp_ent = ReadLocalPlayerDispEntityForHooks();
+                    queried_player_disp_ent = true;
+                }
+                ts_pub.player_lantern_pos[0] = s.smooth_pos[0];
+                ts_pub.player_lantern_pos[1] = s.smooth_pos[1];
+                ts_pub.player_lantern_pos[2] = s.smooth_pos[2];
+                ts_pub.player_disp_entity = local_player_disp_ent;
+                ts_pub.flags |= BbDynShadow::kLocalShadowFlagHasPlayerLantern;
+            }
+        } else if (c.is_player_held) {
             ts_pub.player_torch_pos[0] = s.smooth_pos[0];
             ts_pub.player_torch_pos[1] = s.smooth_pos[1];
             ts_pub.player_torch_pos[2] = s.smooth_pos[2];
-            ts_pub.flags |= 2u;
+            ts_pub.flags |= BbDynShadow::kLocalShadowFlagHasPlayerTorch;
         }
 
         int tier = in_active ? s.tier : std::max(s.tier, 1);
@@ -4200,7 +4256,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                     spot_shadow_faces, max_total, int(ext_faces_active));
     }
 
-    if ((ts_pub.flags & 2u) != 0u) {
+    if ((ts_pub.flags & (BbDynShadow::kLocalShadowFlagHasPlayerTorch |
+                         BbDynShadow::kLocalShadowFlagHasPlayerLantern)) != 0u) {
         PublishLocalShadowTimeSliceInfo(ts_pub);
     }
 

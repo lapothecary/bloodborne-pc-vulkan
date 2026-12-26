@@ -84,7 +84,10 @@ struct LocalShadowTimeSliceInfo {
     float player_pos[3]{0.0f, 0.0f, 0.0f};
     float player_torch_pos[3]{0.0f, 0.0f, 0.0f};
     std::uint32_t stride = 1u; // 1 = off / <87 FPS, 2 = 87..145 FPS, 3 = >145 FPS
-    std::uint32_t flags = 0u;  // bit 0 = has_player_pos, bit 1 = has_player_torch
+    std::uint32_t flags = 0u;  // bit 0 = has_player_pos, bit 1 = has_player_torch, bit 2 = shadow_bisect_bypass, bit 3 = force_legacy_mdi, bit 4 = has_player_lantern
+    float player_lantern_pos[3]{0.0f, 0.0f, 0.0f};
+    std::uint32_t reserved = 0u;
+    std::uint64_t player_disp_entity = 0ull; // SprjFD4ModelDispEntity* of local PlayerIns (0 if unavailable)
 };
 void GetLocalShadowTimeSliceInfo(LocalShadowTimeSliceInfo& out) noexcept;
 

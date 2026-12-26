@@ -348,4 +348,80 @@ inline std::size_t RotateExtendedLocalShadowSortEntries(EntryT* first, std::size
     return std::clamp(budget, 1, std::max(1, pool_cap_cubes));
 }
 
+// ============================================================================
+// Hand Lantern Sticky Classification & Player Self-Shadow Exclusion Predicates
+// Exact mirror of `gx_csm` constants & predicates (verified in `bb_golden_engine.cpp`).
+// ============================================================================
+inline constexpr std::uint32_t kLocalShadowFlagHasPlayerPos = 1u << 0;
+inline constexpr std::uint32_t kLocalShadowFlagHasPlayerTorch = 1u << 1;
+inline constexpr std::uint32_t kLocalShadowFlagShadowBisectBypass = 1u << 2;
+inline constexpr std::uint32_t kLocalShadowFlagForceLegacyMdi = 1u << 3;
+inline constexpr std::uint32_t kLocalShadowFlagHasPlayerLantern = 1u << 4;
+
+inline constexpr float kHandLanternFaceMatchRadiusM = 0.35f;
+inline constexpr float kHandLanternPlayerMaxHorizM = 0.55f;
+inline constexpr float kHandLanternPlayerMinDyM = -0.35f;
+inline constexpr float kHandLanternPlayerMaxDyM = 2.20f;
+inline constexpr float kHandLanternPlayerMaxHalfExtentM = 1.50f;
+
+/// Classifies whether a player-held light is the waist-mounted Hand Lantern (as opposed to the
+/// extended Torch). Uses a tight initial latch (`horiz_d < 0.44 m`, `dy in [0.55, 1.30] m`) and
+/// a wider sticky hold (`horiz_d < 0.65 m`, `dy in [0.10, 1.55] m`) so dodge rolls, crouches,
+/// and attacks never momentarily drop Hand Lantern identity for a couple of frames.
+[[nodiscard]] constexpr bool ClassifyPlayerHandLantern(bool is_player_held,
+                                                       bool was_hand_lantern,
+                                                       float horiz_d, float dy) noexcept {
+    if (!is_player_held) {
+        return false;
+    }
+    if (was_hand_lantern) {
+        return (horiz_d < 0.65f) && (dy >= 0.10f) && (dy <= 1.55f);
+    }
+    return (horiz_d < 0.44f) && (dy >= 0.55f) && (dy <= 1.30f);
+}
+
+[[nodiscard]] constexpr bool IsHandLanternShadowFace(std::uint32_t ts_flags,
+                                                     const float light_pos[3],
+                                                     const float lantern_pos[3]) noexcept {
+    if ((ts_flags & kLocalShadowFlagHasPlayerLantern) == 0u) {
+        return false;
+    }
+    const float dx = light_pos[0] - lantern_pos[0];
+    const float dy = light_pos[1] - lantern_pos[1];
+    const float dz = light_pos[2] - lantern_pos[2];
+    const float d2 = dx * dx + dy * dy + dz * dz;
+    return d2 <= (kHandLanternFaceMatchRadiusM * kHandLanternFaceMatchRadiusM);
+}
+
+[[nodiscard]] constexpr bool IsPlayerSelfCasterAabbForHandLantern(
+    std::uint64_t entity_addr, std::uint64_t player_disp_entity, bool is_map_or_obj,
+    bool has_player_pos, const float player_pos[3], const float aabb_min[3],
+    const float aabb_max[3]) noexcept {
+    if (player_disp_entity != 0ull && entity_addr == player_disp_entity) {
+        return true;
+    }
+    if (is_map_or_obj || !has_player_pos) {
+        return false;
+    }
+    const float ex = 0.5f * (aabb_max[0] - aabb_min[0]);
+    const float ey = 0.5f * (aabb_max[1] - aabb_min[1]);
+    const float ez = 0.5f * (aabb_max[2] - aabb_min[2]);
+    if (ex < 0.0f || ey < 0.0f || ez < 0.0f) {
+        return false;
+    }
+    if (ex > kHandLanternPlayerMaxHalfExtentM || ey > kHandLanternPlayerMaxHalfExtentM ||
+        ez > kHandLanternPlayerMaxHalfExtentM) {
+        return false;
+    }
+    const float cx = 0.5f * (aabb_min[0] + aabb_max[0]);
+    const float cy = 0.5f * (aabb_min[1] + aabb_max[1]);
+    const float cz = 0.5f * (aabb_min[2] + aabb_max[2]);
+    const float dx = cx - player_pos[0];
+    const float dz = cz - player_pos[2];
+    const float dh_sq = dx * dx + dz * dz;
+    return (dh_sq <= (kHandLanternPlayerMaxHorizM * kHandLanternPlayerMaxHorizM)) &&
+           (cy >= player_pos[1] + kHandLanternPlayerMinDyM) &&
+           (cy <= player_pos[1] + kHandLanternPlayerMaxDyM);
+}
+
 } // namespace BbDynShadow

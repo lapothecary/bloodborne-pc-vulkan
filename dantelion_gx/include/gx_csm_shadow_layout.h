@@ -1129,6 +1129,63 @@ inline constexpr uint32_t kMaxShadowPassSlots = 160u;
     return (sortKey >> 28u) < kLocalShadowExtViewBank1;
 }
 
+// Hand Lantern player self-shadow exclusion constants & pure predicates (mirrored in
+// `gpu/shim/bbport_dyn_shadow_policy.h` and cross-checked via `static_assert` in `bb_golden_engine.cpp`).
+inline constexpr uint32_t kLocalShadowFlagHasPlayerPos = 1u << 0;
+inline constexpr uint32_t kLocalShadowFlagHasPlayerTorch = 1u << 1;
+inline constexpr uint32_t kLocalShadowFlagShadowBisectBypass = 1u << 2;
+inline constexpr uint32_t kLocalShadowFlagForceLegacyMdi = 1u << 3;
+inline constexpr uint32_t kLocalShadowFlagHasPlayerLantern = 1u << 4;
+
+inline constexpr float kHandLanternFaceMatchRadiusM = 0.35f;
+inline constexpr float kHandLanternPlayerMaxHorizM = 0.55f;
+inline constexpr float kHandLanternPlayerMinDyM = -0.35f;
+inline constexpr float kHandLanternPlayerMaxDyM = 2.20f;
+inline constexpr float kHandLanternPlayerMaxHalfExtentM = 1.50f;
+
+[[nodiscard]] inline constexpr bool IsHandLanternShadowFace(uint32_t tsFlags,
+                                                            const float lightPos[3],
+                                                            const float lanternPos[3]) noexcept {
+    if ((tsFlags & kLocalShadowFlagHasPlayerLantern) == 0u) {
+        return false;
+    }
+    const float dx = lightPos[0] - lanternPos[0];
+    const float dy = lightPos[1] - lanternPos[1];
+    const float dz = lightPos[2] - lanternPos[2];
+    const float d2 = dx * dx + dy * dy + dz * dz;
+    return d2 <= (kHandLanternFaceMatchRadiusM * kHandLanternFaceMatchRadiusM);
+}
+
+[[nodiscard]] inline constexpr bool IsPlayerSelfCasterAabbForHandLantern(
+    uint64_t entityAddr, uint64_t playerDispEntity, bool isMapOrObj, bool hasPlayerPos,
+    const float playerPos[3], const float aabbMin[3], const float aabbMax[3]) noexcept {
+    if (playerDispEntity != 0ULL && entityAddr == playerDispEntity) {
+        return true;
+    }
+    if (isMapOrObj || !hasPlayerPos) {
+        return false;
+    }
+    const float ex = 0.5f * (aabbMax[0] - aabbMin[0]);
+    const float ey = 0.5f * (aabbMax[1] - aabbMin[1]);
+    const float ez = 0.5f * (aabbMax[2] - aabbMin[2]);
+    if (ex < 0.0f || ey < 0.0f || ez < 0.0f) {
+        return false;
+    }
+    if (ex > kHandLanternPlayerMaxHalfExtentM || ey > kHandLanternPlayerMaxHalfExtentM ||
+        ez > kHandLanternPlayerMaxHalfExtentM) {
+        return false;
+    }
+    const float cx = 0.5f * (aabbMin[0] + aabbMax[0]);
+    const float cy = 0.5f * (aabbMin[1] + aabbMax[1]);
+    const float cz = 0.5f * (aabbMin[2] + aabbMax[2]);
+    const float dx = cx - playerPos[0];
+    const float dz = cz - playerPos[2];
+    const float dhSq = dx * dx + dz * dz;
+    return (dhSq <= (kHandLanternPlayerMaxHorizM * kHandLanternPlayerMaxHorizM)) &&
+           (cy >= playerPos[1] + kHandLanternPlayerMinDyM) &&
+           (cy <= playerPos[1] + kHandLanternPlayerMaxDyM);
+}
+
 __attribute__((visibility("hidden"))) extern GxRtMixedSkipEntry g_rt_mixed_skip_table[kRtMixedSkipSlots];
 // Per-pass-slot max subPass allowed for Render-Thread MixedMdi skipping (0 = disabled, 0x1e = Build static, 0x3e = Normal/CSM).
 // Indexed via `ShadowPassSlotIndex(rtViewIdx, rtPassId)` (0..159) so parallel GXWorkers across

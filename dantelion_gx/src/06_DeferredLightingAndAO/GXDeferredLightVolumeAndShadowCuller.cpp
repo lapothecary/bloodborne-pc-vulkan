@@ -5113,35 +5113,124 @@ static inline const uint8_t* resolveLocalShadowFaceEntry(uint32_t viewIdx, uint3
     return entry;
 }
 
-static inline bool isLocalShadowBit0Pass(const uint8_t* visBytes, uint64_t visMask,
-                                         float outLightPos[3], float& outCullScaleSq) noexcept {
-    outCullScaleSq = 0.0f;
-    if ((visMask & 0x3ULL) == 0ULL || visBytes == nullptr) {
-        return false;
+struct LocalShadowPassFilter {
+    bool filterLocalBit0 = false;
+    bool skipLanternPlayer = false;
+    bool hasTsInfo = false;
+    bool catMasksReady = false;
+    float lightPos[3] = {0.0f, 0.0f, 0.0f};
+    float cullScaleSq = 0.0f;
+    uint64_t mapLo = 0ULL;
+    uint64_t mapHi = 0ULL;
+    uint64_t objLo = 0ULL;
+    uint64_t objHi = 0ULL;
+    gx_direct_vk::LocalShadowTimeSliceInfo tsInfo{};
+
+    [[nodiscard]] inline bool active() const noexcept {
+        return filterLocalBit0 || skipLanternPlayer;
+    }
+};
+
+static inline void initLocalShadowPassFilter(const uint8_t* visBytes, uint64_t visMask,
+                                             LocalShadowPassFilter& out) noexcept {
+    out = {};
+    if (visBytes == nullptr) {
+        return;
     }
     const uint8_t* passCtx = *reinterpret_cast<const uint8_t* const*>(visBytes + 0x80);
     if (passCtx == nullptr) {
-        return false;
+        return;
     }
     const uint32_t viewIdx = *reinterpret_cast<const uint32_t*>(passCtx + 0x110);
     const uint32_t passId  = *reinterpret_cast<const uint32_t*>(passCtx + 0x114);
     if (!gx_csm::IsLocalShadowViewPass(viewIdx, passId)) {
-        return false;
+        return;
     }
+    out.filterLocalBit0 = ((visMask & 0x3ULL) != 0ULL);
     // Sealed from sub_22b5b10 (0x22b5b52..0x22b5b6e): passCtx+0x3f8 holds the MAIN camera;
     // the actual per-face local shadow camera (0x680 B) is at pLightQueue+0x168 + faceIdx*0x680
     // where faceIdx = LocalShadowFaceIndex(viewIdx, passId) in [0..143].
+    bool hasCubemapFacePos = false;
     const uint8_t* pFaceCam = resolveLocalShadowFaceEntry(viewIdx, passId);
     if (pFaceCam != nullptr) {
+        const uint32_t faceType = *reinterpret_cast<const uint32_t*>(pFaceCam + 0x378);
         const uint32_t vpW = *reinterpret_cast<const uint32_t*>(pFaceCam + 0x5c);
         const uint32_t vpH = *reinterpret_cast<const uint32_t*>(pFaceCam + 0x60);
         if (vpW >= 64u && vpW <= 2048u && vpW == vpH) {
-            outLightPos[0] = *reinterpret_cast<const float*>(pFaceCam + 0x30);
-            outLightPos[1] = *reinterpret_cast<const float*>(pFaceCam + 0x34);
-            outLightPos[2] = *reinterpret_cast<const float*>(pFaceCam + 0x38);
+            out.lightPos[0] = *reinterpret_cast<const float*>(pFaceCam + 0x30);
+            out.lightPos[1] = *reinterpret_cast<const float*>(pFaceCam + 0x34);
+            out.lightPos[2] = *reinterpret_cast<const float*>(pFaceCam + 0x38);
             const float halfW = static_cast<float>(vpW) * 0.5f;
-            outCullScaleSq = halfW * halfW;
+            out.cullScaleSq = halfW * halfW;
+            hasCubemapFacePos = (faceType != 6u);
         }
+    }
+    gx_direct_vk::GetLocalShadowTimeSliceInfo(out.tsInfo);
+    out.hasTsInfo = true;
+    if (hasCubemapFacePos &&
+        gx_csm::IsHandLanternShadowFace(out.tsInfo.flags, out.lightPos,
+                                        out.tsInfo.player_lantern_pos)) {
+        out.skipLanternPlayer = true;
+        out.catMasksReady = resolveStaticCategoryMasks(out.mapLo, out.mapHi, out.objLo, out.objHi);
+    }
+}
+
+static inline bool isPlayerSelfCasterForHandLantern(
+    const uint8_t* entity, const LocalShadowPassFilter& filter) noexcept {
+    if (!filter.skipLanternPlayer || entity == nullptr) {
+        return false;
+    }
+    // 1. Only filter SprjFD4ModelDispEntity (never MapClusterA / MapClusterB).
+    const uintptr_t ev = *reinterpret_cast<const uintptr_t*>(entity);
+    if (ev != GX_VMA(gx_csm::kVmaVtblSprjModelDispEntity)) {
+        return false;
+    }
+    const uint64_t entAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(entity));
+    // 2. Exact pointer match against local PlayerIns root SprjFD4ModelDispEntity*.
+    if (filter.tsInfo.player_disp_entity != 0ULL && entAddr == filter.tsInfo.player_disp_entity) {
+        return true;
+    }
+    // 3. Never skip Map or Obj (walls, tables, books, doors, pillars, bottles).
+    if (!filter.catMasksReady) {
+        return false;
+    }
+    uint64_t catLo = 0ULL, catHi = 0ULL;
+    std::memcpy(&catLo, entity + gx_csm::kModelDispCategoryMaskOffset, 8u);
+    std::memcpy(&catHi, entity + gx_csm::kModelDispCategoryMaskOffset + 8u, 8u);
+    const bool isMapOrObj =
+        (catLo == filter.mapLo && catHi == filter.mapHi) ||
+        (catLo == filter.objLo && catHi == filter.objHi);
+    if (isMapOrObj) {
+        return false;
+    }
+    // 4. Non-Map/non-Obj Chr/equipment/lantern-cage DispEntity attached around player_pos
+    //    (size guard <= 3.0 m full extent preserves giant bosses towering over the player).
+    const float* mn = reinterpret_cast<const float*>(entity + gx_csm::kModelDispAabbOffset);
+    const float* mx = reinterpret_cast<const float*>(entity + gx_csm::kModelDispAabbOffset + 0x10u);
+    return gx_csm::IsPlayerSelfCasterAabbForHandLantern(
+        entAddr, filter.tsInfo.player_disp_entity, /*isMapOrObj=*/false,
+        (filter.tsInfo.flags & gx_csm::kLocalShadowFlagHasPlayerPos) != 0u,
+        filter.tsInfo.player_pos, mn, mx);
+}
+
+static inline bool allowLocalShadowCaster(const uint8_t* entity,
+                                          const LocalShadowPassFilter& filter) noexcept {
+    // CRITICAL ORDER: Hand Lantern player self-caster exclusion MUST run BEFORE the early
+    // `entMask & 0x4` pass-through in `isLocalShadowSolidCasterEntity`, and even when `visMask`
+    // contains only `0x4` (`!filter.filterLocalBit0`), because Chr entities carry vanilla bit 0x4.
+    if (filter.skipLanternPlayer) [[unlikely]] {
+        if (isPlayerSelfCasterForHandLantern(entity, filter)) {
+            static uint32_t s_lantern_filter_logged = 0u;
+            if (__atomic_load_n(&s_lantern_filter_logged, __ATOMIC_RELAXED) == 0u &&
+                __atomic_exchange_n(&s_lantern_filter_logged, 1u, __ATOMIC_RELAXED) == 0u) {
+                gx_direct_vk::NoteHandLanternPlayerFilterActive();
+            }
+            return false;
+        }
+    }
+    if (filter.filterLocalBit0 &&
+        !isLocalShadowSolidCasterEntity(entity, filter.lightPos, filter.cullScaleSq)) {
+        return false;
     }
     return true;
 }
@@ -5170,15 +5259,15 @@ static void visitBvhOwnLeavesRange(uint8_t* node, uint8_t* visitor,
             visitor, node + gx_csm::kBvhLeafAabbOffset) == 0u) {
         return;
     }
-    float localLightPos[3] = {0.0f, 0.0f, 0.0f};
-    float localCullScaleSq = 0.0f;
-    const bool filterLocalBit0 = isLocalShadowBit0Pass(visitor, visMask, localLightPos, localCullScaleSq);
+    LocalShadowPassFilter localFilter{};
+    initLocalShadowPassFilter(visitor, visMask, localFilter);
+    const bool localFilterActive = localFilter.active();
     for (uint32_t i = rangeStart; i < stop; ++i) {
         uint8_t** pEntry = *reinterpret_cast<uint8_t***>(leafBegin + i);
         uint8_t* entity = *pEntry;
         const uint64_t m = *reinterpret_cast<const uint64_t*>(entity + 0x20) & visMask;
         if (static_cast<uint32_t>(m) != 0u && static_cast<uint32_t>(m >> 32) != 0u) {
-            if (filterLocalBit0 && !isLocalShadowSolidCasterEntity(entity, localLightPos, localCullScaleSq)) {
+            if (localFilterActive && !allowLocalShadowCaster(entity, localFilter)) {
                 continue;
             }
             visVtbl = *reinterpret_cast<void** const*>(visitor);
@@ -5228,10 +5317,8 @@ struct FastBvhTraverseCtx {
     bool     occEnabled;
     bool     disableFrustum;
     bool     disableDrawEmit;
-    bool     filterLocalBit0;
     bool     syncGbufMdi;
-    float    localLightPos[3];
-    float    localCullScaleSq;
+    LocalShadowPassFilter localFilter;
     bool     xrayOn;
     GxAdhocOptCounters::XRayRecordFn xrayFn;
     uint64_t cycEmitTotal;
@@ -5346,8 +5433,7 @@ static void filterGbufVisitorJobList(void* pVisitor) noexcept {
 
 static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* entity,
                                             bool insideFrustum) noexcept {
-    if (tc.filterLocalBit0 &&
-        !isLocalShadowSolidCasterEntity(entity, tc.localLightPos, tc.localCullScaleSq)) {
+    if (tc.localFilter.active() && !allowLocalShadowCaster(entity, tc.localFilter)) {
         return;
     }
     int32_t visResult = 2;
@@ -5661,8 +5747,7 @@ static inline FastBvhTraverseCtx makeFastBvhTraverseCtx(uint8_t* visBytes, uint3
         (*reinterpret_cast<const uint8_t*>(GX_VMA(gx_csm::kVmaDebugDisableFrustumCull)) != 0u);
     tc.disableDrawEmit =
         (*reinterpret_cast<const uint8_t*>(GX_VMA(gx_csm::kVmaDebugDisableDrawEmit)) != 0u);
-    tc.filterLocalBit0 =
-        isLocalShadowBit0Pass(visBytes, tc.visMask, tc.localLightPos, tc.localCullScaleSq);
+    initLocalShadowPassFilter(visBytes, tc.visMask, tc.localFilter);
     tc.xrayOn = xrayOn && (xrayFn != nullptr);
     tc.xrayFn = xrayFn;
     tc.cycEmitTotal = 0ULL;
@@ -5913,10 +5998,9 @@ static void executeFlatListenerRange(const DeferredListenerJob* job, void* pVisi
     void** endPtr = *reinterpret_cast<void***>(lisBytes + gx_csm::kFlatListenerEndOffset);
     const uint32_t curCount = (endPtr > base) ? static_cast<uint32_t>(endPtr - base) : 0u;
     const uint32_t stop = (job->rangeEnd < curCount) ? job->rangeEnd : curCount;
-    float localLightPos[3] = {0.0f, 0.0f, 0.0f};
-    float localCullScaleSq = 0.0f;
-    const bool filterLocalBit0 =
-        isLocalShadowBit0Pass(visBytes, visMask, localLightPos, localCullScaleSq);
+    LocalShadowPassFilter localFilter{};
+    initLocalShadowPassFilter(visBytes, visMask, localFilter);
+    const bool localFilterActive = localFilter.active();
     const uint8_t* flatPassCtx =
         (origVtbl == GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor))
             ? *reinterpret_cast<const uint8_t* const*>(visBytes + 0x80)
@@ -5933,8 +6017,7 @@ static void executeFlatListenerRange(const DeferredListenerJob* job, void* pVisi
         uint8_t* ent = static_cast<uint8_t*>(base[i]);
         const uint64_t m = *reinterpret_cast<const uint64_t*>(ent + 0x20) & visMask;
         if (static_cast<uint32_t>(m) != 0u && static_cast<uint32_t>(m >> 32) != 0u) {
-            if (filterLocalBit0 &&
-                !isLocalShadowSolidCasterEntity(ent, localLightPos, localCullScaleSq)) {
+            if (localFilterActive && !allowLocalShadowCaster(ent, localFilter)) {
                 continue;
             }
             if (syncGbufMdi) {
@@ -6720,8 +6803,7 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
                 if (static_cast<uint32_t>(m) == 0u || static_cast<uint32_t>(m >> 32) == 0u) {
                     continue;
                 }
-                if (tc.filterLocalBit0 &&
-                    !isLocalShadowSolidCasterEntity(ent, tc.localLightPos, tc.localCullScaleSq)) {
+                if (tc.localFilter.active() && !allowLocalShadowCaster(ent, tc.localFilter)) {
                     continue;
                 }
                 // Frustum-cull FlatListener entities so off-face <Chr>/<Obj> don't force depth copies.
@@ -6770,9 +6852,13 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
         return false; // Fall back cleanly to stock traversal with zero truncation.
     }
 
-    // Fetch live time-slice & shadow-bisector state once per local shadow face.
+    // Reuse live time-slice & shadow-bisector state fetched once for this face.
     gx_direct_vk::LocalShadowTimeSliceInfo tsInfo{};
-    gx_direct_vk::GetLocalShadowTimeSliceInfo(tsInfo);
+    if (tc.localFilter.hasTsInfo) {
+        tsInfo = tc.localFilter.tsInfo;
+    } else {
+        gx_direct_vk::GetLocalShadowTimeSliceInfo(tsInfo);
+    }
     const bool shadowBisectBypass = (tsInfo.flags & 4u) != 0u;
     const bool shadowBisectForceLegacy = (tsInfo.flags & 8u) != 0u;
     __atomic_store_n(&g_shadow_bisect_force_legacy, shadowBisectForceLegacy ? 1u : 0u, __ATOMIC_RELAXED);
@@ -6812,13 +6898,16 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
         const float pdz = eye[2] - tsInfo.player_pos[2];
         const float dPlayerSq = pdx * pdx + pdy * pdy + pdz * pdz;
         bool isPlayerTorch = false;
-        if ((tsInfo.flags & 2u) != 0u) {
+        if ((tsInfo.flags & gx_csm::kLocalShadowFlagHasPlayerTorch) != 0u) {
             const float tdx = eye[0] - tsInfo.player_torch_pos[0];
             const float tdy = eye[1] - tsInfo.player_torch_pos[1];
             const float tdz = eye[2] - tsInfo.player_torch_pos[2];
             isPlayerTorch = ((tdx * tdx + tdy * tdy + tdz * tdz) <= (0.65f * 0.65f));
         }
-        canTimeSlice = (!isPlayerTorch && dPlayerSq > (4.5f * 4.5f));
+        const bool isHandLanternFace =
+            tc.localFilter.skipLanternPlayer ||
+            gx_csm::IsHandLanternShadowFace(tsInfo.flags, eye, tsInfo.player_lantern_pos);
+        canTimeSlice = (!isPlayerTorch && !isHandLanternFace && dPlayerSq > (4.5f * 4.5f));
     }
 
     auto emitEntity = [&](uint8_t* ent, uint8_t flags) noexcept {
@@ -7216,7 +7305,7 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
             vsub.cull.light_pos_range[3] = farZ;
 
             uint32_t vflags = fillActiveShadowDrawGroup(vsub.cull.active_draw_group);
-            if (tc.filterLocalBit0) {
+            if (tc.localFilter.filterLocalBit0) {
                 vflags |= (1u << 3); // kCullViewFlagFilterLocalBit0 (exact isLocalShadowSolidCasterEntity parity)
             }
             float lodCamPos[3]{0.0f, 0.0f, 0.0f};
@@ -7228,7 +7317,7 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
             vsub.cull.vis_mask64 = tc.visMask;
             vsub.cull.view_flags = vflags;
             vsub.cull.min_angular_rad = 0.0f; // Exact 1:1 parity on initial 2A rollout
-            vsub.cull.local_cull_scale_sq = tc.localCullScaleSq;
+            vsub.cull.local_cull_scale_sq = tc.localFilter.cullScaleSq;
             vsub.cull.global_lod_bias = lodGlobalBias;
             vsub.cull.lod_cam_xyz_dist_scale[0] = lodCamPos[0];
             vsub.cull.lod_cam_xyz_dist_scale[1] = lodCamPos[1];

@@ -1560,6 +1560,74 @@ int main() {
             assert(ComputeEnhancedDynShadowMaxTotal(2, 2, 8, false) == 6);
             assert(ComputeEnhancedDynShadowMaxTotal(2, 4, 8, false) == 7);
         }
+
+        //    6d. Hand Lantern sticky classification & player self-caster exclusion filter:
+        {
+            const float player_pos[3] = {10.0f, 2.0f, -5.0f};
+            const float lantern_pos[3] = {9.84f, 2.98f, -5.12f}; // waist-mounted (hd=0.20m, dy=0.98m)
+            const float torch_pos[3] = {10.0f, 2.92f, -4.13f};   // extended forward (hd=0.87m, dy=0.92m)
+            constexpr std::uint64_t kPlayerDispEnt = 0x00000010A0001200ull;
+            constexpr std::uint64_t kOtherEnt = 0x00000010A0008800ull;
+            const std::uint32_t kLanternAndTorchFlags =
+                kLocalShadowFlagHasPlayerPos | kLocalShadowFlagHasPlayerTorch |
+                kLocalShadowFlagHasPlayerLantern;
+
+            // Face identification: matches Hand Lantern (<=0.35m), never matches Torch (0.87m) or off flag.
+            assert(IsHandLanternShadowFace(kLanternAndTorchFlags, lantern_pos, lantern_pos));
+            const float lantern_jitter[3] = {lantern_pos[0] + 0.10f, lantern_pos[1] - 0.05f,
+                                             lantern_pos[2] + 0.08f};
+            assert(IsHandLanternShadowFace(kLanternAndTorchFlags, lantern_jitter, lantern_pos));
+            assert(!IsHandLanternShadowFace(kLanternAndTorchFlags, torch_pos, lantern_pos));
+            assert(!IsHandLanternShadowFace(kLocalShadowFlagHasPlayerPos | kLocalShadowFlagHasPlayerTorch,
+                                            lantern_pos, lantern_pos));
+
+            // 1. Exact player_disp_entity pointer -> always skip (even if AABB is arbitrary).
+            const float far_min[3] = {0.0f, 0.0f, 0.0f};
+            const float far_max[3] = {5.0f, 5.0f, 5.0f};
+            assert(IsPlayerSelfCasterAabbForHandLantern(kPlayerDispEnt, kPlayerDispEnt, false, true,
+                                                        player_pos, far_min, far_max));
+
+            // 2. Map or Obj directly on player_pos -> NEVER skip (tables, walls, books, doors, bottles).
+            const float on_player_min[3] = {9.7f, 2.0f, -5.3f};
+            const float on_player_max[3] = {10.3f, 3.2f, -4.7f};
+            assert(!IsPlayerSelfCasterAabbForHandLantern(kOtherEnt, kPlayerDispEnt, true, true,
+                                                         player_pos, on_player_min, on_player_max));
+
+            // 3. Attached cloak / lantern cage / long weapon around player_pos -> skip.
+            const float cloak_min[3] = {9.4f, 2.1f, -5.6f};
+            const float cloak_max[3] = {10.6f, 3.8f, -4.4f};
+            assert(IsPlayerSelfCasterAabbForHandLantern(kOtherEnt, kPlayerDispEnt, false, true,
+                                                        player_pos, cloak_min, cloak_max));
+            const float cage_min[3] = {9.75f, 2.90f, -5.20f};
+            const float cage_max[3] = {9.95f, 3.15f, -5.00f};
+            assert(IsPlayerSelfCasterAabbForHandLantern(kOtherEnt, kPlayerDispEnt, false, true,
+                                                        player_pos, cage_min, cage_max));
+            const float weapon_min[3] = {9.2f, 2.2f, -6.1f};
+            const float weapon_max[3] = {11.1f, 3.9f, -3.7f}; // center ~ (10.15, 3.05, -4.90), half=(0.95,0.85,1.20)
+            assert(IsPlayerSelfCasterAabbForHandLantern(kOtherEnt, kPlayerDispEnt, false, true,
+                                                        player_pos, weapon_min, weapon_max));
+
+            // 4. Melee enemy at dh = 0.80 m -> keep!
+            const float enemy_min[3] = {10.45f, 2.0f, -5.35f};
+            const float enemy_max[3] = {11.15f, 3.8f, -4.65f}; // center x = 10.80 (dh = 0.80 m)
+            assert(!IsPlayerSelfCasterAabbForHandLantern(kOtherEnt, kPlayerDispEnt, false, true,
+                                                         player_pos, enemy_min, enemy_max));
+
+            // 5. Giant boss towering directly above player (dh = 0.20 m, ex = 2.5 m) -> keep!
+            const float boss_min[3] = {7.7f, 2.0f, -7.5f};
+            const float boss_max[3] = {12.7f, 6.2f, -2.5f}; // center x = 10.20 (dh = 0.20 m), ex = 2.5 m
+            assert(!IsPlayerSelfCasterAabbForHandLantern(kOtherEnt, kPlayerDispEnt, false, true,
+                                                         player_pos, boss_min, boss_max));
+
+            // 6. Sticky Hand Lantern classification: initial tight latch + wider dodge-roll hold;
+            //    extended Torch (hd = 0.87 m) NEVER latches as Hand Lantern.
+            assert(ClassifyPlayerHandLantern(true, false, 0.20f, 0.98f));  // normal waist latch
+            assert(!ClassifyPlayerHandLantern(true, false, 0.87f, 0.92f)); // Torch never latches
+            assert(!ClassifyPlayerHandLantern(true, false, 0.50f, 0.30f)); // roll pose without prior latch -> false
+            assert(ClassifyPlayerHandLantern(true, true, 0.50f, 0.30f));   // dodge roll with sticky latch -> true!
+            assert(!ClassifyPlayerHandLantern(true, true, 0.87f, 0.92f));  // Torch still false even if sticky
+            assert(!ClassifyPlayerHandLantern(false, true, 0.20f, 0.98f)); // non-player-held always false
+        }
     }
 
     unlink(path);

@@ -127,7 +127,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 | `BB_WINDOW_MODE` | =fullscreen / borderless / windowed: startup window mode |
 
-## Tuning (367)
+## Tuning (371)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -215,7 +215,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DYN_SHADOW_ALL_CASTERS` | =0: restrict Enhanced local shadow passes to vanilla VSM-only casters (bit 2) instead of all solid CSM/VSM props/urns/destructibles (0x6, default 1) |
 | `BB_DYN_SHADOW_ENEMY_TORCH_NEAR` | Cubemap near clip plane in meters for enemy-held Torches in Enhanced mode (default 0.28) |
 | `BB_DYN_SHADOW_EXT_FACES` | =0: keep stock 48-face (8 cubemap) local shadow limit instead of extending to 144 faces (24 cubemaps) via viewIdx banks 0/8/9 in Enhanced mode (default 1) |
-| `BB_DYN_SHADOW_LANTERN_NEAR` | Cubemap near clip plane in meters for player Hand Lantern in Enhanced mode to clip lantern housing/hip self-shadowing (default 0.30) |
+| `BB_DYN_SHADOW_LANTERN_NEAR` | Cubemap near clip plane in meters for player Hand Lantern in Enhanced mode (default 0.22) |
+| `BB_DYN_SHADOW_LANTERN_SKIP_PLAYER` | =0: disable excluding local Player Chr/equipment/lantern-cage self-casters from the waist Hand Lantern shadow cubemap in Enhanced mode (default 1) |
 | `BB_DYN_SHADOW_POOL` | =0: keep vanilla 256pxx2 local cubemap shadow pool instead of upgrading to 512pxx4/256pxx8/128pxx8/64pxx4 (default 1) |
 | `BB_DYN_SHADOW_PROMOTE` | =0: disable Phase 2 Milestone 3 smart promotion of Torch/Lantern/Enemy/World point lights to shadowed cubemaps in Enhanced mode (default 1) |
 | `BB_DYN_SHADOW_TORCH_NEAR` | Cubemap near clip plane in meters for player-held Torch in Enhanced mode to clip torch stick/hand self-shadowing (default 0.26) |
@@ -262,10 +263,9 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GPU_LABELS_PORTABLE` | =1: portable GPU label writes |
 | `BB_GPU_SHADOW_MDI` | =0 / 1 / 2: GPU-Driven Tier 1 batched shadow culling and MDI (0=off, 1=active [default], 2=dry-run audit) |
 | `BB_GPU_SKINNING` | =0 / 1 / 2: Stage 3 GPU Compute Skinning + ping-pong curr/prev vertex pool (1=active [default], 0=off, 2=dry-run audit) |
+| `BB_GPU_SKIN_GBUF` | =0 / 1 / 2: Stage 3 Step 3.2B Skinned G-Buffer MDI & deterministic Character MV (1=active [default], 0=off, 2=dry-run audit) |
 | `BB_GPU_SKIN_SHADOW_CUTOUT` | =0 / 1: Stage 3 Step 3.2C Skinned Cutout Shadows MDI via Set 2 Bindless (1=on [default when BB_GPU_SKINNING=1], 0=disable cutout shadows only) |
 | `BB_GPU_SKIN_VEL` | =0 / 1: Stage 3 Step 3.2D 720p Skinned Motion Blur / Object-Velocity Pass MDI (1=on [default when BB_GPU_SKINNING=1], 0=disable velocity MDI only) |
-| `BB_GPU_SKIN_GBUF` | =0 / 1 / 2: Stage 3 Step 3.2B Skinned G-Buffer MDI & deterministic Character MV (1=active [default], 0=off, 2=dry-run audit) |
-| `BB_GPU_SKIN_LOG` | =0 / 1: Enable verbose 5s periodic `[VkGpuSkinning]` diagnostic logs in Active mode (0=off [default], 1=on) |
 | `BB_GPU_SPIN_US` | =N: microseconds the GPU thread spins before sleeping (default 200 with 12+ threads) |
 | `BB_GPU_TIMESTAMPS` | =0: timestamps written by the CPU instead of the GPU |
 | `BB_GPU_WRITES_IN_PLACE` | =1: GPU-written buffers in place with write tracking, as before |
@@ -505,7 +505,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_WINDOW_POLL_DELAY` | =1: fall back to legacy 2 ms SDL_Delay window polling instead of event-driven SDL_WaitEventTimeout (default 0) |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (332)
+## Diagnostics (333)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -648,6 +648,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GPU_LOG` | =trace / debug / info / warning / error: GPU layer log level |
 | `BB_GPU_PROFILE_DRAWS` | =1: the GPU profiler times every draw |
 | `BB_GPU_PROFILE_TOP` | =N: the GPU profiler prints the N heaviest labels (default 30) |
+| `BB_GPU_SKIN_LOG` | =0 / 1: Enable verbose 5s periodic [VkGpuSkinning] diagnostic logs in Active mode (0=off [default], 1=on) |
 | `BB_GPU_WRITE_WATCH` | =hex address: GPU writes noted over the 64 KiB page holding it |
 | `BB_GUEST_HOOK_TRAPS` | =1: guest hooks stay int3 traps instead of native detours |
 | `BB_GUEST_WHOLE_CHUNKS` | =1 (tests): as if offset mappings failed (the NVIDIA path) |

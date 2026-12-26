@@ -823,9 +823,22 @@ struct LocalShadowTimeSliceInfo {
     float player_pos[3];
     float player_torch_pos[3];
     uint32_t stride; // 1 = off / <87 FPS, 2 = 87..145 FPS, 3 = >145 FPS
-    uint32_t flags;  // bit 0 = has_player_pos, bit 1 = has_player_torch, bit 2 = shadow_bisect_bypass, bit 3 = force_legacy_mdi
+    uint32_t flags;  // bit 0 = has_player_pos, bit 1 = has_player_torch, bit 2 = shadow_bisect_bypass, bit 3 = force_legacy_mdi, bit 4 = has_player_lantern
+    float player_lantern_pos[3];
+    uint32_t reserved;
+    uint64_t player_disp_entity; // SprjFD4ModelDispEntity* of local PlayerIns (0 if unavailable)
 };
-static_assert(sizeof(LocalShadowTimeSliceInfo) == 32, "LocalShadowTimeSliceInfo is 32 B");
+static_assert(sizeof(LocalShadowTimeSliceInfo) == 56, "LocalShadowTimeSliceInfo is 56 B");
+static_assert(offsetof(LocalShadowTimeSliceInfo, player_torch_pos) == 12,
+              "LocalShadowTimeSliceInfo player_torch_pos offset");
+static_assert(offsetof(LocalShadowTimeSliceInfo, stride) == 24,
+              "LocalShadowTimeSliceInfo stride offset");
+static_assert(offsetof(LocalShadowTimeSliceInfo, flags) == 28,
+              "LocalShadowTimeSliceInfo flags offset");
+static_assert(offsetof(LocalShadowTimeSliceInfo, player_lantern_pos) == 32,
+              "LocalShadowTimeSliceInfo player_lantern_pos offset");
+static_assert(offsetof(LocalShadowTimeSliceInfo, player_disp_entity) == 48,
+              "LocalShadowTimeSliceInfo player_disp_entity offset");
 
 inline void GetLocalShadowTimeSliceInfo(LocalShadowTimeSliceInfo& out) noexcept {
     if (bb_direct_vk_local_shadow_timeslice_info) {
@@ -846,6 +859,10 @@ inline void NoteExtShadowRotate(uint32_t kind, uint64_t val) noexcept {
     if (bb_direct_vk_note_ext_shadow_rotate) {
         bb_direct_vk_note_ext_shadow_rotate(kind, val);
     }
+}
+
+inline void NoteHandLanternPlayerFilterActive() noexcept {
+    NoteExtShadowRotate(2u, 0ULL);
 }
 
 inline uint32_t GxCommandHeapBytes() noexcept {
