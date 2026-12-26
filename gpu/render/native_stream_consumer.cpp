@@ -1435,7 +1435,8 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
             }
             {
                 BB_SECTION(BDrawEmit);
-                if (!r.CheckDebugDrawBisect(pipeline, active_state, num_indices, num_instances)) [[likely]] {
+                if (!r.ShouldSkipClusteredLegacyLightAccDraw(pipeline, active_state) &&
+                    !r.CheckDebugDrawBisect(pipeline, active_state, num_indices, num_instances)) [[likely]] {
                 const vk::Pipeline handle = pipeline->Handle();
                 const u64 cur_epoch = r.scheduler.DescriptorStateEpoch();
                 const bool need_bind_pipeline =
@@ -2810,7 +2811,8 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     }
     {
         BB_SECTION(BDrawEmit);
-        if (!r.CheckDebugDrawBisect(pipeline, active_state, num_indices, num_instances)) [[likely]] {
+        if (!r.ShouldSkipClusteredLegacyLightAccDraw(pipeline, active_state) &&
+            !r.CheckDebugDrawBisect(pipeline, active_state, num_indices, num_instances)) [[likely]] {
         const vk::Pipeline handle = pipeline->Handle();
         const u64 cur_epoch = r.scheduler.DescriptorStateEpoch();
         const bool need_bind_pipeline =

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Stage 2 (v1.3.8): GPU Clustered Light Culling (Forward+ 3D Light Grid) — Compute Pass & Audit.
+// Stage 2 (v1.3.8): GPU Clustered Light Culling (Forward+ 3D Light Grid) & Single-Pass Deferred
+// Point/Spot Lighting (Phase A + Phase B).
 //
 // Phase A (Step 2.1):
 //   - Captures 100% of main-scene (`passId == 0x3e`, primary non-child view) finalized local lights
@@ -7,10 +8,19 @@
 //     allocation, regardless of Dynamic Shadows mode).
 //   - Dispatches `cluster_light_cull.comp` once per main-scene frame right before the 2-MRT HDR
 //     `LightAcc` pass (`54 x 64 = 3,456` clusters = `16 x 9 x 24` logarithmic Z-slices) into a
-//     4-slot frame-in-flight ring with zero-stall `scheduler.IsFree()` readback.
-//   - Strictly uses Set 0 compute push descriptors only (never touches Set 1 Character MV or
-//     Set 2 Bindless). Default `BB_GPU_CLUSTERED_LIGHTS=0` (Off) allocates 0 B VRAM / 0.000 ms CPU.
-//   - Step 2.1 performs ZERO legacy draw replacements and ZERO visual changes.
+//     4-slot frame-in-flight ring with `DeviceLocal` stats + throttled zero-stall readback.
+//
+// Phase B (Step 2.2):
+//   - Packs unshadowed lights deterministically first (`0 .. unsh_light_count - 1`) followed by
+//     shadowed lights (`unsh_light_count .. total - 1`) plus a `64 B` `GpuClusteredSpotProj`
+//     sidecar (`ViewToSpotProj` 4x4) for bit-exact `SpotPhysical` & `SpotLegacy` projection.
+//   - Executes `clustered_lights_shade.{vert,frag}` inside `ps_3fe9e964`'s open 2-MRT HDR
+//     RenderPass (additive `ONE + ONE`, strictly Set 0 push descriptors — never touches Set 1
+//     Character MV or Set 2 Bindless).
+//   - Safely compacts unshadowed buckets (`0x65, 0x6a, 0x67, 0x6c`) on CPU 1 when active & healthy
+//     (verified 100% safe via `eboot.bin` `0x22a5ccd..0x22a6050` & `0xea4410` `count == 0` guard),
+//     plus a CPU-3 skip guard on warm-up/toggle transition frames and instant seamless fallback on
+//     `Force Legacy`, overflow, truncation, or `snap_miss`.
 #pragma once
 
 #include <array>
@@ -28,6 +38,8 @@ class Instance;
 class Scheduler;
 
 /// CPU-1 captured main-scene local light snapshot pushed once per frame (`passId == 0x3e`).
+/// Lights are deterministically ordered: ALL unshadowed `[0 .. unsh_light_count - 1]` first,
+/// followed by ALL shadowed `[unsh_light_count .. lights.size() - 1]`.
 struct ClusteredLightCpuSnapshot {
     u64 seq{0u};
     std::array<float, 16> view_mat{};
@@ -40,6 +52,7 @@ struct ClusteredLightCpuSnapshot {
     u32 cam_height{0u};
 
     u32 raw_input_count{0u};
+    u32 unsh_light_count{0u};
     u32 count_unsh_pt_phys{0u};
     u32 count_unsh_pt_leg{0u};
     u32 count_sh_pt_phys{0u};
@@ -50,17 +63,24 @@ struct ClusteredLightCpuSnapshot {
     u32 count_muted{0u};
     u32 count_skipped{0u};
     u32 count_truncated{0u};
+    u32 spot_truncated{0u};
+    bool cpu1_compacted{false};
+    u32 cpu1_compacted_lights{0u};
 
     std::vector<GpuClusteredLight> lights;
+    std::vector<GpuClusteredSpotProj> spot_projs;
 };
 
-/// Fast atomic check for CPU-1 guest hooks (~1 ns when `BB_GPU_CLUSTERED_LIGHTS=0`).
+/// Fast atomic queries for CPU-1 guest hooks & God Menu UI (~1 ns).
 [[nodiscard]] bool ClusteredLightsEnabledGlobal() noexcept;
+[[nodiscard]] bool ClusteredLightsCpu1CompactAllowedGlobal() noexcept;
+[[nodiscard]] u32 ClusteredLightsMaxLightsGlobal() noexcept;
+[[nodiscard]] ClusteredLightsMode GetClusteredLightsMode() noexcept;
 
-/// Thread-safe CPU-1 -> CPU-3 snapshot handoff (bounded 4-slot FIFO, overwrites oldest on overflow).
+/// Thread-safe CPU-1 -> CPU-3 snapshot handoff (bounded 8-slot FIFO, overwrites oldest on overflow).
 void PublishClusteredLightSnapshotGlobal(ClusteredLightCpuSnapshot&& snapshot);
 
-/// Legacy `LightAcc` Vulkan draw categories observed on CPU 3 for same-frame audit cross-checking.
+/// Legacy `LightAcc` Vulkan draw categories observed on CPU 3 for audit & CPU-3 transition skipping.
 enum class LegacyLightAccCategory : u8 {
     DirOrIbl = 0,
     UnshadowedPoint = 1,
@@ -73,16 +93,58 @@ enum class LegacyLightAccCategory : u8 {
 
 [[nodiscard]] LegacyLightAccCategory ClassifyLegacyLightAccPsHash(u64 ps_hash) noexcept;
 
+/// G-Buffer + AO + Scene CB inputs captured from `ps_3fe9e964` (GXLightDeferredAO) on the open
+/// 2-MRT HDR LightAcc RenderPass for single-pass clustered shading.
+struct ClusteredLightShadeInputs {
+    vk::ImageView depth_view{};
+    vk::ImageLayout depth_layout{vk::ImageLayout::eDepthStencilReadOnlyOptimal};
+    vk::ImageView normal_view{};
+    vk::ImageLayout normal_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::ImageView mat_view{};
+    vk::ImageLayout mat_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::ImageView spec_view{};
+    vk::ImageLayout spec_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::ImageView ao_view{};
+    vk::ImageLayout ao_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::DescriptorBufferInfo ssbo1_info{};
+    u32 d0_dword_offset{0u};
+    vk::Format rt0_format{vk::Format::eB10G11R11UfloatPack32};
+    vk::Format rt1_format{vk::Format::eR8G8B8A8Unorm};
+    vk::Format depth_format{vk::Format::eUndefined};
+    vk::Format stencil_format{vk::Format::eUndefined};
+    bool viewport_y_flip{true};
+    u32 target_w{0u};
+    u32 target_h{0u};
+};
+
 struct ClusteredLightPassStats {
     u64 frames_culled{0u};
+    u64 frames_shaded{0u};
+    u64 frames_shaded_empty{0u};
     u64 readbacks_completed{0u};
     u64 ring_waits{0u};
     u64 snap_misses{0u};
     u64 total_overflow_events{0u};
+    u64 skipped_legacy_draws{0u};
+    u64 cpu1_compacted_frames{0u};
+    u64 cpu1_compacted_lights_sum{0u};
+    u64 lights_total_sum{0u};
+    u64 unsh_lights_sum{0u};
+    u64 rb_non_empty_sum{0u};
+    u64 rb_indices_sum{0u};
     u32 peak_lights_per_cluster{0u};
     u32 last_light_count{0u};
+    u32 last_unsh_light_count{0u};
     u32 last_non_empty_clusters{0u};
     u32 last_indices_written{0u};
+};
+
+struct ClusteredLightsGlobalTelemetry {
+    ClusteredLightsMode mode{ClusteredLightsMode::Off};
+    bool gpu_ready{false};
+    bool shade_ready{false};
+    bool recent_overflow{false};
+    ClusteredLightPassStats stats{};
 };
 
 class VkClusteredLightPass {
@@ -105,23 +167,44 @@ public:
         return dispatched_this_frame_;
     }
 
-    /// Resets per-frame latch and archives the previous frame's legacy `LightAcc` draw counters.
+    [[nodiscard]] bool ShadedUnshadowedThisFrame() const noexcept {
+        return shaded_unshadowed_this_frame_;
+    }
+
+    /// Resets per-frame latches and archives the previous frame's legacy `LightAcc` draw counters.
     void OnFrameStart() noexcept;
 
     /// Records a legacy 2-MRT HDR `LightAcc` Vulkan draw for audit correlation (no-op when Off).
     void NoteLegacyLightAccDraw(u64 ps_hash) noexcept;
+
+    /// Records a legacy unshadowed `LightAcc` draw skipped on CPU 3 (warm-up / transition frame).
+    void NoteSkippedLegacyLightAccDraw(u64 ps_hash) noexcept;
+
+    /// Optional one-shot verification that a legacy local-light draw binds the exact same
+    /// `fs_img4` AO `VkImageView` that `ps_3fe9e964` bound at `ps_imgs[4]`.
+    void NoteLegacyLocalLightAoViewForAudit(vk::ImageView ao_view) noexcept;
 
     /// Runs `cluster_light_cull.comp` once per main-scene frame before the first 2-MRT HDR
     /// `LightAcc` draw. Returns `true` iff compute commands were recorded (which ends any active
     /// render pass via `scheduler.EndRendering()`).
     [[nodiscard]] bool ExecuteCull(u32 target_w, u32 target_h);
 
-    /// Read-only GPU buffer accessors for Step 2.2 clustered shading & v1.3.9 Froxel Fog / RT.
+    /// Runs single-pass clustered unshadowed deferred lighting (`clustered_lights_shade.{vert,frag}`)
+    /// INSIDE `ps_3fe9e964`'s already-open 2-MRT HDR RenderPass (additive `ONE + ONE`).
+    /// Returns `true` iff Vulkan draw commands were recorded (caller must invalidate bound graphics
+    /// pipeline/descriptor/dynamic state). Always updates `shaded_unshadowed_this_frame_`.
+    [[nodiscard]] bool ExecuteShade(const ClusteredLightShadeInputs& in);
+
+    /// Read-only GPU buffer accessors for clustered shading & v1.3.9 Froxel Fog / RT.
     [[nodiscard]] vk::Buffer ActiveLightsBuffer() const noexcept;
+    [[nodiscard]] vk::Buffer ActiveSpotProjBuffer() const noexcept;
     [[nodiscard]] vk::Buffer ActiveGridBuffer() const noexcept;
     [[nodiscard]] vk::Buffer ActiveIndicesBuffer() const noexcept;
     [[nodiscard]] u32 ActiveLightCount() const noexcept {
         return active_light_count_;
+    }
+    [[nodiscard]] u32 ActiveUnshLightCount() const noexcept {
+        return active_unsh_light_count_;
     }
     [[nodiscard]] ClusterDepthParams ActiveDepthParams() const noexcept {
         return active_depth_params_;
@@ -130,17 +213,36 @@ public:
         return stats_;
     }
 
+    /// Thread-safe snapshot of global telemetry for God Menu `[AB-SNAPSHOT]`.
+    [[nodiscard]] static ClusteredLightsGlobalTelemetry SnapshotTelemetryGlobal() noexcept;
+
 private:
     struct RingSlot {
-        std::unique_ptr<VideoCore::Buffer> lights_buf;
-        std::unique_ptr<VideoCore::Buffer> grid_buf;
-        std::unique_ptr<VideoCore::Buffer> indices_buf;
-        std::unique_ptr<VideoCore::Buffer> stats_buf;
+        std::unique_ptr<VideoCore::Buffer> lights_buf;    ///< MemoryType::Stream (ReBAR VRAM)
+        std::unique_ptr<VideoCore::Buffer> spot_proj_buf; ///< MemoryType::Stream (128 x 64 B)
+        std::unique_ptr<VideoCore::Buffer> grid_buf;      ///< MemoryType::DeviceLocal
+        std::unique_ptr<VideoCore::Buffer> indices_buf;   ///< MemoryType::DeviceLocal
+        std::unique_ptr<VideoCore::Buffer> stats_dev_buf; ///< MemoryType::DeviceLocal (atomics target)
+        std::unique_ptr<VideoCore::Buffer> stats_rb_buf;  ///< MemoryType::HostCached (throttled copy)
         u64 last_used_tick{0u};
         bool pending_readback{false};
         u32 uploaded_light_count{0u};
+        u32 uploaded_spot_count{0u};
         u32 target_w{0u};
         u32 target_h{0u};
+    };
+
+    struct ShadePipelineKey {
+        vk::Format rt0{vk::Format::eUndefined};
+        vk::Format rt1{vk::Format::eUndefined};
+        vk::Format depth{vk::Format::eUndefined};
+        vk::Format stencil{vk::Format::eUndefined};
+        bool operator==(const ShadePipelineKey&) const noexcept = default;
+    };
+
+    struct CachedShadePipeline {
+        ShadePipelineKey key{};
+        vk::UniquePipeline pipeline;
     };
 
     struct LegacyDrawCounters {
@@ -151,10 +253,12 @@ private:
         u32 sh_spot{0u};
         u32 line{0u};
         u32 other{0u};
+        u32 skipped_unsh{0u};
     };
 
     struct PeriodicAccum {
         u64 frames{0u};
+        u64 shaded_frames{0u};
         u64 readbacks{0u};
         u64 lights_total{0u};
         u64 unsh_pt_phys{0u};
@@ -167,6 +271,8 @@ private:
         u64 muted{0u};
         u64 skipped{0u};
         u64 truncated{0u};
+        u64 spot_truncated{0u};
+        u64 cpu1_compacted_frames{0u};
         u64 non_empty_clusters{0u};
         u64 indices_written{0u};
         u64 overflow_count{0u};
@@ -178,10 +284,15 @@ private:
         u64 legacy_spot{0u};
         u64 legacy_line{0u};
         u64 legacy_other{0u};
+        u64 legacy_skipped{0u};
         u64 legacy_frames{0u};
     };
 
     bool EnsureGpuResources();
+    bool EnsureShadeResources();
+    vk::Pipeline GetOrCreateShadePipeline(const ShadePipelineKey& key);
+    void UpdateCpu1CompactGate() noexcept;
+    void PublishTelemetrySnapshot() noexcept;
     void DrainCompletedReadbacks(bool force_all = false);
     void MaybeLogOneShotAudit(const ClusteredLightCpuSnapshot& snap,
                               const GpuClusterCullPushConstants& pc,
@@ -196,17 +307,43 @@ private:
     ClusteredLightPoolProfile pool_{};
     bool gpu_ready_{false};
     bool gpu_init_failed_{false};
+    bool shade_res_ready_{false};
+    bool shade_init_failed_{false};
     bool dispatched_this_frame_{false};
+    bool shaded_unshadowed_this_frame_{false};
     bool one_shot_audit_logged_{false};
+    bool one_shot_sp_audit_logged_{false};
+    bool one_shot_shade_audit_logged_{false};
+    bool one_shot_ao_match_logged_{false};
     bool one_shot_rb_audit_pending_{false};
+    vk::ImageView last_shade_ao_view_{};
+
+    // Overflow auto-fallback health latch.
+    bool recent_overflow_{false};
+    u32 overflow_clean_readbacks_{0u};
 
     vk::UniqueDescriptorSetLayout cull_dsl_;
     vk::UniquePipelineLayout cull_pipe_layout_;
     vk::UniquePipeline cull_pipeline_;
+
+    vk::UniqueDescriptorSetLayout shade_dsl_;
+    vk::UniquePipelineLayout shade_pipe_layout_;
+    vk::UniqueShaderModule shade_vs_mod_;
+    vk::UniqueShaderModule shade_fs_mod_;
+    vk::UniqueSampler point_sampler_;
+    vk::UniqueSampler linear_sampler_;
+    std::vector<CachedShadePipeline> shade_pipelines_;
+
     std::array<RingSlot, kClusteredLightFramesInFlight> ring_{};
     u32 ring_cursor_{0u};
     u32 active_ring_slot_{0u};
     u32 active_light_count_{0u};
+    u32 active_unsh_light_count_{0u};
+    u32 active_spot_proj_count_{0u};
+    bool active_snap_valid_{false};
+    bool active_truncated_{false};
+    bool active_cpu1_compacted_{false};
+    bool active_z_neg_forward_{false};
     ClusterDepthParams active_depth_params_{};
 
     ClusteredLightCpuSnapshot last_snapshot_{};
@@ -218,6 +355,7 @@ private:
     ClusteredLightPassStats stats_{};
     PeriodicAccum periodic_{};
     u64 last_periodic_log_ns_{0u};
+    u64 last_rb_copy_ns_{0u};
 };
 
 } // namespace Vulkan

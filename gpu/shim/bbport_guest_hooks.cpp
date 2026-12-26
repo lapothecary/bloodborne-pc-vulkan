@@ -4501,21 +4501,35 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
             Vulkan::PublishClusteredLightSnapshotGlobal(std::move(snap));
             return;
         }
-        constexpr u32 kMaxCapturedLights = 1024u;
+        const u32 max_captured_lights =
+            std::clamp<u32>(Vulkan::ClusteredLightsMaxLightsGlobal(), 64u, 1024u);
         constexpr u64 kPointLightAllocFn = ImageBase + 0xea0a20ull;
         constexpr u64 kSpotLightAllocFn = ImageBase + 0xea17c0ull;
-        snap.lights.reserve(std::min<u32>(count, kMaxCapturedLights));
+
+        // Deterministic ordering: collect unshadowed lights FIRST (`0 .. unsh_light_count - 1`)
+        // and shadowed lights SECOND (`unsh_light_count .. total - 1`) so clustered shading can
+        // early-break as soon as `light_idx >= pc.unsh_light_count`. Also track `keep_ptrs` for
+        // safe in-place CPU-1 compaction when clustered shading is active & healthy.
+        std::vector<Vulkan::GpuClusteredLight> unsh_lights;
+        std::vector<Vulkan::GpuClusteredLight> sh_lights;
+        std::vector<u64> keep_ptrs;
+        unsh_lights.reserve(std::min<u32>(count, max_captured_lights));
+        sh_lights.reserve(16u);
+        keep_ptrs.reserve(count);
+        snap.spot_projs.reserve(16u);
 
         for (u32 i = 0u; i < count; ++i) {
             const u64 packed_addr = *reinterpret_cast<const u64*>(ptrs_addr + u64(i) * 8ull);
             if (packed_addr < 0x10000ull) {
                 ++snap.count_skipped;
+                keep_ptrs.push_back(packed_addr);
                 continue;
             }
             const u8* p = reinterpret_cast<const u8*>(packed_addr);
             const u64 vtbl = *reinterpret_cast<const u64*>(p);
             if (vtbl < 0x10000ull) {
                 ++snap.count_skipped;
+                keep_ptrs.push_back(packed_addr);
                 continue;
             }
             const u64 alloc_fn = *reinterpret_cast<const u64*>(vtbl + 0x18ull);
@@ -4557,6 +4571,7 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
                     !std::isfinite(pos_v_invr2[0]) || !std::isfinite(pos_v_invr2[1]) ||
                     !std::isfinite(pos_v_invr2[2])) {
                     ++snap.count_skipped;
+                    keep_ptrs.push_back(packed_addr);
                     continue;
                 }
                 if (!(inv_r2 > 0.0f) || !std::isfinite(inv_r2)) {
@@ -4577,13 +4592,17 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
                 if (shadowed) {
                     if (is_legacy) ++snap.count_sh_pt_leg;
                     else ++snap.count_sh_pt_phys;
+                    keep_ptrs.push_back(packed_addr);
                 } else {
                     if (is_legacy) ++snap.count_unsh_pt_leg;
                     else ++snap.count_unsh_pt_phys;
                 }
 
-                if (snap.lights.size() >= kMaxCapturedLights) {
+                if (unsh_lights.size() + sh_lights.size() >= max_captured_lights) {
                     ++snap.count_truncated;
+                    if (!shadowed) {
+                        keep_ptrs.push_back(packed_addr);
+                    }
                     continue;
                 }
                 Vulkan::GpuClusteredLight gl{};
@@ -4610,13 +4629,18 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
                 gl.meta[0] = Vulkan::PackClusterLightMeta0(
                     is_legacy ? Vulkan::ClusteredLightType::PointLegacy
                               : Vulkan::ClusteredLightType::PointPhysical,
-                    shadowed, muted, static_cast<u8>(bucket & 0xFFu));
+                    shadowed, muted, static_cast<u8>(bucket & 0xFFu),
+                    static_cast<u8>(Vulkan::kClusterNoSpotProj));
                 const float safe_rim_pow = std::isfinite(rim_pow) ? rim_pow : 0.0f;
                 const float safe_sh_dens = std::isfinite(shadow_dens) ? shadow_dens : 0.0f;
                 std::memcpy(&gl.meta[1], &safe_rim_pow, sizeof(u32));
                 std::memcpy(&gl.meta[2], &safe_sh_dens, sizeof(u32));
                 gl.meta[3] = static_cast<u32>(packed_addr & 0xFFFFFFFFull);
-                snap.lights.push_back(gl);
+                if (shadowed) {
+                    sh_lights.push_back(gl);
+                } else {
+                    unsh_lights.push_back(gl);
+                }
             } else if (is_spot) {
                 float pos_v_r[4]{};
                 float diff_exp[4]{};
@@ -4642,6 +4666,7 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
                     !std::isfinite(pos_v_r[0]) || !std::isfinite(pos_v_r[1]) ||
                     !std::isfinite(pos_v_r[2])) {
                     ++snap.count_skipped;
+                    keep_ptrs.push_back(packed_addr);
                     continue;
                 }
                 const float inv_r2 = 1.0f / (radius * radius);
@@ -4657,13 +4682,33 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
                 if (muted) {
                     ++snap.count_muted;
                 }
-                if (shadowed) ++snap.count_sh_spot;
-                else ++snap.count_unsh_spot;
+                if (shadowed) {
+                    ++snap.count_sh_spot;
+                    keep_ptrs.push_back(packed_addr);
+                } else {
+                    ++snap.count_unsh_spot;
+                }
 
-                if (snap.lights.size() >= kMaxCapturedLights) {
+                if (unsh_lights.size() + sh_lights.size() >= max_captured_lights) {
                     ++snap.count_truncated;
+                    if (!shadowed) {
+                        keep_ptrs.push_back(packed_addr);
+                    }
                     continue;
                 }
+
+                u8 spot_proj_idx = static_cast<u8>(Vulkan::kClusterNoSpotProj);
+                if (snap.spot_projs.size() < Vulkan::kClusterMaxSpotLights) {
+                    spot_proj_idx = static_cast<u8>(snap.spot_projs.size());
+                    Vulkan::GpuClusteredSpotProj sp{};
+                    std::memcpy(sp.row, spot_proj, sizeof(sp.row));
+                    snap.spot_projs.push_back(sp);
+                } else if (!shadowed) {
+                    ++snap.spot_truncated;
+                    keep_ptrs.push_back(packed_addr);
+                    continue;
+                }
+
                 // Transform View-space spot apex into World space via row-vector `inv_view_mat`.
                 const auto& iv = snap.inv_view_mat;
                 const float wx = pos_v_r[0] * iv[0] + pos_v_r[1] * iv[4] + pos_v_r[2] * iv[8] + iv[12];
@@ -4692,18 +4737,50 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
                 gl.meta[0] = Vulkan::PackClusterLightMeta0(
                     is_legacy ? Vulkan::ClusteredLightType::SpotLegacy
                               : Vulkan::ClusteredLightType::SpotPhysical,
-                    shadowed, muted, static_cast<u8>(bucket & 0xFFu));
+                    shadowed, muted, static_cast<u8>(bucket & 0xFFu), spot_proj_idx);
                 const float safe_rim_pow = std::isfinite(rim_pow) ? rim_pow : 0.0f;
                 const float safe_sh_dens = std::isfinite(shadow_dens) ? shadow_dens : 0.0f;
                 std::memcpy(&gl.meta[1], &safe_rim_pow, sizeof(u32));
                 std::memcpy(&gl.meta[2], &safe_sh_dens, sizeof(u32));
                 gl.meta[3] = static_cast<u32>(packed_addr & 0xFFFFFFFFull);
-                snap.lights.push_back(gl);
+                if (shadowed) {
+                    sh_lights.push_back(gl);
+                } else {
+                    unsh_lights.push_back(gl);
+                }
             } else if (bucket == 0x69u) {
                 ++snap.count_line;
+                keep_ptrs.push_back(packed_addr);
             } else {
                 ++snap.count_skipped;
+                keep_ptrs.push_back(packed_addr);
             }
+        }
+
+        snap.unsh_light_count = static_cast<u32>(unsh_lights.size());
+        snap.lights = std::move(unsh_lights);
+        if (!sh_lights.empty()) {
+            snap.lights.insert(snap.lights.end(), sh_lights.begin(), sh_lights.end());
+        }
+
+        // Safe CPU-1 in-place compaction of unshadowed buckets (`0x65, 0x6a, 0x67, 0x6c`).
+        // Verified via `eboot.bin` `0x22a5ccd..0x22a6050` & `0xea4410`: `[rbp-0xc08]` (`ptrs_addr`)
+        // and `[rbp-0xc00]` (`count`) are read ONLY by the `LightTileWorker` loop (`0x22a5e99..0x22a5ea9`)
+        // and NEVER by `ps_dda49e89_light_vol` or FFX; `0xea4410` explicitly early-outs on `count == 0`
+        // at `0xea4b93` (`cmp [rbp-0x2f8], 0; je 0xea55a0`).
+        const bool can_compact_cpu1 =
+            Vulkan::ClusteredLightsCpu1CompactAllowedGlobal() &&
+            !BbSettings::Get().dbg_clustered_lights_force_legacy.load(std::memory_order_relaxed) &&
+            snap.count_truncated == 0u && snap.spot_truncated == 0u &&
+            snap.unsh_light_count > 0u && keep_ptrs.size() < count;
+        if (can_compact_cpu1) {
+            auto* dst_ptrs = reinterpret_cast<u64*>(ptrs_addr);
+            if (!keep_ptrs.empty()) {
+                std::memcpy(dst_ptrs, keep_ptrs.data(), keep_ptrs.size() * sizeof(u64));
+            }
+            *reinterpret_cast<u32*>(r->rbp - 0xc00ull) = static_cast<u32>(keep_ptrs.size());
+            snap.cpu1_compacted = true;
+            snap.cpu1_compacted_lights = count - static_cast<u32>(keep_ptrs.size());
         }
     }
 

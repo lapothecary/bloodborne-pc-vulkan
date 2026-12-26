@@ -39,16 +39,16 @@ enum class ClusteredLightsMode : uint8_t {
     Audit = 2,  ///< Explicit dry-run compute cull + zero-stall readback audit without replacing draws.
 };
 
-/// Parses `BB_GPU_CLUSTERED_LIGHTS` (`0` = Off [default in Step 2.1], `1` = Active, `2` = Audit).
+/// Parses `BB_GPU_CLUSTERED_LIGHTS` (`0` = Off, `1` = Active [default on beta], `2` = Audit).
 [[nodiscard]] inline ClusteredLightsMode ParseClusteredLightsModeEnv(
     const char* env_value) noexcept {
     if (!env_value || env_value[0] == '\0') {
-        return ClusteredLightsMode::Off;
+        return ClusteredLightsMode::Active;
     }
     char* end = nullptr;
     const long v = std::strtol(env_value, &end, 10);
     if (end == env_value) {
-        return ClusteredLightsMode::Off;
+        return ClusteredLightsMode::Active;
     }
     if (v <= 0) {
         return ClusteredLightsMode::Off;
@@ -70,6 +70,8 @@ static_assert((kTotalClusters % 64u) == 0u);
 inline constexpr uint32_t kClusterCullWorkgroupSize = 64u;
 inline constexpr uint32_t kClusteredLightFramesInFlight = 4u;
 inline constexpr uint32_t kClusterMaxLightsPerCluster = 64u;
+inline constexpr uint32_t kClusterMaxSpotLights = 128u;
+inline constexpr uint32_t kClusterNoSpotProj = 0xFFu;
 
 /// Default logarithmic cluster far distance in meters; the last slice (`tz == 23`) extends
 /// conservatively to `cam_far` so distant lights beyond `256 m` are never clipped.
@@ -95,9 +97,14 @@ inline constexpr uint32_t kClusterCullFlagYTopPosNdc = 1u << 0u; ///< Bloodborne
 inline constexpr uint32_t kClusterCullFlagZNegForward = 1u << 1u; ///< `0` for Bloodborne `+Z` forward
 inline constexpr uint32_t kClusterCullFlagSkipShadowed = 1u << 2u; ///< Skip `kClusterLightFlagShadowed`
 
-[[nodiscard]] inline uint32_t PackClusterLightMeta0(ClusteredLightType type, bool shadowed,
-                                                    bool muted, uint8_t raw_bucket,
-                                                    uint8_t shadow_slot = 0u) noexcept {
+/// Push-constant flags (`GpuClusterShadePushConstants::flags`).
+inline constexpr uint32_t kClusterShadeFlagYFlip = 1u << 0u;       ///< Active Vulkan viewport has `height < 0`
+inline constexpr uint32_t kClusterShadeFlagZNegForward = 1u << 1u; ///< `0` for Bloodborne `+Z` forward
+
+[[nodiscard]] inline uint32_t PackClusterLightMeta0(
+    ClusteredLightType type, bool shadowed, bool muted, uint8_t raw_bucket,
+    uint8_t spot_proj_idx = static_cast<uint8_t>(kClusterNoSpotProj),
+    uint8_t shadow_slot = 0u) noexcept {
     uint32_t m = static_cast<uint32_t>(type) & kClusterLightTypeMask;
     if (shadowed) {
         m |= kClusterLightFlagShadowed;
@@ -106,19 +113,65 @@ inline constexpr uint32_t kClusterCullFlagSkipShadowed = 1u << 2u; ///< Skip `kC
         m |= kClusterLightFlagMuted;
     }
     m |= (static_cast<uint32_t>(raw_bucket) << 8u);
-    m |= (static_cast<uint32_t>(shadow_slot) << 16u);
+    m |= (static_cast<uint32_t>(spot_proj_idx) << 16u);
+    m |= (static_cast<uint32_t>(shadow_slot) << 24u);
     return m;
+}
+
+[[nodiscard]] inline uint32_t UnpackClusterLightSpotProjIdx(uint32_t meta0) noexcept {
+    return (meta0 >> 16u) & 0xFFu;
+}
+
+/// Computes conservative bounding-sphere culling radius for a light in View space.
+/// `SpotLegacy` attenuates axially by `pw / r` (`ps_896e7242.frag:96`, `ps_bae5454e_pbr.frag:154`),
+/// so cone far-rim points sit at radial distance `r / cos_outer > r` from the apex.
+[[nodiscard]] inline float ComputeClusterLightCullRadius(ClusteredLightType type, float radius,
+                                                         float cos_outer) noexcept {
+    if (type == ClusteredLightType::SpotLegacy && std::isfinite(cos_outer) && cos_outer > 0.0f &&
+        cos_outer < 1.0f) {
+        return radius / std::max(cos_outer, 0.25f);
+    }
+    return radius;
+}
+
+/// Live A/B gating decision for single-pass clustered unshadowed deferred shading.
+/// Guarantees zero-flicker transitions when `Force Legacy` toggles mid-flight (if CPU 1 already
+/// compacted this frame's unshadowed lights out of `ptrs_addr`, we still shade this frame via
+/// clustered lighting and cleanly return to 100% Legacy on the very next frame).
+[[nodiscard]] inline bool IsClusteredLightsShadeEffective(
+    ClusteredLightsMode mode, bool force_legacy, bool gpu_ready, bool snap_valid, bool truncated,
+    bool recent_overflow, bool cpu1_compacted) noexcept {
+    if (mode != ClusteredLightsMode::Active || !gpu_ready || !snap_valid) {
+        return false;
+    }
+    if (cpu1_compacted) {
+        return true;
+    }
+    if (force_legacy || truncated || recent_overflow) {
+        return false;
+    }
+    return true;
 }
 
 /// VRAM sizing profile tuned via `Instance::IsTightVramDevice()` (`<= 6.5 GiB` GPU protection).
 struct ClusteredLightPoolProfile {
     bool tight_vram{false};
     uint32_t max_lights{1024u};
+    uint32_t max_spots{kClusterMaxSpotLights};
     uint32_t max_lights_per_cluster{kClusterMaxLightsPerCluster};
     uint32_t max_cluster_indices{65536u};
     uint32_t ring_slots{kClusteredLightFramesInFlight};
     uint64_t total_ring_bytes{0u};
 };
+
+/// 64-byte std430 sidecar holding the exact 4x4 View-to-SpotProj matrix (`packed + 0x50..0x8f`).
+/// Keeps `GpuClusteredLight` strictly 96 B for Tier 2 VolFog/RT while giving `SpotPhysical` and
+/// `SpotLegacy` 100% bit-exact projection parity with `ps_bae5454e_pbr.frag` / `ps_896e7242.frag`.
+struct alignas(16) GpuClusteredSpotProj {
+    float row[4][4]{};
+};
+static_assert(sizeof(GpuClusteredSpotProj) == 64u);
+static_assert(alignof(GpuClusteredSpotProj) == 16u);
 
 /// 96-byte std430 GPU light record (6 x `vec4`/`uvec4`), compatible with:
 ///   - Stage 2 Step 2.2 Single-Pass Clustered Deferred PBR (View-space + full PBR/translucency)
@@ -183,19 +236,38 @@ struct alignas(16) GpuClusterCullPushConstants {
 };
 static_assert(sizeof(GpuClusterCullPushConstants) == 64u);
 
+/// 48-byte push constants for `clustered_lights_shade.{vert,frag}`.
+struct alignas(16) GpuClusterShadePushConstants {
+    uint32_t tiles_x{kClusterTilesX};
+    uint32_t tiles_y{kClusterTilesY};
+    uint32_t slices_z{kClusterSlicesZ};
+    uint32_t unsh_light_count{0u};
+    uint32_t d0_dword_offset{0u};
+    uint32_t flags{0u};
+    uint32_t spot_proj_count{0u};
+    uint32_t reserved0{0u};
+    float z_near{0.1f};
+    float inv_log_far_over_near{1.0f / 7.8477625f};
+    float pad0{0.0f};
+    float pad1{0.0f};
+};
+static_assert(sizeof(GpuClusterShadePushConstants) == 48u);
+
 [[nodiscard]] inline ClusteredLightPoolProfile ComputeClusteredLightPoolProfile(
     bool tight_vram) noexcept {
     ClusteredLightPoolProfile p{};
     p.tight_vram = tight_vram;
     p.max_lights = tight_vram ? 512u : 1024u;
+    p.max_spots = kClusterMaxSpotLights;
     p.max_lights_per_cluster = kClusterMaxLightsPerCluster;
     p.max_cluster_indices = tight_vram ? 32768u : 65536u;
     p.ring_slots = kClusteredLightFramesInFlight;
     const uint64_t per_slot =
         static_cast<uint64_t>(p.max_lights) * sizeof(GpuClusteredLight) +
+        static_cast<uint64_t>(p.max_spots) * sizeof(GpuClusteredSpotProj) +
         static_cast<uint64_t>(kTotalClusters) * sizeof(GpuClusterGridEntry) +
         static_cast<uint64_t>(p.max_cluster_indices) * sizeof(uint32_t) +
-        sizeof(GpuClusterCullStats);
+        2u * sizeof(GpuClusterCullStats);
     p.total_ring_bytes = per_slot * p.ring_slots;
     return p;
 }

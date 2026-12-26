@@ -59,6 +59,7 @@ extern "C" void runtime_wait_report(double frames);
 #include "game_engine/game_engine_registry.h"
 #include "render/runtime.h"
 #include "render/vk_bindless_registry.h"
+#include "render/vk_clustered_lights.h"
 #include "render/vk_gbuf_mdi.h"
 #include "render/vk_shadow_mdi.h"
 #include "render/vk_static_mesh_registry.h"
@@ -5223,6 +5224,32 @@ void DrawSettingsTabBody(bool& keep_open) {
                                                                "(BB_GPU_GBUF_LOD=0 при старте)"));
             }
 
+            const auto cl_mode = Vulkan::GetClusteredLightsMode();
+            const bool cl_active_env = (cl_mode == Vulkan::ClusteredLightsMode::Active);
+            bool force_legacy_cl =
+                s.dbg_clustered_lights_force_legacy.load(std::memory_order_relaxed);
+            ImGui::BeginDisabled(!cl_active_env);
+            if (ImGui::Checkbox(BbSettings::MenuText("Clustered Lights: Force Legacy (A/B)",
+                                                     "Clustered Lights: Принуд. Legacy (A/B)"),
+                                &force_legacy_cl)) {
+                s.dbg_clustered_lights_force_legacy.store(force_legacy_cl,
+                                                          std::memory_order_relaxed);
+            }
+            ImGui::EndDisabled();
+            if (cl_mode == Vulkan::ClusteredLightsMode::Off) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_CLUSTERED_LIGHTS=0 at startup)",
+                                                               "(BB_GPU_CLUSTERED_LIGHTS=0 при старте)"));
+            } else if (cl_mode == Vulkan::ClusteredLightsMode::Audit) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_CLUSTERED_LIGHTS=2 Audit)",
+                                                               "(BB_GPU_CLUSTERED_LIGHTS=2 аудит)"));
+            } else if (Vulkan::VkClusteredLightPass::SnapshotTelemetryGlobal().recent_overflow) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(Auto-fallback: cluster overflow)",
+                                                               "(Авто-фоллбэк: переполнение кластера)"));
+            }
+
             bool auto_hud_log = s.dbg_auto_hud_log_15s.load(std::memory_order_relaxed);
             if (ImGui::Checkbox(BbSettings::MenuText("Auto 15s HUD Log",
                                                      "Авто-лог HUD каждые 15с"),
@@ -10058,6 +10085,7 @@ struct AbRawSnapshot {
     Vulkan::GbufMdiGlobalTelemetry gbuf_mdi{};
     Vulkan::BindlessRegistry::GlobalTelemetry bindless{};
     Vulkan::StaticMeshRegistry::GlobalTelemetry static_reg{};
+    Vulkan::ClusteredLightsGlobalTelemetry clustered_lights{};
 };
 
 AbRawSnapshot CaptureAbRawSnapshot() noexcept {
@@ -10139,6 +10167,7 @@ AbRawSnapshot CaptureAbRawSnapshot() noexcept {
     s.gbuf_mdi = Vulkan::VkGbufMdiPass::SnapshotTelemetryGlobal();
     s.bindless = Vulkan::BindlessRegistry::SnapshotTelemetryGlobal();
     s.static_reg = Vulkan::StaticMeshRegistry::SnapshotTelemetryGlobal();
+    s.clustered_lights = Vulkan::VkClusteredLightPass::SnapshotTelemetryGlobal();
     return s;
 }
 
@@ -10401,6 +10430,14 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
     const char* bl_str =
         !b.bindless.available ? "OFF"
         : (b.bindless.mode == Vulkan::BindlessMode::Active ? "ON" : "AUDIT");
+    const auto cl_mode = b.clustered_lights.mode;
+    const bool cl_force = cfg.dbg_clustered_lights_force_legacy.load(std::memory_order_relaxed);
+    const char* cl_str =
+        cl_mode == Vulkan::ClusteredLightsMode::Off ? "OFF(env=0)"
+        : cl_mode == Vulkan::ClusteredLightsMode::Audit ? "AUDIT(env=2)"
+        : cl_force ? "OFF(ForceLegacy)"
+        : b.clustered_lights.recent_overflow ? "OFF(Overflow)"
+                                             : "ON";
     static constexpr const char* kSqNames[5] = {"Off", "Low", "Default", "High", "Ultra"};
     const int sq_idx = std::clamp(cfg.shadow_quality.load(std::memory_order_relaxed), 0, 4);
     const char* dyn_sh_name =
@@ -10415,7 +10452,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
     AppendLogFmt(
         out,
         "\n=== [AB-SNAPSHOT #%u BEGIN] ===\n"
-        "Mode: ShadowMDI=%s | GbufMDI=%s | Bindless=%s | ShadowQuality=%s/%s | "
+        "Mode: ShadowMDI=%s | GbufMDI=%s | Bindless=%s | ClusteredLights=%s | ShadowQuality=%s/%s | "
         "Res=%dx%d->%dx%d | Cap=%d | Up=%s (%s) | Loc=%s%s\n"
         "Perf (%lluf / %.2fs): FPS=%.1f (%.2f ms/f, Jit %.2f ms, p50=%.2f p95=%.2f p99=%.2f max=%.2f) | "
         "Draws/f=%.1f | Disp/f=%.1f | Subm/f=%.1f\n"
@@ -10434,7 +10471,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         "  9.AA/Upscale %.2f ms (9a.Upscaler %.2f) | 10.UI/Present %.2f ms (10a.ScaleformHUD %.2f | 10b.RCAS+Overlay+Flip %.2f)\n"
         "GPU HW: %.1f W | %d MHz | %d C | DrvBusy %d%% | VRAM Proc %.2f GB (Sys %.2f/%.2f GB)\n",
         snap_id,
-        sh_str, gb_str, bl_str, kSqNames[sq_idx], dyn_sh_name,
+        sh_str, gb_str, bl_str, cl_str, kSqNames[sq_idx], dyn_sh_name,
         cfg.active_render_width.load(std::memory_order_relaxed),
         cfg.active_render_height.load(std::memory_order_relaxed),
         out_dim.width, out_dim.height, cap_limit,
@@ -10667,6 +10704,40 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             static_cast<unsigned long long>(d64(rb.retired_meshes, ra.retired_meshes)),
             static_cast<unsigned long long>(d64(rb.retired_instances, ra.retired_instances)),
             static_cast<unsigned long long>(d64(rb.dup_entities_evicted, ra.dup_entities_evicted)));
+    }
+
+    // 1-line slice: [ClusteredLights] (120f deltas)
+    {
+        const auto& ca = a.clustered_lights.stats;
+        const auto& cb = b.clustered_lights.stats;
+        const std::uint64_t d_fc = d64(cb.frames_culled, ca.frames_culled);
+        const std::uint64_t d_fs = d64(cb.frames_shaded, ca.frames_shaded);
+        const std::uint64_t d_rb = d64(cb.readbacks_completed, ca.readbacks_completed);
+        const double f_c = d_fc > 0u ? double(d_fc) : 1.0;
+        const double f_rb = d_rb > 0u ? double(d_rb) : 1.0;
+        const double lights_pf = d_fc > 0u ? double(d64(cb.lights_total_sum, ca.lights_total_sum)) / f_c : 0.0;
+        const double unsh_pf = d_fc > 0u ? double(d64(cb.unsh_lights_sum, ca.unsh_lights_sum)) / f_c : 0.0;
+        const std::uint64_t d_ne = d64(cb.rb_non_empty_sum, ca.rb_non_empty_sum);
+        const std::uint64_t d_idx = d64(cb.rb_indices_sum, ca.rb_indices_sum);
+        const double avg_ne = d_rb > 0u ? double(d_ne) / f_rb : double(cb.last_non_empty_clusters);
+        const double avg_per_ne = d_ne > 0u ? double(d_idx) / double(d_ne)
+                                            : (cb.last_non_empty_clusters > 0u
+                                                   ? double(cb.last_indices_written) /
+                                                         double(cb.last_non_empty_clusters)
+                                                   : 0.0);
+        const double skip_pf = double(d64(cb.skipped_legacy_draws, ca.skipped_legacy_draws)) / double(df);
+        const std::uint64_t d_c1 = d64(cb.cpu1_compacted_frames, ca.cpu1_compacted_frames);
+        AppendLogFmt(
+            out,
+            "[ClusteredLights] mode=%s | cull/shade=%llu/%llu cpu1Cmp=%llu | "
+            "lights/f=%.1f (unsh=%.1f) | grid(nonEmpty=%.1f/%u avgPerNE=%.2f peakMax=%u ovf=+%llu) | "
+            "skip_legacy/f=%.2f | ring_waits=+%llu snap_miss=+%llu\n",
+            cl_str, static_cast<unsigned long long>(d_fc), static_cast<unsigned long long>(d_fs),
+            static_cast<unsigned long long>(d_c1), lights_pf, unsh_pf, avg_ne,
+            Vulkan::kTotalClusters, avg_per_ne, cb.peak_lights_per_cluster,
+            static_cast<unsigned long long>(d64(cb.total_overflow_events, ca.total_overflow_events)),
+            skip_pf, static_cast<unsigned long long>(d64(cb.ring_waits, ca.ring_waits)),
+            static_cast<unsigned long long>(d64(cb.snap_misses, ca.snap_misses)));
     }
 
     AppendLogFmt(out, "=== [AB-SNAPSHOT #%u END] ===\n", snap_id);

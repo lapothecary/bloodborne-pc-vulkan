@@ -3461,14 +3461,26 @@ bool Rasterizer::TryExecuteClusteredLightCullForCurrentDraw(const GraphicsPipeli
 
     const auto& regs = Regs();
     const auto cb0_ext = CbExtent(0u);
-    u32 w = cb0_ext.width ? cb0_ext.width : static_cast<u32>(regs.screen_scissor.bottom_right_x);
-    u32 h = cb0_ext.height ? cb0_ext.height : static_cast<u32>(regs.screen_scissor.bottom_right_y);
+    const u32 w = cb0_ext.width ? cb0_ext.width : static_cast<u32>(regs.screen_scissor.bottom_right_x);
+    const u32 h = cb0_ext.height ? cb0_ext.height : static_cast<u32>(regs.screen_scissor.bottom_right_y);
     if (w < 640u || h < 360u) {
         return false;
     }
+    const auto base_sz = scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
+    if (base_sz.width > 0u && base_sz.height > 0u &&
+        !SceneTargets::MatchesGnmSceneDim(w, h, base_sz.width, base_sz.height)) {
+        return false; // Never trigger on half-res planar water reflection LightAcc passes.
+    }
 
     const auto* ps = stages[u32(Shader::SwStage::Fragment)];
-    clustered_light_pass->NoteLegacyLightAccDraw(ps ? ps->pgm_hash : 0ULL);
+    const u64 ps_hash = ps ? ps->pgm_hash : 0ULL;
+    const auto cat = ClassifyLegacyLightAccPsHash(ps_hash);
+    const bool will_skip = clustered_light_pass->ShadedUnshadowedThisFrame() &&
+                           (cat == LegacyLightAccCategory::UnshadowedPoint ||
+                            cat == LegacyLightAccCategory::UnshadowedSpot);
+    if (!will_skip) {
+        clustered_light_pass->NoteLegacyLightAccDraw(ps_hash);
+    }
 
     if (clustered_light_pass->DispatchedThisFrame()) {
         return false;
@@ -3487,6 +3499,148 @@ bool Rasterizer::TryExecuteClusteredLightCullForCurrentDraw(const GraphicsPipeli
         native_consumer->InvalidatePassKeepDyn();
     }
     return true;
+}
+
+void Rasterizer::TryExecuteClusteredLightShadeAfterIbl(const vk::ImageView ps_imgs[8],
+                                                       const vk::ImageLayout ps_img_layouts[8],
+                                                       const RenderState& active_state) {
+    if (!clustered_light_pass_enabled_ || !clustered_light_pass ||
+        active_state.num_color_attachments < 2u || !cb_descs[0].first || !cb_descs[1].first ||
+        buffer_infos.empty()) {
+        return;
+    }
+    const auto& cb0_img = texture_cache.GetImage(cb_descs[0].first);
+    const auto& cb1_img = texture_cache.GetImage(cb_descs[1].first);
+    if (!cb0_img.backing || !cb1_img.backing) {
+        return;
+    }
+
+    const vk::Format raw_rt0_fmt = static_cast<vk::Format>(
+        SelectAttachmentViewFormatRaw(static_cast<u32>(cb_descs[0].second.view_info.format),
+                                      static_cast<u32>(cb0_img.info.pixel_format)));
+    const vk::Format raw_rt1_fmt = static_cast<vk::Format>(
+        SelectAttachmentViewFormatRaw(static_cast<u32>(cb_descs[1].second.view_info.format),
+                                      static_cast<u32>(cb1_img.info.pixel_format)));
+    const vk::Format rt0_fmt = instance.GetSupportedFormat(raw_rt0_fmt, cb0_img.format_features);
+    const vk::Format rt1_fmt = instance.GetSupportedFormat(raw_rt1_fmt, cb1_img.format_features);
+
+    vk::Format depth_fmt = vk::Format::eUndefined;
+    vk::Format stencil_fmt = vk::Format::eUndefined;
+    if (active_state.depth_stencil_attachment.image_view && db_desc.first) {
+        const auto& db_img = texture_cache.GetImage(db_desc.first);
+        if (db_img.backing) {
+            const vk::Format dfmt =
+                instance.GetSupportedFormat(db_img.info.pixel_format, db_img.format_features);
+            if (active_state.depth_stencil_attachment.has_depth) {
+                depth_fmt = dfmt;
+            }
+            if (active_state.depth_stencil_attachment.has_stencil) {
+                stencil_fmt = dfmt;
+            }
+        }
+    }
+
+    const auto& vps = scheduler.GetDynamicState().CurrentViewports();
+    const bool y_flip = !vps.empty() && (vps[0].height < 0.0f);
+
+    // ps_3fe9e964 (GXLightDeferredAO) binds: [0]=mat(gloss/trans), [1]=depth, [2]=normal,
+    // [3]=spec, [4]=ao, buffer_infos[0]=ssbo_1 (cbSceneParam: InvProj + View 3x3).
+    ClusteredLightShadeInputs in{};
+    in.depth_view = ps_imgs[1];
+    in.depth_layout = ps_img_layouts[1];
+    in.normal_view = ps_imgs[2];
+    in.normal_layout = ps_img_layouts[2];
+    in.mat_view = ps_imgs[0];
+    in.mat_layout = ps_img_layouts[0];
+    in.spec_view = ps_imgs[3];
+    in.spec_layout = ps_img_layouts[3];
+    in.ao_view = ps_imgs[4];
+    in.ao_layout = ps_img_layouts[4];
+    in.ssbo1_info = buffer_infos[0];
+    in.d0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
+    in.rt0_format = rt0_fmt;
+    in.rt1_format = rt1_fmt;
+    in.depth_format = depth_fmt;
+    in.stencil_format = stencil_fmt;
+    in.viewport_y_flip = y_flip;
+    in.target_w = active_state.width;
+    in.target_h = active_state.height;
+
+    if (clustered_light_pass->ExecuteShade(in)) {
+        // Stayed inside ps_3fe9e964's open 2-MRT RenderPass, but bound a native graphics pipeline
+        // without VK_DYNAMIC_STATE_VERTEX_INPUT_EXT and pushed Set 0 descriptors: invalidate bound
+        // graphics pipeline, descriptor epoch, and dynamic state so the next draw rebinds cleanly.
+        InvalidateBoundGraphicsState();
+        scheduler.BumpDescriptorStateEpoch();
+        scheduler.GetDynamicState().Invalidate();
+        if (native_consumer) {
+            native_consumer->InvalidatePassKeepDyn();
+        }
+    }
+}
+
+bool Rasterizer::ShouldSkipClusteredLegacyLightAccDraw(const GraphicsPipeline* pipeline,
+                                                       const RenderState* state) noexcept {
+    if (!clustered_light_pass_enabled_ || !clustered_light_pass || !pipeline) [[likely]] {
+        return false;
+    }
+    const auto& stages = pipeline->GetStages();
+    const auto* vs = stages[u32(Shader::SwStage::Vertex)];
+    if (!vs || vs->pgm_hash != 0x000000008747a367ULL) [[likely]] {
+        return false;
+    }
+    const auto& gkey = pipeline->GetGraphicsKey();
+    if (gkey.mrt_mask != 0x3u || gkey.num_color_attachments != 2u) {
+        return false;
+    }
+    const auto cb0_fmt = gkey.color_buffers[0].data_format;
+    if (cb0_fmt != Gcn::DataFormat::Format10_11_11 &&
+        cb0_fmt != Gcn::DataFormat::Format16_16_16_16) {
+        return false;
+    }
+
+    // Never skip half-res planar water reflection LightAcc draws.
+    if (cb_descs[0].first) {
+        const auto& cb0_img = texture_cache.GetImage(cb_descs[0].first);
+        const auto base_sz = scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
+        if (base_sz.width > 0u && base_sz.height > 0u &&
+            !SceneTargets::MatchesGnmSceneDim(cb0_img.info.size.width, cb0_img.info.size.height,
+                                             base_sz.width, base_sz.height)) {
+            return false;
+        }
+    } else if (state && (state->width < 640u || state->height < 360u)) {
+        return false;
+    }
+
+    const auto* ps = stages[u32(Shader::SwStage::Fragment)];
+    const u64 ps_hash = ps ? ps->pgm_hash : 0ULL;
+    const auto cat = ClassifyLegacyLightAccPsHash(ps_hash);
+
+    if (cat == LegacyLightAccCategory::ShadowedPoint ||
+        cat == LegacyLightAccCategory::ShadowedSpot) {
+        // One-shot verification that legacy local-light `fs_img4` matches `ps_3fe9e964`'s `ao_view`.
+        u32 img_idx = 0u;
+        for (u32 wi = 0u; wi < set_write_index; ++wi) {
+            const auto& w = set_writes[wi];
+            if (w.descriptorType == vk::DescriptorType::eSampledImage && w.pImageInfo) {
+                if (img_idx == 4u) {
+                    clustered_light_pass->NoteLegacyLocalLightAoViewForAudit(
+                        w.pImageInfo->imageView);
+                    break;
+                }
+                ++img_idx;
+            }
+        }
+        return false;
+    }
+
+    if ((cat == LegacyLightAccCategory::UnshadowedPoint ||
+         cat == LegacyLightAccCategory::UnshadowedSpot) &&
+        clustered_light_pass->ShadedUnshadowedThisFrame()) {
+        clustered_light_pass->NoteSkippedLegacyLightAccDraw(ps_hash);
+        return true;
+    }
+    return false;
 }
 
 void Rasterizer::RegisterMemory(VAddr addr, u64 size) {

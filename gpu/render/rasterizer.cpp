@@ -5534,8 +5534,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         const u32 first_vertex = vertex_offset;
         const u32 first_instance = instance_offset;
-        if (CheckDebugDrawBisect(pipeline, &state, num_indices, num_instances)) [[unlikely]] {
-            // Skipped by Insert -> Developer Debug Draw Call Bisector.
+        if (ShouldSkipClusteredLegacyLightAccDraw(pipeline, &state) ||
+            CheckDebugDrawBisect(pipeline, &state, num_indices, num_instances)) [[unlikely]] {
+            // Skipped by Clustered Lights (warm-up/toggle transition) or Draw Call Bisector.
         } else if (!Breadcrumbs::Enabled() && !DynCheck::Enabled()) [[likely]] {
             const u64 cur_epoch = scheduler.DescriptorStateEpoch();
             vk::Pipeline& tracked_pipe =
@@ -6660,7 +6661,8 @@ void Rasterizer::MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline,
     const bool need_ssgi =
         native_postfx && BbSettings::Get().ssgi_enabled.load(std::memory_order_relaxed);
     const bool need_csm_nrm = Shader::Backend::SPIRV::NativeShadersEnabled();
-    if (!pipeline || (!need_ssr && !need_ssgi && !need_csm_nrm) ||
+    const bool need_clustered = clustered_light_pass_enabled_;
+    if (!pipeline || (!need_ssr && !need_ssgi && !need_csm_nrm && !need_clustered) ||
         state.num_color_attachments == 0u || !cb_descs[0].first) {
         return;
     }
@@ -6744,6 +6746,9 @@ void Rasterizer::MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline,
             native_ssr_inputs.d0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
             native_ssr_inputs.d1_dword_offset = static_cast<u32>(push_data.buf_offsets[1]) >> 2u;
             native_ssr_inputs.valid = true;
+        }
+        if (need_clustered) {
+            TryExecuteClusteredLightShadeAfterIbl(ps_imgs, ps_img_layouts, state);
         }
     }
 }

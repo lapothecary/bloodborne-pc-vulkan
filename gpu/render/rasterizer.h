@@ -449,6 +449,11 @@ public:
         return clustered_light_pass_enabled_;
     }
     bool TryExecuteClusteredLightCullForCurrentDraw(const GraphicsPipeline* pipeline);
+    void TryExecuteClusteredLightShadeAfterIbl(const vk::ImageView ps_imgs[8],
+                                               const vk::ImageLayout ps_img_layouts[8],
+                                               const RenderState& active_state);
+    [[nodiscard]] bool ShouldSkipClusteredLegacyLightAccDraw(const GraphicsPipeline* pipeline,
+                                                             const RenderState* state) noexcept;
     void DirectUploadTextureSubresource(const DirectUploadTextureArgs& args);
     void DirectClearDepthStencil(const DirectClearDepthStencilArgs& args);
     /// bbport: whether FillBuffer/CopyBuffer into guest memory at `dst` may write it on the CPU
