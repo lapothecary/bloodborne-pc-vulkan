@@ -951,6 +951,20 @@ static_assert(offsetof(GxGbufMdiFrameSubmit, vp_row0) == 0x120u);
 static_assert(offsetof(GxGbufMdiFrameSubmit, gparam_lm) == 0x1A0u);
 static_assert(offsetof(GxGbufMdiFrameSubmit, frame_id) == 0x1C8u);
 
+struct GxSkinGbufFrameSubmit {
+    uint64_t snap_seq;                  // +0x00 (8 B)
+    float vp_row0[4];                   // +0x08 (16 B)
+    float vp_row1[4];                   // +0x18 (16 B)
+    float vp_row2[4];                   // +0x28 (16 B)
+    float vp_row3[4];                   // +0x38 (16 B)
+    float eye_xyz[3];                   // +0x48 (12 B)
+    float global_spec_scale;            // +0x54 (4 B)
+    float screen_size[2];               // +0x58 (8 B)
+    uint32_t flags;                     // +0x60 (4 B)
+    uint32_t pad;                       // +0x64 (4 B)
+};
+static_assert(sizeof(GxSkinGbufFrameSubmit) == 104u);
+
 struct alignas(16) GxShadowCullViewPod {
     float frustum_planes[6][4];
     float light_pos_range[4];
@@ -1670,6 +1684,9 @@ __attribute__((visibility("hidden"))) void bb_gx_emit_clustered_light_bind(void*
 __attribute__((visibility("hidden"))) void bb_gx_emit_gpu_skinning_dispatch(void* pRenderCtx, uint64_t snapSeq, uint64_t unused) noexcept;
 // Stage 3 Phase B (Step 3.2A): Serial Render-Thread callback emitting `DirectVk::Op::SkinShadowMdiDraw`.
 __attribute__((visibility("hidden"))) void bb_gx_emit_skin_shadow_mdi_draw(void* pRenderCtx, uint64_t snapSeq, uint64_t packedViewFlags) noexcept;
+// Stage 3 Phase B (Step 3.2B-2): Serial Render-Thread callback at (viewIdx=0, passId=0x3e, subPass=4,
+// phase=1) submitting live camera + PS CB9 + post-0x2219540 LightEnvTable and emitting `SkinGbufMdiDraw`.
+__attribute__((visibility("hidden"))) void bb_gx_emit_skin_gbuf_mdi_draw(void* pRenderCtx, uint64_t snapSeq, uint64_t flags) noexcept;
 // Resolves per-frame compacted `LightEnvTable` indices (`0..223`, `0xFF` = static fallback when
 // `uniqueCnt == 0`) + 2-bit source tags (`0=dir, 1=ex, 2=k0, 3=miss`) for all live static G-Buffer
 // MDI entities. `outStats7` = `{active, resolved, sample_id, fb_exact, fb_k0, miss, unique_cnt}`.

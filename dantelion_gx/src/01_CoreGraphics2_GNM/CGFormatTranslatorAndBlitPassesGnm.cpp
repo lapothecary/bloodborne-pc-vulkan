@@ -280,6 +280,56 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_skin_shadow_mdi
     (void)gx_direct_vk::EmitSkinShadowMdiDraw(gnmx_ctx_wrapper + 0x10, snapSeq, viewIdx, flags);
 }
 
+extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_skin_gbuf_mdi_draw(
+    void* pRenderCtx, uint64_t snapSeq, uint64_t flags) noexcept {
+    if (!pRenderCtx || snapSeq == 0ULL) {
+        return;
+    }
+    uint8_t* renderBytes = static_cast<uint8_t*>(pRenderCtx);
+    const uint32_t rtViewIdx = *reinterpret_cast<const uint32_t*>(renderBytes + 0x110);
+    const uint32_t rtPassId  = *reinterpret_cast<const uint32_t*>(renderBytes + 0x114);
+    if (rtViewIdx != 0u || rtPassId != 0x3eu) {
+        return;
+    }
+    uint8_t* gnmx_ctx_wrapper = *reinterpret_cast<uint8_t**>(renderBytes + 0x438);
+    if (!gnmx_ctx_wrapper) {
+        uint8_t* pDevCtx = *reinterpret_cast<uint8_t**>(renderBytes + 0x430);
+        if (!pDevCtx) {
+            pDevCtx = *reinterpret_cast<uint8_t**>(renderBytes + 0x730);
+        }
+        if (pDevCtx) {
+            gnmx_ctx_wrapper = *reinterpret_cast<uint8_t**>(pDevCtx + 0x08);
+        }
+    }
+    if (!gnmx_ctx_wrapper) {
+        return;
+    }
+
+    const auto* camCb = reinterpret_cast<const float*>(renderBytes + gx_csm::kPassCtxCameraCbOffset);
+    gx_csm::GxSkinGbufFrameSubmit fsub{};
+    fsub.snap_seq = snapSeq;
+    std::memcpy(fsub.vp_row0, camCb + gx_csm::kCamCbViewProjDw + 0u, 16u);
+    std::memcpy(fsub.vp_row1, camCb + gx_csm::kCamCbViewProjDw + 4u, 16u);
+    std::memcpy(fsub.vp_row2, camCb + gx_csm::kCamCbViewProjDw + 8u, 16u);
+    std::memcpy(fsub.vp_row3, camCb + gx_csm::kCamCbViewProjDw + 12u, 16u);
+    fsub.eye_xyz[0] = camCb[gx_csm::kCamCbEyeXDw];
+    fsub.eye_xyz[1] = camCb[gx_csm::kCamCbEyeYDw];
+    fsub.eye_xyz[2] = camCb[gx_csm::kCamCbEyeZDw];
+    float gparamLm[4]{};
+    fsub.global_spec_scale = 1.0f;
+    gx_csm::ReadGparamCb9(fsub.global_spec_scale, gparamLm);
+    fsub.screen_size[0] = camCb[gx_csm::kCamCbScreenSizeDw + 0u];
+    fsub.screen_size[1] = camCb[gx_csm::kCamCbScreenSizeDw + 1u];
+    fsub.flags = static_cast<uint32_t>(flags & 0xFFFFFFFFULL);
+
+    const uint8_t* lightMgr =
+        *reinterpret_cast<const uint8_t* const*>(GX_VMA(gx_csm::kVmaPtrLightMgrSingleton));
+    if (!gx_direct_vk::SkinGbufSubmitFrame(&fsub, lightMgr)) {
+        return;
+    }
+    (void)gx_direct_vk::EmitSkinGbufMdiDraw(gnmx_ctx_wrapper + 0x10, snapSeq, fsub.flags);
+}
+
 extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     void* pRenderCtx, uint64_t visMask64, uint64_t packedFrameFlags) noexcept {
     const uint32_t gbufMode = gx_direct_vk::GpuGbufMdiMode();

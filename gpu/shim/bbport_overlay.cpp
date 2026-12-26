@@ -5246,6 +5246,35 @@ void DrawSettingsTabBody(bool& keep_open) {
                                                                "(Shadow MDI активен)"));
             }
 
+            const auto skin_gbuf_mode = Vulkan::GetGpuSkinGbufMode();
+            const bool skin_gbuf_active_env =
+                (skin_mode == Vulkan::GpuSkinningMode::Active &&
+                 skin_gbuf_mode == Vulkan::GpuSkinGbufMode::Active);
+            bool force_legacy_skin_gbuf =
+                s.dbg_skin_gbuf_force_legacy.load(std::memory_order_relaxed);
+            ImGui::BeginDisabled(!skin_gbuf_active_env);
+            if (ImGui::Checkbox(BbSettings::MenuText("Skinned G-Buffer: Force Legacy (A/B)",
+                                                     "Skinned G-Buffer: Принуд. Legacy (A/B)"),
+                                &force_legacy_skin_gbuf)) {
+                s.dbg_skin_gbuf_force_legacy.store(force_legacy_skin_gbuf,
+                                                   std::memory_order_relaxed);
+            }
+            ImGui::EndDisabled();
+            if (skin_gbuf_mode == Vulkan::GpuSkinGbufMode::Off) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_SKIN_GBUF=0 at startup)",
+                                                               "(BB_GPU_SKIN_GBUF=0 при старте)"));
+            } else if (skin_gbuf_mode == Vulkan::GpuSkinGbufMode::Audit ||
+                       skin_mode != Vulkan::GpuSkinningMode::Active) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(Audit mode)",
+                                                               "(Режим аудита)"));
+            } else if (!force_legacy_skin_gbuf) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(G-Buffer + RT7 MV active)",
+                                                               "(G-Buffer + RT7 MV активен)"));
+            }
+
             const bool gbuf_hiz_env_on = Vulkan::GetGbufHiZEnvEnabled();
             bool gbuf_hiz_en = s.dbg_gbuf_mdi_hiz_enable.load(std::memory_order_relaxed);
             ImGui::BeginDisabled(!gbuf_mdi_active_env || !gbuf_hiz_env_on || force_legacy_gbuf);
@@ -10474,6 +10503,15 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         : skin_mode == Vulkan::GpuSkinningMode::Audit ? "Audit"
         : skin_force ? "LEGACY"
                      : "ON";
+    const auto skin_gb_mode = b.gpu_skinning.gbuf_mode;
+    const bool skin_gb_force = cfg.dbg_skin_gbuf_force_legacy.load(std::memory_order_relaxed);
+    const char* skin_gb_str =
+        (skin_mode == Vulkan::GpuSkinningMode::Off ||
+         skin_gb_mode == Vulkan::GpuSkinGbufMode::Off) ? "Off"
+        : (skin_mode == Vulkan::GpuSkinningMode::Audit ||
+           skin_gb_mode == Vulkan::GpuSkinGbufMode::Audit) ? "Audit"
+        : skin_gb_force ? "LEGACY"
+                        : "ON";
     static constexpr const char* kSqNames[5] = {"Off", "Low", "Default", "High", "Ultra"};
     const int sq_idx = std::clamp(cfg.shadow_quality.load(std::memory_order_relaxed), 0, 4);
     const char* dyn_sh_name =
@@ -10489,7 +10527,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         out,
         "\n=== [AB-SNAPSHOT #%u BEGIN] ===\n"
         "Mode: ShadowMDI=%s | GbufMDI=%s | Bindless=%s | ClusteredLights=%s | GpuSkinning=%s | "
-        "ShadowQuality=%s/%s | "
+        "SkinGbuf=%s | ShadowQuality=%s/%s | "
         "Res=%dx%d->%dx%d | Cap=%d | Up=%s (%s) | Loc=%s%s\n"
         "Perf (%lluf / %.2fs): FPS=%.1f (%.2f ms/f, Jit %.2f ms, p50=%.2f p95=%.2f p99=%.2f max=%.2f) | "
         "Draws/f=%.1f | Disp/f=%.1f | Subm/f=%.1f\n"
@@ -10508,7 +10546,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         "  9.AA/Upscale %.2f ms (9a.Upscaler %.2f) | 10.UI/Present %.2f ms (10a.ScaleformHUD %.2f | 10b.RCAS+Overlay+Flip %.2f)\n"
         "GPU HW: %.1f W | %d MHz | %d C | DrvBusy %d%% | VRAM Proc %.2f GB (Sys %.2f/%.2f GB)\n",
         snap_id,
-        sh_str, gb_str, bl_str, cl_str, skin_str, kSqNames[sq_idx], dyn_sh_name,
+        sh_str, gb_str, bl_str, cl_str, skin_str, skin_gb_str, kSqNames[sq_idx], dyn_sh_name,
         cfg.active_render_width.load(std::memory_order_relaxed),
         cfg.active_render_height.load(std::memory_order_relaxed),
         out_dim.width, out_dim.height, cap_limit,
@@ -10800,13 +10838,15 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         const std::uint64_t d_seq_miss = d64(sb.seq_miss, sa.seq_miss);
         AppendLogFmt(
             out,
-            "[GpuSkinning] mode=%s | frames=%llu cov=%llu/%llu (%.1f%%) prev_valid=%.1f%% | "
+            "[GpuSkinning] mode=%s gbuf=%s | frames=%llu cov=%llu/%llu (%.1f%%) prev_valid=%.1f%% | "
             "verts/f=%.0f bones/f=%.0f (1s=%llu 2s=%llu u16b=%llu) | "
             "sh_mdi(draws=%llu rec=%llu skip_cpu1=%llu views=%llu) | "
             "sh_drop(ib=%llu vtx=%llu unexec_v=%llu unexec_d=%llu seq=%llu) | "
+            "gb_mdi(draws=%llu rec=%llu skip_cpu1=%llu rt7=%llu) | "
+            "gb_drop(ib=%llu vtx=%llu pipe=%llu unexec=%llu seq=%llu) | "
             "fb(xpbd=%llu chr=%llu vfmt=%llu bone=%llu bud=%llu vb=%llu) | "
             "seq_sync=%llu/%llu drop=+%llu ring_waits=+%llu\n",
-            skin_str, static_cast<unsigned long long>(d_fd),
+            skin_str, skin_gb_str, static_cast<unsigned long long>(d_fd),
             static_cast<unsigned long long>(d_cov), static_cast<unsigned long long>(d_tot),
             cov_pct, pv_pct, verts_pf, bones_pf,
             static_cast<unsigned long long>(d64(sb.single_stream_tasks, sa.single_stream_tasks)),
@@ -10825,6 +10865,17 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             static_cast<unsigned long long>(
                 d64(sb.sh_drop_unexec_draws, sa.sh_drop_unexec_draws)),
             static_cast<unsigned long long>(d64(sb.sh_drop_seq, sa.sh_drop_seq)),
+            static_cast<unsigned long long>(d64(sb.gbuf_mdi_draws, sa.gbuf_mdi_draws)),
+            static_cast<unsigned long long>(
+                d64(sb.gbuf_draws_recorded, sa.gbuf_draws_recorded)),
+            static_cast<unsigned long long>(
+                d64(sb.gbuf_skip_cpu1_submeshes, sa.gbuf_skip_cpu1_submeshes)),
+            static_cast<unsigned long long>(d64(sb.gbuf_mdi_rt7_frames, sa.gbuf_mdi_rt7_frames)),
+            static_cast<unsigned long long>(d64(sb.gb_drop_ib, sa.gb_drop_ib)),
+            static_cast<unsigned long long>(d64(sb.gb_drop_vtx, sa.gb_drop_vtx)),
+            static_cast<unsigned long long>(d64(sb.gb_drop_pipe, sa.gb_drop_pipe)),
+            static_cast<unsigned long long>(d64(sb.gb_drop_unexec, sa.gb_drop_unexec)),
+            static_cast<unsigned long long>(d64(sb.gb_drop_seq, sa.gb_drop_seq)),
             static_cast<unsigned long long>(d64(sb.fb_xpbd_cloth, sa.fb_xpbd_cloth)),
             static_cast<unsigned long long>(d64(sb.fb_chrmake_morph, sa.fb_chrmake_morph)),
             static_cast<unsigned long long>(d64(sb.fb_unsupported_vfmt, sa.fb_unsupported_vfmt)),

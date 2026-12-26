@@ -731,7 +731,7 @@ struct alignas(16) GpuSkinGbufDrawDesc {
     u32 vb_strides_packed{0u}; ///< +0x30 (4 B): low16 = vb0_stride, high16 = vb1_stride
     u32 env_cube_pair{0u};     ///< +0x34 (4 B): low16 = env0_idx, high16 = env1_idx
     u32 paint_tex_pair{0u};    ///< +0x38 (4 B): low16 = paint_alb_slot, high16 = paint_spec_slot
-    u32 reserved{0u};          ///< +0x3c (4 B)
+    float blood_amount{0.0f};  ///< +0x3c (4 B): evalCb[24] (`g_BloodAmount`)
 };
 static_assert(sizeof(GpuSkinGbufDrawDesc) == 64u);
 static_assert(alignof(GpuSkinGbufDrawDesc) == 16u);
@@ -739,6 +739,112 @@ static_assert(offsetof(GpuSkinGbufDrawDesc, src_vb0_bda) == 0u);
 static_assert(offsetof(GpuSkinGbufDrawDesc, skinned_vtx_off) == 16u);
 static_assert(offsetof(GpuSkinGbufDrawDesc, draw_flags) == 32u);
 static_assert(offsetof(GpuSkinGbufDrawDesc, vb_strides_packed) == 48u);
+static_assert(offsetof(GpuSkinGbufDrawDesc, blood_amount) == 60u);
+
+/// 176-byte std140 per-frame UBO for `skin_gbuf_mdi.{vert,frag}` (Set 0 binding 4).
+struct alignas(16) GpuSkinGbufFrameUbo {
+    float cur_vp_row0[4]{};
+    float cur_vp_row1[4]{};
+    float cur_vp_row2[4]{};
+    float cur_vp_row3[4]{};
+    float prev_vp_row0[4]{};
+    float prev_vp_row1[4]{};
+    float prev_vp_row2[4]{};
+    float prev_vp_row3[4]{};
+    float cur_eye_spec[4]{0.0f, 0.0f, 0.0f, 1.0f};   ///< xyz = cur_eye, w = global_spec_scale (PS CB9 dw 12)
+    float prev_eye_valid[4]{0.0f, 0.0f, 0.0f, 0.0f}; ///< xyz = prev_eye, w = prev_cam_valid (1.0 / 0.0)
+    float screen_lod_mv[4]{0.0f, 0.0f, 1.0f, 0.0f};  ///< x=+w*0.5, y=-h*0.5, z=exp2(SceneMipBias), w=0
+};
+static_assert(sizeof(GpuSkinGbufFrameUbo) == 176u);
+static_assert(alignof(GpuSkinGbufFrameUbo) == 16u);
+
+/// POD camera + PS CB9 packet submitted on CPU 2 (`bb_gx_emit_skin_gbuf_mdi_draw`) right after
+/// `0x2219540` (`LightEnvTable::CompactAndAssignIndices`) for the exact `snap_seq`.
+struct GpuSkinGbufFrameSubmit {
+    u64 snap_seq{0u};
+    float vp_row0[4]{};
+    float vp_row1[4]{};
+    float vp_row2[4]{};
+    float vp_row3[4]{};
+    float eye_xyz[3]{};
+    float global_spec_scale{1.0f};
+    float screen_size[2]{};
+    u32 flags{0u};
+    u32 pad{0u};
+};
+static_assert(sizeof(GpuSkinGbufFrameSubmit) == 104u);
+
+inline constexpr u32 kMaxGpuSkinGbufDrawsPerFrame = 4'096u;
+inline constexpr u32 kMaxGpuSkinGbufEntitiesPerFrame = 1'024u;
+inline constexpr u32 kMaxGpuSkinEnvCubeSlots = 32u;  ///< Slot 0 = permanent 1x1x6 black fallback
+inline constexpr u32 kMaxGpuSkinPaintTexSlots = 64u; ///< Slot 0 = (0,0,0,1) albedo no-op, Slot 1 = (0,0,0,0) spec no-op
+
+/// Result returned by `CollectGpuSkinningGbufGlobal` to `0x224df10` for safe legacy G-Buffer skip.
+struct GpuSkinGbufCollectResult {
+    bool skip_entire_gbuf_emit{false}; ///< Every visible `mat_mask & 5` submesh covered -> skip `{4,5,*}`
+    u64 clear_vis_lo{0ULL};            ///< Covered submesh bits [0..63] to clear on `{4,5,*}` ONLY
+    u64 clear_vis_hi{0ULL};            ///< Covered submesh bits [64..127] to clear on `{4,5,*}` ONLY
+};
+
+/// Pure gate helper: true iff active Skinned G-Buffer MDI rendering & CPU-1 legacy skipping are armed.
+[[nodiscard]] constexpr bool IsGpuSkinGbufMdiSkipEffective(GpuSkinningMode skin_mode,
+                                                           GpuSkinGbufMode gbuf_mode,
+                                                           bool gbuf_force_legacy) noexcept {
+    return (skin_mode == GpuSkinningMode::Active) && (gbuf_mode == GpuSkinGbufMode::Active) &&
+           !gbuf_force_legacy;
+}
+
+/// Pure sort-key comparator for Skinned G-Buffer MDI draws: orders strictly by
+/// `(bucket, cull_none, stencil_ref, ib_handle_raw, ib_offset, is_u32)` to minimize PSO binds,
+/// `vkCmdSetStencilReference`, and IB rebinds inside a single pass.
+struct GpuSkinGbufSortKey {
+    u8 bucket{0u};
+    u8 cull_none{0u};
+    u8 stencil_ref{0x09u};
+    u8 is_u32{0u};
+    u64 ib_handle_raw{0u};
+    u64 ib_offset{0u};
+};
+
+[[nodiscard]] constexpr bool GpuSkinGbufSortLess(const GpuSkinGbufSortKey& a,
+                                                 const GpuSkinGbufSortKey& b) noexcept {
+    if (a.bucket != b.bucket) return a.bucket < b.bucket;
+    if (a.cull_none != b.cull_none) return a.cull_none < b.cull_none;
+    if (a.stencil_ref != b.stencil_ref) return a.stencil_ref < b.stencil_ref;
+    if (a.ib_handle_raw != b.ib_handle_raw) return a.ib_handle_raw < b.ib_handle_raw;
+    if (a.ib_offset != b.ib_offset) return a.ib_offset < b.ib_offset;
+    return a.is_u32 < b.is_u32;
+}
+
+/// Pure CPU mirror of `ps_e21e283a` / `ps_70bb42af` `PaintTex` blood/mud blend formula
+/// (verifies exact algebraic no-op when `paint_alb=(0,0,0,1)` and `paint_gs=(0,0)`).
+struct GpuSkinPaintBlendOut {
+    float albedo[3]{};
+    float f0[3]{};
+    float gloss{0.0f};
+};
+
+[[nodiscard]] constexpr GpuSkinPaintBlendOut EvaluateSkinPaintBlendCpu(
+    const float base_rgb[3], const float f0_base[3], float shin_x, float gloss_scale,
+    float det_w, const float paint_alb[4], const float paint_gs[2]) noexcept {
+    GpuSkinPaintBlendOut out{};
+    if (det_w != 0.0f) {
+        const float pa = paint_alb[3];
+        for (int i = 0; i < 3; ++i) {
+            out.albedo[i] = det_w * ((pa * base_rgb[i] + paint_alb[i]) - base_rgb[i]) + base_rgb[i];
+            const float gs_sq = paint_gs[1] * paint_gs[1];
+            out.f0[i] = det_w * ((pa * f0_base[i] + gs_sq) - f0_base[i]) + f0_base[i];
+        }
+        out.gloss = (det_w * ((pa * shin_x + paint_gs[0]) - shin_x) + shin_x) * gloss_scale;
+    } else {
+        for (int i = 0; i < 3; ++i) {
+            out.albedo[i] = base_rgb[i];
+            out.f0[i] = f0_base[i];
+        }
+        out.gloss = shin_x * gloss_scale;
+    }
+    return out;
+}
 
 /// 96-byte GPU per-entity G-Buffer shading CB (`game_engine_adhoc_gx.cpp:800-962` `FillInstanceRow`
 /// 1:1 parity: SH L1 + dual EnvMap weights + Blood/Alpha/RT1.z/Dither + live `LightEnvTable` `mat_id`).

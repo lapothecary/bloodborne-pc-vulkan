@@ -53,6 +53,7 @@ struct GbufMdiDrawArgs;
 struct ClusteredLightBindArgs;
 struct GpuSkinningDispatchArgs;
 struct SkinShadowMdiDrawArgs;
+struct SkinGbufMdiDrawArgs;
 }
 
 namespace Vulkan {
@@ -447,8 +448,10 @@ public:
     void DirectClusteredLightBind(const BbCp::DirectVk::ClusteredLightBindArgs& args);
     void DirectGpuSkinningDispatch(const BbCp::DirectVk::GpuSkinningDispatchArgs& args);
     void DirectSkinShadowMdiDraw(const BbCp::DirectVk::SkinShadowMdiDrawArgs& args);
+    void DirectSkinGbufMdiDraw(const BbCp::DirectVk::SkinGbufMdiDrawArgs& args);
     [[nodiscard]] bool HasPendingGbufMdi() const noexcept {
-        return pending_gbuf_mdi_active_ || pending_skin_gbuf_target_audit_;
+        return pending_gbuf_mdi_active_ || pending_skin_gbuf_target_audit_ ||
+               pending_skin_gbuf_mdi_active_;
     }
     bool TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* pipeline);
     [[nodiscard]] bool HasClusteredLightPassEnabled() const noexcept {
@@ -2099,8 +2102,11 @@ private:
     VideoCore::ImageId shadow_mdi_csm_atlas_id_{};
     bool pending_gbuf_mdi_active_{false};
     bool pending_skin_gbuf_target_audit_{false};
+    bool pending_skin_gbuf_mdi_active_{false};
     u32 pending_gbuf_mdi_frame_id_{0u};
     u32 pending_gbuf_mdi_flags_{0u};
+    u64 pending_skin_gbuf_mdi_seq_{0u};
+    u32 pending_skin_gbuf_mdi_flags_{0u};
     u64 gbuf_mdi_armed_window_{0u};
     u64 gbuf_mdi_exec_window_{0u};
     u64 gbuf_mdi_warn_last_ns_{0u};

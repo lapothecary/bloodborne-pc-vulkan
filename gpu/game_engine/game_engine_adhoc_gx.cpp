@@ -33,12 +33,12 @@ void RecordLegacyGbufOvrProbe(u64 ovr_diff0_va, u64 ovr_norm0_va, u64 slot_diff0
 bool GpuSkinningEnabledGlobal() noexcept;
 GpuSkinningMode GetGpuSkinningMode() noexcept;
 bool GpuSkinGbufAuditEnabledGlobal() noexcept;
-void CollectGpuSkinningGbufAuditGlobal(const void* entity_id, const u8* model_res,
-                                       const u8* skin_cache, const u8* emit_params,
-                                       const u8* draw_param_src, u64 cloth_hook_vtbl,
-                                       u32 pass_mode, u32 layer, u64 disp_lo, u64 disp_hi,
-                                       u64 vis_lo, u64 vis_hi, u32 requested_lod,
-                                       u64 ge_image_base) noexcept;
+struct GpuSkinGbufCollectResult;
+GpuSkinGbufCollectResult CollectGpuSkinningGbufGlobal(
+    const void* entity_id, const u8* model_res, const u8* skin_cache, const u8* emit_params,
+    const u8* draw_param_src, void* p30_light_env, void* p48_extra_cb, u64 cloth_hook_vtbl,
+    u32 pass_mode, u32 layer, u64 disp_lo, u64 disp_hi, u64 vis_lo, u64 vis_hi, u32 requested_lod,
+    u64 ge_image_base, bool allow_mixed_skip) noexcept;
 void EnterScenePassExecuteGlobal() noexcept;
 u64 LeaveScenePassExecuteAndSealIfPendingGlobal() noexcept;
 GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
@@ -6874,8 +6874,9 @@ void PS4_SYSV_ABI GameEngine_ModelDraw_FilterAndDispatch(u8* obj, u8* pass_ctx, 
         }
     }
 
-    // Step 3.2B-1 (Phase A): Read-only Skinned G-Buffer Dry-Run Audit strictly on Main Scene
-    // (`pass_id == 0x3e && view_idx == 0`). Zero legacy skipping; ~1 ns when `BB_GPU_SKIN_GBUF=0`.
+    // Step 3.2B-2 (Phase B): Skinned G-Buffer MDI collector & safe per-submesh legacy skip
+    // strictly on Main Scene (`pass_id == 0x3e && view_idx == 0`). Zero skipping in Audit/ForceLegacy.
+    Vulkan::GpuSkinGbufCollectResult skin_gbuf_res{};
     if (Vulkan::GpuSkinGbufAuditEnabledGlobal() && pass_id == 0x3eu && model_res != nullptr)
         [[unlikely]] {
         const std::uint32_t view_idx = *reinterpret_cast<const std::uint32_t*>(pass_ctx + 0x110);
@@ -6890,10 +6891,15 @@ void PS4_SYSV_ABI GameEngine_ModelDraw_FilterAndDispatch(u8* obj, u8* pass_ctx, 
                 emit_params ? *reinterpret_cast<const std::uint32_t*>(emit_params + 0x00) : 0u;
             const std::uint64_t cloth_hook_vtbl =
                 static_cast<std::uint64_t>(ResolveVma(0x52f54b0ULL));
-            Vulkan::CollectGpuSkinningGbufAuditGlobal(
-                obj, model_res, skin_cache, emit_params, draw_param_src, cloth_hook_vtbl,
-                pass_mode, layer, disp_lo, disp_hi, vis_lo, vis_hi, requested_lod,
-                static_cast<std::uint64_t>(g_ge_image_base));
+            const u8* const render_sys_ptr = *GuestPtr<const u8*>(0x5540dd8ULL);
+            const bool allow_gbuf_mixed_skip =
+                (emit_params != nullptr && render_sys_ptr != nullptr &&
+                 render_sys_ptr[0x78c2] == 0u);
+            skin_gbuf_res = Vulkan::CollectGpuSkinningGbufGlobal(
+                obj, model_res, skin_cache, emit_params, draw_param_src, bundle.p30_light_env,
+                bundle.p48_extra_cb, cloth_hook_vtbl, pass_mode, layer, disp_lo, disp_hi, vis_lo,
+                vis_hi, requested_lod, static_cast<std::uint64_t>(g_ge_image_base),
+                allow_gbuf_mixed_skip);
         }
     }
 
@@ -6903,16 +6909,16 @@ void PS4_SYSV_ABI GameEngine_ModelDraw_FilterAndDispatch(u8* obj, u8* pass_ctx, 
            g_cmd294_seed.load(std::memory_order_relaxed)) &
           7u) == 0u);
 
-    auto emit_buckets = [opt, xray_b, obj, pass_ctx, sphere, &bundle](const ModelEmitBucket* b,
-                                                                      std::uint32_t n,
-                                                                      float bias) noexcept {
+    auto emit_buckets_with = [opt, xray_b, obj, pass_ctx, sphere](const ModelEmitBucket* b,
+                                                                  std::uint32_t n, float bias,
+                                                                  ModelEmitBundle& bnd) noexcept {
         const std::uint64_t te0 = xray_b ? __rdtsc() : 0ULL;
         if (opt) {
-            GameEngine_ModelDraw_EmitBuckets(obj, pass_ctx, b, n, sphere, &bundle, bias);
+            GameEngine_ModelDraw_EmitBuckets(obj, pass_ctx, b, n, sphere, &bnd, bias);
         } else {
             using EmitFn = void(PS4_SYSV_ABI*)(void*, void*, const void*, std::uint32_t,
                                                const void*, void*, float);
-            ResolveFn<EmitFn>(0x0224f120ULL)(obj, pass_ctx, b, n, sphere, &bundle, bias);
+            ResolveFn<EmitFn>(0x0224f120ULL)(obj, pass_ctx, b, n, sphere, &bnd, bias);
         }
         if (xray_b) [[unlikely]] {
             const std::uint64_t te1 = __rdtsc();
@@ -6920,6 +6926,10 @@ void PS4_SYSV_ABI GameEngine_ModelDraw_FilterAndDispatch(u8* obj, u8* pass_ctx, 
                 RecordCmd294SampleRaw((0x05ULL << 56u) | 0x0224f120ULL, (te1 - te0) << 3u, 8ULL);
             }
         }
+    };
+    auto emit_buckets = [&emit_buckets_with, &bundle](const ModelEmitBucket* b, std::uint32_t n,
+                                                      float bias) noexcept {
+        emit_buckets_with(b, n, bias, bundle);
     };
 
     if ((pass_id - 0x35u) < 8u || pass_id == 0x3eu) {
@@ -6971,12 +6981,36 @@ void PS4_SYSV_ABI GameEngine_ModelDraw_FilterAndDispatch(u8* obj, u8* pass_ctx, 
                     buckets[n++] = {0x0au, 6u, 0xffu};
                 }
             } else if (layer == 2u) {
-                if (*GuestPtr<std::uint32_t>(0x513acc8ULL) == 2u && model_res != nullptr &&
-                    (model_res[0x248] & 4u) != 0u) {
-                    buckets[n++] = {4u, 5u, 1u};
-                    buckets[n++] = {4u, 5u, 4u};
-                } else {
-                    buckets[n++] = {4u, 5u, 5u};
+                // Step 3.2B-2: Selective G-Buffer-only legacy skip (`{4,5,1}/{4,5,4}/{4,5,5}`);
+                // forward/aux/emissive/alpha/Pass-0x2e-velocity buckets NEVER get masked or skipped!
+                if (!skin_gbuf_res.skip_entire_gbuf_emit) {
+                    const bool partial_gbuf_skip =
+                        (skin_gbuf_res.clear_vis_lo | skin_gbuf_res.clear_vis_hi) != 0ULL;
+                    if (partial_gbuf_skip) {
+                        ModelEmitBucket gbuf_b[2];
+                        std::uint32_t gbuf_n = 0u;
+                        if (*GuestPtr<std::uint32_t>(0x513acc8ULL) == 2u && model_res != nullptr &&
+                            (model_res[0x248] & 4u) != 0u) {
+                            gbuf_b[gbuf_n++] = {4u, 5u, 1u};
+                            gbuf_b[gbuf_n++] = {4u, 5u, 4u};
+                        } else {
+                            gbuf_b[gbuf_n++] = {4u, 5u, 5u};
+                        }
+                        ModelEmitBundle gbuf_bundle = bundle;
+                        gbuf_bundle.p38_vis_lo &= ~skin_gbuf_res.clear_vis_lo;
+                        gbuf_bundle.p40_vis_hi &= ~skin_gbuf_res.clear_vis_hi;
+                        alignas(16) u8 local_ep_gbuf[0xb0];
+                        std::memcpy(local_ep_gbuf, emit_params, sizeof(local_ep_gbuf));
+                        local_ep_gbuf[0x07] = 0u; // Force SingleModelDraw_Op3 (honors vis_lo/hi)
+                        gbuf_bundle.p10_emit_params = local_ep_gbuf;
+                        emit_buckets_with(gbuf_b, gbuf_n, final_bias, gbuf_bundle);
+                    } else if (*GuestPtr<std::uint32_t>(0x513acc8ULL) == 2u &&
+                               model_res != nullptr && (model_res[0x248] & 4u) != 0u) {
+                        buckets[n++] = {4u, 5u, 1u};
+                        buckets[n++] = {4u, 5u, 4u};
+                    } else {
+                        buckets[n++] = {4u, 5u, 5u};
+                    }
                 }
                 buckets[n++] = {5u, 5u, 8u};
                 if (pass_ctx[0x52e] != 0u && model_res != nullptr && model_res[0x253] != 0u &&

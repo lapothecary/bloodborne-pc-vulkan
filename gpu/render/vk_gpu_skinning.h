@@ -31,11 +31,13 @@
 #include "common/types.h"
 #include "render/bindless_registry_types.h"
 #include "render/gpu_skinning_types.h"
+#include "textures/image.h"
 #include "vulkan/vk_common.h"
 
 namespace VideoCore {
 class BufferCache;
 class Image;
+class TextureCache;
 namespace DirectBuffers {
 class Manager;
 } // namespace DirectBuffers
@@ -44,6 +46,7 @@ class Manager;
 namespace Vulkan {
 
 class BindlessRegistry;
+struct GbufMdiRenderTargets;
 class Instance;
 class Runtime;
 class Scheduler;
@@ -93,6 +96,45 @@ struct GpuSkinGbufCpuCandidate {
     char spx_name[48]{};
 };
 
+/// Step 3.2B-2: CPU-1 captured per-entity shading data for active Skinned G-Buffer MDI.
+struct GpuSkinGbufCpuEntity {
+    float sh_r[4]{};
+    float sh_g[4]{};
+    float sh_b[4]{};
+    float env_w[4]{0.0f, 1.0f, 1.0f, 1.0f};
+    float inst_alpha{1.0f};
+    float rt1_z{1.0f};
+    u64 light_env_handle{0ULL}; ///< `bundle.p30_light_env` (`{lo, hi}` for post-`0x2219540` resolve)
+    u32 fallback_mat_id_u8{0u}; ///< Static `EnvProbeMap` fallback `probe+0x08`
+    u32 env0_tsharp[8]{};
+    u32 env1_tsharp[8]{};
+    u32 paint_alb_tsharp[8]{};
+    u32 paint_spec_tsharp[8]{};
+    u8 has_env0{0u};
+    u8 has_env1{0u};
+    u8 has_paint_alb{0u};
+    u8 has_paint_spec{0u};
+};
+
+/// Step 3.2B-2: CPU-1 captured per-FaceSet Skinned G-Buffer MDI draw referencing `snap.gbuf_entities`
+/// and `snap.tasks`.
+struct GpuSkinGbufCpuDraw {
+    u32 entity_idx{0u};
+    u32 task_idx{0u};
+    u64 mat_key_hash{0u};
+    u64 ib_va{0u};
+    u32 ib_bytes{0u};
+    u32 first_index{0u};
+    u32 index_count{0u};
+    u32 vfmt_meta{0u};
+    u32 strides_packed{0u};
+    float blood_amount{0.0f};
+    u8 bucket{0u};        ///< `GpuSkinGbufBucket`
+    u8 stencil_ref{0x09u};
+    u8 cull_none{0u};
+    u8 is_u32{0u};
+};
+
 /// Complete CPU-1 per-frame skinned submesh snapshot passed via `GpuSkinningSeqRing<16>`.
 struct GpuSkinningCpuSnapshot {
     u64 seq{0u};
@@ -113,6 +155,9 @@ struct GpuSkinningCpuSnapshot {
     u32 shadow_draws_recorded{0u};
     u32 shadow_models_skipped_full{0u};
     u32 shadow_submeshes_skipped_total{0u};
+    u32 gbuf_draws_recorded{0u};
+    u32 gbuf_skip_cpu1_submeshes{0u};
+    u32 gbuf_skip_cpu1_full_models{0u};
     GpuSkinShadowRejStats shadow_rej{};
     GpuSkinGbufAuditStats gbuf_audit{};
 
@@ -122,6 +167,8 @@ struct GpuSkinningCpuSnapshot {
     std::vector<u32> shadow_view_draw_counts;
     std::vector<GpuSkinShadowCpuDraw> shadow_draws;
     std::vector<GpuSkinGbufCpuCandidate> gbuf_candidates;
+    std::vector<GpuSkinGbufCpuEntity> gbuf_entities;
+    std::vector<GpuSkinGbufCpuDraw> gbuf_draws;
 };
 
 /// Fast atomic queries for CPU-1 guest hooks (~1 ns when Off).
@@ -129,19 +176,29 @@ struct GpuSkinningCpuSnapshot {
 [[nodiscard]] GpuSkinningMode GetGpuSkinningMode() noexcept;
 /// True iff `BB_GPU_SKINNING == 1` (Active) AND live God Menu `Force Legacy (A/B)` is unchecked.
 [[nodiscard]] bool IsGpuSkinningShadowMdiActiveGlobal() noexcept;
-/// Step 3.2B-1: true iff `BB_GPU_SKINNING >= 1` AND `BB_GPU_SKIN_GBUF >= 1` (Phase A Dry-Run Audit).
+/// True iff `BB_GPU_SKINNING >= 1` AND `BB_GPU_SKIN_GBUF >= 1` (Audit or Active).
 [[nodiscard]] bool GpuSkinGbufAuditEnabledGlobal() noexcept;
 [[nodiscard]] GpuSkinGbufMode GetGpuSkinGbufMode() noexcept;
+/// True iff `BB_GPU_SKINNING == 1`, `BB_GPU_SKIN_GBUF == 1`, Bindless is available, AND live God
+/// Menu `Skinned G-Buffer: Force Legacy (A/B)` is unchecked.
+[[nodiscard]] bool IsGpuSkinGbufMdiActiveGlobal() noexcept;
+/// Returns the current CPU-1 staging `snap_seq` so `0x2295500` emits `DirectVk::Op::SkinGbufMdiDraw`
+/// paired 1:1 with `DirectVk::Op::GpuSkinningDispatch(snap_seq)`.
+[[nodiscard]] u64 GetCurrentGpuSkinningSnapSeqGlobal() noexcept;
+/// Invoked on CPU 2 (`bb_gx_emit_skin_gbuf_mdi_draw`) right after `0x2219540`
+/// (`LightEnvTable::CompactAndAssignIndices`) to capture camera + PS CB9 + live `mat_id_u8`s.
+[[nodiscard]] bool SubmitGpuSkinGbufFrameGlobal(const GpuSkinGbufFrameSubmit& frame,
+                                                const u8* light_mgr) noexcept;
 
-/// Step 3.2B-1 Phase A: Read-only CPU-1 Skinned G-Buffer Dry-Run Audit invoked from
+/// Step 3.2B-2: CPU-1 Skinned G-Buffer MDI collector & Audit observer invoked from
 /// `GameEngine_ModelDraw_FilterAndDispatch` (`0x224df10`) strictly on Main Scene (`pass_id == 0x3e`,
-/// `view_idx == 0`). NEVER skips legacy G-Buffer draws.
-void CollectGpuSkinningGbufAuditGlobal(const void* entity_id, const u8* model_res,
-                                       const u8* skin_cache, const u8* emit_params,
-                                       const u8* draw_param_src, u64 cloth_hook_vtbl,
-                                       u32 pass_mode, u32 layer, u64 disp_lo, u64 disp_hi,
-                                       u64 vis_lo, u64 vis_hi, u32 requested_lod,
-                                       u64 ge_image_base) noexcept;
+/// `view_idx == 0`). Returns legacy skip masks ONLY in Active mode (`BB_GPU_SKIN_GBUF=1` and not
+/// Force Legacy) for covered `{4,5,1}/{4,5,4}/{4,5,5}` submeshes whose Bindless materials are ready.
+[[nodiscard]] GpuSkinGbufCollectResult CollectGpuSkinningGbufGlobal(
+    const void* entity_id, const u8* model_res, const u8* skin_cache, const u8* emit_params,
+    const u8* draw_param_src, void* p30_light_env, void* p48_extra_cb, u64 cloth_hook_vtbl,
+    u32 pass_mode, u32 layer, u64 disp_lo, u64 disp_hi, u64 vis_lo, u64 vis_hi, u32 requested_lod,
+    u64 ge_image_base, bool allow_mixed_skip) noexcept;
 
 /// Arms a shadow view (`passId` in `1..0x34` or `0x3d`) on CPU 1 so `CollectGpuSkinningModelGlobal`
 /// records opaque skinned shadow draws for this exact pass. Returns false if disabled/full.
@@ -200,6 +257,7 @@ void EnterScenePassExecuteGlobal() noexcept;
 /// Thread-safe monotonic telemetry snapshot exported for God Menu & `[AB-SNAPSHOT]`.
 struct GpuSkinningGlobalTelemetry {
     GpuSkinningMode mode{GpuSkinningMode::Off};
+    GpuSkinGbufMode gbuf_mode{GpuSkinGbufMode::Off};
     u64 frames_dispatched{0u};
     u64 empty_frames{0u};
     u64 total_submeshes{0u};
@@ -231,6 +289,18 @@ struct GpuSkinningGlobalTelemetry {
     u64 sh_drop_unexec_views{0u};
     u64 sh_drop_unexec_draws{0u};
     u64 sh_drop_seq{0u};
+    u64 gbuf_mdi_draws{0u};
+    u64 gbuf_mdi_indices{0u};
+    u64 gbuf_mdi_rt7_frames{0u};
+    u64 gbuf_draws_recorded{0u};
+    u64 gbuf_skip_cpu1_submeshes{0u};
+    u64 gbuf_skip_cpu1_full_models{0u};
+    u64 gbuf_target_misses{0u};
+    u64 gb_drop_ib{0u};
+    u64 gb_drop_vtx{0u};
+    u64 gb_drop_pipe{0u};
+    u64 gb_drop_unexec{0u};
+    u64 gb_drop_seq{0u};
     u32 used_verts{0u};
     u32 max_verts{0u};
     u32 active_slots{0u};
@@ -273,7 +343,17 @@ public:
                           VideoCore::Image* local_depth_img, u32 local_depth_layer,
                           bool is_pcss_mode);
 
+    /// Step 3.2B-2: Draws all covered Skinned G-Buffer (`OpaqueIbl` + `CutoutIbl`) submeshes for
+    /// `snap_seq` straight out of `curr_skinned_vb` (+ `prev_skinned_vb` for deterministic RT7
+    /// Character Motion Vectors when `render_targets.motion_mrt == true`).
+    bool ExecuteGbufMdi(u64 snap_seq, const GbufMdiRenderTargets& render_targets,
+                        bool already_cleared, VideoCore::TextureCache& texture_cache);
+
+    /// Clears queued Skinned G-Buffer draws cleanly on live Force-Legacy toggle (no false drops).
+    void ClearActiveGbufState() noexcept;
+
     void NoteShadowTargetMiss() noexcept { ++stats_.shadow_target_misses; }
+    void NoteGbufTargetMiss() noexcept { ++stats_.gbuf_target_misses; }
 
     /// Read-only accessors for Phase B consumers (G-Buffer / Shadows / MV / RT BLAS).
     [[nodiscard]] vk::Buffer CurrSkinnedVb() const noexcept {
@@ -354,6 +434,52 @@ private:
         bool executed{false};
     };
 
+    struct GbufRingSlot {
+        std::unique_ptr<VideoCore::Buffer> draws_buf;    ///< Stream: `GpuSkinGbufDrawDesc[4096]`
+        std::unique_ptr<VideoCore::Buffer> entities_buf; ///< Stream: `GpuSkinGbufEntityCb[1024]`
+        std::unique_ptr<VideoCore::Buffer> ubo_buf;      ///< Stream: `GpuSkinGbufFrameUbo` (176 B)
+        vk::DescriptorSet set0{VK_NULL_HANDLE};
+        u64 last_used_tick{0u};
+    };
+
+    struct GbufPipeKey {
+        std::array<vk::Format, 6> color_fmts{};
+        vk::Format depth_fmt{vk::Format::eUndefined};
+        bool motion_mrt{false};
+        bool operator==(const GbufPipeKey& o) const noexcept = default;
+    };
+
+    struct GbufPipeKeyHash {
+        std::size_t operator()(const GbufPipeKey& k) const noexcept {
+            u64 h = static_cast<u64>(static_cast<u32>(k.depth_fmt)) * 0x9e3779b97f4a7c15ULL;
+            for (vk::Format f : k.color_fmts) {
+                h ^= static_cast<u64>(static_cast<u32>(f)) * 0xbf58476d1ce4e5b9ULL;
+                h = (h << 11u) | (h >> 53u);
+            }
+            if (k.motion_mrt) {
+                h ^= 0x94d049bb133111ebULL;
+            }
+            return static_cast<std::size_t>(h ^ (h >> 27u));
+        }
+    };
+
+    struct GbufPipeSet {
+        vk::UniquePipeline opaque_back;
+        vk::UniquePipeline opaque_none;
+        vk::UniquePipeline cutout_back;
+        vk::UniquePipeline cutout_none;
+    };
+
+    struct ResolvedGbufDraw {
+        vk::Buffer ib_handle{VK_NULL_HANDLE};
+        u64 ib_offset{0u};
+        u8 is_u32{0u};
+        u8 bucket{0u};
+        u8 cull_none{0u};
+        u8 stencil_ref{0x09u};
+        GpuSkinGbufDrawDesc gpu_desc{};
+    };
+
     struct Telemetry {
         u64 frames_dispatched{0u};
         u64 empty_frames{0u};
@@ -389,6 +515,18 @@ private:
         u64 sh_drop_unexec_views{0u};
         u64 sh_drop_unexec_draws{0u};
         u64 sh_drop_seq{0u};
+        u64 gbuf_mdi_draws{0u};
+        u64 gbuf_mdi_indices{0u};
+        u64 gbuf_mdi_rt7_frames{0u};
+        u64 gbuf_draws_recorded{0u};
+        u64 gbuf_skip_cpu1_submeshes{0u};
+        u64 gbuf_skip_cpu1_full_models{0u};
+        u64 gbuf_target_misses{0u};
+        u64 gb_drop_ib{0u};
+        u64 gb_drop_vtx{0u};
+        u64 gb_drop_pipe{0u};
+        u64 gb_drop_unexec{0u};
+        u64 gb_drop_seq{0u};
         GpuSkinShadowRejStats sh_rej{};
         GpuSkinGbufAuditStats gbuf_audit{};
         u64 gbuf_mat_checked{0u};
@@ -416,6 +554,9 @@ private:
     bool EnsureShadowBasePipelines();
     vk::Pipeline GetOrCreateShadowPipeline(vk::Format color_fmt, vk::Format depth_fmt,
                                            bool has_stencil, ShadowMode mode, bool cull_none);
+    bool EnsureGbufResources();
+    const GbufPipeSet* GetOrCreateGbufPipelines(const std::array<vk::Format, 6>& color_fmts,
+                                                vk::Format depth_fmt, bool motion_mrt);
     void DrainCompletedReadbacks(bool force_wait);
     void MaybeLogPeriodicStats(u64 now_ns);
     void LogGbufAuditStats(const char* tag) const;
@@ -441,11 +582,15 @@ private:
     bool gbuf_mat_logged_blood_{false};
     bool gbuf_mat_logged_tex_ovr_{false};
     bool gbuf_mat_logged_st0c_{false};
+    u64 first_gbuf_seen_frame_{0u};
     GpuSkinGbufTargetAudit gbuf_target_audit_{};
 
     bool gpu_ready_{false};
     bool gpu_init_failed_{false};
     bool shadow_base_ready_{false};
+    bool gbuf_res_ready_{false};
+    bool gbuf_res_failed_{false};
+    bool gbuf_fallbacks_initialized_{false};
     bool audit_banner_logged_{false};
     bool audit_verify_1s_done_{false};
     bool audit_verify_2s_done_{false};
@@ -461,9 +606,44 @@ private:
     vk::UniqueShaderModule shadow_fs_vsm_mod_;
     std::unordered_map<ShadowPipeKey, vk::UniquePipeline, ShadowPipeKeyHash> shadow_pipelines_;
 
+    // Step 3.2B-2: Skinned G-Buffer MDI graphics layout (Set 0 ring, Set 1 empty, Set 2 Bindless).
+    vk::UniqueDescriptorSetLayout gbuf_set0_dsl_;
+    vk::UniqueDescriptorSetLayout gbuf_set1_empty_dsl_;
+    vk::UniqueDescriptorPool gbuf_desc_pool_;
+    vk::DescriptorSet gbuf_set1_empty_set_{VK_NULL_HANDLE};
+    vk::UniquePipelineLayout gbuf_pipe_layout_;
+    vk::UniqueSampler gbuf_env_paint_sampler_;
+    vk::UniqueShaderModule gbuf_vs_mod_;
+    vk::UniqueShaderModule gbuf_vs_mv_mod_;
+    vk::UniqueShaderModule gbuf_fs_op_mod_;
+    vk::UniqueShaderModule gbuf_fs_op_mv_mod_;
+    vk::UniqueShaderModule gbuf_fs_cut_mod_;
+    vk::UniqueShaderModule gbuf_fs_cut_mv_mod_;
+    std::unordered_map<GbufPipeKey, GbufPipeSet, GbufPipeKeyHash> gbuf_pipelines_;
+    VideoCore::HostImage gbuf_env_fallback_img_{};
+    vk::UniqueImageView gbuf_env_fallback_view_;
+    VideoCore::HostImage gbuf_paint_alb_fallback_img_{};
+    vk::UniqueImageView gbuf_paint_alb_fallback_view_;
+    VideoCore::HostImage gbuf_paint_spec_fallback_img_{};
+    vk::UniqueImageView gbuf_paint_spec_fallback_view_;
+    std::array<GbufRingSlot, kGpuSkinningFramesInFlight> gbuf_ring_{};
+    u32 gbuf_ring_cursor_{0u};
+
     u64 active_snap_seq_{0u};
     std::vector<ResolvedShadowView> active_shadow_views_;
     u32 unexec_drop_logged_{0u};
+
+    u64 active_gbuf_snap_seq_{0u};
+    bool active_gbuf_executed_{false};
+    std::vector<GpuSkinGbufCpuEntity> active_gbuf_entities_;
+    std::vector<ResolvedGbufDraw> active_gbuf_draws_;
+    float prev_gbuf_vp_row0_[4]{};
+    float prev_gbuf_vp_row1_[4]{};
+    float prev_gbuf_vp_row2_[4]{};
+    float prev_gbuf_vp_row3_[4]{};
+    float prev_gbuf_eye_[3]{};
+    u64 prev_gbuf_skin_frame_idx_{0u};
+    bool prev_gbuf_cam_valid_{false};
 
     // Persistent DeviceLocal ping-pong skinned vertex pool (`curr` = `curr_bank_`, `prev` = `curr_bank_^1`).
     std::array<std::unique_ptr<VideoCore::Buffer>, 2> vb_pool_{};

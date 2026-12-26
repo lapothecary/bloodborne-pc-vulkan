@@ -231,6 +231,7 @@ const char* DirectVkOpShortName(u32 op) {
     case DirectVk::Op::ClusteredLightBind: return "ClustLightBind";
     case DirectVk::Op::GpuSkinningDispatch: return "GpuSkinDisp";
     case DirectVk::Op::SkinShadowMdiDraw: return "SkinShdMdi";
+    case DirectVk::Op::SkinGbufMdiDraw: return "SkinGbufMdi";
     default: return "Op?";
     }
 }

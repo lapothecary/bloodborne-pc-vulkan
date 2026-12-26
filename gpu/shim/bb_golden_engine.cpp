@@ -771,6 +771,38 @@ std::uint32_t GX_SYSV_ABI bb_direct_vk_gpu_skin_shadow_end_view(std::uint32_t pa
     return Vulkan::EndGpuSkinShadowViewGlobal(pass_id, view_idx);
 }
 
+static_assert(sizeof(gx_csm::GxSkinGbufFrameSubmit) == sizeof(Vulkan::GpuSkinGbufFrameSubmit),
+              "GxSkinGbufFrameSubmit size mismatch");
+static_assert(offsetof(gx_csm::GxSkinGbufFrameSubmit, vp_row0) ==
+                  offsetof(Vulkan::GpuSkinGbufFrameSubmit, vp_row0),
+              "GxSkinGbufFrameSubmit vp_row0 offset mismatch");
+static_assert(offsetof(gx_csm::GxSkinGbufFrameSubmit, eye_xyz) ==
+                  offsetof(Vulkan::GpuSkinGbufFrameSubmit, eye_xyz),
+              "GxSkinGbufFrameSubmit eye_xyz offset mismatch");
+static_assert(offsetof(gx_csm::GxSkinGbufFrameSubmit, global_spec_scale) ==
+                  offsetof(Vulkan::GpuSkinGbufFrameSubmit, global_spec_scale),
+              "GxSkinGbufFrameSubmit global_spec_scale offset mismatch");
+
+std::int32_t GX_SYSV_ABI bb_direct_vk_gpu_skin_gbuf_active() noexcept {
+    return Vulkan::GpuSkinGbufAuditEnabledGlobal() ? 1 : 0;
+}
+
+std::uint64_t GX_SYSV_ABI bb_direct_vk_gpu_skin_current_snap_seq() noexcept {
+    return Vulkan::GetCurrentGpuSkinningSnapSeqGlobal();
+}
+
+std::int32_t GX_SYSV_ABI bb_direct_vk_skin_gbuf_submit_frame(const void* frame_pod,
+                                                             const void* light_mgr) noexcept {
+    if (!frame_pod) {
+        return 0;
+    }
+    return Vulkan::SubmitGpuSkinGbufFrameGlobal(
+               *static_cast<const Vulkan::GpuSkinGbufFrameSubmit*>(frame_pod),
+               static_cast<const u8*>(light_mgr))
+               ? 1
+               : 0;
+}
+
 void GX_SYSV_ABI bb_direct_vk_log_local_shadow_static_stats(const std::uint64_t* stats19) noexcept {
     if (!stats19 || stats19[0] == 0) {
         return;

@@ -178,6 +178,10 @@ GX_HOST_IMPORT int32_t bb_direct_vk_gpu_skin_shadow_begin_view(const void* desc_
                                                                uint32_t* out_view_idx) noexcept;
 GX_HOST_IMPORT uint32_t bb_direct_vk_gpu_skin_shadow_end_view(uint32_t pass_id,
                                                               uint32_t view_idx) noexcept;
+GX_HOST_IMPORT int32_t bb_direct_vk_gpu_skin_gbuf_active() noexcept;
+GX_HOST_IMPORT uint64_t bb_direct_vk_gpu_skin_current_snap_seq() noexcept;
+GX_HOST_IMPORT int32_t bb_direct_vk_skin_gbuf_submit_frame(const void* frame_pod,
+                                                           const void* light_mgr) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_submit_frame(const void* frame_pod) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_shadow_mdi_skip_enabled() noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_skip_enabled() noexcept;
@@ -455,6 +459,21 @@ inline uint32_t GpuSkinShadowEndView(uint32_t pass_id, uint32_t view_idx) noexce
     return bb_direct_vk_gpu_skin_shadow_end_view
                ? bb_direct_vk_gpu_skin_shadow_end_view(pass_id, view_idx)
                : 0u;
+}
+
+inline bool GpuSkinGbufActive() noexcept {
+    return bb_direct_vk_gpu_skin_gbuf_active && (bb_direct_vk_gpu_skin_gbuf_active() != 0);
+}
+
+inline uint64_t GpuSkinCurrentSnapSeq() noexcept {
+    return bb_direct_vk_gpu_skin_current_snap_seq ? bb_direct_vk_gpu_skin_current_snap_seq() : 0ULL;
+}
+
+inline bool SkinGbufSubmitFrame(const void* frame_pod, const void* light_mgr) noexcept {
+    if (!bb_direct_vk_skin_gbuf_submit_frame || !frame_pod) {
+        return false;
+    }
+    return bb_direct_vk_skin_gbuf_submit_frame(frame_pod, light_mgr) != 0;
 }
 
 inline bool GbufMdiSubmitFrame(const void* frame_pod) noexcept {
@@ -1058,6 +1077,8 @@ enum class Op : uint32_t {
     GpuSkinningDispatch      = 43u,
     // Stage 3 Phase B (v1.3.8): Draw covered opaque skinned shadow submeshes from `curr_skinned_vb`
     SkinShadowMdiDraw        = 44u,
+    // Stage 3 Phase B (v1.3.8): Draw covered skinned G-Buffer submeshes + RT7 Character MV
+    SkinGbufMdiDraw          = 45u,
 };
 
 // Stage 3C-1 / 4C: Flag bit in `Op::SetStageUserData` `pkt[2]` (`op_word`) proving that this
@@ -1653,6 +1674,18 @@ inline bool EmitSkinShadowMdiDraw(void* dcb_raw, uint64_t snap_seq, uint32_t vie
                                   uint32_t flags) noexcept {
     const SkinShadowMdiDrawArgs args{snap_seq, view_idx, flags};
     return EmitFixedPacket<Op::SkinShadowMdiDraw>(dcb_raw, args);
+}
+
+struct SkinGbufMdiDrawArgs {
+    uint64_t snap_seq;
+    uint32_t flags;
+    uint32_t pad;
+};
+static_assert(sizeof(SkinGbufMdiDrawArgs) == 16, "SkinGbufMdiDrawArgs is 4 dwords");
+
+inline bool EmitSkinGbufMdiDraw(void* dcb_raw, uint64_t snap_seq, uint32_t flags) noexcept {
+    const SkinGbufMdiDrawArgs args{snap_seq, flags, 0u};
+    return EmitFixedPacket<Op::SkinGbufMdiDraw>(dcb_raw, args);
 }
 
 // ============================================================================

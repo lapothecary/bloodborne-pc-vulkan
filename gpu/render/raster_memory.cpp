@@ -2923,9 +2923,13 @@ void Rasterizer::DirectGbufMdiDraw(const BbCp::DirectVk::GbufMdiDrawArgs& args) 
 bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* pipeline) {
     const bool run_gbuf_mdi =
         pending_gbuf_mdi_active_ && gbuf_mdi_pass && gbuf_mdi_pass->IsEnabled();
+    const bool run_skin_gbuf_mdi =
+        pending_skin_gbuf_mdi_active_ && gpu_skinning_pass &&
+        gpu_skinning_pass->Mode() == GpuSkinningMode::Active &&
+        gpu_skinning_pass->GbufMode() == GpuSkinGbufMode::Active;
     const bool run_skin_gbuf_audit = pending_skin_gbuf_target_audit_ && gpu_skinning_pass &&
                                      gpu_skinning_pass->IsGbufAuditEnabled();
-    if (!pipeline || (!run_gbuf_mdi && !run_skin_gbuf_audit)) {
+    if (!pipeline || (!run_gbuf_mdi && !run_skin_gbuf_mdi && !run_skin_gbuf_audit)) {
         return false;
     }
     // Fire strictly on the first Main Scene 6-MRT G-Buffer draw (bits 0..5 >= 5 active MRTs in
@@ -3022,13 +3026,21 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
         sk_tgt.valid = audit.valid;
         gpu_skinning_pass->ObserveLiveGbufTargets(sk_tgt);
     }
-    if (!run_gbuf_mdi) {
+    if (!run_gbuf_mdi && !run_skin_gbuf_mdi) {
         return false;
     }
 
-    pending_gbuf_mdi_active_ = false;
-    ++gbuf_mdi_exec_window_;
-    const u32 frame_id = pending_gbuf_mdi_frame_id_;
+    u32 frame_id = 0u;
+    if (run_gbuf_mdi) {
+        pending_gbuf_mdi_active_ = false;
+        ++gbuf_mdi_exec_window_;
+        frame_id = pending_gbuf_mdi_frame_id_;
+    }
+    u64 skin_snap_seq = 0u;
+    if (run_skin_gbuf_mdi) {
+        pending_skin_gbuf_mdi_active_ = false;
+        skin_snap_seq = pending_skin_gbuf_mdi_seq_;
+    }
 
     if (!pending_tex_copies.empty()) {
         FlushPendingTextureRegionCopies();
@@ -3039,10 +3051,21 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
 
     const bool force_legacy =
         BbSettings::Get().dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed);
-    const bool want_active_render =
-        (gbuf_mdi_pass->Mode() == GbufMdiMode::Active) && !force_legacy && audit.valid &&
-        (static_mesh_registry && static_mesh_registry->LiveInstanceCount() > 0u) &&
+    const bool want_active_static =
+        run_gbuf_mdi && (gbuf_mdi_pass->Mode() == GbufMdiMode::Active) && !force_legacy &&
+        audit.valid && (static_mesh_registry && static_mesh_registry->LiveInstanceCount() > 0u) &&
         (bindless_registry && bindless_registry->IsAvailable());
+
+    const bool skin_force_legacy =
+        BbSettings::Get().dbg_skin_gbuf_force_legacy.load(std::memory_order_relaxed);
+    if (run_skin_gbuf_mdi && skin_force_legacy) {
+        gpu_skinning_pass->ClearActiveGbufState();
+    }
+    const bool want_active_skin =
+        run_skin_gbuf_mdi && !skin_force_legacy && audit.valid &&
+        (bindless_registry && bindless_registry->IsAvailable());
+
+    const bool want_active_render = want_active_static || want_active_skin;
 
     GbufMdiRenderTargets render_targets{};
     std::array<VideoCore::Image*, 6> resolved_color_imgs{};
@@ -3428,15 +3451,35 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
 
     // Wave 1 Step 3.3b: Both 7-MRT Motion Vectors (`0xBF`) and `SceneTargets` reduced proxies are
     // natively supported; only flag blocked fallback if an Active frame failed target/proxy setup.
-    StaticMeshRegistry::SetGbufMotionOrProxyBlockedGlobal(want_active_render &&
-                                                          !render_targets.ready);
+    if (run_gbuf_mdi) {
+        StaticMeshRegistry::SetGbufMotionOrProxyBlockedGlobal(want_active_static &&
+                                                              !render_targets.ready);
+    }
 
-    const bool executed =
-        gbuf_mdi_pass->ExecuteFrame(frame_id, audit, render_targets.ready ? &render_targets : nullptr);
+    bool static_executed = false;
+    bool static_rendered_active = false;
+    if (run_gbuf_mdi) {
+        static_executed = gbuf_mdi_pass->ExecuteFrame(
+            frame_id, audit,
+            (want_active_static && render_targets.ready) ? &render_targets : nullptr);
+        static_rendered_active = static_executed && gbuf_mdi_pass->Stats().last_rendered_active;
+    }
+
+    bool skin_rendered_active = false;
+    if (want_active_skin) {
+        if (render_targets.ready) {
+            skin_rendered_active = gpu_skinning_pass->ExecuteGbufMdi(
+                skin_snap_seq, render_targets, /*already_cleared=*/static_rendered_active,
+                texture_cache);
+        } else {
+            gpu_skinning_pass->NoteGbufTargetMiss();
+        }
+    }
 
     // If pending clears, CMASK/HTILE clear flags, or ObjectMotion first-clear were armed in
-    // anticipation of Phase B rendering, but Phase B did not execute, restore them atomically.
-    if (!executed || !gbuf_mdi_pass->Stats().last_rendered_active) {
+    // anticipation of Phase B rendering, but NEITHER Static nor Skinned G-Buffer MDI rendered,
+    // restore them atomically for the following legacy draw.
+    if (!static_rendered_active && !skin_rendered_active) {
         for (u32 cb = 0u; cb < 6u; ++cb) {
             if (touched_cmask_was_clear[cb]) {
                 texture_cache.TouchMeta(touched_cmask_addrs[cb], touched_cmask_slices[cb], true);
@@ -3457,9 +3500,9 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
         }
     }
 
-    if (executed) {
-        // ExecuteFrame calls `scheduler.EndRendering()` (and in Active mode binds native 6/7-MRT
-        // G-Buffer pipelines/dynamic state/empty Set 1/Set 2): invalidate ALL cached pass, pipeline,
+    if (static_executed || skin_rendered_active) {
+        // ExecuteFrame / ExecuteGbufMdi call `scheduler.EndRendering()` and bind native 6/7-MRT
+        // G-Buffer pipelines/dynamic state/empty Set 1/Set 2: invalidate ALL cached pass, pipeline,
         // Set 1 motion layout, and dynamic-state memos so the following legacy draw rebinds cleanly.
         begin_memo.valid = false;
         prepared_pass.valid = false;
@@ -3565,6 +3608,17 @@ void Rasterizer::DirectSkinShadowMdiDraw(const BbCp::DirectVk::SkinShadowMdiDraw
                                             c_tgt.layer, &depth_img, d_tgt.layer, is_pcss)) {
         invalidate_after_draw();
     }
+}
+
+void Rasterizer::DirectSkinGbufMdiDraw(const BbCp::DirectVk::SkinGbufMdiDrawArgs& args) {
+    if (!gpu_skinning_pass_enabled_ || !gpu_skinning_pass ||
+        gpu_skinning_pass->Mode() != GpuSkinningMode::Active ||
+        gpu_skinning_pass->GbufMode() != GpuSkinGbufMode::Active) {
+        return;
+    }
+    pending_skin_gbuf_mdi_active_ = true;
+    pending_skin_gbuf_mdi_seq_ = args.snap_seq;
+    pending_skin_gbuf_mdi_flags_ = args.flags;
 }
 
 namespace {

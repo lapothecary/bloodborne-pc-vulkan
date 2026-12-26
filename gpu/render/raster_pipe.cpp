@@ -3030,7 +3030,8 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
                     task != &BbCp::Tasks::DirectVkDecompressDepthTask &&
                     task != &BbCp::Tasks::DirectVkLocalShadowStaticOpTask &&
                     task != &BbCp::Tasks::DirectVkShadowMdiDrawTask &&
-                    task != &BbCp::Tasks::DirectVkGbufMdiDrawTask) [[unlikely]] {
+                    task != &BbCp::Tasks::DirectVkGbufMdiDrawTask &&
+                    task != &BbCp::Tasks::DirectVkSkinGbufMdiDrawTask) [[unlikely]] {
                     FlushVsmBlurCopyBacks();
                 }
             }
@@ -3221,7 +3222,8 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                 task.task != &BbCp::Tasks::DirectVkDecompressDepthTask &&
                 task.task != &BbCp::Tasks::DirectVkLocalShadowStaticOpTask &&
                 task.task != &BbCp::Tasks::DirectVkShadowMdiDrawTask &&
-                task.task != &BbCp::Tasks::DirectVkGbufMdiDrawTask) [[unlikely]] {
+                task.task != &BbCp::Tasks::DirectVkGbufMdiDrawTask &&
+                task.task != &BbCp::Tasks::DirectVkSkinGbufMdiDrawTask) [[unlikely]] {
                 self.FlushVsmBlurCopyBacks();
             }
         }

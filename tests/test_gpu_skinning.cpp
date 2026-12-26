@@ -27,6 +27,12 @@
 #include <vector>
 
 #include "bbgpu/shaders/gpu_skinning_comp.h"
+#include "bbgpu/shaders/skin_gbuf_mdi_cutout_frag.h"
+#include "bbgpu/shaders/skin_gbuf_mdi_cutout_mv_frag.h"
+#include "bbgpu/shaders/skin_gbuf_mdi_mv_vert.h"
+#include "bbgpu/shaders/skin_gbuf_mdi_opaque_frag.h"
+#include "bbgpu/shaders/skin_gbuf_mdi_opaque_mv_frag.h"
+#include "bbgpu/shaders/skin_gbuf_mdi_vert.h"
 #include "bbgpu/shaders/skin_shadow_mdi_vert.h"
 #include "buffers/buffer.h"
 #include "render/gpu_skinning_types.h"
@@ -836,9 +842,19 @@ static void TestSpirvVal() {
     };
     check_spv("bb_gpu_skinning_comp.spv", GPU_SKINNING_COMP, sizeof(GPU_SKINNING_COMP));
     check_spv("bb_skin_shadow_mdi_vert.spv", SKIN_SHADOW_MDI_VERT, sizeof(SKIN_SHADOW_MDI_VERT));
+    check_spv("bb_skin_gbuf_mdi_vert.spv", SKIN_GBUF_MDI_VERT, sizeof(SKIN_GBUF_MDI_VERT));
+    check_spv("bb_skin_gbuf_mdi_mv_vert.spv", SKIN_GBUF_MDI_MV_VERT, sizeof(SKIN_GBUF_MDI_MV_VERT));
+    check_spv("bb_skin_gbuf_mdi_opaque_frag.spv", SKIN_GBUF_MDI_OPAQUE_FRAG,
+              sizeof(SKIN_GBUF_MDI_OPAQUE_FRAG));
+    check_spv("bb_skin_gbuf_mdi_opaque_mv_frag.spv", SKIN_GBUF_MDI_OPAQUE_MV_FRAG,
+              sizeof(SKIN_GBUF_MDI_OPAQUE_MV_FRAG));
+    check_spv("bb_skin_gbuf_mdi_cutout_frag.spv", SKIN_GBUF_MDI_CUTOUT_FRAG,
+              sizeof(SKIN_GBUF_MDI_CUTOUT_FRAG));
+    check_spv("bb_skin_gbuf_mdi_cutout_mv_frag.spv", SKIN_GBUF_MDI_CUTOUT_MV_FRAG,
+              sizeof(SKIN_GBUF_MDI_CUTOUT_MV_FRAG));
     std::printf(
         "[test_gpu_skinning] 3. spirv-val --target-env vulkan1.3 (GPU_SKINNING_COMP + "
-        "SKIN_SHADOW_MDI_VERT) PASS\n");
+        "SKIN_SHADOW_MDI_VERT + 6x SKIN_GBUF_MDI_*) PASS\n");
 }
 
 static void TestVulkanComputeSkinning() {
@@ -1441,7 +1457,90 @@ static void TestStep32B1GbufContractsAndAudit() {
     std::printf(
         "[test_gpu_skinning] 5. Step 3.2B-1 Skinned G-Buffer MDI contracts PASS "
         "(env=Off, UV S16x4/S16x2 + COLOR1 priority, 64B DrawDesc / 96B EntityCb, "
-        "SPX classifier, stencil=0x09, RT7 0xBF deterministic MV)\n");
+        "SPX classifier, stencil=0x08..0x0f, RT7 0xBF deterministic MV)\n");
+}
+
+static void TestStep32B2ActiveSkinGbufMdi() {
+    // 1. Sealed ABI sizes & alignments for Active Skinned G-Buffer MDI.
+    static_assert(sizeof(GpuSkinGbufDrawDesc) == 64u);
+    static_assert(sizeof(GpuSkinGbufEntityCb) == 96u);
+    static_assert(sizeof(GpuSkinGbufFrameUbo) == 176u);
+    static_assert(sizeof(GpuSkinGbufFrameSubmit) == 104u);
+
+    // 2. PaintTex blood/mud blend formula (`ps_e21e283a` / `ps_70bb42af` 1:1):
+    //    fallback `(0,0,0,1)` + `(0,0)` MUST be an exact algebraic no-op for ANY `det_w`.
+    {
+        const float base_rgb[3] = {0.42f, 0.31f, 0.24f};
+        const float f0_base[3] = {0.06f, 0.05f, 0.04f};
+        const float shin_x = 0.35f;
+        const float gloss_scale = 0.8f;
+        const float fb_alb[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        const float fb_gs[2] = {0.0f, 0.0f};
+        for (float det_w : {0.0f, 0.5f, 1.0f}) {
+            const auto out = EvaluateSkinPaintBlendCpu(base_rgb, f0_base, shin_x, gloss_scale,
+                                                       det_w, fb_alb, fb_gs);
+            for (int c = 0; c < 3; ++c) {
+                assert(std::fabs(out.albedo[c] - base_rgb[c]) < 1e-6f);
+                assert(std::fabs(out.f0[c] - f0_base[c]) < 1e-6f);
+            }
+            assert(std::fabs(out.gloss - shin_x * gloss_scale) < 1e-6f);
+        }
+
+        // Real blood spatter (`paint_alb=(0.35, 0.01, 0.01, 0.25)`, `paint_gs=(0.8, 0.2)`):
+        // darkens G/B, boosts red relative to G/B, increases wet gloss & F0!
+        const float blood_alb[4] = {0.35f, 0.01f, 0.01f, 0.25f};
+        const float blood_gs[2] = {0.8f, 0.2f};
+        const auto dry = EvaluateSkinPaintBlendCpu(base_rgb, f0_base, shin_x, gloss_scale, 0.0f,
+                                                   blood_alb, blood_gs);
+        const auto bloody = EvaluateSkinPaintBlendCpu(base_rgb, f0_base, shin_x, gloss_scale, 1.0f,
+                                                      blood_alb, blood_gs);
+        assert(bloody.albedo[0] > dry.albedo[0]);     // 0.25*0.42 + 0.35 = 0.455 > 0.42
+        assert(bloody.albedo[1] < dry.albedo[1]);     // 0.25*0.31 + 0.01 = 0.0875 < 0.31
+        assert(bloody.albedo[2] < dry.albedo[2]);     // 0.25*0.24 + 0.01 = 0.070 < 0.24
+        assert(bloody.gloss > dry.gloss);             // (0.25*0.35 + 0.8)*0.8 > 0.35*0.8
+        assert(std::fabs(bloody.f0[0] - (0.25f * 0.06f + 0.04f)) < 1e-6f);
+    }
+
+    // 3. Draw sort ordering strictly minimizes PSO -> StencilRef -> IB switches.
+    {
+        std::vector<GpuSkinGbufSortKey> keys{
+            {2u, 1u, 0x09u, 1u, 0x200ULL, 0x0u},
+            {1u, 0u, 0x09u, 0u, 0x100ULL, 0x40u},
+            {1u, 0u, 0x08u, 0u, 0x300ULL, 0x0u},
+            {1u, 1u, 0x08u, 0u, 0x100ULL, 0x0u},
+            {1u, 0u, 0x09u, 0u, 0x100ULL, 0x0u},
+            {2u, 0u, 0x09u, 0u, 0x100ULL, 0x0u},
+        };
+        std::sort(keys.begin(), keys.end(), GpuSkinGbufSortLess);
+        assert(keys[0].bucket == 1u && keys[0].cull_none == 0u && keys[0].stencil_ref == 0x08u);
+        assert(keys[1].bucket == 1u && keys[1].cull_none == 0u && keys[1].stencil_ref == 0x09u &&
+               keys[1].ib_offset == 0x0u);
+        assert(keys[2].bucket == 1u && keys[2].cull_none == 0u && keys[2].stencil_ref == 0x09u &&
+               keys[2].ib_offset == 0x40u);
+        assert(keys[3].bucket == 1u && keys[3].cull_none == 1u);
+        assert(keys[4].bucket == 2u && keys[4].cull_none == 0u);
+        assert(keys[5].bucket == 2u && keys[5].cull_none == 1u);
+    }
+
+    // 4. Live Force-Legacy A/B gate matrix (`IsGpuSkinGbufMdiSkipEffective`).
+    {
+        assert(IsGpuSkinGbufMdiSkipEffective(GpuSkinningMode::Active, GpuSkinGbufMode::Active,
+                                             false));
+        assert(!IsGpuSkinGbufMdiSkipEffective(GpuSkinningMode::Active, GpuSkinGbufMode::Active,
+                                              true));
+        assert(!IsGpuSkinGbufMdiSkipEffective(GpuSkinningMode::Active, GpuSkinGbufMode::Audit,
+                                              false));
+        assert(!IsGpuSkinGbufMdiSkipEffective(GpuSkinningMode::Active, GpuSkinGbufMode::Off,
+                                              false));
+        assert(!IsGpuSkinGbufMdiSkipEffective(GpuSkinningMode::Audit, GpuSkinGbufMode::Active,
+                                              false));
+        assert(!IsGpuSkinGbufMdiSkipEffective(GpuSkinningMode::Off, GpuSkinGbufMode::Active,
+                                              false));
+    }
+
+    std::printf(
+        "[test_gpu_skinning] 6. Step 3.2B-2 Active Skinned G-Buffer MDI PASS "
+        "(ABI packing, PaintTex no-op/blood blend, PSO/stencil/IB sort, live Force-Legacy gate)\n");
 }
 
 int main() {
@@ -1451,6 +1550,7 @@ int main() {
     TestSpirvVal();
     TestVulkanComputeSkinning();
     TestStep32B1GbufContractsAndAudit();
+    TestStep32B2ActiveSkinGbufMdi();
     std::printf("[test_gpu_skinning] ALL TESTS PASSED!\n");
     return 0;
 }
