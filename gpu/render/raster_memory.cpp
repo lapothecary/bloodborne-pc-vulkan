@@ -2176,6 +2176,7 @@ void Rasterizer::DirectClearDepthStencil(const DirectClearDepthStencilArgs& args
             } else if (depth_shape_ok &&
                        runtime.LoadLocalShadowStaticDepth(slot, dim, cam_hash, &image,
                                                           range.base.layer, has_dyn)) {
+                skin_shadow_last_depth_ = {image_id, range.base.layer, image.info.size.width, true};
                 image.gpu_write_tick = scheduler.CurrentTick();
                 return;
             }
@@ -2195,6 +2196,7 @@ void Rasterizer::DirectClearDepthStencil(const DirectClearDepthStencilArgs& args
              image.info.size.width == 256u || image.info.size.width == 512u) &&
             (aspect & vk::ImageAspectFlagBits::eDepth)) {
             shadow_mdi_last_depth_ = {image_id, range.base.layer, image.info.size.width, true};
+            skin_shadow_last_depth_ = {image_id, range.base.layer, image.info.size.width, true};
         }
         runtime.ClearDepthStencilImage(&image, range, aspect, clear_val);
     }
@@ -2646,7 +2648,9 @@ bool Rasterizer::TryHandleLocalShadowStaticClearColor(VideoCore::ImageId image_i
         if (ok) {
             ls.load_color_done = true;
             if (!ls.load_full) {
-                // Keep live face target so SaveFull at (0x3e, 0) captures static + dynamic result.
+                // Keep live face target so SaveFull at (0x3e, 0) captures static + dynamic result,
+                // and let Skinned Shadow MDI render characters onto the restored static face.
+                skin_shadow_last_color_ = {image_id, range.base.layer, image.info.size.width, true};
                 ls.face_color_id = image_id;
                 ls.face_color_layer = range.base.layer;
                 ls.face_color_dim = image.info.size.width;
@@ -2676,6 +2680,7 @@ bool Rasterizer::TryHandleLocalShadowStaticClearColor(VideoCore::ImageId image_i
          image.info.size.width == 256u || image.info.size.width == 512u) &&
         !image.info.props.is_depth && image.info.pixel_format == vk::Format::eR16G16Sfloat) {
         shadow_mdi_last_color_ = {image_id, range.base.layer, image.info.size.width, true};
+        skin_shadow_last_color_ = {image_id, range.base.layer, image.info.size.width, true};
         ls.face_color_id = image_id;
         ls.face_color_layer = range.base.layer;
         ls.face_color_dim = image.info.size.width;
@@ -2717,6 +2722,8 @@ void Rasterizer::DirectLocalShadowStaticOp(const BbCp::DirectVk::LocalShadowStat
     case BbCp::DirectVk::LocalShadowStaticAction::LoadStatic:
         shadow_mdi_last_color_.valid = false;
         shadow_mdi_last_depth_.valid = false;
+        skin_shadow_last_color_.valid = false;
+        skin_shadow_last_depth_.valid = false;
         ls = {};
         if (args.slot_id < Runtime::kMaxLocalShadowStaticSlots && valid_dim) {
             ls.load_active = true;
@@ -2768,6 +2775,8 @@ void Rasterizer::DirectLocalShadowStaticOp(const BbCp::DirectVk::LocalShadowStat
     case BbCp::DirectVk::LocalShadowStaticAction::LoadFull:
         shadow_mdi_last_color_.valid = false;
         shadow_mdi_last_depth_.valid = false;
+        skin_shadow_last_color_.valid = false;
+        skin_shadow_last_depth_.valid = false;
         ls = {};
         if (args.slot_id < Runtime::kMaxLocalShadowFullSlots && valid_dim) {
             ls.load_active = true;
@@ -3453,6 +3462,80 @@ void Rasterizer::DirectGpuSkinningDispatch(const BbCp::DirectVk::GpuSkinningDisp
     }
 }
 
+void Rasterizer::DirectSkinShadowMdiDraw(const BbCp::DirectVk::SkinShadowMdiDrawArgs& args) {
+    if (!gpu_skinning_pass_enabled_ || !gpu_skinning_pass ||
+        gpu_skinning_pass->Mode() != GpuSkinningMode::Active) {
+        if ((args.flags & 0x8000u) == 0u) {
+            skin_shadow_last_color_.valid = false;
+            skin_shadow_last_depth_.valid = false;
+        }
+        return;
+    }
+    if (!pending_tex_copies.empty()) {
+        FlushPendingTextureRegionCopies();
+    }
+    if (HasPendingHleCopies()) {
+        FlushPendingHleCopies(*this);
+    }
+
+    auto invalidate_after_draw = [this]() {
+        begin_memo.valid = false;
+        prepared_pass.valid = false;
+        native_stage_a_pass.valid = false;
+        native_stage_a_pass.has_dyn = false;
+        InvalidateBoundGraphicsState();
+        scheduler.BumpDescriptorStateEpoch();
+        scheduler.GetDynamicState().Invalidate();
+        if (native_consumer) {
+            native_consumer->InvalidatePass();
+        }
+    };
+
+    if ((args.flags & 0x8000u) != 0u) {
+        // CSM cascade (`live_csm_atlas` or `CsmDynamicAtlas`).
+        VideoCore::Image* csm_live_img = nullptr;
+        if (shadow_mdi_csm_atlas_id_) {
+            auto& img = texture_cache.GetImage(shadow_mdi_csm_atlas_id_);
+            if (img.backing && VideoCore::Image::IsCsmShadowAtlas(img.info)) {
+                csm_live_img = &img;
+            } else {
+                shadow_mdi_csm_atlas_id_ = {};
+            }
+        }
+        if (gpu_skinning_pass->ExecuteShadowMdi(args.snap_seq, args.view_idx, csm_live_img, nullptr,
+                                                0u, nullptr, 0u, false)) {
+            invalidate_after_draw();
+        }
+        return;
+    }
+
+    // Local Shadow face (`Decision::Hit`, `Decision::Build`, or `Decision::Normal`).
+    const u32 dim = args.flags & 0xFFFFu;
+    const bool targets_ok =
+        skin_shadow_last_color_.valid && skin_shadow_last_depth_.valid &&
+        skin_shadow_last_color_.id && skin_shadow_last_depth_.id &&
+        skin_shadow_last_color_.dim == dim && skin_shadow_last_depth_.dim == dim;
+    const auto c_tgt = skin_shadow_last_color_;
+    const auto d_tgt = skin_shadow_last_depth_;
+    skin_shadow_last_color_.valid = false;
+    skin_shadow_last_depth_.valid = false;
+    if (!targets_ok) {
+        gpu_skinning_pass->NoteShadowTargetMiss();
+        return;
+    }
+    if (vsm_blur_batcher && vsm_blur_batcher->HasPendingCopyBacks() &&
+        vsm_blur_batcher->ConflictsWithCopyBack(c_tgt.id, 0u, c_tgt.layer)) {
+        vsm_blur_batcher->FlushCopyBacks(false);
+    }
+    auto& color_img = texture_cache.GetImage(c_tgt.id);
+    auto& depth_img = texture_cache.GetImage(d_tgt.id);
+    const bool is_pcss = BbSettings::EffectiveDynamicShadowsMode() >= 2;
+    if (gpu_skinning_pass->ExecuteShadowMdi(args.snap_seq, args.view_idx, nullptr, &color_img,
+                                            c_tgt.layer, &depth_img, d_tgt.layer, is_pcss)) {
+        invalidate_after_draw();
+    }
+}
+
 namespace {
 
 /// Exact sampled-image descriptor index of `g_SSAOTexture` (`slot=33`) inside Bloodborne's legacy
@@ -3839,6 +3922,8 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
             shadow_mdi_csm_atlas_id_ = {};
         }
     }
+    skin_shadow_last_color_.valid = false;
+    skin_shadow_last_depth_.valid = false;
     buffer_cache.InvalidateMemory(addr, size);
     texture_cache.UnmapMemory(addr, size);
     std::scoped_lock lock{mapped_ranges_mutex};

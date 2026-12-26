@@ -675,6 +675,12 @@ void DirectVkGpuSkinningDispatchTask(Vulkan::Rasterizer& rasterizer, const u8* d
     rasterizer.DirectGpuSkinningDispatch(args);
 }
 
+void DirectVkSkinShadowMdiDrawTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
+    DirectVk::SkinShadowMdiDrawArgs args{};
+    std::memcpy(&args, data, sizeof(args));
+    rasterizer.DirectSkinShadowMdiDraw(args);
+}
+
 } // namespace Tasks
 
 } // namespace BbCp

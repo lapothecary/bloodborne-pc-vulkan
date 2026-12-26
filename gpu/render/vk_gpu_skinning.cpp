@@ -5,21 +5,31 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <fmt/format.h>
 
 #include "bbgpu/shaders/gpu_skinning_comp.h"
+#include "bbgpu/shaders/shadow_mdi_pcss_frag.h"
+#include "bbgpu/shaders/shadow_mdi_vsm_frag.h"
+#include "bbgpu/shaders/skin_shadow_mdi_vert.h"
 #include "buffers/buffer_cache.h"
 #include "buffers/direct_buffers.h"
+#include "render/dynamic_state.h"
+#include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_gpu_profiler.h"
 #include "shim/bbport_portrait_remaster.h"
 #include "shim/bbport_settings.h"
+#include "textures/image.h"
+#include "textures/image_view.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
 #include "vulkan/shader_module.h"
@@ -35,12 +45,16 @@ namespace {
 constexpr std::size_t kModelResBoneCountOffset = 0x1cu;
 constexpr std::size_t kModelResMeshCountOffset = 0xa0u;
 constexpr std::size_t kModelResMeshTableOffset = 0xa8u;
+constexpr std::size_t kModelResLodBitmaskOffset = 0xb4u;
+constexpr std::size_t kModelResIbTableOffset = 0x138u;
 constexpr std::size_t kModelResVbTableOffset = 0x170u;
 constexpr std::size_t kModelResLayoutCountOffset = 0x190u;
 constexpr std::size_t kModelResLayoutTableOffset = 0x198u;
 constexpr std::size_t kModelResIsGlobalBoneOffset = 0x200u;
+constexpr std::size_t kModelResMaxLodOffset = 0x204u;
 constexpr std::size_t kModelResMatTableOffset = 0x220u;
 constexpr std::size_t kModelResMatTableEndOffset = 0x228u;
+constexpr std::size_t kModelResLayer24FlagOffset = 0x250u;
 constexpr std::size_t kModelResGpuReadyOffset = 0x2ccu;
 
 constexpr std::size_t kMeshEntryStride = 0x48u;
@@ -58,8 +72,21 @@ constexpr std::size_t kMeshEntryHasInvBindOffset = kGpuSkinMeshEntryHasInvBindOf
 constexpr std::size_t kMeshEntryFlagsOffset = 0x10u;
 constexpr std::size_t kMeshEntryLodMaskOffset = 0x14u;
 constexpr std::size_t kMeshEntryPaletteCountOffset = kGpuSkinMeshEntryPaletteCountOffset;
+constexpr std::size_t kMeshEntryNumIbsOffset = 0x28u;
 constexpr std::size_t kMeshEntryNumVbsOffset = 0x2au;
+constexpr std::size_t kMeshEntryIbIdxArrOffset = 0x30u;
 constexpr std::size_t kMeshEntryVbIdxArrOffset = 0x38u;
+
+constexpr std::size_t kIbEntryStride = 0x20u;
+constexpr std::size_t kIbEntryFlagsOffset = 0x00u;
+constexpr std::size_t kIbEntryTopologyOffset = 0x04u;
+constexpr std::size_t kIbEntryFormatOffset = 0x08u;
+constexpr std::size_t kIbEntryCullModeOffset = 0x0cu;
+constexpr std::size_t kIbEntryIndexCountOffset = 0x10u;
+constexpr std::size_t kIbEntrySubStartIdxOffset = 0x14u;
+constexpr std::size_t kIbEntryWrapperPtrOffset = 0x18u;
+constexpr std::size_t kIbWrapperBaseStartIdxOffset = 0x08u;
+constexpr std::size_t kIbWrapperGpuBufObjOffset = 0x10u;
 
 constexpr std::size_t kVbEntryStride = 0x90u;
 constexpr std::size_t kVbEntryLayoutIdxOffset = 0x64u;
@@ -83,6 +110,9 @@ constexpr std::size_t kRefBufRequestedSizeOffset = 0x2cu;
 constexpr std::size_t kRefBufIsMutableVbOffset = 0x40u;
 
 constexpr std::size_t kResolvedMatDispMaskOffset = 0x08u;
+constexpr std::size_t kResolvedMatFlagsOffset = 0x18u;
+constexpr std::size_t kResolvedMatFlverMatPtrOffset = 0x88u;
+constexpr std::size_t kFlverMatAlphaTestFlagOffset = 0x8cu;
 // Note: `resolvedMat[0x1d]` (`flverMat[0xa5]`) is dual-SRV bone binding (`0x21d0735`), NOT `is_skinned`.
 // `resolvedMat[0x2c]` (`flverMat[0xa6]`) is dual-buffer Motion Blur (`sub_21d0640:2275`), NOT cloth.
 // Per-submesh cloth is strictly `ResolveGpuSkinClothVbProviderFromHook`.
@@ -96,10 +126,22 @@ constexpr u32 kAuditVerifyMaxVerts = 64u;
 constexpr u32 kAuditVerifyMaxSrcBytes = kAuditVerifyMaxVerts * 256u; // Max 256 B stride x 64 verts = 16 KiB
 constexpr u32 kMaxSupportedModelBones = 2048u;
 
+struct SkinShadowPushConstants {
+    float vp_row0[4];
+    float vp_row1[4];
+    float vp_row2[4];
+    float vp_row3[4];
+    float eye_inv_far[4];
+};
+static_assert(sizeof(SkinShadowPushConstants) == 80u);
+
 std::atomic<bool> g_gpu_skinning_enabled{false};
 std::atomic<u8> g_gpu_skinning_mode{static_cast<u8>(GpuSkinningMode::Off)};
-std::atomic<u32> g_gpu_skinning_max_tasks{2'048u};
-std::atomic<u32> g_gpu_skinning_max_bones{16'384u};
+std::atomic<u32> g_gpu_skinning_max_verts{1'048'576u};
+std::atomic<u32> g_gpu_skinning_max_tasks{4'096u};
+std::atomic<u32> g_gpu_skinning_max_bones{32'768u};
+// Per-passId armed Skinned Shadow MDI view index (`0` = unarmed, `view_idx + 1` = armed).
+std::array<std::atomic<u32>, 64u> g_armed_shadow_view_by_pass{};
 
 std::mutex g_skin_telem_mutex;
 GpuSkinningGlobalTelemetry g_skin_telem{};
@@ -227,9 +269,15 @@ struct ModelPairKeyHash {
     }
 };
 
+struct CollectedModelRecord {
+    u32 first_task_idx{0u};
+    u32 task_count{0u};
+};
+
 struct Cpu1StagingState {
     std::mutex mutex;
-    std::unordered_set<ModelPairKey, ModelPairKeyHash> seen_models;
+    u64 pending_seq{1u};
+    std::unordered_map<ModelPairKey, CollectedModelRecord, ModelPairKeyHash> seen_models;
     GpuSkinningCpuSnapshot snap;
 };
 
@@ -439,12 +487,54 @@ GpuSkinningMode GetGpuSkinningMode() noexcept {
     return static_cast<GpuSkinningMode>(g_gpu_skinning_mode.load(std::memory_order_relaxed));
 }
 
-void CollectGpuSkinningModelGlobal(const void* entity_id, const u8* model_res,
-                                   const u8* skin_cache, const void* custom_hook,
-                                   u64 cloth_hook_vtbl, u64 disp_lo, u64 disp_hi, u32 pass_id,
-                                   u64 ge_image_base) noexcept {
+bool IsGpuSkinningShadowMdiActiveGlobal() noexcept {
+    return IsGpuSkinningShadowMdiSkipEffective(
+        GetGpuSkinningMode(),
+        BbSettings::Get().dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed));
+}
+
+bool BeginGpuSkinShadowViewGlobal(const GpuSkinShadowViewDesc& desc, u64& out_snap_seq,
+                                  u32& out_view_idx) noexcept {
+    out_snap_seq = 0ULL;
+    out_view_idx = 0u;
+    if (!IsGpuSkinningShadowMdiActiveGlobal() || desc.pass_id == 0u || desc.pass_id >= 64u) {
+        return false;
+    }
+    std::scoped_lock lk(g_cpu1_stage.mutex);
+    if (g_cpu1_stage.snap.shadow_views.size() >= kMaxGpuSkinShadowViewsPerFrame) {
+        return false;
+    }
+    const u32 view_idx = static_cast<u32>(g_cpu1_stage.snap.shadow_views.size());
+    g_cpu1_stage.snap.shadow_views.push_back(desc);
+    g_cpu1_stage.snap.shadow_view_draw_counts.push_back(0u);
+    out_snap_seq = g_cpu1_stage.pending_seq;
+    out_view_idx = view_idx;
+    g_armed_shadow_view_by_pass[desc.pass_id].store(view_idx + 1u, std::memory_order_release);
+    return true;
+}
+
+u32 EndGpuSkinShadowViewGlobal(u32 pass_id, u32 view_idx) noexcept {
+    if (pass_id < 64u) {
+        g_armed_shadow_view_by_pass[pass_id].store(0u, std::memory_order_release);
+    }
+    if (!GpuSkinningEnabledGlobal()) {
+        return 0u;
+    }
+    std::scoped_lock lk(g_cpu1_stage.mutex);
+    if (view_idx < g_cpu1_stage.snap.shadow_view_draw_counts.size()) {
+        return g_cpu1_stage.snap.shadow_view_draw_counts[view_idx];
+    }
+    return 0u;
+}
+
+GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
+    const void* entity_id, const u8* model_res, const u8* skin_cache, const void* custom_hook,
+    u64 cloth_hook_vtbl, u64 disp_lo, u64 disp_hi, u32 pass_id, u64 ge_image_base,
+    u32 requested_lod, u32 shadow_mat_mask, u64 vis_lo, u64 vis_hi,
+    bool allow_mixed_skip) noexcept {
+    GpuSkinShadowCollectResult shadow_res{};
     if (!GpuSkinningEnabledGlobal()) [[likely]] {
-        return;
+        return shadow_res;
     }
     const bool is_audit = (GetGpuSkinningMode() == GpuSkinningMode::Audit);
     if (is_audit) {
@@ -469,28 +559,27 @@ void CollectGpuSkinningModelGlobal(const void* entity_id, const u8* model_res,
         }
     }
 
-    // Collect across Main Scene (`0x3e`) and Shadow passes (`1..0x34`) so characters casting shadows
-    // from off-camera are also skinned once before shadows + G-Buffer run.
-    if (pass_id != 0x3eu && (pass_id < 1u || pass_id > 0x34u)) {
+    // Collect across Main Scene (`0x3e`), CSM DynamicOverlay (`0x3d`), and Shadow passes (`1..0x34`).
+    if (pass_id != 0x3eu && pass_id != 0x3du && (pass_id < 1u || pass_id > 0x34u)) {
         if (is_audit) {
             std::scoped_lock alk(g_audit_cov.mutex);
             ++g_audit_cov.rej_pass;
         }
-        return;
+        return shadow_res;
     }
     if (!IsSaneGuestPtr(entity_id) || !IsSaneGuestPtr(model_res)) {
         if (is_audit) {
             std::scoped_lock alk(g_audit_cov.mutex);
             ++g_audit_cov.rej_null_res;
         }
-        return;
+        return shadow_res;
     }
     if (model_res[kModelResGpuReadyOffset] == 0u) {
         if (is_audit) {
             std::scoped_lock alk(g_audit_cov.mutex);
             ++g_audit_cov.rej_not_ready;
         }
-        return;
+        return shadow_res;
     }
 
     // Lock-free fast-reject #1: models without a skin_cache or with bone_count <= 0 exit in ~10 ns.
@@ -500,12 +589,12 @@ void CollectGpuSkinningModelGlobal(const void* entity_id, const u8* model_res,
             std::scoped_lock alk(g_audit_cov.mutex);
             ++g_audit_cov.rej_no_bones;
         }
-        return;
+        return shadow_res;
     }
 
     const s32 mesh_count = *reinterpret_cast<const s32*>(model_res + kModelResMeshCountOffset);
     if (mesh_count <= 0 || mesh_count > 512) {
-        return;
+        return shadow_res;
     }
     const u8* mesh_table =
         *reinterpret_cast<const u8* const*>(model_res + kModelResMeshTableOffset);
@@ -521,7 +610,7 @@ void CollectGpuSkinningModelGlobal(const void* entity_id, const u8* model_res,
     if (!IsSaneGuestPtr(mesh_table) || !IsSaneGuestPtr(vb_table) ||
         !IsSaneGuestPtr(layout_table) || !IsSaneGuestPtr(mat_table) ||
         !IsSaneGuestPtr(mat_table_end) || mat_table_end < mat_table) {
-        return;
+        return shadow_res;
     }
     const std::size_t mat_table_count = static_cast<std::size_t>(mat_table_end - mat_table);
 
@@ -546,8 +635,6 @@ void CollectGpuSkinningModelGlobal(const void* entity_id, const u8* model_res,
         if (!me_is_skinned) {
             if (is_audit && pre_bone_count > 1) {
                 ++loc_rej_nodyn;
-                // Audit sanity check: verify no visible multi-bone submesh with `me[0x04]==0 &&
-                // palCnt==0` secretly carries BoneIndices + BoneWeights in its vertex layout.
                 bool vis_disp = true;
                 const u16 mi = *reinterpret_cast<const u16*>(me + kMeshEntryMatIndexOffset);
                 if (mi < mat_table_count) {
@@ -618,7 +705,16 @@ void CollectGpuSkinningModelGlobal(const void* entity_id, const u8* model_res,
             g_audit_cov.rej_disp += loc_rej_disp;
             g_audit_cov.audit_bw_no_dyn += loc_bw_no_dyn;
         }
-        return;
+        return shadow_res;
+    }
+
+    // Check if this shadow pass is actively armed for Skinned Shadow MDI (view-agreement invariant!).
+    u32 armed_view_idx = 0xFFFFFFFFu;
+    if (shadow_mat_mask != 0u && pass_id < 64u && IsGpuSkinningShadowMdiActiveGlobal()) {
+        const u32 enc = g_armed_shadow_view_by_pass[pass_id].load(std::memory_order_acquire);
+        if (enc != 0u) {
+            armed_view_idx = enc - 1u;
+        }
     }
 
     const ModelPairKey pair_key{
@@ -626,313 +722,549 @@ void CollectGpuSkinningModelGlobal(const void* entity_id, const u8* model_res,
         reinterpret_cast<u64>(model_res),
     };
 
-    std::scoped_lock lk(g_cpu1_stage.mutex);
-    if (!g_cpu1_stage.seen_models.emplace(pair_key).second) {
-        if (is_audit) {
-            std::scoped_lock alk(g_audit_cov.mutex);
-            ++g_audit_cov.rej_dup_model;
-        }
-        return; // Already collected this exact entity/part during an earlier pass this frame!
-    }
-    ++g_cpu1_stage.snap.unique_models;
-    if (is_audit) {
-        std::scoped_lock alk(g_audit_cov.mutex);
-        g_audit_cov.seen_res_cur.insert(reinterpret_cast<u64>(model_res));
-        g_audit_cov.rej_flags1 += loc_rej_f1;
-        g_audit_cov.rej_lod += loc_rej_lod;
-        g_audit_cov.rej_not_skinned += loc_rej_nodyn;
-        g_audit_cov.rej_disp += loc_rej_disp;
-        g_audit_cov.audit_bw_no_dyn += loc_bw_no_dyn;
-    }
-
-    const u32 max_tasks = g_gpu_skinning_max_tasks.load(std::memory_order_relaxed);
-    const u32 max_bones = g_gpu_skinning_max_bones.load(std::memory_order_relaxed);
-
-    // Class-agnostic compatibility guards derived strictly from `emit_params + 0x20` (`custom_hook`):
-    //   - `hook_vtbl == ResolveVma(0x52f54b0)`: Havok/XPBD Cloth `p40` -> strictly per-submesh check.
-    //   - `hook_vtbl != ResolveVma(0x52f54b0)`: ChrMake/FaceGen `p498` or custom deform -> fallback.
-    //   - Plus `IsChrMakePreviewActive()` and per-VB mutable flag `vbGpuObj[0x40] != 0`.
-    const GpuSkinCustomHookInfo hook_info = ClassifyGpuSkinCustomHook(
-        custom_hook, cloth_hook_vtbl, [](const void* p) noexcept { return IsSaneGuestPtr(p); });
-    const GpuSkinClothVbProvider cloth_provider = hook_info.cloth_provider;
-    const bool model_chrmake_morph =
-        (hook_info.kind == GpuSkinCustomHookKind::OtherDeform) ||
-        BbPortraitRemaster::IsChrMakePreviewActive();
-
-    // All Bloodborne `chr/`+`parts/` skinned models use unified global bones (`model_res[0x200] != 0`),
-    // whose finalized `bone * inv_bind` matrices are already in-sync in `skin_cache`'s `shadow_buf`
-    // (`*(skin_cache + cur_slot * 8 + 0x20)`, verified `diff_bones=0/150` on live run `120be1f`).
-    enum class NoBoneReason : u8 { None = 0, NotGlobal = 1, NullShadow = 2, Other = 3 };
-    const bool is_global_bone = (model_res[kModelResIsGlobalBoneOffset] != 0u);
-    const s32 model_bone_count = pre_bone_count;
-    const float* shadow_buf_bones = nullptr;
-    NoBoneReason no_bone_reason = NoBoneReason::None;
-    if (!is_global_bone) {
-        no_bone_reason = NoBoneReason::NotGlobal;
-    } else if (model_bone_count <= 0 ||
-               model_bone_count > static_cast<s32>(kMaxSupportedModelBones) ||
-               !IsSaneGuestPtr(skin_cache)) {
-        no_bone_reason = NoBoneReason::Other;
-    } else {
-        const u8* owner_model =
-            *reinterpret_cast<const u8* const*>(skin_cache + kSkinCacheOwnerModelOffset);
-        if (owner_model != model_res) {
-            no_bone_reason = NoBoneReason::Other;
+    u64 loc_nb_ng = 0u, loc_nb_nsh = 0u, loc_nb_oth = 0u;
+    {
+        std::scoped_lock lk(g_cpu1_stage.mutex);
+        auto [it, inserted] = g_cpu1_stage.seen_models.emplace(pair_key, CollectedModelRecord{});
+        if (!inserted) {
+            if (is_audit) {
+                std::scoped_lock alk(g_audit_cov.mutex);
+                ++g_audit_cov.rej_dup_model;
+            }
         } else {
-            const s32 cur_slot = *reinterpret_cast<const s32*>(skin_cache + kSkinCacheCurSlotOffset);
-            const s32 ring_cap = *reinterpret_cast<const s32*>(skin_cache + kSkinCacheRingCapOffset);
-            if (cur_slot < 0 || cur_slot >= ring_cap || cur_slot >= 8) {
+            ++g_cpu1_stage.snap.unique_models;
+            if (is_audit) {
+                std::scoped_lock alk(g_audit_cov.mutex);
+                g_audit_cov.seen_res_cur.insert(reinterpret_cast<u64>(model_res));
+                g_audit_cov.rej_flags1 += loc_rej_f1;
+                g_audit_cov.rej_lod += loc_rej_lod;
+                g_audit_cov.rej_not_skinned += loc_rej_nodyn;
+                g_audit_cov.rej_disp += loc_rej_disp;
+                g_audit_cov.audit_bw_no_dyn += loc_bw_no_dyn;
+            }
+
+            const u32 max_verts = g_gpu_skinning_max_verts.load(std::memory_order_relaxed);
+            const u32 cpu1_vert_cap = Cpu1SafeVertexBudget(max_verts);
+            const u32 max_tasks = g_gpu_skinning_max_tasks.load(std::memory_order_relaxed);
+            const u32 max_bones = g_gpu_skinning_max_bones.load(std::memory_order_relaxed);
+
+            // Class-agnostic compatibility guards derived strictly from `emit_params + 0x20`:
+            const GpuSkinCustomHookInfo hook_info = ClassifyGpuSkinCustomHook(
+                custom_hook, cloth_hook_vtbl,
+                [](const void* p) noexcept { return IsSaneGuestPtr(p); });
+            const GpuSkinClothVbProvider cloth_provider = hook_info.cloth_provider;
+            const bool model_chrmake_morph =
+                (hook_info.kind == GpuSkinCustomHookKind::OtherDeform) ||
+                BbPortraitRemaster::IsChrMakePreviewActive();
+
+            enum class NoBoneReason : u8 { None = 0, NotGlobal = 1, NullShadow = 2, Other = 3 };
+            const bool is_global_bone = (model_res[kModelResIsGlobalBoneOffset] != 0u);
+            const s32 model_bone_count = pre_bone_count;
+            const float* shadow_buf_bones = nullptr;
+            NoBoneReason no_bone_reason = NoBoneReason::None;
+            if (!is_global_bone) {
+                no_bone_reason = NoBoneReason::NotGlobal;
+            } else if (model_bone_count <= 0 ||
+                       model_bone_count > static_cast<s32>(kMaxSupportedModelBones) ||
+                       !IsSaneGuestPtr(skin_cache)) {
                 no_bone_reason = NoBoneReason::Other;
             } else {
-                const float* sb = *reinterpret_cast<const float* const*>(
-                    skin_cache + static_cast<std::size_t>(cur_slot) * 8u +
-                    kSkinCacheShadowBufArrOffset);
-                if (IsSaneGuestPtr(sb)) {
-                    shadow_buf_bones = sb;
+                const u8* owner_model =
+                    *reinterpret_cast<const u8* const*>(skin_cache + kSkinCacheOwnerModelOffset);
+                if (owner_model != model_res) {
+                    no_bone_reason = NoBoneReason::Other;
                 } else {
-                    no_bone_reason = NoBoneReason::NullShadow;
+                    const s32 cur_slot =
+                        *reinterpret_cast<const s32*>(skin_cache + kSkinCacheCurSlotOffset);
+                    const s32 ring_cap =
+                        *reinterpret_cast<const s32*>(skin_cache + kSkinCacheRingCapOffset);
+                    if (cur_slot < 0 || cur_slot >= ring_cap || cur_slot >= 8) {
+                        no_bone_reason = NoBoneReason::Other;
+                    } else {
+                        const float* sb = *reinterpret_cast<const float* const*>(
+                            skin_cache + static_cast<std::size_t>(cur_slot) * 8u +
+                            kSkinCacheShadowBufArrOffset);
+                        if (IsSaneGuestPtr(sb)) {
+                            shadow_buf_bones = sb;
+                        } else {
+                            no_bone_reason = NoBoneReason::NullShadow;
+                        }
+                    }
                 }
             }
-        }
-    }
 
-    // Deduplicate global bone range across all submeshes of this `(entity_id, model_res)`.
-    bool cached_global_bones_valid = false;
-    u32 cached_global_bone_base = 0u;
-    u32 cached_global_bone_count = 0u;
-    u64 loc_nb_ng = 0u, loc_nb_nsh = 0u, loc_nb_oth = 0u;
+            // Deduplicate global bone range across all submeshes of this `(entity_id, model_res)`.
+            bool cached_global_bones_valid = false;
+            u32 cached_global_bone_base = 0u;
+            u32 cached_global_bone_count = 0u;
+            const u32 first_task_idx = static_cast<u32>(g_cpu1_stage.snap.tasks.size());
 
-    for (s32 m = 0; m < mesh_count; ++m) {
-        const u8* me = mesh_table + static_cast<std::size_t>(m) * kMeshEntryStride;
-        if ((*reinterpret_cast<const u32*>(me + kMeshEntryFlagsOffset) & 1u) == 0u) {
-            continue;
-        }
-        if ((*reinterpret_cast<const u16*>(me + kMeshEntryLodMaskOffset) & 0x7u) == 0u) {
-            continue;
-        }
-        const bool me_is_skinned =
-            (me[kMeshEntryHasInvBindOffset] != 0u) ||
-            (*reinterpret_cast<const u16*>(me + kMeshEntryPaletteCountOffset) != 0u);
-        if (!me_is_skinned) {
-            continue;
-        }
-        const u16 mat_idx = *reinterpret_cast<const u16*>(me + kMeshEntryMatIndexOffset);
-        if (mat_idx >= mat_table_count) {
-            continue;
-        }
-        const auto* mat = static_cast<const u8*>(mat_table[mat_idx]);
-        if (!IsSaneGuestPtr(mat)) {
-            continue;
-        }
-        const u64 mlo = *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset);
-        const u64 mhi = *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset + 8u);
-        if (((mlo & disp_lo) | (mhi & disp_hi)) == 0ULL) {
-            continue;
-        }
-
-        ++g_cpu1_stage.snap.total_skinned_submeshes;
-
-        // Guard 1: Per-submesh Havok / XPBD Cloth (`0xfd4710`: `cloth_begin[group_sub_idx] != nullptr`).
-        const u16 group_sub_idx = *reinterpret_cast<const u16*>(me + kMeshEntryGroupSubIdxOffset);
-        if (cloth_provider.IsSubmeshCloth(group_sub_idx)) {
-            ++g_cpu1_stage.snap.fb_xpbd_cloth;
-            continue;
-        }
-        // Guard 2: ChrMake / FaceGen morph targets (non-cloth stream hook or active ChrMake preview).
-        if (model_chrmake_morph) {
-            ++g_cpu1_stage.snap.fb_chrmake_morph;
-            continue;
-        }
-
-        const u16 num_vbs = *reinterpret_cast<const u16*>(me + kMeshEntryNumVbsOffset);
-        const s32* vb_idx_arr =
-            *reinterpret_cast<const s32* const*>(me + kMeshEntryVbIdxArrOffset);
-        if (num_vbs == 0u || num_vbs > 2u || !IsSaneGuestPtr(vb_idx_arr) || vb_idx_arr[0] < 0) {
-            ++g_cpu1_stage.snap.fb_unsupported_vfmt;
-            if (is_audit) {
-                LogAuditUnsupportedVfmt(model_res, m, "bad_num_vbs", num_vbs, 0u, 0u, false, 0u, 0u,
-                                        layout_table, layout_count);
-            }
-            continue;
-        }
-
-        const u8* vb0 = vb_table + static_cast<std::size_t>(vb_idx_arr[0]) * kVbEntryStride;
-        const u32 vb0_layout_idx = *reinterpret_cast<const u32*>(vb0 + kVbEntryLayoutIdxOffset);
-        const u32 vb0_stride = *reinterpret_cast<const u32*>(vb0 + kVbEntryVertexStrideOffset);
-        const u32 vb0_base_vtx = *reinterpret_cast<const u32*>(vb0 + kVbEntryBaseVertexOffset);
-        const u8* vb0_gpu_obj =
-            *reinterpret_cast<const u8* const*>(vb0 + kVbEntryGpuBufObjOffset);
-        const u32 vb0_byte_off = *reinterpret_cast<const u32*>(vb0 + kVbEntryByteOffsetOffset);
-        const u32 vb0_vert_cnt = *reinterpret_cast<const u32*>(vb0 + kVbEntryVertexCountOffset);
-        if (!IsSaneGuestPtr(vb0_gpu_obj) || vb0_vert_cnt == 0u) {
-            ++g_cpu1_stage.snap.fb_unsupported_vfmt;
-            if (is_audit) {
-                LogAuditUnsupportedVfmt(model_res, m, "bad_vb0_obj", num_vbs, vb0_layout_idx,
-                                        vb0_stride, false, 0u, 0u, layout_table, layout_count);
-            }
-            continue;
-        }
-        // Guard 2b: mutable/dynamic vertex buffer (`FaceGenMeshJob::UploadVb` `0x1449190`).
-        if (vb0_gpu_obj[kRefBufIsMutableVbOffset] != 0u) {
-            ++g_cpu1_stage.snap.fb_chrmake_morph;
-            continue;
-        }
-        const u64 vb0_gpu_base = reinterpret_cast<u64>(
-            *reinterpret_cast<const void* const*>(vb0_gpu_obj + kRefBufGpuBaseAddrOffset));
-        const u32 vb0_req_size =
-            *reinterpret_cast<const u32*>(vb0_gpu_obj + kRefBufRequestedSizeOffset);
-        const u64 vb0_folded_off = static_cast<u64>(vb0_byte_off) +
-                                   static_cast<u64>(vb0_base_vtx) * static_cast<u64>(vb0_stride);
-
-        const bool has_vb1 = (num_vbs >= 2u && vb_idx_arr[1] >= 0);
-        u32 vb1_layout_idx = 0u;
-        u32 vb1_stride = 0u;
-        u32 vb1_vert_cnt = 0u;
-        u64 vb1_va = 0u;
-        u32 vb1_bytes = 0u;
-        if (has_vb1) {
-            const u8* vb1 = vb_table + static_cast<std::size_t>(vb_idx_arr[1]) * kVbEntryStride;
-            vb1_layout_idx = *reinterpret_cast<const u32*>(vb1 + kVbEntryLayoutIdxOffset);
-            vb1_stride = *reinterpret_cast<const u32*>(vb1 + kVbEntryVertexStrideOffset);
-            const u32 vb1_base_vtx = *reinterpret_cast<const u32*>(vb1 + kVbEntryBaseVertexOffset);
-            const u8* vb1_gpu_obj =
-                *reinterpret_cast<const u8* const*>(vb1 + kVbEntryGpuBufObjOffset);
-            const u32 vb1_byte_off = *reinterpret_cast<const u32*>(vb1 + kVbEntryByteOffsetOffset);
-            vb1_vert_cnt = *reinterpret_cast<const u32*>(vb1 + kVbEntryVertexCountOffset);
-            if (!IsSaneGuestPtr(vb1_gpu_obj) || vb1_vert_cnt == 0u) {
-                ++g_cpu1_stage.snap.fb_unsupported_vfmt;
-                if (is_audit) {
-                    LogAuditUnsupportedVfmt(model_res, m, "bad_vb1_obj", num_vbs, vb0_layout_idx,
-                                            vb0_stride, true, vb1_layout_idx, vb1_stride,
-                                            layout_table, layout_count);
+            for (s32 m = 0; m < mesh_count; ++m) {
+                const u8* me = mesh_table + static_cast<std::size_t>(m) * kMeshEntryStride;
+                if ((*reinterpret_cast<const u32*>(me + kMeshEntryFlagsOffset) & 1u) == 0u) {
+                    continue;
                 }
-                continue;
-            }
-            if (vb1_gpu_obj[kRefBufIsMutableVbOffset] != 0u) {
-                ++g_cpu1_stage.snap.fb_chrmake_morph;
-                continue;
-            }
-            const u64 vb1_gpu_base = reinterpret_cast<u64>(
-                *reinterpret_cast<const void* const*>(vb1_gpu_obj + kRefBufGpuBaseAddrOffset));
-            const u32 vb1_req_size =
-                *reinterpret_cast<const u32*>(vb1_gpu_obj + kRefBufRequestedSizeOffset);
-            const u64 vb1_folded_off = static_cast<u64>(vb1_byte_off) +
-                                       static_cast<u64>(vb1_base_vtx) * static_cast<u64>(vb1_stride);
-            const u32 eff_v1 = std::min(vb0_vert_cnt, vb1_vert_cnt);
-            const u64 span1 = static_cast<u64>(eff_v1) * static_cast<u64>(vb1_stride);
-            if (vb1_gpu_base == 0ULL || span1 == 0ULL || vb1_folded_off + span1 > vb1_req_size) {
-                ++g_cpu1_stage.snap.fb_unsupported_vfmt;
-                if (is_audit) {
-                    LogAuditUnsupportedVfmt(model_res, m, "bad_vb1_span", num_vbs, vb0_layout_idx,
-                                            vb0_stride, true, vb1_layout_idx, vb1_stride,
-                                            layout_table, layout_count);
+                if ((*reinterpret_cast<const u16*>(me + kMeshEntryLodMaskOffset) & 0x7u) == 0u) {
+                    continue;
                 }
-                continue;
-            }
-            vb1_va = vb1_gpu_base + vb1_folded_off;
-            vb1_bytes = static_cast<u32>(span1);
-        }
+                const bool me_is_skinned =
+                    (me[kMeshEntryHasInvBindOffset] != 0u) ||
+                    (*reinterpret_cast<const u16*>(me + kMeshEntryPaletteCountOffset) != 0u);
+                if (!me_is_skinned) {
+                    continue;
+                }
+                const u16 mat_idx = *reinterpret_cast<const u16*>(me + kMeshEntryMatIndexOffset);
+                if (mat_idx >= mat_table_count) {
+                    continue;
+                }
+                const auto* mat = static_cast<const u8*>(mat_table[mat_idx]);
+                if (!IsSaneGuestPtr(mat)) {
+                    continue;
+                }
+                const u64 mlo = *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset);
+                const u64 mhi = *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset + 8u);
+                if (((mlo & disp_lo) | (mhi & disp_hi)) == 0ULL) {
+                    continue;
+                }
 
-        const u32 eff_vert_cnt = has_vb1 ? std::min(vb0_vert_cnt, vb1_vert_cnt) : vb0_vert_cnt;
-        const u64 span0 = static_cast<u64>(eff_vert_cnt) * static_cast<u64>(vb0_stride);
-        if (vb0_gpu_base == 0ULL || span0 == 0ULL || vb0_folded_off + span0 > vb0_req_size) {
-            ++g_cpu1_stage.snap.fb_unsupported_vfmt;
-            if (is_audit) {
-                LogAuditUnsupportedVfmt(model_res, m, "bad_vb0_span", num_vbs, vb0_layout_idx,
-                                        vb0_stride, has_vb1, vb1_layout_idx, vb1_stride,
-                                        layout_table, layout_count);
-            }
-            continue;
-        }
-        const u64 vb0_va = vb0_gpu_base + vb0_folded_off;
-        const u32 vb0_bytes = static_cast<u32>(span0);
+                ++g_cpu1_stage.snap.total_skinned_submeshes;
 
-        const ParsedSkinnedVfmt vfmt = ParseSkinnedVertexLayout(
-            layout_table, layout_count, vb0_layout_idx, vb0_stride, has_vb1, vb1_layout_idx,
-            vb1_stride);
-        if (!vfmt.valid) {
-            ++g_cpu1_stage.snap.fb_unsupported_vfmt;
-            if (is_audit) {
-                LogAuditUnsupportedVfmt(model_res, m, "layout_mismatch", num_vbs, vb0_layout_idx,
-                                        vb0_stride, has_vb1, vb1_layout_idx, vb1_stride,
-                                        layout_table, layout_count);
-            }
-            continue;
-        }
+                // Guard 1: Per-submesh Havok / XPBD Cloth (`0xfd4710`).
+                const u16 group_sub_idx =
+                    *reinterpret_cast<const u16*>(me + kMeshEntryGroupSubIdxOffset);
+                if (cloth_provider.IsSubmeshCloth(group_sub_idx)) {
+                    ++g_cpu1_stage.snap.fb_xpbd_cloth;
+                    continue;
+                }
+                // Guard 2: ChrMake / FaceGen morph targets.
+                if (model_chrmake_morph) {
+                    ++g_cpu1_stage.snap.fb_chrmake_morph;
+                    continue;
+                }
 
-        if (g_cpu1_stage.snap.tasks.size() >= max_tasks) {
-            ++g_cpu1_stage.snap.fb_over_budget;
-            continue;
-        }
+                const u16 num_vbs = *reinterpret_cast<const u16*>(me + kMeshEntryNumVbsOffset);
+                const s32* vb_idx_arr =
+                    *reinterpret_cast<const s32* const*>(me + kMeshEntryVbIdxArrOffset);
+                if (num_vbs == 0u || num_vbs > 2u || !IsSaneGuestPtr(vb_idx_arr) ||
+                    vb_idx_arr[0] < 0) {
+                    ++g_cpu1_stage.snap.fb_unsupported_vfmt;
+                    if (is_audit) {
+                        LogAuditUnsupportedVfmt(model_res, m, "bad_num_vbs", num_vbs, 0u, 0u, false,
+                                                0u, 0u, layout_table, layout_count);
+                    }
+                    continue;
+                }
 
-        // Resolve finalized 3x4 bone palette from `skin_cache` `shadow_buf` (deduplicated per entity).
-        u32 task_bone_base = 0u;
-        u32 task_bone_count = 0u;
-        if (shadow_buf_bones == nullptr) {
-            ++g_cpu1_stage.snap.fb_no_bone_palette;
-            if (is_audit) {
-                if (no_bone_reason == NoBoneReason::NotGlobal) {
-                    ++loc_nb_ng;
-                } else if (no_bone_reason == NoBoneReason::NullShadow) {
-                    ++loc_nb_nsh;
+                const u8* vb0 = vb_table + static_cast<std::size_t>(vb_idx_arr[0]) * kVbEntryStride;
+                const u32 vb0_layout_idx =
+                    *reinterpret_cast<const u32*>(vb0 + kVbEntryLayoutIdxOffset);
+                const u32 vb0_stride =
+                    *reinterpret_cast<const u32*>(vb0 + kVbEntryVertexStrideOffset);
+                const u32 vb0_base_vtx =
+                    *reinterpret_cast<const u32*>(vb0 + kVbEntryBaseVertexOffset);
+                const u8* vb0_gpu_obj =
+                    *reinterpret_cast<const u8* const*>(vb0 + kVbEntryGpuBufObjOffset);
+                const u32 vb0_byte_off =
+                    *reinterpret_cast<const u32*>(vb0 + kVbEntryByteOffsetOffset);
+                const u32 vb0_vert_cnt =
+                    *reinterpret_cast<const u32*>(vb0 + kVbEntryVertexCountOffset);
+                if (!IsSaneGuestPtr(vb0_gpu_obj) || vb0_vert_cnt == 0u) {
+                    ++g_cpu1_stage.snap.fb_unsupported_vfmt;
+                    if (is_audit) {
+                        LogAuditUnsupportedVfmt(model_res, m, "bad_vb0_obj", num_vbs,
+                                                vb0_layout_idx, vb0_stride, false, 0u, 0u,
+                                                layout_table, layout_count);
+                    }
+                    continue;
+                }
+                if (vb0_gpu_obj[kRefBufIsMutableVbOffset] != 0u) {
+                    ++g_cpu1_stage.snap.fb_chrmake_morph;
+                    continue;
+                }
+                const u64 vb0_gpu_base = reinterpret_cast<u64>(
+                    *reinterpret_cast<const void* const*>(vb0_gpu_obj + kRefBufGpuBaseAddrOffset));
+                const u32 vb0_req_size =
+                    *reinterpret_cast<const u32*>(vb0_gpu_obj + kRefBufRequestedSizeOffset);
+                const u64 vb0_folded_off = static_cast<u64>(vb0_byte_off) +
+                                           static_cast<u64>(vb0_base_vtx) *
+                                               static_cast<u64>(vb0_stride);
+
+                const bool has_vb1 = (num_vbs >= 2u && vb_idx_arr[1] >= 0);
+                u32 vb1_layout_idx = 0u;
+                u32 vb1_stride = 0u;
+                u32 vb1_vert_cnt = 0u;
+                u64 vb1_va = 0u;
+                u32 vb1_bytes = 0u;
+                if (has_vb1) {
+                    const u8* vb1 =
+                        vb_table + static_cast<std::size_t>(vb_idx_arr[1]) * kVbEntryStride;
+                    vb1_layout_idx =
+                        *reinterpret_cast<const u32*>(vb1 + kVbEntryLayoutIdxOffset);
+                    vb1_stride =
+                        *reinterpret_cast<const u32*>(vb1 + kVbEntryVertexStrideOffset);
+                    const u32 vb1_base_vtx =
+                        *reinterpret_cast<const u32*>(vb1 + kVbEntryBaseVertexOffset);
+                    const u8* vb1_gpu_obj =
+                        *reinterpret_cast<const u8* const*>(vb1 + kVbEntryGpuBufObjOffset);
+                    const u32 vb1_byte_off =
+                        *reinterpret_cast<const u32*>(vb1 + kVbEntryByteOffsetOffset);
+                    vb1_vert_cnt = *reinterpret_cast<const u32*>(vb1 + kVbEntryVertexCountOffset);
+                    if (!IsSaneGuestPtr(vb1_gpu_obj) || vb1_vert_cnt == 0u) {
+                        ++g_cpu1_stage.snap.fb_unsupported_vfmt;
+                        if (is_audit) {
+                            LogAuditUnsupportedVfmt(model_res, m, "bad_vb1_obj", num_vbs,
+                                                    vb0_layout_idx, vb0_stride, true,
+                                                    vb1_layout_idx, vb1_stride, layout_table,
+                                                    layout_count);
+                        }
+                        continue;
+                    }
+                    if (vb1_gpu_obj[kRefBufIsMutableVbOffset] != 0u) {
+                        ++g_cpu1_stage.snap.fb_chrmake_morph;
+                        continue;
+                    }
+                    const u64 vb1_gpu_base = reinterpret_cast<u64>(
+                        *reinterpret_cast<const void* const*>(vb1_gpu_obj +
+                                                              kRefBufGpuBaseAddrOffset));
+                    const u32 vb1_req_size =
+                        *reinterpret_cast<const u32*>(vb1_gpu_obj + kRefBufRequestedSizeOffset);
+                    const u64 vb1_folded_off = static_cast<u64>(vb1_byte_off) +
+                                               static_cast<u64>(vb1_base_vtx) *
+                                                   static_cast<u64>(vb1_stride);
+                    const u32 eff_v1 = std::min(vb0_vert_cnt, vb1_vert_cnt);
+                    const u64 span1 = static_cast<u64>(eff_v1) * static_cast<u64>(vb1_stride);
+                    if (vb1_gpu_base == 0ULL || span1 == 0ULL ||
+                        vb1_folded_off + span1 > vb1_req_size) {
+                        ++g_cpu1_stage.snap.fb_unsupported_vfmt;
+                        if (is_audit) {
+                            LogAuditUnsupportedVfmt(model_res, m, "bad_vb1_span", num_vbs,
+                                                    vb0_layout_idx, vb0_stride, true,
+                                                    vb1_layout_idx, vb1_stride, layout_table,
+                                                    layout_count);
+                        }
+                        continue;
+                    }
+                    vb1_va = vb1_gpu_base + vb1_folded_off;
+                    vb1_bytes = static_cast<u32>(span1);
+                }
+
+                const u32 eff_vert_cnt =
+                    has_vb1 ? std::min(vb0_vert_cnt, vb1_vert_cnt) : vb0_vert_cnt;
+                const u64 span0 = static_cast<u64>(eff_vert_cnt) * static_cast<u64>(vb0_stride);
+                if (vb0_gpu_base == 0ULL || span0 == 0ULL ||
+                    vb0_folded_off + span0 > vb0_req_size) {
+                    ++g_cpu1_stage.snap.fb_unsupported_vfmt;
+                    if (is_audit) {
+                        LogAuditUnsupportedVfmt(model_res, m, "bad_vb0_span", num_vbs,
+                                                vb0_layout_idx, vb0_stride, has_vb1, vb1_layout_idx,
+                                                vb1_stride, layout_table, layout_count);
+                    }
+                    continue;
+                }
+                const u64 vb0_va = vb0_gpu_base + vb0_folded_off;
+                const u32 vb0_bytes = static_cast<u32>(span0);
+
+                const ParsedSkinnedVfmt vfmt = ParseSkinnedVertexLayout(
+                    layout_table, layout_count, vb0_layout_idx, vb0_stride, has_vb1, vb1_layout_idx,
+                    vb1_stride);
+                if (!vfmt.valid) {
+                    ++g_cpu1_stage.snap.fb_unsupported_vfmt;
+                    if (is_audit) {
+                        LogAuditUnsupportedVfmt(model_res, m, "layout_mismatch", num_vbs,
+                                                vb0_layout_idx, vb0_stride, has_vb1, vb1_layout_idx,
+                                                vb1_stride, layout_table, layout_count);
+                    }
+                    continue;
+                }
+
+                // STRICT CPU-1 BUDGET INVARIANT: never admit (or skip legacy shadow draws for)
+                // any submesh that exceeds the frame's safe vertex/task/bone capacity!
+                if (g_cpu1_stage.snap.tasks.size() >= max_tasks ||
+                    static_cast<u64>(g_cpu1_stage.snap.total_verts_planned) + eff_vert_cnt >
+                        cpu1_vert_cap) {
+                    ++g_cpu1_stage.snap.fb_over_budget;
+                    continue;
+                }
+
+                // Resolve finalized 3x4 bone palette from `skin_cache` `shadow_buf`.
+                u32 task_bone_base = 0u;
+                u32 task_bone_count = 0u;
+                if (shadow_buf_bones == nullptr) {
+                    ++g_cpu1_stage.snap.fb_no_bone_palette;
+                    if (is_audit) {
+                        if (no_bone_reason == NoBoneReason::NotGlobal) {
+                            ++loc_nb_ng;
+                        } else if (no_bone_reason == NoBoneReason::NullShadow) {
+                            ++loc_nb_nsh;
+                        } else {
+                            ++loc_nb_oth;
+                        }
+                    }
+                    continue;
+                }
+                const u32 bcnt = static_cast<u32>(model_bone_count);
+                if (cached_global_bones_valid) {
+                    task_bone_base = cached_global_bone_base;
+                    task_bone_count = cached_global_bone_count;
                 } else {
-                    ++loc_nb_oth;
+                    if (g_cpu1_stage.snap.bones.size() + bcnt > max_bones) {
+                        ++g_cpu1_stage.snap.fb_over_budget;
+                        continue;
+                    }
+                    const u32 base_idx = static_cast<u32>(g_cpu1_stage.snap.bones.size());
+                    g_cpu1_stage.snap.bones.resize(base_idx + bcnt);
+                    std::memcpy(g_cpu1_stage.snap.bones.data() + base_idx, shadow_buf_bones,
+                                static_cast<std::size_t>(bcnt) * sizeof(GpuSkinBone3x4));
+                    task_bone_base = base_idx;
+                    task_bone_count = bcnt;
+                    cached_global_bones_valid = true;
+                    cached_global_bone_base = base_idx;
+                    cached_global_bone_count = bcnt;
+                    ++g_cpu1_stage.snap.shadow_buf_bone_hits;
+                }
+
+                const GpuSkinEntityKey ekey{
+                    reinterpret_cast<u64>(entity_id),
+                    reinterpret_cast<u64>(model_res),
+                    static_cast<u32>(m),
+                    eff_vert_cnt,
+                };
+                const u32 ehash_lo = static_cast<u32>(GpuSkinEntityKeyHash{}(ekey));
+
+                GpuSkinningCpuTask cpu_task{};
+                cpu_task.key = ekey;
+                cpu_task.src_vb0_va = vb0_va;
+                cpu_task.src_vb1_va = vb1_va;
+                cpu_task.src_vb0_bytes = vb0_bytes;
+                cpu_task.src_vb1_bytes = vb1_bytes;
+                cpu_task.bone_base_idx = task_bone_base;
+                cpu_task.bone_count = task_bone_count;
+                cpu_task.strides_packed = PackGpuSkinStrides(vfmt.vb0_stride, vfmt.vb1_stride);
+                cpu_task.attr_pack0 =
+                    PackGpuSkinAttr0(vfmt.pos_off, vfmt.nrm_off, vfmt.tan_off, vfmt.bi_off);
+                cpu_task.attr_pack1 = PackGpuSkinAttr1(vfmt.bw_off, vfmt.flags);
+                cpu_task.entity_hash_lo = ehash_lo;
+
+                g_cpu1_stage.snap.tasks.push_back(cpu_task);
+                g_cpu1_stage.snap.total_verts_planned += eff_vert_cnt;
+                ++g_cpu1_stage.snap.covered_submeshes;
+                if (has_vb1) {
+                    ++g_cpu1_stage.snap.dual_stream_tasks;
+                } else {
+                    ++g_cpu1_stage.snap.single_stream_tasks;
+                }
+                if (vfmt.bone_idx_u16) {
+                    ++g_cpu1_stage.snap.u16_bone_idx_tasks;
                 }
             }
-            continue;
+
+            it->second.first_task_idx = first_task_idx;
+            it->second.task_count =
+                static_cast<u32>(g_cpu1_stage.snap.tasks.size()) - first_task_idx;
         }
-        const u32 bcnt = static_cast<u32>(model_bone_count);
-        if (cached_global_bones_valid) {
-            task_bone_base = cached_global_bone_base;
-            task_bone_count = cached_global_bone_count;
-        } else {
-            if (g_cpu1_stage.snap.bones.size() + bcnt > max_bones) {
-                ++g_cpu1_stage.snap.fb_over_budget;
-                continue;
+
+        // Phase B (Step 3.2A): Emit opaque Skinned Shadow MDI draws for THIS armed shadow view
+        // (`pass_id` in `1..0x34` or `0x3d`) reusing the model's already-collected skinning tasks.
+        const CollectedModelRecord rec = it->second;
+        if (armed_view_idx != 0xFFFFFFFFu &&
+            armed_view_idx < g_cpu1_stage.snap.shadow_views.size() && rec.task_count > 0u &&
+            model_res[kModelResLayer24FlagOffset] == 0u) {
+            const u8* ib_table =
+                *reinterpret_cast<const u8* const*>(model_res + kModelResIbTableOffset);
+            if (IsSaneGuestPtr(ib_table)) {
+                const u32 max_lod =
+                    *reinterpret_cast<const u32*>(model_res + kModelResMaxLodOffset);
+                const u32 lod_bitmask =
+                    *reinterpret_cast<const u32*>(model_res + kModelResLodBitmaskOffset);
+                const u32 effective_lod =
+                    ResolveFlverEffectiveLod(requested_lod, max_lod, lod_bitmask);
+
+                std::vector<GpuSkinShadowCpuDraw> pending_model_draws;
+                pending_model_draws.reserve(rec.task_count);
+                u32 total_vis_shadow_subs = 0u;
+                u32 covered_vis_shadow_subs = 0u;
+                u64 cov_lo = 0ULL;
+                u64 cov_hi = 0ULL;
+
+                for (s32 m = 0; m < mesh_count; ++m) {
+                    const u8* me = mesh_table + static_cast<std::size_t>(m) * kMeshEntryStride;
+                    if ((*reinterpret_cast<const u32*>(me + kMeshEntryFlagsOffset) & 1u) == 0u) {
+                        continue;
+                    }
+                    const u16 entry_lod_mask =
+                        *reinterpret_cast<const u16*>(me + kMeshEntryLodMaskOffset);
+                    if (effective_lod >= 16u || ((entry_lod_mask >> effective_lod) & 1u) == 0u) {
+                        continue;
+                    }
+                    if (m < 64) {
+                        if (((vis_lo >> static_cast<u32>(m)) & 1ULL) == 0ULL) {
+                            continue;
+                        }
+                    } else if (m < 128) {
+                        if (((vis_hi >> static_cast<u32>(m - 64)) & 1ULL) == 0ULL) {
+                            continue;
+                        }
+                    }
+                    const u16 mat_idx =
+                        *reinterpret_cast<const u16*>(me + kMeshEntryMatIndexOffset);
+                    if (mat_idx >= mat_table_count) {
+                        continue;
+                    }
+                    const auto* mat = static_cast<const u8*>(mat_table[mat_idx]);
+                    if (!IsSaneGuestPtr(mat)) {
+                        continue;
+                    }
+                    const u64 mlo = *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset);
+                    const u64 mhi =
+                        *reinterpret_cast<const u64*>(mat + kResolvedMatDispMaskOffset + 8u);
+                    if (((mlo & disp_lo) | (mhi & disp_hi)) == 0ULL) {
+                        continue;
+                    }
+                    const u32 mat_flags =
+                        *reinterpret_cast<const u32*>(mat + kResolvedMatFlagsOffset);
+                    if ((mat_flags & shadow_mat_mask) == 0u) {
+                        continue; // Non-shadow submesh (e.g. forward/additive 0x08 or decal 0x40)
+                    }
+                    ++total_vis_shadow_subs;
+
+                    // Step 3.2A: strictly Opaque (`matFlags == 1u && info8c == 0u`, `vs 6c62a79f`).
+                    // Alpha-Cutout (`vs 6db4522d`), cloth, ChrMake, rigid, or over-budget submeshes
+                    // stay untouched on legacy shadow rendering.
+                    if (m >= 128 || mat_flags != 1u) {
+                        continue;
+                    }
+                    const u8* flver_mat = *reinterpret_cast<const u8* const*>(
+                        mat + kResolvedMatFlverMatPtrOffset);
+                    if (!IsSaneGuestPtr(flver_mat) ||
+                        *reinterpret_cast<const u32*>(flver_mat + kFlverMatAlphaTestFlagOffset) !=
+                            0u) {
+                        continue;
+                    }
+
+                    // Locate this submesh's admitted skinning task in `snap.tasks`.
+                    u32 found_task_idx = 0xFFFFFFFFu;
+                    for (u32 ti = 0u; ti < rec.task_count; ++ti) {
+                        const u32 cand = rec.first_task_idx + ti;
+                        if (g_cpu1_stage.snap.tasks[cand].key.mesh_idx == static_cast<u32>(m)) {
+                            found_task_idx = cand;
+                            break;
+                        }
+                    }
+                    if (found_task_idx == 0xFFFFFFFFu) {
+                        continue; // Not skinned (cloth / ChrMake / vfmt / bone / over-budget)
+                    }
+
+                    const u16 num_ibs = *reinterpret_cast<const u16*>(me + kMeshEntryNumIbsOffset);
+                    const s32* ib_idx_arr =
+                        *reinterpret_cast<const s32* const*>(me + kMeshEntryIbIdxArrOffset);
+                    if (num_ibs == 0u || num_ibs > 32u || !IsSaneGuestPtr(ib_idx_arr)) {
+                        continue;
+                    }
+
+                    const std::size_t draws_mark = pending_model_draws.size();
+                    bool sub_unsupported = false;
+                    u32 sub_ib_matched = 0u;
+                    for (u32 ii = 0u; ii < num_ibs; ++ii) {
+                        const s32 ib_idx = ib_idx_arr[ii];
+                        if (ib_idx < 0) {
+                            continue;
+                        }
+                        const u8* ibe = ib_table + (static_cast<std::size_t>(ib_idx) << 5u);
+                        const s32 ib_flags =
+                            *reinterpret_cast<const s32*>(ibe + kIbEntryFlagsOffset);
+                        if (ib_flags < 0) {
+                            continue; // Edge/debug FaceSet skipped in normal shadow pass (sub_21d0640)
+                        }
+                        const u32 entry_lod = (static_cast<u32>(ib_flags) >> 24u) & 0xFu;
+                        if (entry_lod != effective_lod) {
+                            continue;
+                        }
+                        const u32 topo =
+                            *reinterpret_cast<const u32*>(ibe + kIbEntryTopologyOffset);
+                        const u32 fmt = *reinterpret_cast<const u32*>(ibe + kIbEntryFormatOffset);
+                        const u32 cull =
+                            *reinterpret_cast<const u32*>(ibe + kIbEntryCullModeOffset);
+                        const u32 idx_cnt =
+                            *reinterpret_cast<const u32*>(ibe + kIbEntryIndexCountOffset);
+                        const u32 sub_start =
+                            *reinterpret_cast<const u32*>(ibe + kIbEntrySubStartIdxOffset);
+                        const u8* ib_wrap = *reinterpret_cast<const u8* const*>(
+                            ibe + kIbEntryWrapperPtrOffset);
+                        // Only TriangleList (4) + u16 (0x39) / u32 (0x2a) + CullNone (0) / CullBack (2).
+                        if (topo != 4u || (fmt != 0x39u && fmt != 0x2au) ||
+                            (cull != 0u && cull != 2u) || idx_cnt < 3u || !IsSaneGuestPtr(ib_wrap)) {
+                            sub_unsupported = true;
+                            break;
+                        }
+                        const u32 base_start = *reinterpret_cast<const u32*>(
+                            ib_wrap + kIbWrapperBaseStartIdxOffset);
+                        const u8* ib_gpu_obj = *reinterpret_cast<const u8* const*>(
+                            ib_wrap + kIbWrapperGpuBufObjOffset);
+                        if (!IsSaneGuestPtr(ib_gpu_obj)) {
+                            sub_unsupported = true;
+                            break;
+                        }
+                        const u64 ib_gpu_base = reinterpret_cast<u64>(
+                            *reinterpret_cast<const void* const*>(ib_gpu_obj +
+                                                                  kRefBufGpuBaseAddrOffset));
+                        const u32 ib_req_size = *reinterpret_cast<const u32*>(
+                            ib_gpu_obj + kRefBufRequestedSizeOffset);
+                        const u32 first_idx = base_start + sub_start;
+                        const u64 idx_stride = (fmt == 0x2au) ? 4ULL : 2ULL;
+                        const u64 byte_end =
+                            (static_cast<u64>(first_idx) + static_cast<u64>(idx_cnt)) * idx_stride;
+                        if (ib_gpu_base == 0ULL || ib_req_size == 0u || byte_end > ib_req_size) {
+                            sub_unsupported = true;
+                            break;
+                        }
+
+                        GpuSkinShadowCpuDraw sdraw{};
+                        sdraw.view_idx = armed_view_idx;
+                        sdraw.task_idx = found_task_idx;
+                        sdraw.ib_va = ib_gpu_base;
+                        sdraw.ib_bytes = ib_req_size;
+                        sdraw.first_index = first_idx;
+                        sdraw.index_count = idx_cnt;
+                        sdraw.is_u32 = (fmt == 0x2au) ? 1u : 0u;
+                        sdraw.cull_none = (cull == 0u) ? 1u : 0u;
+                        pending_model_draws.push_back(sdraw);
+                        ++sub_ib_matched;
+                    }
+
+                    if (sub_unsupported || sub_ib_matched == 0u) {
+                        pending_model_draws.resize(draws_mark);
+                        continue;
+                    }
+                    ++covered_vis_shadow_subs;
+                    if (m < 64) {
+                        cov_lo |= (1ULL << static_cast<u32>(m));
+                    } else {
+                        cov_hi |= (1ULL << static_cast<u32>(m - 64));
+                    }
+                }
+
+                const bool all_covered =
+                    (total_vis_shadow_subs > 0u) &&
+                    (covered_vis_shadow_subs == total_vis_shadow_subs);
+                const bool partial_covered =
+                    allow_mixed_skip && (covered_vis_shadow_subs > 0u) && !all_covered;
+                if ((all_covered || partial_covered) && !pending_model_draws.empty()) {
+                    const u32 added = static_cast<u32>(pending_model_draws.size());
+                    g_cpu1_stage.snap.shadow_draws.insert(g_cpu1_stage.snap.shadow_draws.end(),
+                                                          pending_model_draws.begin(),
+                                                          pending_model_draws.end());
+                    g_cpu1_stage.snap.shadow_view_draw_counts[armed_view_idx] += added;
+                    g_cpu1_stage.snap.shadow_draws_recorded += added;
+                    g_cpu1_stage.snap.shadow_submeshes_skipped_total += covered_vis_shadow_subs;
+                    if (all_covered) {
+                        ++g_cpu1_stage.snap.shadow_models_skipped_full;
+                        shadow_res.skip_entire_shadow_emit = true;
+                    } else {
+                        shadow_res.clear_vis_lo = cov_lo;
+                        shadow_res.clear_vis_hi = cov_hi;
+                    }
+                }
             }
-            const u32 base_idx = static_cast<u32>(g_cpu1_stage.snap.bones.size());
-            g_cpu1_stage.snap.bones.resize(base_idx + bcnt);
-            std::memcpy(g_cpu1_stage.snap.bones.data() + base_idx, shadow_buf_bones,
-                        static_cast<std::size_t>(bcnt) * sizeof(GpuSkinBone3x4));
-            task_bone_base = base_idx;
-            task_bone_count = bcnt;
-            cached_global_bones_valid = true;
-            cached_global_bone_base = base_idx;
-            cached_global_bone_count = bcnt;
-            ++g_cpu1_stage.snap.shadow_buf_bone_hits;
-        }
-
-        const GpuSkinEntityKey ekey{
-            reinterpret_cast<u64>(entity_id),
-            reinterpret_cast<u64>(model_res),
-            static_cast<u32>(m),
-            eff_vert_cnt,
-        };
-        const u32 ehash_lo = static_cast<u32>(GpuSkinEntityKeyHash{}(ekey));
-
-        GpuSkinningCpuTask cpu_task{};
-        cpu_task.key = ekey;
-        cpu_task.src_vb0_va = vb0_va;
-        cpu_task.src_vb1_va = vb1_va;
-        cpu_task.src_vb0_bytes = vb0_bytes;
-        cpu_task.src_vb1_bytes = vb1_bytes;
-        cpu_task.bone_base_idx = task_bone_base;
-        cpu_task.bone_count = task_bone_count;
-        cpu_task.strides_packed = PackGpuSkinStrides(vfmt.vb0_stride, vfmt.vb1_stride);
-        cpu_task.attr_pack0 =
-            PackGpuSkinAttr0(vfmt.pos_off, vfmt.nrm_off, vfmt.tan_off, vfmt.bi_off);
-        cpu_task.attr_pack1 = PackGpuSkinAttr1(vfmt.bw_off, vfmt.flags);
-        cpu_task.entity_hash_lo = ehash_lo;
-
-        g_cpu1_stage.snap.tasks.push_back(cpu_task);
-        ++g_cpu1_stage.snap.covered_submeshes;
-        if (has_vb1) {
-            ++g_cpu1_stage.snap.dual_stream_tasks;
-        } else {
-            ++g_cpu1_stage.snap.single_stream_tasks;
-        }
-        if (vfmt.bone_idx_u16) {
-            ++g_cpu1_stage.snap.u16_bone_idx_tasks;
         }
     }
 
@@ -942,15 +1274,24 @@ void CollectGpuSkinningModelGlobal(const void* entity_id, const u8* model_res,
         g_audit_cov.nb_null_shadow += loc_nb_nsh;
         g_audit_cov.nb_other += loc_nb_oth;
     }
+    return shadow_res;
 }
 
 u64 SealGpuSkinningFrameGlobal() noexcept {
     if (!GpuSkinningEnabledGlobal()) [[likely]] {
         return 0ULL;
     }
+    for (auto& slot : g_armed_shadow_view_by_pass) {
+        slot.store(0u, std::memory_order_release);
+    }
     GpuSkinningCpuSnapshot sealed{};
+    u64 seq = 0ULL;
     {
         std::scoped_lock lk(g_cpu1_stage.mutex);
+        seq = g_cpu1_stage.pending_seq++;
+        if (g_cpu1_stage.pending_seq == 0ULL) {
+            g_cpu1_stage.pending_seq = 1ULL;
+        }
         sealed = std::move(g_cpu1_stage.snap);
         g_cpu1_stage.snap = GpuSkinningCpuSnapshot{};
         g_cpu1_stage.seen_models.clear();
@@ -961,7 +1302,7 @@ u64 SealGpuSkinningFrameGlobal() noexcept {
         g_audit_cov.seen_res_last = std::move(g_audit_cov.seen_res_cur);
         g_audit_cov.seen_res_cur.clear();
     }
-    return g_skin_seq_ring.Publish(std::move(sealed));
+    return g_skin_seq_ring.PublishWithSeq(seq, std::move(sealed));
 }
 
 std::optional<GpuSkinningCpuSnapshot> FetchGpuSkinningSnapshotForTest(u64 seq) {
@@ -1108,8 +1449,9 @@ void AuditObservePlaybackDrawGlobal(GpuSkinAuditDrawSrc src, const u8* model_res
 // VkGpuSkinningPass (CPU 3 Vulkan Compute Executor)
 // ============================================================================
 
-VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& scheduler_)
-    : instance{instance_}, scheduler{scheduler_} {
+VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& scheduler_,
+                                     Runtime& runtime_)
+    : instance{instance_}, scheduler{scheduler_}, runtime{runtime_} {
     const GpuSkinningMode requested = ParseGpuSkinningModeEnv();
     const bool tight_vram = instance.IsTightVramDevice();
     pool_ = ComputeGpuSkinningPoolProfile(tight_vram);
@@ -1138,6 +1480,10 @@ VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& sched
         std::scoped_lock alk(g_audit_cov.mutex);
         g_audit_cov.ResetAll();
     }
+    for (auto& s : g_armed_shadow_view_by_pass) {
+        s.store(0u, std::memory_order_release);
+    }
+    g_gpu_skinning_max_verts.store(pool_.max_vertices, std::memory_order_release);
     g_gpu_skinning_max_tasks.store(pool_.max_tasks, std::memory_order_release);
     g_gpu_skinning_max_bones.store(pool_.max_bones, std::memory_order_release);
     g_gpu_skinning_mode.store(static_cast<u8>(mode_), std::memory_order_release);
@@ -1145,19 +1491,26 @@ VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& sched
     PublishTelemetry();
 
     std::fprintf(stderr,
-                 "[VkGpuSkinning] initialized (mode=%s, profile=%s, max_verts=%u, max_tasks=%u, "
-                 "max_bones=%u, vram=%.1f MiB [pingpong=%.1f MiB DeviceLocal, ring=%.1f MiB "
-                 "Stream], Phase A dry-run — legacy draws untouched)\n",
+                 "[VkGpuSkinning] initialized (mode=%s, profile=%s, max_verts=%u [cpu1_cap=%u], "
+                 "max_tasks=%u, max_bones=%u, vram=%.1f MiB [pingpong=%.1f MiB DeviceLocal, "
+                 "ring=%.1f MiB Stream], %s)\n",
                  ModeToString(mode_), pool_.tight_vram ? "compact(<=6.5GiB)" : "full",
-                 pool_.max_vertices, pool_.max_tasks, pool_.max_bones,
+                 pool_.max_vertices, Cpu1SafeVertexBudget(pool_.max_vertices), pool_.max_tasks,
+                 pool_.max_bones,
                  static_cast<double>(pool_.TotalBudgetBytes()) / (1024.0 * 1024.0),
                  static_cast<double>(pool_.PingPongVramBytes()) / (1024.0 * 1024.0),
-                 static_cast<double>(pool_.StreamRingBytes()) / (1024.0 * 1024.0));
+                 static_cast<double>(pool_.StreamRingBytes()) / (1024.0 * 1024.0),
+                 (mode_ == GpuSkinningMode::Active)
+                     ? "Phase B Step 3.2A: Skinned Shadow MDI active (live A/B in God Menu)"
+                     : "Phase A dry-run audit — legacy draws untouched");
 }
 
 VkGpuSkinningPass::~VkGpuSkinningPass() {
     g_gpu_skinning_enabled.store(false, std::memory_order_release);
     g_gpu_skinning_mode.store(static_cast<u8>(GpuSkinningMode::Off), std::memory_order_release);
+    for (auto& s : g_armed_shadow_view_by_pass) {
+        s.store(0u, std::memory_order_release);
+    }
     g_skin_seq_ring.Clear();
 
     if (mode_ != GpuSkinningMode::Off && stats_.frames_dispatched > 0u) {
@@ -1176,6 +1529,7 @@ VkGpuSkinningPass::~VkGpuSkinningPass() {
             stderr,
             "[VkGpuSkinning][shutdown] frames=%llu (empty=%llu) | seq_sync=%llu/%llu drop=%llu "
             "ring_waits=%llu | cov=%llu/%llu (%.1f%%) prev_valid=%.1f%% | "
+            "sh_mdi(draws=%llu skip_cpu1=%llu[full=%llu] views=%llu tgt_miss=%llu pipes=%zu) | "
             "fb(xpbd=%llu chrmake=%llu vfmt=%llu bone=%llu budget=%llu unres_vb=%llu) | "
             "peak(verts=%u tasks=%u bones=%u) slots(alloc=%llu retire=%llu live=%u)\n",
             static_cast<unsigned long long>(stats_.frames_dispatched),
@@ -1186,6 +1540,11 @@ VkGpuSkinningPass::~VkGpuSkinningPass() {
             static_cast<unsigned long long>(stats_.ring_waits),
             static_cast<unsigned long long>(stats_.covered_submeshes),
             static_cast<unsigned long long>(stats_.total_submeshes), cov_pct, prev_pct,
+            static_cast<unsigned long long>(stats_.shadow_mdi_draws),
+            static_cast<unsigned long long>(stats_.shadow_skip_cpu1_submeshes),
+            static_cast<unsigned long long>(stats_.shadow_skip_cpu1_full_models),
+            static_cast<unsigned long long>(stats_.shadow_mdi_views),
+            static_cast<unsigned long long>(stats_.shadow_target_misses), shadow_pipelines_.size(),
             static_cast<unsigned long long>(stats_.fb_xpbd_cloth),
             static_cast<unsigned long long>(stats_.fb_chrmake_morph),
             static_cast<unsigned long long>(stats_.fb_unsupported_vfmt),
@@ -1198,9 +1557,15 @@ VkGpuSkinningPass::~VkGpuSkinningPass() {
             slot_allocator_.ActiveSlotCount());
     }
 
-    if (gpu_ready_) {
+    if (gpu_ready_ || shadow_base_ready_) {
         scheduler.Finish();
     }
+    active_shadow_views_.clear();
+    shadow_pipelines_.clear();
+    shadow_fs_vsm_mod_.reset();
+    shadow_fs_pcss_mod_.reset();
+    shadow_vs_mod_.reset();
+    shadow_pipe_layout_.reset();
     audit_src1_rb_buf_.reset();
     audit_src0_rb_buf_.reset();
     audit_verify_rb_buf_.reset();
@@ -1438,6 +1803,8 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
     const GpuSkinningCpuSnapshot& snap = *opt_snap;
 
     // Accumulate CPU-1 coverage & fallback telemetry even on empty frames.
+    active_snap_seq_ = 0u;
+    active_shadow_views_.clear();
     stats_.total_submeshes += snap.total_skinned_submeshes;
     stats_.fb_xpbd_cloth += snap.fb_xpbd_cloth;
     stats_.fb_chrmake_morph += snap.fb_chrmake_morph;
@@ -1449,6 +1816,8 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
     stats_.u16_bone_idx_tasks += snap.u16_bone_idx_tasks;
     stats_.shadow_buf_hits += snap.shadow_buf_bone_hits;
     stats_.mat_array_fallbacks += snap.mat_array_bone_fallbacks;
+    stats_.shadow_skip_cpu1_submeshes += snap.shadow_submeshes_skipped_total;
+    stats_.shadow_skip_cpu1_full_models += snap.shadow_models_skipped_full;
 
     ++skin_frame_idx_;
     curr_bank_ = static_cast<u32>(skin_frame_idx_ & 1ULL);
@@ -1501,6 +1870,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
     // Resolve guest VB BDAs and acquire deterministic curr/prev vertex slots.
     std::vector<GpuSkinDispatchTask> gpu_tasks;
     gpu_tasks.reserve(std::min<std::size_t>(snap.tasks.size(), pool_.max_tasks));
+    std::vector<u32> task_vtx_offsets(snap.tasks.size(), 0xFFFFFFFFu);
 
     u32 total_verts = 0u;
     u32 frame_prev_valid = 0u;
@@ -1567,12 +1937,58 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                 verify_src1 = r1;
             }
         }
+        task_vtx_offsets[i] = acq.vtx_offset;
         gpu_tasks.push_back(dt);
         total_verts += ct.key.vertex_count;
     }
 
     // Retire unseen character/part slots after grace period (0 VRAM leaks on warp/despawn).
     slot_allocator_.RetireStale(skin_frame_idx_);
+
+    // Resolve Skinned Shadow MDI views & per-draw guest index buffers for this exact `snap_seq`.
+    if (!snap.shadow_views.empty() && !snap.shadow_draws.empty()) {
+        active_shadow_views_.resize(snap.shadow_views.size());
+        for (std::size_t v = 0u; v < snap.shadow_views.size(); ++v) {
+            active_shadow_views_[v].desc = snap.shadow_views[v];
+            active_shadow_views_[v].draws.clear();
+            active_shadow_views_[v].executed = false;
+        }
+        for (const GpuSkinShadowCpuDraw& sd : snap.shadow_draws) {
+            if (sd.view_idx >= active_shadow_views_.size() ||
+                sd.task_idx >= task_vtx_offsets.size()) {
+                continue;
+            }
+            const u32 vtx_off = task_vtx_offsets[sd.task_idx];
+            if (vtx_off == 0xFFFFFFFFu) {
+                continue;
+            }
+            const ResolvedSrcVb rib = resolve_guest_vb(sd.ib_va, sd.ib_bytes);
+            if (!rib.handle) {
+                continue;
+            }
+            ResolvedShadowDraw rd{};
+            rd.ib_handle = rib.handle;
+            rd.ib_offset = rib.offset;
+            rd.first_index = sd.first_index;
+            rd.index_count = sd.index_count;
+            rd.vertex_offset = static_cast<s32>(vtx_off);
+            rd.is_u32 = sd.is_u32;
+            rd.cull_none = sd.cull_none;
+            active_shadow_views_[sd.view_idx].draws.push_back(rd);
+        }
+        for (auto& rv : active_shadow_views_) {
+            if (rv.draws.size() > 1u) {
+                std::sort(rv.draws.begin(), rv.draws.end(),
+                          [](const ResolvedShadowDraw& a, const ResolvedShadowDraw& b) noexcept {
+                              if (a.cull_none != b.cull_none) return a.cull_none < b.cull_none;
+                              if (a.ib_handle != b.ib_handle) return a.ib_handle < b.ib_handle;
+                              if (a.ib_offset != b.ib_offset) return a.ib_offset < b.ib_offset;
+                              return a.is_u32 < b.is_u32;
+                          });
+            }
+        }
+        active_snap_seq_ = snap_seq;
+    }
 
     stats_.fb_unresolved_vb += frame_unresolved_vb;
     stats_.fb_over_budget += frame_over_budget;
@@ -1810,6 +2226,674 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
     return true;
 }
 
+bool VkGpuSkinningPass::EnsureShadowBasePipelines() {
+    if (shadow_base_ready_) {
+        return true;
+    }
+    const vk::Device dev = instance.GetDevice();
+    if (!dev) {
+        return false;
+    }
+    const vk::PushConstantRange pc_range{
+        .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+        .offset = 0u,
+        .size = sizeof(SkinShadowPushConstants),
+    };
+    shadow_pipe_layout_ = Check<"skin shadow mdi pipe layout">(dev.createPipelineLayoutUnique({
+        .setLayoutCount = 0u,
+        .pSetLayouts = nullptr,
+        .pushConstantRangeCount = 1u,
+        .pPushConstantRanges = &pc_range,
+    }));
+
+    const vk::ShaderModule vs = CompileSPV(SKIN_SHADOW_MDI_VERT, dev);
+    const vk::ShaderModule fs_pcss = CompileSPV(SHADOW_MDI_PCSS_FRAG, dev);
+    const vk::ShaderModule fs_vsm = CompileSPV(SHADOW_MDI_VSM_FRAG, dev);
+    if (!vs || !fs_pcss || !fs_vsm) {
+        if (vs) dev.destroyShaderModule(vs);
+        if (fs_pcss) dev.destroyShaderModule(fs_pcss);
+        if (fs_vsm) dev.destroyShaderModule(fs_vsm);
+        return false;
+    }
+    shadow_vs_mod_ = vk::UniqueShaderModule(vs, dev);
+    shadow_fs_pcss_mod_ = vk::UniqueShaderModule(fs_pcss, dev);
+    shadow_fs_vsm_mod_ = vk::UniqueShaderModule(fs_vsm, dev);
+    shadow_base_ready_ = true;
+    return true;
+}
+
+vk::Pipeline VkGpuSkinningPass::GetOrCreateShadowPipeline(vk::Format color_fmt,
+                                                          vk::Format depth_fmt, bool has_stencil,
+                                                          ShadowMode mode, bool cull_none) {
+    const ShadowPipeKey key{
+        .color_fmt = (mode == ShadowMode::CsmDepth) ? vk::Format::eUndefined : color_fmt,
+        .depth_fmt = depth_fmt,
+        .mode = static_cast<u8>(mode),
+        .cull_none = static_cast<u8>(cull_none ? 1u : 0u),
+        .has_stencil = static_cast<u8>(has_stencil ? 1u : 0u),
+    };
+    if (auto it = shadow_pipelines_.find(key); it != shadow_pipelines_.end()) {
+        return *it->second;
+    }
+
+    const vk::Device dev = instance.GetDevice();
+    const bool has_color = (mode != ShadowMode::CsmDepth);
+
+    vk::PipelineRenderingCreateInfo rend{
+        .colorAttachmentCount = has_color ? 1u : 0u,
+        .pColorAttachmentFormats = has_color ? &color_fmt : nullptr,
+        .depthAttachmentFormat = depth_fmt,
+        .stencilAttachmentFormat = has_stencil ? depth_fmt : vk::Format::eUndefined,
+    };
+
+    std::array<vk::PipelineShaderStageCreateInfo, 2> stages{};
+    u32 stage_count = 1u;
+    stages[0] = {
+        .stage = vk::ShaderStageFlagBits::eVertex,
+        .module = *shadow_vs_mod_,
+        .pName = "main",
+    };
+    if (has_color) {
+        stages[1] = {
+            .stage = vk::ShaderStageFlagBits::eFragment,
+            .module = (mode == ShadowMode::LocalPcss) ? *shadow_fs_pcss_mod_ : *shadow_fs_vsm_mod_,
+            .pName = "main",
+        };
+        stage_count = 2u;
+    }
+
+    const vk::VertexInputBindingDescription vb_binding{
+        .binding = 0u,
+        .stride = sizeof(GpuSkinnedVertex),
+        .inputRate = vk::VertexInputRate::eVertex,
+    };
+    const vk::VertexInputAttributeDescription vb_attr{
+        .location = 0u,
+        .binding = 0u,
+        .format = vk::Format::eR32G32B32Sfloat,
+        .offset = offsetof(GpuSkinnedVertex, pos),
+    };
+    const vk::PipelineVertexInputStateCreateInfo vi{
+        .vertexBindingDescriptionCount = 1u,
+        .pVertexBindingDescriptions = &vb_binding,
+        .vertexAttributeDescriptionCount = 1u,
+        .pVertexAttributeDescriptions = &vb_attr,
+    };
+    const vk::PipelineInputAssemblyStateCreateInfo ia{
+        .topology = vk::PrimitiveTopology::eTriangleList,
+    };
+    const vk::PipelineViewportStateCreateInfo vp{
+        .viewportCount = 1u,
+        .scissorCount = 1u,
+    };
+    const vk::PipelineRasterizationStateCreateInfo rs{
+        .depthClampEnable = VK_FALSE,
+        .rasterizerDiscardEnable = VK_FALSE,
+        .polygonMode = vk::PolygonMode::eFill,
+        .cullMode = cull_none ? vk::CullModeFlagBits::eNone : vk::CullModeFlagBits::eBack,
+        .frontFace = vk::FrontFace::eCounterClockwise, // 1:1 with VkShadowMdiPass & sub_2178550
+        .depthBiasEnable = (mode == ShadowMode::CsmDepth) ? VK_TRUE : VK_FALSE,
+        .lineWidth = 1.0f,
+    };
+    const vk::PipelineMultisampleStateCreateInfo ms{
+        .rasterizationSamples = vk::SampleCountFlagBits::e1,
+    };
+    const vk::PipelineDepthStencilStateCreateInfo ds{
+        .depthTestEnable = VK_TRUE,
+        .depthWriteEnable = VK_TRUE,
+        .depthCompareOp = vk::CompareOp::eLessOrEqual, // Standard-Z [0..1] (depth clear = 1.0f)
+        .depthBoundsTestEnable = VK_FALSE,
+        .stencilTestEnable = VK_FALSE,
+    };
+    const vk::ColorComponentFlags color_mask =
+        (mode == ShadowMode::LocalPcss)
+            ? vk::ColorComponentFlagBits::eR
+            : (vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG);
+    const vk::PipelineColorBlendAttachmentState cb_att{
+        .blendEnable = VK_FALSE,
+        .colorWriteMask = color_mask,
+    };
+    const vk::PipelineColorBlendStateCreateInfo cb{
+        .attachmentCount = has_color ? 1u : 0u,
+        .pAttachments = has_color ? &cb_att : nullptr,
+    };
+    const std::array<vk::DynamicState, 3> dyn_states{
+        vk::DynamicState::eViewport,
+        vk::DynamicState::eScissor,
+        vk::DynamicState::eDepthBias,
+    };
+    const vk::PipelineDynamicStateCreateInfo dyn{
+        .dynamicStateCount = static_cast<u32>(dyn_states.size()),
+        .pDynamicStates = dyn_states.data(),
+    };
+
+    auto pipe = Check<"skin shadow mdi gfx pipe">(dev.createGraphicsPipelineUnique(
+        {}, {
+                .pNext = &rend,
+                .stageCount = stage_count,
+                .pStages = stages.data(),
+                .pVertexInputState = &vi,
+                .pInputAssemblyState = &ia,
+                .pViewportState = &vp,
+                .pRasterizationState = &rs,
+                .pMultisampleState = &ms,
+                .pDepthStencilState = &ds,
+                .pColorBlendState = &cb,
+                .pDynamicState = &dyn,
+                .layout = *shadow_pipe_layout_,
+            }));
+    const char* name = "skin_shadow_vsm_back";
+    if (mode == ShadowMode::LocalPcss) {
+        name = cull_none ? "skin_shadow_pcss_none" : "skin_shadow_pcss_back";
+    } else if (mode == ShadowMode::CsmDepth) {
+        name = cull_none ? "skin_shadow_csm_none" : "skin_shadow_csm_back";
+    } else if (cull_none) {
+        name = "skin_shadow_vsm_none";
+    }
+    SetObjectName(dev, *pipe, name);
+    const vk::Pipeline handle = *pipe;
+    shadow_pipelines_.emplace(key, std::move(pipe));
+    return handle;
+}
+
+bool VkGpuSkinningPass::ExecuteShadowMdi(u64 snap_seq, u32 view_idx,
+                                         VideoCore::Image* csm_live_img,
+                                         VideoCore::Image* local_color_img, u32 local_color_layer,
+                                         VideoCore::Image* local_depth_img, u32 local_depth_layer,
+                                         bool is_pcss_mode) {
+    if (!IsGpuSkinningShadowMdiActiveGlobal() || !gpu_ready_ || !vb_pool_[curr_bank_]) {
+        return false;
+    }
+    if (snap_seq == 0ULL || snap_seq != active_snap_seq_ ||
+        view_idx >= active_shadow_views_.size()) {
+        return false;
+    }
+    auto& rv = active_shadow_views_[view_idx];
+    if (rv.executed || rv.draws.empty()) {
+        return false;
+    }
+    if (!EnsureShadowBasePipelines()) {
+        return false;
+    }
+
+    const GpuSkinShadowViewDesc& desc = rv.desc;
+    const auto kind = static_cast<GpuSkinShadowViewKind>(desc.kind);
+    const bool is_local = (kind == GpuSkinShadowViewKind::LocalShadow);
+    const bool use_csm_dyn_atlas =
+        (kind == GpuSkinShadowViewKind::CsmDynAtlas) && runtime.IsCsmDynamicRedirectActive() &&
+        static_cast<bool>(runtime.CsmDynamicAtlasView());
+
+    bool has_back = false;
+    bool has_none = false;
+    u64 view_indices = 0u;
+    for (const auto& d : rv.draws) {
+        if (d.cull_none) {
+            has_none = true;
+        } else {
+            has_back = true;
+        }
+        view_indices += d.index_count;
+    }
+
+    vk::Viewport vp{};
+    vk::Rect2D sc{};
+    float db_const = 0.0f;
+    float db_clamp = 0.0f;
+    float db_slope = 0.0f;
+    vk::Pipeline pipe_back{};
+    vk::Pipeline pipe_none{};
+    bool reuse_open_pass = false;
+
+    if (is_local) {
+        if (!local_color_img || !local_depth_img || !local_color_img->backing ||
+            !local_depth_img->backing) {
+            ++stats_.shadow_target_misses;
+            return false;
+        }
+        const u32 dim = desc.viewport_dim;
+        if (dim == 0u || local_color_img->info.size.width != dim ||
+            local_color_img->info.size.height != dim || local_depth_img->info.size.width != dim ||
+            local_depth_img->info.size.height != dim) {
+            ++stats_.shadow_target_misses;
+            return false;
+        }
+
+        const vk::Format color_fmt = local_color_img->backing->image.image_ci.format;
+        const vk::Format depth_fmt = local_depth_img->backing->image.image_ci.format;
+        const bool has_stencil =
+            (local_depth_img->aspect_mask & vk::ImageAspectFlagBits::eStencil) !=
+            vk::ImageAspectFlags{};
+        const ShadowMode smode = is_pcss_mode ? ShadowMode::LocalPcss : ShadowMode::LocalVsm;
+        if (has_back) {
+            pipe_back = GetOrCreateShadowPipeline(color_fmt, depth_fmt, has_stencil, smode, false);
+        }
+        if (has_none) {
+            pipe_none = GetOrCreateShadowPipeline(color_fmt, depth_fmt, has_stencil, smode, true);
+        }
+        if ((has_back && !pipe_back) || (has_none && !pipe_none)) {
+            return false;
+        }
+
+        const VideoCore::SubresourceRange color_range{
+            .base = {.level = 0u, .layer = local_color_layer},
+            .extent = {.levels = 1u, .layers = 1u},
+        };
+        const VideoCore::SubresourceRange depth_range{
+            .base = {.level = 0u, .layer = local_depth_layer},
+            .extent = {.levels = 1u, .layers = 1u},
+        };
+        VideoCore::ImageViewInfo color_vi{};
+        color_vi.type = Gcn::ImageType::Color2D;
+        color_vi.format = color_fmt;
+        color_vi.range = color_range;
+        const vk::ImageView color_view = *local_color_img->FindView(color_vi).image_view;
+
+        VideoCore::ImageViewInfo depth_vi{};
+        depth_vi.type = Gcn::ImageType::Color2D;
+        depth_vi.format = depth_fmt;
+        depth_vi.range = depth_range;
+        depth_vi.is_storage = true; // Matches FindDepthTarget & VkShadowMdiPass 1:1
+        const vk::ImageView depth_view = *local_depth_img->FindView(depth_vi).image_view;
+        if (!color_view || !depth_view) {
+            ++stats_.shadow_target_misses;
+            return false;
+        }
+
+        const vk::ImageLayout depth_layout = has_stencil
+                                                 ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                                                 : vk::ImageLayout::eDepthAttachmentOptimal;
+        RenderState rs{};
+        rs.color_attachments[0].image_view = color_view;
+        rs.color_attachments[0].image_layout = vk::ImageLayout::eColorAttachmentOptimal;
+        rs.color_attachments[0].is_clear = 0u;
+        rs.depth_stencil_attachment.image_view = depth_view;
+        rs.depth_stencil_attachment.image_layout = depth_layout;
+        rs.depth_stencil_attachment.has_depth = true;
+        rs.depth_stencil_attachment.depth_clear = false;
+        rs.depth_stencil_attachment.has_stencil = has_stencil;
+        rs.depth_stencil_attachment.stencil_clear = false;
+        rs.width = static_cast<u16>(dim);
+        rs.height = static_cast<u16>(dim);
+        rs.num_layers = 1u;
+        rs.num_color_attachments = 1u;
+        rs.secondary_contents = 0u;
+
+        const bool has_pending_c = local_color_img->backing->pending_clear.kind !=
+                                   VideoCore::Image::BackingImage::PendingClear::Kind::None;
+        const bool has_pending_d = local_depth_img->backing->pending_clear.kind !=
+                                   VideoCore::Image::BackingImage::PendingClear::Kind::None;
+        const bool c_in_layout =
+            (local_color_img->GetSubresourceState(0u, local_color_layer).layout ==
+             vk::ImageLayout::eColorAttachmentOptimal);
+        const bool d_in_layout =
+            (local_depth_img->GetSubresourceState(0u, local_depth_layer).layout == depth_layout);
+        reuse_open_pass =
+            !has_pending_c && !has_pending_d && c_in_layout && d_in_layout &&
+            scheduler.IsRenderingWith(rs);
+
+        if (!reuse_open_pass) {
+            scheduler.EndRendering();
+            bool fold_color_clear = false;
+            std::array<u32, 4> color_clear_val{};
+            if (auto& pc = local_color_img->backing->pending_clear;
+                pc.kind == VideoCore::Image::BackingImage::PendingClear::Kind::Color &&
+                pc.base_level == 0u && pc.base_layer == local_color_layer &&
+                pc.level_count == 1u && pc.layer_count == 1u) {
+                fold_color_clear = true;
+                color_clear_val = pc.color;
+                pc = {};
+            } else {
+                runtime.FlushPendingClear(local_color_img);
+            }
+            bool fold_depth_clear = false;
+            bool fold_stencil_clear = false;
+            std::array<u32, 4> depth_clear_val{};
+            if (auto& pc = local_depth_img->backing->pending_clear;
+                pc.kind == VideoCore::Image::BackingImage::PendingClear::Kind::DepthStencil &&
+                pc.base_level == 0u && pc.base_layer == local_depth_layer &&
+                pc.level_count == 1u && pc.layer_count == 1u) {
+                fold_depth_clear = (pc.ds_aspect_mask & 1u) != 0u;
+                fold_stencil_clear = has_stencil && ((pc.ds_aspect_mask & 2u) != 0u);
+                depth_clear_val[0] = std::bit_cast<u32>(pc.depth);
+                depth_clear_val[1] = pc.stencil;
+                pc = {};
+            } else {
+                runtime.FlushPendingClear(local_depth_img);
+            }
+            runtime.Transit(local_color_img, vk::ImageLayout::eColorAttachmentOptimal,
+                            vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                            vk::AccessFlagBits2::eColorAttachmentRead |
+                                vk::AccessFlagBits2::eColorAttachmentWrite,
+                            color_range);
+            runtime.Transit(local_depth_img, depth_layout,
+                            vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                vk::PipelineStageFlagBits2::eLateFragmentTests,
+                            vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                            depth_range);
+            runtime.FlushImageBarriers();
+            rs.color_attachments[0].clear_value = color_clear_val;
+            rs.color_attachments[0].is_clear = fold_color_clear ? 1u : 0u;
+            rs.depth_stencil_attachment.clear_value = depth_clear_val;
+            rs.depth_stencil_attachment.depth_clear = fold_depth_clear;
+            rs.depth_stencil_attachment.stencil_clear = fold_stencil_clear;
+        }
+
+        if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
+            const u64 pkey = 0x9A730D10ULL + (is_pcss_mode ? 0ULL : 1ULL) +
+                             (static_cast<u64>(dim) << 8u);
+            auto lbl = [dim, is_pcss_mode] {
+                return fmt::format("GpuSkinning:ShadowLocal ({}x{}, {}) [VULKAN-NATIVE]", dim, dim,
+                                   is_pcss_mode ? "PCSS" : "VSM");
+            };
+            if (reuse_open_pass) {
+                GpuProfiler::HudOnSubPassChange(&scheduler, BbStats::GpuSub_Shadow_CascadeAtlas);
+                prof->MarkInline(pkey, std::move(lbl));
+            } else {
+                GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Shadow_CascadeAtlas);
+                prof->Mark(pkey, std::move(lbl));
+            }
+        } else {
+            if (reuse_open_pass) {
+                GpuProfiler::HudOnSubPassChange(&scheduler, BbStats::GpuSub_Shadow_CascadeAtlas);
+            } else {
+                GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Shadow_CascadeAtlas);
+            }
+        }
+        if (!reuse_open_pass) {
+            scheduler.BeginRendering(rs);
+        }
+
+        vp = vk::Viewport{0.0f, static_cast<float>(dim), static_cast<float>(dim),
+                          -static_cast<float>(dim), 0.0f, 1.0f};
+        sc = vk::Rect2D{{0, 0}, {dim, dim}};
+    } else if (use_csm_dyn_atlas) {
+        const u32 cascade_idx = desc.cascade_idx & 3u;
+        const u32 host_w = runtime.CsmDynamicAtlasWidth();
+        const u32 host_h = runtime.CsmDynamicAtlasHeight();
+        const u32 qw = host_w >> 1u;
+        const u32 qh = host_h >> 1u;
+        if (qw == 0u || qh == 0u) {
+            ++stats_.shadow_target_misses;
+            return false;
+        }
+        const u32 qx = (cascade_idx & 1u) ? qw : 0u;
+        const u32 qy = (cascade_idx >= 2u) ? qh : 0u;
+
+        const vk::Format depth_fmt = vk::Format::eD32Sfloat;
+        if (has_back) {
+            pipe_back = GetOrCreateShadowPipeline(vk::Format::eUndefined, depth_fmt, false,
+                                                  ShadowMode::CsmDepth, false);
+        }
+        if (has_none) {
+            pipe_none = GetOrCreateShadowPipeline(vk::Format::eUndefined, depth_fmt, false,
+                                                  ShadowMode::CsmDepth, true);
+        }
+        if ((has_back && !pipe_back) || (has_none && !pipe_none)) {
+            return false;
+        }
+
+        RenderState rs{};
+        rs.depth_stencil_attachment.image_view = runtime.CsmDynamicAtlasView();
+        rs.depth_stencil_attachment.image_layout = vk::ImageLayout::eDepthAttachmentOptimal;
+        rs.depth_stencil_attachment.has_depth = true;
+        rs.depth_stencil_attachment.depth_clear = false;
+        rs.depth_stencil_attachment.has_stencil = false;
+        rs.depth_stencil_attachment.stencil_clear = false;
+        rs.width = static_cast<u16>(host_w);
+        rs.height = static_cast<u16>(host_h);
+        rs.num_layers = 1u;
+        rs.num_color_attachments = 0u;
+        rs.secondary_contents = 0u;
+
+        reuse_open_pass = scheduler.IsRenderingWith(rs);
+        if (!reuse_open_pass) {
+            scheduler.EndRendering();
+            runtime.TransitCsmDynamicForWrite();
+        }
+        if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
+            const u64 pkey =
+                0x9A730D20ULL + (static_cast<u64>(cascade_idx) << 4u) + (static_cast<u64>(qw) << 8u);
+            auto lbl = [cascade_idx, qw, qh] {
+                return fmt::format("GpuSkinning:ShadowCsmDyn (Q{}, {}x{}) [VULKAN-NATIVE]",
+                                   cascade_idx, qw, qh);
+            };
+            if (reuse_open_pass) {
+                GpuProfiler::HudOnSubPassChange(&scheduler, BbStats::GpuSub_Shadow_CascadeAtlas);
+                prof->MarkInline(pkey, std::move(lbl));
+            } else {
+                GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Shadow_CascadeAtlas);
+                prof->Mark(pkey, std::move(lbl));
+            }
+        } else {
+            if (reuse_open_pass) {
+                GpuProfiler::HudOnSubPassChange(&scheduler, BbStats::GpuSub_Shadow_CascadeAtlas);
+            } else {
+                GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Shadow_CascadeAtlas);
+            }
+        }
+        if (!reuse_open_pass) {
+            scheduler.BeginRendering(rs);
+        }
+
+        const float guest_w = static_cast<float>(
+            std::max<u32>(csm_live_img ? csm_live_img->info.size.width : desc.viewport_dim, 1u));
+        const float target_scale_x = static_cast<float>(host_w) / guest_w;
+        bool db_en = (desc.depth_bias_slope != 0.0f || desc.depth_bias_const != 0.0f);
+        db_const = desc.depth_bias_const;
+        db_slope = desc.depth_bias_slope;
+        ApplyCsmDepthBias(true, target_scale_x, true, db_en, db_const, db_clamp, db_slope);
+        if (!instance.IsDepthBiasClampSupported()) {
+            db_clamp = 0.0f;
+        }
+        vp = vk::Viewport{static_cast<float>(qx), static_cast<float>(qy + qh),
+                          static_cast<float>(qw), -static_cast<float>(qh), 0.0f, 1.0f};
+        sc = vk::Rect2D{{static_cast<s32>(qx), static_cast<s32>(qy)}, {qw, qh}};
+    } else {
+        // Directional CSM quadrant `0..3` in `live_csm_atlas` (or OOM fallback from CsmDynAtlas).
+        const u32 cascade_idx = desc.cascade_idx & 3u;
+        if (!csm_live_img || !csm_live_img->backing) {
+            ++stats_.shadow_target_misses;
+            return false;
+        }
+        const u32 host_w = csm_live_img->backing->image.image_ci.extent.width;
+        const u32 host_h = csm_live_img->backing->image.image_ci.extent.height;
+        const u32 qw = host_w >> 1u;
+        const u32 qh = host_h >> 1u;
+        if (qw == 0u || qh == 0u) {
+            ++stats_.shadow_target_misses;
+            return false;
+        }
+        const u32 qx = (cascade_idx & 1u) ? qw : 0u;
+        const u32 qy = (cascade_idx >= 2u) ? qh : 0u;
+
+        const vk::Format depth_fmt = csm_live_img->backing->image.image_ci.format;
+        const bool has_stencil =
+            (csm_live_img->aspect_mask & vk::ImageAspectFlagBits::eStencil) !=
+            vk::ImageAspectFlags{};
+        if (has_back) {
+            pipe_back = GetOrCreateShadowPipeline(vk::Format::eUndefined, depth_fmt, has_stencil,
+                                                  ShadowMode::CsmDepth, false);
+        }
+        if (has_none) {
+            pipe_none = GetOrCreateShadowPipeline(vk::Format::eUndefined, depth_fmt, has_stencil,
+                                                  ShadowMode::CsmDepth, true);
+        }
+        if ((has_back && !pipe_back) || (has_none && !pipe_none)) {
+            return false;
+        }
+
+        const VideoCore::SubresourceRange depth_range{
+            .base = {.level = 0u, .layer = 0u},
+            .extent = {.levels = 1u, .layers = 1u},
+        };
+        VideoCore::ImageViewInfo depth_vi{};
+        depth_vi.type = Gcn::ImageType::Color2D;
+        depth_vi.format = depth_fmt;
+        depth_vi.range = depth_range;
+        depth_vi.is_storage = true;
+        const vk::ImageView depth_view = *csm_live_img->FindView(depth_vi).image_view;
+        if (!depth_view) {
+            ++stats_.shadow_target_misses;
+            return false;
+        }
+
+        const vk::ImageLayout depth_layout = has_stencil
+                                                 ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                                                 : vk::ImageLayout::eDepthAttachmentOptimal;
+        RenderState rs{};
+        rs.depth_stencil_attachment.image_view = depth_view;
+        rs.depth_stencil_attachment.image_layout = depth_layout;
+        rs.depth_stencil_attachment.has_depth = true;
+        rs.depth_stencil_attachment.depth_clear = false;
+        rs.depth_stencil_attachment.has_stencil = has_stencil;
+        rs.depth_stencil_attachment.stencil_clear = false;
+        rs.width = static_cast<u16>(host_w);
+        rs.height = static_cast<u16>(host_h);
+        rs.num_layers = 1u;
+        rs.num_color_attachments = 0u;
+        rs.secondary_contents = 0u;
+
+        const bool has_pending_clear = csm_live_img->backing->pending_clear.kind !=
+                                       VideoCore::Image::BackingImage::PendingClear::Kind::None;
+        const bool already_in_layout =
+            (csm_live_img->GetSubresourceState(0u, 0u).layout == depth_layout);
+        reuse_open_pass = !has_pending_clear && already_in_layout && scheduler.IsRenderingWith(rs);
+
+        if (!reuse_open_pass) {
+            scheduler.EndRendering();
+            runtime.FlushPendingClear(csm_live_img);
+            runtime.Transit(csm_live_img, depth_layout,
+                            vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                vk::PipelineStageFlagBits2::eLateFragmentTests,
+                            vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                            depth_range);
+            runtime.FlushImageBarriers();
+        }
+        if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
+            const u64 pkey =
+                0x9A730D30ULL + (static_cast<u64>(cascade_idx) << 4u) + (static_cast<u64>(qw) << 8u);
+            auto lbl = [cascade_idx, qw, qh] {
+                return fmt::format("GpuSkinning:ShadowCSM (Q{}, {}x{}) [VULKAN-NATIVE]",
+                                   cascade_idx, qw, qh);
+            };
+            if (reuse_open_pass) {
+                GpuProfiler::HudOnSubPassChange(&scheduler, BbStats::GpuSub_Shadow_CascadeAtlas);
+                prof->MarkInline(pkey, std::move(lbl));
+            } else {
+                GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Shadow_CascadeAtlas);
+                prof->Mark(pkey, std::move(lbl));
+            }
+        } else {
+            if (reuse_open_pass) {
+                GpuProfiler::HudOnSubPassChange(&scheduler, BbStats::GpuSub_Shadow_CascadeAtlas);
+            } else {
+                GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Shadow_CascadeAtlas);
+            }
+        }
+        if (!reuse_open_pass) {
+            scheduler.BeginRendering(rs);
+        }
+
+        const float guest_w = static_cast<float>(std::max<u32>(csm_live_img->info.size.width, 1u));
+        const float target_scale_x = static_cast<float>(host_w) / guest_w;
+        bool db_en = (desc.depth_bias_slope != 0.0f || desc.depth_bias_const != 0.0f);
+        db_const = desc.depth_bias_const;
+        db_slope = desc.depth_bias_slope;
+        ApplyCsmDepthBias(true, target_scale_x, true, db_en, db_const, db_clamp, db_slope);
+        if (!instance.IsDepthBiasClampSupported()) {
+            db_clamp = 0.0f;
+        }
+        vp = vk::Viewport{static_cast<float>(qx), static_cast<float>(qy + qh),
+                          static_cast<float>(qw), -static_cast<float>(qh), 0.0f, 1.0f};
+        sc = vk::Rect2D{{static_cast<s32>(qx), static_cast<s32>(qy)}, {qw, qh}};
+    }
+
+    SkinShadowPushConstants pc{};
+    std::memcpy(pc.vp_row0, desc.vp_row0, 16u);
+    std::memcpy(pc.vp_row1, desc.vp_row1, 16u);
+    std::memcpy(pc.vp_row2, desc.vp_row2, 16u);
+    std::memcpy(pc.vp_row3, desc.vp_row3, 16u);
+    std::memcpy(pc.eye_inv_far, desc.eye_inv_far, 16u);
+
+    const vk::Buffer curr_vb = vb_pool_[curr_bank_]->Handle();
+    const vk::PipelineLayout layout = *shadow_pipe_layout_;
+    const u32 draw_count = static_cast<u32>(rv.draws.size());
+    rv.executed = true;
+    // Move draws by value into closure for 100% safety under threaded recording (`scheduler.h:311`).
+    std::vector<ResolvedShadowDraw> owned_draws = std::move(rv.draws);
+
+    scheduler.Record([=, draws = std::move(owned_draws)](vk::CommandBuffer cmdbuf) {
+        cmdbuf.setViewport(0u, 1u, &vp);
+        cmdbuf.setScissor(0u, 1u, &sc);
+        cmdbuf.setDepthBias(db_const, db_clamp, db_slope);
+        const vk::DeviceSize zero_off = 0u;
+        cmdbuf.bindVertexBuffers(0u, 1u, &curr_vb, &zero_off);
+        cmdbuf.pushConstants(layout,
+                             vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+                             0u, sizeof(pc), &pc);
+
+        vk::Pipeline bound_pipe{VK_NULL_HANDLE};
+        vk::Buffer bound_ib{VK_NULL_HANDLE};
+        u64 bound_ib_off = ~0ULL;
+        u8 bound_is_u32 = 255u;
+
+        for (const auto& d : draws) {
+            const vk::Pipeline want_pipe = d.cull_none ? pipe_none : pipe_back;
+            if (want_pipe != bound_pipe) {
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, want_pipe);
+                bound_pipe = want_pipe;
+            }
+            if (d.ib_handle != bound_ib || d.ib_offset != bound_ib_off ||
+                d.is_u32 != bound_is_u32) {
+                cmdbuf.bindIndexBuffer(d.ib_handle, d.ib_offset,
+                                       d.is_u32 ? vk::IndexType::eUint32
+                                                : vk::IndexType::eUint16);
+                bound_ib = d.ib_handle;
+                bound_ib_off = d.ib_offset;
+                bound_is_u32 = d.is_u32;
+            }
+            cmdbuf.drawIndexed(d.index_count, 1u, d.first_index, d.vertex_offset, 0u);
+            if (is_local && !d.cull_none && (d.index_count == 3306u || d.index_count == 708u))
+                [[unlikely]] {
+                // Exact parity with `LookupTorchHandleLocalShadowOverlay`: two-sided torch handle.
+                if (bound_pipe != pipe_none) {
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe_none);
+                    bound_pipe = pipe_none;
+                }
+                if (d.index_count == 3306u) {
+                    cmdbuf.drawIndexed(96u, 1u, d.first_index + 864u, d.vertex_offset, 0u);
+                    cmdbuf.drawIndexed(66u, 1u, d.first_index + 3240u, d.vertex_offset, 0u);
+                } else {
+                    cmdbuf.drawIndexed(96u, 1u, d.first_index + 96u, d.vertex_offset, 0u);
+                    cmdbuf.drawIndexed(66u, 1u, d.first_index + 642u, d.vertex_offset, 0u);
+                }
+            }
+        }
+    });
+
+    // Leave RenderPass OPEN for following legacy shadow draws; invalidate dynamic state per Invariant #5.
+    scheduler.GetDynamicState().Invalidate();
+
+    const u64 cur_tick = scheduler.CurrentTick();
+    if (is_local) {
+        local_color_img->gpu_write_tick = cur_tick;
+        local_depth_img->gpu_write_tick = cur_tick;
+    } else if (use_csm_dyn_atlas) {
+        // CRITICAL: ensures `CsmDynamicOverlayReady()` is true even when 0 legacy draws remain!
+        runtime.NoteCsmDynamicDraw();
+    } else if (csm_live_img) {
+        csm_live_img->gpu_write_tick = cur_tick;
+    }
+
+    ++stats_.shadow_mdi_views;
+    stats_.shadow_mdi_draws += draw_count;
+    stats_.shadow_mdi_indices += view_indices;
+    PublishTelemetry();
+    return true;
+}
+
 GpuSkinningGlobalTelemetry VkGpuSkinningPass::SnapshotTelemetryGlobal() noexcept {
     std::scoped_lock lk(g_skin_telem_mutex);
     return g_skin_telem;
@@ -1837,6 +2921,12 @@ void VkGpuSkinningPass::PublishTelemetry() const noexcept {
     g_skin_telem.seq_ok = stats_.seq_ok;
     g_skin_telem.seq_miss = stats_.seq_miss;
     g_skin_telem.ring_waits = stats_.ring_waits;
+    g_skin_telem.shadow_mdi_views = stats_.shadow_mdi_views;
+    g_skin_telem.shadow_mdi_draws = stats_.shadow_mdi_draws;
+    g_skin_telem.shadow_mdi_indices = stats_.shadow_mdi_indices;
+    g_skin_telem.shadow_skip_cpu1_submeshes = stats_.shadow_skip_cpu1_submeshes;
+    g_skin_telem.shadow_skip_cpu1_full_models = stats_.shadow_skip_cpu1_full_models;
+    g_skin_telem.shadow_target_misses = stats_.shadow_target_misses;
     g_skin_telem.used_verts = slot_allocator_.UsedVertices();
     g_skin_telem.max_verts = pool_.max_vertices;
     g_skin_telem.active_slots = slot_allocator_.ActiveSlotCount();
@@ -1886,6 +2976,7 @@ void VkGpuSkinningPass::MaybeLogPeriodicStats(u64 now_ns) {
         stderr,
         "[VkGpuSkinning][5s] frames=%llu (empty=%llu) | cov=%llu/%llu (%.1f%%) "
         "prev_valid=%.1f%% | models/f=%.1f avg_verts=%.0f avg_bones=%.0f (1s=%llu 2s=%llu u16b=%llu) | "
+        "sh_mdi(draws=%llu skip_cpu1=%llu views=%llu tgt_miss=%llu) | "
         "fb(xpbd=%llu chrmake=%llu vfmt=%llu bone=%llu budget=%llu unres_vb=%llu) | "
         "pool=%.2f/%.1f MiB (slots=%u alloc=%llu ret=%llu) | "
         "gpu_rb(t=%u v=%u oob=%u zw=%u) | seq_sync=%llu/%llu drop=%llu ring_waits=%llu\n",
@@ -1896,6 +2987,10 @@ void VkGpuSkinningPass::MaybeLogPeriodicStats(u64 now_ns) {
         avg_verts, avg_bones, static_cast<unsigned long long>(stats_.single_stream_tasks),
         static_cast<unsigned long long>(stats_.dual_stream_tasks),
         static_cast<unsigned long long>(stats_.u16_bone_idx_tasks),
+        static_cast<unsigned long long>(stats_.shadow_mdi_draws),
+        static_cast<unsigned long long>(stats_.shadow_skip_cpu1_submeshes),
+        static_cast<unsigned long long>(stats_.shadow_mdi_views),
+        static_cast<unsigned long long>(stats_.shadow_target_misses),
         static_cast<unsigned long long>(stats_.fb_xpbd_cloth),
         static_cast<unsigned long long>(stats_.fb_chrmake_morph),
         static_cast<unsigned long long>(stats_.fb_unsupported_vfmt),

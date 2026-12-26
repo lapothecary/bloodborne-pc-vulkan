@@ -6225,6 +6225,63 @@ static inline void emitShadowMdiDrawPacket(uint8_t* passCtx, uint32_t subPass, u
     *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0u;
 }
 
+static inline void emitSkinShadowMdiDrawPacket(uint8_t* passCtx, uint32_t subPass, uint32_t phase,
+                                               uint64_t snapSeq, uint32_t viewIdx,
+                                               uint32_t flags) noexcept {
+    using FnAllocPkt  = void* (GX_SYSV_ABI *)(void*, uint32_t, uint32_t, uint32_t);
+    using FnCommitHdr = void (GX_SYSV_ABI *)(void*, const void*);
+    auto* fnAlloc  = reinterpret_cast<FnAllocPkt>(GX_VMA(0x2289bb0ULL));
+    auto* fnCommit = reinterpret_cast<FnCommitHdr>(GX_VMA(0x2289ca0ULL));
+
+    void* pCmdQueue = *reinterpret_cast<void**>(passCtx + 0x450);
+    if (pCmdQueue == nullptr) {
+        return;
+    }
+    passCtx[0x400] = 1u;
+    passCtx[0x401] = 1u;
+    passCtx[0x402] = 0u;
+    passCtx[0x403] = 0u; // Serial main-loop packet strictly sorted by (passId, subPass, phase)
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = subPass;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = phase;
+
+    auto* pPkt = static_cast<uint8_t*>(fnAlloc(pCmdQueue, 4u, 0x18u, 4u));
+    const uint8_t bFlag = passCtx[0x401];
+    if (pPkt != nullptr) {
+        if (bFlag != 0u) {
+            GxCmdHeader24 hdr{};
+            hdr.packedWord = packLocalCmdKey(
+                *reinterpret_cast<const uint32_t*>(passCtx + 0x110),
+                *reinterpret_cast<const uint32_t*>(passCtx + 0x114),
+                subPass, phase);
+            hdr.bFlag0 = 0u;
+            hdr.bFlag1 = 0u;
+            hdr.pPayload = pPkt;
+            fnCommit(pCmdQueue, &hdr);
+            passCtx[0x401] = 0u;
+        }
+        uint8_t* pSlot = pPkt + pPkt[1] + 4u;
+        const uint64_t packedViewFlags =
+            static_cast<uint64_t>(viewIdx) | (static_cast<uint64_t>(flags) << 32u);
+        *reinterpret_cast<uint64_t*>(pSlot + 0x00) =
+            reinterpret_cast<uintptr_t>(&bb_gx_emit_skin_shadow_mdi_draw);
+        *reinterpret_cast<uint64_t*>(pSlot + 0x08) = snapSeq;
+        *reinterpret_cast<uint64_t*>(pSlot + 0x10) = packedViewFlags;
+        passCtx[0x400] = 0u;
+        passCtx[0x403] = 0u;
+        passCtx[0x402] = 0u;
+        fnAlloc(pCmdQueue, 0xffu, 0u, 4u);
+    } else {
+        passCtx[0x400] = 0u;
+        passCtx[0x403] = 0u;
+        passCtx[0x402] = 0u;
+        if (bFlag == 0u) {
+            fnAlloc(pCmdQueue, 0xffu, 0u, 4u);
+        }
+    }
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = 0u;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0u;
+}
+
 static inline void emitGbufMdiDrawPacket(uint8_t* passCtx, uint32_t subPass, uint32_t phase,
                                          uint64_t visMask64, uint64_t packedFrameFlags) noexcept {
     using FnAllocPkt  = void* (GX_SYSV_ABI *)(void*, uint32_t, uint32_t, uint32_t);
@@ -6933,6 +6990,37 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
         return true;
     }
 
+    const uint32_t passViewIdx = *reinterpret_cast<const uint32_t*>(passCtx + 0x110);
+    auto armLocalSkinShadowView = [&](uint64_t& outSeq, uint32_t& outViewIdx) noexcept -> bool {
+        outSeq = 0ULL;
+        outViewIdx = 0u;
+        if (passViewIdx != 0u || collect.dynCount == 0u || !gx_direct_vk::GpuSkinShadowActive()) {
+            return false;
+        }
+        const uint8_t* pCullVol = pCam + 0x3b0u;
+        const float farZ = *reinterpret_cast<const float*>(pCam + 0x58u);
+        if (!(farZ > 1e-4f && std::isfinite(farZ))) {
+            return false;
+        }
+        const auto* eye = reinterpret_cast<const float*>(pCullVol + 0x80u);
+        gx_csm::GxGpuSkinShadowViewDesc sv{};
+        std::memcpy(sv.vp_row0, pCullVol + 0xd0u, 16u);
+        std::memcpy(sv.vp_row1, pCullVol + 0xe0u, 16u);
+        std::memcpy(sv.vp_row2, pCullVol + 0xf0u, 16u);
+        std::memcpy(sv.vp_row3, pCullVol + 0xc0u, 16u);
+        sv.eye_inv_far[0] = eye[0];
+        sv.eye_inv_far[1] = eye[1];
+        sv.eye_inv_far[2] = eye[2];
+        sv.eye_inv_far[3] = 1.0f / farZ;
+        sv.depth_bias_const = 0.0f;
+        sv.depth_bias_slope = 0.0f;
+        sv.viewport_dim = vpW;
+        sv.pass_id = passId;
+        sv.cascade_idx = 0u;
+        sv.kind = 0u; // LocalShadow
+        return gx_direct_vk::GpuSkinShadowBeginView(&sv, outSeq, outViewIdx) && outSeq != 0ULL;
+    };
+
     if (decision == Decision::Hit) {
         const uint32_t loadFlags = (collect.dynCount > 0u) ? 1u : 0u;
         emitLocalShadowStaticPacket(passCtx, 0u, 2u,
@@ -6940,6 +7028,9 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
                                     chosenSlot, vpW, loadFlags, camHash);
         bool hitAborted = false;
         uint64_t localSp0 = 0ULL;
+        uint64_t hitSkinSeq = 0ULL;
+        uint32_t hitSkinViewIdx = 0u;
+        const bool hitSkinArmed = armLocalSkinShadowView(hitSkinSeq, hitSkinViewIdx);
         for (uint32_t i = 0u; i < collect.dynCount; ++i) {
             flushCmdQueueIfNearlyFull(pCmdQueue);
             void* beforeBuf = *reinterpret_cast<void**>(pCmdQueue + 0x70);
@@ -6947,6 +7038,12 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
             emitEntity(collect.dynEnts[i], collect.dynFlags[i]);
             remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passId,
                                  1u, 0x3du, hitAborted, localSp0);
+        }
+        if (hitSkinArmed) {
+            if (gx_direct_vk::GpuSkinShadowEndView(passId, hitSkinViewIdx) > 0u) {
+                emitSkinShadowMdiDrawPacket(passCtx, 0u, 6u, hitSkinSeq, hitSkinViewIdx,
+                                            vpW & 0xFFFFu);
+            }
         }
         if (void* pDynInst = *reinterpret_cast<void**>(passCtx + gx_csm::kPassCtxInstMgrOffset)) {
             if (!bb_gx_flush_instancing_sync(pDynInst, passCtx, 1u, 0x3du)) {
@@ -7091,6 +7188,10 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
         }
 
         // Phase 3: Dynamic casters in subPass [0x20..0x3d]
+        // Arm strictly AFTER SaveStatic (0x1f, 0) so moving characters are NEVER baked into static cache!
+        uint64_t buildSkinSeq = 0ULL;
+        uint32_t buildSkinViewIdx = 0u;
+        const bool buildSkinArmed = armLocalSkinShadowView(buildSkinSeq, buildSkinViewIdx);
         for (uint32_t i = 0u; i < collect.dynCount; ++i) {
             flushCmdQueueIfNearlyFull(pCmdQueue);
             void* beforeBuf = *reinterpret_cast<void**>(pCmdQueue + 0x70);
@@ -7098,6 +7199,12 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
             emitEntity(collect.dynEnts[i], collect.dynFlags[i]);
             remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passId,
                                  0x20u, 0x3du, splitAborted, localSp0);
+        }
+        if (buildSkinArmed) {
+            if (gx_direct_vk::GpuSkinShadowEndView(passId, buildSkinViewIdx) > 0u) {
+                emitSkinShadowMdiDrawPacket(passCtx, 0x1fu, 1u, buildSkinSeq, buildSkinViewIdx,
+                                            vpW & 0xFFFFu);
+            }
         }
         if (void* pDynInst = *reinterpret_cast<void**>(passCtx + gx_csm::kPassCtxInstMgrOffset)) {
             if (!bb_gx_flush_instancing_sync(pDynInst, passCtx, 0x20u, 0x3du)) {
@@ -7161,6 +7268,9 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
             remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passId,
                                  1u, 0x3du, saveFullAborted, localSp0);
         }
+        uint64_t normSkinSeq = 0ULL;
+        uint32_t normSkinViewIdx = 0u;
+        const bool normSkinArmed = armLocalSkinShadowView(normSkinSeq, normSkinViewIdx);
         for (uint32_t i = 0u; i < collect.dynCount; ++i) {
             flushCmdQueueIfNearlyFull(pCmdQueue);
             void* beforeBuf = *reinterpret_cast<void**>(pCmdQueue + 0x70);
@@ -7168,6 +7278,12 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
             emitEntity(collect.dynEnts[i], collect.dynFlags[i]);
             remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passId,
                                  1u, 0x3du, saveFullAborted, localSp0);
+        }
+        if (normSkinArmed) {
+            if (gx_direct_vk::GpuSkinShadowEndView(passId, normSkinViewIdx) > 0u) {
+                emitSkinShadowMdiDrawPacket(passCtx, 0u, 6u, normSkinSeq, normSkinViewIdx,
+                                            vpW & 0xFFFFu);
+            }
         }
         if (void* pInst = *reinterpret_cast<void**>(passCtx + gx_csm::kPassCtxInstMgrOffset)) {
             if (!bb_gx_flush_instancing_sync(pInst, passCtx, 1u, 0x3du)) {
@@ -7203,8 +7319,17 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
         }
         emitEntity(collect.staticEnts[i], collect.staticFlags[i]);
     }
+    uint64_t plainSkinSeq = 0ULL;
+    uint32_t plainSkinViewIdx = 0u;
+    const bool plainSkinArmed = armLocalSkinShadowView(plainSkinSeq, plainSkinViewIdx);
     for (uint32_t i = 0u; i < collect.dynCount; ++i) {
         emitEntity(collect.dynEnts[i], collect.dynFlags[i]);
+    }
+    if (plainSkinArmed) {
+        if (gx_direct_vk::GpuSkinShadowEndView(passId, plainSkinViewIdx) > 0u) {
+            emitSkinShadowMdiDrawPacket(passCtx, 0u, 6u, plainSkinSeq, plainSkinViewIdx,
+                                        vpW & 0xFFFFu);
+        }
     }
     return true;
 }

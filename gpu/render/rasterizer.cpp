@@ -1330,7 +1330,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                                                     *static_mesh_registry, *bindless_registry);
     clustered_light_pass = std::make_unique<VkClusteredLightPass>(instance, scheduler);
     clustered_light_pass_enabled_ = clustered_light_pass && clustered_light_pass->IsEnabled();
-    gpu_skinning_pass = std::make_unique<VkGpuSkinningPass>(instance, scheduler);
+    gpu_skinning_pass = std::make_unique<VkGpuSkinningPass>(instance, scheduler, runtime);
     gpu_skinning_pass_enabled_ = gpu_skinning_pass && gpu_skinning_pass->IsEnabled();
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         // work_semaphore.NextTick() has already advanced CurrentTick() to (submitted + 1).
@@ -8171,6 +8171,8 @@ void Rasterizer::NoteFrameStart() {
     g_draws_in_frame.store(0, std::memory_order_relaxed);
     g_mid_frame_flushed.store(false, std::memory_order_relaxed);
     pending_gbuf_mdi_active_ = false;
+    skin_shadow_last_color_.valid = false;
+    skin_shadow_last_depth_.valid = false;
     if (clustered_light_pass) {
         clustered_light_pass->OnFrameStart();
     }

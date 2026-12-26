@@ -2296,6 +2296,59 @@ static inline void emitCsmShadowMdiDirectDrawPacket(uint8_t* passCtx,
     *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0;
 }
 
+static inline void emitCsmSkinShadowMdiDrawPacket(uint8_t* passCtx,
+                                                  uint32_t subPass,
+                                                  uint32_t phase,
+                                                  uint64_t snapSeq,
+                                                  uint32_t viewIdx,
+                                                  uint32_t flags) noexcept {
+    // Serial main-loop packet (bFlag1 = 0, bFlag0 = 0): executes strictly at (subPass=0, phase=6),
+    // after ClearDepthStencil (0, 3), CsmDynRedirect/StaticShadowMdi (0, 4), and sub_2294570 (0, 5),
+    // and strictly before all legacy draws (subPass >= 1) and CsmDynRedirect end (0x3f, 2).
+    passCtx[0x400] = 1;
+    passCtx[0x401] = 1;
+    passCtx[0x402] = 0;
+    passCtx[0x403] = 0;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = subPass;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = phase;
+
+    uint8_t* pPkt = static_cast<uint8_t*>(
+        sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 4, 0x18, 4));
+    const uint8_t bFlag = passCtx[0x401];
+    if (pPkt != nullptr) {
+        if (bFlag != 0) {
+            CmdPacketHeader hdr{};
+            hdr.packedWord = packCmdQueueHeader(*reinterpret_cast<uint64_t*>(passCtx + 0x110),
+                                                *reinterpret_cast<uint64_t*>(passCtx + 0x118));
+            uint8_t bFlag403 = passCtx[0x403];
+            hdr.bFlag0 = (bFlag403 != 0) ? 0 : (passCtx[0x402] != 0 ? 1 : 0);
+            hdr.bFlag1 = bFlag403;
+            hdr.pPayload = pPkt;
+            sub_2289ca0(*reinterpret_cast<void**>(passCtx + 0x450), &hdr);
+            passCtx[0x401] = 0;
+        }
+        const uint64_t packedViewFlags =
+            static_cast<uint64_t>(viewIdx) | (static_cast<uint64_t>(flags) << 32u);
+        uint8_t* pSlot = pPkt + pPkt[1] + 4;
+        *reinterpret_cast<uint64_t*>(pSlot)        = reinterpret_cast<uintptr_t>(&bb_gx_emit_skin_shadow_mdi_draw);
+        *reinterpret_cast<uint64_t*>(pSlot + 0x08) = snapSeq;
+        *reinterpret_cast<uint64_t*>(pSlot + 0x10) = packedViewFlags;
+        passCtx[0x400] = 0;
+        passCtx[0x403] = 0;
+        passCtx[0x402] = 0;
+        sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 0xff, 0, 4);
+    } else {
+        passCtx[0x400] = 0;
+        passCtx[0x403] = 0;
+        passCtx[0x402] = 0;
+        if (bFlag == 0) {
+            sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 0xff, 0, 4);
+        }
+    }
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = 0;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0;
+}
+
 static inline void emitCsmShadowMdiSkipEndPacket(uint8_t* passCtx,
                                                  uint32_t subPass,
                                                  uint32_t phase,
@@ -2545,10 +2598,13 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
             const bool csmMdiPass = (mdiMode != 0u) && !redirectToDynAtlas &&
                                     (filterMode == gx_csm::kCsmFilterFull ||
                                      filterMode == gx_csm::kCsmFilterStaticOnly);
+            const bool wantSkinCsm =
+                (viewIdx == 0u) && (filterMode != gx_csm::kCsmFilterStaticOnly) &&
+                gx_direct_vk::GpuSkinShadowActive();
             alignas(16) float csmLightView[4][4]{};
             alignas(16) float csmLightProj[4][4]{};
             bool csmMatricesValid = false;
-            if (mdiMode == 1u && csmMdiPass) {
+            if ((mdiMode == 1u && csmMdiPass) || wantSkinCsm) {
                 // Compute bit-identical lightView/lightProj strictly before `sub_eac680` while
                 // `passCtx + 0x120` matches `pRenderCtx + 0x120` at `sub_eacb30 op=0`.
                 csmMatricesValid = bb_gx_compute_csm_cascade_matrices(
@@ -2559,6 +2615,44 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
                 // Phase 4 strictly follows sub_eacb30 op=1 (0, 3) which binds the CSM DSV/viewport
                 // on [pRenderCtx + 0x730], and strictly precedes sub_2294570 (0, 5) and all draws.
                 emitCsmDynRedirectPacket(passCtx, 0u, 4u, true);
+            }
+            if (wantSkinCsm && csmMatricesValid) {
+                // Arm this unique CSM `passId` (`1..4` or `0x3d`) BEFORE `pArg4(passCtx)` dispatches
+                // async BVH/FlatListener worker jobs; it stays armed until `SealGpuSkinningFrame()`
+                // runs after all worker jobs join (`sub_22a0a30`), so zero async draws race.
+                // If 0 skinned draws are recorded for this view, CPU 3's `ExecuteShadowMdi` is a
+                // ~5 ns no-op (`view.draws.empty()`).
+                float vp[4][4];
+                for (int r = 0; r < 4; ++r) {
+                    const float a0 = csmLightView[r][0];
+                    const float a1 = csmLightView[r][1];
+                    const float a2 = csmLightView[r][2];
+                    const float a3 = csmLightView[r][3];
+                    for (int c = 0; c < 4; ++c) {
+                        vp[r][c] = a0 * csmLightProj[0][c] +
+                                   a1 * csmLightProj[1][c] +
+                                   a2 * csmLightProj[2][c] +
+                                   a3 * csmLightProj[3][c];
+                    }
+                }
+                gx_csm::GxGpuSkinShadowViewDesc sv{};
+                std::memcpy(sv.vp_row0, vp[0], 16u);
+                std::memcpy(sv.vp_row1, vp[1], 16u);
+                std::memcpy(sv.vp_row2, vp[2], 16u);
+                std::memcpy(sv.vp_row3, vp[3], 16u);
+                sv.depth_bias_const = 0.0f;
+                sv.depth_bias_slope = csm->cascadeConfigs[cascadeIdx].slopeScaleDepthBias;
+                sv.viewport_dim = csm->atlasWidth;
+                sv.pass_id = passId;
+                sv.cascade_idx = cascadeIdx;
+                sv.kind = redirectToDynAtlas ? 2u : 1u; // CsmDynAtlas vs CsmLive
+                uint64_t skinSeq = 0ULL;
+                uint32_t skinViewIdx = 0u;
+                if (gx_direct_vk::GpuSkinShadowBeginView(&sv, skinSeq, skinViewIdx) &&
+                    skinSeq != 0ULL) {
+                    emitCsmSkinShadowMdiDrawPacket(passCtx, 0u, 6u, skinSeq, skinViewIdx,
+                                                   0x8000u | (cascadeIdx & 3u));
+                }
             }
             const uint32_t effFilterMode =
                 (csmMdiPass && filterMode == gx_csm::kCsmFilterFull) ? gx_csm::kCsmFilterFullMdi

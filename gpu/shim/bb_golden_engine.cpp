@@ -747,6 +747,30 @@ std::uint64_t GX_SYSV_ABI bb_direct_vk_seal_gpu_skinning_frame() noexcept {
     return Vulkan::SealGpuSkinningFrameGlobal();
 }
 
+std::int32_t GX_SYSV_ABI bb_direct_vk_gpu_skin_shadow_active() noexcept {
+    return Vulkan::IsGpuSkinningShadowMdiActiveGlobal() ? 1 : 0;
+}
+
+std::int32_t GX_SYSV_ABI bb_direct_vk_gpu_skin_shadow_begin_view(const void* desc_pod,
+                                                                 std::uint64_t* out_seq,
+                                                                 std::uint32_t* out_view_idx) noexcept {
+    if (!desc_pod || !out_seq || !out_view_idx) {
+        return 0;
+    }
+    std::uint64_t seq = 0u;
+    std::uint32_t vidx = 0u;
+    const bool ok = Vulkan::BeginGpuSkinShadowViewGlobal(
+        *static_cast<const Vulkan::GpuSkinShadowViewDesc*>(desc_pod), seq, vidx);
+    *out_seq = seq;
+    *out_view_idx = vidx;
+    return ok ? 1 : 0;
+}
+
+std::uint32_t GX_SYSV_ABI bb_direct_vk_gpu_skin_shadow_end_view(std::uint32_t pass_id,
+                                                                std::uint32_t view_idx) noexcept {
+    return Vulkan::EndGpuSkinShadowViewGlobal(pass_id, view_idx);
+}
+
 void GX_SYSV_ABI bb_direct_vk_log_local_shadow_static_stats(const std::uint64_t* stats19) noexcept {
     if (!stats19 || stats19[0] == 0) {
         return;

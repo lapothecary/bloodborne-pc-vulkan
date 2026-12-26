@@ -273,9 +273,9 @@ static_assert(sizeof(GpuSkinBone3x4) == 48u);
 /// VRAM-tier pool profile (`tight_vram == true` for <= 6.5 GiB GPUs per Issue #81 hardening).
 struct GpuSkinningPoolProfile {
     bool tight_vram{false};
-    u32 max_vertices{524'288u}; ///< Per ping-pong VB bank (x2 banks x 32 B = 32 MiB full / 16 MiB compact)
-    u32 max_tasks{2'048u};      ///< Per frame-in-flight Stream ring slot
-    u32 max_bones{16'384u};     ///< Per frame-in-flight Stream ring slot
+    u32 max_vertices{1'048'576u}; ///< Per ping-pong VB bank (x2 banks x 32 B = 64 MiB full / 16 MiB compact)
+    u32 max_tasks{4'096u};        ///< Per frame-in-flight Stream ring slot
+    u32 max_bones{32'768u};       ///< Per frame-in-flight Stream ring slot
     u32 frames_in_flight{kGpuSkinningFramesInFlight};
     u32 retire_grace_frames{kGpuSkinningRetireGraceFrames};
 
@@ -304,13 +304,99 @@ struct GpuSkinningPoolProfile {
         p.max_tasks = 1'024u;      // 256 KiB Stream (4 x 64 KiB)
         p.max_bones = 8'192u;      // 1.5 MiB Stream (4 x 384 KiB)
     } else {
-        // > 6.5 GiB GPUs: ~35.5 MiB total.
-        p.max_vertices = 524'288u; // 32.0 MiB DeviceLocal (2 x 16.0 MiB ping-pong)
-        p.max_tasks = 2'048u;      // 512 KiB Stream (4 x 128 KiB)
-        p.max_bones = 16'384u;     // 3.0 MiB Stream (4 x 768 KiB)
+        // > 6.5 GiB GPUs: ~71.0 MiB total (eliminates 524k Central Yharnam overflow with 2x headroom).
+        p.max_vertices = 1'048'576u; // 64.0 MiB DeviceLocal (2 x 32.0 MiB ping-pong)
+        p.max_tasks = 4'096u;        // 1.0 MiB Stream (4 x 256 KiB)
+        p.max_bones = 32'768u;       // 6.0 MiB Stream (4 x 1.5 MiB)
     }
     return p;
 }
+
+/// Safe CPU-1 vertex budget reserving 12.5% headroom against free-list fragmentation so any
+/// submesh admitted by CPU-1 (and skipped from legacy shadow draws) always fits in `vb_pool_`.
+[[nodiscard]] constexpr u32 Cpu1SafeVertexBudget(u32 max_vertices) noexcept {
+    return max_vertices - (max_vertices >> 3u);
+}
+
+/// Pure live-A/B predicate gating Skinned Shadow MDI emission & legacy shadow draw skipping.
+[[nodiscard]] constexpr bool IsGpuSkinningShadowMdiSkipEffective(GpuSkinningMode mode,
+                                                                 bool force_legacy) noexcept {
+    return (mode == GpuSkinningMode::Active) && !force_legacy;
+}
+
+/// Exact FLVER2 LOD resolution matching `GameEngine_InstancedDraw_RecordPass` (`0x2254a10:2294`)
+/// and `sub_21cfb30` (`eboot.bin` `0x21cfc00..0x21cfc36` / `0x21d3c0b`).
+[[nodiscard]] constexpr u32 ResolveFlverEffectiveLod(u32 requested_lod, u32 max_lod,
+                                                     u32 lod_bitmask) noexcept {
+    u32 cur_lod = requested_lod;
+    if (max_lod > 0u && max_lod <= cur_lod) {
+        cur_lod = max_lod - 1u;
+    }
+    if (cur_lod != 0u && cur_lod < 32u) {
+        if (((lod_bitmask >> cur_lod) & 1u) == 0u) {
+            u32 probe = cur_lod - 1u;
+            u32 resolved = 0u;
+            while (probe != 0u) {
+                const u32 next_probe = probe - 1u;
+                const bool bit_set = (((lod_bitmask >> probe) & 1u) != 0u);
+                probe = next_probe;
+                if (bit_set) {
+                    resolved = next_probe + 1u;
+                    break;
+                }
+            }
+            cur_lod = resolved;
+        }
+    }
+    return cur_lod;
+}
+
+/// Maximum shadow views served per frame by Skinned Shadow MDI (CSM Q0..Q3 + overlay + local faces).
+inline constexpr u32 kMaxGpuSkinShadowViewsPerFrame = 64u;
+
+/// Shadow target kind for Skinned Shadow MDI (Step 3.2A).
+enum class GpuSkinShadowViewKind : u8 {
+    LocalShadow = 0, ///< Local cubemap face (`R16G16Sfloat` VSM/PCSS + D32 depth)
+    CsmLive = 1,     ///< Directional CSM quadrant `0..3` in `live_csm_atlas` (0 MRT, depth-only)
+    CsmDynAtlas = 2, ///< Directional CSM quadrant `2..3` in `CsmDynamicAtlas` (0 MRT, depth-only)
+};
+
+/// Plain-data per-view descriptor passed from `dantelion_gx` (CPU 1) to `VkGpuSkinningPass` (CPU 3).
+/// Exact 1:1 push-constant math with `shadow_mdi.vert` & `shadow_mdi_{pcss,vsm}.frag`.
+struct GpuSkinShadowViewDesc {
+    float vp_row0[4]{};       ///< Row 0 of camera-relative (local) or world (CSM) ViewProj
+    float vp_row1[4]{};       ///< Row 1
+    float vp_row2[4]{};       ///< Row 2
+    float vp_row3[4]{};       ///< Row 3
+    float eye_inv_far[4]{};   ///< xyz = light world pos (0 for CSM), w = 1/farZ (0 for CSM)
+    float depth_bias_const{0.0f};
+    float depth_bias_slope{0.0f};
+    u32 viewport_dim{0u};     ///< Local face dim (64..512) or CSM atlas width
+    u32 pass_id{0u};          ///< Engine passId (`1..0x34` or `0x3d`)
+    u32 cascade_idx{0u};      ///< CSM quadrant `0..3` (0 for local shadows)
+    u32 kind{0u};             ///< `GpuSkinShadowViewKind`
+};
+static_assert(sizeof(GpuSkinShadowViewDesc) == 104u);
+
+/// CPU-1 captured opaque skinned shadow draw referencing a task inside `snap.tasks`.
+struct GpuSkinShadowCpuDraw {
+    u32 view_idx{0u};
+    u32 task_idx{0u};
+    u64 ib_va{0u};
+    u32 ib_bytes{0u};
+    u32 first_index{0u};
+    u32 index_count{0u};
+    u8 is_u32{0u};
+    u8 cull_none{0u};
+    u16 pad{0u};
+};
+
+/// Result returned by `CollectGpuSkinningModelGlobal` to `0x224df10` for legacy shadow skip control.
+struct GpuSkinShadowCollectResult {
+    bool skip_entire_shadow_emit{false}; ///< Every visible shadow submesh covered -> skip `emit_buckets`
+    u64 clear_vis_lo{0ULL};              ///< Covered submesh bits [0..63] to mask out of `bundle.p38_vis_lo`
+    u64 clear_vis_hi{0ULL};              ///< Covered submesh bits [64..127] to mask out of `bundle.p40_vis_hi`
+};
 
 /// Helper packing functions for `GpuSkinDispatchTask`.
 [[nodiscard]] constexpr u32 PackGpuSkinStrides(u16 vb0_stride, u16 vb1_stride) noexcept {
@@ -409,27 +495,62 @@ public:
             return res;
         }
 
-        // First-fit allocation from sorted free ranges (256K-512K pool has tiny free-list count).
-        for (std::size_t i = 0; i < free_ranges_.size(); ++i) {
-            if (free_ranges_[i].count >= key.vertex_count) {
-                const u32 off = free_ranges_[i].offset;
-                if (free_ranges_[i].count == key.vertex_count) {
-                    free_ranges_.erase(free_ranges_.begin() + static_cast<std::ptrdiff_t>(i));
-                } else {
-                    free_ranges_[i].offset += key.vertex_count;
-                    free_ranges_[i].count -= key.vertex_count;
+        auto try_alloc_first_fit = [&]() -> AcquireResult {
+            AcquireResult r{};
+            for (std::size_t i = 0; i < free_ranges_.size(); ++i) {
+                if (free_ranges_[i].count >= key.vertex_count) {
+                    const u32 off = free_ranges_[i].offset;
+                    if (free_ranges_[i].count == key.vertex_count) {
+                        free_ranges_.erase(free_ranges_.begin() + static_cast<std::ptrdiff_t>(i));
+                    } else {
+                        free_ranges_[i].offset += key.vertex_count;
+                        free_ranges_[i].count -= key.vertex_count;
+                    }
+                    const u32 sid = next_slot_id_++;
+                    if (next_slot_id_ == 0u) {
+                        next_slot_id_ = 1u;
+                    }
+                    slots_.emplace(key, SlotEntry{sid, off, key.vertex_count, frame_idx});
+                    used_vertices_ += key.vertex_count;
+                    ++total_allocs_;
+                    r.ok = true;
+                    r.prev_valid = false;
+                    r.slot_id = sid;
+                    r.vtx_offset = off;
+                    return r;
                 }
-                const u32 sid = next_slot_id_++;
-                if (next_slot_id_ == 0u) {
-                    next_slot_id_ = 1u;
+            }
+            return r;
+        };
+
+        // First-fit allocation from sorted free ranges (256K-1M pool has tiny free-list count).
+        res = try_alloc_first_fit();
+        if (res.ok) {
+            return res;
+        }
+
+        // On-demand stale eviction: if grace-period slots from earlier frames (`last_frame <
+        // frame_idx`) occupy the pool, reclaim oldest unseen slots first (NEVER touching slots
+        // already live in `frame_idx`) so live shadow/G-Buffer tasks never fail due to grace churn.
+        while (true) {
+            auto oldest_it = slots_.end();
+            for (auto sit = slots_.begin(); sit != slots_.end(); ++sit) {
+                if (sit->second.last_frame < frame_idx) {
+                    if (oldest_it == slots_.end() ||
+                        sit->second.last_frame < oldest_it->second.last_frame) {
+                        oldest_it = sit;
+                    }
                 }
-                slots_.emplace(key, SlotEntry{sid, off, key.vertex_count, frame_idx});
-                used_vertices_ += key.vertex_count;
-                ++total_allocs_;
-                res.ok = true;
-                res.prev_valid = false;
-                res.slot_id = sid;
-                res.vtx_offset = off;
+            }
+            if (oldest_it == slots_.end()) {
+                break;
+            }
+            ReleaseRange(oldest_it->second.vtx_offset, oldest_it->second.vtx_count);
+            used_vertices_ -= oldest_it->second.vtx_count;
+            ++total_retires_;
+            slots_.erase(oldest_it);
+            res = try_alloc_first_fit();
+            if (res.ok) {
                 return res;
             }
         }
@@ -521,6 +642,21 @@ public:
     u64 Publish(SnapshotT&& snap) {
         std::scoped_lock lk(mutex_);
         const u64 seq = ++next_seq_;
+        snap.seq = seq;
+        Slot& slot = slots_[seq & (Capacity - 1u)];
+        slot.seq = seq;
+        slot.snap = std::move(snap);
+        slot.valid = true;
+        return seq;
+    }
+
+    u64 PublishWithSeq(u64 seq, SnapshotT&& snap) {
+        std::scoped_lock lk(mutex_);
+        if (seq == 0u) {
+            seq = ++next_seq_;
+        } else if (seq > next_seq_) {
+            next_seq_ = seq;
+        }
         snap.seq = seq;
         Slot& slot = slots_[seq & (Capacity - 1u)];
         slot.seq = seq;

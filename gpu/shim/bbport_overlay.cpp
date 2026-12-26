@@ -5223,8 +5223,8 @@ void DrawSettingsTabBody(bool& keep_open) {
             const auto skin_mode = Vulkan::GetGpuSkinningMode();
             bool force_legacy_skin =
                 s.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed);
-            // Phase A (Step 3.1): dry-run compute only; live legacy-draw swap arrives in Step 3.2.
-            ImGui::BeginDisabled(true);
+            // Step 3.2A: live A/B toggle switches Skinned Shadow MDI + legacy skip without restart.
+            ImGui::BeginDisabled(skin_mode != Vulkan::GpuSkinningMode::Active);
             if (ImGui::Checkbox(BbSettings::MenuText("GPU Skinning: Force Legacy (A/B)",
                                                      "GPU Skinning: Принуд. Legacy (A/B)"),
                                 &force_legacy_skin)) {
@@ -5240,10 +5240,10 @@ void DrawSettingsTabBody(bool& keep_open) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_SKINNING=2 Audit)",
                                                                "(BB_GPU_SKINNING=2 аудит)"));
-            } else {
+            } else if (!force_legacy_skin) {
                 ImGui::SameLine();
-                ImGui::TextDisabled("%s", BbSettings::MenuText("(Phase A dry-run)",
-                                                               "(Фаза A сухой прогон)"));
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(Shadow MDI active)",
+                                                               "(Shadow MDI активен)"));
             }
 
             const bool gbuf_hiz_env_on = Vulkan::GetGbufHiZEnvEnabled();
@@ -10802,6 +10802,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             out,
             "[GpuSkinning] mode=%s | frames=%llu cov=%llu/%llu (%.1f%%) prev_valid=%.1f%% | "
             "verts/f=%.0f bones/f=%.0f (1s=%llu 2s=%llu u16b=%llu) | "
+            "sh_mdi(draws=%llu skip_cpu1=%llu views=%llu) | "
             "fb(xpbd=%llu chr=%llu vfmt=%llu bone=%llu bud=%llu vb=%llu) | "
             "seq_sync=%llu/%llu drop=+%llu ring_waits=+%llu\n",
             skin_str, static_cast<unsigned long long>(d_fd),
@@ -10810,6 +10811,10 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             static_cast<unsigned long long>(d64(sb.single_stream_tasks, sa.single_stream_tasks)),
             static_cast<unsigned long long>(d64(sb.dual_stream_tasks, sa.dual_stream_tasks)),
             static_cast<unsigned long long>(d64(sb.u16_bone_idx_tasks, sa.u16_bone_idx_tasks)),
+            static_cast<unsigned long long>(d64(sb.shadow_mdi_draws, sa.shadow_mdi_draws)),
+            static_cast<unsigned long long>(
+                d64(sb.shadow_skip_cpu1_submeshes, sa.shadow_skip_cpu1_submeshes)),
+            static_cast<unsigned long long>(d64(sb.shadow_mdi_views, sa.shadow_mdi_views)),
             static_cast<unsigned long long>(d64(sb.fb_xpbd_cloth, sa.fb_xpbd_cloth)),
             static_cast<unsigned long long>(d64(sb.fb_chrmake_morph, sa.fb_chrmake_morph)),
             static_cast<unsigned long long>(d64(sb.fb_unsupported_vfmt, sa.fb_unsupported_vfmt)),

@@ -1587,6 +1587,22 @@ static inline uint64_t MixGbufTexVaHashStep(uint64_t h, uint32_t subIdx, uint64_
     return (h != 0ULL) ? h : 1ULL;
 }
 
+// Stage 3 Phase B (Step 3.2A): Plain-data per-view descriptor matching `Vulkan::GpuSkinShadowViewDesc`.
+struct GxGpuSkinShadowViewDesc {
+    float vp_row0[4]{};
+    float vp_row1[4]{};
+    float vp_row2[4]{};
+    float vp_row3[4]{};
+    float eye_inv_far[4]{};
+    float depth_bias_const{0.0f};
+    float depth_bias_slope{0.0f};
+    uint32_t viewport_dim{0u};
+    uint32_t pass_id{0u};
+    uint32_t cascade_idx{0u};
+    uint32_t kind{0u}; // 0 = LocalShadow, 1 = CsmLive, 2 = CsmDynAtlas
+};
+static_assert(sizeof(GxGpuSkinShadowViewDesc) == 104u, "GxGpuSkinShadowViewDesc ABI match");
+
 } // namespace gx_csm
 
 extern "C" {
@@ -1652,6 +1668,8 @@ __attribute__((visibility("hidden"))) void bb_gx_emit_clustered_light_bind(void*
 // Stage 3 (v1.3.8): Serial pre-frame Render-Thread callback at (viewIdx=0, passId=0, subPass=0,
 // phase=1) emitting `DirectVk::Op::GpuSkinningDispatch(snapSeq)` BEFORE Shadows, G-Buffer & MV.
 __attribute__((visibility("hidden"))) void bb_gx_emit_gpu_skinning_dispatch(void* pRenderCtx, uint64_t snapSeq, uint64_t unused) noexcept;
+// Stage 3 Phase B (Step 3.2A): Serial Render-Thread callback emitting `DirectVk::Op::SkinShadowMdiDraw`.
+__attribute__((visibility("hidden"))) void bb_gx_emit_skin_shadow_mdi_draw(void* pRenderCtx, uint64_t snapSeq, uint64_t packedViewFlags) noexcept;
 // Resolves per-frame compacted `LightEnvTable` indices (`0..223`, `0xFF` = static fallback when
 // `uniqueCnt == 0`) + 2-bit source tags (`0=dir, 1=ex, 2=k0, 3=miss`) for all live static G-Buffer
 // MDI entities. `outStats7` = `{active, resolved, sample_id, fb_exact, fb_k0, miss, unique_cnt}`.

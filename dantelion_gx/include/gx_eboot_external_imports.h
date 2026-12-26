@@ -24043,6 +24043,9 @@ __attribute__((weak, visibility("hidden"))) void bb_direct_vk_static_mesh_seal_c
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_static_mesh_seal_cull_batch_kind(uint32_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) uint64_t bb_direct_vk_consume_last_clustered_light_seq() noexcept { return 0ULL; }
 __attribute__((weak, visibility("hidden"))) uint64_t bb_direct_vk_seal_gpu_skinning_frame() noexcept { return 0ULL; }
+__attribute__((weak, visibility("hidden"))) int32_t bb_direct_vk_gpu_skin_shadow_active() noexcept { return 0; }
+__attribute__((weak, visibility("hidden"))) int32_t bb_direct_vk_gpu_skin_shadow_begin_view(const void*, uint64_t* s, uint32_t* v) noexcept { if (s) *s = 0ULL; if (v) *v = 0u; return 0; }
+__attribute__((weak, visibility("hidden"))) uint32_t bb_direct_vk_gpu_skin_shadow_end_view(uint32_t, uint32_t) noexcept { return 0u; }
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_gbuf_mdi_submit_frame(const void*) noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_shadow_mdi_skip_enabled() noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_gbuf_mdi_skip_enabled() noexcept { return 0; }

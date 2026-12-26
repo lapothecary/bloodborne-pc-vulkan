@@ -491,6 +491,7 @@ enum class Op : u32 {
     GbufMdiDraw = 41u,
     ClusteredLightBind = 42u,
     GpuSkinningDispatch = 43u,
+    SkinShadowMdiDraw = 44u,
 };
 inline constexpr u32 kContextRegFromDirectState = 0x80000000u;
 inline constexpr u32 kUdFlagSpecInvariant = 1u << 16;
@@ -774,6 +775,12 @@ struct GpuSkinningDispatchArgs {
     u64 snap_seq;
 };
 static_assert(sizeof(GpuSkinningDispatchArgs) == 8);
+struct SkinShadowMdiDrawArgs {
+    u64 snap_seq;
+    u32 view_idx;
+    u32 flags; // bit 15 = is_csm (bits 0..1 = cascade_idx), else bits 0..15 = local shadow dim
+};
+static_assert(sizeof(SkinShadowMdiDrawArgs) == 16);
 } // namespace DirectVk
 
 template <typename Write, typename Irq>

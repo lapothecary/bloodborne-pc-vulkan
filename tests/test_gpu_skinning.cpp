@@ -27,10 +27,13 @@
 #include <vector>
 
 #include "bbgpu/shaders/gpu_skinning_comp.h"
+#include "bbgpu/shaders/skin_shadow_mdi_vert.h"
 #include "buffers/buffer.h"
 #include "render/gpu_skinning_types.h"
+#include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_gpu_skinning.h"
+#include "shim/bbport_settings.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
 
@@ -83,18 +86,32 @@ static void TestEnvVramAndAbi() {
     assert(ParseGpuSkinningModeString("audit") == GpuSkinningMode::Audit);
     assert(ParseGpuSkinningModeString("dryrun") == GpuSkinningMode::Audit);
 
-    // Compact (<= 6.5 GiB) vs Full VRAM profiles.
+    // Compact (<= 6.5 GiB) vs Full VRAM profiles (Step 3.2A: 1M full / 262k compact).
     const auto full = ComputeGpuSkinningPoolProfile(false);
     const auto compact = ComputeGpuSkinningPoolProfile(true);
-    assert(!full.tight_vram && full.max_vertices == 524'288u && full.max_tasks == 2'048u &&
-           full.max_bones == 16'384u);
+    assert(!full.tight_vram && full.max_vertices == 1'048'576u && full.max_tasks == 4'096u &&
+           full.max_bones == 32'768u);
     assert(compact.tight_vram && compact.max_vertices == 262'144u && compact.max_tasks == 1'024u &&
            compact.max_bones == 8'192u);
-    assert(full.PingPongVramBytes() == 32ULL * 1024ULL * 1024ULL);
+    assert(full.PingPongVramBytes() == 64ULL * 1024ULL * 1024ULL);
     assert(compact.PingPongVramBytes() == 16ULL * 1024ULL * 1024ULL);
     assert(compact.TotalBudgetBytes() < 20ULL * 1024ULL * 1024ULL);
-    assert(full.TotalBudgetBytes() < 40ULL * 1024ULL * 1024ULL);
+    assert(full.TotalBudgetBytes() < 75ULL * 1024ULL * 1024ULL);
     assert(compact.TotalBudgetBytes() < full.TotalBudgetBytes());
+    assert(Cpu1SafeVertexBudget(full.max_vertices) == 917'504u);
+    assert(Cpu1SafeVertexBudget(compact.max_vertices) == 229'376u);
+
+    // Live A/B predicate & exact FLVER2 LOD resolver checks.
+    assert(!IsGpuSkinningShadowMdiSkipEffective(GpuSkinningMode::Off, false));
+    assert(!IsGpuSkinningShadowMdiSkipEffective(GpuSkinningMode::Audit, false));
+    assert(!IsGpuSkinningShadowMdiSkipEffective(GpuSkinningMode::Active, true));
+    assert(IsGpuSkinningShadowMdiSkipEffective(GpuSkinningMode::Active, false));
+
+    assert(ResolveFlverEffectiveLod(0u, 3u, 0x7u) == 0u);
+    assert(ResolveFlverEffectiveLod(2u, 3u, 0x7u) == 2u);
+    assert(ResolveFlverEffectiveLod(5u, 3u, 0x7u) == 2u);  // clamped to max_lod - 1
+    assert(ResolveFlverEffectiveLod(2u, 3u, 0x3u) == 1u);  // bit 2 absent -> falls back to bit 1
+    assert(ResolveFlverEffectiveLod(2u, 3u, 0x1u) == 0u);  // bits 2,1 absent -> falls back to 0
 
     // Sealed ABI checks (shared across G-Buffer, Shadows, Character MV, and v1.3.9 RT BLAS).
     static_assert(sizeof(GpuSkinnedVertex) == 32u);
@@ -105,6 +122,7 @@ static void TestEnvVramAndAbi() {
     static_assert(sizeof(GpuSkinBone3x4) == 48u);
     static_assert(sizeof(GpuSkinPushConstants) == 32u);
     static_assert(sizeof(GpuSkinStatsGpu) == 32u);
+    static_assert(sizeof(GpuSkinShadowViewDesc) == 104u);
 
     // Snorm16x2 pack/unpack accuracy check (< 3.1e-5 per axis).
     const u32 p = PackSnorm2x16Cpu(0.57735027f, -0.81649658f);
@@ -167,6 +185,25 @@ static void TestSlotAllocatorAndSeqRing() {
     const auto boss_acq = alloc.Acquire(boss, 11u);
     assert(boss_acq.ok && !boss_acq.prev_valid && boss_acq.vtx_offset == 0u);
 
+    // On-demand stale eviction (Step 3.2A): when pool is full of unseen grace-period slots,
+    // acquiring a new slot on frame 20 evicts stale frame-11 `boss` without touching live slots!
+    {
+        GpuSkinSlotAllocator evict_alloc(1000u, /*retire_grace_frames=*/8u);
+        assert(evict_alloc.Acquire(enemy_a, 1u).ok); // [0..300)
+        assert(evict_alloc.Acquire(enemy_b, 1u).ok); // [300..600)
+        assert(evict_alloc.Acquire(weapon, 1u).ok);  // [600..1000)
+        // Touch enemy_a on frame 2 so ONLY enemy_b + weapon are stale (`last_frame < 2`).
+        assert(evict_alloc.Acquire(enemy_a, 2u).ok);
+        const GpuSkinEntityKey giant{0x50000000ULL, 0x60000000ULL, 0u, 650u};
+        const auto giant_acq = evict_alloc.Acquire(giant, 2u);
+        assert(giant_acq.ok && !giant_acq.prev_valid && giant_acq.vtx_offset == 300u);
+        assert(evict_alloc.ActiveSlotCount() == 2u); // enemy_a + giant
+        // Pool has only 50 free verts left & both active slots are live on frame 2 -> must fail cleanly.
+        const GpuSkinEntityKey too_big{0x70000000ULL, 0x80000000ULL, 0u, 100u};
+        assert(!evict_alloc.Acquire(too_big, 2u).ok);
+        assert(evict_alloc.ActiveSlotCount() == 2u);
+    }
+
     // Seq-sync ring test: 3-frame CPU-1 lookahead delivers exact matching `seq`, never FIFO lag.
     struct DummySnap {
         u64 seq{0u};
@@ -177,14 +214,18 @@ static void TestSlotAllocatorAndSeqRing() {
     const u64 s2 = ring.Publish(DummySnap{0u, 202u});
     const u64 s3 = ring.Publish(DummySnap{0u, 303u});
     assert(s1 == 1u && s2 == 2u && s3 == 3u);
-    // Fetch s2 out-of-order, then s1, then s3; duplicate fetch returns nullopt.
+    const u64 s4 = ring.PublishWithSeq(77u, DummySnap{0u, 404u});
+    assert(s4 == 77u);
+    // Fetch s2 out-of-order, then s1, then s3, then s4; duplicate fetch returns nullopt.
     auto f2 = ring.FetchBySeq(s2);
     assert(f2.has_value() && f2->payload == 202u && f2->seq == s2);
     assert(!ring.FetchBySeq(s2).has_value());
     auto f1 = ring.FetchBySeq(s1);
     auto f3 = ring.FetchBySeq(s3);
+    auto f4 = ring.FetchBySeq(77u);
     assert(f1.has_value() && f1->payload == 101u);
     assert(f3.has_value() && f3->payload == 303u);
+    assert(f4.has_value() && f4->payload == 404u && f4->seq == 77u);
     assert(!ring.FetchBySeq(0u).has_value());
     assert(!ring.FetchBySeq(999u).has_value());
 
@@ -288,7 +329,8 @@ static void TestPerSubmeshXpbdClothFilter() {
 }
 
 static void TestMeshEntrySkinnedPredicateAndCollector(Vulkan::Instance& instance,
-                                                      Vulkan::Scheduler& scheduler) {
+                                                      Vulkan::Scheduler& scheduler,
+                                                      Vulkan::Runtime& runtime) {
     // 1. Pure predicate checks (`eboot.bin` `0x21d10b1`/`0x21d10de`, independent of `mat[0x1d]`).
     assert(!IsGpuSkinMeshEntrySkinned(nullptr));
     alignas(16) std::array<u8, 0x48u> me_probe{};
@@ -308,7 +350,7 @@ static void TestMeshEntrySkinnedPredicateAndCollector(Vulkan::Instance& instance
     setenv("BB_GPU_SKINNING", "2", 1);
 
     {
-        VkGpuSkinningPass pass(instance, scheduler);
+        VkGpuSkinningPass pass(instance, scheduler, runtime);
         assert(pass.IsEnabled() && pass.Mode() == GpuSkinningMode::Audit);
         assert(GpuSkinningEnabledGlobal() && GetGpuSkinningMode() == GpuSkinningMode::Audit);
 
@@ -404,15 +446,21 @@ static void TestMeshEntrySkinnedPredicateAndCollector(Vulkan::Instance& instance
         *reinterpret_cast<u64*>(dummy_entity.data()) = 0x53a0070ULL; // SprjAsmModelDrawEntity vtbl
 
         // Case A: null `skin_cache` fast-rejects without collecting anything.
-        CollectGpuSkinningModelGlobal(dummy_entity.data(), model_res.data(), nullptr, nullptr, 0ULL,
-                                      ~0ULL, ~0ULL, 0x3eu, 0ULL);
+        const auto r_null = CollectGpuSkinningModelGlobal(
+            dummy_entity.data(), model_res.data(), nullptr, nullptr, 0ULL, ~0ULL, ~0ULL, 0x3eu,
+            0ULL);
+        assert(!r_null.skip_entire_shadow_emit && r_null.clear_vis_lo == 0ULL &&
+               r_null.clear_vis_hi == 0ULL);
         const u64 seq_null = SealGpuSkinningFrameGlobal();
         auto snap_null = FetchGpuSkinningSnapshotForTest(seq_null);
         assert(snap_null.has_value() && snap_null->unique_models == 0u && snap_null->tasks.empty());
 
         // Case B: valid `skin_cache` + `mat[0x1d] == 0` -> collects submeshes 0 & 2, skips rigid 1!
-        CollectGpuSkinningModelGlobal(dummy_entity.data(), model_res.data(), skin_cache.data(),
-                                      nullptr, 0ULL, ~0ULL, ~0ULL, 0x3eu, 0ULL);
+        const auto r_audit = CollectGpuSkinningModelGlobal(
+            dummy_entity.data(), model_res.data(), skin_cache.data(), nullptr, 0ULL, ~0ULL, ~0ULL,
+            0x3eu, 0ULL);
+        assert(!r_audit.skip_entire_shadow_emit && r_audit.clear_vis_lo == 0ULL &&
+               r_audit.clear_vis_hi == 0ULL);
         const u64 seq_ok = SealGpuSkinningFrameGlobal();
         auto snap_ok = FetchGpuSkinningSnapshotForTest(seq_ok);
         assert(snap_ok.has_value());
@@ -427,6 +475,205 @@ static void TestMeshEntrySkinnedPredicateAndCollector(Vulkan::Instance& instance
         assert(snap_ok->fb_unsupported_vfmt == 0u && snap_ok->fb_no_bone_palette == 0u);
     }
 
+    // 3. Step 3.2A: Skinned Shadow MDI collection, pure/mixed legacy skip, CPU-1 budget overflow
+    //    no-skip invariant, and live `Force Legacy (A/B)` toggle test!
+    setenv("BB_GPU_SKINNING", "1", 1);
+    BbSettings::Get().dbg_gpu_skinning_force_legacy.store(false, std::memory_order_relaxed);
+    {
+        VkGpuSkinningPass pass(instance, scheduler, runtime);
+        assert(pass.IsEnabled() && pass.Mode() == GpuSkinningMode::Active);
+        assert(IsGpuSkinningShadowMdiActiveGlobal());
+
+        constexpr std::size_t kElemStride = 0x1cu;
+        alignas(16) std::array<u8, 5u * kElemStride> elems{};
+        auto set_elem = [&](u32 idx, u32 sem, u32 sidx, u32 fmt, u32 boff) {
+            u8* e = elems.data() + static_cast<std::size_t>(idx) * kElemStride;
+            *reinterpret_cast<u32*>(e + 0x00u) = sem;
+            *reinterpret_cast<u32*>(e + 0x04u) = sidx;
+            *reinterpret_cast<u32*>(e + 0x08u) = fmt;
+            *reinterpret_cast<u32*>(e + 0x10u) = boff;
+        };
+        set_elem(0u, 0u, 0u, kFlverDxgiPosR32G32B32Float, 0u);
+        set_elem(1u, 3u, 0u, kFlverDxgiUintU8x4, 12u);
+        set_elem(2u, 6u, 0u, kFlverDxgiUintU8x4, 16u);
+        set_elem(3u, 2u, 0u, kFlverDxgiUintU8x4, 24u);
+        set_elem(4u, 1u, 0u, kFlverDxgiUnormU8x4, 28u);
+
+        alignas(16) std::array<u8, 0x18u> layout_table{};
+        *reinterpret_cast<const u8**>(layout_table.data() + 0x00u) = elems.data();
+        *reinterpret_cast<u32*>(layout_table.data() + 0x08u) = 5u;
+
+        // Two VBs: vb0 = 32 verts (fits), vb1 = 1,200,000 verts (exceeds CPU-1 safe budget!).
+        alignas(16) std::array<u8, 0x50u> vb_small_gpu{};
+        *reinterpret_cast<u64*>(vb_small_gpu.data() + 0x20u) = 0x12340000ULL;
+        *reinterpret_cast<u32*>(vb_small_gpu.data() + 0x2cu) = 4096u;
+        alignas(16) std::array<u8, 0x50u> vb_huge_gpu{};
+        *reinterpret_cast<u64*>(vb_huge_gpu.data() + 0x20u) = 0x22340000ULL;
+        *reinterpret_cast<u32*>(vb_huge_gpu.data() + 0x2cu) = 1'200'000u * 44u;
+
+        alignas(16) std::array<u8, 2u * 0x90u> vb_table{};
+        auto init_vb = [&](u32 idx, const u8* gpu_obj, u32 vcnt) {
+            u8* vb = vb_table.data() + static_cast<std::size_t>(idx) * 0x90u;
+            *reinterpret_cast<u32*>(vb + 0x64u) = 0u;
+            *reinterpret_cast<u32*>(vb + 0x68u) = 44u;
+            *reinterpret_cast<u32*>(vb + 0x6cu) = 0u;
+            *reinterpret_cast<const u8**>(vb + 0x70u) = gpu_obj;
+            *reinterpret_cast<u32*>(vb + 0x78u) = 0u;
+            *reinterpret_cast<u32*>(vb + 0x7cu) = vcnt;
+        };
+        init_vb(0u, vb_small_gpu.data(), 32u);
+        init_vb(1u, vb_huge_gpu.data(), 1'200'000u);
+
+        // Synthetic IB table (stride 0x20): TriangleList (4), u16 (0x39), CullBack (2), 36 indices
+        alignas(16) std::array<u8, 0x50u> ib_gpu_obj{};
+        *reinterpret_cast<u64*>(ib_gpu_obj.data() + 0x20u) = 0x33340000ULL;
+        *reinterpret_cast<u32*>(ib_gpu_obj.data() + 0x2cu) = 4096u;
+        alignas(16) std::array<u8, 0x40u> ib_wrap{};
+        *reinterpret_cast<u32*>(ib_wrap.data() + 0x08u) = 0u;
+        *reinterpret_cast<const u8**>(ib_wrap.data() + 0x10u) = ib_gpu_obj.data();
+        alignas(16) std::array<u8, 0x20u> ib_table{};
+        *reinterpret_cast<s32*>(ib_table.data() + 0x00u) = 0;      // LOD 0, non-negative
+        *reinterpret_cast<u32*>(ib_table.data() + 0x04u) = 4u;     // TriangleList
+        *reinterpret_cast<u32*>(ib_table.data() + 0x08u) = 0x39u;  // u16
+        *reinterpret_cast<u32*>(ib_table.data() + 0x0cu) = 2u;     // CullBack
+        *reinterpret_cast<u32*>(ib_table.data() + 0x10u) = 36u;    // index_count
+        *reinterpret_cast<u32*>(ib_table.data() + 0x14u) = 0u;     // sub_start
+        *reinterpret_cast<const u8**>(ib_table.data() + 0x18u) = ib_wrap.data();
+
+        // Materials: mat0 = opaque (matFlags=1, info8c=0), mat1 = alpha cutout (matFlags=1, info8c=1)
+        alignas(16) std::array<u8, 0xa0u> flver_opaque{};
+        alignas(16) std::array<u8, 0xa0u> flver_cutout{};
+        *reinterpret_cast<u32*>(flver_cutout.data() + 0x8cu) = 1u;
+
+        alignas(16) std::array<u8, 0x98u> mat_opaque{};
+        *reinterpret_cast<u64*>(mat_opaque.data() + 0x08u) = ~0ULL;
+        *reinterpret_cast<u64*>(mat_opaque.data() + 0x10u) = ~0ULL;
+        *reinterpret_cast<u32*>(mat_opaque.data() + 0x18u) = 1u;
+        *reinterpret_cast<const u8**>(mat_opaque.data() + 0x88u) = flver_opaque.data();
+
+        alignas(16) std::array<u8, 0x98u> mat_cutout{};
+        *reinterpret_cast<u64*>(mat_cutout.data() + 0x08u) = ~0ULL;
+        *reinterpret_cast<u64*>(mat_cutout.data() + 0x10u) = ~0ULL;
+        *reinterpret_cast<u32*>(mat_cutout.data() + 0x18u) = 1u;
+        *reinterpret_cast<const u8**>(mat_cutout.data() + 0x88u) = flver_cutout.data();
+        std::array<void*, 2> mat_table{mat_opaque.data(), mat_cutout.data()};
+
+        std::array<s32, 1> vb_idx_small{0};
+        std::array<s32, 1> vb_idx_huge{1};
+        std::array<s32, 1> ib_idx_arr{0};
+
+        alignas(16) std::array<u8, 2u * 0x48u> mesh_pure{};
+        alignas(16) std::array<u8, 2u * 0x48u> mesh_mixed{};
+        alignas(16) std::array<u8, 0x48u> mesh_huge{};
+        auto init_sh_mesh = [&](u8* dst, u16 mat_i, u16 sub_i, const s32* vb_arr) {
+            *reinterpret_cast<u16*>(dst + 0x00u) = mat_i;
+            *reinterpret_cast<u16*>(dst + 0x02u) = sub_i;
+            dst[0x04u] = 1u; // has_inv_bind
+            *reinterpret_cast<u32*>(dst + 0x10u) = 1u;
+            *reinterpret_cast<u16*>(dst + 0x14u) = 1u; // LOD0
+            *reinterpret_cast<u16*>(dst + 0x28u) = 1u; // num_ibs = 1
+            *reinterpret_cast<u16*>(dst + 0x2au) = 1u; // num_vbs = 1
+            *reinterpret_cast<const s32**>(dst + 0x30u) = ib_idx_arr.data();
+            *reinterpret_cast<const s32**>(dst + 0x38u) = vb_arr;
+        };
+        init_sh_mesh(mesh_pure.data() + 0u * 0x48u, 0u, 0u, vb_idx_small.data());
+        init_sh_mesh(mesh_pure.data() + 1u * 0x48u, 0u, 1u, vb_idx_small.data());
+        init_sh_mesh(mesh_mixed.data() + 0u * 0x48u, 0u, 0u, vb_idx_small.data());
+        init_sh_mesh(mesh_mixed.data() + 1u * 0x48u, 1u, 1u, vb_idx_small.data());
+        init_sh_mesh(mesh_huge.data(), 0u, 0u, vb_idx_huge.data());
+
+        auto make_model = [&](u8* mr, u32 mcnt, const u8* mtbl) {
+            *reinterpret_cast<s32*>(mr + 0x1cu) = 4;
+            *reinterpret_cast<s32*>(mr + 0xa0u) = static_cast<s32>(mcnt);
+            *reinterpret_cast<const u8**>(mr + 0xa8u) = mtbl;
+            *reinterpret_cast<u32*>(mr + 0xb4u) = 1u; // lod_bitmask (LOD0)
+            *reinterpret_cast<const u8**>(mr + 0x138u) = ib_table.data();
+            *reinterpret_cast<const u8**>(mr + 0x170u) = vb_table.data();
+            *reinterpret_cast<u32*>(mr + 0x190u) = 1u;
+            *reinterpret_cast<const u8**>(mr + 0x198u) = layout_table.data();
+            mr[0x200u] = 1u;
+            *reinterpret_cast<u32*>(mr + 0x204u) = 1u; // max_lod
+            *reinterpret_cast<void***>(mr + 0x220u) = mat_table.data();
+            *reinterpret_cast<void***>(mr + 0x228u) = mat_table.data() + mat_table.size();
+            mr[0x2ccu] = 1u;
+        };
+        alignas(16) std::array<u8, 0x300u> mr_pure{}, mr_mixed{}, mr_huge{};
+        make_model(mr_pure.data(), 2u, mesh_pure.data());
+        make_model(mr_mixed.data(), 2u, mesh_mixed.data());
+        make_model(mr_huge.data(), 1u, mesh_huge.data());
+
+        std::array<GpuSkinBone3x4, 4> bones{};
+        alignas(16) std::array<u8, 0xc0u> sc_pure{}, sc_mixed{}, sc_huge{};
+        auto init_sc = [&](u8* sc, const u8* mr) {
+            *reinterpret_cast<const float**>(sc + 0x20u) =
+                reinterpret_cast<const float*>(bones.data());
+            *reinterpret_cast<s32*>(sc + 0x98u) = 0;
+            *reinterpret_cast<s32*>(sc + 0x9cu) = 2;
+            *reinterpret_cast<const u8**>(sc + 0xb0u) = mr;
+        };
+        init_sc(sc_pure.data(), mr_pure.data());
+        init_sc(sc_mixed.data(), mr_mixed.data());
+        init_sc(sc_huge.data(), mr_huge.data());
+
+        alignas(16) std::array<u8, 0x40u> ent_pure{}, ent_mixed{}, ent_huge{};
+
+        GpuSkinShadowViewDesc sv{};
+        sv.viewport_dim = 2048u;
+        sv.pass_id = 3u;
+        sv.cascade_idx = 2u;
+        sv.kind = static_cast<u32>(GpuSkinShadowViewKind::CsmDynAtlas);
+        u64 armed_seq = 0u;
+        u32 armed_vidx = 0u;
+        assert(BeginGpuSkinShadowViewGlobal(sv, armed_seq, armed_vidx) && armed_seq != 0u &&
+               armed_vidx == 0u);
+
+        // Pure opaque skinned model: 100% covered -> skip entire legacy shadow emit!
+        const auto r_pure = CollectGpuSkinningModelGlobal(
+            ent_pure.data(), mr_pure.data(), sc_pure.data(), nullptr, 0ULL, ~0ULL, ~0ULL, 3u,
+            0ULL, 0u, 0x87u, ~0ULL, ~0ULL, true);
+        assert(r_pure.skip_entire_shadow_emit);
+
+        // Mixed model (submesh 0 opaque + submesh 1 cutout): ONLY bit 0 cleared; cutout stays legacy!
+        const auto r_mixed = CollectGpuSkinningModelGlobal(
+            ent_mixed.data(), mr_mixed.data(), sc_mixed.data(), nullptr, 0ULL, ~0ULL, ~0ULL, 3u,
+            0ULL, 0u, 0x87u, ~0ULL, ~0ULL, true);
+        assert(!r_mixed.skip_entire_shadow_emit);
+        assert(r_mixed.clear_vis_lo == 1ULL && r_mixed.clear_vis_hi == 0ULL);
+
+        // Over-budget model (1.2M verts > safe CPU-1 budget): NEVER admitted, NEVER skipped!
+        const auto r_huge = CollectGpuSkinningModelGlobal(
+            ent_huge.data(), mr_huge.data(), sc_huge.data(), nullptr, 0ULL, ~0ULL, ~0ULL, 3u,
+            0ULL, 0u, 0x87u, ~0ULL, ~0ULL, true);
+        assert(!r_huge.skip_entire_shadow_emit);
+        assert(r_huge.clear_vis_lo == 0ULL && r_huge.clear_vis_hi == 0ULL);
+
+        const u32 recorded_draws = EndGpuSkinShadowViewGlobal(3u, armed_vidx);
+        assert(recorded_draws == 3u); // 2 from pure + 1 opaque from mixed + 0 from over-budget!
+
+        const u64 sealed_seq = SealGpuSkinningFrameGlobal();
+        assert(sealed_seq == armed_seq);
+        auto snap_sh = FetchGpuSkinningSnapshotForTest(sealed_seq);
+        assert(snap_sh.has_value());
+        assert(snap_sh->shadow_views.size() == 1u);
+        assert(snap_sh->shadow_draws.size() == 3u);
+        assert(snap_sh->fb_over_budget == 1u);
+        assert(snap_sh->shadow_models_skipped_full == 1u);
+        assert(snap_sh->shadow_submeshes_skipped_total == 3u);
+
+        // Live Force Legacy toggle: immediately disables view arming & legacy skipping!
+        BbSettings::Get().dbg_gpu_skinning_force_legacy.store(true, std::memory_order_relaxed);
+        assert(!IsGpuSkinningShadowMdiActiveGlobal());
+        u64 fl_seq = 0u;
+        u32 fl_vidx = 0u;
+        assert(!BeginGpuSkinShadowViewGlobal(sv, fl_seq, fl_vidx));
+        const auto r_fl = CollectGpuSkinningModelGlobal(
+            ent_pure.data(), mr_pure.data(), sc_pure.data(), nullptr, 0ULL, ~0ULL, ~0ULL, 3u,
+            0ULL, 0u, 0x87u, ~0ULL, ~0ULL, true);
+        assert(!r_fl.skip_entire_shadow_emit && r_fl.clear_vis_lo == 0ULL);
+        (void)FetchGpuSkinningSnapshotForTest(SealGpuSkinningFrameGlobal());
+        BbSettings::Get().dbg_gpu_skinning_force_legacy.store(false, std::memory_order_relaxed);
+    }
+
     if (had_env) {
         setenv("BB_GPU_SKINNING", saved_env.c_str(), 1);
     } else {
@@ -434,8 +681,8 @@ static void TestMeshEntrySkinnedPredicateAndCollector(Vulkan::Instance& instance
     }
 
     std::printf(
-        "[test_gpu_skinning] 2c. me[0x04]/palCnt skinning predicate (mat[0x1d]==0) & collector "
-        "PASS\n");
+        "[test_gpu_skinning] 2c. me[0x04]/palCnt collector + Step 3.2A Skinned Shadow MDI / "
+        "budget-overflow / live Force-Legacy invariants PASS\n");
 }
 
 static void TestSpirvVal() {
@@ -443,18 +690,23 @@ static void TestSpirvVal() {
         std::printf("[test_gpu_skinning] 3. spirv-val not in PATH (skipped)\n");
         return;
     }
-    const auto tmp = std::filesystem::temp_directory_path() / "bb_gpu_skinning_comp.spv";
-    {
-        std::ofstream ofs(tmp, std::ios::binary);
-        ofs.write(reinterpret_cast<const char*>(GPU_SKINNING_COMP),
-                  static_cast<std::streamsize>(sizeof(GPU_SKINNING_COMP)));
-        assert(ofs.good());
-    }
-    const std::string cmd = "spirv-val --target-env vulkan1.3 \"" + tmp.string() + "\"";
-    const int rc = std::system(cmd.c_str());
-    std::filesystem::remove(tmp);
-    assert(rc == 0);
-    std::printf("[test_gpu_skinning] 3. spirv-val --target-env vulkan1.3 (GPU_SKINNING_COMP) PASS\n");
+    auto check_spv = [](const char* filename, const u32* words, std::size_t bytes) {
+        const auto tmp = std::filesystem::temp_directory_path() / filename;
+        {
+            std::ofstream ofs(tmp, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(words), static_cast<std::streamsize>(bytes));
+            assert(ofs.good());
+        }
+        const std::string cmd = "spirv-val --target-env vulkan1.3 \"" + tmp.string() + "\"";
+        const int rc = std::system(cmd.c_str());
+        std::filesystem::remove(tmp);
+        assert(rc == 0);
+    };
+    check_spv("bb_gpu_skinning_comp.spv", GPU_SKINNING_COMP, sizeof(GPU_SKINNING_COMP));
+    check_spv("bb_skin_shadow_mdi_vert.spv", SKIN_SHADOW_MDI_VERT, sizeof(SKIN_SHADOW_MDI_VERT));
+    std::printf(
+        "[test_gpu_skinning] 3. spirv-val --target-env vulkan1.3 (GPU_SKINNING_COMP + "
+        "SKIN_SHADOW_MDI_VERT) PASS\n");
 }
 
 static void TestVulkanComputeSkinning() {
@@ -470,7 +722,8 @@ static void TestVulkanComputeSkinning() {
     d.init(instance.GetInstance());
     d.init(instance.GetDevice());
     Vulkan::Scheduler scheduler(instance);
-    TestMeshEntrySkinnedPredicateAndCollector(instance, scheduler);
+    Vulkan::Runtime runtime(instance, scheduler);
+    TestMeshEntrySkinnedPredicateAndCollector(instance, scheduler, runtime);
     const vk::Device dev = instance.GetDevice();
 
     const std::array<vk::DescriptorSetLayoutBinding, 4> bindings{{

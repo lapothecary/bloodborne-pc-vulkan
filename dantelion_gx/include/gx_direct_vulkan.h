@@ -172,6 +172,12 @@ GX_HOST_IMPORT void bb_direct_vk_static_mesh_seal_cull_batch(uint32_t batch_id) 
 GX_HOST_IMPORT void bb_direct_vk_static_mesh_seal_cull_batch_kind(uint32_t pass_kind) noexcept;
 GX_HOST_IMPORT uint64_t bb_direct_vk_consume_last_clustered_light_seq() noexcept;
 GX_HOST_IMPORT uint64_t bb_direct_vk_seal_gpu_skinning_frame() noexcept;
+GX_HOST_IMPORT int32_t bb_direct_vk_gpu_skin_shadow_active() noexcept;
+GX_HOST_IMPORT int32_t bb_direct_vk_gpu_skin_shadow_begin_view(const void* desc_pod,
+                                                               uint64_t* out_seq,
+                                                               uint32_t* out_view_idx) noexcept;
+GX_HOST_IMPORT uint32_t bb_direct_vk_gpu_skin_shadow_end_view(uint32_t pass_id,
+                                                              uint32_t view_idx) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_submit_frame(const void* frame_pod) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_shadow_mdi_skip_enabled() noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_skip_enabled() noexcept;
@@ -429,6 +435,26 @@ inline uint64_t SealGpuSkinningFrame() noexcept {
     return bb_direct_vk_seal_gpu_skinning_frame
                ? bb_direct_vk_seal_gpu_skinning_frame()
                : 0ULL;
+}
+
+inline bool GpuSkinShadowActive() noexcept {
+    return bb_direct_vk_gpu_skin_shadow_active && (bb_direct_vk_gpu_skin_shadow_active() != 0);
+}
+
+inline bool GpuSkinShadowBeginView(const void* desc_pod, uint64_t& out_seq,
+                                   uint32_t& out_view_idx) noexcept {
+    if (!bb_direct_vk_gpu_skin_shadow_begin_view || !desc_pod) {
+        out_seq = 0ULL;
+        out_view_idx = 0u;
+        return false;
+    }
+    return bb_direct_vk_gpu_skin_shadow_begin_view(desc_pod, &out_seq, &out_view_idx) != 0;
+}
+
+inline uint32_t GpuSkinShadowEndView(uint32_t pass_id, uint32_t view_idx) noexcept {
+    return bb_direct_vk_gpu_skin_shadow_end_view
+               ? bb_direct_vk_gpu_skin_shadow_end_view(pass_id, view_idx)
+               : 0u;
 }
 
 inline bool GbufMdiSubmitFrame(const void* frame_pod) noexcept {
@@ -1030,6 +1056,8 @@ enum class Op : uint32_t {
     ClusteredLightBind       = 42u,
     // Stage 3 (v1.3.8): Execute per-frame GPU Compute Skinning `snap_seq` BEFORE Shadows & G-Buffer
     GpuSkinningDispatch      = 43u,
+    // Stage 3 Phase B (v1.3.8): Draw covered opaque skinned shadow submeshes from `curr_skinned_vb`
+    SkinShadowMdiDraw        = 44u,
 };
 
 // Stage 3C-1 / 4C: Flag bit in `Op::SetStageUserData` `pkt[2]` (`op_word`) proving that this
@@ -1612,6 +1640,19 @@ static_assert(sizeof(GpuSkinningDispatchArgs) == 8, "GpuSkinningDispatchArgs is 
 inline bool EmitGpuSkinningDispatch(void* dcb_raw, uint64_t snap_seq) noexcept {
     const GpuSkinningDispatchArgs args{snap_seq};
     return EmitFixedPacket<Op::GpuSkinningDispatch>(dcb_raw, args);
+}
+
+struct SkinShadowMdiDrawArgs {
+    uint64_t snap_seq;
+    uint32_t view_idx;
+    uint32_t flags; // bit 15 = is_csm (bits 0..1 = cascade_idx), else bits 0..15 = local shadow dim
+};
+static_assert(sizeof(SkinShadowMdiDrawArgs) == 16, "SkinShadowMdiDrawArgs is 4 dwords");
+
+inline bool EmitSkinShadowMdiDraw(void* dcb_raw, uint64_t snap_seq, uint32_t view_idx,
+                                  uint32_t flags) noexcept {
+    const SkinShadowMdiDrawArgs args{snap_seq, view_idx, flags};
+    return EmitFixedPacket<Op::SkinShadowMdiDraw>(dcb_raw, args);
 }
 
 // ============================================================================

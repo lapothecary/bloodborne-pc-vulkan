@@ -23,6 +23,7 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "buffers/buffer.h"
@@ -32,6 +33,7 @@
 
 namespace VideoCore {
 class BufferCache;
+class Image;
 namespace DirectBuffers {
 class Manager;
 } // namespace DirectBuffers
@@ -40,6 +42,7 @@ class Manager;
 namespace Vulkan {
 
 class Instance;
+class Runtime;
 class Scheduler;
 
 /// CPU-1 captured skinned submesh entry awaiting CPU-3 BDA resolution & slot assignment.
@@ -62,6 +65,7 @@ struct GpuSkinningCpuSnapshot {
     u64 seq{0u};
     u32 total_skinned_submeshes{0u};
     u32 covered_submeshes{0u};
+    u32 total_verts_planned{0u};
     u32 fb_xpbd_cloth{0u};
     u32 fb_chrmake_morph{0u};
     u32 fb_unsupported_vfmt{0u};
@@ -73,22 +77,42 @@ struct GpuSkinningCpuSnapshot {
     u32 unique_models{0u};
     u32 shadow_buf_bone_hits{0u};
     u32 mat_array_bone_fallbacks{0u};
+    u32 shadow_draws_recorded{0u};
+    u32 shadow_models_skipped_full{0u};
+    u32 shadow_submeshes_skipped_total{0u};
 
     std::vector<GpuSkinningCpuTask> tasks;
     std::vector<GpuSkinBone3x4> bones;
+    std::vector<GpuSkinShadowViewDesc> shadow_views;
+    std::vector<u32> shadow_view_draw_counts;
+    std::vector<GpuSkinShadowCpuDraw> shadow_draws;
 };
 
 /// Fast atomic queries for CPU-1 guest hooks (~1 ns when Off).
 [[nodiscard]] bool GpuSkinningEnabledGlobal() noexcept;
 [[nodiscard]] GpuSkinningMode GetGpuSkinningMode() noexcept;
+/// True iff `BB_GPU_SKINNING == 1` (Active) AND live God Menu `Force Legacy (A/B)` is unchecked.
+[[nodiscard]] bool IsGpuSkinningShadowMdiActiveGlobal() noexcept;
+
+/// Arms a shadow view (`passId` in `1..0x34` or `0x3d`) on CPU 1 so `CollectGpuSkinningModelGlobal`
+/// records opaque skinned shadow draws for this exact pass. Returns false if disabled/full.
+[[nodiscard]] bool BeginGpuSkinShadowViewGlobal(const GpuSkinShadowViewDesc& desc,
+                                                u64& out_snap_seq, u32& out_view_idx) noexcept;
+
+/// Unarms `pass_id` after scene traversal and returns how many skinned shadow draws were recorded
+/// for `view_idx` (0 means caller skips emitting `DirectVk::Op::SkinShadowMdiDraw`).
+[[nodiscard]] u32 EndGpuSkinShadowViewGlobal(u32 pass_id, u32 view_idx) noexcept;
 
 /// CPU-1 thread-safe class-agnostic collector invoked from `GameEngine_ModelDraw_FilterAndDispatch`
 /// (`0x224df10`), covering `0x1d6f9d0` (`GXModelIns`), `0x1d181c0` (`SprjAsmModelDrawEntity`),
 /// and all other callers WITHOUT ever dereferencing caller-specific `entity_id` struct offsets.
-void CollectGpuSkinningModelGlobal(const void* entity_id, const u8* model_res,
-                                   const u8* skin_cache, const void* custom_hook,
-                                   u64 cloth_hook_vtbl, u64 disp_lo, u64 disp_hi, u32 pass_id,
-                                   u64 ge_image_base) noexcept;
+/// When `pass_id` is armed for Skinned Shadow MDI, also emits shadow draws for covered opaque
+/// skinned submeshes and returns exact legacy skip masks (`skip_entire_shadow_emit` / `clear_vis`).
+[[nodiscard]] GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
+    const void* entity_id, const u8* model_res, const u8* skin_cache, const void* custom_hook,
+    u64 cloth_hook_vtbl, u64 disp_lo, u64 disp_hi, u32 pass_id, u64 ge_image_base,
+    u32 requested_lod = 0u, u32 shadow_mat_mask = 0u, u64 vis_lo = ~0ULL, u64 vis_hi = ~0ULL,
+    bool allow_mixed_skip = false) noexcept;
 
 /// Playback source identifier for Audit-only (`BB_GPU_SKINNING == 2`) coverage comparison.
 enum class GpuSkinAuditDrawSrc : u8 {
@@ -133,15 +157,21 @@ struct GpuSkinningGlobalTelemetry {
     u64 seq_ok{0u};
     u64 seq_miss{0u};
     u64 ring_waits{0u};
+    u64 shadow_mdi_views{0u};
+    u64 shadow_mdi_draws{0u};
+    u64 shadow_mdi_indices{0u};
+    u64 shadow_skip_cpu1_submeshes{0u};
+    u64 shadow_skip_cpu1_full_models{0u};
+    u64 shadow_target_misses{0u};
     u32 used_verts{0u};
     u32 max_verts{0u};
     u32 active_slots{0u};
 };
 
-/// CPU-3 Vulkan executor for Stage 3 GPU Compute Skinning (Phase A: compute + ping-pong pool + audit).
+/// CPU-3 Vulkan executor for Stage 3 GPU Compute Skinning (Phase A compute + Phase B Skinned Shadow MDI).
 class VkGpuSkinningPass {
 public:
-    VkGpuSkinningPass(const Instance& instance, Scheduler& scheduler);
+    VkGpuSkinningPass(const Instance& instance, Scheduler& scheduler, Runtime& runtime);
     ~VkGpuSkinningPass();
 
     VkGpuSkinningPass(const VkGpuSkinningPass&) = delete;
@@ -158,6 +188,16 @@ public:
     /// `DirectVk::Op::GpuSkinningDispatch = 43u` BEFORE Shadows, G-Buffer, and Velocity.
     bool ExecuteCompute(u64 snap_seq, VideoCore::DirectBuffers::Manager& direct_buffers,
                         VideoCore::BufferCache& buffer_cache);
+
+    /// Draws all covered opaque skinned shadow submeshes for `(snap_seq, view_idx)` straight out
+    /// of `curr_skinned_vb` inside the active CSM (`live_csm_atlas` / `CsmDynamicAtlas`) or Local
+    /// Shadow (`VSM` / `PCSS`) pass with zero redundant bone skinning or extra RenderPass breaks.
+    bool ExecuteShadowMdi(u64 snap_seq, u32 view_idx, VideoCore::Image* csm_live_img,
+                          VideoCore::Image* local_color_img, u32 local_color_layer,
+                          VideoCore::Image* local_depth_img, u32 local_depth_layer,
+                          bool is_pcss_mode);
+
+    void NoteShadowTargetMiss() noexcept { ++stats_.shadow_target_misses; }
 
     /// Read-only accessors for Phase B consumers (G-Buffer / Shadows / MV / RT BLAS).
     [[nodiscard]] vk::Buffer CurrSkinnedVb() const noexcept {
@@ -196,6 +236,48 @@ private:
         std::vector<GpuSkinBone3x4> bones;
     };
 
+    enum class ShadowMode : u8 {
+        LocalPcss = 0u,
+        LocalVsm = 1u,
+        CsmDepth = 2u,
+    };
+
+    struct ShadowPipeKey {
+        vk::Format color_fmt{vk::Format::eUndefined};
+        vk::Format depth_fmt{vk::Format::eUndefined};
+        u8 mode{0u};
+        u8 cull_none{0u};
+        u8 has_stencil{0u};
+        bool operator==(const ShadowPipeKey& o) const noexcept = default;
+    };
+
+    struct ShadowPipeKeyHash {
+        std::size_t operator()(const ShadowPipeKey& k) const noexcept {
+            u64 h = static_cast<u64>(static_cast<u32>(k.color_fmt)) * 0x9e3779b97f4a7c15ULL;
+            h ^= static_cast<u64>(static_cast<u32>(k.depth_fmt)) * 0xbf58476d1ce4e5b9ULL;
+            h ^= (static_cast<u64>(k.mode) << 8u) | (static_cast<u64>(k.cull_none) << 4u) |
+                 k.has_stencil;
+            return static_cast<std::size_t>(h ^ (h >> 27u));
+        }
+    };
+
+    struct ResolvedShadowDraw {
+        vk::Buffer ib_handle{VK_NULL_HANDLE};
+        u64 ib_offset{0u};
+        u32 first_index{0u};
+        u32 index_count{0u};
+        s32 vertex_offset{0};
+        u8 is_u32{0u};
+        u8 cull_none{0u};
+        u16 pad{0u};
+    };
+
+    struct ResolvedShadowView {
+        GpuSkinShadowViewDesc desc{};
+        std::vector<ResolvedShadowDraw> draws;
+        bool executed{false};
+    };
+
     struct Telemetry {
         u64 frames_dispatched{0u};
         u64 empty_frames{0u};
@@ -219,6 +301,12 @@ private:
         u64 u16_bone_idx_tasks{0u};
         u64 shadow_buf_hits{0u};
         u64 mat_array_fallbacks{0u};
+        u64 shadow_mdi_views{0u};
+        u64 shadow_mdi_draws{0u};
+        u64 shadow_mdi_indices{0u};
+        u64 shadow_skip_cpu1_submeshes{0u};
+        u64 shadow_skip_cpu1_full_models{0u};
+        u64 shadow_target_misses{0u};
         u32 last_gpu_tasks{0u};
         u32 last_gpu_verts{0u};
         u32 last_gpu_oob_clamps{0u};
@@ -230,17 +318,22 @@ private:
     };
 
     bool EnsureGpuResources();
+    bool EnsureShadowBasePipelines();
+    vk::Pipeline GetOrCreateShadowPipeline(vk::Format color_fmt, vk::Format depth_fmt,
+                                           bool has_stencil, ShadowMode mode, bool cull_none);
     void DrainCompletedReadbacks(bool force_wait);
     void MaybeLogPeriodicStats(u64 now_ns);
     void PublishTelemetry() const noexcept;
 
     const Instance& instance;
     Scheduler& scheduler;
+    Runtime& runtime;
     GpuSkinningMode mode_{GpuSkinningMode::Off};
     GpuSkinningPoolProfile pool_{};
 
     bool gpu_ready_{false};
     bool gpu_init_failed_{false};
+    bool shadow_base_ready_{false};
     bool audit_banner_logged_{false};
     bool audit_verify_1s_done_{false};
     bool audit_verify_2s_done_{false};
@@ -248,6 +341,16 @@ private:
     vk::UniqueDescriptorSetLayout dsl_;
     vk::UniquePipelineLayout pipe_layout_;
     vk::UniquePipeline compute_pipeline_;
+
+    // Skinned Shadow MDI graphics layout & pipeline cache (0 descriptor sets, 80 B push constants).
+    vk::UniquePipelineLayout shadow_pipe_layout_;
+    vk::UniqueShaderModule shadow_vs_mod_;
+    vk::UniqueShaderModule shadow_fs_pcss_mod_;
+    vk::UniqueShaderModule shadow_fs_vsm_mod_;
+    std::unordered_map<ShadowPipeKey, vk::UniquePipeline, ShadowPipeKeyHash> shadow_pipelines_;
+
+    u64 active_snap_seq_{0u};
+    std::vector<ResolvedShadowView> active_shadow_views_;
 
     // Persistent DeviceLocal ping-pong skinned vertex pool (`curr` = `curr_bank_`, `prev` = `curr_bank_^1`).
     std::array<std::unique_ptr<VideoCore::Buffer>, 2> vb_pool_{};
