@@ -2423,6 +2423,7 @@ struct DynamicShadowTrackSlot {
     bool ever_far_from_player = false;
     bool has_prev_raw = false;
     bool idle_locked = false;
+    bool was_lod0 = false;
     u64 last_frame_id = 0;
     u64 last_seen_us = 0;
     u64 moving_until_us = 0;
@@ -3703,6 +3704,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         }
         if (skip_reason != nullptr) {
             slot.promoted_last_frame = false;
+            slot.was_lod0 = false;
             slot.promo_fade = 0.0f;
             push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, light_energy, is_warm,
                          2u, false, skip_reason);
@@ -3731,6 +3733,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             balanced_mode && !is_player_held && (!slot.is_stationary_world || slot.is_moving_carrier);
         if (balanced_blocked && slot.promo_fade <= 0.01f) {
             slot.promoted_last_frame = false;
+            slot.was_lod0 = false;
             slot.promo_fade = 0.0f;
             push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, light_energy, is_warm,
                          2u, false, "balanced_npc");
@@ -3913,6 +3916,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                 tier = 1;
             }
         }
+        s.was_lod0 = (tier == 0);
         const float new_score = kTierScores[std::clamp(tier, 0, 3)];
         std::memcpy(nc.packed + 0x98, &new_score, sizeof(new_score));
         std::memcpy(nc.packed + 0x7c, &s.smooth_radius, sizeof(s.smooth_radius));
@@ -3967,13 +3971,48 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     const int active_budget = total_promo_cap;
     const int expected_active = std::min(active_budget, eligible_candidates);
     const int spare_pool_slots = std::max(0, pool_promo_headroom - expected_active);
-    int fadeout_budget = std::min(spare_pool_slots, balanced_mode ? 4 : (ext_faces_active ? 2 : 1));
+    int fadeout_budget = std::min(spare_pool_slots, ext_faces_active ? 6 : (balanced_mode ? 4 : 1));
 
     if (num_candidates > 1u) {
         std::sort(candidates.begin(), candidates.begin() + ptrdiff_t(num_candidates),
                   [](const PromoCandidate& a, const PromoCandidate& b) noexcept {
                       return a.score > b.score;
                   });
+    }
+
+    // Sticky `lod0` (512px) selection across active promoted candidates: lights already holding a
+    // `512px` slot receive a +25% hold bonus so `< 20%` flame-flicker score deltas never flip-flop
+    // 5 close candles between `512px <-> 256px` on every step, while player-held lights always win.
+    std::array<bool, 64> grant_lod0{};
+    const int rem_lod0 = std::max(0, max_lod0 - lod0_used);
+    if (rem_lod0 > 0 && num_candidates > 0u) {
+        std::array<std::pair<float, size_t>, 64> lod0_want{};
+        size_t lod0_want_n = 0u;
+        int sim_active = 0;
+        int sim_faces = used_faces;
+        for (size_t ci = 0; ci < num_candidates; ++ci) {
+            const auto& c = candidates[ci];
+            if (c.balanced_blocked || sim_active >= active_budget || (sim_faces + 6 > face_cap)) {
+                continue;
+            }
+            ++sim_active;
+            sim_faces += c.vis_faces;
+            const auto& s = g_dyn_shadow_tracks[size_t(c.slot_idx)];
+            const int want_tier = c.is_new ? s.tier : UpdateHysteresisTier(s.tier, c.d_eff, min_tier);
+            if (want_tier == 0) {
+                const float sticky_key =
+                    c.is_player_held ? 1.0e9f : (c.score * (s.was_lod0 ? 1.25f : 1.0f));
+                lod0_want[lod0_want_n++] = {sticky_key, ci};
+            }
+        }
+        if (lod0_want_n > 1u) {
+            std::sort(lod0_want.begin(), lod0_want.begin() + ptrdiff_t(lod0_want_n),
+                      [](const auto& a, const auto& b) noexcept { return a.first > b.first; });
+        }
+        const size_t grant_n = std::min(lod0_want_n, static_cast<size_t>(rem_lod0));
+        for (size_t k = 0; k < grant_n; ++k) {
+            grant_lod0[lod0_want[k].second] = true;
+        }
     }
 
     int promoted_this_frame = 0;
@@ -4008,6 +4047,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             s.promo_fade = BbDynShadow::StepDynShadowPromoFade(s.promo_fade, dt, /*in_active=*/false,
                                                                false);
             if (s.promo_fade <= 0.01f || fadeout_budget <= 0 || !has_face_headroom) {
+                s.was_lod0 = false;
                 if (inspect_on) {
                     float dbg_rgb[3]{};
                     std::memcpy(dbg_rgb, c.packed + 0x30, sizeof(dbg_rgb));
@@ -4038,6 +4078,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         const float final_strength =
             target_strength * s.promo_fade * dist_fade * luma_fade * body_fade;
         if (final_strength <= 0.01f) {
+            s.was_lod0 = false;
             float dbg_rgb[3]{};
             std::memcpy(dbg_rgb, c.packed + 0x30, sizeof(dbg_rgb));
             push_inspect(c.orig_world, c.d_player, c.horiz_d, c.dy, c.radius, dbg_rgb, c.diff_luma,
@@ -4095,12 +4136,13 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
 
         int tier = in_active ? s.tier : std::max(s.tier, 1);
         if (tier == 0) {
-            if (lod0_used < max_lod0) {
+            if (grant_lod0[ci] && lod0_used < max_lod0) {
                 ++lod0_used;
             } else {
                 tier = 1;
             }
         }
+        s.was_lod0 = (tier == 0);
 
         c.packed[0xa0] = 1u;
         std::memcpy(c.packed + 0x9c, &final_strength, sizeof(final_strength));
@@ -4436,8 +4478,8 @@ void PS4_SYSV_ABI LocalShadowFaceCullHook(u64 /*user*/, const Core::GuestRegiste
         return;
     }
 
-    // 5 exact world-space pyramid vertices of this 90-degree cubemap face (5% reach margin).
-    const float reach = far_d * 1.05f;
+    // 5 exact world-space pyramid vertices of this 90-degree cubemap face (15% reach margin).
+    const float reach = far_d * 1.15f;
     const float ox = fcam[3][0];
     const float oy = fcam[3][1];
     const float oz = fcam[3][2];
@@ -4458,8 +4500,9 @@ void PS4_SYSV_ABI LocalShadowFaceCullHook(u64 /*user*/, const Core::GuestRegiste
     const float vy[5] = {oy, cy + ry + uy, cy - ry + uy, cy + ry - uy, cy - ry - uy};
     const float vz[5] = {oz, cz + rz + uz, cz - rz + uz, cz + rz - uz, cz - rz - uz};
 
-    // Conservative 60 cm frustum margin so screen-edge PCF/PCSS taps never clip a shadow.
-    constexpr float kMarginM = 0.60f;
+    // Conservative 1.80 m frustum margin so 12-tap PCSS taps and reused cubemap pool slots
+    // never sample an unrendered face on camera turns or seam boundaries.
+    constexpr float kMarginM = 1.80f;
     bool outside = false;
     for (int j = 0; j < 6; ++j) {
         const float pa = planes[j][0];

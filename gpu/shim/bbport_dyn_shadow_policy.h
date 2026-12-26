@@ -240,14 +240,15 @@ inline void RotateExtendedLocalShadowSortEntries(EntryT* first, std::size_t coun
 
 /// Counts visible world-aligned cubemap faces (`1..6`) against the 6 main-camera frustum planes
 /// (`dot(pl.xyz, P) + pl.w <= 0` = inside) using the exact 5-vertex 90-degree pyramid test,
-/// `1.05x` reach, and `0.60 m` conservative margin from `LocalShadowFaceCullHook`.
+/// `1.15x` reach, and `1.80 m` conservative margin from `LocalShadowFaceCullHook` so 12-tap PCSS
+/// and reused pool slots never touch an unrendered face on camera turns.
 [[nodiscard]] inline int CountVisibleCubemapFaces(const float pos[3], float radius,
                                                   const float planes[6][4]) noexcept {
-    const float reach = std::max(0.1f, radius) * 1.05f;
+    const float reach = std::max(0.1f, radius) * 1.15f;
     const float ox = pos[0];
     const float oy = pos[1];
     const float oz = pos[2];
-    constexpr float kMarginM = 0.60f;
+    constexpr float kMarginM = 1.80f;
     // 6 world-aligned cubemap faces (+X, -X, +Y, -Y, +Z, -Z): each face pyramid has apex O and
     // 4 far corners C +- R +- U spanning the face of the cube [O - reach, O + reach]^3.
     static constexpr float kAxes[6][3][3] = {
@@ -301,24 +302,26 @@ inline void RotateExtendedLocalShadowSortEntries(EntryT* first, std::size_t coun
 
 /// Computes target simultaneous cubemap budget for Enhanced Dynamic Shadows:
 /// - Extended faces active (`144` faces / `24` cubemaps, or `96` / `16` on low-VRAM):
-///   Balanced (`mode == 3`) = 12, Enhanced Low/Default (`sq <= 2`) = 12,
-///   Enhanced High (`sq == 3`) = 16, Enhanced Ultra (`sq >= 4`) = 24 (clamped to `pool_cap`).
+///   Both Enhanced (Full) (`mode == 2`) and Enhanced (Balanced) (`mode == 3`) scale cleanly by
+///   `shadow_quality` (`Low=12, Default=16, High=20, Ultra=24`, clamped to `pool_cap_cubes`);
+///   Balanced already saves GPU budget by skipping moving NPC torches while static candles/lamps
+///   replay from `LocalShadowStaticCache` at ~0.002 ms/face.
 /// - Stock 48-face fallback (`BB_DYN_SHADOW_EXT_FACES=0` or unexpanded pool):
 ///   `sq <= 1` -> 5, `sq == 2` -> 6, `sq >= 3` -> 7.
 [[nodiscard]] constexpr int ComputeEnhancedDynShadowMaxTotal(int mode, int shadow_quality,
                                                              int pool_cap_cubes,
                                                              bool ext_faces_active) noexcept {
+    (void)mode;
     if (!ext_faces_active) {
         const int base = (shadow_quality <= 1) ? 5 : ((shadow_quality == 2) ? 6 : 7);
         return std::clamp(base, 1, std::max(1, pool_cap_cubes));
     }
-    const bool balanced = (mode == 3);
     int budget = 12;
-    if (balanced) {
-        budget = 12;
-    } else if (shadow_quality >= 4) {
+    if (shadow_quality >= 4) {
         budget = 24;
     } else if (shadow_quality == 3) {
+        budget = 20;
+    } else if (shadow_quality == 2) {
         budget = 16;
     } else {
         budget = 12;

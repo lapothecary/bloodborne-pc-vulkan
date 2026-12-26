@@ -1480,16 +1480,25 @@ int main() {
             };
             const float pos_center[3] = {0.0f, 0.0f, 10.0f};
             assert(CountVisibleCubemapFaces(pos_center, 5.0f, cam_planes) == 6);
-            const float pos_behind[3] = {0.0f, 0.0f, -2.0f};
+            // With 1.15x reach & 1.80 m conservative margin: a light at z = -1.0 m stays within the
+            // 1.80 m near-plane safety zone (keeps all 6 faces rendered), while a light at z = -3.0 m
+            // strictly culls the rear -Z face (fewer than 6 faces).
+            const float pos_near_edge[3] = {0.0f, 0.0f, -1.0f};
+            assert(CountVisibleCubemapFaces(pos_near_edge, 4.0f, cam_planes) == 6);
+            const float pos_behind[3] = {0.0f, 0.0f, -3.0f};
             const int vf_behind = CountVisibleCubemapFaces(pos_behind, 4.0f, cam_planes);
-            assert(vf_behind >= 1 && vf_behind < 6); // -Z face strictly culled behind camera!
+            assert(vf_behind >= 1 && vf_behind < 6);
 
-            // Budgets: Balanced=12, High=16, Ultra=24 (clamped to pool_cap=16 on low-VRAM); stock 5/6/7.
-            assert(ComputeEnhancedDynShadowMaxTotal(3, 4, 24, true) == 12);
-            assert(ComputeEnhancedDynShadowMaxTotal(2, 2, 24, true) == 12);
-            assert(ComputeEnhancedDynShadowMaxTotal(2, 3, 24, true) == 16);
-            assert(ComputeEnhancedDynShadowMaxTotal(2, 4, 24, true) == 24);
-            assert(ComputeEnhancedDynShadowMaxTotal(2, 4, 16, true) == 16);
+            // Budgets: both Enhanced Full (mode 2) and Enhanced Balanced (mode 3) scale by
+            // shadow_quality (Low=12, Default=16, High=20, Ultra=24, clamped to pool_cap=16 on
+            // low-VRAM); stock 48-face fallback keeps 5/6/7.
+            for (const int emode : {2, 3}) {
+                assert(ComputeEnhancedDynShadowMaxTotal(emode, 1, 24, true) == 12);
+                assert(ComputeEnhancedDynShadowMaxTotal(emode, 2, 24, true) == 16);
+                assert(ComputeEnhancedDynShadowMaxTotal(emode, 3, 24, true) == 20);
+                assert(ComputeEnhancedDynShadowMaxTotal(emode, 4, 24, true) == 24);
+                assert(ComputeEnhancedDynShadowMaxTotal(emode, 4, 16, true) == 16);
+            }
             assert(ComputeEnhancedDynShadowMaxTotal(2, 1, 8, false) == 5);
             assert(ComputeEnhancedDynShadowMaxTotal(2, 2, 8, false) == 6);
             assert(ComputeEnhancedDynShadowMaxTotal(2, 4, 8, false) == 7);
