@@ -17,6 +17,7 @@
 #include "gx_direct_vulkan.h"
 #include "gx_fast_sync.h"
 #include "gx_adhoc_opt.h"
+#include "gx_csm_shadow_layout.h"
 
 namespace GX {
 
@@ -1003,6 +1004,7 @@ void GXDevice_ExecuteCommandQueueImmediate(uint8_t* pDevice, uint8_t* pCmdQueue)
         } scratch = { nullptr, 0, 0ULL, (jobCount + 1) / 2, nullptr };
         scratch.pSelf = &scratch;
         sub_21b4f70(pJobs, pJobs + (jobCount << 4), jobCount, &scratch);
+        bb_gx_rotate_ext_local_shadow_jobs(pJobs, jobCount);
         if (scratch.pBuffer != nullptr) {
             sub_2bbe588(scratch.pBuffer);
         }
@@ -1044,6 +1046,7 @@ static inline void GXDevice_SortAndReplayQueue(uint8_t* pDevice) {
         scratch.pSelfDesc    = &scratch;
 
         sub_21b4f70(pBegin, pEnd, jobCount, &scratch);
+        bb_gx_rotate_ext_local_shadow_jobs(pBegin, jobCount);
         if (scratch.pTempBuffer != nullptr) {
             reinterpret_cast<void (*)(void*)>(GX_VMA(0x2bbe588ULL))(scratch.pTempBuffer);
         }
@@ -3208,6 +3211,7 @@ void GXDevice_FlushAndFlipCurrentCommandQueue(uint8_t* pDevice) {
         } scratch = { nullptr, 0, 0ULL, (jobCount + 1) / 2, nullptr };
         scratch.pSelf = &scratch;
         sub_21b4f70(pJobs, pJobs + (jobCount << 4), jobCount, &scratch);
+        bb_gx_rotate_ext_local_shadow_jobs(pJobs, jobCount);
         if (scratch.pBuffer != nullptr) {
             sub_2bbe588(scratch.pBuffer);
         }

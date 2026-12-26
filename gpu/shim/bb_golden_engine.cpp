@@ -887,6 +887,28 @@ void GX_SYSV_ABI bb_direct_vk_log_local_shadow_static_stats(const std::uint64_t*
     std::fflush(stderr);
 }
 
+void GX_SYSV_ABI bb_direct_vk_note_ext_shadow_rotate(std::uint32_t kind,
+                                                     std::uint64_t val) noexcept {
+    if (kind == 0u) {
+        static std::atomic<bool> logged_active{false};
+        if (!logged_active.exchange(true, std::memory_order_relaxed)) {
+            std::printf("[DynShadow] GXRenderJobQueue extended rotation active "
+                        "(moved %llu jobs before pass 0x35)\n",
+                        static_cast<unsigned long long>(val));
+            std::fflush(stdout);
+        }
+    } else if (kind == 1u) {
+        static std::atomic<bool> logged_warn{false};
+        if (!logged_warn.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr,
+                         "[DynShadow][WARN] unrotated ext shadow job in ReplayRenderJobStream "
+                         "(sortKey=0x%08llx)\n",
+                         static_cast<unsigned long long>(val));
+            std::fflush(stderr);
+        }
+    }
+}
+
 void GX_SYSV_ABI bb_direct_vk_log_csm_static_stats(const std::uint64_t* stats12) noexcept {
     if (!stats12) {
         return;

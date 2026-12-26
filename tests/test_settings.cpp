@@ -1454,14 +1454,71 @@ int main() {
             std::stable_sort(jobs.begin(), jobs.end(), [](const SimJob& a, const SimJob& b) {
                 return a.sortKey < b.sortKey;
             });
-            RotateExtendedLocalShadowSortEntries(
+            const std::size_t moved1 = RotateExtendedLocalShadowSortEntries(
                 jobs.data(), jobs.size(), [](const SimJob& j) noexcept { return j.sortKey; });
+            assert(moved1 == 5u);
 
             const std::vector<int> expected_order = {
                 1, 10, 11, 30, 31, 40, 41, 42, 50, 52, 60, 70, 80, 90, 95, 100};
             assert(jobs.size() == expected_order.size());
             for (std::size_t i = 0; i < jobs.size(); ++i) {
                 assert(jobs[i].order_tag == expected_order[i]);
+            }
+
+            // Idempotency check: rotating an already-rotated sequence moves 0 entries & keeps exact order!
+            const std::size_t moved_idem = RotateExtendedLocalShadowSortEntries(
+                jobs.data(), jobs.size(), [](const SimJob& j) noexcept { return j.sortKey; });
+            assert(moved_idem == 0u);
+            for (std::size_t i = 0; i < jobs.size(); ++i) {
+                assert(jobs[i].order_tag == expected_order[i]);
+            }
+
+            // Two-stage pipeline simulation (Bug #2 -> Bug #1):
+            // Stage A: rotate 24-byte `GxCmdHeader24` array at `0x22b0d5d` (before `sub_0ec6f80`);
+            // Stage B: `sub_0ec6f80` submits each header to `GXRenderJobQueue` with
+            //          `(packedWord & 0xFFFF0000) | (startIdx & 0xFFFF)`, `sub_21b4f70` re-sorts
+            //          ascending by 32-bit key, and `bb_gx_rotate_ext_local_shadow_jobs` rotates again!
+            struct SimCmdHeader24 {
+                std::uint32_t packedWord;
+                std::uint32_t tag;
+                std::uint64_t payload;
+                std::uint8_t flag0;
+                std::uint8_t flag1;
+                std::uint8_t pad[6];
+            };
+            static_assert(sizeof(SimCmdHeader24) == 24u);
+            std::vector<SimCmdHeader24> hdrs;
+            hdrs.reserve(jobs.size());
+            for (const auto& j : jobs) {
+                hdrs.push_back(SimCmdHeader24{j.sortKey, static_cast<std::uint32_t>(j.order_tag),
+                                              0ULL, 0u, 0u, {}});
+            }
+            // Start unsorted -> `sub_228c430` sorts ascending by packedWord -> Stage A rotates at `0x22b0d5d`.
+            std::stable_sort(hdrs.begin(), hdrs.end(), [](const SimCmdHeader24& a, const SimCmdHeader24& b) {
+                return a.packedWord < b.packedWord;
+            });
+            const std::size_t hdr_moved = RotateExtendedLocalShadowSortEntries(
+                hdrs.data(), hdrs.size(), [](const SimCmdHeader24& h) noexcept { return h.packedWord; });
+            assert(hdr_moved == 5u);
+            for (std::size_t i = 0; i < hdrs.size(); ++i) {
+                assert(static_cast<int>(hdrs[i].tag) == expected_order[i]);
+            }
+            // Stage B: `sub_0ec6f80` emits job keys `(packedWord & 0xFFFF0000) | idx` -> `sub_21b4f70` -> rotate!
+            std::vector<SimJob> stage_b;
+            stage_b.reserve(hdrs.size());
+            for (std::size_t idx = 0; idx < hdrs.size(); ++idx) {
+                const std::uint32_t jk =
+                    (hdrs[idx].packedWord & 0xFFFF0000u) | static_cast<std::uint32_t>(idx & 0xFFFFu);
+                stage_b.push_back(SimJob{jk, static_cast<int>(hdrs[idx].tag), ""});
+            }
+            std::stable_sort(stage_b.begin(), stage_b.end(), [](const SimJob& a, const SimJob& b) {
+                return a.sortKey < b.sortKey;
+            });
+            const std::size_t job_moved = RotateExtendedLocalShadowSortEntries(
+                stage_b.data(), stage_b.size(), [](const SimJob& j) noexcept { return j.sortKey; });
+            assert(job_moved == 5u);
+            for (std::size_t i = 0; i < stage_b.size(); ++i) {
+                assert(stage_b[i].order_tag == expected_order[i]);
             }
         }
 

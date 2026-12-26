@@ -92,6 +92,7 @@ GX_HOST_IMPORT int bb_direct_vk_local_shadow_static_cache_allowed() noexcept;
 GX_HOST_IMPORT uint32_t bb_direct_vk_local_shadow_static_epoch() noexcept;
 GX_HOST_IMPORT void bb_direct_vk_local_shadow_timeslice_info(void* out_pod) noexcept;
 GX_HOST_IMPORT void bb_direct_vk_log_local_shadow_static_stats(const uint64_t* stats19) noexcept;
+GX_HOST_IMPORT void bb_direct_vk_note_ext_shadow_rotate(uint32_t kind, uint64_t val) noexcept;
 GX_HOST_IMPORT uint32_t bb_direct_vk_motion_blur_scales(float* out_time_scale,
                                                         float* out_obj_vel_scale,
                                                         float* out_max_len_scale,
@@ -838,6 +839,12 @@ inline void GetLocalShadowTimeSliceInfo(LocalShadowTimeSliceInfo& out) noexcept 
 inline void LogLocalShadowStaticStats(const uint64_t stats19[19]) noexcept {
     if (bb_direct_vk_log_local_shadow_static_stats && stats19) {
         bb_direct_vk_log_local_shadow_static_stats(stats19);
+    }
+}
+
+inline void NoteExtShadowRotate(uint32_t kind, uint64_t val) noexcept {
+    if (bb_direct_vk_note_ext_shadow_rotate) {
+        bb_direct_vk_note_ext_shadow_rotate(kind, val);
     }
 }
 

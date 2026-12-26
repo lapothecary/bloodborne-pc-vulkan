@@ -32,6 +32,7 @@
 #include <algorithm>
 #include "gx_runtime_vma_and_tls.h"
 #include "gx_fast_sync.h"
+#include "gx_direct_vulkan.h"
 #include "gx_csm_shadow_layout.h"
 
 extern "C" {
@@ -678,7 +679,21 @@ extern "C" void sub_21b4d00(
         return;
     }
 
+    // Defense-in-depth invariant check (0 allocations): verify no extended local-shadow job
+    // (`viewIdx in {8, 9}`, `passId in [5..0x34]`) ever arrives AFTER pass 0x35..0x3f of view 0.
+    bool seenPass35OrLater = false;
     for (uint32_t i = 0; i < jobCount; ++i) {
+        const uint32_t sk = entries[i].sortKey;
+        const uint32_t v = sk >> 28u;
+        if (!seenPass35OrLater) {
+            if (v == 0u && sk >= 0x0D400000u) {
+                seenPass35OrLater = true;
+            }
+        } else if ((v == gx_csm::kLocalShadowExtViewBank1 ||
+                    v == gx_csm::kLocalShadowExtViewBank2) &&
+                   gx_csm::IsLocalShadowViewPass(v, (sk >> 22u) & 0x3Fu)) {
+            gx_direct_vk::NoteExtShadowRotate(1u, static_cast<uint64_t>(sk));
+        }
         const uint8_t* pkt = entries[i].jobPacket;
         uint8_t pktType = *pkt;
         void* const* payload = nullptr;
@@ -722,6 +737,63 @@ void* GXRenderJobQueue_AllocatePayload(GXRenderJobQueue* self, uint32_t size, ui
     return ptr;
 }
 
+// Shared cross-TU helper (called immediately after `sub_21b4f70` in all 4 sort paths:
+// `GXDevice_ExecuteCommandQueueImmediate`, `GXDevice_SortAndReplayQueue`,
+// `GXDevice_FlushAndFlipCurrentCommandQueue`, and `GXRenderJobQueue_SortJobsByKey`).
+extern "C" __attribute__((visibility("hidden"))) void bb_gx_rotate_ext_local_shadow_jobs(
+    void* firstEntry, int64_t count) noexcept
+{
+    if (firstEntry == nullptr || count < 2) {
+        return;
+    }
+    auto* const first = static_cast<GXRenderJobEntry*>(firstEntry);
+    auto* const last  = first + count;
+    auto cmpKey = [](const GXRenderJobEntry& e, uint32_t k) noexcept { return e.sortKey < k; };
+    constexpr uint32_t kExtBank1Begin = (gx_csm::kLocalShadowExtViewBank1 << 28u) | (5u << 22u);
+    constexpr uint32_t kExtBank1End   = (gx_csm::kLocalShadowExtViewBank1 << 28u) | (0x35u << 22u);
+    constexpr uint32_t kExtBank2Begin = (gx_csm::kLocalShadowExtViewBank2 << 28u) | (5u << 22u);
+    constexpr uint32_t kExtBank2End   = (gx_csm::kLocalShadowExtViewBank2 << 28u) | (0x35u << 22u);
+    constexpr uint32_t kInsertKey     = 0x0D400000u;
+
+    GXRenderJobEntry* const ext1Begin = std::lower_bound(first, last, kExtBank1Begin, cmpKey);
+    GXRenderJobEntry* const ext1End   = std::lower_bound(ext1Begin, last, kExtBank1End, cmpKey);
+    GXRenderJobEntry* const ext2Begin = std::lower_bound(ext1End, last, kExtBank2Begin, cmpKey);
+    GXRenderJobEntry* const ext2End   = std::lower_bound(ext2Begin, last, kExtBank2End, cmpKey);
+
+    const bool has1 = (ext1Begin < ext1End);
+    const bool has2 = (ext2Begin < ext2End);
+    if (!has1 && !has2) {
+        return;
+    }
+
+    uint64_t moved = 0ULL;
+    GXRenderJobEntry* insertPos = std::lower_bound(first, ext1Begin, kInsertKey, cmpKey);
+    if (has1 && has2 && ext1End == ext2Begin) {
+        if (insertPos < ext1Begin) {
+            moved = static_cast<uint64_t>(ext2End - ext1Begin);
+            std::rotate(insertPos, ext1Begin, ext2End);
+        }
+    } else {
+        if (has1 && insertPos < ext1Begin) {
+            const int64_t n1 = ext1End - ext1Begin;
+            std::rotate(insertPos, ext1Begin, ext1End);
+            insertPos += n1;
+            moved += static_cast<uint64_t>(n1);
+        }
+        if (has2 && insertPos < ext2Begin) {
+            const int64_t n2 = ext2End - ext2Begin;
+            std::rotate(insertPos, ext2Begin, ext2End);
+            moved += static_cast<uint64_t>(n2);
+        }
+    }
+    if (moved > 0ULL) {
+        static uint32_t s_rot_logged = 0u;
+        if (__atomic_exchange_n(&s_rot_logged, 1u, __ATOMIC_RELAXED) == 0u) {
+            gx_direct_vk::NoteExtShadowRotate(0u, moved);
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------
 // VMA: 0x21b4c10 (132 Bytes)
 // Sorts all queued render job entries (`[self+0x30]`, count `[self+0x38]`)
@@ -744,42 +816,7 @@ void GXRenderJobQueue_SortJobsByKey(GXRenderJobQueue* self) {
     sortCtx.tempBuf            = &sortCtx.inlineBuf;
 
     GXRenderJobSort_StableSortRecursive(first, last, count, &sortCtx);
-
-    // Phase 1 (144-face local shadows): rotate extended local-shadow jobs
-    // (`viewIdx in {8, 9}`, `passId in [5..0x34]`) from the high sort-key tail right before
-    // `sortKey >= 0x0D400000u` (passId=0x35 reflections / 0x3d CSM overlay / 0x3e main scene).
-    if (count >= 2) {
-        auto cmpKey = [](const GXRenderJobEntry& e, uint32_t k) noexcept { return e.sortKey < k; };
-        constexpr uint32_t kExtBank1Begin = (gx_csm::kLocalShadowExtViewBank1 << 28u) | (5u << 22u);
-        constexpr uint32_t kExtBank1End   = (gx_csm::kLocalShadowExtViewBank1 << 28u) | (0x35u << 22u);
-        constexpr uint32_t kExtBank2Begin = (gx_csm::kLocalShadowExtViewBank2 << 28u) | (5u << 22u);
-        constexpr uint32_t kExtBank2End   = (gx_csm::kLocalShadowExtViewBank2 << 28u) | (0x35u << 22u);
-        constexpr uint32_t kInsertKey     = 0x0D400000u;
-
-        GXRenderJobEntry* const ext1Begin = std::lower_bound(first, last, kExtBank1Begin, cmpKey);
-        GXRenderJobEntry* const ext1End   = std::lower_bound(ext1Begin, last, kExtBank1End, cmpKey);
-        GXRenderJobEntry* const ext2Begin = std::lower_bound(ext1End, last, kExtBank2Begin, cmpKey);
-        GXRenderJobEntry* const ext2End   = std::lower_bound(ext2Begin, last, kExtBank2End, cmpKey);
-
-        const bool has1 = (ext1Begin < ext1End);
-        const bool has2 = (ext2Begin < ext2End);
-        if (has1 || has2) {
-            GXRenderJobEntry* insertPos = std::lower_bound(first, ext1Begin, kInsertKey, cmpKey);
-            if (has1 && has2 && ext1End == ext2Begin) {
-                if (insertPos < ext1Begin) {
-                    std::rotate(insertPos, ext1Begin, ext2End);
-                }
-            } else {
-                if (has1 && insertPos < ext1Begin) {
-                    std::rotate(insertPos, ext1Begin, ext1End);
-                    insertPos += (ext1End - ext1Begin);
-                }
-                if (has2 && insertPos < ext2Begin) {
-                    std::rotate(insertPos, ext2Begin, ext2End);
-                }
-            }
-        }
-    }
+    bb_gx_rotate_ext_local_shadow_jobs(first, count);
 
     if (sortCtx.inlineBuf.begin != nullptr) {
         reinterpret_cast<void (*)(void*)>(GX_VMA(0x2bbe588ULL))(sortCtx.inlineBuf.begin);

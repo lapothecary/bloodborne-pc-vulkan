@@ -194,12 +194,13 @@ inline constexpr std::uint32_t kMaxShadowPassSlots = 160u;
 /// `passId in [5..0x34]`) from the high sort-key tail right before `sortKey >= 0x0D400000u`
 /// (i.e. strictly AFTER `viewIdx=0, passId<=0x34` and strictly BEFORE `passId=0x35..0x3f`
 /// reflections, CSM DynOverlay `0x3d`, Main Scene `0x3e`, PostFX `0x3f`, and `viewIdx>=1`/HUD).
-/// Preserves exact stability within every bank and touches zero non-shadow jobs.
+/// Preserves exact stability within every bank, touches zero non-shadow jobs, and is idempotent
+/// (returns the number of extended entries moved before `0x0D400000u`).
 template <typename EntryT, typename KeyFn>
-inline void RotateExtendedLocalShadowSortEntries(EntryT* first, std::size_t count,
-                                                 KeyFn&& get_key) noexcept {
+inline std::size_t RotateExtendedLocalShadowSortEntries(EntryT* first, std::size_t count,
+                                                        KeyFn&& get_key) noexcept {
     if (!first || count < 2u) {
-        return;
+        return 0u;
     }
     EntryT* const last = first + count;
     auto cmp_key = [&](const EntryT& entry, std::uint32_t key) noexcept {
@@ -211,7 +212,19 @@ inline void RotateExtendedLocalShadowSortEntries(EntryT* first, std::size_t coun
     constexpr std::uint32_t kExtBank2End = (kLocalShadowExtViewBank2 << 28u) | (0x35u << 22u);
     constexpr std::uint32_t kInsertKey = 0x0D400000u; // viewIdx=0, passId=0x35
 
-    EntryT* const ext1_begin = std::lower_bound(first, last, kExtBank1Begin, cmp_key);
+    // Note: if already rotated once (idempotency check), ext entries sit BEFORE kInsertKey
+    // while everything >= kInsertKey sits strictly after them; only rotate extended banks
+    // found at or after `insert_pos`.
+    EntryT* insert_pos = std::find_if(first, last, [&](const EntryT& e) noexcept {
+        const std::uint32_t k = get_key(e);
+        const std::uint32_t v = k >> 28u;
+        return (v < kLocalShadowExtViewBank1 && k >= kInsertKey) ||
+               (v >= kLocalShadowExtViewBank1 && !IsLocalShadowViewPass(v, (k >> 22u) & 0x3Fu));
+    });
+    if (insert_pos == last) {
+        return 0u;
+    }
+    EntryT* const ext1_begin = std::lower_bound(insert_pos, last, kExtBank1Begin, cmp_key);
     EntryT* const ext1_end = std::lower_bound(ext1_begin, last, kExtBank1End, cmp_key);
     EntryT* const ext2_begin = std::lower_bound(ext1_end, last, kExtBank2Begin, cmp_key);
     EntryT* const ext2_end = std::lower_bound(ext2_begin, last, kExtBank2End, cmp_key);
@@ -219,23 +232,29 @@ inline void RotateExtendedLocalShadowSortEntries(EntryT* first, std::size_t coun
     const bool has1 = (ext1_begin < ext1_end);
     const bool has2 = (ext2_begin < ext2_end);
     if (!has1 && !has2) {
-        return;
+        return 0u;
     }
 
-    EntryT* insert_pos = std::lower_bound(first, ext1_begin, kInsertKey, cmp_key);
+    std::size_t moved = 0u;
     if (has1 && has2 && ext1_end == ext2_begin) {
         if (insert_pos < ext1_begin) {
+            moved = static_cast<std::size_t>(ext2_end - ext1_begin);
             std::rotate(insert_pos, ext1_begin, ext2_end);
         }
-        return;
+        return moved;
     }
     if (has1 && insert_pos < ext1_begin) {
+        const std::size_t n1 = static_cast<std::size_t>(ext1_end - ext1_begin);
         std::rotate(insert_pos, ext1_begin, ext1_end);
-        insert_pos += (ext1_end - ext1_begin);
+        insert_pos += n1;
+        moved += n1;
     }
     if (has2 && insert_pos < ext2_begin) {
+        const std::size_t n2 = static_cast<std::size_t>(ext2_end - ext2_begin);
         std::rotate(insert_pos, ext2_begin, ext2_end);
+        moved += n2;
     }
+    return moved;
 }
 
 /// Counts visible world-aligned cubemap faces (`1..6`) against the 6 main-camera frustum planes

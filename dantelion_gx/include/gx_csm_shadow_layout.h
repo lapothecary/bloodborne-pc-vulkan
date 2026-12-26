@@ -1797,4 +1797,9 @@ __attribute__((visibility("hidden"))) void bb_gx_emit_skin_vel_mdi_draw(void* pR
 __attribute__((visibility("hidden"))) uint32_t bb_gx_resolve_gbuf_live_mat_ids(
     uint32_t frameId, uint8_t* outIds, uint8_t* outSrcs, uint32_t maxIds,
     uint32_t outStats7[7]) noexcept;
+// Phase 1 (144-face extended local shadows): rotates already-sorted extended local-shadow
+// GXRenderJobEntry jobs (`viewIdx in {8, 9}`, `passId in [5..0x34]`) right before
+// `sortKey >= 0x0D400000u` (passId 0x35 reflections / 0x3d CSM / 0x3e main scene).
+__attribute__((visibility("hidden"))) void bb_gx_rotate_ext_local_shadow_jobs(
+    void* firstEntry, int64_t count) noexcept;
 }

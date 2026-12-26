@@ -4625,6 +4625,75 @@ bool InstallLocalShadowExtFaceHook() {
     return true;
 }
 
+struct GxCmdHeader24Guest {
+    u32 packed_word;
+    u32 pad04;
+    u64 p_payload;
+    u8 b_flag0;
+    u8 b_flag1;
+    u8 pad12[6];
+};
+static_assert(sizeof(GxCmdHeader24Guest) == 24u);
+
+/// Hook at `sub_22b0c70 + 0xed` (`0x22b0d5d`, immediately after `sub_228c430` merges/sorts
+/// `GxCmdHeader24` and before `sub_0ec6f80` replays chunks): rotates extended local-shadow
+/// headers (`viewIdx in {8, 9}`, `passId in [5..0x34]`) right before `0x0D400000u` so they
+/// sit adjacent to `viewIdx=0` local shadows and can never merge with `passId=0x35..0x3f`.
+void PS4_SYSV_ABI ReplayCmdQueueRotateExtShadowsHook(u64 /*user*/,
+                                                     const Core::GuestRegisterSnapshot* r) {
+    if (!r || !DynShadowExtFacesEnabled()) {
+        return;
+    }
+    const u64 p_queue = r->r13;
+    if (!IsReadableGuestRange(p_queue, 0xc8u)) {
+        return;
+    }
+    const u64 hdrs_addr = *reinterpret_cast<const u64*>(p_queue + 0xb8ull);
+    const u32 count = *reinterpret_cast<const u32*>(p_queue + 0xc0ull);
+    if (count < 2u || count > 262144u ||
+        !IsReadableGuestRange(hdrs_addr,
+                              static_cast<std::size_t>(count) * sizeof(GxCmdHeader24Guest))) {
+        return;
+    }
+    auto* hdrs = reinterpret_cast<GxCmdHeader24Guest*>(hdrs_addr);
+    const std::size_t moved = BbDynShadow::RotateExtendedLocalShadowSortEntries(
+        hdrs, static_cast<std::size_t>(count),
+        [](const GxCmdHeader24Guest& h) noexcept { return h.packed_word; });
+    if (moved > 0u) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            std::printf("[DynShadow] GxCmdHeader24 pre-replay rotation active "
+                        "(moved %zu headers before pass 0x35)\n",
+                        moved);
+        }
+    }
+}
+
+/// Hook at `sub_22d11d0 + 0xe` (`0x22d11de`, `mov r12d, [rdi+0x630]`): resets stack-allocated
+/// `ReplayJob::chunkCount` (`this+0x630`) to `0` at entry of each `SplitChunks` call.
+/// Verified against `sub_0ec6f80`, `sub_0ec7810`, and all `vtable 0x53611d0` methods: callers
+/// immediately consume strictly `[newCount - added .. newCount)` and never read prior chunks
+/// (`sub_0ec7c50` has 0 callers in `eboot.bin`), so resetting `chunkCount` completely eliminates
+/// 64-chunk buffer exhaustion & `[rbp-0x30]` stack-canary corruption at 60..144 shadow faces.
+void PS4_SYSV_ABI ReplayJobChunkResetHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || r->rdi < 0x10000ull) {
+        return;
+    }
+    auto* chunk_count = reinterpret_cast<u32*>(r->rdi + 0x630ull);
+    const u32 prev = *chunk_count;
+    if (prev != 0u) {
+        *chunk_count = 0u;
+        if (prev >= 32u) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed)) {
+                std::printf("[DynShadow] ReplayJob 64-chunk stack guard active "
+                            "(reset chunkCount=%u -> 0 before SplitChunks)\n",
+                            prev);
+            }
+        }
+    }
+}
+
 bool InstallDynamicShadowHooks() {
     // 0x221b14e: mov rdi, [rbx+0x18]; lea rsi, [rbp-0x58] (right before call sub_22440b0)
     constexpr std::array<u8, 8> pool_code{0x48, 0x8b, 0x7b, 0x18, 0x48, 0x8d, 0x75, 0xa8};
@@ -4640,6 +4709,10 @@ bool InstallDynamicShadowHooks() {
     constexpr std::array<u8, 7> walign_code{0x48, 0x89, 0x95, 0xb0, 0xf5, 0xff, 0xff};
     // 0x2245bff: inc r13; add r12, 0x58 (immediately after sub_2248010 pushes 0x680-B cubemap face)
     constexpr std::array<u8, 7> face_cull_code{0x49, 0xff, 0xc5, 0x49, 0x83, 0xc4, 0x58};
+    // 0x22b0d5d: mov edx, dword ptr [r13+0xc0] (right before ReplayJob ctor & sub_0ec6f80)
+    constexpr std::array<u8, 7> replay_rot_code{0x41, 0x8b, 0x95, 0xc0, 0x00, 0x00, 0x00};
+    // 0x22d11de: mov r12d, dword ptr [rdi+0x630] (ReplayJob::SplitChunks chunkCount load)
+    constexpr std::array<u8, 7> chunk_reset_code{0x44, 0x8b, 0xa7, 0x30, 0x06, 0x00, 0x00};
     const bool ok_pool = Core::InstallGuestCodeHook(
         reinterpret_cast<void*>(ImageBase + 0x221b14eull), pool_code, 0, LocalShadowPoolConfigHook);
     const bool ok_loop = Core::InstallGuestCodeHook(
@@ -4657,14 +4730,20 @@ bool InstallDynamicShadowHooks() {
     const bool ok_fcull = Core::InstallGuestCodeHook(
         reinterpret_cast<void*>(ImageBase + 0x2245bffull), face_cull_code, 0,
         LocalShadowFaceCullHook);
-    const bool ok_ext = InstallLocalShadowExtFaceHook();
+    const bool ok_rot = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0x22b0d5dull), replay_rot_code, 0,
+        ReplayCmdQueueRotateExtShadowsHook);
+    const bool ok_chunk = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0x22d11deull), chunk_reset_code, 0,
+        ReplayJobChunkResetHook);
+    const bool ok_ext = InstallLocalShadowExtFaceHook() && ok_rot && ok_chunk;
     g_dyn_shadow_ext_hook_installed.store(ok_ext, std::memory_order_release);
     g_dyn_preloop_installed.store(ok_loop, std::memory_order_release);
     if (!ok_near || !ok_mask || !ok_walign || !ok_fcull || !ok_ext) {
         std::printf("[DynShadow] Note: hook status pool=%d loop=%d pre=%d near=%d mask=%d walign=%d "
-                    "fcull=%d ext144=%d\n",
+                    "fcull=%d ext144=%d rot=%d chunk=%d\n",
                     int(ok_pool), int(ok_loop), int(ok_pre), int(ok_near), int(ok_mask),
-                    int(ok_walign), int(ok_fcull), int(ok_ext));
+                    int(ok_walign), int(ok_fcull), int(ok_ext), int(ok_rot), int(ok_chunk));
     }
     return ok_pool && ok_pre;
 }
