@@ -5402,399 +5402,60 @@ void DrawSettingsTabBody(bool& keep_open) {
                                    BbSettings::MenuText("Copied!", "Скопировано!"));
             }
 
-            if (gbuf_mdi_active_env) {
-            bool mdi_bisect = s.dbg_gbuf_mdi_bisect_enable.load(std::memory_order_relaxed);
-            if (ImGui::Checkbox(BbSettings::MenuText("Enable MDI Draw Bisector (skip range)",
-                                                     "Включить бисекцию MDI дроу (пропуск диапазона)"),
-                                &mdi_bisect)) {
-                s.dbg_gbuf_mdi_bisect_enable.store(mdi_bisect, std::memory_order_relaxed);
-                if (!mdi_bisect) {
-                    s.dbg_gbuf_mdi_bisect_min.store(0, std::memory_order_relaxed);
-                    s.dbg_gbuf_mdi_bisect_max.store(0, std::memory_order_relaxed);
-                } else {
-                    s.dbg_gbuf_mdi_bisect_refresh.store(true, std::memory_order_release);
-                }
-            }
-            if (mdi_bisect) {
-                const auto binfo = Vulkan::StaticMeshRegistry::SnapshotGbufMdiBisectInfoGlobal();
-                const int mtotal = static_cast<int>(binfo.total_visible);
-                const int mhi = std::max(mtotal, 1);
-                int mmin =
-                    std::clamp(s.dbg_gbuf_mdi_bisect_min.load(std::memory_order_relaxed), 0, mhi);
-                int mmax =
-                    std::clamp(s.dbg_gbuf_mdi_bisect_max.load(std::memory_order_relaxed), 0, mhi);
-                if (ImGui::Button(BbSettings::MenuText("Refresh Snapshot##gbuf_mdi",
-                                                       "Обновить снимок##gbuf_mdi"))) {
-                    s.dbg_gbuf_mdi_bisect_refresh.store(true, std::memory_order_release);
-                }
-                ImGui::SameLine();
-                ImGui::TextDisabled(
-                    BbSettings::MenuText("Visible MDI draws: %d | Skipping: %d..%d",
-                                         "Видимых MDI дроу: %d | Пропуск: %d..%d"),
-                    mtotal, mmin, mmax);
-                bool mrng_changed = false;
-                ImGui::SetNextItemWidth(300.0f);
-                if (ImGui::SliderInt(BbSettings::MenuText("MDI Skip Min", "MDI Пропуск От (Min)"),
-                                     &mmin, 0, mhi)) {
-                    if (mmin == 0) {
-                        mmax = 0;
-                    } else if (mmax < mmin) {
-                        mmax = mmin;
-                    }
-                    mrng_changed = true;
-                }
-                ImGui::SetNextItemWidth(300.0f);
-                if (ImGui::SliderInt(BbSettings::MenuText("MDI Skip Max", "MDI Пропуск До (Max)"),
-                                     &mmax, 0, mhi)) {
-                    if (mmax == 0) {
-                        mmin = 0;
-                    } else if (mmin == 0) {
-                        mmin = 1;
-                    } else if (mmin > mmax) {
-                        mmin = mmax;
-                    }
-                    mrng_changed = true;
-                }
-                if (ImGui::Button("All (1..N)##gbuf_mdi") && mtotal > 0) {
-                    mmin = 1;
-                    mmax = mtotal;
-                    mrng_changed = true;
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("First Half##gbuf_mdi") && mmin >= 1 && mmax > mmin) {
-                    mmax = mmin + (mmax - mmin) / 2;
-                    mrng_changed = true;
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Second Half##gbuf_mdi") && mmin >= 1 && mmax > mmin) {
-                    mmin = mmin + (mmax - mmin) / 2 + 1;
-                    mrng_changed = true;
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Prev##gbuf_mdi") && mtotal > 0) {
-                    mmin = (mmin > 1) ? (mmin - 1) : 1;
-                    mmax = mmin;
-                    mrng_changed = true;
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Next##gbuf_mdi") && mtotal > 0) {
-                    mmin = (mmin < mtotal) ? (mmin + 1) : mtotal;
-                    mmax = mmin;
-                    mrng_changed = true;
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Reset##gbuf_mdi")) {
-                    mmin = 0;
-                    mmax = 0;
-                    mrng_changed = true;
-                }
-                if (mrng_changed) {
-                    s.dbg_gbuf_mdi_bisect_min.store(mmin, std::memory_order_relaxed);
-                    s.dbg_gbuf_mdi_bisect_max.store(mmax, std::memory_order_relaxed);
-                }
-                if (mmin >= 1 && mmin == mmax && binfo.valid) {
-                    static constexpr const char* kLsetSrcNames[4] = {"dir", "ex", "k0", "miss"};
-                    const char* src_str = kLsetSrcNames[binfo.lset_src & 3u];
-                    const char* skip_str =
-                        (binfo.is_pure_gbuf && binfo.in_rt_gbuf_tbl)
-                            ? "pure+rt"
-                            : (binfo.is_pure_gbuf ? "pure"
-                                                  : (binfo.in_rt_gbuf_tbl ? "rt" : "none"));
-                    ImGui::Text("MDI #%u/%u: inst=%u eslot=%u mesh=%u bkt=%u idx=%u mat=%u "
-                                "lset=%u(st=%u src=%s ucnt=%u) skip=%s dol=(%u,%u)%s",
-                                binfo.selected_ordinal, binfo.total_visible, binfo.inst_id,
-                                binfo.entity_slot, binfo.mesh_id, binfo.pso_bucket,
-                                binfo.index_count, binfo.mat_id, binfo.live_mat_id_u8,
-                                binfo.static_mat_id_u8, src_str, binfo.lset_ucnt, skip_str,
-                                static_cast<unsigned>(binfo.dol1_slot),
-                                static_cast<unsigned>(binfo.dol2_slot),
-                                (binfo.pso_bucket == 4u) ? " [Cutout1L]" : "");
-                    if (binfo.pso_bucket == 4u) {
-                        ImGui::TextDisabled("  Cutout: aref=%.3f dth=%.3f", binfo.alpha_cutoff,
-                                            binfo.dither_scale);
-                    }
-                    static constexpr const char* kTexNames[9] = {
-                        "Diff0", "Norm0", "Spec0", "Shin0", "Diff1",
-                        "Norm1", "Spec1", "Shin1", "Mask",
-                    };
-                    auto show_tex_slot = [](u32 bkt, int ti) noexcept -> bool {
-                        if (ti < 4) return true;
-                        if (bkt == 2u) return ti == 4 || ti == 8;
-                        if (bkt == 3u) return true;
-                        return false;
-                    };
-                    for (int ti = 0; ti < 9; ++ti) {
-                        if (!show_tex_slot(binfo.pso_bucket, ti)) {
-                            continue;
-                        }
-                        const auto& t = binfo.mat_tex[ti];
-                        ImGui::TextDisabled("  %-5s: slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
-                                            kTexNames[ti], static_cast<unsigned>(t.slot),
-                                            static_cast<unsigned long long>(t.guest_va), t.width,
-                                            t.height, t.vk_format, static_cast<unsigned>(t.is_srgb),
-                                            static_cast<unsigned>(t.is_gpu_rt),
-                                            static_cast<unsigned>(t.live));
-                    }
-                    ImGui::TextDisabled("  DOL1 : slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
-                                        static_cast<unsigned>(binfo.dol1_tex.slot),
-                                        static_cast<unsigned long long>(binfo.dol1_tex.guest_va),
-                                        binfo.dol1_tex.width, binfo.dol1_tex.height,
-                                        binfo.dol1_tex.vk_format,
-                                        static_cast<unsigned>(binfo.dol1_tex.is_srgb),
-                                        static_cast<unsigned>(binfo.dol1_tex.is_gpu_rt),
-                                        static_cast<unsigned>(binfo.dol1_tex.live));
-                    ImGui::TextDisabled("  DOL2 : slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
-                                        static_cast<unsigned>(binfo.dol2_tex.slot),
-                                        static_cast<unsigned long long>(binfo.dol2_tex.guest_va),
-                                        binfo.dol2_tex.width, binfo.dol2_tex.height,
-                                        binfo.dol2_tex.vk_format,
-                                        static_cast<unsigned>(binfo.dol2_tex.is_srgb),
-                                        static_cast<unsigned>(binfo.dol2_tex.is_gpu_rt),
-                                        static_cast<unsigned>(binfo.dol2_tex.live));
-                    auto format_mdi_bisect_report = [&]() {
-                        std::string out;
-                        out.reserve(1024u);
-                        char line[320];
-                        std::snprintf(
-                            line, sizeof(line),
-                            "[GbufMdiBisect] #%u/%u inst=%u eslot=%u mesh=%u bkt=%u idx=%u mat=%u "
-                            "lset=%u(st=%u src=%s ucnt=%u) skip=%s(pure=%u rt_tbl=%u) dol=(%u,%u)\n",
-                            binfo.selected_ordinal, binfo.total_visible, binfo.inst_id,
-                            binfo.entity_slot, binfo.mesh_id, binfo.pso_bucket, binfo.index_count,
-                            binfo.mat_id, binfo.live_mat_id_u8, binfo.static_mat_id_u8, src_str,
-                            binfo.lset_ucnt, skip_str, binfo.is_pure_gbuf ? 1u : 0u,
-                            binfo.in_rt_gbuf_tbl ? 1u : 0u,
-                            static_cast<unsigned>(binfo.dol1_slot),
-                            static_cast<unsigned>(binfo.dol2_slot));
-                        out += line;
-                        if (binfo.pso_bucket == 4u) {
-                            std::snprintf(line, sizeof(line),
-                                          "  [GbufMdiBisect] Cutout aref=%.3f dth=%.3f\n",
-                                          binfo.alpha_cutoff, binfo.dither_scale);
-                            out += line;
-                        }
-                        for (int ti = 0; ti < 9; ++ti) {
-                            if (!show_tex_slot(binfo.pso_bucket, ti)) {
-                                continue;
-                            }
-                            const auto& t = binfo.mat_tex[ti];
-                            std::snprintf(
-                                line, sizeof(line),
-                                "  [GbufMdiBisect] %-5s slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u\n",
-                                kTexNames[ti], static_cast<unsigned>(t.slot),
-                                static_cast<unsigned long long>(t.guest_va), t.width, t.height,
-                                t.vk_format, static_cast<unsigned>(t.is_srgb),
-                                static_cast<unsigned>(t.is_gpu_rt), static_cast<unsigned>(t.live));
-                            out += line;
-                        }
-                        std::snprintf(
-                            line, sizeof(line),
-                            "  [GbufMdiBisect] DOL1  slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u\n"
-                            "  [GbufMdiBisect] DOL2  slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
-                            static_cast<unsigned>(binfo.dol1_tex.slot),
-                            static_cast<unsigned long long>(binfo.dol1_tex.guest_va),
-                            binfo.dol1_tex.width, binfo.dol1_tex.height, binfo.dol1_tex.vk_format,
-                            static_cast<unsigned>(binfo.dol1_tex.is_srgb),
-                            static_cast<unsigned>(binfo.dol1_tex.is_gpu_rt),
-                            static_cast<unsigned>(binfo.dol1_tex.live),
-                            static_cast<unsigned>(binfo.dol2_tex.slot),
-                            static_cast<unsigned long long>(binfo.dol2_tex.guest_va),
-                            binfo.dol2_tex.width, binfo.dol2_tex.height, binfo.dol2_tex.vk_format,
-                            static_cast<unsigned>(binfo.dol2_tex.is_srgb),
-                            static_cast<unsigned>(binfo.dol2_tex.is_gpu_rt),
-                            static_cast<unsigned>(binfo.dol2_tex.live));
-                        out += line;
-                        return out;
-                    };
-                    if (ImGui::Button(BbSettings::MenuText("Log to stderr##gbuf_mdi",
-                                                           "Записать в stderr##gbuf_mdi"))) {
-                        const std::string report = format_mdi_bisect_report();
-                        std::fprintf(stderr, "%s\n", report.c_str());
-                        std::fflush(stderr);
-                    }
-                    ImGui::SameLine();
-                    static double gbuf_mdi_copied_until = 0.0;
-                    if (ImGui::Button(BbSettings::MenuText("Copy##gbuf_mdi",
-                                                           "Копировать##gbuf_mdi"))) {
-                        const std::string report = format_mdi_bisect_report();
-                        ImGui::SetClipboardText(report.c_str());
-                        gbuf_mdi_copied_until = ImGui::GetTime() + 1.5;
-                    }
-                    if (ImGui::GetTime() < gbuf_mdi_copied_until) {
-                        ImGui::SameLine();
-                        ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
-                                           BbSettings::MenuText("Copied!", "Скопировано!"));
-                    }
-                } else if (mmin >= 1 && mmax > mmin) {
-                    const auto brange =
-                        Vulkan::StaticMeshRegistry::SnapshotGbufMdiBisectRangeGlobal();
-                    if (!brange.draws.empty()) {
-                        const unsigned span_cnt = static_cast<unsigned>((mmax - mmin) + 1);
-                        if (brange.truncated) {
-                            ImGui::TextDisabled(
-                                "MDI Range #%u..#%u (%u draws, showing first %zu / cap %u)",
-                                brange.range_min, brange.range_max, span_cnt, brange.draws.size(),
-                                static_cast<unsigned>(Vulkan::kMaxGbufMdiBisectRangeDraws));
-                        } else {
-                            ImGui::TextDisabled("MDI Range #%u..#%u (%zu draws)",
-                                                brange.range_min, brange.range_max,
-                                                brange.draws.size());
-                        }
-                        auto format_mdi_bisect_range_report = [&]() {
-                            static constexpr const char* kLsetSrcNames[4] = {
-                                "dir", "ex", "k0", "miss"};
-                            static constexpr const char* kTexNames[9] = {
-                                "Diff0", "Norm0", "Spec0", "Shin0", "Diff1",
-                                "Norm1", "Spec1", "Shin1", "Mask"};
-                            auto show_tex_slot = [](u32 bkt, int ti) noexcept -> bool {
-                                if (ti < 4) return true;
-                                if (bkt == 2u) return ti == 4 || ti == 8;
-                                if (bkt == 3u) return true;
-                                return false;
-                            };
-                            std::string out;
-                            out.reserve(brange.draws.size() * 384u + 1024u);
-                            char line[512];
-                            std::snprintf(
-                                line, sizeof(line),
-                                "[GbufMdiBisectRange] #%u..#%u (captured=%zu/%u total_vis=%u%s)\n",
-                                brange.range_min, brange.range_max, brange.draws.size(), span_cnt,
-                                brange.total_visible,
-                                brange.truncated ? " TRUNCATED_TO_64" : "");
-                            out += line;
-                            std::vector<std::uint32_t> seen_mats;
-                            seen_mats.reserve(brange.draws.size());
-                            for (const auto& d : brange.draws) {
-                                const char* dsrc = kLsetSrcNames[d.lset_src & 3u];
-                                const char* dskip =
-                                    (d.is_pure_gbuf && d.in_rt_gbuf_tbl)
-                                        ? "pure+rt"
-                                        : (d.is_pure_gbuf ? "pure"
-                                                          : (d.in_rt_gbuf_tbl ? "rt" : "none"));
-                                std::snprintf(
-                                    line, sizeof(line),
-                                    "[GbufMdiBisect] #%u/%u inst=%u eslot=%u mesh=%u bkt=%u idx=%u "
-                                    "mat=%u lset=%u(st=%u src=%s ucnt=%u) skip=%s "
-                                    "DOL1(s=%u va=0x%llx %ux%u fmt=%u live=%u) "
-                                    "DOL2(s=%u va=0x%llx %ux%u fmt=%u live=%u)\n",
-                                    d.selected_ordinal, d.total_visible, d.inst_id, d.entity_slot,
-                                    d.mesh_id, d.pso_bucket, d.index_count, d.mat_id,
-                                    d.live_mat_id_u8, d.static_mat_id_u8, dsrc, d.lset_ucnt, dskip,
-                                    static_cast<unsigned>(d.dol1_tex.slot),
-                                    static_cast<unsigned long long>(d.dol1_tex.guest_va),
-                                    d.dol1_tex.width, d.dol1_tex.height, d.dol1_tex.vk_format,
-                                    static_cast<unsigned>(d.dol1_tex.live),
-                                    static_cast<unsigned>(d.dol2_tex.slot),
-                                    static_cast<unsigned long long>(d.dol2_tex.guest_va),
-                                    d.dol2_tex.width, d.dol2_tex.height, d.dol2_tex.vk_format,
-                                    static_cast<unsigned>(d.dol2_tex.live));
-                                out += line;
-                            }
-                            out += "[GbufMdiBisectRange] Unique Materials:\n";
-                            for (const auto& d : brange.draws) {
-                                bool dup = false;
-                                for (std::uint32_t m : seen_mats) {
-                                    if (m == d.mat_id) {
-                                        dup = true;
-                                        break;
-                                    }
-                                }
-                                if (dup) {
-                                    continue;
-                                }
-                                seen_mats.push_back(d.mat_id);
-                                if (d.pso_bucket == 4u) {
-                                    std::snprintf(line, sizeof(line),
-                                                  "  mat=%u (bkt=%u aref=%.3f dth=%.3f):\n",
-                                                  d.mat_id, d.pso_bucket, d.alpha_cutoff,
-                                                  d.dither_scale);
-                                } else {
-                                    std::snprintf(line, sizeof(line), "  mat=%u (bkt=%u):\n",
-                                                  d.mat_id, d.pso_bucket);
-                                }
-                                out += line;
-                                for (int ti = 0; ti < 9; ++ti) {
-                                    if (!show_tex_slot(d.pso_bucket, ti)) {
-                                        continue;
-                                    }
-                                    const auto& t = d.mat_tex[ti];
-                                    std::snprintf(
-                                        line, sizeof(line),
-                                        "    %-5s slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u\n",
-                                        kTexNames[ti], static_cast<unsigned>(t.slot),
-                                        static_cast<unsigned long long>(t.guest_va), t.width,
-                                        t.height, t.vk_format, static_cast<unsigned>(t.is_srgb),
-                                        static_cast<unsigned>(t.is_gpu_rt),
-                                        static_cast<unsigned>(t.live));
-                                    out += line;
-                                }
-                            }
-                            return out;
-                        };
-                        if (ImGui::Button(BbSettings::MenuText(
-                                "Log Range to stderr##gbuf_mdi_rng",
-                                "Записать диапазон в stderr##gbuf_mdi_rng"))) {
-                            const std::string report = format_mdi_bisect_range_report();
-                            std::fprintf(stderr, "%s", report.c_str());
-                            std::fflush(stderr);
-                        }
-                        ImGui::SameLine();
-                        static double gbuf_mdi_rng_copied_until = 0.0;
-                        if (ImGui::Button(BbSettings::MenuText("Copy Range##gbuf_mdi_rng",
-                                                               "Копировать диапазон##gbuf_mdi_rng"))) {
-                            const std::string report = format_mdi_bisect_range_report();
-                            ImGui::SetClipboardText(report.c_str());
-                            gbuf_mdi_rng_copied_until = ImGui::GetTime() + 1.5;
-                        }
-                        if (ImGui::GetTime() < gbuf_mdi_rng_copied_until) {
-                            ImGui::SameLine();
-                            ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
-                                               BbSettings::MenuText("Copied!", "Скопировано!"));
-                        }
-                    }
-                }
-            }
-            } // if (gbuf_mdi_active_env)
             ImGui::Spacing();
         }
-        ImGui::SeparatorText(BbSettings::MenuText("Draw Call Bisector & Shadow Inspector (Dev)",
-                                                  "Бисекция дроуколов и проверка теней (Dev)"));
+        ImGui::SeparatorText(BbSettings::MenuText("Unified Draw & MDI Bisector (Dev)",
+                                                  "Единая бисекция дроуколов и MDI (Dev)"));
         {
-            bool bisect_on = s.dbg_draw_bisect.load(std::memory_order_relaxed);
-            if (ImGui::Checkbox(BbSettings::MenuText("Enable Draw Call Bisector (skip range)",
-                                                     "Включить бисекцию дроуколов (пропуск диапазона)"),
+            int filt = BbUnifiedBisect::ClampFilter(s.dbg_draw_filter.load(std::memory_order_relaxed));
+            bool bisect_on = BbUnifiedBisect::IsMasterEnabled(s);
+            if (ImGui::Checkbox(BbSettings::MenuText("Enable Draw & MDI Bisector (skip range)",
+                                                     "Включить бисекцию дроуколов и MDI (пропуск диапазона)"),
                                 &bisect_on)) {
-                s.dbg_draw_bisect.store(bisect_on, std::memory_order_relaxed);
+                BbUnifiedBisect::ApplyMode(s, bisect_on, filt, /*reset_ranges=*/true);
                 if (!bisect_on) {
-                    s.dbg_draw_min.store(0, std::memory_order_relaxed);
-                    s.dbg_draw_max.store(0, std::memory_order_relaxed);
-                    s.dbg_draw_skip_shadow_mdi.store(false, std::memory_order_relaxed);
-                    s.dbg_draw_force_legacy_shadows.store(false, std::memory_order_relaxed);
+                    Vulkan::BbDrawBisect::g_hide_selected.store(true, std::memory_order_relaxed);
+                    Vulkan::BbDrawBisect::g_force_twosided_shadow.store(false, std::memory_order_relaxed);
                 }
             }
+            bool bypass_paint = s.dbg_bypass_paint_tex.load(std::memory_order_relaxed);
+            if (ImGui::Checkbox(BbSettings::MenuText("Bypass Character Blood (PaintTex)",
+                                                     "Отключить кровь на одежде (PaintTex)"),
+                                &bypass_paint)) {
+                s.dbg_bypass_paint_tex.store(bypass_paint, std::memory_order_relaxed);
+            }
             if (bisect_on) {
-                const char* filt_labels[] = {
-                    BbSettings::MenuText("All Draws", "Все дроуколы"),
-                    BbSettings::MenuText("G-Buffer (Scene Meshes: Torch/Mobs/World)",
-                                         "G-Buffer (Меши сцены: факел/мобы/мир)"),
-                    BbSettings::MenuText("VFX / Forward / Distort (Fire / Heat Shimmer)",
-                                         "VFX / Forward / Distort (огонь / марево)"),
+                const char* filt_labels[BbUnifiedBisect::kFilterCount] = {
+                    BbSettings::MenuText("Static World (G-Buffer MDI)",
+                                         "Статика мира (G-Buffer MDI)"),
+                    BbSettings::MenuText("Characters & NPC (Skinned G-Buffer MDI)",
+                                         "Персонажи и NPC (Skinned G-Buffer MDI)"),
+                    BbSettings::MenuText("Legacy G-Buffer Meshes (4+ MRT)",
+                                         "Legacy G-Buffer меши (4+ MRT)"),
+                    BbSettings::MenuText("Decals (Floor / Wall Blood, 5 MRT)",
+                                         "Декали (кровь на полу/стенах, 5 MRT)"),
+                    BbSettings::MenuText("VFX / Forward / Fire (1-2 MRT)",
+                                         "VFX / Forward / Огонь (1-2 MRT)"),
                     BbSettings::MenuText("Shadow Passes (CSM / Local Shadows)",
                                          "Теневые проходы (CSM / локальные тени)"),
+                    BbSettings::MenuText("All Legacy Draws",
+                                         "Все Legacy дроуколы"),
                 };
-                int filt = std::clamp(s.dbg_draw_filter.load(std::memory_order_relaxed), 0, 3);
-                ImGui::SetNextItemWidth(340.0f);
+                int combo_idx = BbUnifiedBisect::FilterToComboIndex(filt);
+                ImGui::SetNextItemWidth(360.0f);
                 if (ImGui::Combo(BbSettings::MenuText("Bisect Filter", "Фильтр прохода"),
-                                 &filt, filt_labels, 4)) {
-                    s.dbg_draw_filter.store(filt, std::memory_order_relaxed);
-                    s.dbg_draw_min.store(0, std::memory_order_relaxed);
-                    s.dbg_draw_max.store(0, std::memory_order_relaxed);
-                    if (filt != 3) {
-                        s.dbg_draw_skip_shadow_mdi.store(false, std::memory_order_relaxed);
-                        s.dbg_draw_force_legacy_shadows.store(false, std::memory_order_relaxed);
-                    }
+                                 &combo_idx, filt_labels, BbUnifiedBisect::kFilterCount)) {
+                    filt = BbUnifiedBisect::ComboIndexToFilter(combo_idx);
+                    BbUnifiedBisect::ApplyMode(s, true, filt, /*reset_ranges=*/true);
+                    Vulkan::BbDrawBisect::g_hide_selected.store(true, std::memory_order_relaxed);
+                    Vulkan::BbDrawBisect::g_force_twosided_shadow.store(false, std::memory_order_relaxed);
                 }
-                if (filt == 3) {
+
+                const bool is_static_mdi = (filt == BbUnifiedBisect::kFilterStaticGbufMdi);
+                const bool is_skin_mdi = (filt == BbUnifiedBisect::kFilterSkinnedGbufMdi);
+                const bool is_legacy = (!is_static_mdi && !is_skin_mdi);
+
+                if (filt == BbUnifiedBisect::kFilterShadowPasses) {
                     bool skip_mdi = s.dbg_draw_skip_shadow_mdi.load(std::memory_order_relaxed);
                     if (ImGui::Checkbox(BbSettings::MenuText("Skip GPU Shadow MDI",
                                                              "Пропускать GPU Shadow MDI"),
@@ -5815,21 +5476,87 @@ void DrawSettingsTabBody(bool& keep_open) {
                         BbSettings::MenuText(
                             "Shadow caches (LocalStatic / FullFace / CSM) auto-bypassed while Shadow Passes filter is active.",
                             "Кэши теней (LocalStatic / FullFace / CSM) авто-отключены при активном фильтре теней."));
+                } else if (is_static_mdi) {
+                    const bool static_mdi_live =
+                        (Vulkan::GetGbufMdiMode() == Vulkan::GbufMdiMode::Active) &&
+                        !s.dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed) &&
+                        Vulkan::BindlessRegistry::IsAvailableGlobal();
+                    if (!static_mdi_live) {
+                        ImGui::TextColored(
+                            ImVec4(1.0f, 0.75f, 0.35f, 1.0f), "%s",
+                            BbSettings::MenuText(
+                                "Note: Static G-Buffer MDI is currently inactive or forced to Legacy.",
+                                "Внимание: Static G-Buffer MDI сейчас выключен или переведён в Legacy."));
+                    }
+                } else if (is_skin_mdi) {
+                    const bool skin_mdi_live =
+                        (Vulkan::GetGpuSkinningMode() == Vulkan::GpuSkinningMode::Active) &&
+                        (Vulkan::GetGpuSkinGbufMode() == Vulkan::GpuSkinGbufMode::Active) &&
+                        !s.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed) &&
+                        !s.dbg_skin_gbuf_force_legacy.load(std::memory_order_relaxed) &&
+                        Vulkan::BindlessRegistry::IsAvailableGlobal();
+                    if (!skin_mdi_live) {
+                        ImGui::TextColored(
+                            ImVec4(1.0f, 0.75f, 0.35f, 1.0f), "%s",
+                            BbSettings::MenuText(
+                                "Note: Skinned G-Buffer MDI is currently inactive or forced to Legacy.",
+                                "Внимание: Skinned G-Buffer MDI сейчас выключен или переведён в Legacy."));
+                    }
                 }
-                const int total = std::max(0, s.dbg_draw_total.load(std::memory_order_relaxed));
+
+                Vulkan::GbufMdiBisectInfo static_binfo{};
+                Vulkan::SkinGbufBisectInfo skin_binfo{};
+                std::atomic<int>* min_atom = &s.dbg_draw_min;
+                std::atomic<int>* max_atom = &s.dbg_draw_max;
+                int total = 0;
+                if (is_static_mdi) {
+                    static_binfo = Vulkan::StaticMeshRegistry::SnapshotGbufMdiBisectInfoGlobal();
+                    total = static_cast<int>(static_binfo.total_visible);
+                    min_atom = &s.dbg_gbuf_mdi_bisect_min;
+                    max_atom = &s.dbg_gbuf_mdi_bisect_max;
+                } else if (is_skin_mdi) {
+                    skin_binfo = Vulkan::VkGpuSkinningPass::SnapshotSkinGbufBisectInfoGlobal();
+                    total = static_cast<int>(skin_binfo.total_visible);
+                    min_atom = &s.dbg_skin_gbuf_bisect_min;
+                    max_atom = &s.dbg_skin_gbuf_bisect_max;
+                } else {
+                    total = std::max(0, s.dbg_draw_total.load(std::memory_order_relaxed));
+                }
+
                 const int slider_hi = std::max(total, 1);
-                int dmin = std::clamp(s.dbg_draw_min.load(std::memory_order_relaxed), 0, slider_hi);
-                int dmax = std::clamp(s.dbg_draw_max.load(std::memory_order_relaxed), 0, slider_hi);
-                ImGui::TextDisabled(
-                    BbSettings::MenuText("Unique meshes in filter: %d (%s) | Skipping: %d..%d",
-                                         "Уникальных мешей в фильтре: %d (%s) | Пропуск: %d..%d"),
-                    total,
-                    (dmin >= 1) ? BbSettings::MenuText("locked", "зафиксирован")
-                                : BbSettings::MenuText("live", "живой"),
-                    dmin, dmax);
+                int dmin = std::clamp(min_atom->load(std::memory_order_relaxed), 0, slider_hi);
+                int dmax = std::clamp(max_atom->load(std::memory_order_relaxed), 0, slider_hi);
+
+                if (is_static_mdi || is_skin_mdi) {
+                    if (ImGui::Button(BbSettings::MenuText("Refresh Snapshot##uni_bisect",
+                                                           "Обновить снимок##uni_bisect"))) {
+                        if (is_static_mdi) {
+                            s.dbg_gbuf_mdi_bisect_refresh.store(true, std::memory_order_release);
+                        } else {
+                            s.dbg_skin_gbuf_bisect_refresh.store(true, std::memory_order_release);
+                        }
+                    }
+                    ImGui::SameLine();
+                    ImGui::TextDisabled(
+                        is_static_mdi
+                            ? BbSettings::MenuText("Visible Static MDI draws: %d | Skipping: %d..%d",
+                                                   "Видимых Static MDI дроу: %d | Пропуск: %d..%d")
+                            : BbSettings::MenuText("Visible Skinned MDI draws: %d | Skipping: %d..%d",
+                                                   "Видимых Skinned MDI дроу: %d | Пропуск: %d..%d"),
+                        total, dmin, dmax);
+                } else {
+                    ImGui::TextDisabled(
+                        BbSettings::MenuText("Unique meshes in filter: %d (%s) | Skipping: %d..%d",
+                                             "Уникальных мешей в фильтре: %d (%s) | Пропуск: %d..%d"),
+                        total,
+                        (dmin >= 1) ? BbSettings::MenuText("locked", "зафиксирован")
+                                    : BbSettings::MenuText("live", "живой"),
+                        dmin, dmax);
+                }
+
                 bool rng_changed = false;
                 ImGui::SetNextItemWidth(300.0f);
-                if (ImGui::SliderInt(BbSettings::MenuText("Skip Mesh Min", "Пропуск От (Min)"),
+                if (ImGui::SliderInt(BbSettings::MenuText("Skip Min##uni_bisect", "Пропуск От (Min)##uni_bisect"),
                                      &dmin, 0, slider_hi)) {
                     if (dmin == 0) {
                         dmax = 0;
@@ -5839,7 +5566,7 @@ void DrawSettingsTabBody(bool& keep_open) {
                     rng_changed = true;
                 }
                 ImGui::SetNextItemWidth(300.0f);
-                if (ImGui::SliderInt(BbSettings::MenuText("Skip Mesh Max", "Пропуск До (Max)"),
+                if (ImGui::SliderInt(BbSettings::MenuText("Skip Max##uni_bisect", "Пропуск До (Max)##uni_bisect"),
                                      &dmax, 0, slider_hi)) {
                     if (dmax == 0) {
                         dmin = 0;
@@ -5850,132 +5577,613 @@ void DrawSettingsTabBody(bool& keep_open) {
                     }
                     rng_changed = true;
                 }
-                if (ImGui::Button("All (1..N)") && total > 0) {
+                if (ImGui::Button("All (1..N)##uni_bisect") && total > 0) {
                     dmin = 1;
                     dmax = total;
                     rng_changed = true;
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("1st Half") && dmin >= 1 && dmax > dmin) {
+                if (ImGui::Button("1st Half##uni_bisect") && dmin >= 1 && dmax > dmin) {
                     dmax = dmin + (dmax - dmin) / 2;
                     rng_changed = true;
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("2nd Half") && dmin >= 1 && dmax > dmin) {
+                if (ImGui::Button("2nd Half##uni_bisect") && dmin >= 1 && dmax > dmin) {
                     dmin = dmin + (dmax - dmin) / 2 + 1;
                     rng_changed = true;
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("-10") && dmin > 1) {
+                if (ImGui::Button("-10##uni_bisect") && dmin > 1) {
                     dmin = std::max(1, dmin - 10);
                     dmax = dmin;
                     rng_changed = true;
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("-1") && dmin > 1) {
+                if (ImGui::Button("-1##uni_bisect") && dmin > 1) {
                     --dmin;
                     dmax = dmin;
                     rng_changed = true;
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("+1") && dmin < slider_hi) {
+                if (ImGui::Button("+1##uni_bisect") && total > 0 && dmin < slider_hi) {
                     dmin = (dmin <= 0) ? 1 : (dmin + 1);
                     dmax = dmin;
                     rng_changed = true;
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("+10") && dmin < slider_hi) {
+                if (ImGui::Button("+10##uni_bisect") && total > 0 && dmin < slider_hi) {
                     dmin = (dmin <= 0) ? 1 : std::min(slider_hi, dmin + 10);
                     dmax = dmin;
                     rng_changed = true;
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("Only Min") && dmin >= 1) {
+                if (ImGui::Button("Only Min##uni_bisect") && dmin >= 1) {
                     dmax = dmin;
                     rng_changed = true;
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("Reset")) {
+                if (ImGui::Button("Reset##uni_bisect")) {
                     dmin = 0;
                     dmax = 0;
                     rng_changed = true;
-                    s.dbg_draw_skip_shadow_mdi.store(false, std::memory_order_relaxed);
-                    s.dbg_draw_force_legacy_shadows.store(false, std::memory_order_relaxed);
-                    Vulkan::BbDrawBisect::g_hide_selected.store(true, std::memory_order_relaxed);
-                    Vulkan::BbDrawBisect::g_force_twosided_shadow.store(false, std::memory_order_relaxed);
+                    if (is_legacy) {
+                        s.dbg_draw_skip_shadow_mdi.store(false, std::memory_order_relaxed);
+                        s.dbg_draw_force_legacy_shadows.store(false, std::memory_order_relaxed);
+                        Vulkan::BbDrawBisect::g_hide_selected.store(true, std::memory_order_relaxed);
+                        Vulkan::BbDrawBisect::g_force_twosided_shadow.store(false, std::memory_order_relaxed);
+                    }
                 }
-                ImGui::SameLine();
-                if (ImGui::Button(BbSettings::MenuText("Log -> logs/", "В лог")) && dmin >= 1) {
-                    s.dbg_draw_log_once.store(true, std::memory_order_relaxed);
+                if (is_legacy) {
+                    ImGui::SameLine();
+                    if (ImGui::Button(BbSettings::MenuText("Log -> logs/##uni_bisect", "В лог##uni_bisect")) &&
+                        dmin >= 1) {
+                        s.dbg_draw_log_once.store(true, std::memory_order_relaxed);
+                    }
                 }
                 if (rng_changed) {
-                    s.dbg_draw_min.store(dmin, std::memory_order_relaxed);
-                    s.dbg_draw_max.store(dmax, std::memory_order_relaxed);
+                    min_atom->store(dmin, std::memory_order_relaxed);
+                    max_atom->store(dmax, std::memory_order_relaxed);
                 }
-                const u32 sel_idx = s.dbg_sel_idx_cnt.load(std::memory_order_relaxed);
-                if (dmin >= 1 && sel_idx > 0u) {
-                    static constexpr const char* kCullNames[4] = {"None", "Front", "Back", "Front+Back"};
-                    const u64 sel_vs = s.dbg_sel_vs.load(std::memory_order_relaxed);
-                    const u64 sel_ps = s.dbg_sel_ps.load(std::memory_order_relaxed);
-                    const u32 sel_inst = s.dbg_sel_inst_cnt.load(std::memory_order_relaxed);
-                    const u16 sel_w = s.dbg_sel_w.load(std::memory_order_relaxed);
-                    const u16 sel_h = s.dbg_sel_h.load(std::memory_order_relaxed);
-                    const u8 sel_mrt = s.dbg_sel_mrt.load(std::memory_order_relaxed);
-                    const u8 sel_cull = s.dbg_sel_cull.load(std::memory_order_relaxed);
-                    const u16 csm_h = s.dbg_sel_csm_hits.load(std::memory_order_relaxed);
-                    const u16 loc_h = s.dbg_sel_local_hits.load(std::memory_order_relaxed);
-                    const u16 loc_r = s.dbg_sel_local_max_res.load(std::memory_order_relaxed);
-                    const u8 csm_c = s.dbg_sel_csm_cull.load(std::memory_order_relaxed);
-                    const u8 loc_c = s.dbg_sel_local_cull.load(std::memory_order_relaxed);
-                    ImGui::TextColored(
-                        ImVec4(0.85f, 0.92f, 1.0f, 1.0f),
-                        "Draw #%d: idx=%u (inst=%u) | %ux%u [%u MRT] | cull=%s",
-                        dmin, sel_idx, sel_inst, unsigned(sel_w), unsigned(sel_h),
-                        unsigned(sel_mrt), kCullNames[sel_cull & 3u]);
-                    ImGui::TextDisabled("VS=%016llx  PS=%016llx",
-                                        static_cast<unsigned long long>(sel_vs),
-                                        static_cast<unsigned long long>(sel_ps));
-                    ImGui::TextColored(
-                        (csm_h > 0u || loc_h > 0u) ? ImVec4(0.45f, 0.95f, 0.55f, 1.0f)
-                                                   : ImVec4(1.0f, 0.55f, 0.35f, 1.0f),
-                        "Shadow check (same idx=%u): CSM=%u (%s) | LocalShadow=%u (max %upx, %s)",
-                        sel_idx, unsigned(csm_h), (csm_c < 4u) ? kCullNames[csm_c] : "-",
-                        unsigned(loc_h), unsigned(loc_r), (loc_c < 4u) ? kCullNames[loc_c] : "-");
-                    static double copied_until = 0.0;
-                    if (ImGui::Button(BbSettings::MenuText("Copy", "Копировать"))) {
-                        char clip[512];
-                        std::snprintf(
-                            clip, sizeof(clip),
-                            "Draw #%d: idx=%u (inst=%u) | %ux%u [%u MRT] | cull=%s\n"
-                            "VS=%016llx PS=%016llx\n"
-                            "Shadow check (idx=%u): CSM=%u (%s) | LocalShadow=%u (max %upx, %s)",
-                            dmin, sel_idx, sel_inst, unsigned(sel_w), unsigned(sel_h),
-                            unsigned(sel_mrt), kCullNames[sel_cull & 3u],
-                            static_cast<unsigned long long>(sel_vs),
-                            static_cast<unsigned long long>(sel_ps), sel_idx, unsigned(csm_h),
-                            (csm_c < 4u) ? kCullNames[csm_c] : "-", unsigned(loc_h),
-                            unsigned(loc_r), (loc_c < 4u) ? kCullNames[loc_c] : "-");
-                        ImGui::SetClipboardText(clip);
-                        copied_until = ImGui::GetTime() + 1.5;
-                    }
-                    if (ImGui::GetTime() < copied_until) {
+
+                // ---- Mode-specific inspector + Copy Selected / Copy Range -----------------------
+                if (is_static_mdi) {
+                    const auto& binfo = static_binfo;
+                    if (dmin >= 1 && dmin == dmax && binfo.valid) {
+                        static constexpr const char* kLsetSrcNames[4] = {"dir", "ex", "k0", "miss"};
+                        const char* src_str = kLsetSrcNames[binfo.lset_src & 3u];
+                        const char* skip_str =
+                            (binfo.is_pure_gbuf && binfo.in_rt_gbuf_tbl)
+                                ? "pure+rt"
+                                : (binfo.is_pure_gbuf ? "pure"
+                                                      : (binfo.in_rt_gbuf_tbl ? "rt" : "none"));
+                        ImGui::Text("MDI #%u/%u: inst=%u eslot=%u mesh=%u bkt=%u idx=%u mat=%u "
+                                    "lset=%u(st=%u src=%s ucnt=%u) skip=%s dol=(%u,%u)%s",
+                                    binfo.selected_ordinal, binfo.total_visible, binfo.inst_id,
+                                    binfo.entity_slot, binfo.mesh_id, binfo.pso_bucket,
+                                    binfo.index_count, binfo.mat_id, binfo.live_mat_id_u8,
+                                    binfo.static_mat_id_u8, src_str, binfo.lset_ucnt, skip_str,
+                                    static_cast<unsigned>(binfo.dol1_slot),
+                                    static_cast<unsigned>(binfo.dol2_slot),
+                                    (binfo.pso_bucket == 4u) ? " [Cutout1L]" : "");
+                        if (binfo.pso_bucket == 4u) {
+                            ImGui::TextDisabled("  Cutout: aref=%.3f dth=%.3f", binfo.alpha_cutoff,
+                                                binfo.dither_scale);
+                        }
+                        static constexpr const char* kTexNames[9] = {
+                            "Diff0", "Norm0", "Spec0", "Shin0", "Diff1",
+                            "Norm1", "Spec1", "Shin1", "Mask",
+                        };
+                        auto show_tex_slot = [](u32 bkt, int ti) noexcept -> bool {
+                            if (ti < 4) return true;
+                            if (bkt == 2u) return ti == 4 || ti == 8;
+                            if (bkt == 3u) return true;
+                            return false;
+                        };
+                        for (int ti = 0; ti < 9; ++ti) {
+                            if (!show_tex_slot(binfo.pso_bucket, ti)) {
+                                continue;
+                            }
+                            const auto& t = binfo.mat_tex[ti];
+                            ImGui::TextDisabled("  %-5s: slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
+                                                kTexNames[ti], static_cast<unsigned>(t.slot),
+                                                static_cast<unsigned long long>(t.guest_va), t.width,
+                                                t.height, t.vk_format, static_cast<unsigned>(t.is_srgb),
+                                                static_cast<unsigned>(t.is_gpu_rt),
+                                                static_cast<unsigned>(t.live));
+                        }
+                        ImGui::TextDisabled("  DOL1 : slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
+                                            static_cast<unsigned>(binfo.dol1_tex.slot),
+                                            static_cast<unsigned long long>(binfo.dol1_tex.guest_va),
+                                            binfo.dol1_tex.width, binfo.dol1_tex.height,
+                                            binfo.dol1_tex.vk_format,
+                                            static_cast<unsigned>(binfo.dol1_tex.is_srgb),
+                                            static_cast<unsigned>(binfo.dol1_tex.is_gpu_rt),
+                                            static_cast<unsigned>(binfo.dol1_tex.live));
+                        ImGui::TextDisabled("  DOL2 : slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
+                                            static_cast<unsigned>(binfo.dol2_tex.slot),
+                                            static_cast<unsigned long long>(binfo.dol2_tex.guest_va),
+                                            binfo.dol2_tex.width, binfo.dol2_tex.height,
+                                            binfo.dol2_tex.vk_format,
+                                            static_cast<unsigned>(binfo.dol2_tex.is_srgb),
+                                            static_cast<unsigned>(binfo.dol2_tex.is_gpu_rt),
+                                            static_cast<unsigned>(binfo.dol2_tex.live));
+                        auto format_mdi_bisect_report = [&]() {
+                            std::string out;
+                            out.reserve(1024u);
+                            char line[320];
+                            std::snprintf(
+                                line, sizeof(line),
+                                "[GbufMdiBisect] #%u/%u inst=%u eslot=%u mesh=%u bkt=%u idx=%u mat=%u "
+                                "lset=%u(st=%u src=%s ucnt=%u) skip=%s(pure=%u rt_tbl=%u) dol=(%u,%u)\n",
+                                binfo.selected_ordinal, binfo.total_visible, binfo.inst_id,
+                                binfo.entity_slot, binfo.mesh_id, binfo.pso_bucket, binfo.index_count,
+                                binfo.mat_id, binfo.live_mat_id_u8, binfo.static_mat_id_u8, src_str,
+                                binfo.lset_ucnt, skip_str, binfo.is_pure_gbuf ? 1u : 0u,
+                                binfo.in_rt_gbuf_tbl ? 1u : 0u,
+                                static_cast<unsigned>(binfo.dol1_slot),
+                                static_cast<unsigned>(binfo.dol2_slot));
+                            out += line;
+                            if (binfo.pso_bucket == 4u) {
+                                std::snprintf(line, sizeof(line),
+                                              "  [GbufMdiBisect] Cutout aref=%.3f dth=%.3f\n",
+                                              binfo.alpha_cutoff, binfo.dither_scale);
+                                out += line;
+                            }
+                            for (int ti = 0; ti < 9; ++ti) {
+                                if (!show_tex_slot(binfo.pso_bucket, ti)) {
+                                    continue;
+                                }
+                                const auto& t = binfo.mat_tex[ti];
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "  [GbufMdiBisect] %-5s slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u\n",
+                                    kTexNames[ti], static_cast<unsigned>(t.slot),
+                                    static_cast<unsigned long long>(t.guest_va), t.width, t.height,
+                                    t.vk_format, static_cast<unsigned>(t.is_srgb),
+                                    static_cast<unsigned>(t.is_gpu_rt), static_cast<unsigned>(t.live));
+                                out += line;
+                            }
+                            std::snprintf(
+                                line, sizeof(line),
+                                "  [GbufMdiBisect] DOL1  slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u\n"
+                                "  [GbufMdiBisect] DOL2  slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
+                                static_cast<unsigned>(binfo.dol1_tex.slot),
+                                static_cast<unsigned long long>(binfo.dol1_tex.guest_va),
+                                binfo.dol1_tex.width, binfo.dol1_tex.height, binfo.dol1_tex.vk_format,
+                                static_cast<unsigned>(binfo.dol1_tex.is_srgb),
+                                static_cast<unsigned>(binfo.dol1_tex.is_gpu_rt),
+                                static_cast<unsigned>(binfo.dol1_tex.live),
+                                static_cast<unsigned>(binfo.dol2_tex.slot),
+                                static_cast<unsigned long long>(binfo.dol2_tex.guest_va),
+                                binfo.dol2_tex.width, binfo.dol2_tex.height, binfo.dol2_tex.vk_format,
+                                static_cast<unsigned>(binfo.dol2_tex.is_srgb),
+                                static_cast<unsigned>(binfo.dol2_tex.is_gpu_rt),
+                                static_cast<unsigned>(binfo.dol2_tex.live));
+                            out += line;
+                            return out;
+                        };
+                        if (ImGui::Button(BbSettings::MenuText("Log to stderr##gbuf_mdi",
+                                                               "Записать в stderr##gbuf_mdi"))) {
+                            const std::string report = format_mdi_bisect_report();
+                            std::fprintf(stderr, "%s\n", report.c_str());
+                            std::fflush(stderr);
+                        }
                         ImGui::SameLine();
-                        ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
-                                           BbSettings::MenuText("Copied!", "Скопировано!"));
+                        static double gbuf_mdi_copied_until = 0.0;
+                        if (ImGui::Button(BbSettings::MenuText("Copy Selected##gbuf_mdi",
+                                                               "Копировать выбранный##gbuf_mdi"))) {
+                            const std::string report = format_mdi_bisect_report();
+                            ImGui::SetClipboardText(report.c_str());
+                            gbuf_mdi_copied_until = ImGui::GetTime() + 1.5;
+                        }
+                        if (ImGui::GetTime() < gbuf_mdi_copied_until) {
+                            ImGui::SameLine();
+                            ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                               BbSettings::MenuText("Copied!", "Скопировано!"));
+                        }
+                    } else if (dmin >= 1 && dmax > dmin) {
+                        const auto brange =
+                            Vulkan::StaticMeshRegistry::SnapshotGbufMdiBisectRangeGlobal();
+                        if (!brange.draws.empty()) {
+                            const unsigned span_cnt = static_cast<unsigned>((dmax - dmin) + 1);
+                            if (brange.truncated) {
+                                ImGui::TextDisabled(
+                                    "Static MDI Range #%u..#%u (%u draws, showing first %zu / cap %u)",
+                                    brange.range_min, brange.range_max, span_cnt, brange.draws.size(),
+                                    static_cast<unsigned>(Vulkan::kMaxGbufMdiBisectRangeDraws));
+                            } else {
+                                ImGui::TextDisabled("Static MDI Range #%u..#%u (%zu draws)",
+                                                    brange.range_min, brange.range_max,
+                                                    brange.draws.size());
+                            }
+                            auto format_mdi_bisect_range_report = [&]() {
+                                static constexpr const char* kLsetSrcNames[4] = {
+                                    "dir", "ex", "k0", "miss"};
+                                static constexpr const char* kTexNames[9] = {
+                                    "Diff0", "Norm0", "Spec0", "Shin0", "Diff1",
+                                    "Norm1", "Spec1", "Shin1", "Mask"};
+                                auto show_tex_slot = [](u32 bkt, int ti) noexcept -> bool {
+                                    if (ti < 4) return true;
+                                    if (bkt == 2u) return ti == 4 || ti == 8;
+                                    if (bkt == 3u) return true;
+                                    return false;
+                                };
+                                std::string out;
+                                out.reserve(brange.draws.size() * 384u + 1024u);
+                                char line[512];
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "[GbufMdiBisectRange] #%u..#%u (captured=%zu/%u total_vis=%u%s)\n",
+                                    brange.range_min, brange.range_max, brange.draws.size(), span_cnt,
+                                    brange.total_visible,
+                                    brange.truncated ? " TRUNCATED_TO_64" : "");
+                                out += line;
+                                std::vector<std::uint32_t> seen_mats;
+                                seen_mats.reserve(brange.draws.size());
+                                for (const auto& d : brange.draws) {
+                                    const char* dsrc = kLsetSrcNames[d.lset_src & 3u];
+                                    const char* dskip =
+                                        (d.is_pure_gbuf && d.in_rt_gbuf_tbl)
+                                            ? "pure+rt"
+                                            : (d.is_pure_gbuf ? "pure"
+                                                              : (d.in_rt_gbuf_tbl ? "rt" : "none"));
+                                    std::snprintf(
+                                        line, sizeof(line),
+                                        "[GbufMdiBisect] #%u/%u inst=%u eslot=%u mesh=%u bkt=%u idx=%u "
+                                        "mat=%u lset=%u(st=%u src=%s ucnt=%u) skip=%s "
+                                        "DOL1(s=%u va=0x%llx %ux%u fmt=%u live=%u) "
+                                        "DOL2(s=%u va=0x%llx %ux%u fmt=%u live=%u)\n",
+                                        d.selected_ordinal, d.total_visible, d.inst_id, d.entity_slot,
+                                        d.mesh_id, d.pso_bucket, d.index_count, d.mat_id,
+                                        d.live_mat_id_u8, d.static_mat_id_u8, dsrc, d.lset_ucnt, dskip,
+                                        static_cast<unsigned>(d.dol1_tex.slot),
+                                        static_cast<unsigned long long>(d.dol1_tex.guest_va),
+                                        d.dol1_tex.width, d.dol1_tex.height, d.dol1_tex.vk_format,
+                                        static_cast<unsigned>(d.dol1_tex.live),
+                                        static_cast<unsigned>(d.dol2_tex.slot),
+                                        static_cast<unsigned long long>(d.dol2_tex.guest_va),
+                                        d.dol2_tex.width, d.dol2_tex.height, d.dol2_tex.vk_format,
+                                        static_cast<unsigned>(d.dol2_tex.live));
+                                    out += line;
+                                }
+                                out += "[GbufMdiBisectRange] Unique Materials:\n";
+                                for (const auto& d : brange.draws) {
+                                    bool dup = false;
+                                    for (std::uint32_t m : seen_mats) {
+                                        if (m == d.mat_id) {
+                                            dup = true;
+                                            break;
+                                        }
+                                    }
+                                    if (dup) {
+                                        continue;
+                                    }
+                                    seen_mats.push_back(d.mat_id);
+                                    if (d.pso_bucket == 4u) {
+                                        std::snprintf(line, sizeof(line),
+                                                      "  mat=%u (bkt=%u aref=%.3f dth=%.3f):\n",
+                                                      d.mat_id, d.pso_bucket, d.alpha_cutoff,
+                                                      d.dither_scale);
+                                    } else {
+                                        std::snprintf(line, sizeof(line), "  mat=%u (bkt=%u):\n",
+                                                      d.mat_id, d.pso_bucket);
+                                    }
+                                    out += line;
+                                    for (int ti = 0; ti < 9; ++ti) {
+                                        if (!show_tex_slot(d.pso_bucket, ti)) {
+                                            continue;
+                                        }
+                                        const auto& t = d.mat_tex[ti];
+                                        std::snprintf(
+                                            line, sizeof(line),
+                                            "    %-5s slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u\n",
+                                            kTexNames[ti], static_cast<unsigned>(t.slot),
+                                            static_cast<unsigned long long>(t.guest_va), t.width,
+                                            t.height, t.vk_format, static_cast<unsigned>(t.is_srgb),
+                                            static_cast<unsigned>(t.is_gpu_rt),
+                                            static_cast<unsigned>(t.live));
+                                        out += line;
+                                    }
+                                }
+                                return out;
+                            };
+                            if (ImGui::Button(BbSettings::MenuText(
+                                    "Log Range to stderr##gbuf_mdi_rng",
+                                    "Записать диапазон в stderr##gbuf_mdi_rng"))) {
+                                const std::string report = format_mdi_bisect_range_report();
+                                std::fprintf(stderr, "%s", report.c_str());
+                                std::fflush(stderr);
+                            }
+                            ImGui::SameLine();
+                            static double gbuf_mdi_rng_copied_until = 0.0;
+                            if (ImGui::Button(BbSettings::MenuText("Copy Range##gbuf_mdi_rng",
+                                                                   "Копировать диапазон##gbuf_mdi_rng"))) {
+                                const std::string report = format_mdi_bisect_range_report();
+                                ImGui::SetClipboardText(report.c_str());
+                                gbuf_mdi_rng_copied_until = ImGui::GetTime() + 1.5;
+                            }
+                            if (ImGui::GetTime() < gbuf_mdi_rng_copied_until) {
+                                ImGui::SameLine();
+                                ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                                   BbSettings::MenuText("Copied!", "Скопировано!"));
+                            }
+                        }
                     }
-                    ImGui::SameLine();
-                    bool hide_sel = Vulkan::BbDrawBisect::g_hide_selected.load(std::memory_order_relaxed);
-                    if (ImGui::Checkbox(BbSettings::MenuText("Hide Selected", "Скрывать меш"), &hide_sel)) {
-                        Vulkan::BbDrawBisect::g_hide_selected.store(hide_sel, std::memory_order_relaxed);
+                } else if (is_skin_mdi) {
+                    const auto& sinfo = skin_binfo;
+                    static constexpr const char* kSkinTexNames[4] = {"Diff0", "Norm0", "Spec0", "Shin0"};
+                    if (dmin >= 1 && dmin == dmax && sinfo.valid) {
+                        ImGui::TextColored(
+                            ImVec4(0.85f, 0.92f, 1.0f, 1.0f),
+                            "SkinMDI #%u/%u: idx=%u (first=%u) mat=%u hash=0x%016llx [%s | %s | st=0x%02x] lset=%u%s",
+                            sinfo.selected_ordinal, sinfo.total_visible, sinfo.index_count,
+                            sinfo.first_index, sinfo.mat_id,
+                            static_cast<unsigned long long>(sinfo.mat_key_hash),
+                            sinfo.is_cutout ? "Cutout" : "Opaque",
+                            sinfo.cull_none ? "TwoSided" : "CullBack",
+                            static_cast<unsigned>(sinfo.stencil_ref), sinfo.lset,
+                            sinfo.in_current_frame ? "" : " [OFFSCREEN]");
+                        ImGui::TextDisabled(
+                            "  Model=0x%llx mesh=%u | Paint(slot=%u alb=%u spec=%u blood=%.3f%s)",
+                            static_cast<unsigned long long>(sinfo.model_ins_ptr), sinfo.mesh_idx,
+                            static_cast<unsigned>(sinfo.paint_slot_idx),
+                            static_cast<unsigned>(sinfo.paint_alb_slot),
+                            static_cast<unsigned>(sinfo.paint_spec_slot), sinfo.blood_amount,
+                            sinfo.paint_bypassed ? " BYPASSED" : "");
+                        if (sinfo.is_cutout) {
+                            ImGui::TextDisabled("  Cutout: aref=%.3f dth=%.3f",
+                                                sinfo.alpha_cutoff, sinfo.dither_scale);
+                        }
+                        for (int ti = 0; ti < 4; ++ti) {
+                            const auto& t = sinfo.mat_tex[ti];
+                            ImGui::TextDisabled("  %-5s: slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
+                                                kSkinTexNames[ti], static_cast<unsigned>(t.slot),
+                                                static_cast<unsigned long long>(t.guest_va),
+                                                t.width, t.height, t.vk_format,
+                                                static_cast<unsigned>(t.is_srgb),
+                                                static_cast<unsigned>(t.is_gpu_rt),
+                                                static_cast<unsigned>(t.live));
+                        }
+                        auto format_skin_bisect_report = [&]() {
+                            std::string out;
+                            out.reserve(768u);
+                            char line[384];
+                            std::snprintf(
+                                line, sizeof(line),
+                                "[SkinGbufBisect] #%u/%u model=0x%llx mesh=%u idx=%u first=%u "
+                                "mat=%u hash=0x%016llx %s %s st=0x%02x lset=%u "
+                                "paint(slot=%u alb=%u spec=%u blood=%.3f bypassed=%u)%s\n",
+                                sinfo.selected_ordinal, sinfo.total_visible,
+                                static_cast<unsigned long long>(sinfo.model_ins_ptr),
+                                sinfo.mesh_idx, sinfo.index_count, sinfo.first_index, sinfo.mat_id,
+                                static_cast<unsigned long long>(sinfo.mat_key_hash),
+                                sinfo.is_cutout ? "Cutout" : "Opaque",
+                                sinfo.cull_none ? "TwoSided" : "CullBack",
+                                static_cast<unsigned>(sinfo.stencil_ref), sinfo.lset,
+                                static_cast<unsigned>(sinfo.paint_slot_idx),
+                                static_cast<unsigned>(sinfo.paint_alb_slot),
+                                static_cast<unsigned>(sinfo.paint_spec_slot), sinfo.blood_amount,
+                                static_cast<unsigned>(sinfo.paint_bypassed),
+                                sinfo.in_current_frame ? "" : " OFFSCREEN");
+                            out += line;
+                            if (sinfo.is_cutout) {
+                                std::snprintf(line, sizeof(line),
+                                              "  [SkinGbufBisect] Cutout aref=%.3f dth=%.3f\n",
+                                              sinfo.alpha_cutoff, sinfo.dither_scale);
+                                out += line;
+                            }
+                            for (int ti = 0; ti < 4; ++ti) {
+                                const auto& t = sinfo.mat_tex[ti];
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "  [SkinGbufBisect] %-5s slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u%s",
+                                    kSkinTexNames[ti], static_cast<unsigned>(t.slot),
+                                    static_cast<unsigned long long>(t.guest_va), t.width, t.height,
+                                    t.vk_format, static_cast<unsigned>(t.is_srgb),
+                                    static_cast<unsigned>(t.is_gpu_rt),
+                                    static_cast<unsigned>(t.live), (ti < 3) ? "\n" : "");
+                                out += line;
+                            }
+                            return out;
+                        };
+                        if (ImGui::Button(BbSettings::MenuText("Log to stderr##skin_mdi",
+                                                               "Записать в stderr##skin_mdi"))) {
+                            const std::string report = format_skin_bisect_report();
+                            std::fprintf(stderr, "%s\n", report.c_str());
+                            std::fflush(stderr);
+                        }
+                        ImGui::SameLine();
+                        static double skin_mdi_copied_until = 0.0;
+                        if (ImGui::Button(BbSettings::MenuText("Copy Selected##skin_mdi",
+                                                               "Копировать выбранный##skin_mdi"))) {
+                            const std::string report = format_skin_bisect_report();
+                            ImGui::SetClipboardText(report.c_str());
+                            skin_mdi_copied_until = ImGui::GetTime() + 1.5;
+                        }
+                        if (ImGui::GetTime() < skin_mdi_copied_until) {
+                            ImGui::SameLine();
+                            ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                               BbSettings::MenuText("Copied!", "Скопировано!"));
+                        }
+                    } else if (dmin >= 1 && dmax > dmin) {
+                        const auto srange =
+                            Vulkan::VkGpuSkinningPass::SnapshotSkinGbufBisectRangeGlobal();
+                        if (!srange.draws.empty()) {
+                            const unsigned span_cnt = static_cast<unsigned>((dmax - dmin) + 1);
+                            if (srange.truncated) {
+                                ImGui::TextDisabled(
+                                    "Skinned MDI Range #%u..#%u (%u draws, showing first %zu / cap %u)",
+                                    srange.range_min, srange.range_max, span_cnt, srange.draws.size(),
+                                    static_cast<unsigned>(Vulkan::kMaxSkinGbufBisectRangeDraws));
+                            } else {
+                                ImGui::TextDisabled("Skinned MDI Range #%u..#%u (%zu draws)",
+                                                    srange.range_min, srange.range_max,
+                                                    srange.draws.size());
+                            }
+                            auto format_skin_range_report = [&]() {
+                                std::string out;
+                                out.reserve(srange.draws.size() * 320u + 768u);
+                                char line[512];
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "[SkinGbufBisectRange] #%u..#%u (captured=%zu/%u total_vis=%u%s)\n",
+                                    srange.range_min, srange.range_max, srange.draws.size(), span_cnt,
+                                    srange.total_visible,
+                                    srange.truncated ? " TRUNCATED_TO_32" : "");
+                                out += line;
+                                std::vector<std::uint64_t> seen_hashes;
+                                seen_hashes.reserve(srange.draws.size());
+                                for (const auto& d : srange.draws) {
+                                    std::snprintf(
+                                        line, sizeof(line),
+                                        "[SkinGbufBisect] #%u/%u model=0x%llx mesh=%u idx=%u first=%u "
+                                        "mat=%u hash=0x%016llx %s %s st=0x%02x lset=%u "
+                                        "paint(slot=%u alb=%u spec=%u blood=%.3f bypassed=%u)%s\n",
+                                        d.selected_ordinal, d.total_visible,
+                                        static_cast<unsigned long long>(d.model_ins_ptr),
+                                        d.mesh_idx, d.index_count, d.first_index, d.mat_id,
+                                        static_cast<unsigned long long>(d.mat_key_hash),
+                                        d.is_cutout ? "Cutout" : "Opaque",
+                                        d.cull_none ? "TwoSided" : "CullBack",
+                                        static_cast<unsigned>(d.stencil_ref), d.lset,
+                                        static_cast<unsigned>(d.paint_slot_idx),
+                                        static_cast<unsigned>(d.paint_alb_slot),
+                                        static_cast<unsigned>(d.paint_spec_slot), d.blood_amount,
+                                        static_cast<unsigned>(d.paint_bypassed),
+                                        d.in_current_frame ? "" : " OFFSCREEN");
+                                    out += line;
+                                }
+                                out += "[SkinGbufBisectRange] Unique Materials:\n";
+                                for (const auto& d : srange.draws) {
+                                    bool dup = false;
+                                    for (std::uint64_t h : seen_hashes) {
+                                        if (h == d.mat_key_hash) {
+                                            dup = true;
+                                            break;
+                                        }
+                                    }
+                                    if (dup) {
+                                        continue;
+                                    }
+                                    seen_hashes.push_back(d.mat_key_hash);
+                                    if (d.is_cutout) {
+                                        std::snprintf(
+                                            line, sizeof(line),
+                                            "  mat=%u hash=0x%016llx (Cutout aref=%.3f dth=%.3f):\n",
+                                            d.mat_id,
+                                            static_cast<unsigned long long>(d.mat_key_hash),
+                                            d.alpha_cutoff, d.dither_scale);
+                                    } else {
+                                        std::snprintf(
+                                            line, sizeof(line),
+                                            "  mat=%u hash=0x%016llx (Opaque):\n", d.mat_id,
+                                            static_cast<unsigned long long>(d.mat_key_hash));
+                                    }
+                                    out += line;
+                                    for (int ti = 0; ti < 4; ++ti) {
+                                        const auto& t = d.mat_tex[ti];
+                                        std::snprintf(
+                                            line, sizeof(line),
+                                            "    %-5s slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u\n",
+                                            kSkinTexNames[ti], static_cast<unsigned>(t.slot),
+                                            static_cast<unsigned long long>(t.guest_va), t.width,
+                                            t.height, t.vk_format, static_cast<unsigned>(t.is_srgb),
+                                            static_cast<unsigned>(t.is_gpu_rt),
+                                            static_cast<unsigned>(t.live));
+                                        out += line;
+                                    }
+                                }
+                                return out;
+                            };
+                            if (ImGui::Button(BbSettings::MenuText(
+                                    "Log Range to stderr##skin_mdi_rng",
+                                    "Записать диапазон в stderr##skin_mdi_rng"))) {
+                                const std::string report = format_skin_range_report();
+                                std::fprintf(stderr, "%s", report.c_str());
+                                std::fflush(stderr);
+                            }
+                            ImGui::SameLine();
+                            static double skin_mdi_rng_copied_until = 0.0;
+                            if (ImGui::Button(BbSettings::MenuText("Copy Range##skin_mdi_rng",
+                                                                   "Копировать диапазон##skin_mdi_rng"))) {
+                                const std::string report = format_skin_range_report();
+                                ImGui::SetClipboardText(report.c_str());
+                                skin_mdi_rng_copied_until = ImGui::GetTime() + 1.5;
+                            }
+                            if (ImGui::GetTime() < skin_mdi_rng_copied_until) {
+                                ImGui::SameLine();
+                                ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                                   BbSettings::MenuText("Copied!", "Скопировано!"));
+                            }
+                        }
                     }
-                    ImGui::SameLine();
-                    bool two_sided =
-                        Vulkan::BbDrawBisect::g_force_twosided_shadow.load(std::memory_order_relaxed);
-                    if (ImGui::Checkbox(BbSettings::MenuText("Test: Two-Sided Shadow",
-                                                             "Тест: Двусторонняя тень"),
-                                        &two_sided)) {
-                        Vulkan::BbDrawBisect::g_force_twosided_shadow.store(
-                            two_sided, std::memory_order_relaxed);
+                } else {
+                    const u32 sel_idx = s.dbg_sel_idx_cnt.load(std::memory_order_relaxed);
+                    if (dmin >= 1 && sel_idx > 0u) {
+                        static constexpr const char* kCullNames[4] = {"None", "Front", "Back", "Front+Back"};
+                        const u64 sel_vs = s.dbg_sel_vs.load(std::memory_order_relaxed);
+                        const u64 sel_ps = s.dbg_sel_ps.load(std::memory_order_relaxed);
+                        const u32 sel_inst = s.dbg_sel_inst_cnt.load(std::memory_order_relaxed);
+                        const u16 sel_w = s.dbg_sel_w.load(std::memory_order_relaxed);
+                        const u16 sel_h = s.dbg_sel_h.load(std::memory_order_relaxed);
+                        const u8 sel_mrt = s.dbg_sel_mrt.load(std::memory_order_relaxed);
+                        const u8 sel_cull = s.dbg_sel_cull.load(std::memory_order_relaxed);
+                        const u16 csm_h = s.dbg_sel_csm_hits.load(std::memory_order_relaxed);
+                        const u16 loc_h = s.dbg_sel_local_hits.load(std::memory_order_relaxed);
+                        const u16 loc_r = s.dbg_sel_local_max_res.load(std::memory_order_relaxed);
+                        const u8 csm_c = s.dbg_sel_csm_cull.load(std::memory_order_relaxed);
+                        const u8 loc_c = s.dbg_sel_local_cull.load(std::memory_order_relaxed);
+                        ImGui::TextColored(
+                            ImVec4(0.85f, 0.92f, 1.0f, 1.0f),
+                            "Draw #%d: idx=%u (inst=%u) | %ux%u [%u MRT] | cull=%s",
+                            dmin, sel_idx, sel_inst, unsigned(sel_w), unsigned(sel_h),
+                            unsigned(sel_mrt), kCullNames[sel_cull & 3u]);
+                        ImGui::TextDisabled("VS=%016llx  PS=%016llx",
+                                            static_cast<unsigned long long>(sel_vs),
+                                            static_cast<unsigned long long>(sel_ps));
+                        ImGui::TextColored(
+                            (csm_h > 0u || loc_h > 0u) ? ImVec4(0.45f, 0.95f, 0.55f, 1.0f)
+                                                       : ImVec4(1.0f, 0.55f, 0.35f, 1.0f),
+                            "Shadow check (same idx=%u): CSM=%u (%s) | LocalShadow=%u (max %upx, %s)",
+                            sel_idx, unsigned(csm_h), (csm_c < 4u) ? kCullNames[csm_c] : "-",
+                            unsigned(loc_h), unsigned(loc_r), (loc_c < 4u) ? kCullNames[loc_c] : "-");
+                        static double copied_until = 0.0;
+                        if (ImGui::Button(BbSettings::MenuText("Copy Selected##legacy_bisect",
+                                                               "Копировать выбранный##legacy_bisect"))) {
+                            char clip[512];
+                            std::snprintf(
+                                clip, sizeof(clip),
+                                "Draw #%d: idx=%u (inst=%u) | %ux%u [%u MRT] | cull=%s\n"
+                                "VS=%016llx PS=%016llx\n"
+                                "Shadow check (idx=%u): CSM=%u (%s) | LocalShadow=%u (max %upx, %s)",
+                                dmin, sel_idx, sel_inst, unsigned(sel_w), unsigned(sel_h),
+                                unsigned(sel_mrt), kCullNames[sel_cull & 3u],
+                                static_cast<unsigned long long>(sel_vs),
+                                static_cast<unsigned long long>(sel_ps), sel_idx, unsigned(csm_h),
+                                (csm_c < 4u) ? kCullNames[csm_c] : "-", unsigned(loc_h),
+                                unsigned(loc_r), (loc_c < 4u) ? kCullNames[loc_c] : "-");
+                            ImGui::SetClipboardText(clip);
+                            copied_until = ImGui::GetTime() + 1.5;
+                        }
+                        if (ImGui::GetTime() < copied_until) {
+                            ImGui::SameLine();
+                            ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                               BbSettings::MenuText("Copied!", "Скопировано!"));
+                        }
+                        ImGui::SameLine();
+                        bool hide_sel = Vulkan::BbDrawBisect::g_hide_selected.load(std::memory_order_relaxed);
+                        if (ImGui::Checkbox(BbSettings::MenuText("Hide Selected", "Скрывать меш"), &hide_sel)) {
+                            Vulkan::BbDrawBisect::g_hide_selected.store(hide_sel, std::memory_order_relaxed);
+                        }
+                        ImGui::SameLine();
+                        bool two_sided =
+                            Vulkan::BbDrawBisect::g_force_twosided_shadow.load(std::memory_order_relaxed);
+                        if (ImGui::Checkbox(BbSettings::MenuText("Force Two-Sided Shadow",
+                                                                 "Принуд. двусторонняя тень"),
+                                            &two_sided)) {
+                            Vulkan::BbDrawBisect::g_force_twosided_shadow.store(
+                                two_sided, std::memory_order_relaxed);
+                        }
                     }
                 }
             }

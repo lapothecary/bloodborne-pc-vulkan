@@ -1795,6 +1795,171 @@ static void TestStep32EMaterialRetirementTombstone() {
         "[test_gpu_skinning] 8. Step 3.2E Default-ON & 2-Phase Material Tombstone PASS\n");
 }
 
+static void TestUnifiedDrawAndSkinGbufBisector() {
+    // 1. Unified Draw & MDI Bisector backend routing:
+    //    - OFF => all 3 backends (legacy, static_mdi, skin_mdi) MUST be false.
+    //    - ON  => strictly ONE backend is active for every filter 0..6:
+    //             0..4 (All / Legacy G-Buffer / VFX / Shadows / Decals 5-MRT) -> legacy ONLY
+    //             5 (Static World G-Buffer MDI) -> static_mdi ONLY
+    //             6 (Characters & NPC Skinned G-Buffer MDI) -> skin_mdi ONLY
+    {
+        for (int f = -2; f <= 8; ++f) {
+            const auto off = BbUnifiedBisect::ComputeBackends(false, f);
+            assert(!off.legacy_enabled && !off.static_mdi_enabled && !off.skin_mdi_enabled);
+        }
+        for (int f = 0; f < BbUnifiedBisect::kFilterCount; ++f) {
+            const auto st = BbUnifiedBisect::ComputeBackends(true, f);
+            const int active_cnt = (st.legacy_enabled ? 1 : 0) + (st.static_mdi_enabled ? 1 : 0) +
+                                   (st.skin_mdi_enabled ? 1 : 0);
+            assert(active_cnt == 1);
+            if (f == BbUnifiedBisect::kFilterStaticGbufMdi) {
+                assert(st.static_mdi_enabled && !st.legacy_enabled && !st.skin_mdi_enabled);
+            } else if (f == BbUnifiedBisect::kFilterSkinnedGbufMdi) {
+                assert(st.skin_mdi_enabled && !st.legacy_enabled && !st.static_mdi_enabled);
+            } else {
+                assert(st.legacy_enabled && !st.static_mdi_enabled && !st.skin_mdi_enabled);
+            }
+            // Combo bijection check across all 7 logical modes.
+            const int cidx = BbUnifiedBisect::FilterToComboIndex(f);
+            assert(cidx >= 0 && cidx < BbUnifiedBisect::kFilterCount);
+            assert(BbUnifiedBisect::ComboIndexToFilter(cidx) == f);
+        }
+        // Verify exact logical combo order: Static MDI, Skinned MDI, Legacy G-Buf, Decals, VFX, Shadow, All.
+        assert(BbUnifiedBisect::ComboIndexToFilter(0) == BbUnifiedBisect::kFilterStaticGbufMdi);
+        assert(BbUnifiedBisect::ComboIndexToFilter(1) == BbUnifiedBisect::kFilterSkinnedGbufMdi);
+        assert(BbUnifiedBisect::ComboIndexToFilter(2) == BbUnifiedBisect::kFilterLegacyGbuf);
+        assert(BbUnifiedBisect::ComboIndexToFilter(3) == BbUnifiedBisect::kFilterDecals5Mrt);
+        assert(BbUnifiedBisect::ComboIndexToFilter(4) == BbUnifiedBisect::kFilterVfxForward);
+        assert(BbUnifiedBisect::ComboIndexToFilter(5) == BbUnifiedBisect::kFilterShadowPasses);
+        assert(BbUnifiedBisect::ComboIndexToFilter(6) == BbUnifiedBisect::kFilterAllLegacy);
+
+        // Live BbSettings::Values state transitions.
+        BbSettings::Values cfg{};
+        assert(!BbUnifiedBisect::IsMasterEnabled(cfg));
+
+        // Shadow mode with shadow overrides enabled -> switching to Decals (4) clears overrides & ranges.
+        BbUnifiedBisect::ApplyMode(cfg, true, BbUnifiedBisect::kFilterShadowPasses, true);
+        assert(BbUnifiedBisect::IsMasterEnabled(cfg));
+        assert(cfg.dbg_draw_bisect.load() && !cfg.dbg_gbuf_mdi_bisect_enable.load() &&
+               !cfg.dbg_skin_gbuf_bisect_enable.load());
+        cfg.dbg_draw_skip_shadow_mdi.store(true);
+        cfg.dbg_draw_force_legacy_shadows.store(true);
+        cfg.dbg_draw_min.store(2);
+        cfg.dbg_draw_max.store(5);
+
+        BbUnifiedBisect::ApplyMode(cfg, true, BbUnifiedBisect::kFilterDecals5Mrt, true);
+        assert(cfg.dbg_draw_bisect.load() && !cfg.dbg_gbuf_mdi_bisect_enable.load() &&
+               !cfg.dbg_skin_gbuf_bisect_enable.load());
+        assert(cfg.dbg_draw_filter.load() == BbUnifiedBisect::kFilterDecals5Mrt);
+        assert(!cfg.dbg_draw_skip_shadow_mdi.load() && !cfg.dbg_draw_force_legacy_shadows.load());
+        assert(cfg.dbg_draw_min.load() == 0 && cfg.dbg_draw_max.load() == 0);
+
+        // Switch to Static MDI (5): legacy off, static on + refresh armed.
+        BbUnifiedBisect::ApplyMode(cfg, true, BbUnifiedBisect::kFilterStaticGbufMdi, true);
+        assert(!cfg.dbg_draw_bisect.load() && cfg.dbg_gbuf_mdi_bisect_enable.load() &&
+               !cfg.dbg_skin_gbuf_bisect_enable.load());
+        assert(cfg.dbg_gbuf_mdi_bisect_refresh.exchange(false));
+        cfg.dbg_gbuf_mdi_bisect_min.store(3);
+        cfg.dbg_gbuf_mdi_bisect_max.store(9);
+
+        // Switch to Skinned MDI (6): static off, skin on + refresh armed, static range reset.
+        BbUnifiedBisect::ApplyMode(cfg, true, BbUnifiedBisect::kFilterSkinnedGbufMdi, true);
+        assert(!cfg.dbg_draw_bisect.load() && !cfg.dbg_gbuf_mdi_bisect_enable.load() &&
+               cfg.dbg_skin_gbuf_bisect_enable.load());
+        assert(cfg.dbg_skin_gbuf_bisect_refresh.exchange(false));
+        assert(cfg.dbg_gbuf_mdi_bisect_min.load() == 0 && cfg.dbg_gbuf_mdi_bisect_max.load() == 0);
+        cfg.dbg_skin_gbuf_bisect_min.store(1);
+        cfg.dbg_skin_gbuf_bisect_max.store(4);
+
+        // Master OFF: all 3 backends false and all 3 ranges reset to 0.
+        BbUnifiedBisect::ApplyMode(cfg, false, BbUnifiedBisect::kFilterSkinnedGbufMdi, true);
+        assert(!BbUnifiedBisect::IsMasterEnabled(cfg));
+        assert(!cfg.dbg_draw_bisect.load() && !cfg.dbg_gbuf_mdi_bisect_enable.load() &&
+               !cfg.dbg_skin_gbuf_bisect_enable.load());
+        assert(cfg.dbg_skin_gbuf_bisect_min.load() == 0 && cfg.dbg_skin_gbuf_bisect_max.load() == 0);
+    }
+
+    // 2. Deterministic Skinned G-Buffer MDI bisect key sorting, deduplication & [min..max] skipping.
+    {
+        const auto k_b1 = MakeGpuSkinGbufBisectKey(0x2000ULL, 0xAAAAULL, 1u, 0u, 300u, 1u, 0u, 0x09u);
+        const auto k_a2 = MakeGpuSkinGbufBisectKey(0x1000ULL, 0xBBBBULL, 2u, 120u, 600u, 2u, 1u, 0x08u);
+        const auto k_a0 = MakeGpuSkinGbufBisectKey(0x1000ULL, 0xCCCCULL, 0u, 0u, 900u, 1u, 0u, 0x09u);
+        const auto k_off = MakeGpuSkinGbufBisectKey(0x9999ULL, 0xDDDDULL, 0u, 0u, 100u, 1u, 0u, 0x09u);
+
+        std::vector<GpuSkinGbufBisectKey> frozen = {k_b1, k_a2, k_a0, k_a2};
+        std::sort(frozen.begin(), frozen.end(), GpuSkinGbufBisectKeyLess);
+        frozen.erase(std::unique(frozen.begin(), frozen.end()), frozen.end());
+        assert(frozen.size() == 3u);
+        // Sorted by model_ins_ptr then mesh_idx: k_a0 (#1), k_a2 (#2), k_b1 (#3).
+        assert(FindGpuSkinGbufBisectOrdinal(frozen, k_a0) == 1u);
+        assert(FindGpuSkinGbufBisectOrdinal(frozen, k_a2) == 2u);
+        assert(FindGpuSkinGbufBisectOrdinal(frozen, k_b1) == 3u);
+        assert(FindGpuSkinGbufBisectOrdinal(frozen, k_off) == 0u);
+
+        const u32 total = static_cast<u32>(frozen.size());
+        // Range disabled (0..0 or max < min) -> never skips.
+        assert(!ShouldSkipGpuSkinGbufBisectOrdinal(1u, total, 0, 0));
+        assert(!ShouldSkipGpuSkinGbufBisectOrdinal(2u, total, 3, 1));
+        assert(!ShouldSkipGpuSkinGbufBisectOrdinal(0u, total, 1, 3));
+        // Slice [2..3] -> skips #2 and #3, keeps #1.
+        assert(!ShouldSkipGpuSkinGbufBisectOrdinal(1u, total, 2, 3));
+        assert(ShouldSkipGpuSkinGbufBisectOrdinal(2u, total, 2, 3));
+        assert(ShouldSkipGpuSkinGbufBisectOrdinal(3u, total, 2, 3));
+        // Single item [2..2] and out-of-bounds clamp [2..99].
+        assert(ShouldSkipGpuSkinGbufBisectOrdinal(2u, total, 2, 2));
+        assert(!ShouldSkipGpuSkinGbufBisectOrdinal(3u, total, 2, 2));
+        assert(ShouldSkipGpuSkinGbufBisectOrdinal(3u, total, 2, 99));
+    }
+
+    // 3. Bypass Character Blood (`dbg_bypass_paint_tex`) zeroes `blood_amount` and sets no-op pair.
+    {
+        GpuSkinGbufDrawDesc dd{};
+        dd.paint_tex_pair = (7u) | (8u << 16u);
+        dd.blood_amount = 0.85f;
+        ApplyGpuSkinPaintTexBypass(dd, false);
+        assert(dd.paint_tex_pair == ((7u) | (8u << 16u)));
+        assert(std::fabs(dd.blood_amount - 0.85f) < 1e-6f);
+
+        ApplyGpuSkinPaintTexBypass(dd, true);
+        assert(dd.paint_tex_pair == kGpuSkinPaintNoopPair);
+        assert(dd.paint_tex_pair == (1u << 16u));
+        assert(dd.blood_amount == 0.0f);
+    }
+
+    // 4. Thread-safe global snapshot publish/read round-trip.
+    {
+        SkinGbufBisectInfo info{};
+        info.valid = true;
+        info.in_current_frame = true;
+        info.total_visible = 12u;
+        info.selected_ordinal = 4u;
+        info.mat_id = 42u;
+        info.paint_alb_slot = 5u;
+        info.paint_spec_slot = 6u;
+        info.blood_amount = 0.75f;
+        VkGpuSkinningPass::PublishSkinGbufBisectInfoGlobal(info);
+        const auto got = VkGpuSkinningPass::SnapshotSkinGbufBisectInfoGlobal();
+        assert(got.valid && got.total_visible == 12u && got.selected_ordinal == 4u &&
+               got.mat_id == 42u && got.paint_alb_slot == 5u && got.paint_spec_slot == 6u);
+
+        SkinGbufBisectRangeSnapshot rng{};
+        rng.total_visible = 12u;
+        rng.range_min = 4u;
+        rng.range_max = 5u;
+        rng.draws.push_back(info);
+        VkGpuSkinningPass::PublishSkinGbufBisectRangeGlobal(std::move(rng));
+        const auto got_rng = VkGpuSkinningPass::SnapshotSkinGbufBisectRangeGlobal();
+        assert(got_rng.total_visible == 12u && got_rng.range_min == 4u &&
+               got_rng.range_max == 5u && got_rng.draws.size() == 1u);
+
+        VkGpuSkinningPass::PublishSkinGbufBisectInfoGlobal(SkinGbufBisectInfo{});
+        VkGpuSkinningPass::PublishSkinGbufBisectRangeGlobal(SkinGbufBisectRangeSnapshot{});
+    }
+
+    std::printf(
+        "[test_gpu_skinning] 9. Unified Draw & MDI Bisector + PaintTex Bypass PASS\n");
+}
+
 int main() {
     TestEnvVramAndAbi();
     TestSlotAllocatorAndSeqRing();
@@ -1805,6 +1970,7 @@ int main() {
     TestStep32B2ActiveSkinGbufMdi();
     TestStep32CSkinnedShadowCutout();
     TestStep32EMaterialRetirementTombstone();
+    TestUnifiedDrawAndSkinGbufBisector();
     std::printf("[test_gpu_skinning] ALL TESTS PASSED!\n");
     return 0;
 }

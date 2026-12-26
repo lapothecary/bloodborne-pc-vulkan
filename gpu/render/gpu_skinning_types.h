@@ -980,6 +980,81 @@ inline constexpr u32 kGpuSkinPaintNoopPair = (1u << 16u); ///< low16=0 (alb no-o
                                                        : kGpuSkinPaintNoopPair;
 }
 
+/// Applies the live `Bypass Character Blood (PaintTex)` debug override onto a Skinned G-Buffer
+/// draw descriptor: forces both `PaintAlbedo` and `PaintGlossSpec` to permanent no-op fallback
+/// slots (`kGpuSkinPaintNoopPair = 1u << 16u`) and zeroes `blood_amount`.
+inline void ApplyGpuSkinPaintTexBypass(GpuSkinGbufDrawDesc& dd, bool bypass_paint_tex) noexcept {
+    if (bypass_paint_tex) [[unlikely]] {
+        dd.paint_tex_pair = kGpuSkinPaintNoopPair;
+        dd.blood_amount = 0.0f;
+    }
+}
+
+/// Deterministic key identifying a visible Skinned G-Buffer MDI submesh across frames so the
+/// Unified Draw & MDI Bisector stays stable regardless of worker-thread collection order.
+struct GpuSkinGbufBisectKey {
+    u64 model_ins_ptr{0u};
+    u64 mat_key_hash{0u};
+    u32 mesh_idx{0u};
+    u32 first_index{0u};
+    u32 index_count{0u};
+    u32 stable_flags{0u}; ///< bucket | (cull_none << 8) | (stencil_ref << 16)
+
+    [[nodiscard]] constexpr bool operator==(const GpuSkinGbufBisectKey& o) const noexcept {
+        return model_ins_ptr == o.model_ins_ptr && mat_key_hash == o.mat_key_hash &&
+               mesh_idx == o.mesh_idx && first_index == o.first_index &&
+               index_count == o.index_count && stable_flags == o.stable_flags;
+    }
+};
+
+[[nodiscard]] constexpr GpuSkinGbufBisectKey MakeGpuSkinGbufBisectKey(
+    u64 model_ins_ptr, u64 mat_key_hash, u32 mesh_idx, u32 first_index, u32 index_count, u8 bucket,
+    u8 cull_none, u8 stencil_ref) noexcept {
+    GpuSkinGbufBisectKey k{};
+    k.model_ins_ptr = model_ins_ptr;
+    k.mat_key_hash = mat_key_hash;
+    k.mesh_idx = mesh_idx;
+    k.first_index = first_index;
+    k.index_count = index_count;
+    k.stable_flags = static_cast<u32>(bucket) | (static_cast<u32>(cull_none != 0u ? 1u : 0u) << 8u) |
+                     (static_cast<u32>(stencil_ref) << 16u);
+    return k;
+}
+
+[[nodiscard]] constexpr bool GpuSkinGbufBisectKeyLess(const GpuSkinGbufBisectKey& a,
+                                                      const GpuSkinGbufBisectKey& b) noexcept {
+    if (a.model_ins_ptr != b.model_ins_ptr) return a.model_ins_ptr < b.model_ins_ptr;
+    if (a.mesh_idx != b.mesh_idx) return a.mesh_idx < b.mesh_idx;
+    if (a.mat_key_hash != b.mat_key_hash) return a.mat_key_hash < b.mat_key_hash;
+    if (a.first_index != b.first_index) return a.first_index < b.first_index;
+    if (a.index_count != b.index_count) return a.index_count < b.index_count;
+    return a.stable_flags < b.stable_flags;
+}
+
+/// Returns the 1-based ordinal of `key` inside a sorted, deduplicated frozen bisect snapshot,
+/// or `0u` if absent.
+[[nodiscard]] inline u32 FindGpuSkinGbufBisectOrdinal(
+    const std::vector<GpuSkinGbufBisectKey>& sorted_frozen_keys,
+    const GpuSkinGbufBisectKey& key) noexcept {
+    const auto it = std::lower_bound(sorted_frozen_keys.begin(), sorted_frozen_keys.end(), key,
+                                     GpuSkinGbufBisectKeyLess);
+    if (it != sorted_frozen_keys.end() && *it == key) {
+        return static_cast<u32>(std::distance(sorted_frozen_keys.begin(), it)) + 1u;
+    }
+    return 0u;
+}
+
+/// Returns true iff `ordinal_1based` falls inside the clamped `[raw_min..raw_max]` skip slice.
+[[nodiscard]] constexpr bool ShouldSkipGpuSkinGbufBisectOrdinal(
+    u32 ordinal_1based, u32 total_visible, int raw_min, int raw_max) noexcept {
+    if (ordinal_1based == 0u || total_visible == 0u || raw_min < 1 || raw_max < raw_min) {
+        return false;
+    }
+    const u32 lo = std::clamp<u32>(static_cast<u32>(raw_min), 1u, total_visible);
+    const u32 hi = std::clamp<u32>(static_cast<u32>(raw_max), lo, total_visible);
+    return ordinal_1based >= lo && ordinal_1based <= hi;
+}
+
 /// Result returned by `CollectGpuSkinningGbufGlobal` to `0x224df10` for safe legacy G-Buffer skip.
 struct GpuSkinGbufCollectResult {
     bool skip_entire_gbuf_emit{false}; ///< Every visible `mat_mask & 5` submesh covered -> skip `{4,5,*}`

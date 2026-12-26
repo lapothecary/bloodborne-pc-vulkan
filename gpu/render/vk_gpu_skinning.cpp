@@ -319,6 +319,10 @@ std::atomic<u64> g_sh_rej_rigid_mdl{0u};
 std::mutex g_skin_telem_mutex;
 GpuSkinningGlobalTelemetry g_skin_telem{};
 
+std::mutex g_skin_gbuf_bisect_mutex;
+SkinGbufBisectInfo g_skin_gbuf_bisect_info{};
+SkinGbufBisectRangeSnapshot g_skin_gbuf_bisect_range{};
+
 // Strictly Audit-only (`BB_GPU_SKINNING == 2`) coverage & unseen-model diagnostics (0 ns in Off/Active).
 struct AuditCovState {
     std::mutex mutex;
@@ -3738,6 +3742,7 @@ VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& sched
     ClearReadyGbufMatsGlobal();
     ClearSkinGbufHandoffRingsGlobal();
     ClearSkinVelHandoffRingGlobal();
+    ClearSkinGbufBisectState();
     g_gpu_skin_gbuf_bindless_avail.store(bindless_ != nullptr && bindless_->IsAvailable(),
                                          std::memory_order_release);
     g_gpu_skinning_mode.store(static_cast<u8>(mode_), std::memory_order_release);
@@ -3779,6 +3784,7 @@ VkGpuSkinningPass::~VkGpuSkinningPass() {
     ClearReadyGbufMatsGlobal();
     ClearSkinGbufHandoffRingsGlobal();
     ClearSkinVelHandoffRingGlobal();
+    ClearSkinGbufBisectState();
     for (auto& s : g_armed_shadow_view_by_pass) {
         s.store(0u, std::memory_order_release);
     }
@@ -4539,6 +4545,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                     }
                     mat_id = mit->second.bindless_mat_id;
                 }
+                const GpuSkinEntityKey& ekey = snap.tasks[gd.task_idx].key;
                 ResolvedGbufDraw rd{};
                 rd.ib_handle = rib.handle;
                 rd.ib_offset = rib.offset;
@@ -4547,6 +4554,10 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                 rd.cull_none = gd.cull_none;
                 rd.stencil_ref = gd.stencil_ref;
                 rd.paint_slot_idx = gd.paint_slot_idx;
+                rd.bisect_skip = 0u;
+                rd.bisect_key = MakeGpuSkinGbufBisectKey(
+                    ekey.model_ins_ptr, gd.mat_key_hash, ekey.mesh_idx, gd.first_index,
+                    gd.index_count, gd.bucket, gd.cull_none, gd.stencil_ref);
 
                 GpuSkinGbufDrawDesc& dd = rd.gpu_desc;
                 dd.src_vb0_bda = vb0_bda;
@@ -6564,11 +6575,20 @@ void VkGpuSkinningPass::ClearActiveGbufState() noexcept {
     active_gbuf_entities_.clear();
     active_gbuf_draws_.clear();
     prev_gbuf_cam_valid_ = false;
+    if (skin_bisect_was_enabled_ &&
+        !BbSettings::Get().dbg_skin_gbuf_bisect_enable.load(std::memory_order_relaxed)) {
+        ClearSkinGbufBisectState();
+    }
 }
 
 bool VkGpuSkinningPass::ExecuteGbufMdi(u64 snap_seq, const GbufMdiRenderTargets& render_targets,
                                        bool already_cleared,
                                        VideoCore::TextureCache& texture_cache) {
+    auto& settings = BbSettings::Get();
+    const bool bisect_on = settings.dbg_skin_gbuf_bisect_enable.load(std::memory_order_relaxed);
+    if (!bisect_on && skin_bisect_was_enabled_) [[unlikely]] {
+        ClearSkinGbufBisectState();
+    }
     if (mode_ != GpuSkinningMode::Active || gbuf_mode_ != GpuSkinGbufMode::Active ||
         !render_targets.ready || !bindless_ || !bindless_->IsAvailable()) {
         return false;
@@ -6599,6 +6619,21 @@ bool VkGpuSkinningPass::ExecuteGbufMdi(u64 snap_seq, const GbufMdiRenderTargets&
     }
 
     if (active_gbuf_draws_.empty()) {
+        if (bisect_on) [[unlikely]] {
+            const bool want_refresh =
+                !skin_bisect_was_enabled_ ||
+                settings.dbg_skin_gbuf_bisect_refresh.exchange(false, std::memory_order_acq_rel);
+            skin_bisect_was_enabled_ = true;
+            if (want_refresh) {
+                skin_bisect_snapshot_keys_.clear();
+                skin_bisect_published_lo_ = 0u;
+                skin_bisect_published_hi_ = 0u;
+                skin_bisect_range_refresh_ticks_ = 0u;
+                skin_bisect_published_valid_ = false;
+                PublishSkinGbufBisectInfoGlobal(SkinGbufBisectInfo{});
+                PublishSkinGbufBisectRangeGlobal(SkinGbufBisectRangeSnapshot{});
+            }
+        }
         active_gbuf_executed_ = true;
         if (frame_found) {
             std::memcpy(prev_gbuf_vp_row0_, fsub.vp_row0, 16u);
@@ -6831,6 +6866,59 @@ bool VkGpuSkinningPass::ExecuteGbufMdi(u64 snap_seq, const GbufMdiRenderTargets&
         gslot.entities_buf->Flush(0u, ents_bytes);
     }
 
+    const bool bypass_paint = settings.dbg_bypass_paint_tex.load(std::memory_order_relaxed);
+    u32 bisect_total_vis = 0u;
+    int bisect_raw_min = 0;
+    int bisect_raw_max = 0;
+    bool bisect_range_active = false;
+    u32 bisect_lo = 0u;
+    u32 bisect_hi = 0u;
+    u32 bisect_take = 0u;
+    std::array<s32, kMaxSkinGbufBisectRangeDraws> bisect_match_di{};
+    std::array<u32, kMaxSkinGbufBisectRangeDraws> bisect_match_paint_pair{};
+    std::array<float, kMaxSkinGbufBisectRangeDraws> bisect_match_blood{};
+    if (bisect_on) [[unlikely]] {
+        const bool want_refresh =
+            !skin_bisect_was_enabled_ ||
+            settings.dbg_skin_gbuf_bisect_refresh.exchange(false, std::memory_order_acq_rel);
+        skin_bisect_was_enabled_ = true;
+        if (want_refresh) {
+            skin_bisect_snapshot_keys_.clear();
+            skin_bisect_snapshot_keys_.reserve(draw_count);
+            for (u32 di = 0u; di < draw_count; ++di) {
+                skin_bisect_snapshot_keys_.push_back(active_gbuf_draws_[di].bisect_key);
+            }
+            std::sort(skin_bisect_snapshot_keys_.begin(), skin_bisect_snapshot_keys_.end(),
+                      GpuSkinGbufBisectKeyLess);
+            skin_bisect_snapshot_keys_.erase(
+                std::unique(skin_bisect_snapshot_keys_.begin(), skin_bisect_snapshot_keys_.end()),
+                skin_bisect_snapshot_keys_.end());
+            skin_bisect_published_lo_ = 0u;
+            skin_bisect_published_hi_ = 0u;
+            skin_bisect_range_refresh_ticks_ = 0u;
+            skin_bisect_published_valid_ = false;
+            SkinGbufBisectInfo hdr{};
+            hdr.total_visible = static_cast<u32>(skin_bisect_snapshot_keys_.size());
+            PublishSkinGbufBisectInfoGlobal(hdr);
+            SkinGbufBisectRangeSnapshot empty_rng{};
+            empty_rng.total_visible = hdr.total_visible;
+            PublishSkinGbufBisectRangeGlobal(std::move(empty_rng));
+        }
+        bisect_total_vis = static_cast<u32>(skin_bisect_snapshot_keys_.size());
+        bisect_raw_min = settings.dbg_skin_gbuf_bisect_min.load(std::memory_order_relaxed);
+        bisect_raw_max = settings.dbg_skin_gbuf_bisect_max.load(std::memory_order_relaxed);
+        bisect_range_active =
+            (bisect_total_vis > 0u && bisect_raw_min >= 1 && bisect_raw_max >= bisect_raw_min);
+        if (bisect_range_active) {
+            bisect_lo = std::clamp<u32>(static_cast<u32>(bisect_raw_min), 1u, bisect_total_vis);
+            bisect_hi = std::clamp<u32>(static_cast<u32>(bisect_raw_max), bisect_lo, bisect_total_vis);
+            bisect_take = std::min<u32>((bisect_hi - bisect_lo) + 1u, kMaxSkinGbufBisectRangeDraws);
+            bisect_match_di.fill(-1);
+            bisect_match_paint_pair.fill(kGpuSkinPaintNoopPair);
+            bisect_match_blood.fill(0.0f);
+        }
+    }
+
     u64 frame_indices = 0u;
     auto* dst_descs =
         reinterpret_cast<GpuSkinGbufDrawDesc*>(gslot.draws_buf->mapped_data.data());
@@ -6843,8 +6931,101 @@ bool VkGpuSkinningPass::ExecuteGbufMdi(u64 snap_seq, const GbufMdiRenderTargets&
                                  kMaxGpuSkinPaintSlotsPerEntity],
                 active_gbuf_draws_[di].paint_slot_idx);
         }
+        const u32 resolved_paint_pair = dd.paint_tex_pair;
+        const float orig_blood_amount = dd.blood_amount;
+        ApplyGpuSkinPaintTexBypass(dd, bypass_paint);
         dst_descs[di] = dd;
-        frame_indices += dd.index_count;
+        if (bisect_on) [[unlikely]] {
+            const u32 ord = FindGpuSkinGbufBisectOrdinal(skin_bisect_snapshot_keys_,
+                                                         active_gbuf_draws_[di].bisect_key);
+            const bool skip_this = ShouldSkipGpuSkinGbufBisectOrdinal(
+                ord, bisect_total_vis, bisect_raw_min, bisect_raw_max);
+            active_gbuf_draws_[di].bisect_skip = skip_this ? 1u : 0u;
+            if (bisect_range_active && ord >= bisect_lo && ord < bisect_lo + bisect_take) {
+                const u32 off = ord - bisect_lo;
+                if (bisect_match_di[off] < 0) {
+                    bisect_match_di[off] = static_cast<s32>(di);
+                    bisect_match_paint_pair[off] = resolved_paint_pair;
+                    bisect_match_blood[off] = orig_blood_amount;
+                }
+            }
+            if (!skip_this) {
+                frame_indices += dd.index_count;
+            }
+        } else {
+            frame_indices += dd.index_count;
+        }
+    }
+    if (bisect_on) [[unlikely]] {
+        auto build_for_off = [&](u32 off) -> SkinGbufBisectInfo {
+            const u32 ord = bisect_lo + off;
+            const GpuSkinGbufBisectKey& key = skin_bisect_snapshot_keys_[ord - 1u];
+            const s32 mdi = bisect_match_di[off];
+            if (mdi >= 0) {
+                const ResolvedGbufDraw& rd = active_gbuf_draws_[static_cast<u32>(mdi)];
+                const u32 lset = (rd.gpu_desc.entity_cb_idx < ent_count)
+                                     ? gpu_ents[rd.gpu_desc.entity_cb_idx].mat_id_u8
+                                     : 0u;
+                return BuildSkinGbufBisectInfo(ord, bisect_total_vis, key, &rd, lset,
+                                               bisect_match_paint_pair[off],
+                                               bisect_match_blood[off], bypass_paint);
+            }
+            return BuildSkinGbufBisectInfo(ord, bisect_total_vis, key, nullptr, 0u,
+                                           kGpuSkinPaintNoopPair, 0.0f, bypass_paint);
+        };
+        if (bisect_range_active) {
+            if (bisect_lo == bisect_hi) {
+                const SkinGbufBisectInfo info = build_for_off(0u);
+                PublishSkinGbufBisectInfoGlobal(info);
+                SkinGbufBisectRangeSnapshot rng{};
+                rng.total_visible = bisect_total_vis;
+                rng.range_min = bisect_lo;
+                rng.range_max = bisect_hi;
+                rng.draws.push_back(info);
+                PublishSkinGbufBisectRangeGlobal(std::move(rng));
+                skin_bisect_published_lo_ = bisect_lo;
+                skin_bisect_published_hi_ = bisect_hi;
+                skin_bisect_published_valid_ = true;
+            } else {
+                if (skin_bisect_published_valid_) {
+                    SkinGbufBisectInfo hdr{};
+                    hdr.total_visible = bisect_total_vis;
+                    PublishSkinGbufBisectInfoGlobal(hdr);
+                    skin_bisect_published_valid_ = false;
+                }
+                const bool range_changed =
+                    (bisect_lo != skin_bisect_published_lo_ ||
+                     bisect_hi != skin_bisect_published_hi_);
+                if (range_changed || (++skin_bisect_range_refresh_ticks_ >= 30u)) {
+                    skin_bisect_range_refresh_ticks_ = 0u;
+                    skin_bisect_published_lo_ = bisect_lo;
+                    skin_bisect_published_hi_ = bisect_hi;
+                    const u32 span = (bisect_hi - bisect_lo) + 1u;
+                    SkinGbufBisectRangeSnapshot rng{};
+                    rng.total_visible = bisect_total_vis;
+                    rng.range_min = bisect_lo;
+                    rng.range_max = bisect_hi;
+                    rng.truncated = (span > kMaxSkinGbufBisectRangeDraws);
+                    rng.draws.reserve(bisect_take);
+                    for (u32 off = 0u; off < bisect_take; ++off) {
+                        rng.draws.push_back(build_for_off(off));
+                    }
+                    PublishSkinGbufBisectRangeGlobal(std::move(rng));
+                }
+            }
+        } else if (skin_bisect_published_valid_ || skin_bisect_published_lo_ != 0u ||
+                   skin_bisect_published_hi_ != 0u) {
+            SkinGbufBisectInfo hdr{};
+            hdr.total_visible = bisect_total_vis;
+            PublishSkinGbufBisectInfoGlobal(hdr);
+            SkinGbufBisectRangeSnapshot empty_rng{};
+            empty_rng.total_visible = bisect_total_vis;
+            PublishSkinGbufBisectRangeGlobal(std::move(empty_rng));
+            skin_bisect_published_lo_ = 0u;
+            skin_bisect_published_hi_ = 0u;
+            skin_bisect_range_refresh_ticks_ = 0u;
+            skin_bisect_published_valid_ = false;
+        }
     }
     const u64 draws_bytes = static_cast<u64>(draw_count) * sizeof(GpuSkinGbufDrawDesc);
     gslot.draws_buf->Flush(0u, draws_bytes);
@@ -7063,6 +7244,9 @@ bool VkGpuSkinningPass::ExecuteGbufMdi(u64 snap_seq, const GbufMdiRenderTargets&
 
         for (u32 di = 0u; di < static_cast<u32>(draws.size()); ++di) {
             const ResolvedGbufDraw& d = draws[di];
+            if (d.bisect_skip != 0u) [[unlikely]] {
+                continue;
+            }
             const bool is_cutout = (d.bucket == static_cast<u8>(GpuSkinGbufBucket::CutoutIbl));
             const vk::Pipeline want_pipe =
                 is_cutout ? (d.cull_none ? p_cut_none : p_cut_back)
@@ -7675,6 +7859,100 @@ bool VkGpuSkinningPass::ExecuteVelMdi(u64 snap_seq, const GpuSkinVelRenderTarget
 GpuSkinningGlobalTelemetry VkGpuSkinningPass::SnapshotTelemetryGlobal() noexcept {
     std::scoped_lock lk(g_skin_telem_mutex);
     return g_skin_telem;
+}
+
+void VkGpuSkinningPass::PublishSkinGbufBisectInfoGlobal(const SkinGbufBisectInfo& info) noexcept {
+    std::scoped_lock lk(g_skin_gbuf_bisect_mutex);
+    g_skin_gbuf_bisect_info = info;
+}
+
+SkinGbufBisectInfo VkGpuSkinningPass::SnapshotSkinGbufBisectInfoGlobal() noexcept {
+    std::scoped_lock lk(g_skin_gbuf_bisect_mutex);
+    return g_skin_gbuf_bisect_info;
+}
+
+void VkGpuSkinningPass::PublishSkinGbufBisectRangeGlobal(
+    SkinGbufBisectRangeSnapshot range) noexcept {
+    std::scoped_lock lk(g_skin_gbuf_bisect_mutex);
+    g_skin_gbuf_bisect_range = std::move(range);
+}
+
+SkinGbufBisectRangeSnapshot VkGpuSkinningPass::SnapshotSkinGbufBisectRangeGlobal() noexcept {
+    std::scoped_lock lk(g_skin_gbuf_bisect_mutex);
+    return g_skin_gbuf_bisect_range;
+}
+
+void VkGpuSkinningPass::ClearSkinGbufBisectState() noexcept {
+    skin_bisect_was_enabled_ = false;
+    skin_bisect_snapshot_keys_.clear();
+    skin_bisect_published_lo_ = 0u;
+    skin_bisect_published_hi_ = 0u;
+    skin_bisect_range_refresh_ticks_ = 0u;
+    skin_bisect_published_valid_ = false;
+    PublishSkinGbufBisectInfoGlobal(SkinGbufBisectInfo{});
+    PublishSkinGbufBisectRangeGlobal(SkinGbufBisectRangeSnapshot{});
+}
+
+SkinGbufBisectInfo VkGpuSkinningPass::BuildSkinGbufBisectInfo(
+    u32 selected_ordinal, u32 total_visible, const GpuSkinGbufBisectKey& key,
+    const ResolvedGbufDraw* live_draw, u32 lset, u32 resolved_paint_pair,
+    float orig_blood_amount, bool paint_bypassed) const noexcept {
+    SkinGbufBisectInfo info{};
+    info.valid = true;
+    info.in_current_frame = (live_draw != nullptr);
+    info.total_visible = total_visible;
+    info.selected_ordinal = selected_ordinal;
+    info.model_ins_ptr = key.model_ins_ptr;
+    info.mat_key_hash = key.mat_key_hash;
+    info.mesh_idx = key.mesh_idx;
+    info.index_count = key.index_count;
+    info.first_index = key.first_index;
+    const u8 bucket = static_cast<u8>(key.stable_flags & 0xFFu);
+    info.is_cutout = (bucket == static_cast<u8>(GpuSkinGbufBucket::CutoutIbl)) ? 1u : 0u;
+    info.cull_none = ((key.stable_flags >> 8u) & 1u) != 0u ? 1u : 0u;
+    info.stencil_ref = static_cast<u8>((key.stable_flags >> 16u) & 0xFFu);
+    info.paint_bypassed = paint_bypassed ? 1u : 0u;
+
+    if (live_draw) {
+        info.mat_id = live_draw->gpu_desc.bindless_mat_id;
+        info.lset = lset;
+        info.paint_slot_idx = live_draw->paint_slot_idx;
+        info.paint_alb_slot = static_cast<u16>(resolved_paint_pair & 0xFFFFu);
+        info.paint_spec_slot = static_cast<u16>((resolved_paint_pair >> 16u) & 0xFFFFu);
+        info.blood_amount = orig_blood_amount;
+    } else {
+        info.mat_id = kBindlessDefaultMaterialSlot;
+        if (auto mit = gbuf_mat_cache_.find(key.mat_key_hash); mit != gbuf_mat_cache_.end()) {
+            info.mat_id = mit->second.bindless_mat_id;
+        }
+        info.paint_alb_slot = 0u;
+        info.paint_spec_slot = 1u;
+    }
+
+    if (bindless_) {
+        const auto minsp = bindless_->InspectMaterialSlots(info.mat_id);
+        if (minsp.valid) {
+            info.alpha_cutoff = minsp.entry.alpha_cutoff;
+            info.dither_scale = minsp.entry.extra_params[3];
+            static constexpr std::array<u32, 4> kSkinTexMap = {
+                kMatTexDiffuse0, kMatTexNormal0, kMatTexSpec0, kMatTexShininess0,
+            };
+            for (u32 i = 0u; i < 4u; ++i) {
+                const u32 ti = kSkinTexMap[i];
+                const BindlessTexSlotMeta& m = minsp.slot_meta[ti];
+                SkinGbufBisectTexInfo& t = info.mat_tex[i];
+                t.slot = minsp.entry.tex_slots[ti];
+                t.guest_va = (m.guest_addr != 0u) ? m.guest_addr : minsp.key.tex_guest_addrs[ti];
+                t.width = m.width;
+                t.height = m.height;
+                t.vk_format = m.vk_format;
+                t.is_srgb = m.is_srgb;
+                t.is_gpu_rt = m.is_gpu_rt;
+                t.live = m.live;
+            }
+        }
+    }
+    return info;
 }
 
 void VkGpuSkinningPass::ObserveLiveGbufTargets(const GpuSkinGbufTargetAudit& audit) noexcept {

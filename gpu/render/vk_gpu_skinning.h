@@ -373,6 +373,53 @@ struct GpuSkinningGlobalTelemetry {
     u32 active_slots{0u};
 };
 
+struct SkinGbufBisectTexInfo {
+    u16 slot{0xFFFFu};
+    u64 guest_va{0u};
+    u32 width{0u};
+    u32 height{0u};
+    u32 vk_format{0u};
+    u8 is_srgb{0u};
+    u8 is_gpu_rt{0u};
+    u8 live{0u};
+};
+
+struct SkinGbufBisectInfo {
+    bool valid{false};
+    bool in_current_frame{false};
+    u32 total_visible{0u};
+    u32 selected_ordinal{0u}; ///< 1-based ordinal in the frozen snapshot
+    u64 model_ins_ptr{0u};
+    u64 mat_key_hash{0u};
+    u32 mesh_idx{0u};
+    u32 index_count{0u};
+    u32 first_index{0u};
+    u32 mat_id{0u};
+    u32 lset{0u};
+    u16 paint_alb_slot{0u};
+    u16 paint_spec_slot{1u};
+    float blood_amount{0.0f};
+    float alpha_cutoff{0.0f};
+    float dither_scale{0.0f};
+    u8 is_cutout{0u};
+    u8 cull_none{0u};
+    u8 stencil_ref{0x09u};
+    u8 paint_slot_idx{0u};
+    u8 paint_bypassed{0u};
+    /// [0]=Diff0, [1]=Norm0, [2]=Spec0, [3]=Shin0
+    std::array<SkinGbufBisectTexInfo, 4> mat_tex{};
+};
+
+inline constexpr u32 kMaxSkinGbufBisectRangeDraws = 32u;
+
+struct SkinGbufBisectRangeSnapshot {
+    u32 total_visible{0u};
+    u32 range_min{0u}; ///< 1-based inclusive
+    u32 range_max{0u}; ///< 1-based inclusive
+    bool truncated{false};
+    std::vector<SkinGbufBisectInfo> draws;
+};
+
 /// CPU-3 Vulkan executor for Stage 3 GPU Compute Skinning (Phase A compute + Phase B Skinned Shadow MDI).
 class VkGpuSkinningPass {
 public:
@@ -418,6 +465,12 @@ public:
 
     /// Clears queued Skinned G-Buffer draws cleanly on live Force-Legacy toggle (no false drops).
     void ClearActiveGbufState() noexcept;
+
+    /// Thread-safe global snapshot exchange for the Unified Draw & MDI Bisector (Skinned G-Buffer).
+    static void PublishSkinGbufBisectInfoGlobal(const SkinGbufBisectInfo& info) noexcept;
+    [[nodiscard]] static SkinGbufBisectInfo SnapshotSkinGbufBisectInfoGlobal() noexcept;
+    static void PublishSkinGbufBisectRangeGlobal(SkinGbufBisectRangeSnapshot range) noexcept;
+    [[nodiscard]] static SkinGbufBisectRangeSnapshot SnapshotSkinGbufBisectRangeGlobal() noexcept;
 
     /// Step 3.2D: Draws all covered 720p Skinned Motion Blur / Object-Velocity submeshes (`Pass 0x2e`
     /// / `subPass=0x2f`) immediately inside `Rasterizer::DirectSkinVelMdiDraw` directly from
@@ -578,6 +631,8 @@ private:
         u8 cull_none{0u};
         u8 stencil_ref{0x09u};
         u8 paint_slot_idx{0u};
+        u8 bisect_skip{0u};
+        GpuSkinGbufBisectKey bisect_key{};
         GpuSkinGbufDrawDesc gpu_desc{};
     };
 
@@ -722,6 +777,11 @@ private:
     void MaybeLogPeriodicStats(u64 now_ns);
     void LogGbufAuditStats(const char* tag) const;
     void RetireStaleGbufMaterials(bool release_all) noexcept;
+    void ClearSkinGbufBisectState() noexcept;
+    [[nodiscard]] SkinGbufBisectInfo BuildSkinGbufBisectInfo(
+        u32 selected_ordinal, u32 total_visible, const GpuSkinGbufBisectKey& key,
+        const ResolvedGbufDraw* live_draw, u32 lset, u32 resolved_paint_pair,
+        float orig_blood_amount, bool paint_bypassed) const noexcept;
     void PublishTelemetry() const noexcept;
 
     const Instance& instance;
@@ -835,6 +895,14 @@ private:
     float prev_gbuf_eye_[3]{};
     u64 prev_gbuf_skin_frame_idx_{0u};
     bool prev_gbuf_cam_valid_{false};
+
+    // Unified Draw & MDI Bisector state for Skinned G-Buffer MDI (zero overhead when OFF).
+    bool skin_bisect_was_enabled_{false};
+    std::vector<GpuSkinGbufBisectKey> skin_bisect_snapshot_keys_;
+    u32 skin_bisect_published_lo_{0u};
+    u32 skin_bisect_published_hi_{0u};
+    u32 skin_bisect_range_refresh_ticks_{0u};
+    bool skin_bisect_published_valid_{false};
 
     // Step 3.2D: 720p Skinned Velocity MDI layout (Set 0 ONLY: curr_vb, prev_vb, draws, ubo).
     vk::UniqueDescriptorSetLayout vel_set0_dsl_;

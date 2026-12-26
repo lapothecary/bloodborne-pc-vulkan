@@ -7969,6 +7969,11 @@ bool Rasterizer::CheckDebugDrawBisect(const GraphicsPipeline* pipeline, const Re
     }
 
     const int filt = s.dbg_draw_filter.load(std::memory_order_relaxed);
+    if (filt >= 5) {
+        // Modes 5 (Static G-Buffer MDI) and 6 (Skinned G-Buffer MDI) are handled by their own
+        // MDI passes and must never touch legacy Rasterizer draws.
+        return false;
+    }
     bool match = true;
     if (filt == 1) {
         // G-Buffer scene meshes (opaque/alpha world, characters, weapons).
@@ -7980,6 +7985,9 @@ bool Rasterizer::CheckDebugDrawBisect(const GraphicsPipeline* pipeline, const Re
     } else if (filt == 3) {
         // Shadow passes only (CSM + Local cubemaps).
         match = (is_csm || is_local);
+    } else if (filt == 4) {
+        // Projected Decals (Floor / Wall Blood, 5 MRT).
+        match = (mrt == 5u && w >= 640u && has_depth);
     }
     if (!match) {
         return false;
