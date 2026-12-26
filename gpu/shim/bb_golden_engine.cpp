@@ -730,6 +730,14 @@ int GX_SYSV_ABI bb_direct_vk_static_mesh_enqueue_cull_view(std::uint32_t frame_i
     return ok ? 1 : 0;
 }
 
+void GX_SYSV_ABI bb_direct_vk_static_mesh_seal_cull_batch(std::uint32_t batch_id) noexcept {
+    Vulkan::StaticMeshRegistry::SealCullBatchGlobal(batch_id);
+}
+
+void GX_SYSV_ABI bb_direct_vk_static_mesh_seal_cull_batch_kind(std::uint32_t pass_kind) noexcept {
+    Vulkan::StaticMeshRegistry::SealActiveCullBatchByKindGlobal(pass_kind);
+}
+
 void GX_SYSV_ABI bb_direct_vk_log_local_shadow_static_stats(const std::uint64_t* stats19) noexcept {
     if (!stats19 || stats19[0] == 0) {
         return;

@@ -903,6 +903,11 @@ __attribute__((noinline)) void sub_229e990(void* pSelf, void* pRenderDev, void* 
     if (touchesSharedLightShadowQueue) {
         g_sub22a0a30_shared_lock.clear(std::memory_order_release);
     }
+    if (passId == 0x3eu && !isChildView) {
+        // Deterministically seal the frame's Local Shadow cull batch on CPU 1 right after all
+        // local lights finished enqueueing inside `sub_22a0a30` (before Main Scene / CPU 2 replay).
+        gx_direct_vk::StaticMeshSealActiveCullBatchByKind(0u);
+    }
 
     if (passId == 0x3e) {
         uint8_t* pGlobalPostCfg = reinterpret_cast<uint8_t*>(GX_VMA(0x55406e0ULL));
@@ -2031,14 +2036,6 @@ __attribute__((visibility("hidden"))) void gx_csm_dyn_redirect_cb(
     bb_gx_emit_csm_dyn_redirect(pRenderCtx, enableU64 != 0ULL);
 }
 
-// Render-Thread callback executed at (0, 4) strictly after sub_eacb30 op=0/op=1 and before
-// fallback static / dynamic draws on CSM cascades (Q0..Q3): enqueues cascade into frame batch
-// and emits Op::ShadowMdiDraw.
-__attribute__((visibility("hidden"))) void gx_csm_shadow_mdi_draw_cb(
-    void* pRenderCtx, uint64_t packedCsmCascade, uint64_t visMask64) noexcept {
-    bb_gx_emit_csm_shadow_mdi_draw(pRenderCtx, packedCsmCascade, visMask64);
-}
-
 __attribute__((visibility("hidden"))) void gx_csm_shadow_mdi_skip_end_cb(
     void* pRenderCtx, uint64_t unused0, uint64_t unused1) noexcept {
     bb_gx_end_shadow_mdi_skip(pRenderCtx, unused0, unused1);
@@ -2149,15 +2146,17 @@ static inline void emitCsmDynRedirectPacket(uint8_t* passCtx,
     *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0;
 }
 
-static inline void emitCsmShadowMdiDrawPacket(uint8_t* passCtx,
-                                              uint32_t subPass,
-                                              uint32_t phase,
-                                              void* pCsmMgr,
-                                              uint32_t cascadeIdx,
-                                              uint64_t visMask64) noexcept {
+static inline void emitCsmShadowMdiDirectDrawPacket(uint8_t* passCtx,
+                                                    uint32_t subPass,
+                                                    uint32_t phase,
+                                                    uint32_t batchId,
+                                                    uint32_t viewIdx,
+                                                    uint32_t dim,
+                                                    uint32_t flags) noexcept {
     // Serial main-loop packet (bFlag1 = 0, bFlag0 = 0): executes strictly at (subPass=0, phase=4)
     // right after sub_eacb30 op=0 (0, 1) and op=1 (0, 3) and strictly before sub_2294570 (0, 5)
-    // and all fallback static / dynamic draws.
+    // and all fallback static / dynamic draws. Uses pre-enqueued CPU 1 `(batchId, viewIdx)` so
+    // ALL active cascades (Q0..Q3) are already sealed into 1 batch before CPU 2 replays passId=1!
     passCtx[0x400] = 1;
     passCtx[0x401] = 1;
     passCtx[0x402] = 0;
@@ -2180,12 +2179,14 @@ static inline void emitCsmShadowMdiDrawPacket(uint8_t* passCtx,
             sub_2289ca0(*reinterpret_cast<void**>(passCtx + 0x450), &hdr);
             passCtx[0x401] = 0;
         }
-        const uint64_t packedCsmCascade =
-            (reinterpret_cast<uintptr_t>(pCsmMgr) & ~0xFULL) | static_cast<uint64_t>(cascadeIdx & 3u);
+        const uint64_t packedBatchView =
+            static_cast<uint64_t>(batchId) | (static_cast<uint64_t>(viewIdx) << 32);
+        const uint64_t packedDimFlags =
+            static_cast<uint64_t>(dim) | (static_cast<uint64_t>(flags) << 32);
         uint8_t* pSlot = pPkt + pPkt[1] + 4;
-        *reinterpret_cast<uint64_t*>(pSlot)        = reinterpret_cast<uintptr_t>(&gx_csm_shadow_mdi_draw_cb);
-        *reinterpret_cast<uint64_t*>(pSlot + 0x08) = packedCsmCascade;
-        *reinterpret_cast<uint64_t*>(pSlot + 0x10) = visMask64;
+        *reinterpret_cast<uint64_t*>(pSlot)        = reinterpret_cast<uintptr_t>(&bb_gx_emit_shadow_mdi_draw);
+        *reinterpret_cast<uint64_t*>(pSlot + 0x08) = packedBatchView;
+        *reinterpret_cast<uint64_t*>(pSlot + 0x10) = packedDimFlags;
         passCtx[0x400] = 0;
         passCtx[0x403] = 0;
         passCtx[0x402] = 0;
@@ -2421,6 +2422,21 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
 
         std::memset(passCtx, 0, sizeof(passCtx));
 
+        // Deterministic CPU 1 CSM batch coalescing (Step 4.3 P1-E): all active CSM MDI cascades
+        // (Q0..Q3) of this frame enqueue on CPU 1 with a single `csmMdiFrameId` (`pass_kind=1`)
+        // and are sealed immediately on exit via RAII guard BEFORE CPU 2 begins replaying passId=1.
+        static uint32_t s_csm_mdi_frame_seq = 0u;
+        uint32_t csmMdiFrameId = 0u;
+        bool anyCsmMdiEnqueued = false;
+        struct CsmCullBatchSealGuard {
+            bool& active;
+            ~CsmCullBatchSealGuard() noexcept {
+                if (active) {
+                    gx_direct_vk::StaticMeshSealActiveCullBatchByKind(1u);
+                }
+            }
+        } csmCullBatchSealGuard{anyCsmMdiEnqueued};
+
         auto runCsmPass = [&](uint32_t passId,
                               uint32_t cascadeIdx,
                               const void* pPassCam,
@@ -2432,16 +2448,25 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
                         pRenderDevHolder, viewIdx, passId, const_cast<void*>(pPassCam),
                         nullptr, 0, 0, 0, 0);
             emitCsmSetupPacket(passCtx, pArmDepthTarget, packedClearDynMasks);
+            const uint32_t mdiMode = (viewIdx == 0u) ? gx_direct_vk::GpuShadowMdiMode() : 0u;
+            const bool csmMdiPass = (mdiMode != 0u) && !redirectToDynAtlas &&
+                                    (filterMode == gx_csm::kCsmFilterFull ||
+                                     filterMode == gx_csm::kCsmFilterStaticOnly);
+            alignas(16) float csmLightView[4][4]{};
+            alignas(16) float csmLightProj[4][4]{};
+            bool csmMatricesValid = false;
+            if (mdiMode == 1u && csmMdiPass) {
+                // Compute bit-identical lightView/lightProj strictly before `sub_eac680` while
+                // `passCtx + 0x120` matches `pRenderCtx + 0x120` at `sub_eacb30 op=0`.
+                csmMatricesValid = bb_gx_compute_csm_cascade_matrices(
+                    pCsmMgr, passCtx, lightDirArr, cascadeIdx, csmLightView, csmLightProj);
+            }
             sub_eac680(pCsmMgr, passCtx, &lightDir, cascadeIdx);
             if (redirectToDynAtlas) {
                 // Phase 4 strictly follows sub_eacb30 op=1 (0, 3) which binds the CSM DSV/viewport
                 // on [pRenderCtx + 0x730], and strictly precedes sub_2294570 (0, 5) and all draws.
                 emitCsmDynRedirectPacket(passCtx, 0u, 4u, true);
             }
-            const uint32_t mdiMode = (viewIdx == 0u) ? gx_direct_vk::GpuShadowMdiMode() : 0u;
-            const bool csmMdiPass = (mdiMode != 0u) && !redirectToDynAtlas &&
-                                    (filterMode == gx_csm::kCsmFilterFull ||
-                                     filterMode == gx_csm::kCsmFilterStaticOnly);
             const uint32_t effFilterMode =
                 (csmMdiPass && filterMode == gx_csm::kCsmFilterFull) ? gx_csm::kCsmFilterFullMdi
                                                                      : filterMode;
@@ -2455,11 +2480,29 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
             }
             if (mdiMode == 1u) {
                 const uint64_t visMask = csmMdiPass ? bb_gx_get_csm_last_vis_mask(cascadeIdx) : 0ULL;
-                if (csmMdiPass && visMask != 0ULL) {
-                    emitCsmShadowMdiDrawPacket(passCtx, 0u, 4u, pCsmMgr, cascadeIdx, visMask);
+                uint32_t batchId = 0u;
+                uint32_t csmViewIdx = 0u;
+                bool csmEnqueued = false;
+                if (csmMdiPass && csmMatricesValid && visMask != 0ULL) {
+                    if (csmMdiFrameId == 0u) {
+                        csmMdiFrameId = ++s_csm_mdi_frame_seq;
+                        if (csmMdiFrameId == 0u) {
+                            csmMdiFrameId = ++s_csm_mdi_frame_seq;
+                        }
+                    }
+                    csmEnqueued = bb_gx_enqueue_csm_shadow_mdi_view(
+                        csmMdiFrameId, pCsmMgr, csmLightView, csmLightProj, cascadeIdx, visMask,
+                        &batchId, &csmViewIdx);
+                }
+                if (csmEnqueued && batchId != 0u) {
+                    anyCsmMdiEnqueued = true;
+                    emitCsmShadowMdiDirectDrawPacket(
+                        passCtx, 0u, 4u, batchId, csmViewIdx, csm->atlasWidth,
+                        0x8000u | (cascadeIdx & 3u));
                     emitCsmShadowMdiSkipEndPacket(passCtx, 0x3fu, 0u, /*clearPass=*/false);
                 } else {
-                    // Non-MDI CSM pass (DynamicOnly / DynamicOverlay / empty): clear per-passId skip before draws.
+                    // Non-MDI CSM pass (DynamicOnly / DynamicOverlay / empty / Force-Legacy):
+                    // clear per-passId skip before draws.
                     emitCsmShadowMdiSkipEndPacket(passCtx, 0u, 4u, /*clearPass=*/true);
                 }
             }

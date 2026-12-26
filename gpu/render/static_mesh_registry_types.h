@@ -738,6 +738,125 @@ static_assert(offsetof(ShadowMdiViewSubmit, vp_row0) == 0xD0u);
 static_assert(offsetof(ShadowMdiViewSubmit, eye_inv_far) == 0x110u);
 static_assert(offsetof(ShadowMdiViewSubmit, viewport_dim) == 0x120u);
 
+/// Deterministic per-`pass_kind` circular ring of batched shadow culling views (`CullView[N]`).
+/// Separates `active_batch_id[0]` (LocalShadow) from `active_batch_id[1]` (CsmDepth) so interleaved
+/// CPU 1 Local Shadow and CSM submissions never split each other's batches, supports explicit CPU 1
+/// `Seal()` / `SealActiveByKind()` once all faces/cascades of a pass are enqueued, and keeps a
+/// non-blocking `TryFetch()` fallback seal so partial frames / mid-frame flushes never stall.
+template <uint32_t kSlots = 128u>
+struct ShadowCullBatchRing {
+    static_assert((kSlots & (kSlots - 1u)) == 0u && kSlots >= 4u,
+                  "ShadowCullBatchRing kSlots must be a power of two >= 4");
+    static constexpr uint32_t kSlotCount = kSlots;
+
+    struct Slot {
+        uint32_t batch_id{0u};
+        uint32_t frame_id{0u};
+        uint32_t pass_kind{0u};
+        uint32_t view_count{0u};
+        bool sealed{false};
+        std::array<ShadowMdiViewSubmit, kMaxCullViewsPerBatch> views{};
+    };
+
+    std::array<Slot, kSlots> slots{};
+    std::array<uint32_t, 2> active_batch_id{0u, 0u};
+    uint32_t next_batch_id{1u};
+
+    static constexpr uint32_t NormalizeKind(uint32_t pass_kind) noexcept {
+        return (pass_kind == 1u) ? 1u : 0u;
+    }
+
+    bool Enqueue(uint32_t frame_id, const ShadowMdiViewSubmit& view, uint32_t& out_batch_id,
+                 uint32_t& out_view_idx) noexcept {
+        out_batch_id = 0u;
+        out_view_idx = 0u;
+        const uint32_t kind = NormalizeKind(view.pass_kind);
+        Slot* slot = nullptr;
+        const uint32_t cur_active = active_batch_id[kind];
+        if (cur_active != 0u) {
+            auto& cand = slots[cur_active & (kSlots - 1u)];
+            if (!cand.sealed && cand.batch_id == cur_active && cand.frame_id == frame_id &&
+                cand.pass_kind == kind && cand.view_count < kMaxCullViewsPerBatch) {
+                slot = &cand;
+            }
+        }
+        if (slot == nullptr) {
+            uint32_t bid = next_batch_id++;
+            if (bid == 0u) {
+                bid = next_batch_id++;
+            }
+            active_batch_id[kind] = bid;
+            slot = &slots[bid & (kSlots - 1u)];
+            slot->batch_id = bid;
+            slot->frame_id = frame_id;
+            slot->pass_kind = kind;
+            slot->view_count = 0u;
+            slot->sealed = false;
+        }
+        const uint32_t vidx = slot->view_count++;
+        slot->views[vidx] = view;
+        slot->views[vidx].pass_kind = kind;
+        slot->views[vidx].cull.output_view_idx = vidx;
+        out_batch_id = slot->batch_id;
+        out_view_idx = vidx;
+        return true;
+    }
+
+    bool Seal(uint32_t batch_id) noexcept {
+        if (batch_id == 0u) {
+            return false;
+        }
+        auto& slot = slots[batch_id & (kSlots - 1u)];
+        if (slot.batch_id != batch_id) {
+            return false;
+        }
+        slot.sealed = true;
+        const uint32_t kind = NormalizeKind(slot.pass_kind);
+        if (active_batch_id[kind] == batch_id) {
+            active_batch_id[kind] = 0u;
+        }
+        return true;
+    }
+
+    bool SealActiveByKind(uint32_t pass_kind) noexcept {
+        const uint32_t kind = NormalizeKind(pass_kind);
+        const uint32_t bid = active_batch_id[kind];
+        if (bid == 0u) {
+            return false;
+        }
+        active_batch_id[kind] = 0u;
+        auto& slot = slots[bid & (kSlots - 1u)];
+        if (slot.batch_id == bid) {
+            slot.sealed = true;
+            return true;
+        }
+        return false;
+    }
+
+    bool TryFetch(uint32_t batch_id, std::vector<ShadowMdiViewSubmit>& out_views) {
+        out_views.clear();
+        if (batch_id == 0u) {
+            return false;
+        }
+        auto& slot = slots[batch_id & (kSlots - 1u)];
+        if (slot.batch_id != batch_id || slot.view_count == 0u) {
+            return false;
+        }
+        // Non-blocking partial-frame / mid-frame flush guard: if CPU 3 fetches an unsealed batch,
+        // seal it immediately so any late enqueues cleanly open a fresh batch without stalling or
+        // mutating already-fetched views.
+        if (!slot.sealed) {
+            slot.sealed = true;
+            const uint32_t kind = NormalizeKind(slot.pass_kind);
+            if (active_batch_id[kind] == batch_id) {
+                active_batch_id[kind] = 0u;
+            }
+        }
+        out_views.assign(slot.views.begin(), slot.views.begin() + slot.view_count);
+        return true;
+    }
+};
+
 /// Exact layout match for `VkDrawIndexedIndirectCommand` (20 B).
 struct GpuIndirectDrawCmd {
     uint32_t index_count{0};

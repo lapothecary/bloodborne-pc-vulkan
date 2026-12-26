@@ -1616,9 +1616,18 @@ __attribute__((visibility("hidden"))) void bb_gx_emit_shadow_mdi_draw(void* pRen
 // Phase 2B (CSM GPU-Driven MDI):
 // Returns the exact 64-bit visitor drawMask captured synchronously in sub_2295500 for cascade `c`.
 __attribute__((visibility("hidden"))) uint64_t bb_gx_get_csm_last_vis_mask(uint32_t cascadeIdx) noexcept;
-// Render-thread (CPU 1) callback at (subPass=0, phase=4): reads fresh lightView/lightProj & bias
-// from GXCsmManagerLayout, enqueues cascade into the frame's CSM cull batch, and emits ShadowMdiDraw.
-__attribute__((visibility("hidden"))) void bb_gx_emit_csm_shadow_mdi_draw(void* pRenderCtx, uint64_t packedCsmCascade, uint64_t visMask64) noexcept;
+// CPU 1 read-only cascade matrix solver (`sub_eb0f00` twin of `sub_eb0d90`): computes bit-identical
+// `lightView` & `lightProj` from CPU-1-owned `cascadeConfigs[c]` + immutable projector dims without
+// racing against CPU 2 `sub_eacb30 op=0`.
+__attribute__((visibility("hidden"))) bool bb_gx_compute_csm_cascade_matrices(
+    const void* pCsmMgr, const uint8_t* passCtx, const float lightDirArr[4], uint32_t cascadeIdx,
+    float outView[4][4], float outProj[4][4]) noexcept;
+// CPU 1 batched CSM shadow view enqueue (pass_kind=1): coalesces all active cascades (Q0..Q3) of
+// a frame into 1 deterministic `shadow_cull.comp` dispatch before CPU 2 begins replaying passId=1.
+__attribute__((visibility("hidden"))) bool bb_gx_enqueue_csm_shadow_mdi_view(
+    uint32_t csmFrameId, const void* pCsmMgr, const float lightView[4][4],
+    const float lightProj[4][4], uint32_t cascadeIdx, uint64_t visMask64,
+    uint32_t* outBatchId, uint32_t* outViewIdx) noexcept;
 // Render-thread (CPU 1) serial barrier at end of static shadow subPass (0x1f,0 / 0x3f,0): disables
 // Render-Thread MixedMdi opaque-submesh skipping and flushes skipped submesh telemetry to GPU registry.
 __attribute__((visibility("hidden"))) void bb_gx_end_shadow_mdi_skip(void* pRenderCtx, uint64_t unused0, uint64_t unused1) noexcept;

@@ -1828,6 +1828,8 @@ void VkGbufMdiPass::LogCbAuditLine(const char* tag, const GbufMdiFrameSubmit& fr
         "entity_cold(valid=%u dol1=%u/%u dol2=%u/%u pending_dol=%u tint=%u nonid_lmuv=%u "
         "mat_id_nz=%u) sample{lmuv=(%.3f,%.3f,%.3f,%.3f) tint=(%.2f,%.2f,%.2f) amb_w=%.2f "
         "alpha=%.2f mat_id=%u dol=(%u,%u)} | "
+        "lod_reg(valid=%u param=%u finite_b01=%u multi_mask=%u inst_l0=%u inst_l1=%u inst_l2=%u "
+        "cam_scale=%.3f bias=%d) | "
         "materials(tot=%u [1L=%u 2LAlb=%u 2LFull=%u Cut=%u] dol1=%u dol2=%u cb_nz=%u msk_nz=%u "
         "zero_diff=%u same_dn=%u) "
         "sample_1L(ok=%u){tex=(%u,%u,%u,%u) va=(0x%llx,0x%llx,0x%llx,0x%llx) srgb=0x%x "
@@ -1864,6 +1866,9 @@ void VkGbufMdiPass::LogCbAuditLine(const char* tag, const GbufMdiFrameSubmit& fr
         sc.lm_uv_scale_off[2], sc.lm_uv_scale_off[3], sc.lm_tint_amb[0], sc.lm_tint_amb[1],
         sc.lm_tint_amb[2], sc.lm_tint_amb[3], sc.inst_alpha, sc.mat_id_u8,
         static_cast<unsigned>(sc.dol1_slot), static_cast<unsigned>(sc.dol2_slot),
+        ec.lod_valid_entities, ec.lod_param_entities, ec.lod_finite_b01_entities,
+        ec.lod_multi_mask_entities, ec.inst_l0, ec.inst_l1, ec.inst_l2, frame.cull.cam_dist_scale,
+        frame.cull.global_lod_bias,
         mc.total_materials, mc.mats_1l, mc.mats_2l_alb, mc.mats_2l_full, mc.mats_cutout,
         mc.mats_with_dol1, mc.mats_with_dol2, mc.mats_with_nontrivial_cb, mc.mats_with_mask_scale_nz,
         mc.zero_diff_mats, mc.mats_same_diff_norm,

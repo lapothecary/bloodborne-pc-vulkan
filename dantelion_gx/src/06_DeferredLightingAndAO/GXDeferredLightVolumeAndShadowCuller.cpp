@@ -8437,41 +8437,73 @@ __attribute__((visibility("hidden"))) uint64_t bb_gx_get_csm_last_vis_mask(uint3
     return __atomic_load_n(&g_csm_last_vis_mask[cascadeIdx], __ATOMIC_ACQUIRE);
 }
 
-__attribute__((visibility("hidden"))) void bb_gx_emit_csm_shadow_mdi_draw(
-    void* pRenderCtx, uint64_t packedCsmCascade, uint64_t visMask64) noexcept {
-    if (!pRenderCtx || visMask64 == 0ULL || gx_direct_vk::GpuShadowMdiMode() != 1u) {
-        return;
+__attribute__((visibility("hidden"))) bool bb_gx_compute_csm_cascade_matrices(
+    const void* pCsmMgr, const uint8_t* passCtx, const float lightDirArr[4], uint32_t cascadeIdx,
+    float outView[4][4], float outProj[4][4]) noexcept {
+    if (cascadeIdx >= 4u || !isSaneGuestPtr(pCsmMgr) || !passCtx || !lightDirArr ||
+        !outView || !outProj) {
+        return false;
+    }
+    const auto* csm = reinterpret_cast<const gx_csm::GXCsmManagerLayout*>(pCsmMgr);
+    const gx_csm::GXCsmCascadeProjector* proj = csm->projectors[cascadeIdx];
+    if (!isSaneGuestPtr(proj) || proj->atlasWidth == 0u) {
+        return false;
+    }
+    // Build a stack-local projector reading ONLY CPU-1-owned `cascadeConfigs[c]` (written by
+    // `sub_eac210` earlier on this thread) + immutable projector dimensions (`atlasWidth`,
+    // `resolutionShift`). Zero overlap with fields written by CPU 2 `sub_eacb30 op=0` -> 0 race!
+    gx_csm::GXCsmCascadeProjector tmpProj{};
+    std::memcpy(reinterpret_cast<uint8_t*>(&tmpProj) + 0x08u,
+                &csm->cascadeConfigs[cascadeIdx], 0x13u * 4u);
+    tmpProj.shadowColorRgba8 = csm->cascadeConfigs[cascadeIdx].shadowColorRgba8;
+    tmpProj.atlasWidth = proj->atlasWidth;
+    tmpProj.resolutionShift = proj->resolutionShift;
+
+    alignas(16) float alignedLightDir[4] = {
+        lightDirArr[0], lightDirArr[1], lightDirArr[2], lightDirArr[3],
+    };
+    alignas(16) float tmpView[4][4]{};
+    alignas(16) float tmpProjMat[4][4]{};
+    using FnCalcProj = void (GX_SYSV_ABI*)(const void*, void*, void*, const void*, const void*);
+    reinterpret_cast<FnCalcProj>(GX_VMA(0xeb0f00ULL))(
+        &tmpProj, tmpView, tmpProjMat, passCtx + 0x120u, alignedLightDir);
+    std::memcpy(outView, tmpView, sizeof(tmpView));
+    std::memcpy(outProj, tmpProjMat, sizeof(tmpProjMat));
+    return true;
+}
+
+__attribute__((visibility("hidden"))) bool bb_gx_enqueue_csm_shadow_mdi_view(
+    uint32_t csmFrameId, const void* pCsmMgr, const float lightView[4][4],
+    const float lightProj[4][4], uint32_t cascadeIdx, uint64_t visMask64,
+    uint32_t* outBatchId, uint32_t* outViewIdx) noexcept {
+    if (outBatchId) *outBatchId = 0u;
+    if (outViewIdx) *outViewIdx = 0u;
+    if (csmFrameId == 0u || cascadeIdx >= 4u || visMask64 == 0ULL ||
+        !isSaneGuestPtr(pCsmMgr) || !lightView || !lightProj ||
+        gx_direct_vk::GpuShadowMdiMode() != 1u) {
+        return false;
     }
     gx_direct_vk::LocalShadowTimeSliceInfo tsInfo{};
     gx_direct_vk::GetLocalShadowTimeSliceInfo(tsInfo);
     const bool bisectForceLegacy = (tsInfo.flags & 8u) != 0u;
     __atomic_store_n(&g_shadow_bisect_force_legacy, bisectForceLegacy ? 1u : 0u, __ATOMIC_RELAXED);
     if (bisectForceLegacy || !gx_direct_vk::IsShadowMdiSkipAllowed()) {
-        bb_gx_end_shadow_mdi_skip(pRenderCtx, 1ULL, 0ULL);
-        return;
+        return false;
     }
-    const uint32_t cascadeIdx = static_cast<uint32_t>(packedCsmCascade & 3ULL);
-    const auto* csm = reinterpret_cast<const gx_csm::GXCsmManagerLayout*>(packedCsmCascade & ~0xFULL);
-    if (!isSaneGuestPtr(csm)) {
-        return;
-    }
-    const gx_csm::GXCsmCascadeProjector* proj = csm->projectors[cascadeIdx];
-    if (!isSaneGuestPtr(proj)) {
-        return;
-    }
+    const auto* csm = reinterpret_cast<const gx_csm::GXCsmManagerLayout*>(pCsmMgr);
 
-    // Multiply fresh CPU 1 `lightView * lightProj` (matches sub_22911b0 row-vector convention 1:1).
+    // Multiply exact `lightView * lightProj` (matches sub_22911b0 row-vector convention 1:1).
     float vp[4][4];
     for (int r = 0; r < 4; ++r) {
-        const float a0 = proj->lightView[r][0];
-        const float a1 = proj->lightView[r][1];
-        const float a2 = proj->lightView[r][2];
-        const float a3 = proj->lightView[r][3];
+        const float a0 = lightView[r][0];
+        const float a1 = lightView[r][1];
+        const float a2 = lightView[r][2];
+        const float a3 = lightView[r][3];
         for (int c = 0; c < 4; ++c) {
-            vp[r][c] = a0 * proj->lightProj[0][c] +
-                       a1 * proj->lightProj[1][c] +
-                       a2 * proj->lightProj[2][c] +
-                       a3 * proj->lightProj[3][c];
+            vp[r][c] = a0 * lightProj[0][c] +
+                       a1 * lightProj[1][c] +
+                       a2 * lightProj[2][c] +
+                       a3 * lightProj[3][c];
         }
     }
 
@@ -8523,36 +8555,19 @@ __attribute__((visibility("hidden"))) void bb_gx_emit_csm_shadow_mdi_draw(
     vsub.eye_inv_far[2] = 0.0f;
     vsub.eye_inv_far[3] = 0.0f;
     vsub.viewport_dim = csm->atlasWidth;
-    vsub.pass_kind = 1u; // CsmDepth (all active Q0..Q3 coalesce into 1 frame batch!)
+    vsub.pass_kind = 1u; // CsmDepth (all active Q0..Q3 coalesce into 1 CPU-1-sealed batch!)
     vsub.depth_bias_const = 0.0f;
     vsub.depth_bias_slope = csm->cascadeConfigs[cascadeIdx].slopeScaleDepthBias;
 
-    // CPU 1 executes cascades in strictly increasing passId order (1..4 = Q0..Q3) per frame:
-    // keep the same csmFrameId across increasing cascadeIdx so all active cascades coalesce
-    // into 1 batched `shadow_cull.comp` dispatch!
-    static uint32_t s_cpu1_csm_frame_id = 1u;
-    static uint32_t s_cpu1_prev_cascade = 4u;
-    if (cascadeIdx <= s_cpu1_prev_cascade) {
-        ++s_cpu1_csm_frame_id;
-        if (s_cpu1_csm_frame_id == 0u) {
-            s_cpu1_csm_frame_id = 1u;
-        }
-    }
-    s_cpu1_prev_cascade = cascadeIdx;
-
     uint32_t batchId = 0u;
     uint32_t viewIdx = 0u;
-    if (!gx_direct_vk::StaticMeshEnqueueCullView(s_cpu1_csm_frame_id, &vsub, batchId, viewIdx) ||
+    if (!gx_direct_vk::StaticMeshEnqueueCullView(csmFrameId, &vsub, batchId, viewIdx) ||
         batchId == 0u) {
-        bb_gx_end_shadow_mdi_skip(pRenderCtx, 1ULL, 0ULL);
-        return;
+        return false;
     }
-    const uint64_t packedBatchView =
-        static_cast<uint64_t>(batchId) | (static_cast<uint64_t>(viewIdx) << 32);
-    const uint64_t packedDimFlags =
-        static_cast<uint64_t>(csm->atlasWidth) |
-        (static_cast<uint64_t>(0x8000u | (cascadeIdx & 3u)) << 32);
-    bb_gx_emit_shadow_mdi_draw(pRenderCtx, packedBatchView, packedDimFlags);
+    if (outBatchId) *outBatchId = batchId;
+    if (outViewIdx) *outViewIdx = viewIdx;
+    return true;
 }
 
 __attribute__((visibility("hidden"))) void bb_gx_end_csm_scene_filter() noexcept {
@@ -8592,6 +8607,8 @@ __attribute__((visibility("hidden"))) void bb_gx_advance_csm_static_frame() noex
 }
 
 __attribute__((visibility("hidden"))) void bb_gx_tick_local_shadow_frame() noexcept {
+    // Seal any previous frame's open Local Shadow batch before advancing the frame counter.
+    gx_direct_vk::StaticMeshSealActiveCullBatchByKind(0u);
     __atomic_fetch_add(&g_local_shadow_frame, 1u, __ATOMIC_RELAXED);
     const uint32_t f = __atomic_add_fetch(&g_csm_static_frame, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&gx_csm::g_rt_mixed_cur_frame, f, __ATOMIC_RELAXED);

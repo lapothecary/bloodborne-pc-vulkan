@@ -140,6 +140,94 @@ void TestEnvParsing() {
     assert(Vulkan::ParseShadowMdiModeEnv("2") == Vulkan::ShadowMdiMode::DryRunAudit);
 }
 
+void TestShadowCullBatchRingDeterministicSealing() {
+    Vulkan::ShadowCullBatchRing<128u> ring{};
+    std::vector<Vulkan::ShadowMdiViewSubmit> fetched;
+
+    auto make_view = [](uint32_t pass_kind, uint32_t tag) {
+        Vulkan::ShadowMdiViewSubmit v{};
+        v.pass_kind = pass_kind;
+        v.viewport_dim = tag;
+        return v;
+    };
+
+    // 1. Interleaved CSM (pass_kind=1) and LocalShadow (pass_kind=0) NEVER split each other.
+    uint32_t csm_bid0 = 0u, csm_vidx0 = 0u;
+    assert(ring.Enqueue(10u, make_view(1u, 1000u), csm_bid0, csm_vidx0));
+    assert(csm_bid0 != 0u && csm_vidx0 == 0u);
+
+    uint32_t loc_bid = 0u;
+    for (uint32_t f = 0u; f < 6u; ++f) {
+        uint32_t bid = 0u, vidx = 0u;
+        assert(ring.Enqueue(500u, make_view(0u, 512u + f), bid, vidx));
+        if (f == 0u) {
+            loc_bid = bid;
+        }
+        assert(bid == loc_bid && bid != csm_bid0);
+        assert(vidx == f);
+    }
+
+    uint32_t csm_bid1 = 0u, csm_vidx1 = 0u;
+    assert(ring.Enqueue(10u, make_view(1u, 1001u), csm_bid1, csm_vidx1));
+    assert(csm_bid1 == csm_bid0 && csm_vidx1 == 1u);
+
+    // Explicitly seal both passes on CPU 1 before CPU 3 fetches.
+    assert(ring.SealActiveByKind(1u));
+    assert(!ring.SealActiveByKind(1u)); // Idempotent once sealed
+    assert(ring.SealActiveByKind(0u));
+    assert(!ring.SealActiveByKind(0u));
+
+    assert(ring.TryFetch(csm_bid0, fetched));
+    assert(fetched.size() == 2u);
+    assert(fetched[0].viewport_dim == 1000u && fetched[0].cull.output_view_idx == 0u);
+    assert(fetched[1].viewport_dim == 1001u && fetched[1].cull.output_view_idx == 1u);
+
+    assert(ring.TryFetch(loc_bid, fetched));
+    assert(fetched.size() == 6u);
+    for (uint32_t f = 0u; f < 6u; ++f) {
+        assert(fetched[f].viewport_dim == 512u + f && fetched[f].cull.output_view_idx == f);
+    }
+
+    // 2. Explicit `Seal(batch_id)` forces a fresh batch even for the same `(frame_id, pass_kind)`.
+    uint32_t b_a = 0u, v_a = 0u;
+    assert(ring.Enqueue(77u, make_view(1u, 1u), b_a, v_a));
+    assert(ring.Seal(b_a));
+    uint32_t b_b = 0u, v_b = 0u;
+    assert(ring.Enqueue(77u, make_view(1u, 2u), b_b, v_b));
+    assert(b_b != b_a && v_b == 0u);
+    assert(ring.Seal(b_b));
+
+    // 3. Partial-frame / mid-frame flush guard: TryFetch on an unsealed batch succeeds immediately
+    //    (non-blocking) and seals it so late enqueues open a fresh batch without mutating it.
+    uint32_t b_partial = 0u, v_partial = 0u;
+    assert(ring.Enqueue(88u, make_view(0u, 10u), b_partial, v_partial));
+    assert(ring.TryFetch(b_partial, fetched));
+    assert(fetched.size() == 1u && fetched[0].viewport_dim == 10u);
+
+    uint32_t b_late = 0u, v_late = 0u;
+    assert(ring.Enqueue(88u, make_view(0u, 11u), b_late, v_late));
+    assert(b_late != b_partial && v_late == 0u);
+    // Original batch remains immutable with 1 view.
+    assert(ring.TryFetch(b_partial, fetched));
+    assert(fetched.size() == 1u && fetched[0].viewport_dim == 10u);
+    assert(ring.TryFetch(b_late, fetched));
+    assert(fetched.size() == 1u && fetched[0].viewport_dim == 11u);
+
+    // 4. Overflow beyond `kMaxCullViewsPerBatch` (12 views) opens a fresh batch cleanly.
+    uint32_t ov_first = 0u;
+    for (uint32_t i = 0u; i < Vulkan::kMaxCullViewsPerBatch; ++i) {
+        uint32_t bid = 0u, vidx = 0u;
+        assert(ring.Enqueue(99u, make_view(0u, i), bid, vidx));
+        if (i == 0u) ov_first = bid;
+        assert(bid == ov_first && vidx == i);
+    }
+    uint32_t ov_next = 0u, ov_next_vidx = 0u;
+    assert(ring.Enqueue(99u, make_view(0u, 99u), ov_next, ov_next_vidx));
+    assert(ov_next != ov_first && ov_next_vidx == 0u);
+    assert(ring.TryFetch(ov_first, fetched) && fetched.size() == Vulkan::kMaxCullViewsPerBatch);
+    assert(ring.TryFetch(ov_next, fetched) && fetched.size() == 1u);
+}
+
 } // namespace
 
 int main() {
@@ -149,6 +237,7 @@ int main() {
     TestIndexArenaGpuTimelineReclaimAndCoalesce();
     TestTransformLocalAabb();
     TestEnvParsing();
+    TestShadowCullBatchRingDeterministicSealing();
     std::printf("test_static_mesh_registry: ALL PASS\n");
     return 0;
 }

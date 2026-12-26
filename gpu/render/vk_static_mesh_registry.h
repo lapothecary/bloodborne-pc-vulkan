@@ -158,6 +158,14 @@ struct EntityGbufColdAuditSample {
     u32 with_nonid_lmuv{0};
     u32 with_nonzero_mat_id{0};
     u32 pending_dol_entities{0};
+    // Module 4 Step 4.3: one-shot GPU LOD registration diagnostics (`lod_reg(...)` in cb_audit).
+    u32 lod_valid_entities{0};
+    u32 lod_param_entities{0};
+    u32 lod_finite_b01_entities{0};
+    u32 lod_multi_mask_entities{0};
+    u32 inst_l0{0};
+    u32 inst_l1{0};
+    u32 inst_l2{0};
     GpuStaticEntityGbufCold sample_cold{};
     bool has_sample{false};
 };
@@ -315,6 +323,11 @@ public:
     /// opens a fresh batch on overflow beyond `kMaxCullViewsPerBatch`.
     [[nodiscard]] static bool EnqueueCullViewGlobal(u32 frame_id, const ShadowMdiViewSubmit& view,
                                                     u32& out_batch_id, u32& out_view_idx) noexcept;
+
+    /// Explicitly seals `batch_id` (or the active open batch for `pass_kind`) on CPU 1 once all
+    /// faces/cascades of a pass have been enqueued, ensuring deterministic 1-dispatch batching.
+    static void SealCullBatchGlobal(u32 batch_id) noexcept;
+    static void SealActiveCullBatchByKindGlobal(u32 pass_kind) noexcept;
 
     /// Fetches all queued views belonging to `batch_id` on CPU 3 for batched `shadow_cull.comp`.
     [[nodiscard]] bool TryFetchCullBatch(u32 batch_id,

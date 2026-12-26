@@ -168,6 +168,8 @@ GX_HOST_IMPORT int bb_direct_vk_static_mesh_enqueue_cull_view(uint32_t frame_id,
                                                               const void* view_pod,
                                                               uint32_t* out_batch_id,
                                                               uint32_t* out_view_idx) noexcept;
+GX_HOST_IMPORT void bb_direct_vk_static_mesh_seal_cull_batch(uint32_t batch_id) noexcept;
+GX_HOST_IMPORT void bb_direct_vk_static_mesh_seal_cull_batch_kind(uint32_t pass_kind) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_submit_frame(const void* frame_pod) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_shadow_mdi_skip_enabled() noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_skip_enabled() noexcept;
@@ -401,6 +403,18 @@ inline bool StaticMeshEnqueueCullView(uint32_t frame_id, const void* view_pod,
     }
     return bb_direct_vk_static_mesh_enqueue_cull_view(frame_id, view_pod, &out_batch_id,
                                                       &out_view_idx) != 0;
+}
+
+inline void StaticMeshSealCullBatch(uint32_t batch_id) noexcept {
+    if (batch_id != 0u && bb_direct_vk_static_mesh_seal_cull_batch) {
+        bb_direct_vk_static_mesh_seal_cull_batch(batch_id);
+    }
+}
+
+inline void StaticMeshSealActiveCullBatchByKind(uint32_t pass_kind) noexcept {
+    if (bb_direct_vk_static_mesh_seal_cull_batch_kind) {
+        bb_direct_vk_static_mesh_seal_cull_batch_kind(pass_kind);
+    }
 }
 
 inline bool GbufMdiSubmitFrame(const void* frame_pod) noexcept {

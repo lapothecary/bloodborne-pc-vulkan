@@ -56,19 +56,10 @@ struct GlobalRegistryBridge {
     u32 next_entity_slot{0};
     u32 entity_gen_counter{1};
 
-    // CPU 1 -> CPU 3 circular ring of batched shadow culling views (`CullView[N]`).
-    static constexpr u32 kBatchRingSlots = 128u;
-    struct CullBatchSlot {
-        u32 batch_id{0};
-        u32 frame_id{0};
-        u32 pass_kind{0};
-        u32 view_count{0};
-        std::array<ShadowMdiViewSubmit, kMaxCullViewsPerBatch> views{};
-    };
+    // CPU 1 -> CPU 3 circular ring of batched shadow culling views (`CullView[N]`), separated
+    // strictly by `pass_kind` (`0 = LocalShadow`, `1 = CsmDepth`) with explicit CPU 1 sealing.
     std::mutex batch_mutex;
-    std::array<CullBatchSlot, kBatchRingSlots> batch_ring{};
-    u32 active_batch_id{0};
-    u32 next_batch_id{1};
+    ShadowCullBatchRing<128u> cull_batches{};
 
     // CPU 1 -> CPU 3 circular ring of Main-Scene (passId 0x3e) G-Buffer MDI frame submits.
     // Each slot holds its own `live_mat_ids` and `entity_state_snap` keyed by `frame_id` so CPU 1
@@ -528,32 +519,28 @@ bool StaticMeshRegistry::EnqueueCullViewGlobal(u32 frame_id, const ShadowMdiView
         return false;
     }
     std::scoped_lock lk{b.batch_mutex};
-    GlobalRegistryBridge::CullBatchSlot* slot = nullptr;
-    if (b.active_batch_id != 0u) {
-        auto& cand = b.batch_ring[b.active_batch_id & (GlobalRegistryBridge::kBatchRingSlots - 1u)];
-        if (cand.batch_id == b.active_batch_id && cand.frame_id == frame_id &&
-            cand.pass_kind == view.pass_kind && cand.view_count < kMaxCullViewsPerBatch) {
-            slot = &cand;
-        }
+    return b.cull_batches.Enqueue(frame_id, view, out_batch_id, out_view_idx);
+}
+
+void StaticMeshRegistry::SealCullBatchGlobal(u32 batch_id) noexcept {
+    if (batch_id == 0u) {
+        return;
     }
-    if (slot == nullptr) {
-        u32 bid = b.next_batch_id++;
-        if (bid == 0u) {
-            bid = b.next_batch_id++;
-        }
-        b.active_batch_id = bid;
-        slot = &b.batch_ring[bid & (GlobalRegistryBridge::kBatchRingSlots - 1u)];
-        slot->batch_id = bid;
-        slot->frame_id = frame_id;
-        slot->pass_kind = view.pass_kind;
-        slot->view_count = 0u;
+    auto& b = Bridge();
+    if (!b.active_registry_present.load(std::memory_order_acquire)) {
+        return;
     }
-    const u32 vidx = slot->view_count++;
-    slot->views[vidx] = view;
-    slot->views[vidx].cull.output_view_idx = vidx;
-    out_batch_id = slot->batch_id;
-    out_view_idx = vidx;
-    return true;
+    std::scoped_lock lk{b.batch_mutex};
+    (void)b.cull_batches.Seal(batch_id);
+}
+
+void StaticMeshRegistry::SealActiveCullBatchByKindGlobal(u32 pass_kind) noexcept {
+    auto& b = Bridge();
+    if (!b.active_registry_present.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::scoped_lock lk{b.batch_mutex};
+    (void)b.cull_batches.SealActiveByKind(pass_kind);
 }
 
 bool StaticMeshRegistry::TryFetchCullBatch(u32 batch_id,
@@ -564,16 +551,7 @@ bool StaticMeshRegistry::TryFetchCullBatch(u32 batch_id,
     }
     auto& b = Bridge();
     std::scoped_lock lk{b.batch_mutex};
-    const auto& slot = b.batch_ring[batch_id & (GlobalRegistryBridge::kBatchRingSlots - 1u)];
-    if (slot.batch_id != batch_id || slot.view_count == 0u) {
-        return false;
-    }
-    // Seal this batch once CPU 3 fetches it so any mid-frame flush opens a fresh batch for remaining faces.
-    if (b.active_batch_id == batch_id) {
-        b.active_batch_id = 0u;
-    }
-    out_views.assign(slot.views.begin(), slot.views.begin() + slot.view_count);
-    return true;
+    return b.cull_batches.TryFetch(batch_id, out_views);
 }
 
 void StaticMeshRegistry::FlushCullViewBuffer(u32 ring_idx, u32 view_count) noexcept {
@@ -2652,7 +2630,10 @@ EntityGbufColdAuditSample StaticMeshRegistry::SnapshotEntityGbufColdAudit() cons
         return out;
     }
     out.pending_dol_entities = static_cast<u32>(entity_dol_tracker_.PendingEntityCount());
-    for (const auto& ec : cpu_entity_gbuf_cold_) {
+    const size_t entity_count = cpu_entity_gbuf_cold_.size();
+    const size_t lod_count = cpu_entity_lod_.size();
+    for (size_t eslot = 0u; eslot < entity_count; ++eslot) {
+        const auto& ec = cpu_entity_gbuf_cold_[eslot];
         if ((ec.flags & kEntityGbufFlagValid) == 0u) {
             continue;
         }
@@ -2667,6 +2648,23 @@ EntityGbufColdAuditSample StaticMeshRegistry::SnapshotEntityGbufColdAudit() cons
              ec.lm_uv_scale_off[2] != 0.0f || ec.lm_uv_scale_off[3] != 0.0f);
         if (nonid_uv) ++out.with_nonid_lmuv;
         if (ec.mat_id_u8 != 0u) ++out.with_nonzero_mat_id;
+        if (eslot < lod_count) {
+            const auto& ld = cpu_entity_lod_[eslot];
+            const u32 lf = ld.lod_bitmask_flags;
+            if ((lf & kEntityLodFlagValid) != 0u) {
+                ++out.lod_valid_entities;
+            }
+            if ((lf & kEntityLodFlagHasParam) != 0u) {
+                ++out.lod_param_entities;
+                if (ld.lv01_border < 5000.0f) {
+                    ++out.lod_finite_b01_entities;
+                }
+            }
+            const u32 lmask = lf & 0x7u;
+            if ((lmask & (lmask - 1u)) != 0u) {
+                ++out.lod_multi_mask_entities;
+            }
+        }
         const bool has_dol1 = (ec.dol1_slot != 0xFFFFu);
         const bool cur_rich = has_dol1 && nonid_uv && (ec.mat_id_u8 != 0u);
         const bool prev_rich = (out.sample_cold.dol1_slot != 0xFFFFu) &&
@@ -2675,6 +2673,30 @@ EntityGbufColdAuditSample StaticMeshRegistry::SnapshotEntityGbufColdAudit() cons
             (nonid_uv && has_dol1 && out.sample_cold.dol1_slot == 0xFFFFu)) {
             out.sample_cold = ec;
             out.has_sample = true;
+        }
+    }
+    const u32 inst_limit = std::min<u32>(
+        instance_high_water_,
+        static_cast<u32>(std::min(cpu_instances_.size(), instance_meta_.size())));
+    const u32 mesh_limit = static_cast<u32>(cpu_meshes_hot_.size());
+    constexpr u16 kReqFlags = kMeshFlagAlive | kMeshFlagGBufEligible;
+    for (u32 i = 0u; i < inst_limit; ++i) {
+        if (!instance_meta_[i].alive) {
+            continue;
+        }
+        const auto& inst = cpu_instances_[i];
+        if ((inst.flags & kInstFlagActive) == 0u || inst.mesh_id >= mesh_limit) {
+            continue;
+        }
+        if ((cpu_meshes_hot_[inst.mesh_id].flags & kReqFlags) != kReqFlags) {
+            continue;
+        }
+        if (inst.lod_level == 0u) {
+            ++out.inst_l0;
+        } else if (inst.lod_level == 1u) {
+            ++out.inst_l1;
+        } else if (inst.lod_level == 2u) {
+            ++out.inst_l2;
         }
     }
     return out;
