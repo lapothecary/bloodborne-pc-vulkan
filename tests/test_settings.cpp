@@ -1265,45 +1265,70 @@ int main() {
         assert(std::fabs(ComputeDynShadowDistFade(40.0f, false) - 0.0f) < 1e-5f);
         assert(std::fabs(ComputeDynShadowDistFade(40.0f, true) - 1.0f) < 1e-5f);
 
-        // 4. Continuous frustum & rear-hemisphere weighting (`4.5x` in-view boost, zero jump at `max_pd = 0` / `cos_v = -0.05`).
-        const float w_neg = ComputeDynShadowFrustumWeight(-0.01f, 3.0f, 0.8f, 10.0f);
-        const float w_zero = ComputeDynShadowFrustumWeight(0.0f, 3.0f, 0.8f, 10.0f);
-        const float w_pos = ComputeDynShadowFrustumWeight(+0.01f, 3.0f, 0.8f, 10.0f);
-        assert(std::fabs(w_neg - 4.5f) < 1e-5f);
-        assert(std::fabs(w_zero - 4.5f) < 1e-5f);
+        // 4. Continuous frustum & behind-camera/behind-Hunter weighting (`5.0x` in-view boost,
+        //    zero jump at `max_pd = 0`, `cos_v = -0.05`, and `player_fwd_d = -0.5`).
+        const float w_neg = ComputeDynShadowFrustumWeight(-0.01f, 3.0f, 0.8f, 10.0f, 8.0f);
+        const float w_zero = ComputeDynShadowFrustumWeight(0.0f, 3.0f, 0.8f, 10.0f, 8.0f);
+        const float w_pos = ComputeDynShadowFrustumWeight(+0.01f, 3.0f, 0.8f, 10.0f, 8.0f);
+        assert(std::fabs(w_neg - 5.0f) < 1e-5f);
+        assert(std::fabs(w_zero - 5.0f) < 1e-5f);
         assert(std::fabs(w_pos - w_zero) < 0.02f);
-        assert(std::fabs(ComputeDynShadowFrustumWeight(20.0f, 10.0f, 0.5f, 10.0f) - 1.0f) < 1e-5f);
-        // Smooth rear-hemisphere rolloff (`cos_v = -0.05` -> no jump, full behind at `cos_v <= -0.4, d >= 4.5` -> 0.10x).
-        const float w_side = ComputeDynShadowFrustumWeight(10.0f, 5.0f, -0.05f, 10.0f);
-        const float w_side2 = ComputeDynShadowFrustumWeight(10.0f, 5.0f, -0.055f, 10.0f);
+        assert(std::fabs(ComputeDynShadowFrustumWeight(20.0f, 10.0f, 0.5f, 10.0f, 5.0f) - 1.0f) < 1e-5f);
+        // Smooth camera-rear rolloff (`cos_v = -0.05` -> no jump, full behind at `cos_v <= -0.4, d >= 4.5` -> 0.10x).
+        const float w_side = ComputeDynShadowFrustumWeight(10.0f, 5.0f, -0.05f, 10.0f, 1.0f);
+        const float w_side2 = ComputeDynShadowFrustumWeight(10.0f, 5.0f, -0.055f, 10.0f, 1.0f);
         assert(std::fabs(w_side - 1.0f) < 1e-5f);
         assert(std::fabs(w_side2 - w_side) < 0.02f);
-        assert(std::fabs(ComputeDynShadowFrustumWeight(10.0f, 5.0f, -0.6f, 6.0f) - 0.10f) < 1e-5f);
-        // Close behind player (`d_player <= 2.5 m`) stays unpenalized (casts Hunter shadow forward).
-        assert(std::fabs(ComputeDynShadowFrustumWeight(10.0f, 5.0f, -0.9f, 2.0f) - 1.0f) < 1e-5f);
+        assert(std::fabs(ComputeDynShadowFrustumWeight(10.0f, 5.0f, -0.6f, 6.0f, 1.0f) - 0.10f) < 1e-5f);
+        // Smooth behind-Hunter rolloff (`player_fwd_d = -0.5` -> no jump, full behind -> 0.08x even if `cos_v > 0`).
+        const float w_pf0 = ComputeDynShadowFrustumWeight(10.0f, 5.0f, 0.2f, 6.0f, -0.5f);
+        const float w_pf1 = ComputeDynShadowFrustumWeight(10.0f, 5.0f, 0.2f, 6.0f, -0.52f);
+        assert(std::fabs(w_pf0 - 1.0f) < 1e-5f);
+        assert(std::fabs(w_pf1 - w_pf0) < 0.02f);
+        assert(std::fabs(ComputeDynShadowFrustumWeight(10.0f, 5.0f, 0.2f, 6.0f, -3.5f) - 0.08f) < 1e-5f);
+        // Close behind Hunter (`d_player = 2.2 m, fwd = -1.8 m`) preserves `rear_scale == 1.0f`
+        // so the Hunter keeps casting a forward shadow onto the floor!
+        assert(std::fabs(ComputeDynShadowFrustumWeight(10.0f, 5.0f, -0.9f, 2.2f, -1.8f) - 1.0f) < 1e-5f);
+        assert(std::fabs(ComputeDynShadowFrustumWeight(10.0f, 5.0f, 0.1f, 3.0f, -2.5f) - 1.0f) < 1e-5f);
 
-        // 4b. Promo base score + frustum weighting: bright visible 10 m lamp centered in screen
-        //     comfortably beats a 4 m side/behind-wall lamp (Hunter's Dream Workshop altar vs yard).
+        // 4b. Hunter's Dream Workshop BLOCK 8 regression (`20261226_204412.log`):
+        //     Visible workbench (`d=10m, luma=0.54, fwd=+9.7m, max_pd=-1m`) and altar
+        //     (`d=13.1m, luma=0.53, fwd=+13.1m, max_pd=-1m`) MUST strictly outscore behind-Hunter
+        //     HDR yard/roof lights (`luma=7.68`, `luma=3.84`) AND the porch lamp (`d=5.2m, fwd=-4.4m`,
+        //     positive `cos_v` from 3rd-person camera).
+        const float eff_r_room = std::sqrt(6.0f);
+        const float eff_r_yard = std::sqrt(7.5f);
+        const float workbench_score =
+            ComputeDynShadowPromoBaseScore(0.54f, eff_r_room, 10.0f, true) *
+            ComputeDynShadowFrustumWeight(-1.0f, 6.0f, 0.97f, 10.0f, 9.7f);
         const float altar_score =
-            ComputeDynShadowPromoBaseScore(1.0f, 3.0f, 10.0f, true) *
-            ComputeDynShadowFrustumWeight(-1.0f, 9.0f, 0.95f, 10.0f);
-        const float side_4m_score =
-            ComputeDynShadowPromoBaseScore(0.8f, 2.5f, 4.0f, true) *
-            ComputeDynShadowFrustumWeight(5.0f, 4.0f, 0.0f, 4.0f);
-        const float behind_4m_score =
-            ComputeDynShadowPromoBaseScore(1.0f, 3.0f, 4.0f, true) *
-            ComputeDynShadowFrustumWeight(5.0f, 4.0f, -0.5f, 4.0f);
-        assert(altar_score > side_4m_score * 1.5f);
-        assert(altar_score > behind_4m_score * 3.0f);
+            ComputeDynShadowPromoBaseScore(0.53f, eff_r_room, 13.1f, true) *
+            ComputeDynShadowFrustumWeight(-1.0f, 6.0f, 0.98f, 13.1f, 13.1f);
+        const float hdr_768_behind =
+            ComputeDynShadowPromoBaseScore(7.68f, eff_r_yard, 8.6f, true) *
+            ComputeDynShadowFrustumWeight(3.0f, 7.5f, -0.25f, 8.6f, -3.7f);
+        const float hdr_384_behind =
+            ComputeDynShadowPromoBaseScore(3.84f, eff_r_yard, 9.3f, true) *
+            ComputeDynShadowFrustumWeight(4.0f, 7.5f, -0.45f, 9.3f, -5.8f);
+        const float porch_behind_hunter =
+            ComputeDynShadowPromoBaseScore(0.54f, eff_r_yard, 5.2f, true) *
+            ComputeDynShadowFrustumWeight(1.5f, 7.5f, 0.25f, 5.2f, -4.4f);
+        assert(workbench_score > hdr_768_behind * 3.0f);
+        assert(workbench_score > hdr_384_behind * 5.0f);
+        assert(workbench_score > porch_behind_hunter * 3.0f);
+        assert(altar_score > hdr_768_behind * 2.0f);
+        assert(altar_score > hdr_384_behind * 3.0f);
+        assert(altar_score > porch_behind_hunter * 2.0f);
 
-        // 4c. Behind-camera native suppression predicate (`IsDynShadowBehindCameraNative`):
+        // 4c. Behind-camera / behind-Hunter native suppression (`IsDynShadowBehindCameraNative`):
         //     NEVER flags close lights (`<= 4.5 m`, Hunter forward shadow) or in-frustum lights (`<= 1.0 m`).
-        assert(!IsDynShadowBehindCameraNative(4.0f, -0.6f, 4.5f));
-        assert(!IsDynShadowBehindCameraNative(4.0f, -0.9f, 2.5f));
-        assert(!IsDynShadowBehindCameraNative(1.0f, -0.5f, 8.0f));
-        assert(!IsDynShadowBehindCameraNative(0.0f, -0.5f, 10.0f));
-        assert(!IsDynShadowBehindCameraNative(4.0f, -0.15f, 8.0f));
-        assert(IsDynShadowBehindCameraNative(4.0f, -0.5f, 8.0f));
+        assert(!IsDynShadowBehindCameraNative(4.0f, -0.6f, 4.5f, -4.0f));
+        assert(!IsDynShadowBehindCameraNative(4.0f, -0.9f, 2.5f, -2.5f));
+        assert(!IsDynShadowBehindCameraNative(1.0f, -0.5f, 8.0f, -5.0f));
+        assert(!IsDynShadowBehindCameraNative(0.0f, -0.5f, 10.0f, -5.0f));
+        assert(!IsDynShadowBehindCameraNative(4.0f, -0.15f, 8.0f, -2.0f));
+        assert(IsDynShadowBehindCameraNative(4.0f, -0.5f, 8.0f, 1.0f));   // behind camera
+        assert(IsDynShadowBehindCameraNative(1.5f, 0.25f, 5.2f, -4.4f));  // porch behind Hunter (3rd-person cos_v > 0)
 
         // 5. Promo fade stepping (instant activate, smooth 0.22 s ramp-in, smooth 0.25 s fade-out).
         assert(std::fabs(StepDynShadowPromoFade(0.0f, 0.016f, true, true) - 1.0f) < 1e-5f);

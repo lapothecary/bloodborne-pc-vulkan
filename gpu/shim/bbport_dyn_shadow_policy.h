@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 
 namespace BbDynShadow {
 
@@ -60,40 +61,52 @@ namespace BbDynShadow {
     return is_player_held ? 1.0f : std::clamp((33.0f - d_eff) / 8.0f, 0.0f, 1.0f);
 }
 
-/// Continuous camera-frustum & rear-hemisphere scoring multiplier (zero step discontinuity at
-/// `max_pd == 0` as a light crosses the screen edge, strong `4.5x` in-view boost, and smooth
-/// rear-hemisphere rolloff down to `0.10x` for distant lights behind the camera).
+/// Continuous camera-frustum & behind-camera/behind-Hunter scoring multiplier (zero step
+/// discontinuity at `max_pd == 0` as a light crosses the screen edge, strong `5.0x` in-view boost,
+/// and smooth rear-hemisphere rolloff down to `0.08x` for distant lights behind the camera OR
+/// behind the Hunter in third-person view; close lights `<= 3.0 m` behind the Hunter stay
+/// unpenalized so the Hunter keeps casting a shadow forward onto the floor).
 [[nodiscard]] constexpr float ComputeDynShadowFrustumWeight(float max_pd, float radius, float cos_v,
-                                                            float d_player) noexcept {
-    float vis = 4.5f;
+                                                            float d_player,
+                                                            float player_fwd_d) noexcept {
+    float vis = 5.0f;
     if (max_pd > 0.0f) {
         const float span = std::max(radius, 3.0f);
         const float t = std::clamp(max_pd / span, 0.0f, 1.0f);
-        vis = 4.5f - 3.5f * t;
+        vis = 5.0f - 4.0f * t;
     }
+    float rear_scale = 1.0f;
     if (cos_v < -0.05f && d_player > 2.5f) {
         const float t_ang = std::clamp((-cos_v - 0.05f) / 0.35f, 0.0f, 1.0f);
         const float t_back = std::clamp((d_player - 2.5f) / 2.0f, 0.0f, 1.0f);
-        vis *= (1.0f - 0.90f * t_back * t_ang);
+        rear_scale = std::min(rear_scale, 1.0f - 0.90f * t_back * t_ang);
     }
-    return vis;
+    if (player_fwd_d < -0.5f && d_player > 3.0f) {
+        const float t_d = std::clamp((d_player - 3.0f) / 1.5f, 0.0f, 1.0f);
+        const float t_bp = std::clamp((-player_fwd_d - 0.5f) / 2.0f, 0.0f, 1.0f);
+        rear_scale = std::min(rear_scale, 1.0f - 0.92f * t_d * t_bp);
+    }
+    return vis * rear_scale;
 }
 
-/// Base promotion score before frustum weighting (`0.08` distance falloff so bright visible lamps
-/// at 9–11 m in front of the player aren't starved by dimmer 3–4 m side/behind-wall lamps).
-[[nodiscard]] constexpr float ComputeDynShadowPromoBaseScore(float score_luma, float eff_rad,
-                                                             float d_player,
-                                                             bool is_warm) noexcept {
-    return ((score_luma * eff_rad) / (1.0f + 0.08f * d_player * d_player)) *
+/// Perceptually compressed base promotion score (`luma^0.35`, softer `0.05` distance falloff) so
+/// extreme outdoor HDR lights (`luma=3.8..7.7`) never starve normal visible interior lamps 15:1,
+/// while large in-view bonfires still rank cleanly above minor candles.
+[[nodiscard]] inline float ComputeDynShadowPromoBaseScore(float score_luma, float eff_rad,
+                                                          float d_player, bool is_warm) noexcept {
+    const float eff_luma = std::pow(std::clamp(score_luma, 0.05f, 16.0f), 0.35f);
+    return ((eff_luma * eff_rad) / (1.0f + 0.05f * d_player * d_player)) *
            (is_warm ? 1.25f : 0.85f);
 }
 
-/// True iff a native shadowed light lies strictly outside the view frustum, behind the camera,
-/// and beyond the player's own forward-shadow zone (`> 4.5 m`). Near lights (`<= 4.5 m`) and
-/// in-frustum lights (`max_pd <= 1.0 m`) are NEVER flagged `behind_cam`.
+/// True iff a native shadowed light lies strictly outside the view frustum, behind the camera OR
+/// behind the Hunter (`player_fwd_d < -2.0 m`), and beyond the player's forward-shadow zone
+/// (`> 4.5 m`). Near lights (`<= 4.5 m`) and in-frustum lights (`max_pd <= 1.0 m`) are NEVER
+/// flagged `behind_cam`.
 [[nodiscard]] constexpr bool IsDynShadowBehindCameraNative(float max_pd, float cos_v,
-                                                           float d_player) noexcept {
-    return (max_pd > 1.0f) && (cos_v < -0.15f) && (d_player > 4.5f);
+                                                           float d_player,
+                                                           float player_fwd_d) noexcept {
+    return (max_pd > 1.0f) && (d_player > 4.5f) && ((cos_v < -0.15f) || (player_fwd_d < -2.0f));
 }
 
 /// Advances promotion fade: instant (`1.0`) when `instant_activate`, smooth `0.22 s` ramp-in for

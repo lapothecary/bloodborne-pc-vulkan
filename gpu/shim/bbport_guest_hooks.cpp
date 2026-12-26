@@ -3395,11 +3395,12 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         return false;
     };
 
-    auto eval_frustum_pos = [&](const float pos[3], float& out_max_pd,
-                                float& out_cos_v) noexcept -> bool {
+    auto eval_frustum_pos = [&](const float pos[3], float& out_max_pd, float& out_cos_v,
+                                float& out_player_fwd_d) noexcept -> bool {
         if (!have_cam_basis) {
             out_max_pd = -1.0f;
             out_cos_v = 1.0f;
+            out_player_fwd_d = 1.0f;
             return false;
         }
         float max_pd = -1.0e9f;
@@ -3421,6 +3422,9 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             (vlen > 1e-4f)
                 ? ((vx * cam_fwd_w[0] + vy * cam_fwd_w[1] + vz * cam_fwd_w[2]) / vlen)
                 : 1.0f;
+        out_player_fwd_d = (pos[0] - ref_pos[0]) * cam_fwd_w[0] +
+                           (pos[1] - ref_pos[1]) * cam_fwd_w[1] +
+                           (pos[2] - ref_pos[2]) * cam_fwd_w[2];
         return true;
     };
 
@@ -3538,9 +3542,10 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                 nc.spec_luma = spec_luma;
                 float nc_max_pd = -1.0f;
                 float nc_cos_v = 1.0f;
-                if (eval_frustum_pos(orig_world, nc_max_pd, nc_cos_v)) {
-                    nc.behind_cam =
-                        BbDynShadow::IsDynShadowBehindCameraNative(nc_max_pd, nc_cos_v, d_player);
+                float nc_player_fwd_d = 1.0f;
+                if (eval_frustum_pos(orig_world, nc_max_pd, nc_cos_v, nc_player_fwd_d)) {
+                    nc.behind_cam = BbDynShadow::IsDynShadowBehindCameraNative(
+                        nc_max_pd, nc_cos_v, d_player, nc_player_fwd_d);
                     nc.in_frustum = (nc_max_pd <= 0.5f);
                 } else {
                     nc.behind_cam = false;
@@ -3677,7 +3682,9 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
 
         float cand_max_pd = -1.0f;
         float cand_cos_v = 1.0f;
-        const bool cand_has_frustum = eval_frustum_pos(orig_world, cand_max_pd, cand_cos_v);
+        float cand_player_fwd_d = 1.0f;
+        const bool cand_has_frustum =
+            eval_frustum_pos(orig_world, cand_max_pd, cand_cos_v, cand_player_fwd_d);
         const bool cand_in_frustum = !cand_has_frustum || (cand_max_pd <= 0.5f);
 
         const float score_luma = is_player_held ? light_energy : slot.smooth_luma;
@@ -3690,18 +3697,18 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         } else if (is_player_held) {
             score = 10000.0f + score_luma * 100.0f;
         } else {
-            // Sublinear radius weight (`sqrt(r)`) + continuous camera-frustum visibility priority:
-            // Lights visibly inside the camera view right in front of the player get a smooth 4.5x
-            // boost, while distant lights behind the camera (e.g. outdoor porch/yard lamps behind
-            // walls when looking into the Workshop doorway) smoothly roll off down to 0.10x so they
-            // never steal slots from visible room lamps (close lights <= 2.5 m behind the Hunter
-            // stay unpenalized so they still cast the Hunter's own shadow forward onto the floor).
+            // Perceptually compressed luma (`luma^0.35`) + sublinear radius (`sqrt(r)`) +
+            // continuous camera-frustum & behind-camera/behind-Hunter visibility priority:
+            // Visible room lights get a smooth 5.0x boost, while distant lights behind the camera
+            // OR behind the Hunter (`player_fwd_d < -0.5 m`, `d > 3.0 m`) smoothly roll off down
+            // to 0.08x so porch/yard HDR lights never starve visible interior lamps (close lights
+            // <= 3.0 m behind the Hunter stay unpenalized to cast the Hunter's own forward shadow).
             const float eff_rad = std::sqrt(std::clamp(score_rad, 1.5f, 16.0f));
             score = BbDynShadow::ComputeDynShadowPromoBaseScore(score_luma, eff_rad, d_player,
                                                                 is_warm);
             if (cand_has_frustum) {
-                score *= BbDynShadow::ComputeDynShadowFrustumWeight(cand_max_pd, score_rad,
-                                                                    cand_cos_v, d_player);
+                score *= BbDynShadow::ComputeDynShadowFrustumWeight(
+                    cand_max_pd, score_rad, cand_cos_v, d_player, cand_player_fwd_d);
             }
         }
         // Strong 1.45x stickiness on EMA-smoothed luma/radius prevents ~1.5 s bonfire pulse oscillation.
