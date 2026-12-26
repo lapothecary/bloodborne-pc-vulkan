@@ -2668,17 +2668,10 @@ bool VkGpuSkinningPass::ExecuteShadowMdi(u64 snap_seq, u32 view_idx,
         (kind == GpuSkinShadowViewKind::CsmDynAtlas) && runtime.IsCsmDynamicRedirectActive() &&
         static_cast<bool>(runtime.CsmDynamicAtlasView());
 
-    bool has_back = false;
-    bool has_none = false;
-    u64 view_indices = 0u;
-    for (const auto& d : rv.draws) {
-        if (d.cull_none) {
-            has_none = true;
-        } else {
-            has_back = true;
-        }
-        view_indices += d.index_count;
-    }
+    const auto pipe_reqs = ComputeGpuSkinShadowViewPipelineReqs(rv.draws, is_local);
+    const bool has_back = pipe_reqs.need_back;
+    const bool has_none = pipe_reqs.need_none;
+    const u64 view_indices = pipe_reqs.total_indices;
 
     vk::Viewport vp{};
     vk::Rect2D sc{};
@@ -3086,6 +3079,9 @@ bool VkGpuSkinningPass::ExecuteShadowMdi(u64 snap_seq, u32 view_idx,
 
         for (const auto& d : draws) {
             const vk::Pipeline want_pipe = d.cull_none ? pipe_none : pipe_back;
+            if (!want_pipe) [[unlikely]] {
+                continue;
+            }
             if (want_pipe != bound_pipe) {
                 cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, want_pipe);
                 bound_pipe = want_pipe;
@@ -3100,19 +3096,21 @@ bool VkGpuSkinningPass::ExecuteShadowMdi(u64 snap_seq, u32 view_idx,
                 bound_is_u32 = d.is_u32;
             }
             cmdbuf.drawIndexed(d.index_count, 1u, d.first_index, d.vertex_offset, 0u);
-            if (is_local && !d.cull_none && (d.index_count == 3306u || d.index_count == 708u))
+            if (IsTorchHandleLocalShadowOverlay(is_local, d.cull_none, d.index_count))
                 [[unlikely]] {
                 // Exact parity with `LookupTorchHandleLocalShadowOverlay`: two-sided torch handle.
-                if (bound_pipe != pipe_none) {
-                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe_none);
-                    bound_pipe = pipe_none;
-                }
-                if (d.index_count == 3306u) {
-                    cmdbuf.drawIndexed(96u, 1u, d.first_index + 864u, d.vertex_offset, 0u);
-                    cmdbuf.drawIndexed(66u, 1u, d.first_index + 3240u, d.vertex_offset, 0u);
-                } else {
-                    cmdbuf.drawIndexed(96u, 1u, d.first_index + 96u, d.vertex_offset, 0u);
-                    cmdbuf.drawIndexed(66u, 1u, d.first_index + 642u, d.vertex_offset, 0u);
+                if (pipe_none) {
+                    if (bound_pipe != pipe_none) {
+                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe_none);
+                        bound_pipe = pipe_none;
+                    }
+                    if (d.index_count == 3306u) {
+                        cmdbuf.drawIndexed(96u, 1u, d.first_index + 864u, d.vertex_offset, 0u);
+                        cmdbuf.drawIndexed(66u, 1u, d.first_index + 3240u, d.vertex_offset, 0u);
+                    } else {
+                        cmdbuf.drawIndexed(96u, 1u, d.first_index + 96u, d.vertex_offset, 0u);
+                        cmdbuf.drawIndexed(66u, 1u, d.first_index + 642u, d.vertex_offset, 0u);
+                    }
                 }
             }
         }

@@ -113,6 +113,38 @@ static void TestEnvVramAndAbi() {
     assert(ResolveFlverEffectiveLod(2u, 3u, 0x3u) == 1u);  // bit 2 absent -> falls back to bit 1
     assert(ResolveFlverEffectiveLod(2u, 3u, 0x1u) == 0u);  // bits 2,1 absent -> falls back to 0
 
+    // Step 3.2A-hotfix: LocalShadow cubemap face containing ONLY a CullBack torch draw
+    // (`index_count == 3306` or `708`, `cull_none == 0`) MUST require BOTH `pipe_back` AND
+    // `pipe_none` so the two-sided torch-handle overlay never binds `VK_NULL_HANDLE`.
+    {
+        struct FakeShadowDraw {
+            u8 cull_none{0u};
+            u32 index_count{0u};
+        };
+        assert(IsTorchHandleLocalShadowOverlay(true, 0u, 3306u));
+        assert(IsTorchHandleLocalShadowOverlay(true, 0u, 708u));
+        assert(!IsTorchHandleLocalShadowOverlay(false, 0u, 3306u)); // CSM has no torch overlay
+        assert(!IsTorchHandleLocalShadowOverlay(true, 1u, 3306u));  // Already CullNone
+        assert(!IsTorchHandleLocalShadowOverlay(true, 0u, 1200u));  // Regular mesh
+
+        const std::array<FakeShadowDraw, 1> local_torch_3306{{{0u, 3306u}}};
+        const auto req_3306 = ComputeGpuSkinShadowViewPipelineReqs(local_torch_3306, true);
+        assert(req_3306.need_back && req_3306.need_none && req_3306.total_indices == 3306u);
+
+        const std::array<FakeShadowDraw, 1> local_torch_708{{{0u, 708u}}};
+        const auto req_708 = ComputeGpuSkinShadowViewPipelineReqs(local_torch_708, true);
+        assert(req_708.need_back && req_708.need_none && req_708.total_indices == 708u);
+
+        // Same draw in CSM (`is_local == false`): only `pipe_back` needed.
+        const auto req_csm = ComputeGpuSkinShadowViewPipelineReqs(local_torch_3306, false);
+        assert(req_csm.need_back && !req_csm.need_none && req_csm.total_indices == 3306u);
+
+        // Regular CullBack draw on local face: only `pipe_back` needed.
+        const std::array<FakeShadowDraw, 1> local_regular{{{0u, 1200u}}};
+        const auto req_reg = ComputeGpuSkinShadowViewPipelineReqs(local_regular, true);
+        assert(req_reg.need_back && !req_reg.need_none && req_reg.total_indices == 1200u);
+    }
+
     // Sealed ABI checks (shared across G-Buffer, Shadows, Character MV, and v1.3.9 RT BLAS).
     static_assert(sizeof(GpuSkinnedVertex) == 32u);
     static_assert(alignof(GpuSkinnedVertex) == 16u);

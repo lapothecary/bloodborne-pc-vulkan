@@ -390,6 +390,39 @@ template <typename ViewRange>
     return out;
 }
 
+/// Exact parity with `LookupTorchHandleLocalShadowOverlay`: two-sided torch handle overlay
+/// emitted with `pipe_none` (CullNone) immediately after the main CullBack draw on local shadow
+/// cubemap faces (`index_count == 3306` Hunter's Torch or `708` Torch).
+[[nodiscard]] constexpr bool IsTorchHandleLocalShadowOverlay(bool is_local, u8 cull_none,
+                                                             u32 index_count) noexcept {
+    return is_local && cull_none == 0u && (index_count == 3306u || index_count == 708u);
+}
+
+/// Pipeline cull-mode requirements for a resolved Skinned Shadow MDI view.
+struct GpuSkinShadowViewPipelineReqs {
+    bool need_back{false};
+    bool need_none{false};
+    u64 total_indices{0u};
+};
+
+template <typename DrawRange>
+[[nodiscard]] constexpr GpuSkinShadowViewPipelineReqs ComputeGpuSkinShadowViewPipelineReqs(
+    const DrawRange& draws, bool is_local) noexcept {
+    GpuSkinShadowViewPipelineReqs req{};
+    for (const auto& d : draws) {
+        if (d.cull_none != 0u) {
+            req.need_none = true;
+        } else {
+            req.need_back = true;
+            if (IsTorchHandleLocalShadowOverlay(is_local, d.cull_none, d.index_count)) {
+                req.need_none = true;
+            }
+        }
+        req.total_indices += d.index_count;
+    }
+    return req;
+}
+
 /// Exact FLVER2 LOD resolution matching `GameEngine_InstancedDraw_RecordPass` (`0x2254a10:2294`)
 /// and `sub_21cfb30` (`eboot.bin` `0x21cfc00..0x21cfc36` / `0x21d3c0b`).
 [[nodiscard]] constexpr u32 ResolveFlverEffectiveLod(u32 requested_lod, u32 max_lod,
