@@ -425,7 +425,7 @@ def _load_saved_launcher_and_ini(env, data):
             "present_mode=Mailbox\n"
             "sharpen=1\n"
             "sharpness=0.80\n"
-            "object_motion=0\n"
+            "object_motion=1\n"
             "show_fps=0\n"
             "aspect_ratio=auto\n"
             "output_res=auto\n"

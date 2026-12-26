@@ -1472,10 +1472,9 @@ void Load() {
             Set(v, key, value);
         }
     }
-    if (std::getenv("BB_OBJECT_MOTION")) {
-        v.object_motion_chosen = true;
-    }
-    if (!v.object_motion_chosen.load(std::memory_order_relaxed)) {
+    const char* om_env = std::getenv("BB_OBJECT_MOTION");
+    const bool has_om_env = (om_env && om_env[0] != '\0');
+    if (!has_om_env && !v.object_motion_chosen.load(std::memory_order_relaxed)) {
         // One-time migration from pre-v1.3.8 bbport.ini where Save() wrote legacy default
         // `object_motion=0` for users who never explicitly disabled Character Motion Vectors.
         v.object_motion = true;

@@ -1192,7 +1192,8 @@ int main() {
         assert(s.object_motion.load() == false);
         assert(s.object_motion_chosen.load() == true);
 
-        // Explicit `BB_OBJECT_MOTION=0` env override beats default even without `object_motion_chosen`.
+        // Explicit `BB_OBJECT_MOTION=0` env override beats default for the session WITHOUT
+        // permanently poisoning `object_motion_chosen` in `bbport.ini` on a subsequent Save().
         {
             std::ofstream f(path, std::ios::trunc);
             f << "upscaler=off\naa_mode=fxaa\n";
@@ -1200,11 +1201,18 @@ int main() {
         setenv("BB_OBJECT_MOTION", "0", 1);
         BbSettings::Load();
         assert(s.object_motion.load() == false);
-        assert(s.object_motion_chosen.load() == true);
+        assert(s.object_motion_chosen.load() == false);
+        BbSettings::Save();
+        assert(Read(path).find("object_motion_chosen=1") == std::string::npos);
+        unsetenv("BB_OBJECT_MOTION");
+        BbSettings::Load();
+        assert(s.object_motion.load() == true);
+        assert(s.object_motion_chosen.load() == false);
+
         setenv("BB_OBJECT_MOTION", "1", 1);
         BbSettings::Load();
         assert(s.object_motion.load() == true);
-        assert(s.object_motion_chosen.load() == true);
+        assert(s.object_motion_chosen.load() == false);
         unsetenv("BB_OBJECT_MOTION");
     }
 
