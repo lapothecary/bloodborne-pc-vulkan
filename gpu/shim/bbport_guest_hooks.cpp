@@ -3148,7 +3148,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                              : ((sq <= 1) ? 5 : ((sq == 2) ? 6 : 7));
     const int max_promoted_cfg =
         (env_max_promo >= 0) ? env_max_promo
-                             : ((sq <= 1) ? 4 : ((sq == 2) ? 5 : 6));
+                             : ((sq <= 1) ? 4 : ((sq == 2) ? 5 : 7));
     const bool allow_promote = (mode >= 2) && DynShadowPromoteEnabled();
     const bool balanced_mode = (mode == 3);
 
@@ -3162,6 +3162,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         bool is_hand_lantern = false;
         bool is_warm = false;
         bool balanced_blocked = false;
+        bool in_frustum = true;
         float orig_world[4]{};
         float radius = 0.0f;
         float d_player = 0.0f;
@@ -3329,6 +3330,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         float dy = 0.0f;
         float diff_rgb[3]{};
         float spec_luma = 0.0f;
+        bool behind_cam = false;
+        bool in_frustum = true;
     };
 
     const auto* const light_ptrs = reinterpret_cast<const u64*>(ptrs_addr);
@@ -3370,16 +3373,16 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     };
 
     // Whole-light main-camera frustum sphere test: if a point light's entire sphere of influence
-    // `(orig_world, radius + 1.50 m)` lies strictly outside ANY of the 6 verified camera frustum
+    // `(orig_world, radius + 0.75 m)` lies strictly outside ANY of the 6 verified camera frustum
     // planes, zero visible screen pixels can ever receive photons from it -> skip all 6 faces on
-    // CPU 1a, CPU 2, CPU 3, and GPU with 0.00 visual difference (extra 1.50 m margin pre-warms
-    // cubemaps slightly before the light sphere touches the screen edge).
+    // CPU 1a, CPU 2, CPU 3, and GPU with 0.00 visual difference (0.75 m margin pre-warms cubemaps
+    // slightly before the screen edge without pulling distant yard lamps through indoor walls).
     auto light_sphere_outside_camera = [&](const float pos[3], float rad,
                                            float dist_player) noexcept -> bool {
         if (!g_dyn_shadow_cam_planes_valid || dist_player <= 2.5f) {
             return false;
         }
-        const float r_pad = rad + 1.50f;
+        const float r_pad = rad + 0.75f;
         for (int j = 0; j < 6; ++j) {
             const float d = g_dyn_shadow_cam_planes[j][0] * pos[0] +
                             g_dyn_shadow_cam_planes[j][1] * pos[1] +
@@ -3390,6 +3393,35 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             }
         }
         return false;
+    };
+
+    auto eval_frustum_pos = [&](const float pos[3], float& out_max_pd,
+                                float& out_cos_v) noexcept -> bool {
+        if (!have_cam_basis) {
+            out_max_pd = -1.0f;
+            out_cos_v = 1.0f;
+            return false;
+        }
+        float max_pd = -1.0e9f;
+        for (int j = 0; j < 6; ++j) {
+            const float pd = g_dyn_shadow_cam_planes[j][0] * pos[0] +
+                             g_dyn_shadow_cam_planes[j][1] * pos[1] +
+                             g_dyn_shadow_cam_planes[j][2] * pos[2] +
+                             g_dyn_shadow_cam_planes[j][3];
+            if (pd > max_pd) {
+                max_pd = pd;
+            }
+        }
+        const float vx = pos[0] - cam_eye_w[0];
+        const float vy = pos[1] - cam_eye_w[1];
+        const float vz = pos[2] - cam_eye_w[2];
+        const float vlen = std::sqrt(vx * vx + vy * vy + vz * vz);
+        out_max_pd = max_pd;
+        out_cos_v =
+            (vlen > 1e-4f)
+                ? ((vx * cam_fwd_w[0] + vy * cam_fwd_w[1] + vz * cam_fwd_w[2]) / vlen)
+                : 1.0f;
+        return true;
     };
 
     // Pass 1: Collect active vanilla shadowed point lights (never resurrecting distant lights
@@ -3504,6 +3536,16 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                 nc.dy = dy;
                 std::memcpy(nc.diff_rgb, diff_rgb, sizeof(diff_rgb));
                 nc.spec_luma = spec_luma;
+                float nc_max_pd = -1.0f;
+                float nc_cos_v = 1.0f;
+                if (eval_frustum_pos(orig_world, nc_max_pd, nc_cos_v)) {
+                    nc.behind_cam =
+                        BbDynShadow::IsDynShadowBehindCameraNative(nc_max_pd, nc_cos_v, d_player);
+                    nc.in_frustum = (nc_max_pd <= 0.5f);
+                } else {
+                    nc.behind_cam = false;
+                    nc.in_frustum = true;
+                }
             } else {
                 // Prevent overflow lights beyond tracking capacity from silently consuming pool faces.
                 packed[0xa0] = 0u;
@@ -3633,6 +3675,11 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             continue;
         }
 
+        float cand_max_pd = -1.0f;
+        float cand_cos_v = 1.0f;
+        const bool cand_has_frustum = eval_frustum_pos(orig_world, cand_max_pd, cand_cos_v);
+        const bool cand_in_frustum = !cand_has_frustum || (cand_max_pd <= 0.5f);
+
         const float score_luma = is_player_held ? light_energy : slot.smooth_luma;
         const float score_rad =
             (slot.smooth_radius > 0.01f) ? slot.smooth_radius : radius;
@@ -3643,36 +3690,18 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         } else if (is_player_held) {
             score = 10000.0f + score_luma * 100.0f;
         } else {
-            // Sublinear radius weight (`sqrt(r)`) + camera-frustum visibility priority:
-            // Lights visibly inside the camera view right in front of the player get a 4x boost,
-            // while distant lights behind the camera (e.g. outdoor porch/yard lamps behind walls
-            // when looking into the Workshop doorway) get penalized so they never steal slots from
-            // visible room lamps (close lights <= 2.5 m behind the Hunter stay unpenalized so they
-            // still cast the Hunter's own shadow forward onto the floor).
+            // Sublinear radius weight (`sqrt(r)`) + continuous camera-frustum visibility priority:
+            // Lights visibly inside the camera view right in front of the player get a smooth 4.5x
+            // boost, while distant lights behind the camera (e.g. outdoor porch/yard lamps behind
+            // walls when looking into the Workshop doorway) smoothly roll off down to 0.10x so they
+            // never steal slots from visible room lamps (close lights <= 2.5 m behind the Hunter
+            // stay unpenalized so they still cast the Hunter's own shadow forward onto the floor).
             const float eff_rad = std::sqrt(std::clamp(score_rad, 1.5f, 16.0f));
-            score = (score_luma * eff_rad) / (1.0f + 0.14f * d_player * d_player);
-            score *= is_warm ? 1.25f : 0.85f;
-            if (have_cam_basis) {
-                float max_pd = -1.0e9f;
-                for (int j = 0; j < 6; ++j) {
-                    const float pd = g_dyn_shadow_cam_planes[j][0] * orig_world[0] +
-                                     g_dyn_shadow_cam_planes[j][1] * orig_world[1] +
-                                     g_dyn_shadow_cam_planes[j][2] * orig_world[2] +
-                                     g_dyn_shadow_cam_planes[j][3];
-                    if (pd > max_pd) {
-                        max_pd = pd;
-                    }
-                }
-                const float vx = orig_world[0] - cam_eye_w[0];
-                const float vy = orig_world[1] - cam_eye_w[1];
-                const float vz = orig_world[2] - cam_eye_w[2];
-                const float vlen = std::sqrt(vx * vx + vy * vy + vz * vz);
-                const float cos_v =
-                    (vlen > 1e-4f)
-                        ? ((vx * cam_fwd_w[0] + vy * cam_fwd_w[1] + vz * cam_fwd_w[2]) / vlen)
-                        : 1.0f;
-                score *= BbDynShadow::ComputeDynShadowFrustumWeight(max_pd, score_rad, cos_v,
-                                                                    d_player);
+            score = BbDynShadow::ComputeDynShadowPromoBaseScore(score_luma, eff_rad, d_player,
+                                                                is_warm);
+            if (cand_has_frustum) {
+                score *= BbDynShadow::ComputeDynShadowFrustumWeight(cand_max_pd, score_rad,
+                                                                    cand_cos_v, d_player);
             }
         }
         // Strong 1.45x stickiness on EMA-smoothed luma/radius prevents ~1.5 s bonfire pulse oscillation.
@@ -3690,6 +3719,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         c.is_hand_lantern = is_hand_lantern;
         c.is_warm = is_warm;
         c.balanced_blocked = balanced_blocked;
+        c.in_frustum = cand_in_frustum;
         if (is_player_held) {
             has_player_held = true;
         }
@@ -3704,24 +3734,39 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         c.score = score;
     }
 
-    // Pass 1.5: Sort active vanilla shadowed lights by effective proximity (`d_eff`) to the player,
-    // reserve 1 guaranteed 512px cubemap slot for a player-held Torch / Hand Lantern (so distant
-    // lamps behind walls never starve or angle-flicker the Hunter's own Torch!), and configure kept
-    // vanilla lights.
+    // Pass 1.5: Sort active vanilla shadowed lights — visible/near (`!behind_cam`) first, distant
+    // behind-camera yard lights (`behind_cam`) last, ordered by `d_eff` within each group — so
+    // distant native yard lamps behind walls never starve visible room lamps (e.g. Hunter's Dream
+    // Workshop doorway), while still keeping their shadows whenever pool headroom permits.
     const int pool_avail_cubes = std::clamp((48 - spot_shadow_faces) / 6, 1, 8);
+    int visible_promo_want = 0;
+    for (size_t ci = 0; ci < num_candidates; ++ci) {
+        const auto& c = candidates[ci];
+        if (!c.balanced_blocked && (c.is_player_held || c.in_frustum)) {
+            ++visible_promo_want;
+        }
+    }
     if (num_native > 1u) {
         std::sort(native_lights.begin(), native_lights.begin() + ptrdiff_t(num_native),
                   [](const NativeCandidate& a, const NativeCandidate& b) noexcept {
+                      if (a.behind_cam != b.behind_cam) {
+                          return !a.behind_cam;
+                      }
                       return a.d_eff < b.d_eff;
                   });
     }
     const int reserved_for_player =
         (allow_promote && has_player_held && max_promoted_cfg > 0 && pool_avail_cubes >= 1) ? 1 : 0;
     const int max_native_cubes = std::max(0, pool_avail_cubes - reserved_for_player);
-    // Keep all native lights in the player's immediate area (`d_eff <= 22 m`), while capping
-    // far-away background native lights (`d_eff > 22 m`) to `max_total_cfg - reserved_for_player`
-    // so distant corridor lamps don't inflate an 8-cubemap scene on CPU 1a / GPU.
+    // Keep all visible/near native lights (`d_eff <= 22 m`), while capping far-away background
+    // native lights (`d_eff > 22 m`) to `max_total_cfg - reserved_for_player` and capping distant
+    // behind-camera native lights so visible room promotions never get displaced by yard lamps.
     const int far_native_cap = std::max(0, std::min(max_total_cfg, pool_avail_cubes) - reserved_for_player);
+    const int reserve_vis_promo =
+        allow_promote ? std::min(max_promoted_cfg, std::max(reserved_for_player, visible_promo_want))
+                      : 0;
+    const int behind_native_cap =
+        std::max(0, std::min(far_native_cap, pool_avail_cubes - reserve_vis_promo));
     // Reserve 1 top-tier 512px slot for a player-held Torch / Hand Lantern whenever expanded pool is active.
     const int native_lod0_cap = std::max(0, max_lod0 - reserved_for_player);
     int native_shadow_count = 0;
@@ -3729,15 +3774,17 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     for (size_t ni = 0; ni < num_native; ++ni) {
         const auto& nc = native_lights[ni];
         if (mode >= 2) {
-            const int cap_here = (nc.d_eff <= 22.0f) ? max_native_cubes : far_native_cap;
+            const int cap_here = nc.behind_cam
+                                     ? behind_native_cap
+                                     : ((nc.d_eff <= 22.0f) ? max_native_cubes : far_native_cap);
             if (native_shadow_count >= cap_here) {
-                // Excess distant vanilla light would exhaust budget/pool: suppress cleanly this frame.
+                // Excess distant / behind-camera vanilla light would starve visible lights: suppress cleanly.
                 nc.packed[0xa0] = 0u;
                 continue;
             }
         }
         ++native_shadow_count;
-        if (nc.d_player < 26.0f) {
+        if (!nc.behind_cam && nc.d_eff < 26.0f) {
             ++native_near_count;
         }
         bool is_new = false;
@@ -3828,20 +3875,24 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
 
     // Pass 2: Dynamic 48-face pool budget accounting for exact spotlight count, guaranteed
     // player-held Torch/Lantern floor (>= 1), and 1 transient fade-out slot drawn from spare
-    // 48-face pool headroom (never shrinking `active_budget` when extra candidates enter range!).
-    const int max_total = std::min(max_total_cfg, pool_avail_cubes);
-    const int pool_promo_headroom = std::max(0, pool_avail_cubes - native_shadow_count);
-    const int desired_promo = std::max(reserved_for_player, max_total - native_near_count);
-    const int hi_promo = std::min(max_promoted_cfg, pool_promo_headroom);
-    const int lo_promo = std::min(reserved_for_player, hi_promo);
-    const int total_promo_cap = std::clamp(desired_promo, lo_promo, hi_promo);
-    const int active_budget = total_promo_cap;
+    // 48-face pool headroom (using all 8 slots on Ultra when total lights fit without overflow!).
     int eligible_candidates = 0;
     for (size_t ci = 0; ci < num_candidates; ++ci) {
         if (!candidates[ci].balanced_blocked) {
             ++eligible_candidates;
         }
     }
+    const bool no_overflow_ultra =
+        (sq >= 3 && env_max_promo < 0 && pool_avail_cubes >= 8 &&
+         (native_shadow_count + eligible_candidates) <= pool_avail_cubes);
+    const int max_total =
+        no_overflow_ultra ? pool_avail_cubes : std::min(max_total_cfg, pool_avail_cubes);
+    const int pool_promo_headroom = std::max(0, pool_avail_cubes - native_shadow_count);
+    const int desired_promo = std::max(reserved_for_player, max_total - native_near_count);
+    const int hi_promo = std::min(max_promoted_cfg, pool_promo_headroom);
+    const int lo_promo = std::min(reserved_for_player, hi_promo);
+    const int total_promo_cap = std::clamp(desired_promo, lo_promo, hi_promo);
+    const int active_budget = total_promo_cap;
     const int expected_active = std::min(active_budget, eligible_candidates);
     const int spare_pool_slots = std::max(0, pool_promo_headroom - expected_active);
     int fadeout_budget = std::min(spare_pool_slots, balanced_mode ? 4 : 1);
