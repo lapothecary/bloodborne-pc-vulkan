@@ -847,6 +847,8 @@ BB_ENV(BB_PREBUILT, INTERNAL, "=1: packaged build, run.sh builds nothing (set by
 BB_ENV(BB_PROBE, INTERNAL, "path of bb-probe for run.py")
 BB_ENV(BB_SHADER_GAME_DIR, INTERNAL, "the game's files the shader recipes' programs come from (set by run.py)")
 BB_ENV(BB_SHADER_RECIPES, INTERNAL, "the shader recipes pack (set by run.py)")
+BB_ENV(BB_CRASH_SHM_NAME, INTERNAL, "shared-memory name for the out-of-process crash black-box watcher (set by launcher)")
+BB_ENV(BB_RECIPE_CATALOG, INTERNAL, "explicit path to shader_recipes.bbrc catalog (set by RecompLauncher / scripts)")
 BB_ENV(BB_SKIP_NETWORK_CHOICE, INTERNAL, "=1: no online choice at start (the launcher's)")
 BB_ENV(BB_STALL_THREADS_DONE, INTERNAL, "set by the port once all threads were reported")
 BB_ENV(BB_STEAM_OVERLAY, INTERNAL, "the Steam overlay's preload kept for the game (=0: off; set by the AppImage entry)")

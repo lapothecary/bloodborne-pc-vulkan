@@ -18,6 +18,7 @@
 #include "render/native_cmd_stream.h"
 #include "render/native_stream_shadow.h"
 #include "textures/direct_textures.h"
+#include "textures/texture_cache.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/shader_hle.h"
@@ -1848,6 +1849,58 @@ int main() {
                                 assert(!gx_direct_vk::EmitCopyBufferBatch(mock_dcb, regs, 2u));
                                 assert((dcb_words[2] >> 16) == 1u);
                                 std::puts("CopyShaderHLE bounds + DCB batch shrinking regression PASS");
+                            }
+                            {
+                                // Regression (Issue #81): 4-6 GB discrete VRAM collector marks MUST
+                                // track live WDDM/DRM budget % (68/80/90) instead of subtracting a
+                                // fixed 2 GiB headroom floor (which crushed 6 GB cards to 2687 MiB
+                                // pressure / 1881 MiB trigger and thrashed active textures to TDR).
+                                constexpr u64 MiB = 1ull << 20;
+                                // 1) GTX 1650 4 GB (3935 MiB, WDDM live budget 3354 MiB)
+                                const auto m4 = VideoCore::TextureCache::ComputeCollectorMarks(
+                                    /*is_low_vram=*/true, /*is_integrated=*/false,
+                                    /*can_report_usage=*/true, 3935 * MiB, 2935 * MiB, 3354 * MiB);
+                                assert(m4.uses_budget_pct);
+                                assert((m4.trigger >> 20) == 2280u);
+                                assert((m4.pressure >> 20) == 2683u);
+                                assert((m4.critical >> 20) == 3018u || (m4.critical >> 20) == 3019u);
+
+                                // 2) GTX 1660 SUPER 6 GB (5966 MiB, WDDM live budget 5247 MiB)
+                                const auto m6 = VideoCore::TextureCache::ComputeCollectorMarks(
+                                    /*is_low_vram=*/false, /*is_integrated=*/false,
+                                    /*can_report_usage=*/true, 5966 * MiB, 4735 * MiB, 5247 * MiB);
+                                assert(m6.uses_budget_pct);
+                                assert((m6.trigger >> 20) >= 3550u && (m6.trigger >> 20) <= 3580u);
+                                assert((m6.pressure >> 20) >= 4190u && (m6.pressure >> 20) <= 4205u);
+                                assert((m6.critical >> 20) >= 4715u && (m6.critical >> 20) <= 4730u);
+
+                                // 3) RTX 3070 8 GB (8192 MiB, total budget 6400 MiB)
+                                const auto m8 = VideoCore::TextureCache::ComputeCollectorMarks(
+                                    /*is_low_vram=*/false, /*is_integrated=*/false,
+                                    /*can_report_usage=*/true, 8192 * MiB, 6400 * MiB, 7300 * MiB);
+                                assert(!m8.uses_budget_pct);
+                                assert((m8.pressure >> 20) >= 4300u);
+                                assert((m8.critical >> 20) >= 5100u);
+                                assert(m8.trigger > 0 && m8.trigger < m8.pressure);
+
+                                // 4) RTX 4090 24 GB (24576 MiB, total budget 21000 MiB)
+                                const auto m24 = VideoCore::TextureCache::ComputeCollectorMarks(
+                                    /*is_low_vram=*/false, /*is_integrated=*/false,
+                                    /*can_report_usage=*/true, 24576 * MiB, 21000 * MiB,
+                                    23000 * MiB);
+                                assert(!m24.uses_budget_pct);
+                                assert((m24.trigger >> 20) >= 13000u);
+                                assert(m24.pressure > m24.trigger && m24.critical > m24.pressure);
+
+                                // 5) ImageFlagBits::NoGuestBacking uniqueness
+                                static_assert(u32(VideoCore::ImageFlagBits::NoGuestBacking) ==
+                                              (1u << 8));
+                                static_assert((u32(VideoCore::ImageFlagBits::NoGuestBacking) &
+                                               u32(VideoCore::ImageFlagBits::DirectImmutable |
+                                                   VideoCore::ImageFlagBits::GpuModified |
+                                                   VideoCore::ImageFlagBits::Registered |
+                                                   VideoCore::ImageFlagBits::Picked)) == 0u);
+                                std::puts("Issue #81 4-6-8-24 GB VRAM collector marks & NoGuestBacking PASS");
                             }
                         }
                     }
