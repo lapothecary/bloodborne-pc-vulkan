@@ -3659,6 +3659,7 @@ VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& sched
     const GpuSkinGbufMode requested_gbuf = ParseGpuSkinGbufModeEnv();
     shadow_cutout_enabled_ = ParseGpuSkinShadowCutoutEnv();
     vel_env_enabled_ = ParseGpuSkinVelEnv();
+    periodic_log_enabled_ = ParseGpuSkinLogEnv();
     const bool tight_vram = instance.IsTightVramDevice();
     pool_ = ComputeGpuSkinningPoolProfile(tight_vram);
 
@@ -3691,7 +3692,18 @@ VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& sched
     }
 
     mode_ = requested;
-    gbuf_mode_ = requested_gbuf;
+    const bool has_bindless = (bindless_ != nullptr && bindless_->IsAvailable());
+    if (!has_bindless) {
+        if (requested_gbuf != GpuSkinGbufMode::Off ||
+            (mode_ == GpuSkinningMode::Active && shadow_cutout_enabled_)) {
+            std::fprintf(stderr,
+                         "[VkGpuSkinning] BindlessRegistry unavailable -> Skinned G-Buffer & "
+                         "Cutout Shadow MDI fallback Off (Opaque Shadows + Velocity MDI active)\n");
+        }
+        gbuf_mode_ = GpuSkinGbufMode::Off;
+    } else {
+        gbuf_mode_ = requested_gbuf;
+    }
     g_gpu_skin_shadow_cutout_enabled.store(
         mode_ == GpuSkinningMode::Active && shadow_cutout_enabled_, std::memory_order_release);
     g_gpu_skin_vel_env_enabled.store(
@@ -3735,10 +3747,14 @@ VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& sched
     PublishTelemetry();
 
     std::fprintf(stderr,
-                 "[VkGpuSkinning] initialized (mode=%s, gbuf=%s, vel=%s, profile=%s, max_verts=%u "
-                 "[cpu1_cap=%u], max_tasks=%u, max_bones=%u, vram=%.1f MiB [pingpong=%.1f MiB "
-                 "DeviceLocal, ring=%.1f MiB Stream], %s)\n",
-                 ModeToString(mode_), GbufModeToString(gbuf_mode_),
+                 "[VkGpuSkinning] initialized (mode=%s, cutout=%s, gbuf=%s, vel=%s, profile=%s, "
+                 "max_verts=%u [cpu1_cap=%u], max_tasks=%u, max_bones=%u, vram=%.1f MiB "
+                 "[pingpong=%.1f MiB DeviceLocal, ring=%.1f MiB Stream], %s)\n",
+                 ModeToString(mode_),
+                 (mode_ == GpuSkinningMode::Active && shadow_cutout_enabled_ && has_bindless)
+                     ? "Active"
+                     : "Off",
+                 GbufModeToString(gbuf_mode_),
                  (mode_ == GpuSkinningMode::Active && vel_env_enabled_) ? "Active" : "Off",
                  pool_.tight_vram ? "compact(<=6.5GiB)" : "full", pool_.max_vertices,
                  Cpu1SafeVertexBudget(pool_.max_vertices), pool_.max_tasks, pool_.max_bones,
@@ -3746,9 +3762,9 @@ VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& sched
                  static_cast<double>(pool_.PingPongVramBytes()) / (1024.0 * 1024.0),
                  static_cast<double>(pool_.StreamRingBytes()) / (1024.0 * 1024.0),
                  (mode_ == GpuSkinningMode::Active && gbuf_mode_ == GpuSkinGbufMode::Active)
-                     ? "Phase B Steps 3.2A-3.2D: Skinned Shadow + G-Buffer + Velocity MDI active (live A/B in God Menu)"
+                     ? "Skinned Shadow/Cutout + G-Buffer + Velocity MDI active (live A/B in God Menu)"
                      : (mode_ == GpuSkinningMode::Active)
-                           ? "Phase B Steps 3.2A/C/D: Skinned Shadow + Velocity MDI active (live A/B in God Menu)"
+                           ? "Skinned Shadow + Velocity MDI active (live A/B in God Menu)"
                            : "Phase A dry-run audit — legacy draws untouched");
 }
 
@@ -4517,6 +4533,10 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                 u32 mat_id = kBindlessDefaultMaterialSlot;
                 if (auto mit = gbuf_mat_cache_.find(gd.mat_key_hash); mit != gbuf_mat_cache_.end()) {
                     mit->second.last_used_frame = skin_frame_idx_;
+                    if (mit->second.retired_unlisted_frame != 0ULL) {
+                        mit->second.retired_unlisted_frame = 0ULL;
+                        SetGbufMatReadyGlobal(gd.mat_key_hash, true);
+                    }
                     mat_id = mit->second.bindless_mat_id;
                 }
                 ResolvedGbufDraw rd{};
@@ -4696,8 +4716,13 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                     ++stats_.sh_drop_vtx;
                     continue;
                 }
-                // Keep off-camera cutout shadow casters alive in `gbuf_mat_cache_` past 600 frames!
+                // Keep off-camera cutout shadow casters alive in `gbuf_mat_cache_` past 600 frames
+                // (and seamlessly revive if touched during Phase 1 retirement tombstone).
                 mit->second.last_used_frame = skin_frame_idx_;
+                if (mit->second.retired_unlisted_frame != 0ULL) {
+                    mit->second.retired_unlisted_frame = 0ULL;
+                    SetGbufMatReadyGlobal(sd.mat_key_hash, true);
+                }
                 GpuSkinShadowCutoutDrawDesc cd{};
                 cd.src_vb0_bda = vb0_bda;
                 cd.src_vb1_bda = task_vb1_bda[sd.task_idx];
@@ -5044,6 +5069,9 @@ void VkGpuSkinningPass::WarmupBindlessMaterial(const GpuSkinGbufCpuCandidate& ca
     auto mit = gbuf_mat_cache_.find(cand.mat_key_hash);
     if (mit != gbuf_mat_cache_.end()) {
         mit->second.last_used_frame = skin_frame_idx_;
+        if (mit->second.retired_unlisted_frame != 0ULL) {
+            mit->second.retired_unlisted_frame = 0ULL;
+        }
         mat_id = mit->second.bindless_mat_id;
         mat_first_seen = mit->second.first_seen_frame;
         if (is_gbuf_audit) {
@@ -5080,7 +5108,7 @@ void VkGpuSkinningPass::WarmupBindlessMaterial(const GpuSkinGbufCpuCandidate& ca
         if (mat_id != kBindlessDefaultMaterialSlot) {
             gbuf_mat_cache_.emplace(
                 cand.mat_key_hash,
-                CachedGbufMaterial{mat_id, skin_frame_idx_, skin_frame_idx_});
+                CachedGbufMaterial{mat_id, skin_frame_idx_, skin_frame_idx_, 0u});
             out_acquired_new = true;
         }
         if (is_gbuf_audit) {
@@ -5126,7 +5154,7 @@ void VkGpuSkinningPass::WarmupBindlessMaterial(const GpuSkinGbufCpuCandidate& ca
     const bool is_special_ovr = ((cand.obs_flags & 4u) != 0u) && !gbuf_mat_logged_tex_ovr_;
     const bool is_special_st0c = ((cand.stencil_ref & 0x04u) != 0u) && !gbuf_mat_logged_st0c_;
     const bool want_log_mat =
-        warmed_up &&
+        ShouldLogVerboseDiagnostics() && warmed_up &&
         (gbuf_mat_logged_count_ < 3u ||
          (gbuf_mat_logged_count_ < 5u &&
           (is_special_blood || is_special_ovr || is_special_st0c)) ||
@@ -7667,13 +7695,22 @@ void VkGpuSkinningPass::RetireStaleGbufMaterials(bool release_all) noexcept {
         }
         return;
     }
-    constexpr u64 kGbufMatRetireGraceFrames = 120ULL;
     const u64 tick = scheduler.CurrentTick();
     for (auto it = gbuf_mat_cache_.begin(); it != gbuf_mat_cache_.end();) {
-        if (release_all ||
-            (skin_frame_idx_ > it->second.last_used_frame &&
-             skin_frame_idx_ - it->second.last_used_frame > kGbufMatRetireGraceFrames)) {
+        const GpuSkinMatRetireAction action = EvaluateGpuSkinMatRetireStep(
+            skin_frame_idx_, it->second.last_used_frame, it->second.retired_unlisted_frame,
+            release_all, kGpuSkinMatRetireGraceFrames, kGpuSkinMatTombstoneDrainFrames);
+        if (action == GpuSkinMatRetireAction::UnlistPhase1) {
+            // Phase 1: unlist from CPU-1 ready set so future frames stop referencing this key,
+            // while preserving the cache entry & Bindless slot for 4 frames until in-flight
+            // CPU-1/CPU-2 snapshots drain cleanly (zero `sh_drop(vtx)` race!).
             SetGbufMatReadyGlobal(it->first, false);
+            it->second.retired_unlisted_frame = skin_frame_idx_;
+            ++it;
+        } else if (action == GpuSkinMatRetireAction::ReleasePhase2) {
+            if (release_all || it->second.retired_unlisted_frame == 0ULL) {
+                SetGbufMatReadyGlobal(it->first, false);
+            }
             bindless_->ReleaseMaterial(it->second.bindless_mat_id, tick);
             ++stats_.gbuf_mat_retired;
             it = gbuf_mat_cache_.erase(it);
@@ -7836,6 +7873,9 @@ void VkGpuSkinningPass::PublishTelemetry() const noexcept {
 }
 
 void VkGpuSkinningPass::MaybeLogPeriodicStats(u64 now_ns) {
+    if (!ShouldLogVerboseDiagnostics()) {
+        return;
+    }
     if (stats_.last_log_ns == 0u) {
         stats_.last_log_ns = now_ns;
         return;

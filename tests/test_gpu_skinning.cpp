@@ -84,19 +84,31 @@ static GpuSkinBone3x4 MakeRigidBone(float rx, float ry, float rz, float tx, floa
 }
 
 static void TestEnvVramAndAbi() {
-    // Default Off in Step 3.1 (0 B VRAM / 0.000 ms CPU/GPU).
-    assert(ParseGpuSkinningModeString(nullptr) == GpuSkinningMode::Off);
-    assert(ParseGpuSkinningModeString("") == GpuSkinningMode::Off);
+    // Step 3.2E: Default-ON (`Active`) on `beta` (explicit 0/off/false disables cleanly).
+    assert(ParseGpuSkinningModeString(nullptr) == GpuSkinningMode::Active);
+    assert(ParseGpuSkinningModeString("") == GpuSkinningMode::Active);
     assert(ParseGpuSkinningModeString("0") == GpuSkinningMode::Off);
     assert(ParseGpuSkinningModeString("off") == GpuSkinningMode::Off);
+    assert(ParseGpuSkinningModeString("OFF") == GpuSkinningMode::Off);
     assert(ParseGpuSkinningModeString("false") == GpuSkinningMode::Off);
-    assert(ParseGpuSkinningModeString("bogus") == GpuSkinningMode::Off);
+    assert(ParseGpuSkinningModeString("FALSE") == GpuSkinningMode::Off);
+    assert(ParseGpuSkinningModeString("bogus") == GpuSkinningMode::Active);
     assert(ParseGpuSkinningModeString("1") == GpuSkinningMode::Active);
     assert(ParseGpuSkinningModeString("on") == GpuSkinningMode::Active);
     assert(ParseGpuSkinningModeString("active") == GpuSkinningMode::Active);
+    assert(ParseGpuSkinningModeString("true") == GpuSkinningMode::Active);
     assert(ParseGpuSkinningModeString("2") == GpuSkinningMode::Audit);
     assert(ParseGpuSkinningModeString("audit") == GpuSkinningMode::Audit);
     assert(ParseGpuSkinningModeString("dryrun") == GpuSkinningMode::Audit);
+
+    // Verbose 5s periodic log toggle (`BB_GPU_SKIN_LOG`): strictly default Off in production Active.
+    assert(!ParseGpuSkinLogString(nullptr));
+    assert(!ParseGpuSkinLogString(""));
+    assert(!ParseGpuSkinLogString("0"));
+    assert(!ParseGpuSkinLogString("off"));
+    assert(ParseGpuSkinLogString("1"));
+    assert(ParseGpuSkinLogString("on"));
+    assert(ParseGpuSkinLogString("true"));
 
     // Compact (<= 6.5 GiB) vs Full VRAM profiles (Step 3.2A: 1M full / 262k compact).
     const auto full = ComputeGpuSkinningPoolProfile(false);
@@ -1286,12 +1298,15 @@ static void TestVulkanComputeSkinning() {
 }
 
 static void TestStep32B1GbufContractsAndAudit() {
-    // 1. BB_GPU_SKIN_GBUF env parser (strict default Off = 0 in Step 3.2B-1).
-    assert(ParseGpuSkinGbufModeString(nullptr) == GpuSkinGbufMode::Off);
-    assert(ParseGpuSkinGbufModeString("") == GpuSkinGbufMode::Off);
+    // 1. BB_GPU_SKIN_GBUF env parser (Step 3.2E: default Active on `beta`, 0/off/false -> Off).
+    assert(ParseGpuSkinGbufModeString(nullptr) == GpuSkinGbufMode::Active);
+    assert(ParseGpuSkinGbufModeString("") == GpuSkinGbufMode::Active);
     assert(ParseGpuSkinGbufModeString("0") == GpuSkinGbufMode::Off);
     assert(ParseGpuSkinGbufModeString("off") == GpuSkinGbufMode::Off);
-    assert(ParseGpuSkinGbufModeString("bogus") == GpuSkinGbufMode::Off);
+    assert(ParseGpuSkinGbufModeString("OFF") == GpuSkinGbufMode::Off);
+    assert(ParseGpuSkinGbufModeString("false") == GpuSkinGbufMode::Off);
+    assert(ParseGpuSkinGbufModeString("FALSE") == GpuSkinGbufMode::Off);
+    assert(ParseGpuSkinGbufModeString("bogus") == GpuSkinGbufMode::Active);
     assert(ParseGpuSkinGbufModeString("1") == GpuSkinGbufMode::Active);
     assert(ParseGpuSkinGbufModeString("on") == GpuSkinGbufMode::Active);
     assert(ParseGpuSkinGbufModeString("2") == GpuSkinGbufMode::Audit);
@@ -1727,6 +1742,59 @@ static void TestStep32CSkinnedShadowCutout() {
         "(env, 48B ABI, cutout SPX classifier, opaque+cutout pipe reqs, shadow sort order)\n");
 }
 
+static void TestStep32EMaterialRetirementTombstone() {
+    // Step 3.2E: Race-free 2-phase tombstone state machine (`EvaluateGpuSkinMatRetireStep`).
+    //   - Live within grace window (<= 120 frames): Keep
+    //   - Exceeds grace (> 120 frames, retired_unlisted_frame == 0): Phase 1 UnlistPhase1
+    //   - During 4-frame drain (+0..+3 frames after unlist): Keep (slot remains alive for in-flight CPU 1/2!)
+    //   - Revival before +4: clearing `retired_unlisted_frame = 0` & refreshing `last_used_frame` -> Keep
+    //   - At >= +4 frames after unlist: Phase 2 ReleasePhase2
+    //   - Shutdown (`release_all == true`): immediate ReleasePhase2 regardless of timestamps
+    constexpr u64 kGrace = kGpuSkinMatRetireGraceFrames;
+    constexpr u64 kDrain = kGpuSkinMatTombstoneDrainFrames;
+    static_assert(kGrace == 120ULL && kDrain == 4ULL);
+
+    const u64 last_used = 500ULL;
+    // Within grace window [500 .. 620] -> Keep.
+    assert(EvaluateGpuSkinMatRetireStep(500ULL, last_used, 0ULL, false) ==
+           GpuSkinMatRetireAction::Keep);
+    assert(EvaluateGpuSkinMatRetireStep(last_used + kGrace, last_used, 0ULL, false) ==
+           GpuSkinMatRetireAction::Keep);
+
+    // Frame 621 (> grace) -> Phase 1 unlist (slot stays alive!).
+    const u64 unlisted_frame = last_used + kGrace + 1ULL;
+    assert(EvaluateGpuSkinMatRetireStep(unlisted_frame, last_used, 0ULL, false) ==
+           GpuSkinMatRetireAction::UnlistPhase1);
+
+    // Frames +0, +1, +2, +3 after unlist -> MUST stay Keep so in-flight CPU-1/CPU-2 draws resolve!
+    for (u64 d = 0ULL; d < kDrain; ++d) {
+        assert(EvaluateGpuSkinMatRetireStep(unlisted_frame + d, last_used, unlisted_frame, false) ==
+               GpuSkinMatRetireAction::Keep);
+    }
+
+    // Revival on frame +2: clears tombstone (`retired_unlisted_frame = 0`) and updates `last_used`.
+    const u64 revived_frame = unlisted_frame + 2ULL;
+    assert(EvaluateGpuSkinMatRetireStep(revived_frame, revived_frame, 0ULL, false) ==
+           GpuSkinMatRetireAction::Keep);
+    assert(EvaluateGpuSkinMatRetireStep(revived_frame + kDrain, revived_frame, 0ULL, false) ==
+           GpuSkinMatRetireAction::Keep);
+
+    // Without revival, frame +4 (>= unlisted + drain) -> Phase 2 release & erase!
+    assert(EvaluateGpuSkinMatRetireStep(unlisted_frame + kDrain, last_used, unlisted_frame, false) ==
+           GpuSkinMatRetireAction::ReleasePhase2);
+    assert(EvaluateGpuSkinMatRetireStep(unlisted_frame + kDrain + 10ULL, last_used, unlisted_frame,
+                                        false) == GpuSkinMatRetireAction::ReleasePhase2);
+
+    // Shutdown `release_all = true` always releases immediately.
+    assert(EvaluateGpuSkinMatRetireStep(500ULL, 500ULL, 0ULL, true) ==
+           GpuSkinMatRetireAction::ReleasePhase2);
+    assert(EvaluateGpuSkinMatRetireStep(unlisted_frame + 1ULL, last_used, unlisted_frame, true) ==
+           GpuSkinMatRetireAction::ReleasePhase2);
+
+    std::printf(
+        "[test_gpu_skinning] 8. Step 3.2E Default-ON & 2-Phase Material Tombstone PASS\n");
+}
+
 int main() {
     TestEnvVramAndAbi();
     TestSlotAllocatorAndSeqRing();
@@ -1736,6 +1804,7 @@ int main() {
     TestStep32B1GbufContractsAndAudit();
     TestStep32B2ActiveSkinGbufMdi();
     TestStep32CSkinnedShadowCutout();
+    TestStep32EMaterialRetirementTombstone();
     std::printf("[test_gpu_skinning] ALL TESTS PASSED!\n");
     return 0;
 }

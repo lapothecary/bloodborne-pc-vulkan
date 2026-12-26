@@ -5262,8 +5262,13 @@ void DrawSettingsTabBody(bool& keep_open) {
             ImGui::EndDisabled();
             if (skin_gbuf_mode == Vulkan::GpuSkinGbufMode::Off) {
                 ImGui::SameLine();
-                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_SKIN_GBUF=0 at startup)",
-                                                               "(BB_GPU_SKIN_GBUF=0 при старте)"));
+                if (!Vulkan::BindlessRegistry::IsAvailableGlobal()) {
+                    ImGui::TextDisabled("%s", BbSettings::MenuText("(Bindless unavailable)",
+                                                                   "(Bindless недоступен)"));
+                } else {
+                    ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GPU_SKIN_GBUF=0 at startup)",
+                                                                   "(BB_GPU_SKIN_GBUF=0 при старте)"));
+                }
             } else if (skin_gbuf_mode == Vulkan::GpuSkinGbufMode::Audit ||
                        skin_mode != Vulkan::GpuSkinningMode::Active) {
                 ImGui::SameLine();

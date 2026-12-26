@@ -736,6 +736,7 @@ private:
         u32 bindless_mat_id{0u};
         u64 first_seen_frame{0u};
         u64 last_used_frame{0u};
+        u64 retired_unlisted_frame{0u}; ///< Step 3.2E: non-zero during 4-frame Phase 1 tombstone
     };
     std::unordered_map<u64, CachedGbufMaterial> gbuf_mat_cache_;
     std::unordered_set<u64> gbuf_mat_logged_keys_;
@@ -746,8 +747,14 @@ private:
     u64 first_gbuf_seen_frame_{0u};
     GpuSkinGbufTargetAudit gbuf_target_audit_{};
 
+    [[nodiscard]] bool ShouldLogVerboseDiagnostics() const noexcept {
+        return mode_ == GpuSkinningMode::Audit || gbuf_mode_ == GpuSkinGbufMode::Audit ||
+               periodic_log_enabled_;
+    }
+
     bool gpu_ready_{false};
     bool gpu_init_failed_{false};
+    bool periodic_log_enabled_{false};
     bool shadow_base_ready_{false};
     bool shadow_cutout_enabled_{true};
     bool shadow_cutout_res_ready_{false};

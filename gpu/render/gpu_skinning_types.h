@@ -36,17 +36,19 @@
 
 namespace Vulkan {
 
-/// Runtime mode for `BB_GPU_SKINNING` (Stage 3 Step 3.1 default = `Off`, 0 B VRAM / 0.000 ms).
+/// Runtime mode for `BB_GPU_SKINNING` (Stage 3 Step 3.2E default = `Active` on `beta`;
+/// explicit `0`/`off`/`false` disables cleanly with 0 B VRAM / 0.000 ms CPU/GPU).
 enum class GpuSkinningMode : u8 {
-    Off = 0,    ///< Disabled (default in Step 3.1: 0 B VRAM, 0 CPU/GPU overhead).
-    Active = 1, ///< Enabled (Phase A: same compute + audit path; Phase B will switch draws).
+    Off = 0,    ///< Disabled (0 B VRAM, 0 CPU/GPU overhead).
+    Active = 1, ///< Enabled by default: compute skinning + Shadow/Cutout/G-Buffer/Velocity MDI.
     Audit = 2,  ///< Dry-Run Audit: runs compute skinning + CPU-ref readback check + 5s telemetry.
 };
 
-/// Parses `BB_GPU_SKINNING` from an optional C-string (defaults to `Off` in Step 3.1).
+/// Parses `BB_GPU_SKINNING` from an optional C-string (defaults to `Active` on `beta`, matching
+/// `ParseShadowMdiModeEnv` / `ParseGbufMdiModeEnv` / `ParseClusteredLightsModeEnv`).
 [[nodiscard]] inline GpuSkinningMode ParseGpuSkinningModeString(const char* raw) noexcept {
     if (!raw || raw[0] == '\0') {
-        return GpuSkinningMode::Off;
+        return GpuSkinningMode::Active;
     }
     if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "off") == 0 ||
         std::strcmp(raw, "OFF") == 0 || std::strcmp(raw, "false") == 0 ||
@@ -64,18 +66,18 @@ enum class GpuSkinningMode : u8 {
         std::strcmp(raw, "DRYRUN") == 0) {
         return GpuSkinningMode::Audit;
     }
-    return GpuSkinningMode::Off;
+    return GpuSkinningMode::Active;
 }
 
 [[nodiscard]] inline GpuSkinningMode ParseGpuSkinningModeEnv() noexcept {
     return ParseGpuSkinningModeString(std::getenv("BB_GPU_SKINNING"));
 }
 
-/// Runtime mode for `BB_GPU_SKIN_GBUF` (Step 3.2B-1 default = `Off`, 0 B VRAM / 0.000 ms).
-/// Step 3.2B-1 runs Phase A Dry-Run Audit (no G-Buffer draws, no legacy skips) for `Audit`/`Active`.
+/// Runtime mode for `BB_GPU_SKIN_GBUF` (Step 3.2E default = `Active` whenever `BB_GPU_SKINNING`
+/// is enabled and `BindlessRegistry` is available; explicit `0`/`off`/`false` disables cleanly).
 enum class GpuSkinGbufMode : u8 {
-    Off = 0,    ///< Disabled (default: zero G-Buffer audit/registration overhead).
-    Active = 1, ///< Reserved for Step 3.2B-2 live Skinned G-Buffer MDI (runs Dry-Run Audit in 3.2B-1).
+    Off = 0,    ///< Disabled (zero G-Buffer audit/registration overhead).
+    Active = 1, ///< Enabled by default: live Skinned G-Buffer MDI + deterministic RT7 Character MV.
     Audit = 2,  ///< Dry-Run Audit: classifies `0x3e` skinned candidates, probes Bindless & targets.
 };
 
@@ -86,6 +88,24 @@ enum class GpuSkinGbufMode : u8 {
 
 [[nodiscard]] inline GpuSkinGbufMode ParseGpuSkinGbufModeEnv() noexcept {
     return ParseGpuSkinGbufModeString(std::getenv("BB_GPU_SKIN_GBUF"));
+}
+
+/// Optional verbose periodic 5s diagnostic log toggle `BB_GPU_SKIN_LOG` (Step 3.2E):
+/// defaults to `false` in production `Active` mode (`Audit` mode always enables periodic logs).
+[[nodiscard]] inline bool ParseGpuSkinLogString(const char* raw) noexcept {
+    if (!raw || raw[0] == '\0') {
+        return false;
+    }
+    if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "on") == 0 ||
+        std::strcmp(raw, "ON") == 0 || std::strcmp(raw, "true") == 0 ||
+        std::strcmp(raw, "TRUE") == 0) {
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] inline bool ParseGpuSkinLogEnv() noexcept {
+    return ParseGpuSkinLogString(std::getenv("BB_GPU_SKIN_LOG"));
 }
 
 /// Optional isolation toggle `BB_GPU_SKIN_SHADOW_CUTOUT` (Step 3.2C): defaults to `true` when
@@ -104,6 +124,42 @@ enum class GpuSkinGbufMode : u8 {
 
 [[nodiscard]] inline bool ParseGpuSkinShadowCutoutEnv() noexcept {
     return ParseGpuSkinShadowCutoutString(std::getenv("BB_GPU_SKIN_SHADOW_CUTOUT"));
+}
+
+/// 2-phase race-free retirement state machine for CPU-3 Bindless material cache entries shared
+/// with CPU-1's lock-free `IsGbufMatReadyGlobal` lookup (Step 3.2E):
+///   - Phase 1 (`retired_unlisted_frame == 0` && `cur_frame - last_used_frame > grace_frames`):
+///     unlist from CPU-1 ready set and stamp `retired_unlisted_frame = cur_frame` while keeping
+///     the cache entry & Bindless material slot alive for any in-flight CPU-1/CPU-2 snapshot.
+///   - Revival: touching the material before Phase 2 clears `retired_unlisted_frame = 0` and
+///     re-lists it cleanly without reallocating a Bindless slot.
+///   - Phase 2 (`retired_unlisted_frame != 0` && `cur_frame >= retired_unlisted_frame + drain`):
+///     all in-flight frames drained -> release Bindless slot and erase cache entry.
+enum class GpuSkinMatRetireAction : u8 {
+    Keep = 0,
+    UnlistPhase1 = 1,
+    ReleasePhase2 = 2,
+};
+
+inline constexpr u64 kGpuSkinMatRetireGraceFrames = 120ULL;
+inline constexpr u64 kGpuSkinMatTombstoneDrainFrames = 4ULL;
+
+[[nodiscard]] constexpr GpuSkinMatRetireAction EvaluateGpuSkinMatRetireStep(
+    u64 cur_frame, u64 last_used_frame, u64 retired_unlisted_frame, bool release_all,
+    u64 grace_frames = kGpuSkinMatRetireGraceFrames,
+    u64 drain_frames = kGpuSkinMatTombstoneDrainFrames) noexcept {
+    if (release_all) {
+        return GpuSkinMatRetireAction::ReleasePhase2;
+    }
+    if (retired_unlisted_frame != 0ULL) {
+        return (cur_frame >= retired_unlisted_frame + drain_frames)
+                   ? GpuSkinMatRetireAction::ReleasePhase2
+                   : GpuSkinMatRetireAction::Keep;
+    }
+    if (cur_frame > last_used_frame && (cur_frame - last_used_frame) > grace_frames) {
+        return GpuSkinMatRetireAction::UnlistPhase1;
+    }
+    return GpuSkinMatRetireAction::Keep;
 }
 
 /// Optional isolation kill-switch `BB_GPU_SKIN_VEL` (Step 3.2D): defaults to `true` whenever
