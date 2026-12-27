@@ -127,19 +127,19 @@ static void TestEnvVramAndAbi() {
     assert(ParseGpuSkinLogString("on"));
     assert(ParseGpuSkinLogString("true"));
 
-    // Compact (<= 6.5 GiB) vs Full VRAM profiles (Step 3.2A: 1M full / 262k compact).
+    // Compact (<= 6.5 GiB) vs Full VRAM profiles (1.5M full / 262k compact).
     const auto full = ComputeGpuSkinningPoolProfile(false);
     const auto compact = ComputeGpuSkinningPoolProfile(true);
-    assert(!full.tight_vram && full.max_vertices == 1'048'576u && full.max_tasks == 4'096u &&
+    assert(!full.tight_vram && full.max_vertices == 1'572'864u && full.max_tasks == 4'096u &&
            full.max_bones == 32'768u);
     assert(compact.tight_vram && compact.max_vertices == 262'144u && compact.max_tasks == 1'024u &&
            compact.max_bones == 8'192u);
-    assert(full.PingPongVramBytes() == 64ULL * 1024ULL * 1024ULL);
+    assert(full.PingPongVramBytes() == 96ULL * 1024ULL * 1024ULL);
     assert(compact.PingPongVramBytes() == 16ULL * 1024ULL * 1024ULL);
     assert(compact.TotalBudgetBytes() < 20ULL * 1024ULL * 1024ULL);
-    assert(full.TotalBudgetBytes() < 75ULL * 1024ULL * 1024ULL);
+    assert(full.TotalBudgetBytes() < 110ULL * 1024ULL * 1024ULL);
     assert(compact.TotalBudgetBytes() < full.TotalBudgetBytes());
-    assert(Cpu1SafeVertexBudget(full.max_vertices) == 917'504u);
+    assert(Cpu1SafeVertexBudget(full.max_vertices) == 1'376'256u);
     assert(Cpu1SafeVertexBudget(compact.max_vertices) == 229'376u);
 
     // Live A/B predicate & exact FLVER2 LOD resolver checks.
@@ -582,7 +582,7 @@ static void TestMeshEntrySkinnedPredicateAndCollector(Vulkan::Instance& instance
         *reinterpret_cast<u32*>(vb_small_gpu.data() + 0x2cu) = 4096u;
         alignas(16) std::array<u8, 0x50u> vb_huge_gpu{};
         *reinterpret_cast<u64*>(vb_huge_gpu.data() + 0x20u) = 0x22340000ULL;
-        *reinterpret_cast<u32*>(vb_huge_gpu.data() + 0x2cu) = 1'200'000u * 44u;
+        *reinterpret_cast<u32*>(vb_huge_gpu.data() + 0x2cu) = 1'600'000u * 44u;
 
         alignas(16) std::array<u8, 2u * 0x90u> vb_table{};
         auto init_vb = [&](u32 idx, const u8* gpu_obj, u32 vcnt) {
@@ -595,7 +595,7 @@ static void TestMeshEntrySkinnedPredicateAndCollector(Vulkan::Instance& instance
             *reinterpret_cast<u32*>(vb + 0x7cu) = vcnt;
         };
         init_vb(0u, vb_small_gpu.data(), 32u);
-        init_vb(1u, vb_huge_gpu.data(), 1'200'000u);
+        init_vb(1u, vb_huge_gpu.data(), 1'600'000u);
 
         // Synthetic IB table (stride 0x20): TriangleList (4), u16 (0x39), CullBack (2), 36 indices
         alignas(16) std::array<u8, 0x50u> ib_gpu_obj{};
@@ -713,7 +713,7 @@ static void TestMeshEntrySkinnedPredicateAndCollector(Vulkan::Instance& instance
         assert(!r_mixed.skip_entire_shadow_emit);
         assert(r_mixed.clear_vis_lo == 1ULL && r_mixed.clear_vis_hi == 0ULL);
 
-        // Over-budget model (1.2M verts > safe CPU-1 budget): NEVER admitted, NEVER skipped!
+        // Over-budget model (1.6M verts > safe CPU-1 budget): NEVER admitted, NEVER skipped!
         const auto r_huge = CollectGpuSkinningModelGlobal(
             ent_huge.data(), mr_huge.data(), sc_huge.data(), nullptr, 0ULL, ~0ULL, ~0ULL, 3u,
             0ULL, 0u, 0x87u, ~0ULL, ~0ULL, true);

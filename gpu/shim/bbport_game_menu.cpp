@@ -543,18 +543,29 @@ inline bool IsEffectsLightSlider(int item_idx) noexcept {
 }
 inline int BuildVisibleEffectsList(int (&out)[TotalEffectsItems]) {
     int n = 0;
+    // 1) Lighting & Shadows
+    out[n++] = FxSsao;
+    out[n++] = FxDynShadows;
+    out[n++] = FxPcss;
+    out[n++] = FxContactShadows;
+    out[n++] = FxSsr;
+    out[n++] = FxSsgi;
+    // 2) PostFX & Fire
+    out[n++] = FxBloom;
+    out[n++] = FxDof;
+    out[n++] = FxMbCam;
+    out[n++] = FxMbObj;
     out[n++] = FxCa;
     if (BbSettings::EffectiveCaPercent() > 0) {
         out[n++] = FxCaStyle;
     }
-    for (int id = FxDof; id <= FxHeatHaze; ++id) {
-        if (id == FxGtao) continue; // Unified into FxSsao (Off / Default / Enhanced)
-        out[n++] = id;
-    }
+    out[n++] = FxHeatHaze;
     out[n++] = FxFireFlicker;
-    for (int id = FxPlayerLight; id <= FxTorchLight; ++id) {
-        out[n++] = id;
-    }
+    // 3) Player & Held Lights
+    out[n++] = FxPlayerLight;
+    out[n++] = FxCoopLight;
+    out[n++] = FxHandLantern;
+    out[n++] = FxTorchLight;
     return n;
 }
 inline int ActiveEffectsItemCount() {

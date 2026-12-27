@@ -214,7 +214,7 @@ std::atomic<bool> g_gpu_skin_gbuf_enabled{false};
 std::atomic<u8> g_gpu_skin_gbuf_mode{static_cast<u8>(GpuSkinGbufMode::Off)};
 std::atomic<bool> g_gpu_skin_gbuf_bindless_avail{false};
 std::atomic<u64> g_cpu1_pending_seq{1ULL};
-std::atomic<u32> g_gpu_skinning_max_verts{1'048'576u};
+std::atomic<u32> g_gpu_skinning_max_verts{1'572'864u};
 std::atomic<u32> g_gpu_skinning_max_tasks{4'096u};
 std::atomic<u32> g_gpu_skinning_max_bones{32'768u};
 std::mutex g_gbuf_spx_rej_mutex;

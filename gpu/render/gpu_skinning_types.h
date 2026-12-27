@@ -383,7 +383,7 @@ static_assert(sizeof(GpuSkinBone3x4) == 48u);
 /// VRAM-tier pool profile (`tight_vram == true` for <= 6.5 GiB GPUs per Issue #81 hardening).
 struct GpuSkinningPoolProfile {
     bool tight_vram{false};
-    u32 max_vertices{1'048'576u}; ///< Per ping-pong VB bank (x2 banks x 32 B = 64 MiB full / 16 MiB compact)
+    u32 max_vertices{1'572'864u}; ///< Per ping-pong VB bank (x2 banks x 32 B = 96 MiB full / 16 MiB compact)
     u32 max_tasks{4'096u};        ///< Per frame-in-flight Stream ring slot
     u32 max_bones{32'768u};       ///< Per frame-in-flight Stream ring slot
     u32 frames_in_flight{kGpuSkinningFramesInFlight};
@@ -414,8 +414,8 @@ struct GpuSkinningPoolProfile {
         p.max_tasks = 1'024u;      // 256 KiB Stream (4 x 64 KiB)
         p.max_bones = 8'192u;      // 1.5 MiB Stream (4 x 384 KiB)
     } else {
-        // > 6.5 GiB GPUs: ~71.0 MiB total (eliminates 524k Central Yharnam overflow with 2x headroom).
-        p.max_vertices = 1'048'576u; // 64.0 MiB DeviceLocal (2 x 32.0 MiB ping-pong)
+        // > 6.5 GiB GPUs: ~103.0 MiB total (1.5M verts gives >1.5x headroom over 903k bonfire peak).
+        p.max_vertices = 1'572'864u; // 96.0 MiB DeviceLocal (2 x 48.0 MiB ping-pong)
         p.max_tasks = 4'096u;        // 1.0 MiB Stream (4 x 256 KiB)
         p.max_bones = 32'768u;       // 6.0 MiB Stream (4 x 1.5 MiB)
     }

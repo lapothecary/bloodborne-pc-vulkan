@@ -3049,18 +3049,423 @@ void DrawSettingsTabBody(bool& keep_open) {
     auto& s = BbSettings::Get();
             ToyPadSection();
 
-            ImGui::SeparatorText(BbSettings::MenuText("Anti-Aliasing & Upscaler", "Сглаживание и апскейлер"));
+            ImGui::SeparatorText(
+                BbSettings::MenuText("Display & Frame Rate", "Экран и частота кадров"));
+    // The aspect ratio first; its resolutions follow (another one keeps the height).
+    const auto aspect_label = [](int a) {
+        if (a != BbSettings::AspectAuto) return std::string(BbSettings::AspectKey(a));
+        return std::string(BbSettings::MenuText("Auto", "Авто")) + " (" +
+               BbSettings::AspectKey(BbSettings::ResolvedAspect(a)) + ")";
+    };
+    const int aspect = s.aspect;
+    if (ImGui::BeginCombo(BbSettings::MenuText("Aspect ratio", "Соотношение сторон"),
+                          aspect_label(aspect).c_str())) {
+        for (int a = 0; a < BbSettings::AspectCount; ++a) {
+            if (ImGui::Selectable(aspect_label(a).c_str(), a == aspect)) {
+                Store(s.output_res,
+                      BbSettings::PackSize(BbSettings::NearestOutput(a, BbSettings::CurrentOutput())),
+                      true);
+                Store(s.aspect, a, true);
+            }
+        }
+        ImGui::EndCombo();
+    }
+    const auto size_label = [](BbSettings::OutputSize o) {
+        return std::to_string(o.width) + " x " + std::to_string(o.height);
+    };
+    const auto current = BbSettings::CurrentOutput();
+    if (ImGui::BeginCombo(BbSettings::MenuText("Resolution", "Разрешение"),
+                          size_label(current).c_str())) {
+        for (const auto& o : BbSettings::Outputs(s.aspect)) {
+            if (ImGui::Selectable(size_label(o).c_str(), o == current)) {
+                if (o != current) {
+                    s.output_res_auto = false;
+                }
+                Store(s.output_res, BbSettings::PackSize(o), true);
+            }
+        }
+        ImGui::EndCombo();
+    }
+    {
+        const char* wm_labels[] = {
+            BbSettings::MenuText("Fullscreen", "Полный экран"),
+            BbSettings::MenuText("Borderless Windowed", "Окно без рамки"),
+            BbSettings::MenuText("Windowed", "В окне")};
+        int wm = std::clamp(s.window_mode.load(), 0, BbSettings::WindowModeCount - 1);
+        if (ImGui::Combo(BbSettings::MenuText("Window mode", "Режим экрана"), &wm, wm_labels, 3)) {
+            s.window_mode_chosen = true;
+            Store(s.window_mode, wm, true);
+        }
+    }
+    {
+        static const int base_steps[] = {-1, 0, 15, 30, 60, 72, 75, 90, 100, 120, 144, 165, 170,
+                                         180, 200, 240, 280, 300, 360, 480};
+        std::vector<int> steps(std::begin(base_steps), std::end(base_steps));
+        const int mon_hz = BbSettings::MonitorRefreshHz();
+        if (mon_hz >= 30 && std::find(steps.begin(), steps.end(), mon_hz) == steps.end()) {
+            steps.push_back(mon_hz);
+            std::sort(steps.begin() + 2, steps.end());
+        }
+        const bool is_auto = s.fps_limit_auto.load(std::memory_order_relaxed);
+        const int cur_limit = BbFrameRate::Limit();
+        int index = -1;
+        if (is_auto) {
+            index = 0;
+        } else {
+            for (int i = 1; i < int(steps.size()); ++i) {
+                if (steps[i] == cur_limit) {
+                    index = i;
+                    break;
+                }
+            }
+        }
+        const int fg_mult = BbSettings::FrameGenMultiplier(BbSettings::EffectiveFrameGen());
+        const bool fg_ui = fg_mult > 1;
+        auto format_fps_step = [&](int val) -> std::string {
+            if (val < 0) {
+                if (mon_hz >= 30) {
+                    char buf[64];
+                    if (fg_ui && mon_hz >= 60) {
+                        const int base_hz = std::max(30, mon_hz / fg_mult);
+                        std::snprintf(buf, sizeof(buf),
+                                      BbSettings::MenuText("Auto (%d -> %d Hz FG)",
+                                                           "Авто (%d -> %d Гц FG)"),
+                                      base_hz, base_hz * fg_mult);
+                    } else {
+                        std::snprintf(buf, sizeof(buf),
+                                      BbSettings::MenuText("Auto (%d Hz)", "Авто (%d Гц)"), mon_hz);
+                    }
+                    return buf;
+                }
+                return BbSettings::MenuText("Auto", "Авто");
+            }
+            if (val == 0) {
+                return BbSettings::MenuText("Uncapped (Unlimited)", "Без лимита (Анлимит)");
+            }
+            if (fg_ui) {
+                char buf[64];
+                if (mon_hz >= 60 && val >= mon_hz) {
+                    const int base_hz = std::max(30, val / fg_mult);
+                    std::snprintf(buf, sizeof(buf), "%d -> %d FPS (FG)", base_hz, base_hz * fg_mult);
+                } else {
+                    std::snprintf(buf, sizeof(buf), "%d -> %d FPS (FG)", val, val * fg_mult);
+                }
+                return buf;
+            }
+            return std::to_string(val);
+        };
+        std::string combo_preview;
+        if (index >= 0) {
+            combo_preview = format_fps_step(steps[index]);
+        } else {
+            char buf[48];
+            std::snprintf(buf, sizeof(buf),
+                          BbSettings::MenuText("%d FPS (Custom)", "%d FPS (Свой)"), cur_limit);
+            combo_preview = buf;
+        }
+        if (ImGui::BeginCombo(
+                BbSettings::MenuText("Frame rate limit (F3: 30 FPS toggle)",
+                                     "Лимит кадров (F3: 30 FPS вкл/выкл)"),
+                combo_preview.c_str())) {
+            for (int i = 0; i < int(steps.size()); ++i) {
+                const std::string lbl = format_fps_step(steps[i]);
+                if (ImGui::Selectable(lbl.c_str(), i == index)) {
+                    if (steps[i] < 0) {
+                        const int target = (mon_hz >= 30) ? mon_hz : 0;
+                        s.fps_limit_auto = true;
+                        Store(s.fps_limit, target, true);
+                        BbFrameRate::SetLimit(target);
+                    } else {
+                        s.fps_limit_auto = false;
+                        Store(s.fps_limit, steps[i], true);
+                        BbFrameRate::SetLimit(steps[i]);
+                    }
+                }
+            }
+            ImGui::EndCombo();
+        }
+        int custom_fps = cur_limit;
+        if (ImGui::SliderInt(BbSettings::MenuText("Custom FPS (Ctrl+click to type)",
+                                                  "Точный FPS (Ctrl+клик — ввести число)"),
+                             &custom_fps, 0, 5000,
+                             custom_fps == 0
+                                 ? BbSettings::MenuText("%d (Uncapped)", "%d (Без лимита)")
+                                 : "%d FPS")) {
+            if (custom_fps > 0 && custom_fps < 5) custom_fps = 5;
+            s.fps_limit_auto = false;
+            Store(s.fps_limit, custom_fps, true);
+            BbFrameRate::SetLimit(custom_fps);
+        }
+        if (!fg_ui && mon_hz >= 90) {
+            // Surface clean integer divisors of the active display refresh rate (e.g. 60 / 120 on
+            // 120 Hz, 72 / 144 on 144 Hz) so non-VRR players avoid 3:2 / 4:3 scanout judder.
+            std::string divs;
+            for (int d = 4; d >= 1; --d) {
+                if ((mon_hz % d) == 0) {
+                    const int hz_div = mon_hz / d;
+                    if (hz_div >= 60) {
+                        if (!divs.empty()) divs += " / ";
+                        divs += std::to_string(hz_div);
+                    }
+                }
+            }
+            if (!divs.empty()) {
+                ImGui::TextDisabled(
+                    BbSettings::MenuText("Smooth non-VRR caps for %d Hz: %s FPS",
+                                         "Плавные лимиты без VRR для %d Гц: %s FPS"),
+                    mon_hz, divs.c_str());
+            }
+        }
+        {
+            static const int bg_steps[] = {0, 15, 30, 60, 72, 75, 90, 100, 120, 144, 165, 170,
+                                           180, 200, 240, 280, 300, 360, 480};
+            const int cur_bg = std::max(0, s.background_fps_limit.load(std::memory_order_relaxed));
+            auto fmt_bg = [&](int v) -> std::string {
+                return v <= 0 ? std::string(BbSettings::MenuText("Off", "Выкл"))
+                              : (std::to_string(v) + " FPS");
+            };
+            const std::string bg_preview = fmt_bg(cur_bg);
+            if (ImGui::BeginCombo(BbSettings::MenuText("Background FPS", "Фоновый FPS"),
+                                  bg_preview.c_str())) {
+                for (int v : bg_steps) {
+                    const std::string lbl = fmt_bg(v);
+                    if (ImGui::Selectable(lbl.c_str(), v == cur_bg)) {
+                        Store(s.background_fps_limit, v, true);
+                        BbFrameRate::SetBackgroundLimit(v);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+        }
+        Hint(BbSettings::MenuText(
+            "Saved in bbport.ini. Auto matches your monitor Hz, 0 = uncapped, or Ctrl+click slider to type "
+            "any exact target (e.g. 165, 170, 180). At 30 FPS the cinematic of Laurence does not hang.",
+            "Сохраняется в bbport.ini. Авто подбирает герцовку монитора, 0 — без лимита, либо Ctrl+клик по ползунку "
+            "для ввода точного числа. На 30 FPS кинематика Лоуренса не зависает."));
+    }
+    {
+        const char* vs_labels[] = {
+            BbSettings::MenuText("Fast (Default)", "Быстрый (по умолч.)"),
+            BbSettings::MenuText("On (VSync)", "Вкл (VSync)"),
+            BbSettings::MenuText("Off (G-Sync / FreeSync)", "Выкл (G-Sync / FreeSync)")};
+        int vs = std::clamp(s.vsync_mode.load(), 0, BbSettings::VsyncModeCount - 1);
+        if (ImGui::Combo(BbSettings::MenuText("VSync", "Вертикальная синхронизация"), &vs,
+                         vs_labels, 3)) {
+            s.vsync_mode_chosen = true;
+            Store(s.vsync_mode, vs, true);
+            s.swapchain_generation.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    {
+        const int ll_backend = s.low_latency_backend.load(std::memory_order_relaxed);
+        if (ll_backend == BbSettings::LowLatencyBackendNvReflex) {
+            const bool fg_forces_reflex =
+                BbSettings::IsDlssFrameGen(BbSettings::EffectiveFrameGen());
+            int eff_ll = Vulkan::LowLatency::EffectiveMode(
+                ll_backend, s.low_latency.load(std::memory_order_relaxed));
+            if (fg_forces_reflex) {
+                const char* ll_fg_labels[] = {
+                    BbSettings::MenuText("On (Required by DLSS FG)", "Вкл (нужно для DLSS FG)"),
+                    BbSettings::MenuText("On + Boost", "Вкл + Boost")};
+                int ll_idx = (eff_ll == BbSettings::LowLatencyBoost) ? 1 : 0;
+                if (ImGui::Combo(BbSettings::MenuText("NVIDIA Reflex", "NVIDIA Reflex"), &ll_idx,
+                                 ll_fg_labels, 2)) {
+                    const int next_ll =
+                        (ll_idx == 1) ? BbSettings::LowLatencyBoost : BbSettings::LowLatencyOn;
+                    Store(s.low_latency, next_ll, true);
+                    BbSettings::Save();
+                    Vulkan::LowLatency::SyncModeIfChanged();
+                    BbSysInfo::LogSettingsIfChanged();
+                }
+            } else {
+                const char* ll_labels[] = {
+                    BbSettings::MenuText("Off", "Выкл"),
+                    BbSettings::MenuText("On", "Вкл"),
+                    BbSettings::MenuText("On + Boost", "Вкл + Boost")};
+                int ll = std::clamp(s.low_latency.load(std::memory_order_relaxed), 0,
+                                    BbSettings::LowLatencyCount - 1);
+                if (ImGui::Combo(BbSettings::MenuText("NVIDIA Reflex", "NVIDIA Reflex"), &ll,
+                                 ll_labels, 3)) {
+                    Store(s.low_latency, ll, true);
+                    BbSettings::Save();
+                    Vulkan::LowLatency::SyncModeIfChanged();
+                    BbSysInfo::LogSettingsIfChanged();
+                }
+            }
+            const std::uint32_t pc_us =
+                BbStats::reflex_pc_latency_us.load(std::memory_order_relaxed);
+            if (eff_ll != BbSettings::LowLatencyOff && pc_us > 0) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("(%.1f ms PC)", double(pc_us) / 1000.0);
+            }
+        } else if (ll_backend == BbSettings::LowLatencyBackendAmdAntiLag) {
+            const char* ll_labels[] = {
+                BbSettings::MenuText("Off", "Выкл"),
+                BbSettings::MenuText("On", "Вкл")};
+            int ll =
+                s.low_latency.load(std::memory_order_relaxed) != BbSettings::LowLatencyOff ? 1 : 0;
+            if (ImGui::Combo(BbSettings::MenuText("AMD Anti-Lag 2", "AMD Anti-Lag 2"), &ll,
+                             ll_labels, 2)) {
+                Store(s.low_latency, ll, true);
+                BbSettings::Save();
+                Vulkan::LowLatency::SyncModeIfChanged();
+                BbSysInfo::LogSettingsIfChanged();
+            }
+            if (ll != 0) {
+                if (Vulkan::LowLatency::IsAmdWatchdogPaused()) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%s", BbSettings::MenuText("(Paused: driver stall)",
+                                                                   "(Пауза: задержка драйвера)"));
+                } else if (Vulkan::LowLatency::IsAmdFrameGenAutoPaused()) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled(
+                        "%s", BbSettings::MenuText("(Auto-Off while Frame Gen active)",
+                                                   "(Авто-выкл при генерации кадров)"));
+                } else if (Vulkan::LowLatency::IsAmdCappedAutoPaused()) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%s", BbSettings::MenuText("(Auto-Off while FPS capped)",
+                                                                   "(Авто-выкл при лимите FPS)"));
+                }
+            }
+        } else {
+            ImGui::BeginDisabled(true);
+            const char* unavail = BbSettings::MenuText("Unavailable", "Недоступно");
+            int zero = 0;
+            ImGui::Combo(BbSettings::MenuText("Low Latency", "Низкая задержка"), &zero, &unavail, 1);
+            ImGui::EndDisabled();
+        }
+    }
+    Hint(BbSettings::MenuText(
+        "The output frame, UI, and 3D G-Buffer resolution update on the next frame boundary "
+        "(full Yebis2 post-FX buffer reallocation applies on restart). Another aspect ratio "
+        "widens the view while keeping UI anchored to screen edges.",
+        "Размер кадра, интерфейса и 3D G-Buffer меняется на следующем кадре (полное "
+        "перевыделение буферов постобработки Yebis2 — после перезапуска). Другое соотношение "
+        "сторон расширяет обзор, оставляя интерфейс у краёв экрана."));
+    if (Checkbox(BbSettings::MenuText("Native HDR10 Output (Rec.2020 ST.2084 PQ)",
+                                      "Настоящий HDR10 вывод (Rec.2020 ST.2084 PQ)"),
+                 s.hdr_output)) {
+        s.swapchain_generation.fetch_add(1, std::memory_order_relaxed);
+    }
+    Hint(BbSettings::MenuText(
+        "Switches the Vulkan swapchain live to 10-bit HDR10 (ST.2084 PQ) with BT.2390 highlight "
+        "roll-off for torches, bonfires, and moonlight. Requires HDR enabled in OS display settings.",
+        "Переключает Vulkan swapchain на лету в 10-битный HDR10 (ST.2084 PQ) с плавным BT.2390 "
+        "расширением яркости факелов, костров и луны. Для эффекта включи HDR в настройках ОС."));
+    if (s.hdr_output.load(std::memory_order_relaxed)) {
+        ImGui::Indent(16.0f);
+        if (s.hdr_swapchain_active.load(std::memory_order_relaxed)) {
+            ImGui::TextColored(
+                ImVec4(0.45f, 0.92f, 0.55f, 1.0f), "%s",
+                s.hdr_native.load(std::memory_order_relaxed)
+                    ? BbSettings::MenuText("Active: 10-bit ST.2084 PQ (Pre-Tonemap FP16)",
+                                           "Активно: 10-бит ST.2084 PQ (Pre-Tonemap FP16)")
+                    : BbSettings::MenuText("Active: 10-bit ST.2084 PQ (BT.2390 ITMO)",
+                                           "Активно: 10-бит ST.2084 PQ (BT.2390 ITMO)"));
+        } else {
+            ImGui::TextColored(
+                ImVec4(1.0f, 0.72f, 0.30f, 1.0f), "%s",
+                BbSettings::MenuText(
+                    "HDR10 swapchain not advertised by display (enable HDR in OS / Wayland)",
+                    "Дисплей не отдал HDR10 swapchain (включи HDR в настройках ОС / Wayland)"));
+        }
+        Checkbox(BbSettings::MenuText("Pre-Tonemap Native HDR10 (FP16 Highlights)",
+                                      "Нативный Pre-Tonemap HDR10 (FP16 хайлайты)"),
+                 s.hdr_native);
+        Hint(BbSettings::MenuText(
+            "Captures true unclipped FP16 scene radiance before tonemapping (post-AA/upscaling) "
+            "preserving fiery chromaticity and locking HUD & menus strictly to Paper White.",
+            "Захватывает настоящий линейный FP16 свет до тонмаппинга (после сглаживания/апскейла), "
+            "сохраняя насыщенный цвет огня и фиксируя HUD и меню строго на уровне Paper White."));
+        float peak_nits = s.hdr_peak_nits.load(std::memory_order_relaxed);
+        ImGui::SetNextItemWidth(220.0f * base_scale);
+        if (ImGui::SliderFloat(
+                BbSettings::MenuText("Peak Brightness (nits)", "Пиковая яркость (нит)"),
+                &peak_nits, 300.0f, 4000.0f, "%.0f nit")) {
+            peak_nits = std::round(std::clamp(peak_nits, 300.0f, 4000.0f) / 10.0f) * 10.0f;
+            s.hdr_peak_nits.store(peak_nits, std::memory_order_relaxed);
+            s.hdr_peak_chosen.store(true, std::memory_order_relaxed);
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            BbSettings::Save();
+        }
+        const float os_peak = s.display_hdr_peak_nits.load(std::memory_order_relaxed);
+        if (os_peak >= 300.0f) {
+            ImGui::SameLine();
+            ImGui::TextDisabled(BbSettings::MenuText("(Display: %.0f)", "(Экран: %.0f)"),
+                                double(os_peak));
+        }
+        float paper_white = s.hdr_paper_white.load(std::memory_order_relaxed);
+        ImGui::SetNextItemWidth(220.0f * base_scale);
+        if (ImGui::SliderFloat(
+                BbSettings::MenuText("Paper White / UI (nits)", "Белый / интерфейс (нит)"),
+                &paper_white, 80.0f, 500.0f, "%.0f nit")) {
+            paper_white = std::round(std::clamp(paper_white, 80.0f, 500.0f) / 10.0f) * 10.0f;
+            s.hdr_paper_white.store(paper_white, std::memory_order_relaxed);
+            s.hdr_paper_white_chosen.store(true, std::memory_order_relaxed);
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            BbSettings::Save();
+        }
+        if (s.hdr_native.load(std::memory_order_relaxed)) {
+            float color_pres = s.hdr_color_preserve.load(std::memory_order_relaxed);
+            ImGui::SetNextItemWidth(220.0f * base_scale);
+            if (ImGui::SliderFloat(
+                    BbSettings::MenuText("Highlight Color Preservation",
+                                         "Насыщенность ярких огней"),
+                    &color_pres, 0.0f, 1.0f, "%.2f")) {
+                s.hdr_color_preserve.store(std::clamp(color_pres, 0.0f, 1.0f),
+                                           std::memory_order_relaxed);
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                BbSettings::Save();
+            }
+        }
+        ImGui::Unindent(16.0f);
+    }
+    Checkbox(BbSettings::MenuText("True Black / OLED Contrast De-Haze & Vibrance",
+                                  "Глубокий чёрный (True Black / OLED), анти-дымка и сочность"),
+             s.true_black_hdr);
+    Hint(BbSettings::MenuText(
+        "Removes the 2015 PS4 LCD washed-out black floor (~1.1% grey haze) after 3D LUT color "
+        "grading with a smooth toe curve and subtle blood/gold vibrance boost.",
+        "Убирает серую пелену (~1.1% подъём чёрного под LCD 2015 года) после цветокоррекции "
+        "3D LUT с мягкой S-кривой контраста и подчёркиванием оттенков крови и огня."));
+    {
+        bool restart = BbSettings::ResolutionNeedsRestart();
+        for (int e = 0; e < BbSettings::EffectCount; ++e) {
+            restart |= !BbSettings::IsHotEffect(e) && s.effects[e] != s.startup_effects[e];
+        }
+        if (restart) {
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s",
+                               BbSettings::MenuText("Changes apply after restarting the game",
+                                                    "Изменения применятся после перезапуска игры"));
+            if (ImGui::Button(BbSettings::MenuText("Apply and restart game",
+                                                   "Применить и перезапустить игру"))) {
+                BbSettings::Save();
+                runtime_restart();
+            }
+        }
+    }
+
+    ImGui::SeparatorText(
+        BbSettings::MenuText("Anti-Aliasing & Upscaler", "Сглаживание и апскейлер"));
     {
         const char* aa_labels[] = {
             BbSettings::MenuText("Off", "Выкл"),
             BbSettings::MenuText("FXAA (Subpixel AA)", "FXAA (Субпиксельное сглаживание)"),
             BbSettings::MenuText("TAA (Temporal AA)", "TAA (Темпоральное сглаживание)"),
-            BbSettings::MenuText("DLAA 4 (DLSS 4 Transformer 100%)", "DLAA 4 (DLSS 4 Трансформер 100%)"),
-            BbSettings::MenuText("DLAA 3 (DLSS 3.7 CNN Fast 100%)", "DLAA 3 (DLSS 3.7 CNN Быстрый 100%)"),
-            BbSettings::MenuText("SMAA 1x (Subpixel Morphological AA Ultra)", "SMAA 1x (Морфологическое сглаживание Ultra)"),
-            BbSettings::MenuText("SMAA T2x (Morphological + Temporal 2x)", "SMAA T2x (Морфологическое + темпоральное 2x)")};
+            BbSettings::MenuText("DLAA 4 (DLSS 4 Transformer 100%)",
+                                 "DLAA 4 (DLSS 4 Трансформер 100%)"),
+            BbSettings::MenuText("DLAA 3 (DLSS 3.7 CNN Fast 100%)",
+                                 "DLAA 3 (DLSS 3.7 CNN Быстрый 100%)"),
+            BbSettings::MenuText("SMAA 1x (Subpixel Morphological AA Ultra)",
+                                 "SMAA 1x (Морфологическое сглаживание Ultra)"),
+            BbSettings::MenuText("SMAA T2x (Morphological + Temporal 2x)",
+                                 "SMAA T2x (Морфологическое + темпоральное 2x)")};
         const int aa_mode = std::clamp(s.aa_mode.load(), 0, BbSettings::AaCount - 1);
-        if (ImGui::BeginCombo(BbSettings::MenuText("Anti-Aliasing", "Сглаживание"), aa_labels[aa_mode])) {
+        if (ImGui::BeginCombo(BbSettings::MenuText("Anti-Aliasing", "Сглаживание"),
+                              aa_labels[aa_mode])) {
             for (int i = 0; i < BbSettings::AaCount; ++i) {
                 const bool supported =
                     (i == BbSettings::AaDlaa || i == BbSettings::AaDlaaCnn) ? s.dlss_supported.load()
@@ -3104,7 +3509,7 @@ void DrawSettingsTabBody(bool& keep_open) {
             if (!supported) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("%s", BbSettings::MenuText("— not supported by this GPU",
-                                                         "— не поддерживается видеокартой"));
+                                                               "— не поддерживается видеокартой"));
             }
         }
         ImGui::EndCombo();
@@ -3127,11 +3532,11 @@ void DrawSettingsTabBody(bool& keep_open) {
             BbSettings::MenuText("DLSS (Driver Default / Auto Preset)",
                                  "DLSS (Авто пресет драйвера)")};
         const int cur_dlss_p = s.dlss_preset.load();
-        int dlss_model_idx = cur_dlss_p == 13                        ? 0
-                             : cur_dlss_p == 12                      ? 1
-                             : (cur_dlss_p == 6 || cur_dlss_p == 5)  ? 3
-                             : cur_dlss_p == 0                       ? 4
-                                                                     : 2;
+        int dlss_model_idx = cur_dlss_p == 13                       ? 0
+                             : cur_dlss_p == 12                     ? 1
+                             : (cur_dlss_p == 6 || cur_dlss_p == 5) ? 3
+                             : cur_dlss_p == 0                      ? 4
+                                                                    : 2;
         if (ImGui::Combo(BbSettings::MenuText("DLSS Model", "Модель DLSS"), &dlss_model_idx,
                          dlss_models, 5)) {
             const int new_p = dlss_model_idx == 0   ? 13
@@ -3147,7 +3552,8 @@ void DrawSettingsTabBody(bool& keep_open) {
         ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.3f, 1.0f), "%s", text);
         ImGui::PopTextWrapPos();
     };
-    if (const char* problem = s.dlss_problem.load(); problem && s.upscaler == BbSettings::UpscalerDlss) {
+    if (const char* problem = s.dlss_problem.load();
+        problem && s.upscaler == BbSettings::UpscalerDlss) {
         char line[192];
         std::snprintf(line, sizeof(line), "DLSS: %s", problem);
         problem_text(line);
@@ -3155,7 +3561,8 @@ void DrawSettingsTabBody(bool& keep_open) {
     if (const char* problem = s.fsr4_problem.load()) {
         char line[192];
         std::snprintf(line, sizeof(line),
-                      BbSettings::MenuText("FSR 4 unavailable: %s", "FSR 4 недоступен: %s"), problem);
+                      BbSettings::MenuText("FSR 4 unavailable: %s", "FSR 4 недоступен: %s"),
+                      problem);
         problem_text(line);
         if (!BbSettings::IsFsr4(s.upscaler)) {
             ImGui::PushTextWrapPos();
@@ -3192,7 +3599,8 @@ void DrawSettingsTabBody(bool& keep_open) {
             "Проверка при гостинге: сеть FSR 4 нормирует цвет по экспозиции и по ней решает, "
             "когда отбросить прошлые кадры. Меняются сразу, без перезапуска."));
     }
-    const bool upscaler_on = s.upscaler != BbSettings::UpscalerOff && s.upscaler != BbSettings::UpscalerTaa;
+    const bool upscaler_on =
+        s.upscaler != BbSettings::UpscalerOff && s.upscaler != BbSettings::UpscalerTaa;
     ImGui::BeginDisabled(!upscaler_on);
     int preset = s.preset.load();
     char preset_label[64];
@@ -3332,66 +3740,7 @@ void DrawSettingsTabBody(bool& keep_open) {
         "more detail from multiple frames. Without it, only history-based anti-aliasing remains.",
         "Каждый кадр сцена сдвигается на долю пикселя, и апскейлер собирает из нескольких "
         "кадров больше деталей. Без него получается только сглаживание по истории."));
-
-    ImGui::SeparatorText(BbSettings::MenuText("Reactive mask", "Маска реактивности"));
     {
-        const int eff_up = BbSettings::EffectiveUpscaler();
-        const bool temporal_on =
-            eff_up == BbSettings::UpscalerFsr3 || BbSettings::IsFsr4(eff_up) ||
-            eff_up == BbSettings::UpscalerTaa || eff_up == BbSettings::UpscalerDlss;
-        const bool reactive_supported = temporal_on && eff_up != BbSettings::UpscalerDlss;
-        if (!temporal_on) {
-            ImGui::TextDisabled(
-                "%s", BbSettings::MenuText("Requires FSR 3.1, FSR 4, or TAA to be active.",
-                                           "Требуется активный FSR 3.1, FSR 4 или TAA."));
-        } else if (eff_up == BbSettings::UpscalerDlss) {
-            ImGui::TextDisabled(
-                "%s", BbSettings::MenuText(
-                          "Not used by DLSS / DLAA (NVIDIA NGX takes no reactive mask).",
-                          "Не используется в DLSS / DLAA (NVIDIA NGX не принимает маску)."));
-        }
-        ImGui::BeginDisabled(!reactive_supported);
-        Checkbox(BbSettings::MenuText("Enable mask", "Включить маску"), s.reactive);
-        Hint(BbSettings::IsFsr4(eff_up)
-                 ? BbSettings::MenuText(
-                       "Marks transparent effects (haze, light, water, particles). FSR 4 takes no "
-                       "mask itself: its output is blended with the current frame there, so the "
-                       "effects do not drag previous frames along.",
-                       "Помечает прозрачные эффекты (дымку, свет, воду, частицы). FSR 4 сам маску не "
-                       "принимает: там его результат смешивается с текущим кадром, и эффекты не "
-                       "тянут за собой прошлые кадры.")
-                 : BbSettings::MenuText(
-                       "Marks transparent effects (particles, haze) so the upscaler relies less on "
-                       "previous frames. Reduces trails behind effects, but shimmering returns "
-                       "underneath them.",
-                       "Помечает прозрачные эффекты (частицы, дымку), чтобы апскейлер меньше "
-                       "опирался на прошлые кадры. Меньше шлейфов за эффектами, но под ними "
-                       "возвращается дрожание."));
-        ImGui::BeginDisabled(!s.reactive);
-        Slider(BbSettings::MenuText("Scale", "Масштаб"), s.reactive_scale, 0.0f, 4.0f);
-        Slider(BbSettings::MenuText("Threshold", "Порог"), s.reactive_threshold, 0.0f, 1.0f);
-        Slider(BbSettings::MenuText("Maximum", "Максимум"), s.reactive_max, 0.0f, 1.0f);
-        bool show_mask = s.debug_view == BbSettings::DebugReactive;
-        if (ImGui::Checkbox(BbSettings::MenuText("Show mask (debug)", "Показать маску (отладка)"),
-                            &show_mask)) {
-            s.debug_view = show_mask ? BbSettings::DebugReactive : BbSettings::DebugNone;
-        }
-        if (show_mask && reactive_supported && s.reactive) {
-            const u8 rstat = s.dbg_reactive_status.load(std::memory_order_relaxed);
-            if (rstat == 1u) {
-                ImGui::SameLine();
-                ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.45f, 1.0f), "%s",
-                                   BbSettings::MenuText("[active]", "[активна]"));
-            } else if (rstat == 2u) {
-                ImGui::SameLine();
-                ImGui::TextColored(
-                    ImVec4(1.0f, 0.80f, 0.30f, 1.0f), "%s",
-                    BbSettings::MenuText("[no transparent VFX in frame]",
-                                         "[нет прозрачных эффектов в кадре]"));
-            }
-        }
-        ImGui::EndDisabled();
-        ImGui::EndDisabled();
         const bool temporal_needed = BbSettings::TemporalMotionNeeded();
         const bool debug_motion =
             s.debug_view.load(std::memory_order_relaxed) == BbSettings::DebugMotion;
@@ -3429,168 +3778,41 @@ void DrawSettingsTabBody(bool& keep_open) {
             "Точные векторы движения персонажей, плащей и оружия без шлейфов в DLSS, DLAA, FSR, "
             "TAA, SMAA T2x и генерации кадров. Применяется сразу (неактивно и 0 МБ VRAM при "
             "FXAA / SMAA 1x / Выкл; Выкл экономит ~130 МБ VRAM)."));
-        ImGui::BeginDisabled(!temporal_needed);
-        bool show_motion = s.debug_view == BbSettings::DebugMotion;
-        if (ImGui::Checkbox(BbSettings::MenuText("Show motion vectors (debug)",
-                                                 "Показать векторы движения (отладка)"),
-                            &show_motion)) {
-            s.debug_view = show_motion ? BbSettings::DebugMotion : BbSettings::DebugNone;
-        }
-        Hint(BbSettings::MenuText(
-            "Red/green: horizontal/vertical motion (8 pixels = full brightness). "
-            "Blue: the pixel received an accurate object vector, not just camera motion. "
-            "The upscaler treats a moving object with no blue or red/green as "
-            "stationary, causing trails.",
-            "Красный/зелёный: движение по горизонтали/вертикали (8 пикселей = полная яркость). "
-            "Синий: пиксель получил точный вектор объекта, а не только движение камеры. "
-            "Движущийся предмет без синего и без красного/зелёного апскейлер считает "
-            "неподвижным, отсюда шлейф."));
-        ImGui::EndDisabled();
-    }
 
-    ImGui::SeparatorText(BbSettings::MenuText("Output", "Вывод"));
-    // The aspect ratio first; its resolutions follow (another one keeps the height).
-    const auto aspect_label = [](int a) {
-        if (a != BbSettings::AspectAuto) return std::string(BbSettings::AspectKey(a));
-        return std::string(BbSettings::MenuText("Auto", "Авто")) + " (" +
-               BbSettings::AspectKey(BbSettings::ResolvedAspect(a)) + ")";
-    };
-    const int aspect = s.aspect;
-    if (ImGui::BeginCombo(BbSettings::MenuText("Aspect ratio", "Соотношение сторон"),
-                          aspect_label(aspect).c_str())) {
-        for (int a = 0; a < BbSettings::AspectCount; ++a) {
-            if (ImGui::Selectable(aspect_label(a).c_str(), a == aspect)) {
-                Store(s.output_res, BbSettings::PackSize(BbSettings::NearestOutput(a, BbSettings::CurrentOutput())),
-                      true);
-                Store(s.aspect, a, true);
-            }
-        }
-        ImGui::EndCombo();
-    }
-    const auto size_label = [](BbSettings::OutputSize o) {
-        return std::to_string(o.width) + " x " + std::to_string(o.height);
-    };
-    const auto current = BbSettings::CurrentOutput();
-    if (ImGui::BeginCombo(BbSettings::MenuText("Resolution", "Разрешение"), size_label(current).c_str())) {
-        for (const auto& o : BbSettings::Outputs(s.aspect)) {
-            if (ImGui::Selectable(size_label(o).c_str(), o == current)) {
-                if (o != current) {
-                    s.output_res_auto = false;
-                }
-                Store(s.output_res, BbSettings::PackSize(o), true);
-            }
-        }
-        ImGui::EndCombo();
-    }
-    {
-        const char* wm_labels[] = {
-            BbSettings::MenuText("Fullscreen", "Полный экран"),
-            BbSettings::MenuText("Borderless Windowed", "Окно без рамки"),
-            BbSettings::MenuText("Windowed", "В окне")};
-        int wm = std::clamp(s.window_mode.load(), 0, BbSettings::WindowModeCount - 1);
-        if (ImGui::Combo(BbSettings::MenuText("Window mode", "Режим экрана"), &wm, wm_labels, 3)) {
-            s.window_mode_chosen = true;
-            Store(s.window_mode, wm, true);
-        }
-    }
-    {
-        const char* vs_labels[] = {
-            BbSettings::MenuText("Fast (Default)", "Быстрый (по умолч.)"),
-            BbSettings::MenuText("On (VSync)", "Вкл (VSync)"),
-            BbSettings::MenuText("Off (G-Sync / FreeSync)", "Выкл (G-Sync / FreeSync)")};
-        int vs = std::clamp(s.vsync_mode.load(), 0, BbSettings::VsyncModeCount - 1);
-        if (ImGui::Combo(BbSettings::MenuText("VSync", "Вертикальная синхронизация"), &vs, vs_labels, 3)) {
-            s.vsync_mode_chosen = true;
-            Store(s.vsync_mode, vs, true);
-            s.swapchain_generation.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-    {
-        const int ll_backend = s.low_latency_backend.load(std::memory_order_relaxed);
-        if (ll_backend == BbSettings::LowLatencyBackendNvReflex) {
-            const bool fg_forces_reflex =
-                BbSettings::IsDlssFrameGen(BbSettings::EffectiveFrameGen());
-            int eff_ll = Vulkan::LowLatency::EffectiveMode(
-                ll_backend, s.low_latency.load(std::memory_order_relaxed));
-            if (fg_forces_reflex) {
-                const char* ll_fg_labels[] = {
-                    BbSettings::MenuText("On (Required by DLSS FG)", "Вкл (нужно для DLSS FG)"),
-                    BbSettings::MenuText("On + Boost", "Вкл + Boost")};
-                int ll_idx = (eff_ll == BbSettings::LowLatencyBoost) ? 1 : 0;
-                if (ImGui::Combo(BbSettings::MenuText("NVIDIA Reflex", "NVIDIA Reflex"), &ll_idx,
-                                 ll_fg_labels, 2)) {
-                    const int next_ll =
-                        (ll_idx == 1) ? BbSettings::LowLatencyBoost : BbSettings::LowLatencyOn;
-                    Store(s.low_latency, next_ll, true);
-                    BbSettings::Save();
-                    Vulkan::LowLatency::SyncModeIfChanged();
-                    BbSysInfo::LogSettingsIfChanged();
-                }
-            } else {
-                const char* ll_labels[] = {
-                    BbSettings::MenuText("Off", "Выкл"),
-                    BbSettings::MenuText("On", "Вкл"),
-                    BbSettings::MenuText("On + Boost", "Вкл + Boost")};
-                int ll = std::clamp(s.low_latency.load(std::memory_order_relaxed), 0,
-                                    BbSettings::LowLatencyCount - 1);
-                if (ImGui::Combo(BbSettings::MenuText("NVIDIA Reflex", "NVIDIA Reflex"), &ll,
-                                 ll_labels, 3)) {
-                    Store(s.low_latency, ll, true);
-                    BbSettings::Save();
-                    Vulkan::LowLatency::SyncModeIfChanged();
-                    BbSysInfo::LogSettingsIfChanged();
-                }
-            }
-            const std::uint32_t pc_us =
-                BbStats::reflex_pc_latency_us.load(std::memory_order_relaxed);
-            if (eff_ll != BbSettings::LowLatencyOff && pc_us > 0) {
-                ImGui::SameLine();
-                ImGui::TextDisabled("(%.1f ms PC)", double(pc_us) / 1000.0);
-            }
-        } else if (ll_backend == BbSettings::LowLatencyBackendAmdAntiLag) {
-            const char* ll_labels[] = {
-                BbSettings::MenuText("Off", "Выкл"),
-                BbSettings::MenuText("On", "Вкл")};
-            int ll = s.low_latency.load(std::memory_order_relaxed) != BbSettings::LowLatencyOff ? 1 : 0;
-            if (ImGui::Combo(BbSettings::MenuText("AMD Anti-Lag 2", "AMD Anti-Lag 2"), &ll,
-                             ll_labels, 2)) {
-                Store(s.low_latency, ll, true);
-                BbSettings::Save();
-                Vulkan::LowLatency::SyncModeIfChanged();
-                BbSysInfo::LogSettingsIfChanged();
-            }
-            if (ll != 0) {
-                if (Vulkan::LowLatency::IsAmdWatchdogPaused()) {
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("%s", BbSettings::MenuText("(Paused: driver stall)",
-                                                                   "(Пауза: задержка драйвера)"));
-                } else if (Vulkan::LowLatency::IsAmdFrameGenAutoPaused()) {
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("%s", BbSettings::MenuText("(Auto-Off while Frame Gen active)",
-                                                                   "(Авто-выкл при генерации кадров)"));
-                } else if (Vulkan::LowLatency::IsAmdCappedAutoPaused()) {
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("%s", BbSettings::MenuText("(Auto-Off while FPS capped)",
-                                                                   "(Авто-выкл при лимите FPS)"));
-                }
-            }
-        } else {
-            ImGui::BeginDisabled(true);
-            const char* unavail = BbSettings::MenuText("Unavailable", "Недоступно");
-            int zero = 0;
-            ImGui::Combo(BbSettings::MenuText("Low Latency", "Низкая задержка"), &zero, &unavail, 1);
+        const int eff_up = BbSettings::EffectiveUpscaler();
+        const bool reactive_supported =
+            eff_up == BbSettings::UpscalerFsr3 || BbSettings::IsFsr4(eff_up) ||
+            eff_up == BbSettings::UpscalerTaa;
+        if (reactive_supported) {
+            Checkbox(BbSettings::MenuText("Reactive mask: Enable mask",
+                                          "Маска реактивности: Включить маску"),
+                     s.reactive);
+            Hint(BbSettings::IsFsr4(eff_up)
+                     ? BbSettings::MenuText(
+                           "Marks transparent effects (haze, light, water, particles). FSR 4 takes no "
+                           "mask itself: its output is blended with the current frame there, so the "
+                           "effects do not drag previous frames along.",
+                           "Помечает прозрачные эффекты (дымку, свет, воду, частицы). FSR 4 сам маску не "
+                           "принимает: там его результат смешивается с текущим кадром, и эффекты не "
+                           "тянут за собой прошлые кадры.")
+                     : BbSettings::MenuText(
+                           "Marks transparent effects (particles, haze) so the upscaler relies less on "
+                           "previous frames. Reduces trails behind effects, but shimmering returns "
+                           "underneath them.",
+                           "Помечает прозрачные эффекты (частицы, дымку), чтобы апскейлер меньше "
+                           "опирался на прошлые кадры. Меньше шлейфов за эффектами, но под ними "
+                           "возвращается дрожание."));
+            ImGui::BeginDisabled(!s.reactive);
+            ImGui::Indent(16.0f);
+            Slider(BbSettings::MenuText("Scale", "Масштаб"), s.reactive_scale, 0.0f, 4.0f);
+            Slider(BbSettings::MenuText("Threshold", "Порог"), s.reactive_threshold, 0.0f, 1.0f);
+            Slider(BbSettings::MenuText("Maximum", "Максимум"), s.reactive_max, 0.0f, 1.0f);
+            ImGui::Unindent(16.0f);
             ImGui::EndDisabled();
         }
     }
-    Hint(BbSettings::MenuText(
-        "The output frame, UI, and 3D G-Buffer resolution update on the next frame boundary "
-        "(full Yebis2 post-FX buffer reallocation applies on restart). Another aspect ratio "
-        "widens the view while keeping UI anchored to screen edges.",
-        "Размер кадра, интерфейса и 3D G-Buffer меняется на следующем кадре (полное "
-        "перевыделение буферов постобработки Yebis2 — после перезапуска). Другое соотношение "
-        "сторон расширяет обзор, оставляя интерфейс у краёв экрана."));
-    ImGui::SeparatorText(BbSettings::MenuText("Game effects & Texture filtering",
-                                              "Эффекты игры и фильтрация текстур"));
+
+    ImGui::SeparatorText(BbSettings::MenuText("Graphics & Quality", "Графика и качество"));
     {
         const char* tq_labels[] = {
             BbSettings::MenuText("Default", "Стандарт"),
@@ -3643,6 +3865,26 @@ void DrawSettingsTabBody(bool& keep_open) {
             Store(s.anisotropic, aniso_values[aniso_idx], true);
         }
     }
+    {
+        const char* lods[] = {BbSettings::MenuText("Highest (-2)", "Максимальная (-2)"),
+                              BbSettings::MenuText("Default (0)", "Стандарт (0)"),
+                              BbSettings::MenuText("Lower (1)", "Ниже (1)"),
+                              BbSettings::MenuText("Lowest (2)", "Минимальная (2)")};
+        static constexpr int lod_values[] = {-2, 0, 1, 2};
+        int lod_index = 1;
+        for (int i = 0; i < 4; ++i) {
+            if (lod_values[i] == s.model_lod) lod_index = i;
+        }
+        if (ImGui::BeginCombo(BbSettings::MenuText("Model detail", "Детализация моделей"),
+                              lods[lod_index])) {
+            for (int i = 0; i < 4; ++i) {
+                if (ImGui::Selectable(lods[i], i == lod_index)) {
+                    Store(s.model_lod, lod_values[i], true);
+                }
+            }
+            ImGui::EndCombo();
+        }
+    }
     Checkbox(BbSettings::MenuText("UI & Icons Super-Resolution (AI / SDF 2x-4x)",
                                   "Апскейл иконок и интерфейса (AI / SDF 2x-4x)"),
              s.ui_upscale);
@@ -3663,376 +3905,135 @@ void DrawSettingsTabBody(bool& keep_open) {
         "Интерполирует 30 FPS анимации меню, свечения курсора и баннеров (PREY SLAUGHTERED / "
         "NIGHTMARE SLAIN / YOU DIED) до полной частоты экрана и делает скорость полосок урона "
         "HP/стамины/боссов независимой от FPS (автовыкл при <= 35 FPS)."));
-    const char* lods[] = {BbSettings::MenuText("Highest (-2)", "Максимальная (-2)"),
-                          BbSettings::MenuText("Default (0)", "Стандарт (0)"),
-                          BbSettings::MenuText("Lower (1)", "Ниже (1)"),
-                          BbSettings::MenuText("Lowest (2)", "Минимальная (2)")};
-    static constexpr int lod_values[] = {-2, 0, 1, 2};
-    int lod_index = 1;
-    for (int i = 0; i < 4; ++i) {
-        if (lod_values[i] == s.model_lod) lod_index = i;
-    }
-    if (ImGui::BeginCombo(BbSettings::MenuText("Model detail", "Детализация моделей"),
-                          lods[lod_index])) {
-        for (int i = 0; i < 4; ++i) {
-            if (ImGui::Selectable(lods[i], i == lod_index)) {
-                Store(s.model_lod, lod_values[i], true);
-            }
-        }
-        ImGui::EndCombo();
-    }
-    for (int e = 0; e < BbSettings::EffectCount; ++e) {
-        if (e == 4) continue; // effect_game_aa is controlled by the Anti-Aliasing combo above
-        const auto& effect = BbSettings::Effects[e];
-        if (e == 2) {
-            const char* mb_labels[4] = {
-                BbSettings::MenuText("Off", "Выкл"),
-                BbSettings::MenuText("Low (Subtle)", "Низкий (мягкий)"),
-                BbSettings::MenuText("Default", "Стандарт"),
-                BbSettings::MenuText("High (Cinematic)", "Высокий (кинематографичный)"),
-            };
-            auto draw_mb_combo = [&](const char* label, std::atomic<int>& target) {
-                int cur = std::clamp(target.load(std::memory_order_relaxed), 0, 3);
-                if (ImGui::BeginCombo(label, mb_labels[cur])) {
-                    for (int k = 0; k < 4; ++k) {
-                        if (ImGui::Selectable(mb_labels[k], cur == k)) {
-                            target.store(k, std::memory_order_relaxed);
-                            const bool any_on =
-                                s.motion_blur_camera.load(std::memory_order_relaxed) > 0 ||
-                                s.motion_blur_object.load(std::memory_order_relaxed) > 0;
-                            s.effects[2].store(any_on, std::memory_order_relaxed);
-                            BbGuestHooks::ApplyGameEffects();
-                            BbSettings::Save();
-                        }
-                    }
-                    ImGui::EndCombo();
-                }
-            };
-            draw_mb_combo(BbSettings::MenuText("Camera motion blur", "Размытие камеры"),
-                          s.motion_blur_camera);
-            Hint(BbSettings::MenuText(
-                "World blur when turning the camera, normalized to 30 FPS shutter at any FPS (0 extra CPU draws).",
-                "Размытие мира при повороте камеры с адаптацией под любой FPS (без лишней нагрузки на CPU)."));
-            draw_mb_combo(BbSettings::MenuText("Object motion blur", "Размытие объектов"),
-                          s.motion_blur_object);
-            Hint(BbSettings::MenuText(
-                "Per-object blur for characters, weapons, and cloth. Setting Off also skips CPU Pass 0x2e.",
-                "Пообъектное размытие персонажей, оружия и плащей. Выключение также отключает CPU-проход Pass 0x2e."));
-            continue;
-        }
-        if (e == 0) {
-            int ca_pct = BbSettings::EffectiveCaPercent();
-            const char* ca_fmt = (ca_pct == 0)
-                                     ? BbSettings::MenuText("%d%% (Off)", "%d%% (Выкл)")
-                                     : "%d%%";
-            if (ImGui::SliderInt(
-                    BbSettings::MenuText("Chromatic aberration", "Хроматическая аберрация"),
-                    &ca_pct, BbSettings::CaPercentMin, BbSettings::CaPercentMax, ca_fmt)) {
-                const int snapped = std::clamp(
-                    ((ca_pct + BbSettings::CaPercentStep / 2) / BbSettings::CaPercentStep) *
-                        BbSettings::CaPercentStep,
-                    BbSettings::CaPercentMin, BbSettings::CaPercentMax);
-                BbSettings::SetCaPercent(snapped);
-                BbGuestHooks::ApplyGameEffects();
-                MarkDirty();
-            }
-            Hint(BbSettings::MenuText(
-                "Color fringing intensity (0% = Off, 100% = Default, up to 200%, step 10%). "
-                "When enabled, choose Default or Optical style below.",
-                "Интенсивность хроматической аберрации (0% — выкл, 100% — стандарт, до 200%, шаг 10%). "
-                "При включении ниже появляется выбор стиля: Стандарт или Оптическая."));
-            if (BbSettings::EffectiveCaPercent() > 0) {
-                ImGui::Indent(16.0f);
-                int ca_mode = std::clamp(s.native_ca_mode.load(std::memory_order_relaxed), 0, 1);
-                const char* ca_modes[] = {
-                    BbSettings::MenuText("Default", "Стандарт"),
-                    BbSettings::MenuText("Optical", "Оптическая"),
-                };
-                if (ImGui::Combo(
-                        BbSettings::MenuText("Chromatic aberration type",
-                                             "Тип хром. аберрации"),
-                        &ca_mode, ca_modes, 2)) {
-                    s.native_ca_mode.store(std::clamp(ca_mode, 0, 1), std::memory_order_relaxed);
-                    s.native_postfx_tuning_chosen = true;
+    {
+        const char* cloth_labels[3] = {
+            BbSettings::MenuText("Classic", "Классическая"),
+            BbSettings::MenuText("Native Smooth", "Плавная (любой FPS)"),
+            BbSettings::MenuText("Enhanced (XPBD)", "Улучшенная (XPBD)"),
+        };
+        const auto cur_cloth = BbClothExp::GetMode();
+        const int cloth_ui_idx = (cur_cloth == BbClothExp::ClothExpMode::XpbdEnhanced) ? 2
+                               : (cur_cloth == BbClothExp::ClothExpMode::LocalFp64)    ? 1
+                               : (cur_cloth == BbClothExp::ClothExpMode::Off)          ? 0
+                                                                                       : -1;
+        const char* cloth_preview =
+            (cloth_ui_idx >= 0) ? cloth_labels[cloth_ui_idx]
+                                : BbSettings::MenuText("Havok C++20 1:1 (Dev)",
+                                                       "Havok C++20 1:1 (Dev)");
+        if (ImGui::BeginCombo(BbSettings::MenuText("Cloth physics", "Физика ткани"),
+                              cloth_preview)) {
+            static constexpr int cloth_mode_map[3] = {0, 2, 3};
+            for (int i = 0; i < 3; ++i) {
+                if (ImGui::Selectable(cloth_labels[i], cloth_ui_idx == i)) {
+                    const int m = cloth_mode_map[i];
+                    BbClothExp::SetMode(static_cast<BbClothExp::ClothExpMode>(m));
+                    s.cloth_exp_mode = m;
+                    s.cloth_exp_chosen = true;
                     MarkDirty();
                 }
-                Hint(BbSettings::MenuText(
-                    "Default uses the classic linear dispersion. Optical keeps the central ~65% razor-sharp "
-                    "(1-tap fast-path), uses a smooth 5/7-tap radial prism at edges, and stays uniform on 21:9/32:9.",
-                    "Стандарт — классический линейный сдвиг. Оптическая держит центральные ~65% идеально чёткими "
-                    "(1-tap), даёт плавный 5/7-tap радиальный спектр по краям и не растягивается на 21:9/32:9."));
-                if (ca_mode != 0) {
-                    int ca_fall_pct = BbSettings::EffectiveCaFalloffPercent();
-                    if (ImGui::SliderInt(
-                            BbSettings::MenuText("CA edge falloff (center clarity)",
-                                                 "Чистота центра CA (спад к краям)"),
-                            &ca_fall_pct, BbSettings::CaFalloffPercentMin,
-                            BbSettings::CaFalloffPercentMax, "%d%%")) {
-                        const int snapped_f = std::clamp(
-                            ((ca_fall_pct + BbSettings::CaFalloffPercentStep / 2) /
-                             BbSettings::CaFalloffPercentStep) *
-                                BbSettings::CaFalloffPercentStep,
-                            BbSettings::CaFalloffPercentMin, BbSettings::CaFalloffPercentMax);
-                        BbSettings::SetCaFalloffPercent(snapped_f);
-                        MarkDirty();
-                    }
-                    Hint(BbSettings::MenuText(
-                        "Default 55%. Higher values widen the razor-sharp center and confine prism dispersion to "
-                        "outer edges and corners.",
-                        "Стандарт 55%. Чем выше, тем шире идеально чёткий центр и тем сильнее призма прижата к краям."));
-                }
-                ImGui::Unindent(16.0f);
             }
-            continue;
+            ImGui::EndCombo();
         }
-        if (e == 3) {
-            const char* ao_labels[4] = {
-                BbSettings::MenuText("Off", "Выкл"),
-                BbSettings::MenuText("Default", "Стандарт"),
-                BbSettings::MenuText("XeGTAO", "XeGTAO"),
-                BbSettings::MenuText("VBAO", "VBAO"),
-            };
-            const int ao_mode = BbSettings::EffectiveAoMode();
-            const int ao_algo = BbSettings::EffectiveAoAlgorithm();
-            int cur_ui = 0;
-            if (ao_mode == 1) {
-                cur_ui = 1;
-            } else if (ao_mode >= 2) {
-                cur_ui = (ao_algo == 2) ? 2 : 3;
-            }
-            if (ImGui::BeginCombo(
-                    BbSettings::MenuText("Ambient occlusion", "Затенение (AO)"),
-                    ao_labels[cur_ui])) {
-                for (int k = 0; k < 4; ++k) {
-                    if (ImGui::Selectable(ao_labels[k], cur_ui == k)) {
-                        if (k == 0) {
-                            BbSettings::SetAoMode(0);
-                        } else if (k == 1) {
-                            BbSettings::SetAoMode(1);
-                        } else {
-                            BbSettings::Get().ao_algo.store((k == 2) ? 2 : 1,
-                                                            std::memory_order_relaxed);
-                            BbSettings::SetAoMode(2);
-                        }
-                        BbGuestHooks::ApplyGameEffects();
-                        BbSettings::Save();
-                        BbSysInfo::LogSettingsIfChanged();
-                    }
-                }
-                ImGui::EndCombo();
-            }
-            Hint(BbSettings::MenuText(
-                "Off: disables AO. Default: original lightweight SSAO. XeGTAO: fast full-resolution "
-                "horizon AO with slightly deeper contrast. VBAO (recommended): physically based "
-                "visibility bitmask AO with finite thickness for natural cloth, hood, and room shading.",
-                "Выкл: отключает AO. Стандарт: оригинальный лёгкий SSAO. XeGTAO: быстрый полноразмерный "
-                "горизонтный AO с чуть более глубоким контрастом. VBAO (рекомендуется): физически "
-                "корректный AO с учётом толщины для естественных теней на ткани, под капюшоном и в комнатах."));
-            continue;
-        }
-        if (e == 5) {
-            const char* dyn_labels[4] = {
-                BbSettings::MenuText("Off", "Выкл"),
-                BbSettings::MenuText("Default", "Стандарт"),
-                BbSettings::MenuText("Enhanced (Balanced)", "Улучшенные (Баланс)"),
-                BbSettings::MenuText("Enhanced (Full)", "Улучшенные (Полные)"),
-            };
-            const bool shadows_off = (s.shadow_quality.load(std::memory_order_relaxed) == 0);
-            const int cur_mode = BbSettings::EffectiveDynamicShadowsMode();
-            const int cur_ui = BbSettings::DynamicShadowsModeToUiIndex(cur_mode);
-            const char* preview_lbl =
-                shadows_off
-                    ? BbSettings::MenuText("Off (Shadow Quality: Off)", "Выкл (Качество теней: Выкл)")
-                    : dyn_labels[cur_ui];
-            ImGui::BeginDisabled(shadows_off);
-            if (ImGui::BeginCombo(
-                    BbSettings::MenuText("Dynamic light shadows", "Тени от динамических источников"),
-                    preview_lbl)) {
-                for (int k = 0; k < 4; ++k) {
-                    if (ImGui::Selectable(dyn_labels[k], cur_ui == k)) {
-                        BbSettings::SetDynamicShadowsMode(BbSettings::DynamicShadowsUiIndexToMode(k));
-                        BbGuestHooks::ApplyGameEffects();
-                        BbSettings::Save();
-                        BbSysInfo::LogSettingsIfChanged();
-                    }
-                }
-                ImGui::EndCombo();
-            }
-            ImGui::EndDisabled();
-            if (shadows_off) {
-                Hint(BbSettings::MenuText(
-                    "Disabled while Shadow quality is set to Off. Raise Shadow quality above Off to re-enable "
-                    "your saved Dynamic light shadows mode.",
-                    "Отключено, пока «Качество теней» стоит в положении «Выкл». Повысьте «Качество теней», "
-                    "чтобы вернуть сохранённый режим динамических теней."));
-            } else {
-                Hint(BbSettings::MenuText(
-                    "Off: disables local shadows. Default: classic 256px VSM shadows. "
-                    "Enhanced (Balanced): 512px Depth-PCSS shadows for Hunter's Torch, Hand Lantern, "
-                    "and all static world lights (lamps, candles, fireplaces, bonfires) with zero enemy-torch overhead. "
-                    "Enhanced (Full): adds dynamic shadows to moving enemy/NPC torches as well.",
-                    "Выкл: отключает локальные тени. Стандарт: классические 256px VSM-тени. "
-                    "Улучшенные (Баланс): 512px Depth-PCSS тени от факела и фонаря Охотника и всех статичных "
-                    "огней мира (лампы, свечи, камины, фонари, костры) без нагрузки от факелов мобов. "
-                    "Улучшенные (Полные): дополнительно включает динамические тени от факелов в руках врагов."));
-            }
-            continue;
-        }
-        if (e == 6) {
-            const char* ssr_labels[3] = {
-                BbSettings::MenuText("Off", "Выкл"),
-                BbSettings::MenuText("Standard (Half-Res Hi-Z)", "Стандарт (Half-Res Hi-Z)"),
-                BbSettings::MenuText("Ultra (Full-Res Hi-Z)", "Ультра (Full-Res Hi-Z)"),
-            };
-            const int cur = BbSettings::EffectiveSsrMode();
-            if (ImGui::BeginCombo(
-                    BbSettings::MenuText("SSR reflections (Vulkan 1.3)", "Отражения SSR (Vulkan 1.3)"),
-                    ssr_labels[cur])) {
-                for (int k = 0; k < 3; ++k) {
-                    if (ImGui::Selectable(ssr_labels[k], cur == k)) {
-                        BbSettings::SetSsrMode(k);
-                        BbSettings::Save();
-                    }
-                }
-                ImGui::EndCombo();
-            }
-            Hint(BbSettings::MenuText(
-                "Native Vulkan 1.3 Compute Hi-Z reflections on puddles, blood, wet stone, and armor "
-                "(pre-VFX current-frame — zero blood/fire explosion bleed or PS4 binary hacks).",
-                "Нативные Vulkan 1.3 Compute Hi-Z отражения в лужах, крови, мокром камне и броне "
-                "(по текущему кадру до VFX — без засвета от крови/огня и без PS4-патчей)."));
-            continue;
-        }
-        if (e == 7) {
-            int bloom_pct = BbSettings::EffectiveBloomPercent();
-            const char* fmt = (bloom_pct == 0)
-                                  ? BbSettings::MenuText("%d%% (Off)", "%d%% (Выкл)")
-                                  : "%d%%";
-            if (ImGui::SliderInt(BbSettings::MenuText("Bloom intensity", "Интенсивность свечения (Bloom)"),
-                                 &bloom_pct, BbSettings::BloomPercentMin, BbSettings::BloomPercentMax, fmt)) {
-                const int snapped = std::clamp(
-                    ((bloom_pct + BbSettings::BloomPercentStep / 2) / BbSettings::BloomPercentStep) *
-                        BbSettings::BloomPercentStep,
-                    BbSettings::BloomPercentMin, BbSettings::BloomPercentMax);
-                BbSettings::SetBloomPercent(snapped);
-                BbGuestHooks::ApplyGameEffects();
-                MarkDirty();
-            }
-            Hint(BbSettings::MenuText(
-                "Adjusts Bloom glow strength (0% = completely off, 100% = default, up to 250%, step 10%).",
-                "Настраивает яркость свечения Bloom (0% — полностью выкл, 100% — стандарт, до 250%, шаг 10%)."));
-            continue;
-        }
-        Checkbox(BbSettings::MenuText(effect.label, effect.label_ru), s.effects[e]);
-        if (std::string_view(effect.key) == "debug_camera") {
-            Hint(BbSettings::MenuText("Hold Cross and press L3 (keyboard: F + Left Ctrl).",
-                                      "Удерживайте Cross и нажмите L3 (клавиатура: F + Left Ctrl)."));
-        } else if (std::string_view(effect.key) == "debug_menu") {
-            Hint(BbSettings::MenuText(
-                "Left side of the touchpad (Tab); right side: Backspace. Needs the adhoc folder "
-                "from Nexus mod #253 (the fonts in adhoc/font).",
-                "Левая сторона тачпада (Tab), правая — Backspace. Нужна папка adhoc из мода "
-                "Nexus #253 (шрифты в adhoc/font)."));
-        }
-    }
-    ImGui::SeparatorText(BbSettings::MenuText("Vulkan 1.3 Remaster Enhancements",
-                                              "Улучшения графики ремастера (Vulkan 1.3)"));
-    Checkbox(BbSettings::MenuText("Contact Micro-Shadows & 12-Tap Soft Vogel PCF",
-                                  "Контактные микро-тени и мягкий 12-Tap Vogel PCF"),
-             s.contact_shadows);
-    Hint(BbSettings::MenuText(
-        "Upgrades directional shadows from 4-tap PS4 PCF to a 12-tap Golden-Angle Vogel disk and "
-        "raymarches 8 screen-space contact shadow steps along the exact sun/moon vector.",
-        "Обновляет фильтрацию теней с 4 точек PS4 до 12-точечного диска Вогеля и трассирует "
-        "8 шагов контактных микро-теней в экранном пространстве вдоль точного вектора солнца/луны."));
-    Checkbox(BbSettings::MenuText("True Black / OLED Contrast De-Haze & Vibrance",
-                                  "Глубокий чёрный (True Black / OLED), анти-дымка и сочность"),
-             s.true_black_hdr);
-    Hint(BbSettings::MenuText(
-        "Removes the 2015 PS4 LCD washed-out black floor (~1.1% grey haze) after 3D LUT color "
-        "grading with a smooth toe curve and subtle blood/gold vibrance boost.",
-        "Убирает серую пелену (~1.1% подъём чёрного под LCD 2015 года) после цветокоррекции "
-        "3D LUT с мягкой S-кривой контраста и подчёркиванием оттенков крови и огня."));
-    if (Checkbox(BbSettings::MenuText("Native HDR10 Output (Rec.2020 ST.2084 PQ)",
-                                      "Настоящий HDR10 вывод (Rec.2020 ST.2084 PQ)"),
-                 s.hdr_output)) {
-        s.swapchain_generation.fetch_add(1, std::memory_order_relaxed);
-    }
-    Hint(BbSettings::MenuText(
-        "Switches the Vulkan swapchain live to 10-bit HDR10 (ST.2084 PQ) with BT.2390 highlight "
-        "roll-off for torches, bonfires, and moonlight. Requires HDR enabled in OS display settings.",
-        "Переключает Vulkan swapchain на лету в 10-битный HDR10 (ST.2084 PQ) с плавным BT.2390 "
-        "расширением яркости факелов, костров и луны. Для эффекта включи HDR в настройках ОС."));
-    if (s.hdr_output.load(std::memory_order_relaxed)) {
-        ImGui::Indent(16.0f);
-        if (s.hdr_swapchain_active.load(std::memory_order_relaxed)) {
-            ImGui::TextColored(
-                ImVec4(0.45f, 0.92f, 0.55f, 1.0f), "%s",
-                s.hdr_native.load(std::memory_order_relaxed)
-                    ? BbSettings::MenuText("Active: 10-bit ST.2084 PQ (Pre-Tonemap FP16)",
-                                           "Активно: 10-бит ST.2084 PQ (Pre-Tonemap FP16)")
-                    : BbSettings::MenuText("Active: 10-bit ST.2084 PQ (BT.2390 ITMO)",
-                                           "Активно: 10-бит ST.2084 PQ (BT.2390 ITMO)"));
-        } else {
-            ImGui::TextColored(
-                ImVec4(1.0f, 0.72f, 0.30f, 1.0f), "%s",
-                BbSettings::MenuText(
-                    "HDR10 swapchain not advertised by display (enable HDR in OS / Wayland)",
-                    "Дисплей не отдал HDR10 swapchain (включи HDR в настройках ОС / Wayland)"));
-        }
-        Checkbox(BbSettings::MenuText("Pre-Tonemap Native HDR10 (FP16 Highlights)",
-                                      "Нативный Pre-Tonemap HDR10 (FP16 хайлайты)"),
-                 s.hdr_native);
         Hint(BbSettings::MenuText(
-            "Captures true unclipped FP16 scene radiance before tonemapping (post-AA/upscaling) "
-            "preserving fiery chromaticity and locking HUD & menus strictly to Paper White.",
-            "Захватывает настоящий линейный FP16 свет до тонмаппинга (после сглаживания/апскейла), "
-            "сохраняя насыщенный цвет огня и фиксируя HUD и меню строго на уровне Paper White."));
-        float peak_nits = s.hdr_peak_nits.load(std::memory_order_relaxed);
-        ImGui::SetNextItemWidth(220.0f * base_scale);
-        if (ImGui::SliderFloat(
-                BbSettings::MenuText("Peak Brightness (nits)", "Пиковая яркость (нит)"),
-                &peak_nits, 300.0f, 4000.0f, "%.0f nit")) {
-            peak_nits = std::round(std::clamp(peak_nits, 300.0f, 4000.0f) / 10.0f) * 10.0f;
-            s.hdr_peak_nits.store(peak_nits, std::memory_order_relaxed);
-            s.hdr_peak_chosen.store(true, std::memory_order_relaxed);
+            "Classic: original 30 Hz physics with pose interpolation. Native Smooth: native "
+            "any-FPS Havok cloth. Enhanced (XPBD, default): full any-FPS aerodynamics and swept "
+            "capsule collisions (advanced XPBD tuners live in Developer Debug).",
+            "Классическая: оригинальная физика 30 Гц с интерполяцией. Плавная: нативный Havok на "
+            "любом FPS. Улучшенная (XPBD, по умолч.): полная аэродинамика и точные коллизии на "
+            "любом FPS (тонкие параметры XPBD — в Отладке разработчика)."));
+    }
+
+    ImGui::SeparatorText(BbSettings::MenuText("Effects & Lighting", "Эффекты и освещение"));
+    {
+        const char* ao_labels[4] = {
+            BbSettings::MenuText("Off", "Выкл"),
+            BbSettings::MenuText("Default", "Стандарт"),
+            BbSettings::MenuText("XeGTAO", "XeGTAO"),
+            BbSettings::MenuText("VBAO", "VBAO"),
+        };
+        const int ao_mode = BbSettings::EffectiveAoMode();
+        const int ao_algo = BbSettings::EffectiveAoAlgorithm();
+        int cur_ui = 0;
+        if (ao_mode == 1) {
+            cur_ui = 1;
+        } else if (ao_mode >= 2) {
+            cur_ui = (ao_algo == 2) ? 2 : 3;
         }
-        if (ImGui::IsItemDeactivatedAfterEdit()) {
-            BbSettings::Save();
-        }
-        const float os_peak = s.display_hdr_peak_nits.load(std::memory_order_relaxed);
-        if (os_peak >= 300.0f) {
-            ImGui::SameLine();
-            ImGui::TextDisabled(BbSettings::MenuText("(Display: %.0f)", "(Экран: %.0f)"),
-                                double(os_peak));
-        }
-        float paper_white = s.hdr_paper_white.load(std::memory_order_relaxed);
-        ImGui::SetNextItemWidth(220.0f * base_scale);
-        if (ImGui::SliderFloat(
-                BbSettings::MenuText("Paper White / UI (nits)", "Белый / интерфейс (нит)"),
-                &paper_white, 80.0f, 500.0f, "%.0f nit")) {
-            paper_white = std::round(std::clamp(paper_white, 80.0f, 500.0f) / 10.0f) * 10.0f;
-            s.hdr_paper_white.store(paper_white, std::memory_order_relaxed);
-            s.hdr_paper_white_chosen.store(true, std::memory_order_relaxed);
-        }
-        if (ImGui::IsItemDeactivatedAfterEdit()) {
-            BbSettings::Save();
-        }
-        if (s.hdr_native.load(std::memory_order_relaxed)) {
-            float color_pres = s.hdr_color_preserve.load(std::memory_order_relaxed);
-            ImGui::SetNextItemWidth(220.0f * base_scale);
-            if (ImGui::SliderFloat(
-                    BbSettings::MenuText("Highlight Color Preservation",
-                                         "Насыщенность ярких огней"),
-                    &color_pres, 0.0f, 1.0f, "%.2f")) {
-                s.hdr_color_preserve.store(std::clamp(color_pres, 0.0f, 1.0f),
-                                           std::memory_order_relaxed);
+        if (ImGui::BeginCombo(
+                BbSettings::MenuText("Ambient occlusion", "Затенение (AO)"),
+                ao_labels[cur_ui])) {
+            for (int k = 0; k < 4; ++k) {
+                if (ImGui::Selectable(ao_labels[k], cur_ui == k)) {
+                    if (k == 0) {
+                        BbSettings::SetAoMode(0);
+                    } else if (k == 1) {
+                        BbSettings::SetAoMode(1);
+                    } else {
+                        BbSettings::Get().ao_algo.store((k == 2) ? 2 : 1,
+                                                        std::memory_order_relaxed);
+                        BbSettings::SetAoMode(2);
+                    }
+                    BbGuestHooks::ApplyGameEffects();
+                    BbSettings::Save();
+                    BbSysInfo::LogSettingsIfChanged();
+                }
             }
-            if (ImGui::IsItemDeactivatedAfterEdit()) {
-                BbSettings::Save();
-            }
+            ImGui::EndCombo();
         }
-        ImGui::Unindent(16.0f);
+        Hint(BbSettings::MenuText(
+            "Off: disables AO. Default: original lightweight SSAO. XeGTAO: fast full-resolution "
+            "horizon AO with slightly deeper contrast. VBAO (recommended): physically based "
+            "visibility bitmask AO with finite thickness for natural cloth, hood, and room shading.",
+            "Выкл: отключает AO. Стандарт: оригинальный лёгкий SSAO. XeGTAO: быстрый полноразмерный "
+            "горизонтный AO с чуть более глубоким контрастом. VBAO (рекомендуется): физически "
+            "корректный AO с учётом толщины для естественных теней на ткани, под капюшоном и в комнатах."));
+    }
+    {
+        const char* dyn_labels[4] = {
+            BbSettings::MenuText("Off", "Выкл"),
+            BbSettings::MenuText("Default", "Стандарт"),
+            BbSettings::MenuText("Enhanced (Balanced)", "Улучшенные (Баланс)"),
+            BbSettings::MenuText("Enhanced (Full)", "Улучшенные (Полные)"),
+        };
+        const bool shadows_off = (s.shadow_quality.load(std::memory_order_relaxed) == 0);
+        const int cur_mode = BbSettings::EffectiveDynamicShadowsMode();
+        const int cur_ui = BbSettings::DynamicShadowsModeToUiIndex(cur_mode);
+        const char* preview_lbl =
+            shadows_off
+                ? BbSettings::MenuText("Off (Shadow Quality: Off)", "Выкл (Качество теней: Выкл)")
+                : dyn_labels[cur_ui];
+        ImGui::BeginDisabled(shadows_off);
+        if (ImGui::BeginCombo(
+                BbSettings::MenuText("Dynamic light shadows", "Тени от динамических источников"),
+                preview_lbl)) {
+            for (int k = 0; k < 4; ++k) {
+                if (ImGui::Selectable(dyn_labels[k], cur_ui == k)) {
+                    BbSettings::SetDynamicShadowsMode(BbSettings::DynamicShadowsUiIndexToMode(k));
+                    BbGuestHooks::ApplyGameEffects();
+                    BbSettings::Save();
+                    BbSysInfo::LogSettingsIfChanged();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        if (shadows_off) {
+            Hint(BbSettings::MenuText(
+                "Disabled while Shadow quality is set to Off. Raise Shadow quality above Off to re-enable "
+                "your saved Dynamic light shadows mode.",
+                "Отключено, пока «Качество теней» стоит в положении «Выкл». Повысьте «Качество теней», "
+                "чтобы вернуть сохранённый режим динамических теней."));
+        } else {
+            Hint(BbSettings::MenuText(
+                "Off: disables local shadows. Default: classic 256px VSM shadows. "
+                "Enhanced (Balanced): 512px Depth-PCSS shadows for Hunter's Torch, Hand Lantern, "
+                "and all static world lights (lamps, candles, fireplaces, bonfires) with zero enemy-torch overhead. "
+                "Enhanced (Full): adds dynamic shadows to moving enemy/NPC torches as well.",
+                "Выкл: отключает локальные тени. Стандарт: классические 256px VSM-тени. "
+                "Улучшенные (Баланс): 512px Depth-PCSS тени от факела и фонаря Охотника и всех статичных "
+                "огней мира (лампы, свечи, камины, фонари, костры) без нагрузки от факелов мобов. "
+                "Улучшенные (Полные): дополнительно включает динамические тени от факелов в руках врагов."));
+        }
     }
     Checkbox(BbSettings::MenuText("PCSS Soft Shadows (Contact-Hardening)",
                                   "Мягкие тени PCSS (контактное размытие)"),
@@ -4042,6 +4043,38 @@ void DrawSettingsTabBody(bool& keep_open) {
         "softening for torches, lanterns, and bonfires: sharp at contact, smoothly soft at distance.",
         "Физическая полутень по дистанции до препятствия для 4K теней солнца/луны и мягкое "
         "размытие теней от факелов, фонарей и костров: чёткие у основания, плавно мягкие вдали."));
+    Checkbox(BbSettings::MenuText("Contact Micro-Shadows & 12-Tap Soft Vogel PCF",
+                                  "Контактные микро-тени и мягкий 12-Tap Vogel PCF"),
+             s.contact_shadows);
+    Hint(BbSettings::MenuText(
+        "Upgrades directional shadows from 4-tap PS4 PCF to a 12-tap Golden-Angle Vogel disk and "
+        "raymarches 8 screen-space contact shadow steps along the exact sun/moon vector.",
+        "Обновляет фильтрацию теней с 4 точек PS4 до 12-точечного диска Вогеля и трассирует "
+        "8 шагов контактных микро-теней в экранном пространстве вдоль точного вектора солнца/луны."));
+    {
+        const char* ssr_labels[3] = {
+            BbSettings::MenuText("Off", "Выкл"),
+            BbSettings::MenuText("Standard (Half-Res Hi-Z)", "Стандарт (Half-Res Hi-Z)"),
+            BbSettings::MenuText("Ultra (Full-Res Hi-Z)", "Ультра (Full-Res Hi-Z)"),
+        };
+        const int cur = BbSettings::EffectiveSsrMode();
+        if (ImGui::BeginCombo(
+                BbSettings::MenuText("SSR reflections (Vulkan 1.3)", "Отражения SSR (Vulkan 1.3)"),
+                ssr_labels[cur])) {
+            for (int k = 0; k < 3; ++k) {
+                if (ImGui::Selectable(ssr_labels[k], cur == k)) {
+                    BbSettings::SetSsrMode(k);
+                    BbSettings::Save();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        Hint(BbSettings::MenuText(
+            "Native Vulkan 1.3 Compute Hi-Z reflections on puddles, blood, wet stone, and armor "
+            "(pre-VFX current-frame — zero blood/fire explosion bleed or PS4 binary hacks).",
+            "Нативные Vulkan 1.3 Compute Hi-Z отражения в лужах, крови, мокром камне и броне "
+            "(по текущему кадру до VFX — без засвета от крови/огня и без PS4-патчей)."));
+    }
     {
         int ssgi_pct = BbSettings::EffectiveSsgiPercent();
         const char* ssgi_fmt = (ssgi_pct == 0)
@@ -4064,282 +4097,136 @@ void DrawSettingsTabBody(bool& keep_open) {
             "тёплый свет костров, фонарей и неба мягко отражается на камнях, стенах и плаще."));
     }
     {
-        Checkbox(BbSettings::MenuText("Fire Heat Haze", "Тепловое марево над огнём"),
-                 s.fire_heat_haze);
+        int bloom_pct = BbSettings::EffectiveBloomPercent();
+        const char* fmt = (bloom_pct == 0)
+                              ? BbSettings::MenuText("%d%% (Off)", "%d%% (Выкл)")
+                              : "%d%%";
+        if (ImGui::SliderInt(BbSettings::MenuText("Bloom intensity", "Интенсивность свечения (Bloom)"),
+                             &bloom_pct, BbSettings::BloomPercentMin, BbSettings::BloomPercentMax,
+                             fmt)) {
+            const int snapped = std::clamp(
+                ((bloom_pct + BbSettings::BloomPercentStep / 2) / BbSettings::BloomPercentStep) *
+                    BbSettings::BloomPercentStep,
+                BbSettings::BloomPercentMin, BbSettings::BloomPercentMax);
+            BbSettings::SetBloomPercent(snapped);
+            BbGuestHooks::ApplyGameEffects();
+            MarkDirty();
+        }
         Hint(BbSettings::MenuText(
-            "Built-in 3D depth-tested hot-air shimmer above bonfires and torches (works in all PostFX and Bloom modes).",
-            "Встроенное 3D-марево горячего воздуха над кострами и факелами (работает с любым PostFX и Bloom)."));
-        Checkbox(BbSettings::MenuText("Organic Fire Flicker", "Живое мерцание огня"),
-                 s.realistic_fire_flicker);
-        Hint(BbSettings::MenuText(
-            "Replaces Bloodborne's robotic triangle-wave light pulsing on bonfires, torches, and lamps with natural multi-layer combustion flicker.",
-            "Заменяет равномерную цикличную пульсацию костров, факелов и ламп на естественное многослойное мерцание пламени."));
+            "Adjusts Bloom glow strength (0% = completely off, 100% = default, up to 250%, step 10%).",
+            "Настраивает яркость свечения Bloom (0% — полностью выкл, 100% — стандарт, до 250%, шаг 10%)."));
     }
-    ImGui::SeparatorText(BbSettings::MenuText("World & Atmosphere", "Мир и атмосфера"));
+    Checkbox(BbSettings::MenuText(BbSettings::Effects[1].label, BbSettings::Effects[1].label_ru),
+             s.effects[1]);
     {
-        const char* moon_labels[BbSettings::MoonPhaseOverrideCount] = {
-            BbSettings::MenuText("Default (Story)", "По сюжету"),
-            BbSettings::MenuText("Morning", "Утро"),
-            BbSettings::MenuText("Evening", "Закат"),
-            BbSettings::MenuText("Night", "Ночь"),
-            BbSettings::MenuText("Blood Moon", "Кровавая луна"),
+        const char* mb_labels[4] = {
+            BbSettings::MenuText("Off", "Выкл"),
+            BbSettings::MenuText("Low (Subtle)", "Низкий (мягкий)"),
+            BbSettings::MenuText("Default", "Стандарт"),
+            BbSettings::MenuText("High (Cinematic)", "Высокий (кинематографичный)"),
         };
-        int moon_ov = BbSettings::ClampMoonPhaseOverride(
-            s.moon_phase_override.load(std::memory_order_relaxed));
-        if (ImGui::Combo(
-                BbSettings::MenuText("Moon Phase / Time of Day", "Фаза луны / Время суток"),
-                &moon_ov, moon_labels, BbSettings::MoonPhaseOverrideCount)) {
-            s.moon_phase_override.store(BbSettings::ClampMoonPhaseOverride(moon_ov),
-                                        std::memory_order_relaxed);
-            BbSettings::Save();
-        }
-        if (moon_ov != BbSettings::MoonPhaseStoryDefault) {
-            ImGui::SameLine();
-            if (ImGui::SmallButton(BbSettings::MenuText("Reset###moon_phase_reset",
-                                                        "Сброс###moon_phase_reset"))) {
-                s.moon_phase_override.store(BbSettings::MoonPhaseStoryDefault,
-                                            std::memory_order_relaxed);
-                BbSettings::Save();
-            }
-        }
-        Hint(BbSettings::MenuText(
-            "Visual-only skybox, lighting, fog, and lightmaps. Never modifies story flags, NPC quests, or save files. "
-            "Applies live in areas with time-of-day variants (Central Yharnam, Cathedral Ward, Old Yharnam, Hemwick, "
-            "Yahar'gul, Upper Cathedral, Workshop, Dream); single-phase areas stay unchanged.",
-            "Только визуал: скайбокс, освещение, туман и лайтмапы. Не меняет сюжетные флаги, квесты NPC и сохранения. "
-            "Применяется на лету в локациях с вариантами времени суток (Центральный Ярнам, Соборный округ, Старый Ярнам, "
-            "Хемвик, Яаарг'ул, Верхний собор, Мастерская, Сон); однофазные локации не меняются."));
-
-        const char* fire_labels[BbSettings::DreamFireOverrideCount] = {
-            BbSettings::MenuText("Default (Story)", "По сюжету"),
-            BbSettings::MenuText("Off (Calm)", "Выкл (спокойный Сон)"),
-            BbSettings::MenuText("On (Burning)", "Вкл (пожар Мастерской)"),
-        };
-        int fire_ov = BbSettings::ClampDreamFireOverride(
-            s.dream_fire_override.load(std::memory_order_relaxed));
-        if (ImGui::Combo(
-                BbSettings::MenuText("Hunter's Dream Fire", "Пожар в Сне Охотника"),
-                &fire_ov, fire_labels, BbSettings::DreamFireOverrideCount)) {
-            s.dream_fire_override.store(BbSettings::ClampDreamFireOverride(fire_ov),
-                                        std::memory_order_relaxed);
-            BbSettings::Save();
-        }
-        if (fire_ov != BbSettings::DreamFireStoryDefault) {
-            ImGui::SameLine();
-            if (ImGui::SmallButton(BbSettings::MenuText("Reset###dream_fire_reset",
-                                                        "Сброс###dream_fire_reset"))) {
-                s.dream_fire_override.store(BbSettings::DreamFireStoryDefault,
-                                            std::memory_order_relaxed);
-                BbSettings::Save();
-            }
-        }
-        Hint(BbSettings::MenuText(
-            "Visual-only Hunter's Dream Workshop fire and embers (m21_00). Never mutates Gehrman or ending story flags.",
-            "Только визуальный пожар Мастерской и пепел в Сне Охотника (m21_00). Не меняет сюжетные флаги Германа и концовок."));
-    }
-    ImGui::SeparatorText(BbSettings::MenuText("Player & Held Lights", "Освещение персонажа"));
-    {
-        auto light_slider = [&](const char* en_label, const char* ru_label, int pct,
-                                auto setter, const char* en_hint, const char* ru_hint) {
-            const char* fmt =
-                (pct == 0)     ? BbSettings::MenuText("%d%% (Off)", "%d%% (Выкл)")
-                : (pct == 100) ? BbSettings::MenuText("%d%% (Default)", "%d%% (Стандарт)")
-                               : "%d%%";
-            if (ImGui::SliderInt(BbSettings::MenuText(en_label, ru_label), &pct,
-                                 BbSettings::PlayerLightPercentMin,
-                                 BbSettings::PlayerLightPercentMax, fmt)) {
-                const int step = BbSettings::PlayerLightPercentStep;
-                const int snapped = std::clamp(
-                    ((pct + step / 2) / step) * step, BbSettings::PlayerLightPercentMin,
-                    BbSettings::PlayerLightPercentMax);
-                setter(snapped);
-                MarkDirty();
-            }
-            Hint(BbSettings::MenuText(en_hint, ru_hint));
-        };
-        light_slider(
-            "Player Light", "Подсветка персонажа", BbSettings::EffectivePlayerLightPercent(),
-            BbSettings::SetPlayerLightPercent,
-            "Controls the invisible always-on aura light around the Hunter (0% = Off for true dark atmosphere, "
-            "100% = Default, up to 400%). Does not affect multiplayer role glow.",
-            "Управляет невидимой постоянной подсветкой вокруг охотника (0% — выкл для реалистичной темноты, "
-            "100% — стандарт, до 400%). Не затрагивает свечение коопа/вторжений.");
-        light_slider(
-            "Multiplayer Role Light", "Свет в мультиплеере", BbSettings::EffectiveCoopLightPercent(),
-            BbSettings::SetCoopLightPercent,
-            "Separate intensity for co-op, invader, and covenant phantom aura lights (0% = Off, 100% = Default, up to 400%).",
-            "Отдельная яркость ауры света для коопа, вторжений и ковенантов (0% — выкл, 100% — стандарт, до 400%).");
-        light_slider(
-            "Hand Lantern", "Ручной фонарь", BbSettings::EffectiveHandLanternPercent(),
-            BbSettings::SetHandLanternPercent,
-            "Live brightness & reach of the Hand Lantern (0% = Off, 100% = Default, up to 400%). "
-            "Enable Dynamic Shadows = Enhanced for real-time Hand Lantern shadows.",
-            "Яркость и дальность ручного фонаря в реальном времени (0% — выкл, 100% — стандарт, до 400%). "
-            "При «Динамические тени = Улучшенные» фонарь отбрасывает реальные тени.");
-        light_slider(
-            "Torch Light", "Свет факела", BbSettings::EffectiveTorchLightPercent(),
-            BbSettings::SetTorchLightPercent,
-            "Live brightness & reach of the Torch and Hunter's Torch (0% = Off, 100% = Default, up to 400%). "
-            "Enable Dynamic Shadows = Enhanced for real-time Torch shadows.",
-            "Яркость и дальность факела и факела охотника (0% — выкл, 100% — стандарт, до 400%). "
-            "При «Динамические тени = Улучшенные» факел отбрасывает реальные тени.");
-    }
-    BbGuestHooks::ApplyGameEffects();
-
-    bool restart = BbSettings::ResolutionNeedsRestart();
-    for (int e = 0; e < BbSettings::EffectCount; ++e) {
-        restart |= !BbSettings::IsHotEffect(e) && s.effects[e] != s.startup_effects[e];
-    }
-    if (restart) {
-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s",
-                           BbSettings::MenuText("Changes apply after restarting the game",
-                                                "Изменения применятся после перезапуска игры"));
-        if (ImGui::Button(
-                BbSettings::MenuText("Apply and restart game", "Применить и перезапустить игру"))) {
-            BbSettings::Save();
-            runtime_restart();
-        }
-    }
-
-    ImGui::SeparatorText(BbSettings::MenuText("Frame rate limit", "Лимит кадров (FPS)"));
-    {
-        static const int base_steps[] = {-1, 0, 15, 30, 60, 72, 75, 90, 100, 120, 144, 165, 170, 180, 200, 240, 280, 300, 360, 480};
-        std::vector<int> steps(std::begin(base_steps), std::end(base_steps));
-        const int mon_hz = BbSettings::MonitorRefreshHz();
-        if (mon_hz >= 30 && std::find(steps.begin(), steps.end(), mon_hz) == steps.end()) {
-            steps.push_back(mon_hz);
-            std::sort(steps.begin() + 2, steps.end());
-        }
-        const bool is_auto = s.fps_limit_auto.load(std::memory_order_relaxed);
-        const int cur_limit = BbFrameRate::Limit();
-        int index = -1;
-        if (is_auto) {
-            index = 0;
-        } else {
-            for (int i = 1; i < int(steps.size()); ++i) {
-                if (steps[i] == cur_limit) {
-                    index = i;
-                    break;
-                }
-            }
-        }
-        const int fg_mult = BbSettings::FrameGenMultiplier(BbSettings::EffectiveFrameGen());
-        const bool fg_ui = fg_mult > 1;
-        auto format_fps_step = [&](int val) -> std::string {
-            if (val < 0) {
-                if (mon_hz >= 30) {
-                    char buf[64];
-                    if (fg_ui && mon_hz >= 60) {
-                        const int base_hz = std::max(30, mon_hz / fg_mult);
-                        std::snprintf(buf, sizeof(buf),
-                                      BbSettings::MenuText("Auto (%d -> %d Hz FG)", "Авто (%d -> %d Гц FG)"),
-                                      base_hz, base_hz * fg_mult);
-                    } else {
-                        std::snprintf(buf, sizeof(buf), BbSettings::MenuText("Auto (%d Hz)", "Авто (%d Гц)"), mon_hz);
-                    }
-                    return buf;
-                }
-                return BbSettings::MenuText("Auto", "Авто");
-            }
-            if (val == 0) {
-                return BbSettings::MenuText("Uncapped (Unlimited)", "Без лимита (Анлимит)");
-            }
-            if (fg_ui) {
-                char buf[64];
-                if (mon_hz >= 60 && val >= mon_hz) {
-                    const int base_hz = std::max(30, val / fg_mult);
-                    std::snprintf(buf, sizeof(buf), "%d -> %d FPS (FG)", base_hz, base_hz * fg_mult);
-                } else {
-                    std::snprintf(buf, sizeof(buf), "%d -> %d FPS (FG)", val, val * fg_mult);
-                }
-                return buf;
-            }
-            return std::to_string(val);
-        };
-        std::string combo_preview;
-        if (index >= 0) {
-            combo_preview = format_fps_step(steps[index]);
-        } else {
-            char buf[48];
-            std::snprintf(buf, sizeof(buf), BbSettings::MenuText("%d FPS (Custom)", "%d FPS (Свой)"), cur_limit);
-            combo_preview = buf;
-        }
-        if (ImGui::BeginCombo(BbSettings::MenuText("Preset (F3: 30 FPS toggle)", "Пресет (F3: 30 FPS вкл/выкл)"),
-                              combo_preview.c_str())) {
-            for (int i = 0; i < int(steps.size()); ++i) {
-                const std::string lbl = format_fps_step(steps[i]);
-                if (ImGui::Selectable(lbl.c_str(), i == index)) {
-                    if (steps[i] < 0) {
-                        const int target = (mon_hz >= 30) ? mon_hz : 0;
-                        s.fps_limit_auto = true;
-                        Store(s.fps_limit, target, true);
-                        BbFrameRate::SetLimit(target);
-                    } else {
-                        s.fps_limit_auto = false;
-                        Store(s.fps_limit, steps[i], true);
-                        BbFrameRate::SetLimit(steps[i]);
-                    }
-                }
-            }
-            ImGui::EndCombo();
-        }
-        int custom_fps = cur_limit;
-        if (ImGui::SliderInt(BbSettings::MenuText("Custom FPS (Ctrl+click to type)",
-                                                  "Точный FPS (Ctrl+клик — ввести число)"),
-                             &custom_fps, 0, 5000,
-                             custom_fps == 0
-                                 ? BbSettings::MenuText("%d (Uncapped)", "%d (Без лимита)")
-                                 : "%d FPS")) {
-            if (custom_fps > 0 && custom_fps < 5) custom_fps = 5;
-            s.fps_limit_auto = false;
-            Store(s.fps_limit, custom_fps, true);
-            BbFrameRate::SetLimit(custom_fps);
-        }
-        if (!fg_ui && mon_hz >= 90) {
-            // Surface clean integer divisors of the active display refresh rate (e.g. 60 / 120 on
-            // 120 Hz, 72 / 144 on 144 Hz) so non-VRR players avoid 3:2 / 4:3 scanout judder.
-            std::string divs;
-            for (int d = 4; d >= 1; --d) {
-                if ((mon_hz % d) == 0) {
-                    const int hz_div = mon_hz / d;
-                    if (hz_div >= 60) {
-                        if (!divs.empty()) divs += " / ";
-                        divs += std::to_string(hz_div);
-                    }
-                }
-            }
-            if (!divs.empty()) {
-                ImGui::TextDisabled(
-                    BbSettings::MenuText("Smooth non-VRR caps for %d Hz: %s FPS",
-                                         "Плавные лимиты без VRR для %d Гц: %s FPS"),
-                    mon_hz, divs.c_str());
-            }
-        }
-        {
-            static const int bg_steps[] = {0, 15, 30, 60, 72, 75, 90, 100, 120, 144, 165, 170, 180, 200, 240, 280, 300, 360, 480};
-            const int cur_bg = std::max(0, s.background_fps_limit.load(std::memory_order_relaxed));
-            auto fmt_bg = [&](int v) -> std::string {
-                return v <= 0 ? std::string(BbSettings::MenuText("Off", "Выкл")) : (std::to_string(v) + " FPS");
-            };
-            const std::string bg_preview = fmt_bg(cur_bg);
-            if (ImGui::BeginCombo(BbSettings::MenuText("Background FPS", "Фоновый FPS"),
-                                  bg_preview.c_str())) {
-                for (int v : bg_steps) {
-                    const std::string lbl = fmt_bg(v);
-                    if (ImGui::Selectable(lbl.c_str(), v == cur_bg)) {
-                        Store(s.background_fps_limit, v, true);
-                        BbFrameRate::SetBackgroundLimit(v);
+        auto draw_mb_combo = [&](const char* label, std::atomic<int>& target) {
+            int cur = std::clamp(target.load(std::memory_order_relaxed), 0, 3);
+            if (ImGui::BeginCombo(label, mb_labels[cur])) {
+                for (int k = 0; k < 4; ++k) {
+                    if (ImGui::Selectable(mb_labels[k], cur == k)) {
+                        target.store(k, std::memory_order_relaxed);
+                        const bool any_on =
+                            s.motion_blur_camera.load(std::memory_order_relaxed) > 0 ||
+                            s.motion_blur_object.load(std::memory_order_relaxed) > 0;
+                        s.effects[2].store(any_on, std::memory_order_relaxed);
+                        BbGuestHooks::ApplyGameEffects();
+                        BbSettings::Save();
                     }
                 }
                 ImGui::EndCombo();
             }
+        };
+        draw_mb_combo(BbSettings::MenuText("Camera motion blur", "Размытие камеры"),
+                      s.motion_blur_camera);
+        Hint(BbSettings::MenuText(
+            "World blur when turning the camera, normalized to 30 FPS shutter at any FPS (0 extra CPU draws).",
+            "Размытие мира при повороте камеры с адаптацией под любой FPS (без лишней нагрузки на CPU)."));
+        draw_mb_combo(BbSettings::MenuText("Object motion blur", "Размытие объектов"),
+                      s.motion_blur_object);
+        Hint(BbSettings::MenuText(
+            "Per-object blur for characters, weapons, and cloth. Setting Off also skips CPU Pass 0x2e.",
+            "Пообъектное размытие персонажей, оружия и плащей. Выключение также отключает CPU-проход Pass 0x2e."));
+    }
+    {
+        int ca_pct = BbSettings::EffectiveCaPercent();
+        const char* ca_fmt = (ca_pct == 0)
+                                 ? BbSettings::MenuText("%d%% (Off)", "%d%% (Выкл)")
+                                 : "%d%%";
+        if (ImGui::SliderInt(
+                BbSettings::MenuText("Chromatic aberration", "Хроматическая аберрация"),
+                &ca_pct, BbSettings::CaPercentMin, BbSettings::CaPercentMax, ca_fmt)) {
+            const int snapped = std::clamp(
+                ((ca_pct + BbSettings::CaPercentStep / 2) / BbSettings::CaPercentStep) *
+                    BbSettings::CaPercentStep,
+                BbSettings::CaPercentMin, BbSettings::CaPercentMax);
+            BbSettings::SetCaPercent(snapped);
+            BbGuestHooks::ApplyGameEffects();
+            MarkDirty();
         }
         Hint(BbSettings::MenuText(
-            "Saved in bbport.ini. Auto matches your monitor Hz, 0 = uncapped, or Ctrl+click slider to type "
-            "any exact target (e.g. 165, 170, 180). At 30 FPS the cinematic of Laurence does not hang.",
-            "Сохраняется в bbport.ini. Авто подбирает герцовку монитора, 0 — без лимита, либо Ctrl+клик по ползунку "
-            "для ввода точного числа. На 30 FPS кинематика Лоуренса не зависает."));
+            "Color fringing intensity (0% = Off, 100% = Default, up to 200%, step 10%). "
+            "When enabled, choose Default or Optical style below.",
+            "Интенсивность хроматической аберрации (0% — выкл, 100% — стандарт, до 200%, шаг 10%). "
+            "При включении ниже появляется выбор стиля: Стандарт или Оптическая."));
+        if (BbSettings::EffectiveCaPercent() > 0) {
+            ImGui::Indent(16.0f);
+            int ca_mode = std::clamp(s.native_ca_mode.load(std::memory_order_relaxed), 0, 1);
+            const char* ca_modes[] = {
+                BbSettings::MenuText("Default", "Стандарт"),
+                BbSettings::MenuText("Optical", "Оптическая"),
+            };
+            if (ImGui::Combo(
+                    BbSettings::MenuText("Chromatic aberration type",
+                                         "Тип хром. аберрации"),
+                    &ca_mode, ca_modes, 2)) {
+                s.native_ca_mode.store(std::clamp(ca_mode, 0, 1), std::memory_order_relaxed);
+                s.native_postfx_tuning_chosen = true;
+                MarkDirty();
+            }
+            Hint(BbSettings::MenuText(
+                "Default uses the classic linear dispersion. Optical keeps the central ~65% razor-sharp "
+                "(1-tap fast-path), uses a smooth 5/7-tap radial prism at edges, and stays uniform on 21:9/32:9.",
+                "Стандарт — классический линейный сдвиг. Оптическая держит центральные ~65% идеально чёткими "
+                "(1-tap), даёт плавный 5/7-tap радиальный спектр по краям и не растягивается на 21:9/32:9."));
+            if (ca_mode != 0) {
+                int ca_fall_pct = BbSettings::EffectiveCaFalloffPercent();
+                if (ImGui::SliderInt(
+                        BbSettings::MenuText("CA edge falloff (center clarity)",
+                                             "Чистота центра CA (спад к краям)"),
+                        &ca_fall_pct, BbSettings::CaFalloffPercentMin,
+                        BbSettings::CaFalloffPercentMax, "%d%%")) {
+                    const int snapped_f = std::clamp(
+                        ((ca_fall_pct + BbSettings::CaFalloffPercentStep / 2) /
+                         BbSettings::CaFalloffPercentStep) *
+                            BbSettings::CaFalloffPercentStep,
+                        BbSettings::CaFalloffPercentMin, BbSettings::CaFalloffPercentMax);
+                    BbSettings::SetCaFalloffPercent(snapped_f);
+                    MarkDirty();
+                }
+                Hint(BbSettings::MenuText(
+                    "Default 55%. Higher values widen the razor-sharp center and confine prism dispersion to "
+                    "outer edges and corners.",
+                    "Стандарт 55%. Чем выше, тем шире идеально чёткий центр и тем сильнее призма прижата к краям."));
+            }
+            ImGui::Unindent(16.0f);
+        }
     }
+    Checkbox(BbSettings::MenuText("Fire Heat Haze", "Тепловое марево над огнём"),
+             s.fire_heat_haze);
+    Hint(BbSettings::MenuText(
+        "Built-in 3D depth-tested hot-air shimmer above bonfires and torches (works in all PostFX and Bloom modes).",
+        "Встроенное 3D-марево горячего воздуха над кострами и факелами (работает с любым PostFX и Bloom)."));
+    Checkbox(BbSettings::MenuText("Organic Fire Flicker", "Живое мерцание огня"),
+             s.realistic_fire_flicker);
+    Hint(BbSettings::MenuText(
+        "Replaces Bloodborne's robotic triangle-wave light pulsing on bonfires, torches, and lamps with natural multi-layer combustion flicker.",
+        "Заменяет равномерную цикличную пульсацию костров, факелов и ламп на естественное многослойное мерцание пламени."));
     ImGui::SeparatorText(BbSettings::MenuText("Audio (3D / 7.1)", "Звук (3D / 7.1)"));
     {
         int am = std::clamp(s.audio_mode.load(std::memory_order_relaxed), 0,
@@ -4870,7 +4757,118 @@ void DrawSettingsTabBody(bool& keep_open) {
         }
     }
 
-    ImGui::SeparatorText(BbSettings::MenuText("Other", "Прочее"));
+    ImGui::SeparatorText(BbSettings::MenuText("World & Atmosphere", "Мир и атмосфера"));
+    {
+        const char* moon_labels[BbSettings::MoonPhaseOverrideCount] = {
+            BbSettings::MenuText("Default (Story)", "По сюжету"),
+            BbSettings::MenuText("Morning", "Утро"),
+            BbSettings::MenuText("Evening", "Закат"),
+            BbSettings::MenuText("Night", "Ночь"),
+            BbSettings::MenuText("Blood Moon", "Кровавая луна"),
+        };
+        int moon_ov = BbSettings::ClampMoonPhaseOverride(
+            s.moon_phase_override.load(std::memory_order_relaxed));
+        if (ImGui::Combo(
+                BbSettings::MenuText("Moon Phase / Time of Day", "Фаза луны / Время суток"),
+                &moon_ov, moon_labels, BbSettings::MoonPhaseOverrideCount)) {
+            s.moon_phase_override.store(BbSettings::ClampMoonPhaseOverride(moon_ov),
+                                        std::memory_order_relaxed);
+            BbSettings::Save();
+        }
+        if (moon_ov != BbSettings::MoonPhaseStoryDefault) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton(BbSettings::MenuText("Reset###moon_phase_reset",
+                                                        "Сброс###moon_phase_reset"))) {
+                s.moon_phase_override.store(BbSettings::MoonPhaseStoryDefault,
+                                            std::memory_order_relaxed);
+                BbSettings::Save();
+            }
+        }
+        Hint(BbSettings::MenuText(
+            "Visual-only skybox, lighting, fog, and lightmaps. Never modifies story flags, NPC quests, or save files. "
+            "Applies live in areas with time-of-day variants (Central Yharnam, Cathedral Ward, Old Yharnam, Hemwick, "
+            "Yahar'gul, Upper Cathedral, Workshop, Dream); single-phase areas stay unchanged.",
+            "Только визуал: скайбокс, освещение, туман и лайтмапы. Не меняет сюжетные флаги, квесты NPC и сохранения. "
+            "Применяется на лету в локациях с вариантами времени суток (Центральный Ярнам, Соборный округ, Старый Ярнам, "
+            "Хемвик, Яаарг'ул, Верхний собор, Мастерская, Сон); однофазные локации не меняются."));
+
+        const char* fire_labels[BbSettings::DreamFireOverrideCount] = {
+            BbSettings::MenuText("Default (Story)", "По сюжету"),
+            BbSettings::MenuText("Off (Calm)", "Выкл (спокойный Сон)"),
+            BbSettings::MenuText("On (Burning)", "Вкл (пожар Мастерской)"),
+        };
+        int fire_ov = BbSettings::ClampDreamFireOverride(
+            s.dream_fire_override.load(std::memory_order_relaxed));
+        if (ImGui::Combo(
+                BbSettings::MenuText("Hunter's Dream Fire", "Пожар в Сне Охотника"),
+                &fire_ov, fire_labels, BbSettings::DreamFireOverrideCount)) {
+            s.dream_fire_override.store(BbSettings::ClampDreamFireOverride(fire_ov),
+                                        std::memory_order_relaxed);
+            BbSettings::Save();
+        }
+        if (fire_ov != BbSettings::DreamFireStoryDefault) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton(BbSettings::MenuText("Reset###dream_fire_reset",
+                                                        "Сброс###dream_fire_reset"))) {
+                s.dream_fire_override.store(BbSettings::DreamFireStoryDefault,
+                                            std::memory_order_relaxed);
+                BbSettings::Save();
+            }
+        }
+        Hint(BbSettings::MenuText(
+            "Visual-only Hunter's Dream Workshop fire and embers (m21_00). Never mutates Gehrman or ending story flags.",
+            "Только визуальный пожар Мастерской и пепел в Сне Охотника (m21_00). Не меняет сюжетные флаги Германа и концовок."));
+    }
+    ImGui::SeparatorText(BbSettings::MenuText("Player & Held Lights", "Освещение персонажа"));
+    {
+        auto light_slider = [&](const char* en_label, const char* ru_label, int pct,
+                                auto setter, const char* en_hint, const char* ru_hint) {
+            const char* fmt =
+                (pct == 0)     ? BbSettings::MenuText("%d%% (Off)", "%d%% (Выкл)")
+                : (pct == 100) ? BbSettings::MenuText("%d%% (Default)", "%d%% (Стандарт)")
+                               : "%d%%";
+            if (ImGui::SliderInt(BbSettings::MenuText(en_label, ru_label), &pct,
+                                 BbSettings::PlayerLightPercentMin,
+                                 BbSettings::PlayerLightPercentMax, fmt)) {
+                const int step = BbSettings::PlayerLightPercentStep;
+                const int snapped = std::clamp(
+                    ((pct + step / 2) / step) * step, BbSettings::PlayerLightPercentMin,
+                    BbSettings::PlayerLightPercentMax);
+                setter(snapped);
+                MarkDirty();
+            }
+            Hint(BbSettings::MenuText(en_hint, ru_hint));
+        };
+        light_slider(
+            "Player Light", "Подсветка персонажа", BbSettings::EffectivePlayerLightPercent(),
+            BbSettings::SetPlayerLightPercent,
+            "Controls the invisible always-on aura light around the Hunter (0% = Off for true dark atmosphere, "
+            "100% = Default, up to 400%). Does not affect multiplayer role glow.",
+            "Управляет невидимой постоянной подсветкой вокруг охотника (0% — выкл для реалистичной темноты, "
+            "100% — стандарт, до 400%). Не затрагивает свечение коопа/вторжений.");
+        light_slider(
+            "Multiplayer Role Light", "Свет в мультиплеере", BbSettings::EffectiveCoopLightPercent(),
+            BbSettings::SetCoopLightPercent,
+            "Separate intensity for co-op, invader, and covenant phantom aura lights (0% = Off, 100% = Default, up to 400%).",
+            "Отдельная яркость ауры света для коопа, вторжений и ковенантов (0% — выкл, 100% — стандарт, до 400%).");
+        light_slider(
+            "Hand Lantern", "Ручной фонарь", BbSettings::EffectiveHandLanternPercent(),
+            BbSettings::SetHandLanternPercent,
+            "Live brightness & reach of the Hand Lantern (0% = Off, 100% = Default, up to 400%). "
+            "Enable Dynamic Shadows = Enhanced for real-time Hand Lantern shadows.",
+            "Яркость и дальность ручного фонаря в реальном времени (0% — выкл, 100% — стандарт, до 400%). "
+            "При «Динамические тени = Улучшенные» фонарь отбрасывает реальные тени.");
+        light_slider(
+            "Torch Light", "Свет факела", BbSettings::EffectiveTorchLightPercent(),
+            BbSettings::SetTorchLightPercent,
+            "Live brightness & reach of the Torch and Hunter's Torch (0% = Off, 100% = Default, up to 400%). "
+            "Enable Dynamic Shadows = Enhanced for real-time Torch shadows.",
+            "Яркость и дальность факела и факела охотника (0% — выкл, 100% — стандарт, до 400%). "
+            "При «Динамические тени = Улучшенные» факел отбрасывает реальные тени.");
+    }
+
+    ImGui::SeparatorText(
+        BbSettings::MenuText("HUD, Telemetry & Other", "Интерфейс, телеметрия и прочее"));
     {
         const bool baking = BbStats::shader_autobake_active.load(std::memory_order_relaxed);
         const std::uint32_t done_n = BbStats::shader_autobake_done.load(std::memory_order_relaxed);
@@ -4956,6 +4954,21 @@ void DrawSettingsTabBody(bool& keep_open) {
             }
         }
     }
+    for (int e = 8; e < BbSettings::EffectCount; ++e) {
+        const auto& effect = BbSettings::Effects[e];
+        Checkbox(BbSettings::MenuText(effect.label, effect.label_ru), s.effects[e]);
+        if (std::string_view(effect.key) == "debug_camera") {
+            Hint(BbSettings::MenuText("Hold Cross and press L3 (keyboard: F + Left Ctrl).",
+                                      "Удерживайте Cross и нажмите L3 (клавиатура: F + Left Ctrl)."));
+        } else if (std::string_view(effect.key) == "debug_menu") {
+            Hint(BbSettings::MenuText(
+                "Left side of the touchpad (Tab); right side: Backspace. Needs the adhoc folder "
+                "from Nexus mod #253 (the fonts in adhoc/font).",
+                "Левая сторона тачпада (Tab), правая — Backspace. Нужна папка adhoc из мода "
+                "Nexus #253 (шрифты в adhoc/font)."));
+        }
+    }
+    BbGuestHooks::ApplyGameEffects();
 
     const bool dev_prev_open = s.menu_sec_developer.load(std::memory_order_relaxed);
     ImGui::SetNextItemOpen(dev_prev_open, ImGuiCond_Always);
@@ -5173,6 +5186,61 @@ void DrawSettingsTabBody(bool& keep_open) {
                 Store(s.native_mb_debug_vis, dbg_vis, true);
             }
         }
+        {
+            const int eff_up = BbSettings::EffectiveUpscaler();
+            const bool reactive_supported =
+                eff_up == BbSettings::UpscalerFsr3 || BbSettings::IsFsr4(eff_up) ||
+                eff_up == BbSettings::UpscalerTaa;
+            const bool mask_enabled =
+                reactive_supported && s.reactive.load(std::memory_order_relaxed);
+            ImGui::BeginDisabled(!mask_enabled);
+            bool show_mask = s.debug_view == BbSettings::DebugReactive;
+            if (ImGui::Checkbox(
+                    BbSettings::MenuText("Show reactive mask (debug)",
+                                         "Показать маску реактивности (отладка)"),
+                    &show_mask)) {
+                s.debug_view = show_mask ? BbSettings::DebugReactive : BbSettings::DebugNone;
+            }
+            ImGui::EndDisabled();
+            if (show_mask && mask_enabled) {
+                const u8 rstat = s.dbg_reactive_status.load(std::memory_order_relaxed);
+                if (rstat == 1u) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.45f, 1.0f), "%s",
+                                       BbSettings::MenuText("[active]", "[активна]"));
+                } else if (rstat == 2u) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(
+                        ImVec4(1.0f, 0.80f, 0.30f, 1.0f), "%s",
+                        BbSettings::MenuText("[no transparent VFX in frame]",
+                                             "[нет прозрачных эффектов в кадре]"));
+                }
+            } else if (!mask_enabled) {
+                ImGui::SameLine();
+                ImGui::TextDisabled(
+                    "%s", BbSettings::MenuText("(requires FSR 3.1/4 or TAA + Reactive mask)",
+                                               "(нужен FSR 3.1/4 или TAA + Маска реактивности)"));
+            }
+
+            const bool temporal_needed = BbSettings::TemporalMotionNeeded();
+            ImGui::BeginDisabled(!temporal_needed);
+            bool show_motion = s.debug_view == BbSettings::DebugMotion;
+            if (ImGui::Checkbox(BbSettings::MenuText("Show motion vectors (debug)",
+                                                     "Показать векторы движения (отладка)"),
+                                &show_motion)) {
+                s.debug_view = show_motion ? BbSettings::DebugMotion : BbSettings::DebugNone;
+            }
+            Hint(BbSettings::MenuText(
+                "Red/green: horizontal/vertical motion (8 pixels = full brightness). "
+                "Blue: the pixel received an accurate object vector, not just camera motion. "
+                "The upscaler treats a moving object with no blue or red/green as "
+                "stationary, causing trails.",
+                "Красный/зелёный: движение по горизонтали/вертикали (8 пикселей = полная яркость). "
+                "Синий: пиксель получил точный вектор объекта, а не только движение камеры. "
+                "Движущийся предмет без синего и без красного/зелёного апскейлер считает "
+                "неподвижным, отсюда шлейф."));
+            ImGui::EndDisabled();
+        }
         ImGui::Spacing();
         {
             const bool busy = Vulkan::GpuProfiler::IsManualCaptureActive();
@@ -5204,10 +5272,60 @@ void DrawSettingsTabBody(bool& keep_open) {
         {
             ImGui::SeparatorText(BbSettings::MenuText("GPU-Driven Tier 1/2 (A/B)",
                                                       "GPU-Driven Tier 1/2 (A/B)"));
-            const auto shadow_mdi_mode = Vulkan::GetShadowMdiMode();
-            const bool shadow_mdi_active_env = (shadow_mdi_mode == Vulkan::ShadowMdiMode::Active);
             bool force_legacy_shadow =
                 s.dbg_shadow_mdi_force_legacy.load(std::memory_order_relaxed);
+            bool force_legacy_gbuf = s.dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed);
+            bool force_legacy_cl =
+                s.dbg_clustered_lights_force_legacy.load(std::memory_order_relaxed);
+            bool force_legacy_skin =
+                s.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed);
+            bool force_legacy_skin_gbuf =
+                s.dbg_skin_gbuf_force_legacy.load(std::memory_order_relaxed);
+            bool force_legacy_skin_vel =
+                s.dbg_skin_vel_force_legacy.load(std::memory_order_relaxed);
+            bool force_legacy_hiz = !s.dbg_gbuf_mdi_hiz_enable.load(std::memory_order_relaxed);
+            bool force_legacy_lod =
+                !s.dbg_gbuf_mdi_gpu_lod_enable.load(std::memory_order_relaxed);
+            {
+                const int initial_legacy_cnt =
+                    (force_legacy_shadow ? 1 : 0) + (force_legacy_gbuf ? 1 : 0) +
+                    (force_legacy_cl ? 1 : 0) + (force_legacy_skin ? 1 : 0) +
+                    (force_legacy_skin_gbuf ? 1 : 0) + (force_legacy_skin_vel ? 1 : 0) +
+                    (force_legacy_hiz ? 1 : 0) + (force_legacy_lod ? 1 : 0);
+                bool all_legacy = (initial_legacy_cnt == 8);
+                if (ImGui::Checkbox(BbSettings::MenuText("ALL GPU-Driven: Force Legacy (A/B)",
+                                                         "ВСЕ GPU-Driven: Принуд. Legacy (A/B)"),
+                                    &all_legacy)) {
+                    s.dbg_shadow_mdi_force_legacy.store(all_legacy, std::memory_order_relaxed);
+                    s.dbg_gbuf_mdi_force_legacy.store(all_legacy, std::memory_order_relaxed);
+                    s.dbg_clustered_lights_force_legacy.store(all_legacy,
+                                                              std::memory_order_relaxed);
+                    s.dbg_gpu_skinning_force_legacy.store(all_legacy, std::memory_order_relaxed);
+                    s.dbg_skin_gbuf_force_legacy.store(all_legacy, std::memory_order_relaxed);
+                    s.dbg_skin_vel_force_legacy.store(all_legacy, std::memory_order_relaxed);
+                    s.dbg_gbuf_mdi_hiz_enable.store(!all_legacy, std::memory_order_relaxed);
+                    s.dbg_gbuf_mdi_gpu_lod_enable.store(!all_legacy, std::memory_order_relaxed);
+                    Vulkan::Runtime::BumpLocalShadowStaticEpoch();
+                    force_legacy_shadow = all_legacy;
+                    force_legacy_gbuf = all_legacy;
+                    force_legacy_cl = all_legacy;
+                    force_legacy_skin = all_legacy;
+                    force_legacy_skin_gbuf = all_legacy;
+                    force_legacy_skin_vel = all_legacy;
+                    force_legacy_hiz = all_legacy;
+                    force_legacy_lod = all_legacy;
+                }
+                const int shown_legacy_cnt =
+                    (force_legacy_shadow ? 1 : 0) + (force_legacy_gbuf ? 1 : 0) +
+                    (force_legacy_cl ? 1 : 0) + (force_legacy_skin ? 1 : 0) +
+                    (force_legacy_skin_gbuf ? 1 : 0) + (force_legacy_skin_vel ? 1 : 0) +
+                    (force_legacy_hiz ? 1 : 0) + (force_legacy_lod ? 1 : 0);
+                ImGui::SameLine();
+                ImGui::TextDisabled("(%d/8 Legacy)", shown_legacy_cnt);
+            }
+
+            const auto shadow_mdi_mode = Vulkan::GetShadowMdiMode();
+            const bool shadow_mdi_active_env = (shadow_mdi_mode == Vulkan::ShadowMdiMode::Active);
             ImGui::BeginDisabled(!shadow_mdi_active_env);
             if (ImGui::Checkbox(BbSettings::MenuText("Shadow MDI: Force Legacy (A/B)",
                                                      "Shadow MDI: Принуд. Legacy (A/B)"),
@@ -5229,7 +5347,6 @@ void DrawSettingsTabBody(bool& keep_open) {
 
             const auto gbuf_mdi_mode = Vulkan::GetGbufMdiMode();
             const bool gbuf_mdi_active_env = (gbuf_mdi_mode == Vulkan::GbufMdiMode::Active);
-            bool force_legacy_gbuf = s.dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed);
             ImGui::BeginDisabled(!gbuf_mdi_active_env);
             if (ImGui::Checkbox(BbSettings::MenuText("G-Buffer MDI: Force Legacy (A/B)",
                                                      "G-Buffer MDI: Принуд. Legacy (A/B)"),
@@ -5255,8 +5372,6 @@ void DrawSettingsTabBody(bool& keep_open) {
 
             const auto cl_mode = Vulkan::GetClusteredLightsMode();
             const bool cl_active_env = (cl_mode == Vulkan::ClusteredLightsMode::Active);
-            bool force_legacy_cl =
-                s.dbg_clustered_lights_force_legacy.load(std::memory_order_relaxed);
             ImGui::BeginDisabled(!cl_active_env);
             if (ImGui::Checkbox(BbSettings::MenuText("Clustered Lights: Force Legacy (A/B)",
                                                      "Clustered Lights: Принуд. Legacy (A/B)"),
@@ -5280,8 +5395,6 @@ void DrawSettingsTabBody(bool& keep_open) {
             }
 
             const auto skin_mode = Vulkan::GetGpuSkinningMode();
-            bool force_legacy_skin =
-                s.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed);
             // Step 3.2A: live A/B toggle switches Skinned Shadow MDI + legacy skip without restart.
             ImGui::BeginDisabled(skin_mode != Vulkan::GpuSkinningMode::Active);
             if (ImGui::Checkbox(BbSettings::MenuText("GPU Skinning: Force Legacy (A/B)",
@@ -5309,8 +5422,6 @@ void DrawSettingsTabBody(bool& keep_open) {
             const bool skin_gbuf_active_env =
                 (skin_mode == Vulkan::GpuSkinningMode::Active &&
                  skin_gbuf_mode == Vulkan::GpuSkinGbufMode::Active);
-            bool force_legacy_skin_gbuf =
-                s.dbg_skin_gbuf_force_legacy.load(std::memory_order_relaxed);
             ImGui::BeginDisabled(!skin_gbuf_active_env);
             if (ImGui::Checkbox(BbSettings::MenuText("Skinned G-Buffer: Force Legacy (A/B)",
                                                      "Skinned G-Buffer: Принуд. Legacy (A/B)"),
@@ -5348,8 +5459,6 @@ void DrawSettingsTabBody(bool& keep_open) {
             const bool skin_vel_active_env =
                 (skin_mode == Vulkan::GpuSkinningMode::Active && skin_vel_env_on &&
                  skin_vel_native_pfx);
-            bool force_legacy_skin_vel =
-                s.dbg_skin_vel_force_legacy.load(std::memory_order_relaxed);
             ImGui::BeginDisabled(!skin_vel_active_env);
             if (ImGui::Checkbox(BbSettings::MenuText("Skinned Velocity: Force Legacy (A/B)",
                                                      "Skinned Velocity: Принуд. Legacy (A/B)"),
@@ -5385,12 +5494,12 @@ void DrawSettingsTabBody(bool& keep_open) {
             }
 
             const bool gbuf_hiz_env_on = Vulkan::GetGbufHiZEnvEnabled();
-            bool gbuf_hiz_en = s.dbg_gbuf_mdi_hiz_enable.load(std::memory_order_relaxed);
             ImGui::BeginDisabled(!gbuf_mdi_active_env || !gbuf_hiz_env_on || force_legacy_gbuf);
-            if (ImGui::Checkbox(BbSettings::MenuText("G-Buffer Hi-Z Occlusion (A/B)",
-                                                     "G-Buffer Hi-Z отсечение (A/B)"),
-                                &gbuf_hiz_en)) {
-                s.dbg_gbuf_mdi_hiz_enable.store(gbuf_hiz_en, std::memory_order_relaxed);
+            if (ImGui::Checkbox(
+                    BbSettings::MenuText("G-Buffer Hi-Z Occlusion: Force Legacy / Off (A/B)",
+                                         "G-Buffer Hi-Z отсечение: Принуд. Legacy / Выкл (A/B)"),
+                    &force_legacy_hiz)) {
+                s.dbg_gbuf_mdi_hiz_enable.store(!force_legacy_hiz, std::memory_order_relaxed);
             }
             ImGui::EndDisabled();
             if (!gbuf_hiz_env_on) {
@@ -5400,13 +5509,13 @@ void DrawSettingsTabBody(bool& keep_open) {
             }
 
             const bool gbuf_lod_env_on = Vulkan::GetGbufLodEnvEnabled();
-            bool gbuf_lod_en = s.dbg_gbuf_mdi_gpu_lod_enable.load(std::memory_order_relaxed);
             ImGui::BeginDisabled((!gbuf_mdi_active_env && !shadow_mdi_active_env) ||
                                  !gbuf_lod_env_on || (force_legacy_gbuf && force_legacy_shadow));
-            if (ImGui::Checkbox(BbSettings::MenuText("G-Buffer GPU LOD & Dist Cull (A/B)",
-                                                     "G-Buffer GPU LOD и дист. отсеч. (A/B)"),
-                                &gbuf_lod_en)) {
-                s.dbg_gbuf_mdi_gpu_lod_enable.store(gbuf_lod_en, std::memory_order_relaxed);
+            if (ImGui::Checkbox(
+                    BbSettings::MenuText("G-Buffer GPU LOD & Dist Cull: Force Legacy / Off (A/B)",
+                                         "G-Buffer GPU LOD и дист. отсеч.: Принуд. Legacy / Выкл (A/B)"),
+                    &force_legacy_lod)) {
+                s.dbg_gbuf_mdi_gpu_lod_enable.store(!force_legacy_lod, std::memory_order_relaxed);
             }
             ImGui::EndDisabled();
             if (!gbuf_lod_env_on) {
