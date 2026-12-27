@@ -520,11 +520,13 @@ int main() {
     //     - Bosses (is_active_boss / is_emevd_boss / npc_type!=0), Silverbeast lightning dummy
     //       (10511100), Wandering Madness (118000/330099), and non-chalice story/DLC hunters
     //       (is_chalice=false: Djura/Henryk/Bloody Crow/Alfred/Brador/7060) MUST stay protected.
+    static_assert(BbLampBonfire::IsChaliceRespawnableSkipEnemy(7040, 0, 23, 23, false, false, true)); // cummmfpk Bone Ash Hunter c0000
     static_assert(BbLampBonfire::IsChaliceRespawnableSkipEnemy(7060, 0, 23, 23, false, false, true));
     static_assert(BbLampBonfire::IsChaliceRespawnableSkipEnemy(100007040, 0, 23, 23, false, false, true));
     static_assert(BbLampBonfire::IsChaliceRespawnableSkipEnemy(300007160, 0, 23, 23, false, false, true));
     static_assert(BbLampBonfire::IsChaliceRespawnableSkipEnemy(10305005, 0, 23, 23, false, false, true));
     static_assert(BbLampBonfire::IsChaliceRespawnableSkipEnemy(210305015, 0, 23, 23, false, false, true));
+    static_assert(!BbLampBonfire::ShouldProtectEnemyFromBonfireReset(7040, 0, 23, 23, false, false, true));
     static_assert(!BbLampBonfire::ShouldProtectEnemyFromBonfireReset(7060, 0, 23, 23, false, false, true));
     static_assert(!BbLampBonfire::ShouldProtectEnemyFromBonfireReset(100007040, 0, 23, 23, false, false, true));
     static_assert(!BbLampBonfire::ShouldProtectEnemyFromBonfireReset(10305005, 0, 23, 23, false, false, true));
@@ -534,20 +536,44 @@ int main() {
     static_assert(!BbLampBonfire::IsChaliceRespawnableSkipEnemy(10511100, 0, 23, 23, false, false, true));
     static_assert(!BbLampBonfire::IsChaliceRespawnableSkipEnemy(107000, 0, 23, 23, false, false, true));
     static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(118000, 0, 23, 23, false, false, true));
+    static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(7040, 0, 23, 23, false, false, false));
     static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(7060, 0, 23, 23, false, false, false));
     static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(6521, 0, 23, 23, false, false, false));
     static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(6400, 0, 23, 23, false, false, false));
+    // 1d. Vtable -> NpcParamHolder* offset mapping (EnemyIns +0x3C8 vs Chalice c0000 PlayerIns +0x440):
     {
-        // Verify PerInstanceNpcParamOverride sets/clears NpcParamSkipBonfireResetBit cleanly.
+        constexpr std::uint64_t kBase = 0x100000000ull;
+        constexpr std::uint64_t kEnemyV = kBase + BbLampBonfire::Vma::EnemyInsVtable;
+        constexpr std::uint64_t kPlayerV0 = kBase + BbLampBonfire::Vma::PlayerInsVtable0;
+        constexpr std::uint64_t kPlayerV1 = kBase + BbLampBonfire::Vma::PlayerInsVtable1;
+        // EnemyIns uses +0x3C8 on both Story/DLC and Chalice maps:
+        static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kEnemyV, kEnemyV, kPlayerV0, kPlayerV1, false, false) == 0x3C8u);
+        static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kEnemyV, kEnemyV, kPlayerV0, kPlayerV1, true, false) == 0x3C8u);
+        // Non-local PlayerIns uses +0x440 strictly inside Chalices (cummmfpk c0000 Bone Ash Hunter 7040):
+        static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kPlayerV0, kEnemyV, kPlayerV0, kPlayerV1, true, false) == 0x440u);
+        static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kPlayerV1, kEnemyV, kPlayerV0, kPlayerV1, true, false) == 0x440u);
+        // Local player and ALL non-Chalice PlayerIns (Alfred/Djura/Henryk/Bloody Crow/Simon/Brador) return 0:
+        static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kPlayerV0, kEnemyV, kPlayerV0, kPlayerV1, true, true) == 0u);
+        static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kPlayerV1, kEnemyV, kPlayerV0, kPlayerV1, true, true) == 0u);
+        static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kPlayerV0, kEnemyV, kPlayerV0, kPlayerV1, false, false) == 0u);
+        static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kPlayerV1, kEnemyV, kPlayerV0, kPlayerV1, false, false) == 0u);
+        static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(0u, kEnemyV, kPlayerV0, kPlayerV1, true, false) == 0u);
+        static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kBase + 0x1234ull, kEnemyV, kPlayerV0, kPlayerV1, true, false) == 0u);
+    }
+    {
+        // Verify PerInstanceNpcParamOverride preserves npc_holder_off and sets/clears bit 25 cleanly.
         std::array<std::uint8_t, BbLampBonfire::Vma::NpcParamRowSize> fake_row{};
         const std::size_t off = static_cast<std::size_t>(BbLampBonfire::Vma::NpcParamBonfireFlagsOff);
         const std::uint32_t bit = BbLampBonfire::Vma::NpcParamSkipBonfireResetBit;
         std::memcpy(&fake_row[off], &bit, 4u);
         BbLampBonfire::PerInstanceNpcParamOverride ov{};
+        assert(ov.npc_holder_off == BbLampBonfire::Vma::EnemyInsNpcHolderOff);
+        ov.npc_holder_off = BbLampBonfire::Vma::PlayerInsNpcHolderOff;
         ov.PrepareClonedRowFrom(fake_row.data(), /*set_skip_bonfire_reset=*/false);
         std::uint32_t out_flags = 0u;
         std::memcpy(&out_flags, &ov.cloned_row[off], 4u);
         assert((out_flags & bit) == 0u);
+        assert(ov.npc_holder_off == 0x440u);
         ov.PrepareClonedRowFrom(ov.cloned_row.data(), /*set_skip_bonfire_reset=*/true);
         std::memcpy(&out_flags, &ov.cloned_row[off], 4u);
         assert((out_flags & bit) == bit);

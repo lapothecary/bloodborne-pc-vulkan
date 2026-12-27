@@ -29,6 +29,10 @@ inline constexpr std::uint64_t WorldChrTaskManPtr    = 0x0553E870; // ChrTaskMan
 inline constexpr std::uint64_t WorldChrManPtr        = 0x0553E878; // +0x60 -> LocalPlayer, +0x20 block_cnt, +0x28 blocks (stride 0x160; +0xB8 cnt, +0xC0 entries stride 0x38), +0xA6C bonfire_reset_state
 inline constexpr std::uint64_t WorldDecalManPtr      = 0x0553E928; // WorldDecalMan* (+0x10 block_cnt, +0x18 blocks array, stride 0x6E40)
 inline constexpr std::uint64_t EnemyInsVtable        = 0x0538EBC0; // EnemyIns vtable (+0xB0=0x18BD0F0, +0x160=[+0x3B8] AiIns, +0x168=[+0x3C8] NpcParamHolder, +0x1A8->0, +0x3E0=0x18E75A0)
+inline constexpr std::uint64_t PlayerInsVtable0      = 0x0538F310; // PlayerIns primary vtable (+0x168=0x19077A0 -> [+0x440] NpcParamHolder; +0x3C8 is AiIns*)
+inline constexpr std::uint64_t PlayerInsVtable1      = 0x0538FA80; // PlayerIns secondary vtable (+0x168=0x19077A0 -> [+0x440] NpcParamHolder)
+inline constexpr std::uint64_t EnemyInsNpcHolderOff  = 0x03C8u;    // EnemyIns::GetNpcParamHolder (0x018E8DA0): [rdi + 0x3C8]
+inline constexpr std::uint64_t PlayerInsNpcHolderOff = 0x0440u;    // PlayerIns::GetNpcParamHolder (0x019077A0): [rdi + 0x440]
 inline constexpr std::uint64_t GlobalStatePtr        = 0x05556678; // +0x08 warp req u8, +0x0C dest packed map, +0x10 dest bonfire_id
 inline constexpr std::uint64_t NowLoadingOpenFlag    = 0x0556286B; // u8: 1 while NowLoading screen open, 0 closed (from bbport_fast_load.h)
 inline constexpr std::uint64_t MenuManPtr            = 0x05562878; // SprjMenuMan* (+0x804 loading state: 0=off, 1=open, 2=shown, 3=closing)
@@ -497,6 +501,30 @@ constexpr std::int32_t ComputeWarpTexId(std::int32_t fmg30_id, std::uint32_t moo
 // lightning dummies (511100/10511100), Wandering Madness (118000..119999/330099), talk/dummy NPCs
 // (900000..999999), and ALL story/DLC maps (`!is_chalice`, keeping Djura/Henryk/Bloody Crow/
 // Alfred/Brador 100% protected).
+// Maps a WorldChrMan slot vtable to its verified NpcParamHolder* offset during native bonfire reset:
+//  - EnemyIns (0x0538EBC0): +0x3C8 on all maps.
+//  - Non-local PlayerIns (0x0538F310 / 0x0538FA80): +0x440 strictly inside Chalice Dungeons
+//    (humanoid c0000 Chalice Hunters such as Bone Ash Hunter 7040 in cummmfpk).
+//  - Local player and all overworld/DLC PlayerIns (Alfred, Djura, Henryk, Bloody Crow, Simon,
+//    Brador): 0 (never touched).
+constexpr std::uint64_t ResolveBonfireNpcHolderOffset(std::uint64_t vtbl,
+                                                      std::uint64_t enemy_vtbl,
+                                                      std::uint64_t player_vtbl0,
+                                                      std::uint64_t player_vtbl1,
+                                                      bool is_chalice,
+                                                      bool is_local_player) noexcept {
+    if (is_local_player || vtbl == 0u) {
+        return 0u;
+    }
+    if (vtbl == enemy_vtbl) {
+        return Vma::EnemyInsNpcHolderOff;
+    }
+    if (is_chalice && (vtbl == player_vtbl0 || vtbl == player_vtbl1)) {
+        return Vma::PlayerInsNpcHolderOff;
+    }
+    return 0u;
+}
+
 constexpr bool IsChaliceRespawnableSkipEnemy(std::int32_t npc_param_id,
                                              std::uint8_t npc_type,
                                              std::uint8_t npc_team,
@@ -1240,14 +1268,16 @@ inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* b
 
 // Per-instance NpcParam row override used strictly during the ~50 ms native bonfire reset window
 // to either set `isSkipBonfireReset` (protecting bosses sharing an NpcParam row with regular mobs)
-// or clear `isSkipBonfireReset` (allowing non-boss hostile Chalice Hunters / Pthumerian mobs to
-// respawn in Chalices) per EnemyIns without mutating the shared SoloParamRepository NpcParam table.
+// or clear `isSkipBonfireReset` (allowing non-boss hostile Chalice Hunters / Pthumerian mobs,
+// including c0000 PlayerIns Hunters at +0x440, to respawn in Chalices) without mutating the shared
+// SoloParamRepository NpcParam table.
 struct alignas(16) PerInstanceNpcParamOverride {
-    std::uint64_t chr_addr        = 0;  // Owning EnemyIns* (checked live before restoring)
-    std::uint64_t npc_holder_addr = 0;  // EnemyIns->npc_holder ([EnemyIns + 0x3C8])
-    std::uint64_t orig_row_addr   = 0;  // Original shared NpcParam* ([npc_holder + 0x08])
-    std::int32_t  block_idx       = -1; // WorldChrMan block index
-    std::int32_t  slot_idx        = -1; // WorldChrMan slot index
+    std::uint64_t chr_addr        = 0;                          // Owning EnemyIns*/PlayerIns* (checked live before restoring)
+    std::uint64_t npc_holder_addr = 0;                          // Cached NpcParamHolder* ([chr + npc_holder_off])
+    std::uint64_t npc_holder_off  = Vma::EnemyInsNpcHolderOff;  // +0x3C8 (EnemyIns) or +0x440 (Chalice PlayerIns)
+    std::uint64_t orig_row_addr   = 0;                          // Original shared NpcParam* ([npc_holder + 0x08])
+    std::int32_t  block_idx       = -1;                         // WorldChrMan block index
+    std::int32_t  slot_idx        = -1;                         // WorldChrMan slot index
     alignas(16) std::array<std::uint8_t, Vma::NpcParamRowSize> cloned_row{};
 
     void PrepareClonedRowFrom(const std::uint8_t* orig_row,

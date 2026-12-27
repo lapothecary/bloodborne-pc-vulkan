@@ -1107,7 +1107,9 @@ void RestoreProtectedBossNpcParams() noexcept {
                 !SafeReadAt(block, 0xC0u, entries) || entries < 0x10000ull ||
                 !SafeRead(entries + static_cast<u64>(ov.slot_idx) * 0x38u, cur_chr) ||
                 cur_chr != ov.chr_addr ||
-                !SafeReadAt(cur_chr, 0x3C8u, cur_holder) || cur_holder != ov.npc_holder_addr) {
+                ov.npc_holder_off == 0u ||
+                !SafeReadAt(cur_chr, ov.npc_holder_off, cur_holder) ||
+                cur_holder != ov.npc_holder_addr) {
                 continue;
             }
         }
@@ -1433,7 +1435,9 @@ bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected,
         return false;
     }
 
-    const u64 enemy_vtbl = base + Vma::EnemyInsVtable;
+    const u64 enemy_vtbl   = base + Vma::EnemyInsVtable;
+    const u64 player_vtbl0 = base + Vma::PlayerInsVtable0;
+    const u64 player_vtbl1 = base + Vma::PlayerInsVtable1;
     const bool is_chalice = (ReadCurrentPackedMap(base) & 0xFF000000u) == Vma::PackedMapChaliceArea;
     for (s32 b = 0; b < block_count; ++b) {
         const u64 block = blocks + static_cast<u64>(b) * 0x160u;
@@ -1450,7 +1454,12 @@ bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected,
                 continue;
             }
             u64 vtbl = 0;
-            if (!SafeRead(chr, vtbl) || vtbl != enemy_vtbl) {
+            if (!SafeRead(chr, vtbl)) {
+                continue;
+            }
+            const u64 npc_holder_off = ResolveBonfireNpcHolderOffset(
+                vtbl, enemy_vtbl, player_vtbl0, player_vtbl1, is_chalice, chr == local_player);
+            if (npc_holder_off == 0u) {
                 continue;
             }
             s32 handle = -1;
@@ -1467,7 +1476,7 @@ bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected,
             u8 npc_type = 0xFFu;
             u8 npc_team = 0u;
             s32 chr_team = -1;
-            if (SafeReadAt(chr, 0x3C8u, npc_holder) && npc_holder >= 0x10000ull &&
+            if (SafeReadAt(chr, npc_holder_off, npc_holder) && npc_holder >= 0x10000ull &&
                 SafeReadAt(npc_holder, 0x00u, npc_param_id) &&
                 SafeReadAt(npc_holder, 0x08u, npc_param) && npc_param >= 0x10000ull &&
                 SafeReadAt(npc_param, Vma::NpcParamTypeOff, npc_type) &&
@@ -1476,7 +1485,7 @@ bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected,
                 if (ShouldProtectEnemyFromBonfireReset(npc_param_id, npc_type, npc_team, chr_team,
                                                        is_boss_gauge, is_emevd_boss, is_chalice)) {
                     // Apply FromSoftware's native isSkipBonfireReset bit (0x02000000 @ NpcParam +0x145)
-                    // strictly per-instance on [EnemyIns + 0x3C8]->row during the ~50 ms bonfire reset,
+                    // strictly per-instance on [chr + npc_holder_off]->row during the ~50 ms bonfire reset,
                     // then restore the original row pointer in RestoreProtectedBossNpcParams().
                     // Never mutates shared SoloParamRepository NpcParam rows (so regular Chalice mobs
                     // sharing the same NpcParam ID as a boss continue to respawn normally).
@@ -1489,6 +1498,7 @@ bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected,
                         auto& ov = g_boss_param_overrides[g_boss_param_override_count];
                         ov.chr_addr = chr;
                         ov.npc_holder_addr = npc_holder;
+                        ov.npc_holder_off = npc_holder_off;
                         ov.orig_row_addr = npc_param;
                         ov.block_idx = b;
                         ov.slot_idx = i;
@@ -1503,10 +1513,10 @@ bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected,
                 } else if (IsChaliceRespawnableSkipEnemy(npc_param_id, npc_type, npc_team, chr_team,
                                                          is_boss_gauge, is_emevd_boss, is_chalice)) {
                     // Non-boss hostile Chalice Hunters (7000..7210 / X00007000..X00007210, e.g.
-                    // Bone Ash Hunter in cummmfpk) and Pthumerian twin-blade/staff mobs
-                    // (X10305005/X10305015) ship with isSkipBonfireReset=1 in stock NpcParam.param.
-                    // Temporarily clear bit 25 on a per-instance row clone so native ResetEnemySet
-                    // respawns them identically to a map reload / Bold Hunter's Mark.
+                    // c0000 PlayerIns Bone Ash Hunter 7040 in cummmfpk at +0x440) and Pthumerian
+                    // twin-blade/staff mobs (X10305005/X10305015) ship with isSkipBonfireReset=1 in
+                    // stock NpcParam.param. Temporarily clear bit 25 on a per-instance row clone so
+                    // native ResetEnemySet respawns them identically to a map reload / Bold Hunter's Mark.
                     u32 flags_145 = 0;
                     if (SafeReadAt(npc_param, Vma::NpcParamBonfireFlagsOff, flags_145) &&
                         (flags_145 & Vma::NpcParamSkipBonfireResetBit) != 0u &&
@@ -1516,6 +1526,7 @@ bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected,
                         auto& ov = g_boss_param_overrides[g_boss_param_override_count];
                         ov.chr_addr = chr;
                         ov.npc_holder_addr = npc_holder;
+                        ov.npc_holder_off = npc_holder_off;
                         ov.orig_row_addr = npc_param;
                         ov.block_idx = b;
                         ov.slot_idx = i;
@@ -1565,7 +1576,12 @@ int RestorePreRestDisabledEnemies(u64 base) noexcept {
         g_disabled_enemy_count = 0;
         return 0;
     }
-    const u64 enemy_vtbl = base + Vma::EnemyInsVtable;
+    const u64 enemy_vtbl   = base + Vma::EnemyInsVtable;
+    const u64 player_vtbl0 = base + Vma::PlayerInsVtable0;
+    const u64 player_vtbl1 = base + Vma::PlayerInsVtable1;
+    const bool is_chalice = (ReadCurrentPackedMap(base) & 0xFF000000u) == Vma::PackedMapChaliceArea;
+    u64 local_player = 0;
+    SafeReadAt(world_chr_man, 0x60u, local_player);
     auto set_disable_fn = reinterpret_cast<ChrSetDisableFn>(base + Vma::ChrInsSetDisable);
     int re_disabled = 0;
     for (std::size_t k = 0; k < g_disabled_enemy_count; ++k) {
@@ -1585,7 +1601,9 @@ int RestorePreRestDisabledEnemies(u64 base) noexcept {
         u64 entry_ptr = 0;
         u8 entry_flags = 0;
         if (!SafeRead(entries + static_cast<u64>(i) * 0x38u, chr) || chr < 0x10000ull ||
-            !SafeRead(chr, vtbl) || vtbl != enemy_vtbl ||
+            !SafeRead(chr, vtbl) ||
+            ResolveBonfireNpcHolderOffset(vtbl, enemy_vtbl, player_vtbl0, player_vtbl1,
+                                          is_chalice, chr == local_player) == 0u ||
             !SafeReadAt(chr, 0x18u, entry_ptr) || entry_ptr < 0x10000ull ||
             !SafeReadAt(entry_ptr, 0x20u, entry_flags) || (entry_flags & 0x01u) != 0u) {
             continue;
