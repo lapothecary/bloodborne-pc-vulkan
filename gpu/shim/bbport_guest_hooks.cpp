@@ -8566,13 +8566,16 @@ void TickVisualMoonPhaseOnGameThread() noexcept {
         BbSettings::Get().dream_fire_override.load(std::memory_order_relaxed));
 
     u8 now_loading = 0u;
-    SafeReadMoon(ImageBase + BbMoonPhase::Vma::NowLoadingOpenFlag, now_loading);
+    const bool have_now_loading =
+        SafeReadMoon(ImageBase + BbMoonPhase::Vma::NowLoadingOpenFlag, now_loading);
     u64 menu_man = 0;
     std::uint32_t load_state = 0u;
-    if (SafeReadMoon(ImageBase + BbMoonPhase::Vma::MenuManPtr, menu_man) && menu_man >= 0x10000ull) {
+    const bool have_load_state =
+        SafeReadMoon(ImageBase + BbMoonPhase::Vma::MenuManPtr, menu_man) &&
+        menu_man >= 0x10000ull &&
         SafeReadMoon(menu_man + BbMoonPhase::Vma::MenuManLoadingOff, load_state);
-    }
-    const bool loading = (now_loading != 0u) || (load_state != 0u);
+    const bool loading = BbMoonPhase::IsLoadingScreenActive(have_now_loading, now_loading,
+                                                            have_load_state, load_state);
 
     u64 world_chr_man = 0;
     u64 local_player = 0;

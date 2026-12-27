@@ -31,7 +31,7 @@ inline constexpr std::uint64_t WorldObjManPtr      = 0x0553B168ull; // WorldObjM
 inline constexpr std::uint64_t WorldSfxManPtr      = 0x0553B178ull; // WorldSfxMan*
 inline constexpr std::uint64_t WorldChrManPtr      = 0x0553E878ull; // +0x60 -> LocalPlayer
 inline constexpr std::uint64_t NowLoadingOpenFlag  = 0x0556286Bull; // u8: 1 while loading screen open
-inline constexpr std::uint64_t MenuManPtr          = 0x05562878ull; // +0x804 loading state (0=off)
+inline constexpr std::uint64_t MenuManPtr          = 0x05562878ull; // +0x804 loading state (1=open, 2=shown, 3=closed)
 
 // Verified native v1.09 EMEVD runtime functions (out/boot.bin 0x17b950e, 0x17c485f..69, 0x17c659c..609):
 inline constexpr std::uint64_t GetEventFlagRange = 0x013CFD80ull; // u32(void* efm, s32 base_flag, s32 bit_count)
@@ -115,6 +115,18 @@ constexpr int FlagBitsToVisualPhase(std::uint32_t bits) noexcept {
     if (bits == 0x6u) return 2; // Night
     if (bits == 0x4u) return 1; // Evening
     return 0;                   // Morning
+}
+
+// Matches bbport_lamp_bonfire.cpp:350-361 & bbport_fast_load.cpp:657 1:1:
+// MenuMan +0x804 (`load_state`) transitions 1 (opening) -> 2 (shown) -> 3 (closed) and stays 3
+// for the entire gameplay session until the next loading screen.
+constexpr bool IsLoadingScreenActive(bool have_now_loading, std::uint8_t now_loading,
+                                     bool have_load_state, std::uint32_t load_state) noexcept {
+    if (have_load_state) {
+        return (load_state == 1u || load_state == 2u) ||
+               (have_now_loading && now_loading != 0u && load_state != 3u);
+    }
+    return have_now_loading && (now_loading != 0u);
 }
 
 // Computes the visual hook override phase (-1 = pass through to untouched story flags, 0..3 = force).

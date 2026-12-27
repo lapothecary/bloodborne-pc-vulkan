@@ -1920,11 +1920,21 @@ int main() {
         s.moon_phase_override.store(BbSettings::MoonPhaseStoryDefault);
         BbSettings::Save();
 
-        // 7e. Verified native VMAs, Sky Objects, Sky SFX & Hunter's Dream Fire (m21_00):
+        // 7e. Verified native VMAs, loading-screen state, Sky Objects, Sky SFX & Hunter's Dream Fire (m21_00):
         static_assert(BbMoonPhase::Vma::SetEntityDisp == 0x013CA580ull);
         static_assert(BbMoonPhase::Vma::SetObjEnable == 0x013CABD0ull);
         static_assert(BbMoonPhase::Vma::DeleteMapSfx == 0x01315E50ull);
         static_assert(BbMoonPhase::Vma::CreateMapSfx == 0x01315FA0ull);
+        // MenuMan+0x804 load_state stays 3 (closed) after first load; must NEVER read as loading:
+        static_assert(!BbMoonPhase::IsLoadingScreenActive(true, 0u, true, 3u));
+        static_assert(!BbMoonPhase::IsLoadingScreenActive(true, 1u, true, 3u));
+        static_assert(BbMoonPhase::IsLoadingScreenActive(true, 0u, true, 1u));
+        static_assert(BbMoonPhase::IsLoadingScreenActive(true, 0u, true, 2u));
+        static_assert(!BbMoonPhase::IsLoadingScreenActive(true, 0u, true, 0u));
+        static_assert(BbMoonPhase::IsLoadingScreenActive(true, 1u, true, 0u));
+        static_assert(!BbMoonPhase::IsLoadingScreenActive(true, 0u, false, 0u));
+        static_assert(BbMoonPhase::IsLoadingScreenActive(true, 1u, false, 0u));
+        static_assert(!BbMoonPhase::IsLoadingScreenActive(false, 1u, false, 0u));
         // ComputeDesiredGparamHookPhase: m21_00 Dream Fire selects calm (0) vs burning (3) when moon==Default;
         // explicit moon_phase_override takes priority, and dream_fire never leaks outside m21_00:
         static_assert(BbMoonPhase::ComputeDesiredGparamHookPhase(0, 0, 0x15000000u) == -1);
