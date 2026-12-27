@@ -1967,4 +1967,31 @@ private:
     return (view_format != 0u) ? view_format : backing_format;
 }
 
+/// Multi-pin stable key `(inst_id, mesh_id)` for Static G-Buffer MDI Draw Bisector (up to 64 pins).
+inline constexpr uint32_t kMaxGbufMdiPinnedDraws = 64u;
+
+struct GbufMdiPinKey {
+    uint32_t inst_id{0xFFFFFFFFu};
+    uint32_t mesh_id{0xFFFFFFFFu};
+    uint32_t entity_slot{0u};
+    uint32_t orig_ordinal{0u};
+
+    [[nodiscard]] constexpr bool Matches(uint32_t inst, uint32_t mesh) const noexcept {
+        return inst_id == inst && mesh_id == mesh;
+    }
+    [[nodiscard]] constexpr bool operator==(const GbufMdiPinKey& o) const noexcept {
+        return inst_id == o.inst_id && mesh_id == o.mesh_id;
+    }
+};
+
+[[nodiscard]] inline bool IsGbufMdiKeyPinned(const GbufMdiPinKey* pins, std::size_t count,
+                                             uint32_t inst_id, uint32_t mesh_id) noexcept {
+    for (std::size_t i = 0u; i < count; ++i) {
+        if (pins[i].Matches(inst_id, mesh_id)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace Vulkan

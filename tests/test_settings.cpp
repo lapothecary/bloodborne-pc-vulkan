@@ -2000,6 +2000,31 @@ int main() {
         BbSettings::Save();
     }
 
+    // Unified Draw & MDI Bisector: kFilterAllEverything (7) first in combo + compute-skip auto-reset.
+    {
+        static_assert(BbUnifiedBisect::kFilterCount == 8);
+        static_assert(BbUnifiedBisect::kFilterAllEverything == 7);
+        static_assert(BbUnifiedBisect::ComboIndexToFilter(0) ==
+                      BbUnifiedBisect::kFilterAllEverything);
+        static_assert(BbUnifiedBisect::FilterToComboIndex(BbUnifiedBisect::kFilterAllEverything) ==
+                      0);
+        BbSettings::Values bcfg{};
+        assert(!BbUnifiedBisect::IsAllEverythingActive(bcfg));
+        BbUnifiedBisect::ApplyMode(bcfg, true, BbUnifiedBisect::kFilterAllEverything, true);
+        assert(BbUnifiedBisect::IsAllEverythingActive(bcfg));
+        bcfg.dbg_bisect_skip_native_ao.store(true);
+        bcfg.dbg_bisect_skip_native_ssr.store(true);
+        bcfg.dbg_bisect_skip_skin_vel.store(true);
+        BbUnifiedBisect::ApplyMode(bcfg, true, BbUnifiedBisect::kFilterStaticGbufMdi, true);
+        assert(!BbUnifiedBisect::IsAllEverythingActive(bcfg));
+        assert(!bcfg.dbg_bisect_skip_native_ao.load() &&
+               !bcfg.dbg_bisect_skip_native_ssr.load() &&
+               !bcfg.dbg_bisect_skip_skin_vel.load());
+        BbUnifiedBisect::ApplyMode(bcfg, false, BbUnifiedBisect::kFilterAllEverything, true);
+        assert(!BbUnifiedBisect::IsMasterEnabled(bcfg));
+        assert(!BbUnifiedBisect::IsAllEverythingActive(bcfg));
+    }
+
     unlink(path);
     std::puts("PASS: settings save keeps other keys, menu position, menu language, controls, HDR10, camera FOV/distance, and native CSOptionsData");
 }

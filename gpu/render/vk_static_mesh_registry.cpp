@@ -2887,6 +2887,8 @@ namespace {
 std::mutex g_gbuf_mdi_bisect_mutex;
 GbufMdiBisectInfo g_gbuf_mdi_bisect_info{};
 GbufMdiBisectRangeSnapshot g_gbuf_mdi_bisect_range{};
+std::vector<GbufMdiPinKey> g_gbuf_mdi_pins;
+std::atomic<u32> g_gbuf_mdi_pin_count{0u};
 } // namespace
 
 void StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(const GbufMdiBisectInfo& info) noexcept {
@@ -2907,6 +2909,58 @@ void StaticMeshRegistry::PublishGbufMdiBisectRangeGlobal(GbufMdiBisectRangeSnaps
 GbufMdiBisectRangeSnapshot StaticMeshRegistry::SnapshotGbufMdiBisectRangeGlobal() noexcept {
     std::scoped_lock lk{g_gbuf_mdi_bisect_mutex};
     return g_gbuf_mdi_bisect_range;
+}
+
+bool StaticMeshRegistry::PinGbufMdiDrawGlobal(const GbufMdiPinKey& key) noexcept {
+    if (key.inst_id == 0xFFFFFFFFu || key.mesh_id == 0xFFFFFFFFu) {
+        return false;
+    }
+    std::scoped_lock lk{g_gbuf_mdi_bisect_mutex};
+    for (const auto& existing : g_gbuf_mdi_pins) {
+        if (existing == key) {
+            return false;
+        }
+    }
+    if (g_gbuf_mdi_pins.size() >= kMaxGbufMdiPinnedDraws) {
+        return false;
+    }
+    g_gbuf_mdi_pins.push_back(key);
+    g_gbuf_mdi_pin_count.store(static_cast<u32>(g_gbuf_mdi_pins.size()), std::memory_order_release);
+    return true;
+}
+
+bool StaticMeshRegistry::UnpinGbufMdiDrawGlobal(u32 inst_id, u32 mesh_id) noexcept {
+    std::scoped_lock lk{g_gbuf_mdi_bisect_mutex};
+    for (auto it = g_gbuf_mdi_pins.begin(); it != g_gbuf_mdi_pins.end(); ++it) {
+        if (it->Matches(inst_id, mesh_id)) {
+            g_gbuf_mdi_pins.erase(it);
+            g_gbuf_mdi_pin_count.store(static_cast<u32>(g_gbuf_mdi_pins.size()),
+                                       std::memory_order_release);
+            return true;
+        }
+    }
+    return false;
+}
+
+void StaticMeshRegistry::ClearGbufMdiPinsGlobal() noexcept {
+    if (g_gbuf_mdi_pin_count.load(std::memory_order_relaxed) == 0u) {
+        return;
+    }
+    std::scoped_lock lk{g_gbuf_mdi_bisect_mutex};
+    g_gbuf_mdi_pins.clear();
+    g_gbuf_mdi_pin_count.store(0u, std::memory_order_release);
+}
+
+u32 StaticMeshRegistry::GetGbufMdiPinCountGlobal() noexcept {
+    return g_gbuf_mdi_pin_count.load(std::memory_order_acquire);
+}
+
+std::vector<GbufMdiPinKey> StaticMeshRegistry::SnapshotGbufMdiPinsGlobal() noexcept {
+    if (g_gbuf_mdi_pin_count.load(std::memory_order_acquire) == 0u) {
+        return {};
+    }
+    std::scoped_lock lk{g_gbuf_mdi_bisect_mutex};
+    return g_gbuf_mdi_pins;
 }
 
 void StaticMeshRegistry::SnapshotVisibleGbufInstances(

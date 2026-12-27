@@ -599,6 +599,10 @@ struct Values {
     std::atomic<int> dbg_skin_gbuf_bisect_max{0};
     std::atomic<bool> dbg_skin_gbuf_bisect_refresh{false};
     std::atomic<bool> dbg_bypass_paint_tex{false};
+    // Temporary compute-pass skips inside Unified Draw Bisector (`ALL DRAWS` filter; auto-reset on OFF/filter change/Reset).
+    std::atomic<bool> dbg_bisect_skip_native_ao{false};
+    std::atomic<bool> dbg_bisect_skip_native_ssr{false};
+    std::atomic<bool> dbg_bisect_skip_skin_vel{false};
     // Live Point-Light Inspector (Insert -> Developer Debug only; 0 overhead when OFF).
     std::atomic<bool> dbg_light_inspect{false};
     std::atomic<std::uint64_t> dbg_light_mute_key{0};
@@ -1033,10 +1037,13 @@ inline constexpr int kFilterShadowPasses = 3;
 inline constexpr int kFilterDecals5Mrt = 4;
 inline constexpr int kFilterStaticGbufMdi = 5;
 inline constexpr int kFilterSkinnedGbufMdi = 6;
-inline constexpr int kFilterCount = 7;
+inline constexpr int kFilterAllEverything = 7;
+inline constexpr int kFilterCount = 8;
 
-/// UI combo ordering: Static MDI, Skinned MDI, Legacy G-Buffer, Decals 5-MRT, VFX, Shadows, All.
+/// UI combo ordering: ALL DRAWS (100% Everything), Static MDI, Skinned MDI, Legacy G-Buffer,
+/// Decals 5-MRT, VFX, Shadows, All Legacy (keep MDI ON).
 inline constexpr int kComboToFilter[kFilterCount] = {
+    kFilterAllEverything,
     kFilterStaticGbufMdi,
     kFilterSkinnedGbufMdi,
     kFilterLegacyGbuf,
@@ -1053,12 +1060,12 @@ struct BackendState {
 };
 
 [[nodiscard]] constexpr int ClampFilter(int filt) noexcept {
-    return (filt < 0 || filt >= kFilterCount) ? kFilterLegacyGbuf : filt;
+    return (filt < 0 || filt >= kFilterCount) ? kFilterAllEverything : filt;
 }
 
 [[nodiscard]] constexpr int ComboIndexToFilter(int combo_idx) noexcept {
     return (combo_idx >= 0 && combo_idx < kFilterCount) ? kComboToFilter[combo_idx]
-                                                        : kFilterStaticGbufMdi;
+                                                        : kFilterAllEverything;
 }
 
 [[nodiscard]] constexpr int FilterToComboIndex(int filt) noexcept {
@@ -1072,7 +1079,7 @@ struct BackendState {
 }
 
 /// Pure mode-routing contract: when disabled, all 3 backends are OFF; when enabled, strictly ONE
-/// backend is active (`5 -> Static MDI`, `6 -> Skinned MDI`, `0..4 -> Legacy Rasterizer`).
+/// backend is active (`5 -> Static MDI`, `6 -> Skinned MDI`, `0..4, 7 -> Legacy Rasterizer`).
 [[nodiscard]] constexpr BackendState ComputeBackends(bool master_enabled, int filter_id) noexcept {
     if (!master_enabled) {
         return {};
@@ -1091,6 +1098,14 @@ struct BackendState {
     return s.dbg_draw_bisect.load(std::memory_order_relaxed) ||
            s.dbg_gbuf_mdi_bisect_enable.load(std::memory_order_relaxed) ||
            s.dbg_skin_gbuf_bisect_enable.load(std::memory_order_relaxed);
+}
+
+/// True iff the master Unified Draw Bisector is active on `kFilterAllEverything` (temporarily
+/// forces Static/Shadow/Skinned MDI, Shadow Caches, and Clustered Lights to Legacy without
+/// mutating the user's persistent A/B `Force Legacy` toggles).
+[[nodiscard]] inline bool IsAllEverythingActive(const BbSettings::Values& s) noexcept {
+    return s.dbg_draw_bisect.load(std::memory_order_relaxed) &&
+           s.dbg_draw_filter.load(std::memory_order_relaxed) == kFilterAllEverything;
 }
 
 inline void ApplyMode(BbSettings::Values& s, bool master_enabled, int filter_id,
@@ -1112,6 +1127,11 @@ inline void ApplyMode(BbSettings::Values& s, bool master_enabled, int filter_id,
     if (!st.legacy_enabled || f != kFilterShadowPasses) {
         s.dbg_draw_skip_shadow_mdi.store(false, std::memory_order_relaxed);
         s.dbg_draw_force_legacy_shadows.store(false, std::memory_order_relaxed);
+    }
+    if (!st.legacy_enabled || f != kFilterAllEverything || reset_ranges) {
+        s.dbg_bisect_skip_native_ao.store(false, std::memory_order_relaxed);
+        s.dbg_bisect_skip_native_ssr.store(false, std::memory_order_relaxed);
+        s.dbg_bisect_skip_skin_vel.store(false, std::memory_order_relaxed);
     }
     if (st.static_mdi_enabled && reset_ranges) {
         s.dbg_gbuf_mdi_bisect_refresh.store(true, std::memory_order_release);

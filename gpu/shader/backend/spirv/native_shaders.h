@@ -35,6 +35,12 @@ namespace Shader::Backend::SPIRV {
 void SetLiveNativeShaderBisect(bool enabled, u32 skip_min_0based, u32 skip_max_0based) noexcept;
 void GetLiveNativeShaderBisect(bool& out_enabled, u32& out_skip_min_0based,
                                u32& out_skip_max_0based) noexcept;
+void TogglePinnedSkip(u32 idx_0based) noexcept;
+void SetPinnedSkip(u32 idx_0based, bool pinned) noexcept;
+void PinSkipRange(u32 lo_0based, u32 hi_0based) noexcept;
+void ClearPinnedSkips() noexcept;
+[[nodiscard]] bool IsPinnedSkip(u32 idx_0based) noexcept;
+[[nodiscard]] u32 GetPinnedSkipCount() noexcept;
 [[nodiscard]] u64 NativeShaderBisectEpoch() noexcept;
 
 /// Looks up `pgm_hash` in the native shader registry, verifies that all Input/Output Locations,

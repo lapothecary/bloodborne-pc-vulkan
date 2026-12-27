@@ -2801,8 +2801,10 @@ void Rasterizer::DirectShadowMdiDraw(const BbCp::DirectVk::ShadowMdiDrawArgs& ar
     }
     const auto& dbg_s = BbSettings::Get();
     if (dbg_s.dbg_shadow_mdi_force_legacy.load(std::memory_order_relaxed) ||
+        BbUnifiedBisect::IsAllEverythingActive(dbg_s) ||
         (dbg_s.dbg_draw_bisect.load(std::memory_order_relaxed) &&
-         dbg_s.dbg_draw_filter.load(std::memory_order_relaxed) == 3 &&
+         dbg_s.dbg_draw_filter.load(std::memory_order_relaxed) ==
+             BbUnifiedBisect::kFilterShadowPasses &&
          dbg_s.dbg_draw_skip_shadow_mdi.load(std::memory_order_relaxed))) {
         if ((args.flags & 0x8000u) == 0u) {
             shadow_mdi_last_color_.valid = false;
@@ -3545,6 +3547,23 @@ void Rasterizer::DirectSkinShadowMdiDraw(const BbCp::DirectVk::SkinShadowMdiDraw
         }
         return;
     }
+    const auto& dbg_s = BbSettings::Get();
+    const bool bisect_on = dbg_s.dbg_draw_bisect.load(std::memory_order_relaxed);
+    const int bisect_filt =
+        bisect_on ? dbg_s.dbg_draw_filter.load(std::memory_order_relaxed) : -1;
+    const bool skip_skin_shadow =
+        dbg_s.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed) ||
+        (bisect_on && bisect_filt == BbUnifiedBisect::kFilterAllEverything) ||
+        (bisect_on && bisect_filt == BbUnifiedBisect::kFilterShadowPasses &&
+         (dbg_s.dbg_draw_skip_shadow_mdi.load(std::memory_order_relaxed) ||
+          dbg_s.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed)));
+    if (skip_skin_shadow) [[unlikely]] {
+        if ((args.flags & 0x8000u) == 0u) {
+            skin_shadow_last_color_.valid = false;
+            skin_shadow_last_depth_.valid = false;
+        }
+        return;
+    }
     if (!pending_tex_copies.empty()) {
         FlushPendingTextureRegionCopies();
     }
@@ -3626,7 +3645,10 @@ void Rasterizer::DirectSkinVelMdiDraw(const BbCp::DirectVk::SkinVelMdiDrawArgs& 
         gpu_skinning_pass->Mode() != GpuSkinningMode::Active) {
         return;
     }
-    if (BbSettings::Get().dbg_skin_vel_force_legacy.load(std::memory_order_relaxed) ||
+    const auto& vel_s = BbSettings::Get();
+    if (vel_s.dbg_skin_vel_force_legacy.load(std::memory_order_relaxed) ||
+        vel_s.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed) ||
+        vel_s.dbg_bisect_skip_skin_vel.load(std::memory_order_relaxed) ||
         !BbSettings::NativePostFxActive()) {
         gpu_skinning_pass->ClearActiveVelState();
         return;
@@ -4002,7 +4024,8 @@ bool Rasterizer::PrepareClusteredSsaoForIblDraw() {
 }
 
 bool Rasterizer::TryExecuteClusteredLightCullForCurrentDraw(const GraphicsPipeline* pipeline) {
-    if (!clustered_light_pass_enabled_ || !clustered_light_pass || !pipeline) {
+    if (!clustered_light_pass_enabled_ || !clustered_light_pass || !pipeline ||
+        BbUnifiedBisect::IsAllEverythingActive(BbSettings::Get())) {
         return false;
     }
     const auto& stages = pipeline->GetStages();
@@ -4076,6 +4099,7 @@ void Rasterizer::TryExecuteClusteredLightShadeAfterIbl(const vk::ImageView ps_im
                                                        const vk::ImageLayout ps_img_layouts[8],
                                                        const RenderState& active_state) {
     if (!clustered_light_pass_enabled_ || !clustered_light_pass ||
+        BbUnifiedBisect::IsAllEverythingActive(BbSettings::Get()) ||
         active_state.num_color_attachments < 2u || !cb_descs[0].first || !cb_descs[1].first ||
         buffer_infos.empty()) {
         return;
@@ -4169,6 +4193,9 @@ void Rasterizer::TryExecuteClusteredLightShadeAfterIbl(const vk::ImageView ps_im
 bool Rasterizer::ShouldSkipClusteredLegacyLightAccDraw(const GraphicsPipeline* pipeline,
                                                        const RenderState* state) noexcept {
     if (!clustered_light_pass_enabled_ || !clustered_light_pass || !pipeline) [[likely]] {
+        return false;
+    }
+    if (BbUnifiedBisect::IsAllEverythingActive(BbSettings::Get())) [[unlikely]] {
         return false;
     }
     const auto& stages = pipeline->GetStages();

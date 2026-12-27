@@ -45,6 +45,79 @@ namespace BbDrawBisect {
 std::atomic<bool> g_hide_selected{true};
 std::atomic<bool> g_force_twosided_shadow{false};
 std::atomic<bool> g_last_draw_twosided{false};
+
+namespace {
+std::mutex g_pin_mutex;
+std::vector<PinnedDrawKey> g_pinned_draws;
+std::atomic<u32> g_pinned_draw_count{0u};
+std::atomic<u64> g_pinned_draw_epoch{0u};
+std::atomic<u64> g_pending_pin_range{0u}; // packed (hi1 << 32) | lo1
+} // namespace
+
+bool PinDrawKey(const PinnedDrawKey& key) noexcept {
+    std::scoped_lock lk{g_pin_mutex};
+    for (const auto& existing : g_pinned_draws) {
+        if (existing == key) {
+            return false;
+        }
+    }
+    if (g_pinned_draws.size() >= kMaxPinnedDraws) {
+        return false;
+    }
+    g_pinned_draws.push_back(key);
+    g_pinned_draw_count.store(static_cast<u32>(g_pinned_draws.size()), std::memory_order_release);
+    g_pinned_draw_epoch.fetch_add(1u, std::memory_order_release);
+    return true;
+}
+
+bool UnpinDrawKey(u64 vs, u64 ps, u32 idx_cnt) noexcept {
+    std::scoped_lock lk{g_pin_mutex};
+    for (auto it = g_pinned_draws.begin(); it != g_pinned_draws.end(); ++it) {
+        if (it->Matches(vs, ps, idx_cnt)) {
+            g_pinned_draws.erase(it);
+            g_pinned_draw_count.store(static_cast<u32>(g_pinned_draws.size()),
+                                      std::memory_order_release);
+            g_pinned_draw_epoch.fetch_add(1u, std::memory_order_release);
+            return true;
+        }
+    }
+    return false;
+}
+
+void RequestPinRange(u32 lo_1based, u32 hi_1based) noexcept {
+    if (lo_1based < 1u || hi_1based < lo_1based) {
+        return;
+    }
+    const u64 packed = (static_cast<u64>(hi_1based) << 32u) | static_cast<u64>(lo_1based);
+    g_pending_pin_range.store(packed, std::memory_order_release);
+}
+
+void ClearPinnedDraws() noexcept {
+    g_pending_pin_range.store(0u, std::memory_order_relaxed);
+    if (g_pinned_draw_count.load(std::memory_order_relaxed) == 0u) {
+        return;
+    }
+    std::scoped_lock lk{g_pin_mutex};
+    g_pinned_draws.clear();
+    g_pinned_draw_count.store(0u, std::memory_order_release);
+    g_pinned_draw_epoch.fetch_add(1u, std::memory_order_release);
+}
+
+u32 GetPinnedDrawCount() noexcept {
+    return g_pinned_draw_count.load(std::memory_order_acquire);
+}
+
+u64 PinnedDrawsEpoch() noexcept {
+    return g_pinned_draw_epoch.load(std::memory_order_acquire);
+}
+
+std::vector<PinnedDrawKey> SnapshotPinnedDraws() noexcept {
+    if (g_pinned_draw_count.load(std::memory_order_acquire) == 0u) {
+        return {};
+    }
+    std::scoped_lock lk{g_pin_mutex};
+    return g_pinned_draws;
+}
 } // namespace BbDrawBisect
 
 namespace {
@@ -7223,7 +7296,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     const u64 args_offset = checked_offset;
     const vk::Buffer counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
     const u64 counts_offset = count_address != 0 ? count_offset : 0;
-    if (!Breadcrumbs::Enabled()) [[likely]] {
+    if (CheckDebugDrawBisect(pipeline, &state, max_count, 1u)) [[unlikely]] {
+        // Skipped by Draw Call Bisector.
+    } else if (!Breadcrumbs::Enabled()) [[likely]] {
         scheduler.Record([handle, is_indexed, counts, args, args_offset, counts_offset, max_count,
                           stride](vk::CommandBuffer cmdbuf) {
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
@@ -8016,12 +8091,13 @@ bool Rasterizer::CheckDebugDrawBisect(const GraphicsPipeline* pipeline, const Re
     }
 
     const int filt = s.dbg_draw_filter.load(std::memory_order_relaxed);
-    if (filt >= 5) {
+    if (filt == BbUnifiedBisect::kFilterStaticGbufMdi ||
+        filt == BbUnifiedBisect::kFilterSkinnedGbufMdi) {
         // Modes 5 (Static G-Buffer MDI) and 6 (Skinned G-Buffer MDI) are handled by their own
         // MDI passes and must never touch legacy Rasterizer draws.
         return false;
     }
-    bool match = true;
+    bool match = true; // filt == kFilterAllLegacy (0) or kFilterAllEverything (7) -> 100% draws
     if (filt == 1) {
         // G-Buffer scene meshes (opaque/alpha world, characters, weapons).
         match = (mrt >= 4u && w >= 640u);
@@ -8064,29 +8140,57 @@ bool Rasterizer::CheckDebugDrawBisect(const GraphicsPipeline* pipeline, const Re
         }
     }
 
+    const u64 pin_ep = BbDrawBisect::PinnedDrawsEpoch();
+    if (pin_ep != dbg_bisect_pin_epoch) [[unlikely]] {
+        const auto pins = BbDrawBisect::SnapshotPinnedDraws();
+        dbg_bisect_pin_count = static_cast<u32>(
+            std::min<std::size_t>(pins.size(), BbDrawBisect::kMaxPinnedDraws));
+        for (u32 pi = 0u; pi < dbg_bisect_pin_count; ++pi) {
+            dbg_bisect_pinned[pi] = pins[pi];
+        }
+        dbg_bisect_pin_epoch = pin_ep;
+    }
+
     const int skip_min = s.dbg_draw_min.load(std::memory_order_relaxed);
     const int skip_max = s.dbg_draw_max.load(std::memory_order_relaxed);
-    if (skip_min < 1 || skip_max < skip_min || dbg_bisect_table_count == 0u) {
+    const bool range_active =
+        (skip_min >= 1 && skip_max >= skip_min && dbg_bisect_table_count > 0u);
+    if (!range_active && dbg_bisect_pin_count == 0u) {
         return false;
     }
 
-    // Match against the frozen sorted unique-mesh slice [skip_min-1 .. skip_max-1].
-    const u32 lo = static_cast<u32>(skip_min - 1);
-    const u32 hi = std::min<u32>(static_cast<u32>(skip_max - 1), dbg_bisect_table_count - 1u);
-    for (u32 i = lo; i <= hi; ++i) {
-        const auto& k = dbg_bisect_table[i];
-        if (k.idx_cnt == num_indices && k.vs == vs_hash && k.ps == ps_hash) {
-            if (dbg_bisect_log_frame && dbg_bisect_logged_count < 32u) {
-                ++dbg_bisect_logged_count;
-                static constexpr const char* kCullNames[4] = {"None", "Front", "Back", "Front+Back"};
-                std::printf(
-                    "[DrawBisect] #%u idx=%u inst=%u %ux%u [MRT=%u D=%d] vs=%016llx ps=%016llx cull=%s\n",
-                    i + 1u, num_indices, std::max<u32>(1u, num_instances), w, h, mrt,
-                    has_depth ? 1 : 0, static_cast<unsigned long long>(vs_hash),
-                    static_cast<unsigned long long>(ps_hash), kCullNames[cull_bits & 3u]);
+    bool hit = false;
+    u32 hit_ord = 0u;
+    if (range_active) {
+        // Match against the frozen sorted unique-mesh slice [skip_min-1 .. skip_max-1].
+        const u32 lo = static_cast<u32>(skip_min - 1);
+        const u32 hi = std::min<u32>(static_cast<u32>(skip_max - 1), dbg_bisect_table_count - 1u);
+        for (u32 i = lo; i <= hi; ++i) {
+            const auto& k = dbg_bisect_table[i];
+            if (k.idx_cnt == num_indices && k.vs == vs_hash && k.ps == ps_hash) {
+                hit = true;
+                hit_ord = i + 1u;
+                break;
             }
-            return BbDrawBisect::g_hide_selected.load(std::memory_order_relaxed);
         }
+    }
+    if (!hit && dbg_bisect_pin_count > 0u) {
+        if (BbDrawBisect::IsPinnedDrawKeyMatched(dbg_bisect_pinned.data(), dbg_bisect_pin_count,
+                                                 vs_hash, ps_hash, num_indices)) {
+            hit = true;
+        }
+    }
+    if (hit) {
+        if (dbg_bisect_log_frame && dbg_bisect_logged_count < 32u) {
+            ++dbg_bisect_logged_count;
+            static constexpr const char* kCullNames[4] = {"None", "Front", "Back", "Front+Back"};
+            std::printf(
+                "[DrawBisect] #%u idx=%u inst=%u %ux%u [MRT=%u D=%d] vs=%016llx ps=%016llx cull=%s\n",
+                hit_ord, num_indices, std::max<u32>(1u, num_instances), w, h, mrt,
+                has_depth ? 1 : 0, static_cast<unsigned long long>(vs_hash),
+                static_cast<unsigned long long>(ps_hash), kCullNames[cull_bits & 3u]);
+        }
+        return BbDrawBisect::g_hide_selected.load(std::memory_order_relaxed);
     }
     return false;
 }
@@ -8094,13 +8198,17 @@ bool Rasterizer::CheckDebugDrawBisect(const GraphicsPipeline* pipeline, const Re
 void Rasterizer::FinalizeDebugDrawBisectFrame() noexcept {
     auto& s = BbSettings::Get();
     if (!s.dbg_draw_bisect.load(std::memory_order_relaxed)) [[likely]] {
-        if (dbg_bisect_table_count != 0u || dbg_bisect_live_count != 0u || dbg_bisect_frozen) {
+        if (dbg_bisect_table_count != 0u || dbg_bisect_live_count != 0u || dbg_bisect_frozen ||
+            dbg_bisect_pin_count != 0u || BbDrawBisect::GetPinnedDrawCount() != 0u) {
             dbg_bisect_table_count = 0u;
             dbg_bisect_live_count = 0u;
             dbg_bisect_shadow_count = 0u;
             dbg_bisect_frozen = false;
             dbg_bisect_last_filter = -1;
             dbg_bisect_log_frame = false;
+            dbg_bisect_pin_count = 0u;
+            BbDrawBisect::ClearPinnedDraws();
+            dbg_bisect_pin_epoch = BbDrawBisect::PinnedDrawsEpoch();
         }
         return;
     }
@@ -8112,6 +8220,9 @@ void Rasterizer::FinalizeDebugDrawBisectFrame() noexcept {
         dbg_bisect_last_filter = filt;
         dbg_bisect_frozen = false;
         dbg_bisect_table_count = 0u;
+        dbg_bisect_pin_count = 0u;
+        BbDrawBisect::ClearPinnedDraws();
+        dbg_bisect_pin_epoch = BbDrawBisect::PinnedDrawsEpoch();
     }
 
     // Freeze the unique-mesh table the moment skip range becomes active (Min >= 1), and unfreeze
@@ -8141,6 +8252,33 @@ void Rasterizer::FinalizeDebugDrawBisectFrame() noexcept {
             std::copy_n(dbg_bisect_live.begin(), dbg_bisect_table_count, dbg_bisect_table.begin());
         }
         dbg_bisect_frozen = true;
+    }
+
+    // Drain any UI `Pin Min` / `Pin Range` request against the active table (up to 64 pins).
+    if (const u64 req = BbDrawBisect::g_pending_pin_range.exchange(0u, std::memory_order_acq_rel);
+        req != 0u && dbg_bisect_table_count > 0u) [[unlikely]] {
+        const u32 req_lo = static_cast<u32>(req & 0xFFFFFFFFu);
+        const u32 req_hi = static_cast<u32>(req >> 32u);
+        if (req_lo >= 1u && req_hi >= req_lo) {
+            const u32 lo = std::clamp<u32>(req_lo, 1u, dbg_bisect_table_count);
+            const u32 hi = std::clamp<u32>(req_hi, lo, dbg_bisect_table_count);
+            for (u32 ord = lo; ord <= hi; ++ord) {
+                const auto& e = dbg_bisect_table[ord - 1u];
+                BbDrawBisect::PinnedDrawKey pk{};
+                pk.vs = e.vs;
+                pk.ps = e.ps;
+                pk.idx_cnt = e.idx_cnt;
+                pk.w = e.w;
+                pk.h = e.h;
+                pk.mrt = e.mrt;
+                pk.cull = e.cull;
+                pk.orig_ordinal = ord;
+                BbDrawBisect::PinDrawKey(pk);
+                if (BbDrawBisect::GetPinnedDrawCount() >= BbDrawBisect::kMaxPinnedDraws) {
+                    break;
+                }
+            }
+        }
     }
 
     s.dbg_draw_total.store(static_cast<int>(dbg_bisect_table_count), std::memory_order_relaxed);

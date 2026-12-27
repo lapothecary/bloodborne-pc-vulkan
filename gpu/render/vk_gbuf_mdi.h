@@ -266,6 +266,9 @@ private:
     u64 last_log_ns_{0};
 
     // Live God Menu MDI Draw Bisector state (0.000 ms when OFF).
+    vk::Buffer bisect_pins_buf_{};
+    VmaAllocation bisect_pins_alloc_{nullptr};
+    u8* bisect_pins_mapped_{nullptr};
     bool bisect_was_enabled_{false};
     std::vector<u32> bisect_snapshot_insts_;
     u32 bisect_published_total_{0};

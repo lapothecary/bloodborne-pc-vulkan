@@ -40,10 +40,14 @@ struct GbufCullPushConstants {
     u32 max_draws_per_bucket;
     u32 bisect_min_inst; // 0xFFFFFFFFu = disabled
     u32 bisect_max_inst;
-    u32 phase;          // 0 = Phase 1, 1 = Phase 2 (dispatched indirectly via lockless DispX)
-    u32 max_candidates; // Phase 2 candidate buffer capacity
+    u32 phase;            // 0 = Phase 1, 1 = Phase 2 (dispatched indirectly via lockless DispX)
+    u32 max_candidates;   // Phase 2 candidate buffer capacity
+    u32 bisect_pin_count; // 0 = no pinned (inst_id, mesh_id) skips
 };
-static_assert(sizeof(GbufCullPushConstants) == 24u);
+static_assert(sizeof(GbufCullPushConstants) == 28u);
+
+constexpr u64 kBisectPinsSlotBytes = static_cast<u64>(kMaxGbufMdiPinnedDraws) * 2u * sizeof(u32);
+static_assert(kBisectPinsSlotBytes == 512u);
 
 struct GbufHiZBuildPushConstants {
     u32 src_w;
@@ -132,6 +136,12 @@ VkGbufMdiPass::~VkGbufMdiPass() {
     }
     DestroyPointLightHiZResourcesImmediate();
     DestroyHiZResourcesImmediate();
+    if (bisect_pins_buf_) {
+        vmaDestroyBuffer(instance.GetAllocator(), bisect_pins_buf_, bisect_pins_alloc_);
+        bisect_pins_buf_ = vk::Buffer{};
+        bisect_pins_alloc_ = nullptr;
+        bisect_pins_mapped_ = nullptr;
+    }
 }
 
 void VkGbufMdiPass::DestroyPointLightHiZResourcesImmediate() {
@@ -382,6 +392,7 @@ void VkGbufMdiPass::RecordPointLightHiZCull(const GbufMdiFrameSubmit& frame,
     const vk::PipelineLayout pl_layout = *pl_hiz_pipe_layout_;
     const vk::ImageView hiz_view = hiz_full_view_;
     const vk::Buffer ring_buf = pl_hiz_ring_buf_;
+
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         const vk::MemoryBarrier2 host_to_cs{
             .srcStageMask = vk::PipelineStageFlagBits2::eHost,
@@ -500,8 +511,8 @@ bool VkGbufMdiPass::EnsurePipelines() {
     const vk::Device dev = instance.GetDevice();
 
     // 1. Compute culling pipeline (`gbuf_cull.comp`): Set 0 push descriptors
-    //    (10 SSBOs [0..9] + 1 sampled Hi-Z texture [10] + EntityLod SSBO [11] + 24 B push constants).
-    std::array<vk::DescriptorSetLayoutBinding, 12> cull_bindings{};
+    //    (10 SSBOs [0..9] + 1 sampled Hi-Z texture [10] + EntityLod SSBO [11] + BisectPins SSBO [12] + 28 B push constants).
+    std::array<vk::DescriptorSetLayoutBinding, 13> cull_bindings{};
     for (u32 i = 0; i < 10u; ++i) {
         cull_bindings[i] = {
             .binding = i,
@@ -522,6 +533,37 @@ bool VkGbufMdiPass::EnsurePipelines() {
         .descriptorCount = 1u,
         .stageFlags = vk::ShaderStageFlagBits::eCompute,
     };
+    cull_bindings[12] = {
+        .binding = 12u,
+        .descriptorType = vk::DescriptorType::eStorageBuffer,
+        .descriptorCount = 1u,
+        .stageFlags = vk::ShaderStageFlagBits::eCompute,
+    };
+    if (!bisect_pins_buf_) {
+        const VkBufferCreateInfo pin_ci{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = kBisectPinsSlotBytes * kGbufMdiCullRingSlots,
+            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+        const VmaAllocationCreateInfo pin_alloc_ci{
+            .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                     VMA_ALLOCATION_CREATE_MAPPED_BIT,
+            .usage = VMA_MEMORY_USAGE_AUTO,
+            .requiredFlags =
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        };
+        VkBuffer raw_pin_buf{};
+        VmaAllocationInfo pin_ai{};
+        if (vmaCreateBuffer(instance.GetAllocator(), &pin_ci, &pin_alloc_ci, &raw_pin_buf,
+                            &bisect_pins_alloc_, &pin_ai) != VK_SUCCESS ||
+            !pin_ai.pMappedData) {
+            return false;
+        }
+        bisect_pins_buf_ = vk::Buffer{raw_pin_buf};
+        bisect_pins_mapped_ = static_cast<u8*>(pin_ai.pMappedData);
+        std::memset(bisect_pins_mapped_, 0, kBisectPinsSlotBytes * kGbufMdiCullRingSlots);
+    }
     {
         auto [res, dsl] = dev.createDescriptorSetLayoutUnique(vk::DescriptorSetLayoutCreateInfo{
             .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
@@ -1735,6 +1777,9 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
 
     u32 bisect_min_inst = 0xFFFFFFFFu;
     u32 bisect_max_inst = 0u;
+    u32 bisect_pin_count = 0u;
+    const u64 bisect_pins_slot_off =
+        static_cast<u64>(ring.ring_idx % kGbufMdiCullRingSlots) * kBisectPinsSlotBytes;
     if (settings.dbg_gbuf_mdi_bisect_enable.load(std::memory_order_relaxed)) [[unlikely]] {
         const bool want_refresh =
             !bisect_was_enabled_ ||
@@ -1821,6 +1866,18 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             bisect_range_refresh_ticks_ = 0u;
             bisect_published_valid_ = false;
         }
+        if (bisect_pins_mapped_ && StaticMeshRegistry::GetGbufMdiPinCountGlobal() > 0u) {
+            const auto pins = StaticMeshRegistry::SnapshotGbufMdiPinsGlobal();
+            bisect_pin_count =
+                static_cast<u32>(std::min<std::size_t>(pins.size(), kMaxGbufMdiPinnedDraws));
+            auto* dst_pins = reinterpret_cast<u32*>(bisect_pins_mapped_ + bisect_pins_slot_off);
+            for (u32 p = 0u; p < bisect_pin_count; ++p) {
+                dst_pins[p * 2u + 0u] = pins[p].inst_id;
+                dst_pins[p * 2u + 1u] = pins[p].mesh_id;
+            }
+            vmaFlushAllocation(instance.GetAllocator(), bisect_pins_alloc_, bisect_pins_slot_off,
+                               static_cast<VkDeviceSize>(bisect_pin_count) * 8u);
+        }
     } else if (bisect_was_enabled_) [[unlikely]] {
         bisect_was_enabled_ = false;
         bisect_snapshot_insts_.clear();
@@ -1829,6 +1886,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         bisect_published_hi_ = 0u;
         bisect_range_refresh_ticks_ = 0u;
         bisect_published_valid_ = false;
+        StaticMeshRegistry::ClearGbufMdiPinsGlobal();
         StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(GbufMdiBisectInfo{});
         StaticMeshRegistry::PublishGbufMdiBisectRangeGlobal(GbufMdiBisectRangeSnapshot{});
     }
@@ -1840,6 +1898,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         .bisect_max_inst = bisect_max_inst,
         .phase = 0u,
         .max_candidates = ring.max_phase2_candidates,
+        .bisect_pin_count = bisect_pin_count,
     };
     const u32 groups_x = (inst_count + 63u) / 64u;
     const u64 count_bytes = static_cast<u64>(kGbufMdiDrawCountWords) * sizeof(u32);
@@ -1893,6 +1952,8 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
     const vk::PipelineLayout cull_layout = *cull_pipe_layout_;
     const vk::ImageView p1_hiz_view = use_prev_hiz ? hiz_full_view_ : *hiz_dummy_view_;
 
+    const vk::Buffer bisect_pins_buf = bisect_pins_buf_;
+
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         // Step 4.1c: Disjoint zero-init of `draw_counts[0..71]` + direct Phase 2 indirect dispatch
         // init `{DispX=0, DispY=1, DispZ=1, CandCount=0, 0..}` at `[72..79]` (eliminates setup
@@ -1916,7 +1977,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             .pMemoryBarriers = &fill_to_comp,
         });
 
-        const std::array<vk::DescriptorBufferInfo, 11> buf_infos{{
+        const std::array<vk::DescriptorBufferInfo, 12> buf_infos{{
             {mesh_hot_buf, 0u, VK_WHOLE_SIZE},
             {mesh_cold_buf, 0u, VK_WHOLE_SIZE},
             {inst_buf, 0u, VK_WHOLE_SIZE},
@@ -1928,10 +1989,11 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             {ring.draw_count_buf, 0u, VK_WHOLE_SIZE},
             {ring.phase2_candidates_buf, 0u, VK_WHOLE_SIZE},
             {entity_lod_buf, 0u, VK_WHOLE_SIZE},
+            {bisect_pins_buf, bisect_pins_slot_off, kBisectPinsSlotBytes},
         }};
         const vk::DescriptorImageInfo hiz_info{
             VK_NULL_HANDLE, p1_hiz_view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        std::array<vk::WriteDescriptorSet, 12> writes{};
+        std::array<vk::WriteDescriptorSet, 13> writes{};
         for (u32 i = 0; i < 10u; ++i) {
             writes[i] = {
                 .dstBinding = i,
@@ -1951,6 +2013,12 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             .descriptorCount = 1u,
             .descriptorType = vk::DescriptorType::eStorageBuffer,
             .pBufferInfo = &buf_infos[10],
+        };
+        writes[12] = {
+            .dstBinding = 12u,
+            .descriptorCount = 1u,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .pBufferInfo = &buf_infos[11],
         };
 
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, cull_pipe);
@@ -2305,6 +2373,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                     .bisect_max_inst = bisect_max_inst,
                     .phase = 1u,
                     .max_candidates = ring.max_phase2_candidates,
+                    .bisect_pin_count = 0u,
                 };
 
                 scheduler.Record([=](vk::CommandBuffer cmdbuf) {
@@ -2336,7 +2405,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                         .pMemoryBarriers = pre_p2_barriers.data(),
                     });
 
-                    const std::array<vk::DescriptorBufferInfo, 11> p2_bufs{{
+                    const std::array<vk::DescriptorBufferInfo, 12> p2_bufs{{
                         {mesh_hot_buf, 0u, VK_WHOLE_SIZE},
                         {mesh_cold_buf, 0u, VK_WHOLE_SIZE},
                         {inst_buf, 0u, VK_WHOLE_SIZE},
@@ -2348,10 +2417,11 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                         {ring.draw_count_buf, 0u, VK_WHOLE_SIZE},
                         {ring.phase2_candidates_buf, 0u, VK_WHOLE_SIZE},
                         {entity_lod_buf, 0u, VK_WHOLE_SIZE},
+                        {bisect_pins_buf, bisect_pins_slot_off, kBisectPinsSlotBytes},
                     }};
                     const vk::DescriptorImageInfo p2_hiz_info{
                         VK_NULL_HANDLE, p2_hiz_view, vk::ImageLayout::eShaderReadOnlyOptimal};
-                    std::array<vk::WriteDescriptorSet, 12> p2_writes{};
+                    std::array<vk::WriteDescriptorSet, 13> p2_writes{};
                     for (u32 i = 0; i < 10u; ++i) {
                         p2_writes[i] = {
                             .dstBinding = i,
@@ -2371,6 +2441,12 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                         .descriptorCount = 1u,
                         .descriptorType = vk::DescriptorType::eStorageBuffer,
                         .pBufferInfo = &p2_bufs[10],
+                    };
+                    p2_writes[12] = {
+                        .dstBinding = 12u,
+                        .descriptorCount = 1u,
+                        .descriptorType = vk::DescriptorType::eStorageBuffer,
+                        .pBufferInfo = &p2_bufs[11],
                     };
 
                     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, cull_pipe);

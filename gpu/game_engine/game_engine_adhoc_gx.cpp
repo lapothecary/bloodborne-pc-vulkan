@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include "game_engine/game_engine_registry.h"
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -5504,7 +5505,9 @@ void PS4_SYSV_ABI GameEngine_MapModelObj_EmitToPass(u8* self, u8* pass_ctx,
            g_cmd294_seed.load(std::memory_order_relaxed)) &
           7u) == 0u);
     const std::uint64_t t0 = sample ? __rdtsc() : 0ULL;
-    if (NativeOptActive()) {
+    static const int kIdxModelDrawFilter = BbGameEngine::FindEntryIndexByVma(0x0224df10ULL);
+    if (NativeOptActive() && kIdxModelDrawFilter >= 0 &&
+        BbGameEngine::IsEntryActive(static_cast<std::size_t>(kIdxModelDrawFilter))) {
         GameEngine_ModelDraw_FilterAndDispatch(self, pass_ctx, flags2, draw_item_ctx + 0xa0,
                                                draw_item_ctx,
                                                reinterpret_cast<const float*>(sphere_and_mat),
@@ -6874,7 +6877,9 @@ void PS4_SYSV_ABI GameEngine_ModelDraw_FilterAndDispatch(u8* obj, u8* pass_ctx, 
         u8* const render_sys = *GuestPtr<u8*>(0x5540dd8ULL);
         const float f118 = *reinterpret_cast<const float*>(draw_param_src + 0x118);
         const float f130 = *reinterpret_cast<const float*>(draw_param_src + 0x130);
-        if (opt) {
+        static const int kIdxLightEnvFindOrInsert = BbGameEngine::FindEntryIndexByVma(0x022193d0ULL);
+        if (opt && kIdxLightEnvFindOrInsert >= 0 &&
+            BbGameEngine::IsEntryActive(static_cast<std::size_t>(kIdxLightEnvFindOrInsert))) {
             bundle.p30_light_env = reinterpret_cast<void*>(
                 GameEngine_LightEnvTable_FindOrInsert(render_sys + 0x5898, draw_param_src + 0x108,
                                                       draw_param_src + 0x110, draw_param_src + 0x120,
@@ -6927,7 +6932,9 @@ void PS4_SYSV_ABI GameEngine_ModelDraw_FilterAndDispatch(u8* obj, u8* pass_ctx, 
                                                                   std::uint32_t n, float bias,
                                                                   ModelEmitBundle& bnd) noexcept {
         const std::uint64_t te0 = xray_b ? __rdtsc() : 0ULL;
-        if (opt) {
+        static const int kIdxModelDrawEmitBuckets = BbGameEngine::FindEntryIndexByVma(0x0224f120ULL);
+        if (opt && kIdxModelDrawEmitBuckets >= 0 &&
+            BbGameEngine::IsEntryActive(static_cast<std::size_t>(kIdxModelDrawEmitBuckets))) {
             GameEngine_ModelDraw_EmitBuckets(obj, pass_ctx, b, n, sphere, &bnd, bias);
         } else {
             using EmitFn = void(PS4_SYSV_ABI*)(void*, void*, const void*, std::uint32_t,

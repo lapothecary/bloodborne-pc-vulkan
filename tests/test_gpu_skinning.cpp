@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "bbgpu/shaders/gbuf_cull_comp.h"
 #include "bbgpu/shaders/gbuf_mdi_1l_frag.h"
 #include "bbgpu/shaders/gbuf_mdi_2l_alb_frag.h"
 #include "bbgpu/shaders/gbuf_mdi_2l_full_frag.h"
@@ -48,12 +49,16 @@
 #include "bbgpu/shaders/skin_vel_mdi_frag.h"
 #include "bbgpu/shaders/skin_vel_mdi_vert.h"
 #include "buffers/buffer.h"
+#include "game_engine/game_engine_registry.h"
+#include "render/bb_draw_bisect.h"
 #include "render/gpu_skinning_types.h"
 #include "render/runtime.h"
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_native_ao.h"
 #include "render/scheduler.h"
 #include "render/vk_gpu_skinning.h"
+#include "render/vk_static_mesh_registry.h"
+#include "shader/backend/spirv/native_shaders.h"
 #include "shim/bbport_settings.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
@@ -1896,21 +1901,35 @@ static void TestUnifiedDrawAndSkinGbufBisector() {
             assert(cidx >= 0 && cidx < BbUnifiedBisect::kFilterCount);
             assert(BbUnifiedBisect::ComboIndexToFilter(cidx) == f);
         }
-        // Verify exact logical combo order: Static MDI, Skinned MDI, Legacy G-Buf, Decals, VFX, Shadow, All.
-        assert(BbUnifiedBisect::ComboIndexToFilter(0) == BbUnifiedBisect::kFilterStaticGbufMdi);
-        assert(BbUnifiedBisect::ComboIndexToFilter(1) == BbUnifiedBisect::kFilterSkinnedGbufMdi);
-        assert(BbUnifiedBisect::ComboIndexToFilter(2) == BbUnifiedBisect::kFilterLegacyGbuf);
-        assert(BbUnifiedBisect::ComboIndexToFilter(3) == BbUnifiedBisect::kFilterDecals5Mrt);
-        assert(BbUnifiedBisect::ComboIndexToFilter(4) == BbUnifiedBisect::kFilterVfxForward);
-        assert(BbUnifiedBisect::ComboIndexToFilter(5) == BbUnifiedBisect::kFilterShadowPasses);
-        assert(BbUnifiedBisect::ComboIndexToFilter(6) == BbUnifiedBisect::kFilterAllLegacy);
+        // Verify exact logical combo order: ALL DRAWS, Static MDI, Skinned MDI, Legacy G-Buf, Decals, VFX, Shadow, All Legacy.
+        static_assert(BbUnifiedBisect::kFilterCount == 8);
+        static_assert(BbUnifiedBisect::kFilterAllEverything == 7);
+        assert(BbUnifiedBisect::ComboIndexToFilter(0) == BbUnifiedBisect::kFilterAllEverything);
+        assert(BbUnifiedBisect::ComboIndexToFilter(1) == BbUnifiedBisect::kFilterStaticGbufMdi);
+        assert(BbUnifiedBisect::ComboIndexToFilter(2) == BbUnifiedBisect::kFilterSkinnedGbufMdi);
+        assert(BbUnifiedBisect::ComboIndexToFilter(3) == BbUnifiedBisect::kFilterLegacyGbuf);
+        assert(BbUnifiedBisect::ComboIndexToFilter(4) == BbUnifiedBisect::kFilterDecals5Mrt);
+        assert(BbUnifiedBisect::ComboIndexToFilter(5) == BbUnifiedBisect::kFilterVfxForward);
+        assert(BbUnifiedBisect::ComboIndexToFilter(6) == BbUnifiedBisect::kFilterShadowPasses);
+        assert(BbUnifiedBisect::ComboIndexToFilter(7) == BbUnifiedBisect::kFilterAllLegacy);
 
         // Live BbSettings::Values state transitions.
         BbSettings::Values cfg{};
         assert(!BbUnifiedBisect::IsMasterEnabled(cfg));
+        assert(!BbUnifiedBisect::IsAllEverythingActive(cfg));
 
-        // Shadow mode with shadow overrides enabled -> switching to Decals (4) clears overrides & ranges.
+        // ALL DRAWS (7): legacy backend on, IsAllEverythingActive == true, compute skips reset on filter switch.
+        BbUnifiedBisect::ApplyMode(cfg, true, BbUnifiedBisect::kFilterAllEverything, true);
+        assert(BbUnifiedBisect::IsAllEverythingActive(cfg));
+        cfg.dbg_bisect_skip_native_ao.store(true);
+        cfg.dbg_bisect_skip_native_ssr.store(true);
+        cfg.dbg_bisect_skip_skin_vel.store(true);
+
+        // Shadow mode with shadow overrides enabled -> clears ALL DRAWS compute skips; switching to Decals (4) clears shadow overrides & ranges.
         BbUnifiedBisect::ApplyMode(cfg, true, BbUnifiedBisect::kFilterShadowPasses, true);
+        assert(!BbUnifiedBisect::IsAllEverythingActive(cfg));
+        assert(!cfg.dbg_bisect_skip_native_ao.load() && !cfg.dbg_bisect_skip_native_ssr.load() &&
+               !cfg.dbg_bisect_skip_skin_vel.load());
         assert(BbUnifiedBisect::IsMasterEnabled(cfg));
         assert(cfg.dbg_draw_bisect.load() && !cfg.dbg_gbuf_mdi_bisect_enable.load() &&
                !cfg.dbg_skin_gbuf_bisect_enable.load());
@@ -2086,7 +2105,8 @@ static void TestForceLegacyComputeSkipAndNativeAoProxyPolicy() {
     }
 
     // 4. Verify all updated GbufMdi & NativeAo SPIR-V binaries pass spirv-val (vulkan1.3).
-    const std::array<std::pair<const char*, std::span<const u32>>, 7> extra_shaders{{
+    const std::array<std::pair<const char*, std::span<const u32>>, 8> extra_shaders{{
+        {"gbuf_cull.comp", GBUF_CULL_COMP},
         {"gbuf_mdi_depth.vert", GBUF_MDI_DEPTH_VERT},
         {"gbuf_mdi.vert", GBUF_MDI_VERT},
         {"gbuf_mdi_1l.frag", GBUF_MDI_1L_FRAG},
@@ -2117,6 +2137,140 @@ static void TestForceLegacyComputeSkipAndNativeAoProxyPolicy() {
         "GbufMdi DepthPrePass SPIR-V PASS\n");
 }
 
+static void TestMultiPinBisectors() {
+    // 1. CPU 1 GameEngine pinned skip bitset (independent of [skip_min..skip_max]) + VMA index lookup.
+    {
+        BbGameEngine::ClearPinnedSkips();
+        BbGameEngine::SetLiveSkipRange(-1, -1);
+        assert(BbGameEngine::GetPinnedSkipCount() == 0u);
+        assert(!BbGameEngine::IsPinnedSkip(0));
+        assert(!BbGameEngine::IsPinnedSkip(-1));
+
+        // Verify cross-call targets (#168 ModelDraw_FilterAndDispatch, #169 EmitBuckets, #170 LightEnvTable)
+        // resolve to valid constant indices for Mode 2 bypass-safe bisection.
+        assert(BbGameEngine::FindEntryIndexByVma(0x0224df10ULL) >= 0);
+        assert(BbGameEngine::FindEntryIndexByVma(0x0224f120ULL) >= 0);
+        assert(BbGameEngine::FindEntryIndexByVma(0x022193d0ULL) >= 0);
+
+        BbGameEngine::TogglePinnedSkip(5);
+        BbGameEngine::SetPinnedSkip(120, true);
+        BbGameEngine::SetPinnedSkip(168, true);
+        assert(BbGameEngine::GetPinnedSkipCount() == 3u);
+        assert(BbGameEngine::IsPinnedSkip(5) && BbGameEngine::IsPinnedSkip(120) &&
+               BbGameEngine::IsPinnedSkip(168));
+        assert(!BbGameEngine::IsPinnedSkip(121));
+
+        // Setting/clearing live skip range does not clobber pinned skips.
+        BbGameEngine::SetLiveSkipRange(10, 20);
+        assert(BbGameEngine::GetPinnedSkipCount() == 3u);
+        BbGameEngine::SetLiveSkipRange(-1, -1);
+        assert(BbGameEngine::GetPinnedSkipCount() == 3u);
+
+        BbGameEngine::TogglePinnedSkip(5);
+        assert(!BbGameEngine::IsPinnedSkip(5) && BbGameEngine::GetPinnedSkipCount() == 2u);
+
+        BbGameEngine::PinSkipRange(10, 12);
+        assert(BbGameEngine::GetPinnedSkipCount() == 5u);
+        assert(BbGameEngine::IsPinnedSkip(10) && BbGameEngine::IsPinnedSkip(11) &&
+               BbGameEngine::IsPinnedSkip(12));
+
+        BbGameEngine::ClearPinnedSkips();
+        assert(BbGameEngine::GetPinnedSkipCount() == 0u);
+        assert(!BbGameEngine::IsPinnedSkip(120) && !BbGameEngine::IsPinnedSkip(168));
+    }
+
+    // 2. Native Shaders pinned skip bitset + epoch bump + custom-range flag.
+    {
+        Shader::Backend::SPIRV::ClearPinnedSkips();
+        Shader::Backend::SPIRV::SetLiveNativeShaderBisect(true, 0xFFFFFFFFu, 0xFFFFFFFFu);
+        assert(Shader::Backend::SPIRV::GetPinnedSkipCount() == 0u);
+        const u64 ep0 = Shader::Backend::SPIRV::NativeShaderBisectEpoch();
+
+        Shader::Backend::SPIRV::TogglePinnedSkip(2u);
+        assert(Shader::Backend::SPIRV::IsPinnedSkip(2u));
+        assert(Shader::Backend::SPIRV::GetPinnedSkipCount() == 1u);
+        assert(Shader::Backend::SPIRV::NativeShaderBisectEpoch() == ep0 + 1u);
+        assert(Shader::Backend::SPIRV::NativeShadersCustomRange());
+
+        Shader::Backend::SPIRV::PinSkipRange(10u, 13u);
+        assert(Shader::Backend::SPIRV::GetPinnedSkipCount() == 5u);
+        assert(Shader::Backend::SPIRV::IsPinnedSkip(10u) &&
+               Shader::Backend::SPIRV::IsPinnedSkip(13u));
+        assert(Shader::Backend::SPIRV::NativeShaderBisectEpoch() == ep0 + 2u);
+
+        Shader::Backend::SPIRV::TogglePinnedSkip(2u);
+        assert(!Shader::Backend::SPIRV::IsPinnedSkip(2u));
+        assert(Shader::Backend::SPIRV::GetPinnedSkipCount() == 4u);
+
+        Shader::Backend::SPIRV::ClearPinnedSkips();
+        assert(Shader::Backend::SPIRV::GetPinnedSkipCount() == 0u);
+        assert(!Shader::Backend::SPIRV::IsPinnedSkip(10u));
+    }
+
+    // 3. Legacy DrawBisect multi-pin matching, dedup, unpin & cap-64.
+    {
+        BbDrawBisect::ClearPinnedDraws();
+        assert(BbDrawBisect::GetPinnedDrawCount() == 0u);
+        const BbDrawBisect::PinnedDrawKey k1{.vs = 0x1111ULL, .ps = 0xAAAAULL, .idx_cnt = 360u, .orig_ordinal = 10u};
+        const BbDrawBisect::PinnedDrawKey k2{.vs = 0x2222ULL, .ps = 0xBBBBULL, .idx_cnt = 720u, .orig_ordinal = 25u};
+        assert(BbDrawBisect::PinDrawKey(k1));
+        assert(!BbDrawBisect::PinDrawKey(k1)); // duplicate rejected
+        assert(BbDrawBisect::PinDrawKey(k2));
+        assert(BbDrawBisect::GetPinnedDrawCount() == 2u);
+        const auto snap = BbDrawBisect::SnapshotPinnedDraws();
+        assert(BbDrawBisect::IsPinnedDrawKeyMatched(snap.data(), snap.size(), 0x1111ULL, 0xAAAAULL, 360u));
+        assert(BbDrawBisect::IsPinnedDrawKeyMatched(snap.data(), snap.size(), 0x2222ULL, 0xBBBBULL, 720u));
+        assert(!BbDrawBisect::IsPinnedDrawKeyMatched(snap.data(), snap.size(), 0x1111ULL, 0xAAAAULL, 361u));
+        assert(BbDrawBisect::UnpinDrawKey(0x1111ULL, 0xAAAAULL, 360u));
+        assert(BbDrawBisect::GetPinnedDrawCount() == 1u);
+        BbDrawBisect::ClearPinnedDraws();
+        assert(BbDrawBisect::GetPinnedDrawCount() == 0u);
+    }
+
+    // 4. Static G-Buffer MDI multi-pin matching `(inst_id, mesh_id)`.
+    {
+        StaticMeshRegistry::ClearGbufMdiPinsGlobal();
+        assert(StaticMeshRegistry::GetGbufMdiPinCountGlobal() == 0u);
+        assert(StaticMeshRegistry::PinGbufMdiDrawGlobal({42u, 7u, 3u, 11u}));
+        assert(!StaticMeshRegistry::PinGbufMdiDrawGlobal({42u, 7u, 3u, 11u}));
+        assert(StaticMeshRegistry::PinGbufMdiDrawGlobal({99u, 15u, 8u, 30u}));
+        assert(StaticMeshRegistry::GetGbufMdiPinCountGlobal() == 2u);
+        const auto snap = StaticMeshRegistry::SnapshotGbufMdiPinsGlobal();
+        assert(IsGbufMdiKeyPinned(snap.data(), snap.size(), 42u, 7u));
+        assert(IsGbufMdiKeyPinned(snap.data(), snap.size(), 99u, 15u));
+        assert(!IsGbufMdiKeyPinned(snap.data(), snap.size(), 42u, 8u));
+        assert(StaticMeshRegistry::UnpinGbufMdiDrawGlobal(42u, 7u));
+        assert(StaticMeshRegistry::GetGbufMdiPinCountGlobal() == 1u);
+        StaticMeshRegistry::ClearGbufMdiPinsGlobal();
+        assert(StaticMeshRegistry::GetGbufMdiPinCountGlobal() == 0u);
+    }
+
+    // 5. Skinned G-Buffer MDI multi-pin matching `GpuSkinGbufBisectKey`.
+    {
+        VkGpuSkinningPass::ClearSkinGbufPinsGlobal();
+        assert(VkGpuSkinningPass::GetSkinGbufPinCountGlobal() == 0u);
+        const auto sk1 = MakeGpuSkinGbufBisectKey(0x1000ULL, 0xAAAAULL, 1u, 0u, 300u, 1u, 0u, 0x09u);
+        const auto sk2 = MakeGpuSkinGbufBisectKey(0x2000ULL, 0xBBBBULL, 3u, 60u, 900u, 2u, 1u, 0x08u);
+        assert(VkGpuSkinningPass::PinSkinGbufDrawGlobal({sk1, 4u}));
+        assert(!VkGpuSkinningPass::PinSkinGbufDrawGlobal({sk1, 4u}));
+        assert(VkGpuSkinningPass::PinSkinGbufDrawGlobal({sk2, 12u}));
+        assert(VkGpuSkinningPass::GetSkinGbufPinCountGlobal() == 2u);
+        const auto snap = VkGpuSkinningPass::SnapshotSkinGbufPinsGlobal();
+        assert(IsGpuSkinGbufKeyPinned(snap.data(), snap.size(), sk1));
+        assert(IsGpuSkinGbufKeyPinned(snap.data(), snap.size(), sk2));
+        assert(!IsGpuSkinGbufKeyPinned(
+            snap.data(), snap.size(),
+            MakeGpuSkinGbufBisectKey(0x3000ULL, 0xCCCCULL, 0u, 0u, 100u, 1u, 0u, 0x09u)));
+        assert(VkGpuSkinningPass::UnpinSkinGbufDrawGlobal(sk1));
+        assert(VkGpuSkinningPass::GetSkinGbufPinCountGlobal() == 1u);
+        VkGpuSkinningPass::ClearSkinGbufPinsGlobal();
+        assert(VkGpuSkinningPass::GetSkinGbufPinCountGlobal() == 0u);
+    }
+
+    std::printf(
+        "[test_gpu_skinning] 11. Multi-Pin Bisectors (GameEngine + NativeShaders + Draw/StaticMDI/SkinMDI) PASS\n");
+}
+
 int main() {
     TestEnvVramAndAbi();
     TestSlotAllocatorAndSeqRing();
@@ -2129,6 +2283,7 @@ int main() {
     TestStep32EMaterialRetirementTombstone();
     TestUnifiedDrawAndSkinGbufBisector();
     TestForceLegacyComputeSkipAndNativeAoProxyPolicy();
+    TestMultiPinBisectors();
     std::printf("[test_gpu_skinning] ALL TESTS PASSED!\n");
     return 0;
 }

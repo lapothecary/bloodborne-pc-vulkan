@@ -1058,6 +1058,24 @@ struct GpuSkinGbufBisectKey {
     return ordinal_1based >= lo && ordinal_1based <= hi;
 }
 
+/// Multi-pin entry for Skinned G-Buffer MDI Draw Bisector (up to 64 stable `GpuSkinGbufBisectKey` pins).
+inline constexpr u32 kMaxGpuSkinGbufPinnedDraws = 64u;
+
+struct GpuSkinGbufPinEntry {
+    GpuSkinGbufBisectKey key{};
+    u32 orig_ordinal{0u};
+};
+
+[[nodiscard]] inline bool IsGpuSkinGbufKeyPinned(const GpuSkinGbufPinEntry* pins, std::size_t count,
+                                                 const GpuSkinGbufBisectKey& key) noexcept {
+    for (std::size_t i = 0u; i < count; ++i) {
+        if (pins[i].key == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Result returned by `CollectGpuSkinningGbufGlobal` to `0x224df10` for safe legacy G-Buffer skip.
 struct GpuSkinGbufCollectResult {
     bool skip_entire_gbuf_emit{false}; ///< Every visible `mat_mask & 5` submesh covered -> skip `{4,5,*}`

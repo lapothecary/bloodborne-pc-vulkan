@@ -95,6 +95,9 @@ bool ClusteredLightsEnabledGlobal() noexcept {
 }
 
 bool ClusteredLightsCpu1CompactAllowedGlobal() noexcept {
+    if (BbUnifiedBisect::IsAllEverythingActive(BbSettings::Get())) [[unlikely]] {
+        return false;
+    }
     return g_clustered_lights_cpu1_compact_allowed.load(std::memory_order_acquire);
 }
 
@@ -300,8 +303,9 @@ VkClusteredLightPass::~VkClusteredLightPass() {
 }
 
 void VkClusteredLightPass::UpdateCpu1CompactGate() noexcept {
-    const bool force_legacy =
-        BbSettings::Get().dbg_clustered_lights_force_legacy.load(std::memory_order_relaxed);
+    const auto& s = BbSettings::Get();
+    const bool force_legacy = s.dbg_clustered_lights_force_legacy.load(std::memory_order_relaxed) ||
+                              BbUnifiedBisect::IsAllEverythingActive(s);
     const bool allow = (mode_ == ClusteredLightsMode::Active) && !force_legacy && gpu_ready_ &&
                        shade_res_ready_ && !shade_init_failed_ && !recent_overflow_;
     g_clustered_lights_cpu1_compact_allowed.store(allow, std::memory_order_release);
@@ -1138,8 +1142,9 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
         !dispatched_this_frame_) {
         return false;
     }
-    const bool force_legacy =
-        BbSettings::Get().dbg_clustered_lights_force_legacy.load(std::memory_order_relaxed);
+    const auto& s = BbSettings::Get();
+    const bool force_legacy = s.dbg_clustered_lights_force_legacy.load(std::memory_order_relaxed) ||
+                              BbUnifiedBisect::IsAllEverythingActive(s);
     if (!IsClusteredLightsShadeEffective(mode_, force_legacy, gpu_ready_ && !shade_init_failed_,
                                          active_snap_valid_, active_truncated_, recent_overflow_,
                                          active_cpu1_compacted_)) {

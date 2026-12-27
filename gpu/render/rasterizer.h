@@ -57,47 +57,9 @@ struct SkinGbufMdiDrawArgs;
 struct SkinVelMdiDrawArgs;
 }
 
+#include "render/bb_draw_bisect.h"
+
 namespace Vulkan {
-
-namespace BbDrawBisect {
-extern std::atomic<bool> g_hide_selected;
-extern std::atomic<bool> g_force_twosided_shadow;
-extern std::atomic<bool> g_last_draw_twosided;
-
-struct TorchHandleOverlay {
-    u32 first0{0u};
-    u32 count0{0u};
-    u32 first1{0u};
-    u32 count1{0u};
-};
-
-// Returns two-sided handle sub-slices for verified Bloodborne tapered torches in LocalShadow
-// passes (64..512px depth):
-// - Player Torch & Hunter's Torch (wp_a_1800.partsbnd.dcx, idx=3306):
-//     grip sleeve Y=[-0.225..+0.183] (first=864, cnt=96) + butt cap (first=3240, cnt=66).
-// - Enemy Torches across c1020/c2180/c2600/c2630/c2631/c2632/c4000/c4110 (idx=708):
-//     grip sleeve Z=[-0.139..+0.164] (first=96, cnt=96) + butt cap (first=642, cnt=66).
-// Keeping the full mesh draw Cull=Back preserves complete head+shaft shadows from distant fires
-// while stopping the close burning head (d=0.26..0.55 m) from projecting a huge 60-138 cm cone
-// onto walls; adding only these 54 handle triangles with Cull=None restores a clean, realistic
-// wooden handle shadow right through and behind the fist (11-26 cm @ 3 m wall).
-[[nodiscard]] inline bool LookupTorchHandleLocalShadowOverlay(u32 w, u32 h, bool has_depth,
-                                                              u32 num_indices,
-                                                              TorchHandleOverlay& out) noexcept {
-    if (num_indices != 3306u && num_indices != 708u) [[likely]] {
-        return false;
-    }
-    if (!has_depth || w != h || (w != 64u && w != 128u && w != 256u && w != 512u)) {
-        return false;
-    }
-    if (num_indices == 3306u) {
-        out = {864u, 96u, 3240u, 66u};
-        return true;
-    }
-    out = {96u, 96u, 642u, 66u};
-    return true;
-}
-} // namespace BbDrawBisect
 
 class GraphicsPipeline;
 class Runtime;
@@ -2004,6 +1966,9 @@ private:
     u32 dbg_bisect_shadow_count = 0;
     u32 dbg_bisect_logged_count = 0;
     bool dbg_bisect_log_frame = false;
+    u64 dbg_bisect_pin_epoch = 0;
+    u32 dbg_bisect_pin_count = 0;
+    std::array<BbDrawBisect::PinnedDrawKey, BbDrawBisect::kMaxPinnedDraws> dbg_bisect_pinned{};
     std::array<DbgBisectMeshKey, kMaxDbgBisectKeys> dbg_bisect_table{};
     std::array<DbgBisectMeshKey, kMaxDbgBisectKeys> dbg_bisect_live{};
     std::array<DbgShadowSeenEntry, kMaxDbgShadowSeen> dbg_bisect_shadow_seen{};

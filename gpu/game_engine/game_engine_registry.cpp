@@ -12,7 +12,9 @@
 
 #include <Zydis/Zydis.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -303,8 +305,19 @@ std::atomic<int> g_range_min{0};
 std::atomic<int> g_range_max{0};
 std::atomic<int> g_skip_min{-1};
 std::atomic<int> g_skip_max{-1};
+constexpr std::size_t kPinnedWords = 4u; // 256-bit lock-free skip-pin bitset
+constexpr std::size_t kMaxPinnedBits = kPinnedWords * 64u;
+std::array<std::atomic<std::uint64_t>, kPinnedWords> g_pinned_skips{};
 std::atomic<std::uint32_t> g_disabled_mod_mask{0u};
 std::atomic<std::size_t> g_installed_count{0};
+
+bool IsPinnedBitSet(std::size_t idx) noexcept {
+    if (idx >= kMaxPinnedBits) {
+        return false;
+    }
+    const std::uint64_t word = g_pinned_skips[idx >> 6u].load(std::memory_order_relaxed);
+    return ((word >> (idx & 63u)) & 1ULL) != 0ULL;
+}
 
 constexpr const char* kGeModuleNames[] = {
     "01_AdhocAndGxPool",
@@ -462,12 +475,13 @@ void RefreshLiveFlagsLocked(const char* env_mods, bool is_boot = false) noexcept
             env_mods ? MatchesModuleFilter(kEntriesStorage[i].module_name, env_mods) : true;
         const bool skipped_rng =
             (skip_lo >= 0 && static_cast<int>(i) >= skip_lo && static_cast<int>(i) <= skip_hi);
+        const bool skipped = skipped_rng || IsPinnedBitSet(i);
         const int mod_idx = FindGeModuleIndex(kEntriesStorage[i].module_name);
         const bool mod_dis =
             (mod_idx >= 0) && (((dis_mask >> static_cast<unsigned>(mod_idx)) & 1u) != 0u);
         const u8 val =
             (pinned_sync ||
-             (master && g_entry_installed[i] && in_range && mod_ok && !skipped_rng && !mod_dis))
+             (master && g_entry_installed[i] && in_range && mod_ok && !skipped && !mod_dis))
                 ? 1u
                 : 0u;
         __atomic_store_n(&g_live_flag_page[i], val, __ATOMIC_RELEASE);
@@ -949,6 +963,86 @@ void GetLiveSkipRange(int& out_skip_min_0based, int& out_skip_max_0based) noexce
     out_skip_max_0based = g_skip_max.load(std::memory_order_relaxed);
 }
 
+void TogglePinnedSkip(int idx_0based) noexcept {
+    if (idx_0based < 0 || static_cast<std::size_t>(idx_0based) >= kEntryCount ||
+        static_cast<std::size_t>(idx_0based) >= kMaxPinnedBits) {
+        return;
+    }
+    const std::size_t idx = static_cast<std::size_t>(idx_0based);
+    const std::uint64_t bit = 1ULL << (idx & 63u);
+    std::lock_guard<std::mutex> lk(g_state_mutex);
+    const std::uint64_t cur = g_pinned_skips[idx >> 6u].load(std::memory_order_relaxed);
+    g_pinned_skips[idx >> 6u].store(cur ^ bit, std::memory_order_release);
+    RefreshLiveFlagsLocked(GetEngineEnv("BB_GAME_ENGINE_MODULES", "BB_CPU1_EXP_MODULES"));
+}
+
+void SetPinnedSkip(int idx_0based, bool pinned) noexcept {
+    if (idx_0based < 0 || static_cast<std::size_t>(idx_0based) >= kEntryCount ||
+        static_cast<std::size_t>(idx_0based) >= kMaxPinnedBits) {
+        return;
+    }
+    const std::size_t idx = static_cast<std::size_t>(idx_0based);
+    const std::uint64_t bit = 1ULL << (idx & 63u);
+    std::lock_guard<std::mutex> lk(g_state_mutex);
+    const std::uint64_t cur = g_pinned_skips[idx >> 6u].load(std::memory_order_relaxed);
+    const std::uint64_t next = pinned ? (cur | bit) : (cur & ~bit);
+    if (next != cur) {
+        g_pinned_skips[idx >> 6u].store(next, std::memory_order_release);
+        RefreshLiveFlagsLocked(GetEngineEnv("BB_GAME_ENGINE_MODULES", "BB_CPU1_EXP_MODULES"));
+    }
+}
+
+void PinSkipRange(int lo_0based, int hi_0based) noexcept {
+    if (kEntryCount == 0u || lo_0based < 0 || hi_0based < lo_0based) {
+        return;
+    }
+    const std::size_t limit = std::min(kEntryCount, kMaxPinnedBits);
+    const std::size_t lo = std::min(static_cast<std::size_t>(lo_0based), limit - 1u);
+    const std::size_t hi = std::min(static_cast<std::size_t>(hi_0based), limit - 1u);
+    std::lock_guard<std::mutex> lk(g_state_mutex);
+    bool changed = false;
+    for (std::size_t idx = lo; idx <= hi; ++idx) {
+        const std::uint64_t bit = 1ULL << (idx & 63u);
+        const std::uint64_t cur = g_pinned_skips[idx >> 6u].load(std::memory_order_relaxed);
+        const std::uint64_t next = cur | bit;
+        if (next != cur) {
+            g_pinned_skips[idx >> 6u].store(next, std::memory_order_release);
+            changed = true;
+        }
+    }
+    if (changed) {
+        RefreshLiveFlagsLocked(GetEngineEnv("BB_GAME_ENGINE_MODULES", "BB_CPU1_EXP_MODULES"));
+    }
+}
+
+void ClearPinnedSkips() noexcept {
+    std::lock_guard<std::mutex> lk(g_state_mutex);
+    bool changed = false;
+    for (auto& w : g_pinned_skips) {
+        if (w.exchange(0ULL, std::memory_order_release) != 0ULL) {
+            changed = true;
+        }
+    }
+    if (changed) {
+        RefreshLiveFlagsLocked(GetEngineEnv("BB_GAME_ENGINE_MODULES", "BB_CPU1_EXP_MODULES"));
+    }
+}
+
+bool IsPinnedSkip(int idx_0based) noexcept {
+    if (idx_0based < 0 || static_cast<std::size_t>(idx_0based) >= kEntryCount) {
+        return false;
+    }
+    return IsPinnedBitSet(static_cast<std::size_t>(idx_0based));
+}
+
+std::size_t GetPinnedSkipCount() noexcept {
+    std::size_t total = 0u;
+    for (const auto& w : g_pinned_skips) {
+        total += static_cast<std::size_t>(std::popcount(w.load(std::memory_order_relaxed)));
+    }
+    return total;
+}
+
 void SetLiveDisabledModuleMask(std::uint32_t mask) noexcept {
     std::lock_guard<std::mutex> lk(g_state_mutex);
     g_disabled_mod_mask.store(mask, std::memory_order_relaxed);
@@ -977,6 +1071,15 @@ std::size_t InstalledHookCount() noexcept {
 
 const GameEngineEntry* GetEntries() noexcept {
     return kEntryCount > 0u ? kEntriesStorage : nullptr;
+}
+
+int FindEntryIndexByVma(std::uint64_t vma) noexcept {
+    for (std::size_t i = 0; i < kEntryCount; ++i) {
+        if (kEntriesStorage[i].vma == vma) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
 }
 
 bool IsEntryActive(std::size_t idx) noexcept {

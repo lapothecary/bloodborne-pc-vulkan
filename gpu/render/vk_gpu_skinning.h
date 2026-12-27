@@ -476,6 +476,11 @@ public:
     [[nodiscard]] static SkinGbufBisectInfo SnapshotSkinGbufBisectInfoGlobal() noexcept;
     static void PublishSkinGbufBisectRangeGlobal(SkinGbufBisectRangeSnapshot range) noexcept;
     [[nodiscard]] static SkinGbufBisectRangeSnapshot SnapshotSkinGbufBisectRangeGlobal() noexcept;
+    static bool PinSkinGbufDrawGlobal(const GpuSkinGbufPinEntry& entry) noexcept;
+    static bool UnpinSkinGbufDrawGlobal(const GpuSkinGbufBisectKey& key) noexcept;
+    static void ClearSkinGbufPinsGlobal() noexcept;
+    [[nodiscard]] static u32 GetSkinGbufPinCountGlobal() noexcept;
+    [[nodiscard]] static std::vector<GpuSkinGbufPinEntry> SnapshotSkinGbufPinsGlobal() noexcept;
 
     /// Step 3.2D: Draws all covered 720p Skinned Motion Blur / Object-Velocity submeshes (`Pass 0x2e`
     /// / `subPass=0x2f`) immediately inside `Rasterizer::DirectSkinVelMdiDraw` directly from

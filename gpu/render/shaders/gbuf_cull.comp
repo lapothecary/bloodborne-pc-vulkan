@@ -130,6 +130,7 @@ layout(push_constant) uniform GbufCullPush {
     uint bisect_max_inst;
     uint phase;           // 0 = Phase 1, 1 = Phase 2 (dispatched indirectly via lockless DispX)
     uint max_candidates;
+    uint bisect_pin_count; // 0 = no pinned (inst_id, mesh_id) skips (uniform zero-cost fast path)
 } pc;
 
 layout(set = 0, binding = 0, scalar) readonly buffer MeshesHotBuf {
@@ -176,6 +177,10 @@ layout(set = 0, binding = 10) uniform texture2D hiz_tex;
 
 layout(set = 0, binding = 11, scalar) readonly buffer EntityLodBuf {
     GpuStaticEntityLodDesc entity_lods[];
+};
+
+layout(set = 0, binding = 12, scalar) readonly buffer BisectPinsBuf {
+    uvec2 bisect_pin_keys[]; // x = inst_id, y = mesh_id (up to 64 active developer pins)
 };
 
 const uint kInstFlagActive        = 1u << 0;
@@ -425,6 +430,14 @@ void main() {
     const GpuStaticInstance inst = instances[inst_id];
     if ((inst.flags & kInstFlagActive) == 0u || inst.mesh_id == 0xFFFFFFFFu) {
         return;
+    }
+    if (pc.bisect_pin_count != 0u) {
+        for (uint p = 0u; p < pc.bisect_pin_count; ++p) {
+            const uvec2 pk = bisect_pin_keys[p];
+            if (pk.x == inst_id && pk.y == inst.mesh_id) {
+                return;
+            }
+        }
     }
 
     // Strict 0-frame disable + single-LOD exclusivity (GPU LOD Selection & Distance Culling

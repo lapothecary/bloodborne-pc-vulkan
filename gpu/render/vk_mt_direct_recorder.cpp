@@ -2798,7 +2798,8 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
         return false;
     }
     if (FrameCapture::Active() || rasterizer.HostMarkersEnabled() ||
-        VideoCore::BufferCache::LayerPagedActive()) {
+        VideoCore::BufferCache::LayerPagedActive() ||
+        BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed)) {
         return false;
     }
 

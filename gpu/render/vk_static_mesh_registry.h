@@ -400,6 +400,11 @@ public:
     [[nodiscard]] static GbufMdiBisectInfo SnapshotGbufMdiBisectInfoGlobal() noexcept;
     static void PublishGbufMdiBisectRangeGlobal(GbufMdiBisectRangeSnapshot range) noexcept;
     [[nodiscard]] static GbufMdiBisectRangeSnapshot SnapshotGbufMdiBisectRangeGlobal() noexcept;
+    static bool PinGbufMdiDrawGlobal(const GbufMdiPinKey& key) noexcept;
+    static bool UnpinGbufMdiDrawGlobal(u32 inst_id, u32 mesh_id) noexcept;
+    static void ClearGbufMdiPinsGlobal() noexcept;
+    [[nodiscard]] static u32 GetGbufMdiPinCountGlobal() noexcept;
+    [[nodiscard]] static std::vector<GbufMdiPinKey> SnapshotGbufMdiPinsGlobal() noexcept;
 
     /// Returns whether GPU-Driven StaticMeshRegistry is supported and enabled (Tier 1 or Tier 2).
     [[nodiscard]] bool IsAvailable() const noexcept {

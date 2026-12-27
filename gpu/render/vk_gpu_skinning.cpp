@@ -1519,9 +1519,15 @@ GpuSkinningMode GetGpuSkinningMode() noexcept {
 }
 
 bool IsGpuSkinningShadowMdiActiveGlobal() noexcept {
+    const auto& s = BbSettings::Get();
+    const bool bisect_force_legacy =
+        BbUnifiedBisect::IsAllEverythingActive(s) ||
+        (s.dbg_draw_bisect.load(std::memory_order_relaxed) &&
+         s.dbg_draw_filter.load(std::memory_order_relaxed) == BbUnifiedBisect::kFilterShadowPasses &&
+         s.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed));
     return IsGpuSkinningShadowMdiSkipEffective(
         GetGpuSkinningMode(),
-        BbSettings::Get().dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed));
+        s.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed) || bisect_force_legacy);
 }
 
 bool GpuSkinGbufAuditEnabledGlobal() noexcept {
@@ -1534,6 +1540,9 @@ GpuSkinGbufMode GetGpuSkinGbufMode() noexcept {
 
 bool IsGpuSkinGbufMdiActiveGlobal() noexcept {
     const auto& s = BbSettings::Get();
+    if (BbUnifiedBisect::IsAllEverythingActive(s)) [[unlikely]] {
+        return false;
+    }
     return IsGpuSkinGbufMdiSkipEffective(
                GetGpuSkinningMode(), GetGpuSkinGbufMode(),
                s.dbg_skin_gbuf_force_legacy.load(std::memory_order_relaxed),
@@ -6944,7 +6953,11 @@ bool VkGpuSkinningPass::ExecuteGbufMdi(u64 snap_seq, const GbufMdiRenderTargets&
     std::array<s32, kMaxSkinGbufBisectRangeDraws> bisect_match_di{};
     std::array<u32, kMaxSkinGbufBisectRangeDraws> bisect_match_paint_pair{};
     std::array<float, kMaxSkinGbufBisectRangeDraws> bisect_match_blood{};
+    std::vector<GpuSkinGbufPinEntry> bisect_active_pins;
     if (bisect_on) [[unlikely]] {
+        if (GetSkinGbufPinCountGlobal() > 0u) {
+            bisect_active_pins = SnapshotSkinGbufPinsGlobal();
+        }
         const bool want_refresh =
             !skin_bisect_was_enabled_ ||
             settings.dbg_skin_gbuf_bisect_refresh.exchange(false, std::memory_order_acq_rel);
@@ -7005,8 +7018,12 @@ bool VkGpuSkinningPass::ExecuteGbufMdi(u64 snap_seq, const GbufMdiRenderTargets&
         if (bisect_on) [[unlikely]] {
             const u32 ord = FindGpuSkinGbufBisectOrdinal(skin_bisect_snapshot_keys_,
                                                          active_gbuf_draws_[di].bisect_key);
-            const bool skip_this = ShouldSkipGpuSkinGbufBisectOrdinal(
-                ord, bisect_total_vis, bisect_raw_min, bisect_raw_max);
+            const bool skip_this =
+                ShouldSkipGpuSkinGbufBisectOrdinal(ord, bisect_total_vis, bisect_raw_min,
+                                                   bisect_raw_max) ||
+                (!bisect_active_pins.empty() &&
+                 IsGpuSkinGbufKeyPinned(bisect_active_pins.data(), bisect_active_pins.size(),
+                                        active_gbuf_draws_[di].bisect_key));
             active_gbuf_draws_[di].bisect_skip = skip_this ? 1u : 0u;
             if (bisect_range_active && ord >= bisect_lo && ord < bisect_lo + bisect_take) {
                 const u32 off = ord - bisect_lo;
@@ -8007,6 +8024,61 @@ SkinGbufBisectRangeSnapshot VkGpuSkinningPass::SnapshotSkinGbufBisectRangeGlobal
     return g_skin_gbuf_bisect_range;
 }
 
+namespace {
+std::vector<GpuSkinGbufPinEntry> g_skin_gbuf_pins;
+std::atomic<u32> g_skin_gbuf_pin_count{0u};
+} // namespace
+
+bool VkGpuSkinningPass::PinSkinGbufDrawGlobal(const GpuSkinGbufPinEntry& entry) noexcept {
+    std::scoped_lock lk(g_skin_gbuf_bisect_mutex);
+    for (const auto& existing : g_skin_gbuf_pins) {
+        if (existing.key == entry.key) {
+            return false;
+        }
+    }
+    if (g_skin_gbuf_pins.size() >= kMaxGpuSkinGbufPinnedDraws) {
+        return false;
+    }
+    g_skin_gbuf_pins.push_back(entry);
+    g_skin_gbuf_pin_count.store(static_cast<u32>(g_skin_gbuf_pins.size()),
+                                std::memory_order_release);
+    return true;
+}
+
+bool VkGpuSkinningPass::UnpinSkinGbufDrawGlobal(const GpuSkinGbufBisectKey& key) noexcept {
+    std::scoped_lock lk(g_skin_gbuf_bisect_mutex);
+    for (auto it = g_skin_gbuf_pins.begin(); it != g_skin_gbuf_pins.end(); ++it) {
+        if (it->key == key) {
+            g_skin_gbuf_pins.erase(it);
+            g_skin_gbuf_pin_count.store(static_cast<u32>(g_skin_gbuf_pins.size()),
+                                        std::memory_order_release);
+            return true;
+        }
+    }
+    return false;
+}
+
+void VkGpuSkinningPass::ClearSkinGbufPinsGlobal() noexcept {
+    if (g_skin_gbuf_pin_count.load(std::memory_order_relaxed) == 0u) {
+        return;
+    }
+    std::scoped_lock lk(g_skin_gbuf_bisect_mutex);
+    g_skin_gbuf_pins.clear();
+    g_skin_gbuf_pin_count.store(0u, std::memory_order_release);
+}
+
+u32 VkGpuSkinningPass::GetSkinGbufPinCountGlobal() noexcept {
+    return g_skin_gbuf_pin_count.load(std::memory_order_acquire);
+}
+
+std::vector<GpuSkinGbufPinEntry> VkGpuSkinningPass::SnapshotSkinGbufPinsGlobal() noexcept {
+    if (g_skin_gbuf_pin_count.load(std::memory_order_acquire) == 0u) {
+        return {};
+    }
+    std::scoped_lock lk(g_skin_gbuf_bisect_mutex);
+    return g_skin_gbuf_pins;
+}
+
 void VkGpuSkinningPass::ClearSkinGbufBisectState() noexcept {
     skin_bisect_was_enabled_ = false;
     skin_bisect_snapshot_keys_.clear();
@@ -8014,6 +8086,7 @@ void VkGpuSkinningPass::ClearSkinGbufBisectState() noexcept {
     skin_bisect_published_hi_ = 0u;
     skin_bisect_range_refresh_ticks_ = 0u;
     skin_bisect_published_valid_ = false;
+    ClearSkinGbufPinsGlobal();
     PublishSkinGbufBisectInfoGlobal(SkinGbufBisectInfo{});
     PublishSkinGbufBisectRangeGlobal(SkinGbufBisectRangeSnapshot{});
 }

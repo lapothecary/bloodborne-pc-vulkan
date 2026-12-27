@@ -57,6 +57,7 @@ extern "C" void runtime_wait_report(double frames);
 #include "game_engine/game_engine_menu.h"
 #include "game_engine/game_engine_movemap.h"
 #include "game_engine/game_engine_registry.h"
+#include "render/bb_draw_bisect.h"
 #include "render/runtime.h"
 #include "render/vk_bindless_registry.h"
 #include "render/vk_clustered_lights.h"
@@ -114,11 +115,6 @@ extern "C" const unsigned char bb_font_ttf_end[];
 
 extern "C" void runtime_restart(void); // bb-probe (probe.c)
 extern "C" int runtime_pad_prompt_device(void);
-
-namespace Vulkan::BbDrawBisect {
-extern std::atomic<bool> g_hide_selected;
-extern std::atomic<bool> g_force_twosided_shadow;
-} // namespace Vulkan::BbDrawBisect
 
 namespace BbOverlay {
 
@@ -5475,9 +5471,83 @@ void DrawSettingsTabBody(bool& keep_open) {
 
             ImGui::Spacing();
         }
+        static u32 g_dev_bisect_reset_gen = 0u;
+        auto reset_all_dev_bisectors = [&]() {
+            BbUnifiedBisect::ApplyMode(s, false, BbUnifiedBisect::kFilterAllEverything,
+                                       /*reset_ranges=*/true);
+            Vulkan::BbDrawBisect::ClearPinnedDraws();
+            Vulkan::StaticMeshRegistry::ClearGbufMdiPinsGlobal();
+            Vulkan::VkGpuSkinningPass::ClearSkinGbufPinsGlobal();
+            s.dbg_bypass_paint_tex.store(false, std::memory_order_relaxed);
+            s.dbg_bisect_skip_native_ao.store(false, std::memory_order_relaxed);
+            s.dbg_bisect_skip_native_ssr.store(false, std::memory_order_relaxed);
+            s.dbg_bisect_skip_skin_vel.store(false, std::memory_order_relaxed);
+            Vulkan::BbDrawBisect::g_hide_selected.store(true, std::memory_order_relaxed);
+            Vulkan::BbDrawBisect::g_force_twosided_shadow.store(false, std::memory_order_relaxed);
+            // NativePostFX Sub-Pass Bisector
+            s.dbg_npfx_disable_mask.store(0u, std::memory_order_relaxed);
+            s.dbg_npfx_bloom_mip_cap.store(0, std::memory_order_relaxed);
+            s.dbg_npfx_async_bloom.store(0, std::memory_order_relaxed);
+            s.dbg_npfx_bloom_res.store(0, std::memory_order_relaxed);
+            // Native Shaders Bisector
+            Shader::Backend::SPIRV::SetLiveNativeShaderBisect(true, 0xFFFFFFFFu, 0xFFFFFFFFu);
+            Shader::Backend::SPIRV::ClearPinnedSkips();
+            // CPU 1 GameEngine Bisector
+            BbGameEngine::SetLiveSkipRange(-1, -1);
+            BbGameEngine::SetLiveDisabledModuleMask(0u);
+            BbGameEngine::ClearPinnedSkips();
+            BbGameEngine::SetMode(BbGameEngine::GameEngineMode::NativeOpt);
+            // GX Modules & Functions Bisector
+            BbGoldenEngine::ClearGxBisectConfig();
+            ++g_dev_bisect_reset_gen;
+        };
+        auto render_full_reset_button = [&](const char* id_suffix) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.18f, 0.16f, 0.90f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.72f, 0.24f, 0.20f, 1.00f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.45f, 0.14f, 0.12f, 1.00f));
+            char btn_lbl[96];
+            std::snprintf(btn_lbl, sizeof(btn_lbl), "%s##full_reset_%s",
+                          BbSettings::MenuText("FULL RESET ALL BISECTORS",
+                                               "ПОЛНЫЙ СБРОС ВСЕХ БИСЕКТОРОВ"),
+                          id_suffix);
+            if (ImGui::Button(btn_lbl)) {
+                reset_all_dev_bisectors();
+            }
+            ImGui::PopStyleColor(3);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip(
+                    "%s",
+                    BbSettings::MenuText(
+                        "Resets Unified Draw & MDI Bisector (+ all pins & compute skips), "
+                        "NativePostFX Sub-Pass Bisector, Native Shaders Bisector (+ pins), "
+                        "CPU 1 GameEngine Bisector (+ pins), and GX Bisector config.\n"
+                        "Does NOT change your GPU-Driven Tier 1/2 (A/B) Force Legacy toggles.",
+                        "Сбрасывает Unified Draw & MDI Bisector (+ все пины и compute-пропуски), "
+                        "бисекцию NativePostFX, нативных шейдеров (+ пины), CPU 1 GameEngine (+ пины) "
+                        "и конфиг GX Bisector.\n"
+                        "НЕ трогает ваши галочки GPU-Driven Tier 1/2 (A/B) Force Legacy."));
+            }
+        };
+        auto render_pin_chip = [](const char* label, bool& first_on_row) -> bool {
+            const float chip_w =
+                ImGui::CalcTextSize(label, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+            if (!first_on_row) {
+                if (ImGui::GetContentRegionAvail().x >= chip_w + ImGui::GetStyle().ItemSpacing.x) {
+                    ImGui::SameLine();
+                }
+            }
+            first_on_row = false;
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.26f, 0.34f, 0.48f, 0.85f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.65f, 0.24f, 0.22f, 0.95f));
+            const bool clicked = ImGui::SmallButton(label);
+            ImGui::PopStyleColor(2);
+            return clicked;
+        };
+
         ImGui::SeparatorText(BbSettings::MenuText("Unified Draw & MDI Bisector (Dev)",
                                                   "Единая бисекция дроуколов и MDI (Dev)"));
         {
+            render_full_reset_button("draw_hdr");
             int filt = BbUnifiedBisect::ClampFilter(s.dbg_draw_filter.load(std::memory_order_relaxed));
             bool bisect_on = BbUnifiedBisect::IsMasterEnabled(s);
             if (ImGui::Checkbox(BbSettings::MenuText("Enable Draw & MDI Bisector (skip range)",
@@ -5485,6 +5555,9 @@ void DrawSettingsTabBody(bool& keep_open) {
                                 &bisect_on)) {
                 BbUnifiedBisect::ApplyMode(s, bisect_on, filt, /*reset_ranges=*/true);
                 if (!bisect_on) {
+                    Vulkan::BbDrawBisect::ClearPinnedDraws();
+                    Vulkan::StaticMeshRegistry::ClearGbufMdiPinsGlobal();
+                    Vulkan::VkGpuSkinningPass::ClearSkinGbufPinsGlobal();
                     Vulkan::BbDrawBisect::g_hide_selected.store(true, std::memory_order_relaxed);
                     Vulkan::BbDrawBisect::g_force_twosided_shadow.store(false, std::memory_order_relaxed);
                 }
@@ -5497,6 +5570,9 @@ void DrawSettingsTabBody(bool& keep_open) {
             }
             if (bisect_on) {
                 const char* filt_labels[BbUnifiedBisect::kFilterCount] = {
+                    BbSettings::MenuText(
+                        "ALL DRAWS (100% Everything: World + NPC + Shadows + Lights + VFX)",
+                        "ВСЕ ДРОУКОЛЫ (100% всё: мир + NPC + тени + свет + VFX)"),
                     BbSettings::MenuText("Static World (G-Buffer MDI)",
                                          "Статика мира (G-Buffer MDI)"),
                     BbSettings::MenuText("Characters & NPC (Skinned G-Buffer MDI)",
@@ -5509,24 +5585,52 @@ void DrawSettingsTabBody(bool& keep_open) {
                                          "VFX / Forward / Огонь (1-2 MRT)"),
                     BbSettings::MenuText("Shadow Passes (CSM / Local Shadows)",
                                          "Теневые проходы (CSM / локальные тени)"),
-                    BbSettings::MenuText("All Legacy Draws",
-                                         "Все Legacy дроуколы"),
+                    BbSettings::MenuText("All Legacy Draws (keep MDI ON)",
+                                         "Все Legacy дроуколы (MDI оставить ВКЛ)"),
                 };
                 int combo_idx = BbUnifiedBisect::FilterToComboIndex(filt);
-                ImGui::SetNextItemWidth(360.0f);
+                ImGui::SetNextItemWidth(std::min(460.0f, ImGui::GetContentRegionAvail().x * 0.72f));
                 if (ImGui::Combo(BbSettings::MenuText("Bisect Filter", "Фильтр прохода"),
                                  &combo_idx, filt_labels, BbUnifiedBisect::kFilterCount)) {
                     filt = BbUnifiedBisect::ComboIndexToFilter(combo_idx);
+                    Vulkan::BbDrawBisect::ClearPinnedDraws();
+                    Vulkan::StaticMeshRegistry::ClearGbufMdiPinsGlobal();
+                    Vulkan::VkGpuSkinningPass::ClearSkinGbufPinsGlobal();
                     BbUnifiedBisect::ApplyMode(s, true, filt, /*reset_ranges=*/true);
                     Vulkan::BbDrawBisect::g_hide_selected.store(true, std::memory_order_relaxed);
                     Vulkan::BbDrawBisect::g_force_twosided_shadow.store(false, std::memory_order_relaxed);
                 }
 
+                const bool is_all_everything = (filt == BbUnifiedBisect::kFilterAllEverything);
                 const bool is_static_mdi = (filt == BbUnifiedBisect::kFilterStaticGbufMdi);
                 const bool is_skin_mdi = (filt == BbUnifiedBisect::kFilterSkinnedGbufMdi);
                 const bool is_legacy = (!is_static_mdi && !is_skin_mdi);
 
-                if (filt == BbUnifiedBisect::kFilterShadowPasses) {
+                if (is_all_everything) {
+                    ImGui::TextDisabled(
+                        "%s",
+                        BbSettings::MenuText(
+                            "World/NPC/Shadow MDI, Shadow Caches & Clustered Lights temporarily routed to Legacy (A/B toggles untouched).",
+                            "Мир/NPC/тени MDI, кэши теней и Clustered Lights временно переведены в Legacy (ваши A/B не тронуты)."));
+                    bool skip_ao = s.dbg_bisect_skip_native_ao.load(std::memory_order_relaxed);
+                    if (ImGui::Checkbox(BbSettings::MenuText("Skip Native AO", "Выкл Native AO"),
+                                        &skip_ao)) {
+                        s.dbg_bisect_skip_native_ao.store(skip_ao, std::memory_order_relaxed);
+                    }
+                    ImGui::SameLine();
+                    bool skip_ssr = s.dbg_bisect_skip_native_ssr.load(std::memory_order_relaxed);
+                    if (ImGui::Checkbox(BbSettings::MenuText("Skip Native SSR", "Выкл Native SSR"),
+                                        &skip_ssr)) {
+                        s.dbg_bisect_skip_native_ssr.store(skip_ssr, std::memory_order_relaxed);
+                    }
+                    ImGui::SameLine();
+                    bool skip_svel = s.dbg_bisect_skip_skin_vel.load(std::memory_order_relaxed);
+                    if (ImGui::Checkbox(BbSettings::MenuText("Skip Skinned Velocity",
+                                                             "Выкл Skinned Velocity"),
+                                        &skip_svel)) {
+                        s.dbg_bisect_skip_skin_vel.store(skip_svel, std::memory_order_relaxed);
+                    }
+                } else if (filt == BbUnifiedBisect::kFilterShadowPasses) {
                     bool skip_mdi = s.dbg_draw_skip_shadow_mdi.load(std::memory_order_relaxed);
                     if (ImGui::Checkbox(BbSettings::MenuText("Skip GPU Shadow MDI",
                                                              "Пропускать GPU Shadow MDI"),
@@ -5648,6 +5752,7 @@ void DrawSettingsTabBody(bool& keep_open) {
                     }
                     rng_changed = true;
                 }
+                // Row 1: Range & stepping controls (compact, fits without horizontal clipping)
                 if (ImGui::Button("All (1..N)##uni_bisect") && total > 0) {
                     dmin = 1;
                     dmax = total;
@@ -5692,11 +5797,107 @@ void DrawSettingsTabBody(bool& keep_open) {
                     dmax = dmin;
                     rng_changed = true;
                 }
+
+                // Row 2: Multi-Pin, Reset, Log, and Copy Pins
+                const u32 uni_pin_cnt =
+                    is_static_mdi
+                        ? Vulkan::StaticMeshRegistry::GetGbufMdiPinCountGlobal()
+                        : (is_skin_mdi ? Vulkan::VkGpuSkinningPass::GetSkinGbufPinCountGlobal()
+                                       : Vulkan::BbDrawBisect::GetPinnedDrawCount());
+                if (ImGui::Button(BbSettings::MenuText("Pin Min##uni_bisect",
+                                                       "Закрепить Min##uni_bisect")) &&
+                    dmin >= 1) {
+                    if (is_static_mdi) {
+                        if (static_binfo.valid) {
+                            Vulkan::StaticMeshRegistry::PinGbufMdiDrawGlobal(
+                                {static_binfo.inst_id, static_binfo.mesh_id,
+                                 static_binfo.entity_slot, static_cast<u32>(dmin)});
+                        } else {
+                            const auto br =
+                                Vulkan::StaticMeshRegistry::SnapshotGbufMdiBisectRangeGlobal();
+                            if (!br.draws.empty()) {
+                                const auto& d0 = br.draws.front();
+                                Vulkan::StaticMeshRegistry::PinGbufMdiDrawGlobal(
+                                    {d0.inst_id, d0.mesh_id, d0.entity_slot, d0.selected_ordinal});
+                            }
+                        }
+                    } else if (is_skin_mdi) {
+                        auto pin_from_skin_info = [](const Vulkan::SkinGbufBisectInfo& d) {
+                            const auto key = Vulkan::MakeGpuSkinGbufBisectKey(
+                                d.model_ins_ptr, d.mat_key_hash, d.mesh_idx, d.first_index,
+                                d.index_count, d.is_cutout ? 2u : 1u, d.cull_none ? 1u : 0u,
+                                d.stencil_ref);
+                            Vulkan::VkGpuSkinningPass::PinSkinGbufDrawGlobal(
+                                {key, d.selected_ordinal});
+                        };
+                        if (skin_binfo.valid) {
+                            pin_from_skin_info(skin_binfo);
+                        } else {
+                            const auto sr =
+                                Vulkan::VkGpuSkinningPass::SnapshotSkinGbufBisectRangeGlobal();
+                            if (!sr.draws.empty()) {
+                                pin_from_skin_info(sr.draws.front());
+                            }
+                        }
+                    } else {
+                        Vulkan::BbDrawBisect::RequestPinRange(static_cast<u32>(dmin),
+                                                              static_cast<u32>(dmin));
+                    }
+                }
+                if (dmin >= 1 && dmax > dmin) {
+                    ImGui::SameLine();
+                    if (ImGui::Button(BbSettings::MenuText("Pin Range##uni_bisect",
+                                                           "Закрепить диапазон##uni_bisect"))) {
+                        if (is_static_mdi) {
+                            const auto br =
+                                Vulkan::StaticMeshRegistry::SnapshotGbufMdiBisectRangeGlobal();
+                            for (const auto& d : br.draws) {
+                                Vulkan::StaticMeshRegistry::PinGbufMdiDrawGlobal(
+                                    {d.inst_id, d.mesh_id, d.entity_slot, d.selected_ordinal});
+                            }
+                        } else if (is_skin_mdi) {
+                            const auto sr =
+                                Vulkan::VkGpuSkinningPass::SnapshotSkinGbufBisectRangeGlobal();
+                            for (const auto& d : sr.draws) {
+                                const auto key = Vulkan::MakeGpuSkinGbufBisectKey(
+                                    d.model_ins_ptr, d.mat_key_hash, d.mesh_idx, d.first_index,
+                                    d.index_count, d.is_cutout ? 2u : 1u, d.cull_none ? 1u : 0u,
+                                    d.stencil_ref);
+                                Vulkan::VkGpuSkinningPass::PinSkinGbufDrawGlobal(
+                                    {key, d.selected_ordinal});
+                            }
+                        } else {
+                            Vulkan::BbDrawBisect::RequestPinRange(static_cast<u32>(dmin),
+                                                                  static_cast<u32>(dmax));
+                        }
+                    }
+                }
+                ImGui::SameLine();
+                {
+                    char clr_lbl[64];
+                    std::snprintf(clr_lbl, sizeof(clr_lbl), "%s (%u)##uni_bisect_clr",
+                                  BbSettings::MenuText("Clear Pins", "Снять пины"), uni_pin_cnt);
+                    if (ImGui::Button(clr_lbl) && uni_pin_cnt > 0u) {
+                        if (is_static_mdi) {
+                            Vulkan::StaticMeshRegistry::ClearGbufMdiPinsGlobal();
+                        } else if (is_skin_mdi) {
+                            Vulkan::VkGpuSkinningPass::ClearSkinGbufPinsGlobal();
+                        } else {
+                            Vulkan::BbDrawBisect::ClearPinnedDraws();
+                        }
+                    }
+                }
                 ImGui::SameLine();
                 if (ImGui::Button("Reset##uni_bisect")) {
                     dmin = 0;
                     dmax = 0;
                     rng_changed = true;
+                    Vulkan::BbDrawBisect::ClearPinnedDraws();
+                    Vulkan::StaticMeshRegistry::ClearGbufMdiPinsGlobal();
+                    Vulkan::VkGpuSkinningPass::ClearSkinGbufPinsGlobal();
+                    s.dbg_bisect_skip_native_ao.store(false, std::memory_order_relaxed);
+                    s.dbg_bisect_skip_native_ssr.store(false, std::memory_order_relaxed);
+                    s.dbg_bisect_skip_skin_vel.store(false, std::memory_order_relaxed);
                     if (is_legacy) {
                         s.dbg_draw_skip_shadow_mdi.store(false, std::memory_order_relaxed);
                         s.dbg_draw_force_legacy_shadows.store(false, std::memory_order_relaxed);
@@ -5707,13 +5908,117 @@ void DrawSettingsTabBody(bool& keep_open) {
                 if (is_legacy) {
                     ImGui::SameLine();
                     if (ImGui::Button(BbSettings::MenuText("Log -> logs/##uni_bisect", "В лог##uni_bisect")) &&
-                        dmin >= 1) {
+                        (dmin >= 1 || uni_pin_cnt > 0u)) {
                         s.dbg_draw_log_once.store(true, std::memory_order_relaxed);
+                    }
+                }
+                static double uni_pins_copied_until = 0.0;
+                if (uni_pin_cnt > 0u) {
+                    ImGui::SameLine();
+                    if (ImGui::Button(BbSettings::MenuText("Copy Pins##uni_bisect",
+                                                           "Копировать пины##uni_bisect"))) {
+                        std::string out;
+                        out.reserve(512u);
+                        char line[256];
+                        if (is_static_mdi) {
+                            const auto pins = Vulkan::StaticMeshRegistry::SnapshotGbufMdiPinsGlobal();
+                            std::snprintf(line, sizeof(line),
+                                          "StaticMDI Bisect #%d..#%d + Pins[%zu]:", dmin, dmax,
+                                          pins.size());
+                            out += line;
+                            for (const auto& pk : pins) {
+                                std::snprintf(line, sizeof(line),
+                                              "\n  #%u inst=%u mesh=%u eslot=%u",
+                                              pk.orig_ordinal, pk.inst_id, pk.mesh_id,
+                                              pk.entity_slot);
+                                out += line;
+                            }
+                        } else if (is_skin_mdi) {
+                            const auto pins = Vulkan::VkGpuSkinningPass::SnapshotSkinGbufPinsGlobal();
+                            std::snprintf(line, sizeof(line),
+                                          "SkinMDI Bisect #%d..#%d + Pins[%zu]:", dmin, dmax,
+                                          pins.size());
+                            out += line;
+                            for (const auto& pe : pins) {
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "\n  #%u model=0x%llx mesh=%u idx=%u first=%u mat_hash=0x%016llx",
+                                    pe.orig_ordinal,
+                                    static_cast<unsigned long long>(pe.key.model_ins_ptr),
+                                    pe.key.mesh_idx, pe.key.index_count, pe.key.first_index,
+                                    static_cast<unsigned long long>(pe.key.mat_key_hash));
+                                out += line;
+                            }
+                        } else {
+                            const auto pins = Vulkan::BbDrawBisect::SnapshotPinnedDraws();
+                            std::snprintf(line, sizeof(line),
+                                          "DrawBisect (filt=%d) #%d..#%d + Pins[%zu]:", filt, dmin,
+                                          dmax, pins.size());
+                            out += line;
+                            for (const auto& pk : pins) {
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "\n  #%u idx=%u %ux%u [MRT=%u] vs=%016llx ps=%016llx",
+                                    pk.orig_ordinal, pk.idx_cnt, unsigned(pk.w), unsigned(pk.h),
+                                    unsigned(pk.mrt), static_cast<unsigned long long>(pk.vs),
+                                    static_cast<unsigned long long>(pk.ps));
+                                out += line;
+                            }
+                        }
+                        ImGui::SetClipboardText(out.c_str());
+                        uni_pins_copied_until = ImGui::GetTime() + 1.5;
+                    }
+                    if (ImGui::GetTime() < uni_pins_copied_until) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                           BbSettings::MenuText("Copied!", "Скопировано!"));
                     }
                 }
                 if (rng_changed) {
                     min_atom->store(dmin, std::memory_order_relaxed);
                     max_atom->store(dmax, std::memory_order_relaxed);
+                }
+
+                // Clickable pin chips (click to unpin individual items)
+                if (uni_pin_cnt > 0u) {
+                    bool first_chip = true;
+                    if (is_static_mdi) {
+                        const auto pins = Vulkan::StaticMeshRegistry::SnapshotGbufMdiPinsGlobal();
+                        for (std::size_t pi = 0u; pi < pins.size(); ++pi) {
+                            const auto& pk = pins[pi];
+                            char clbl[96];
+                            std::snprintf(clbl, sizeof(clbl), "x #%u inst=%u m=%u##smp%zu",
+                                          pk.orig_ordinal, pk.inst_id, pk.mesh_id, pi);
+                            if (render_pin_chip(clbl, first_chip)) {
+                                Vulkan::StaticMeshRegistry::UnpinGbufMdiDrawGlobal(pk.inst_id,
+                                                                                   pk.mesh_id);
+                            }
+                        }
+                    } else if (is_skin_mdi) {
+                        const auto pins = Vulkan::VkGpuSkinningPass::SnapshotSkinGbufPinsGlobal();
+                        for (std::size_t pi = 0u; pi < pins.size(); ++pi) {
+                            const auto& pe = pins[pi];
+                            char clbl[96];
+                            std::snprintf(clbl, sizeof(clbl), "x #%u m=%u idx=%u##skp%zu",
+                                          pe.orig_ordinal, pe.key.mesh_idx, pe.key.index_count, pi);
+                            if (render_pin_chip(clbl, first_chip)) {
+                                Vulkan::VkGpuSkinningPass::UnpinSkinGbufDrawGlobal(pe.key);
+                            }
+                        }
+                    } else {
+                        const auto pins = Vulkan::BbDrawBisect::SnapshotPinnedDraws();
+                        for (std::size_t pi = 0u; pi < pins.size(); ++pi) {
+                            const auto& pk = pins[pi];
+                            char clbl[96];
+                            std::snprintf(clbl, sizeof(clbl), "x #%u idx=%u ps=%08llx##drp%zu",
+                                          pk.orig_ordinal, pk.idx_cnt,
+                                          static_cast<unsigned long long>(pk.ps & 0xFFFFFFFFULL),
+                                          pi);
+                            if (render_pin_chip(clbl, first_chip)) {
+                                Vulkan::BbDrawBisect::UnpinDrawKey(pk.vs, pk.ps, pk.idx_cnt);
+                            }
+                        }
+                    }
                 }
 
                 // ---- Mode-specific inspector + Copy Selected / Copy Range -----------------------
@@ -6263,6 +6568,7 @@ void DrawSettingsTabBody(bool& keep_open) {
         ImGui::SeparatorText(BbSettings::MenuText("Shader / PostFX / Engine Bisectors (Dev)",
                                                   "Бисекция PostFX / Шейдеров / Модулей (Dev)"));
         {
+            render_full_reset_button("eng_hdr");
             // (1) NativePostFX Live Sub-Pass Bisector (instant, 0 restarts, 0 crashes)
             const u32 npfx_mask_now = s.dbg_npfx_disable_mask.load(std::memory_order_relaxed);
             const int npfx_mcap_now = s.dbg_npfx_bloom_mip_cap.load(std::memory_order_relaxed);
@@ -6367,8 +6673,9 @@ void DrawSettingsTabBody(bool& keep_open) {
             bool ns_live_en = true;
             u32 ns_live_min0 = 0xFFFFFFFFu, ns_live_max0 = 0xFFFFFFFFu;
             Shader::Backend::SPIRV::GetLiveNativeShaderBisect(ns_live_en, ns_live_min0, ns_live_max0);
+            const u32 ns_pin_cnt = Shader::Backend::SPIRV::GetPinnedSkipCount();
             const int ns_total = static_cast<int>(Shader::Backend::SPIRV::NativeShaderRegistryCount());
-            const bool ns_any = (!ns_live_en || ns_live_min0 != 0xFFFFFFFFu);
+            const bool ns_any = (!ns_live_en || ns_live_min0 != 0xFFFFFFFFu || ns_pin_cnt > 0u);
             if (ns_any) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.35f, 1.0f));
             }
@@ -6382,14 +6689,16 @@ void DrawSettingsTabBody(bool& keep_open) {
             }
             if (open_ns) {
                 static bool ns_draft_inited = false;
+                static u32 ns_last_reset_gen = 0u;
                 static int ns_dmin = 0;
                 static int ns_dmax = 0;
                 const int live_min1 = (ns_live_min0 == 0xFFFFFFFFu) ? 0 : int(ns_live_min0) + 1;
                 const int live_max1 = (ns_live_max0 == 0xFFFFFFFFu) ? 0 : int(ns_live_max0) + 1;
-                if (!ns_draft_inited) {
+                if (!ns_draft_inited || ns_last_reset_gen != g_dev_bisect_reset_gen) {
                     ns_dmin = live_min1;
                     ns_dmax = live_max1;
                     ns_draft_inited = true;
+                    ns_last_reset_gen = g_dev_bisect_reset_gen;
                 }
                 auto apply_ns = [&](bool en, int mn1, int mx1) {
                     if (mn1 <= 0 || mx1 <= 0 || ns_total <= 0) {
@@ -6412,9 +6721,9 @@ void DrawSettingsTabBody(bool& keep_open) {
                     apply_ns(en_cb, ns_dmin, ns_dmax);
                 }
                 ImGui::TextDisabled(
-                    BbSettings::MenuText("Total: %d | Live Skip: %d..%d (release slider to apply)",
-                                         "Всего: %d | Активный пропуск: %d..%d (отпусти ползунок)"),
-                    ns_total, live_min1, live_max1);
+                    BbSettings::MenuText("Total: %d | Live Skip: %d..%d | Pins: %u (release slider to apply)",
+                                         "Всего: %d | Активный пропуск: %d..%d | Пины: %u (отпусти ползунок)"),
+                    ns_total, live_min1, live_max1, ns_pin_cnt);
                 const int hi = std::max(ns_total, 1);
                 ImGui::SetNextItemWidth(300.0f);
                 if (ImGui::SliderInt(BbSettings::MenuText("Skip Shader Min##ns", "Пропуск От##ns"),
@@ -6435,6 +6744,7 @@ void DrawSettingsTabBody(bool& keep_open) {
                 if (ImGui::IsItemDeactivatedAfterEdit()) {
                     apply_ns(ns_live_en, ns_dmin, ns_dmax);
                 }
+                // Row 1: Range & stepping buttons
                 if (ImGui::Button("All (1..N)##ns") && ns_total > 0) apply_ns(ns_live_en, 1, ns_total);
                 ImGui::SameLine();
                 if (ImGui::Button("1st Half##ns") && ns_dmin >= 1 && ns_dmax > ns_dmin)
@@ -6461,8 +6771,113 @@ void DrawSettingsTabBody(bool& keep_open) {
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Only Min##ns") && ns_dmin >= 1) apply_ns(ns_live_en, ns_dmin, ns_dmin);
+
+                // Row 2: Multi-Pin, Reset, Copy
+                if (ImGui::Button(BbSettings::MenuText("Pin Min##ns", "Закрепить Min##ns")) &&
+                    ns_dmin >= 1 && ns_dmin <= ns_total) {
+                    Shader::Backend::SPIRV::SetPinnedSkip(u32(ns_dmin - 1), true);
+                }
+                if (ns_dmin >= 1 && ns_dmax > ns_dmin && ns_dmax <= ns_total) {
+                    ImGui::SameLine();
+                    if (ImGui::Button(BbSettings::MenuText("Pin Range##ns", "Закрепить диапазон##ns"))) {
+                        Shader::Backend::SPIRV::PinSkipRange(u32(ns_dmin - 1), u32(ns_dmax - 1));
+                    }
+                }
                 ImGui::SameLine();
-                if (ImGui::Button("Reset##ns")) apply_ns(true, 0, 0);
+                {
+                    char clr_lbl[64];
+                    std::snprintf(clr_lbl, sizeof(clr_lbl), "%s (%u)##ns_clr",
+                                  BbSettings::MenuText("Clear Pins", "Снять пины"), ns_pin_cnt);
+                    if (ImGui::Button(clr_lbl) && ns_pin_cnt > 0u) {
+                        Shader::Backend::SPIRV::ClearPinnedSkips();
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Reset##ns")) {
+                    Shader::Backend::SPIRV::ClearPinnedSkips();
+                    apply_ns(true, 0, 0);
+                }
+                static double ns_copied_until = 0.0;
+                if ((ns_dmin >= 1 && ns_dmin <= ns_total) || ns_pin_cnt > 0u) {
+                    ImGui::SameLine();
+                    if (ImGui::Button(BbSettings::MenuText("Copy##ns", "Копировать##ns"))) {
+                        std::string clip;
+                        clip.reserve(512u);
+                        char buf[384];
+                        if (ns_dmin >= 1 && ns_dmin <= ns_total) {
+                            u64 h1 = 0u;
+                            const char* l1 = "";
+                            (void)Shader::Backend::SPIRV::GetNativeShaderEntryInfo(u32(ns_dmin - 1),
+                                                                                   h1, l1);
+                            if (ns_dmax > ns_dmin && ns_dmax <= ns_total) {
+                                u64 h2 = 0u;
+                                const char* l2 = "";
+                                (void)Shader::Backend::SPIRV::GetNativeShaderEntryInfo(
+                                    u32(ns_dmax - 1), h2, l2);
+                                std::snprintf(
+                                    buf, sizeof(buf),
+                                    "NativeShader Skip #%d..#%d (en=%d): #%d=%016llx (%s) .. #%d=%016llx (%s)",
+                                    ns_dmin, ns_dmax, ns_live_en ? 1 : 0, ns_dmin,
+                                    static_cast<unsigned long long>(h1), l1, ns_dmax,
+                                    static_cast<unsigned long long>(h2), l2);
+                            } else {
+                                std::snprintf(buf, sizeof(buf),
+                                              "NativeShader Skip #%d..#%d (en=%d): #%d=%016llx (%s)",
+                                              ns_dmin, ns_dmin, ns_live_en ? 1 : 0, ns_dmin,
+                                              static_cast<unsigned long long>(h1), l1);
+                            }
+                            clip += buf;
+                        } else {
+                            std::snprintf(buf, sizeof(buf), "NativeShader Skip (en=%d)",
+                                          ns_live_en ? 1 : 0);
+                            clip += buf;
+                        }
+                        if (ns_pin_cnt > 0u) {
+                            std::snprintf(buf, sizeof(buf), " + Pins[%u]: ", ns_pin_cnt);
+                            clip += buf;
+                            bool first_p = true;
+                            for (int i = 0; i < ns_total; ++i) {
+                                if (!Shader::Backend::SPIRV::IsPinnedSkip(u32(i))) {
+                                    continue;
+                                }
+                                u64 hp = 0u;
+                                const char* lp = "";
+                                (void)Shader::Backend::SPIRV::GetNativeShaderEntryInfo(u32(i), hp,
+                                                                                       lp);
+                                std::snprintf(buf, sizeof(buf), "%s#%d=%016llx %s",
+                                              first_p ? "" : ", ", i + 1,
+                                              static_cast<unsigned long long>(hp), lp);
+                                clip += buf;
+                                first_p = false;
+                            }
+                        }
+                        ImGui::SetClipboardText(clip.c_str());
+                        ns_copied_until = ImGui::GetTime() + 1.5;
+                    }
+                    if (ImGui::GetTime() < ns_copied_until) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                           BbSettings::MenuText("Copied!", "Скопировано!"));
+                    }
+                }
+
+                // Clickable pin chips for Native Shaders
+                if (ns_pin_cnt > 0u) {
+                    bool first_chip = true;
+                    for (int i = 0; i < ns_total; ++i) {
+                        if (!Shader::Backend::SPIRV::IsPinnedSkip(u32(i))) {
+                            continue;
+                        }
+                        u64 hp = 0u;
+                        const char* lp = "";
+                        (void)Shader::Backend::SPIRV::GetNativeShaderEntryInfo(u32(i), hp, lp);
+                        char clbl[112];
+                        std::snprintf(clbl, sizeof(clbl), "x #%d %s##nsp%d", i + 1, lp, i);
+                        if (render_pin_chip(clbl, first_chip)) {
+                            Shader::Backend::SPIRV::TogglePinnedSkip(u32(i));
+                        }
+                    }
+                }
 
                 if (ns_dmin >= 1 && ns_dmin <= ns_total) {
                     u64 h1 = 0u, h2 = 0u;
@@ -6477,29 +6892,6 @@ void DrawSettingsTabBody(bool& keep_open) {
                         ImGui::TextDisabled(".. #%d: %016llx  %s", ns_dmax,
                                             static_cast<unsigned long long>(h2), l2);
                     }
-                    static double ns_copied_until = 0.0;
-                    if (ImGui::Button(BbSettings::MenuText("Copy##ns", "Копировать##ns"))) {
-                        char clip[384];
-                        if (ns_dmax > ns_dmin && ns_dmax <= ns_total) {
-                            std::snprintf(clip, sizeof(clip),
-                                          "NativeShader Skip #%d..#%d (en=%d): #%d=%016llx (%s) .. #%d=%016llx (%s)",
-                                          ns_dmin, ns_dmax, ns_live_en ? 1 : 0, ns_dmin,
-                                          static_cast<unsigned long long>(h1), l1, ns_dmax,
-                                          static_cast<unsigned long long>(h2), l2);
-                        } else {
-                            std::snprintf(clip, sizeof(clip),
-                                          "NativeShader Skip #%d (en=%d): hash=%016llx label=%s",
-                                          ns_dmin, ns_live_en ? 1 : 0,
-                                          static_cast<unsigned long long>(h1), l1);
-                        }
-                        ImGui::SetClipboardText(clip);
-                        ns_copied_until = ImGui::GetTime() + 1.5;
-                    }
-                    if (ImGui::GetTime() < ns_copied_until) {
-                        ImGui::SameLine();
-                        ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
-                                           BbSettings::MenuText("Copied!", "Скопировано!"));
-                    }
                 }
                 ImGui::TreePop();
             }
@@ -6507,11 +6899,12 @@ void DrawSettingsTabBody(bool& keep_open) {
             // (3) CPU 1 GameEngine Live Bisector (1..194, instant Zydis flag table, 0 restarts)
             int ge_smin0 = -1, ge_smax0 = -1;
             BbGameEngine::GetLiveSkipRange(ge_smin0, ge_smax0);
+            const std::size_t ge_pin_cnt = BbGameEngine::GetPinnedSkipCount();
             const u32 ge_dis_mods = BbGameEngine::GetLiveDisabledModuleMask();
             const auto ge_mode = BbGameEngine::GetMode();
             const int ge_total = static_cast<int>(BbGameEngine::EntryCount());
             const bool ge_any = (ge_mode != BbGameEngine::GameEngineMode::NativeOpt ||
-                                 ge_smin0 >= 0 || ge_dis_mods != 0u);
+                                 ge_smin0 >= 0 || ge_dis_mods != 0u || ge_pin_cnt > 0u);
             if (ge_any) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.35f, 1.0f));
             }
@@ -6563,6 +6956,7 @@ void DrawSettingsTabBody(bool& keep_open) {
                     else if (gmin1 > gmax1) gmin1 = gmax1;
                     ge_rng_ch = true;
                 }
+                // Row 1: Range & stepping buttons
                 if (ImGui::Button("All (1..N)##ge") && ge_total > 0) {
                     gmin1 = 1;
                     gmax1 = ge_total;
@@ -6607,11 +7001,33 @@ void DrawSettingsTabBody(bool& keep_open) {
                     gmax1 = gmin1;
                     ge_rng_ch = true;
                 }
+
+                // Row 2: Multi-Pin, Reset, Copy
+                if (ImGui::Button(BbSettings::MenuText("Pin Min##ge", "Закрепить Min##ge")) &&
+                    gmin1 >= 1 && gmin1 <= ge_total) {
+                    BbGameEngine::SetPinnedSkip(gmin1 - 1, true);
+                }
+                if (gmin1 >= 1 && gmax1 > gmin1 && gmax1 <= ge_total) {
+                    ImGui::SameLine();
+                    if (ImGui::Button(BbSettings::MenuText("Pin Range##ge", "Закрепить диапазон##ge"))) {
+                        BbGameEngine::PinSkipRange(gmin1 - 1, gmax1 - 1);
+                    }
+                }
+                ImGui::SameLine();
+                {
+                    char clr_lbl[64];
+                    std::snprintf(clr_lbl, sizeof(clr_lbl), "%s (%zu)##ge_clr",
+                                  BbSettings::MenuText("Clear Pins", "Снять пины"), ge_pin_cnt);
+                    if (ImGui::Button(clr_lbl) && ge_pin_cnt > 0u) {
+                        BbGameEngine::ClearPinnedSkips();
+                    }
+                }
                 ImGui::SameLine();
                 if (ImGui::Button("Reset##ge")) {
                     gmin1 = 0;
                     gmax1 = 0;
                     ge_rng_ch = true;
+                    BbGameEngine::ClearPinnedSkips();
                     BbGameEngine::SetLiveDisabledModuleMask(0u);
                     BbGameEngine::SetMode(BbGameEngine::GameEngineMode::NativeOpt);
                 }
@@ -6623,6 +7039,71 @@ void DrawSettingsTabBody(bool& keep_open) {
                     }
                 }
                 const auto* ge_entries = BbGameEngine::GetEntries();
+                static double ge_copied_until = 0.0;
+                if (ge_entries && ((gmin1 >= 1 && gmin1 <= ge_total) || ge_pin_cnt > 0u)) {
+                    ImGui::SameLine();
+                    if (ImGui::Button(BbSettings::MenuText("Copy##ge", "Копировать##ge"))) {
+                        std::string clip;
+                        clip.reserve(512u);
+                        char buf[384];
+                        if (gmin1 >= 1 && gmin1 <= ge_total) {
+                            const auto& e1 = ge_entries[gmin1 - 1];
+                            std::snprintf(
+                                buf, sizeof(buf),
+                                "GameEngine Skip #%d..#%d (mode=%d dis_mods=0x%x): #%d=0x%llx %s [%s]",
+                                gmin1, gmax1, static_cast<int>(BbGameEngine::GetMode()),
+                                BbGameEngine::GetLiveDisabledModuleMask(), gmin1,
+                                static_cast<unsigned long long>(e1.vma), e1.name, e1.module_name);
+                            clip += buf;
+                        } else {
+                            std::snprintf(buf, sizeof(buf),
+                                          "GameEngine Skip (mode=%d dis_mods=0x%x)",
+                                          static_cast<int>(BbGameEngine::GetMode()),
+                                          BbGameEngine::GetLiveDisabledModuleMask());
+                            clip += buf;
+                        }
+                        if (ge_pin_cnt > 0u) {
+                            std::snprintf(buf, sizeof(buf), " + Pins[%zu]: ", ge_pin_cnt);
+                            clip += buf;
+                            bool first_p = true;
+                            for (int i = 0; i < ge_total; ++i) {
+                                if (!BbGameEngine::IsPinnedSkip(i)) {
+                                    continue;
+                                }
+                                const auto& ep = ge_entries[i];
+                                std::snprintf(buf, sizeof(buf), "%s#%d=0x%llx %s",
+                                              first_p ? "" : ", ", i + 1,
+                                              static_cast<unsigned long long>(ep.vma), ep.name);
+                                clip += buf;
+                                first_p = false;
+                            }
+                        }
+                        ImGui::SetClipboardText(clip.c_str());
+                        ge_copied_until = ImGui::GetTime() + 1.5;
+                    }
+                    if (ImGui::GetTime() < ge_copied_until) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                           BbSettings::MenuText("Copied!", "Скопировано!"));
+                    }
+                }
+
+                // Clickable pin chips for CPU 1 GameEngine
+                if (ge_entries && ge_pin_cnt > 0u) {
+                    bool first_chip = true;
+                    for (int i = 0; i < ge_total; ++i) {
+                        if (!BbGameEngine::IsPinnedSkip(i)) {
+                            continue;
+                        }
+                        char clbl[112];
+                        std::snprintf(clbl, sizeof(clbl), "x #%d %s##gep%d", i + 1,
+                                      ge_entries[i].name, i);
+                        if (render_pin_chip(clbl, first_chip)) {
+                            BbGameEngine::TogglePinnedSkip(i);
+                        }
+                    }
+                }
+
                 if (ge_entries && gmin1 >= 1 && gmin1 <= ge_total) {
                     const auto& e1 = ge_entries[gmin1 - 1];
                     ImGui::TextColored(ImVec4(0.85f, 0.92f, 1.0f, 1.0f),
@@ -6634,23 +7115,6 @@ void DrawSettingsTabBody(bool& keep_open) {
                         ImGui::TextDisabled(".. #%d: 0x%llx %s [%s]", gmax1,
                                             static_cast<unsigned long long>(e2.vma), e2.name,
                                             e2.module_name);
-                    }
-                    static double ge_copied_until = 0.0;
-                    if (ImGui::Button(BbSettings::MenuText("Copy##ge", "Копировать##ge"))) {
-                        char clip[384];
-                        std::snprintf(clip, sizeof(clip),
-                                      "GameEngine Skip #%d..#%d (mode=%d dis_mods=0x%x): #%d=0x%llx %s [%s]",
-                                      gmin1, gmax1, static_cast<int>(BbGameEngine::GetMode()),
-                                      BbGameEngine::GetLiveDisabledModuleMask(), gmin1,
-                                      static_cast<unsigned long long>(e1.vma), e1.name,
-                                      e1.module_name);
-                        ImGui::SetClipboardText(clip);
-                        ge_copied_until = ImGui::GetTime() + 1.5;
-                    }
-                    if (ImGui::GetTime() < ge_copied_until) {
-                        ImGui::SameLine();
-                        ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
-                                           BbSettings::MenuText("Copied!", "Скопировано!"));
                     }
                 }
                 ImGui::TreePop();
@@ -6672,11 +7136,13 @@ void DrawSettingsTabBody(bool& keep_open) {
             }
             if (open_gx) {
                 static bool gx_loaded = false;
+                static u32 gx_last_reset_gen = 0u;
                 static BbGoldenEngine::GxBisectConfig gx_draft{};
                 static double gx_saved_until = 0.0;
-                if (!gx_loaded) {
+                if (!gx_loaded || gx_last_reset_gen != g_dev_bisect_reset_gen) {
                     gx_draft = BbGoldenEngine::LoadGxBisectConfig();
                     gx_loaded = true;
+                    gx_last_reset_gen = g_dev_bisect_reset_gen;
                 }
                 if (gx_active.enabled) {
                     ImGui::TextColored(
@@ -10784,9 +11250,11 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
     const auto out_dim = BbSettings::CurrentOutput();
     const auto sh_mode = Vulkan::GetShadowMdiMode();
     const bool sh_force = cfg.dbg_shadow_mdi_force_legacy.load(std::memory_order_relaxed);
-    const bool sh_bisect = cfg.dbg_draw_bisect.load(std::memory_order_relaxed) &&
-                           cfg.dbg_draw_filter.load(std::memory_order_relaxed) == 3 &&
-                           cfg.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed);
+    const bool sh_bisect =
+        BbUnifiedBisect::IsAllEverythingActive(cfg) ||
+        (cfg.dbg_draw_bisect.load(std::memory_order_relaxed) &&
+         cfg.dbg_draw_filter.load(std::memory_order_relaxed) == BbUnifiedBisect::kFilterShadowPasses &&
+         cfg.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed));
     const char* sh_str =
         sh_mode == Vulkan::ShadowMdiMode::Off ? "OFF(env=0)"
         : sh_mode == Vulkan::ShadowMdiMode::DryRunAudit ? "AUDIT(env=2)"

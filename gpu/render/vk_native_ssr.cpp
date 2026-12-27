@@ -669,6 +669,9 @@ void NativeSsr::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     if (mode <= 0 || !in.valid || !EnsureInit()) {
         return;
     }
+    if (BbSettings::Get().dbg_bisect_skip_native_ssr.load(std::memory_order_relaxed)) [[unlikely]] {
+        return;
+    }
     const bool use_proxy = (proxy_img != VK_NULL_HANDLE && proxy_w >= 64u && proxy_h >= 64u);
     const u32 w = use_proxy ? proxy_w : hdr_image.info.size.width;
     const u32 h = use_proxy ? proxy_h : hdr_image.info.size.height;

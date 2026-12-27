@@ -16,6 +16,7 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_gpu_profiler.h"
+#include "shim/bbport_settings.h"
 #include "textures/image_view.h"
 #include "textures/texture_cache.h"
 #include "upscale/vk_scene_resolution.h"
@@ -425,6 +426,9 @@ bool NativeAo::TryDispatch(Algorithm algo, VideoCore::ImageId depth_id, vk::Imag
                            VideoCore::ImageId fallback_normal_id, u64 fallback_normal_uid,
                            vk::ImageView fallback_normal_view) {
     if (algo == Algorithm::Disabled || !scene_params.valid || !depth_id || !depth_view || !dst_id) {
+        return false;
+    }
+    if (BbSettings::Get().dbg_bisect_skip_native_ao.load(std::memory_order_relaxed)) [[unlikely]] {
         return false;
     }
     if (!EnsureInit()) {

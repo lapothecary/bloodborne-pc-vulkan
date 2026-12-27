@@ -849,7 +849,19 @@ std::atomic<bool> g_live_env_inited{false};
 std::atomic<bool> g_live_native_enabled{true};
 std::atomic<u32> g_live_skip_min{0xFFFFFFFFu};
 std::atomic<u32> g_live_skip_max{0xFFFFFFFFu};
+constexpr std::size_t kNativePinWords = 4u; // 256-bit lock-free skip-pin bitset
+constexpr u32 kMaxNativePinBits = static_cast<u32>(kNativePinWords * 64u);
+std::array<std::atomic<u64>, kNativePinWords> g_live_pinned_skips{};
+std::mutex g_live_pin_mutex;
 std::atomic<u64> g_live_bisect_epoch{0u};
+
+bool IsNativePinBitSet(u32 idx) noexcept {
+    if (idx >= kMaxNativePinBits) {
+        return false;
+    }
+    const u64 word = g_live_pinned_skips[idx >> 6u].load(std::memory_order_relaxed);
+    return ((word >> (idx & 63u)) & 1ULL) != 0ULL;
+}
 
 void EnsureLiveNativeShaderEnvInit() noexcept {
     if (g_live_env_inited.load(std::memory_order_acquire)) {
@@ -1610,6 +1622,87 @@ void GetLiveNativeShaderBisect(bool& out_enabled, u32& out_skip_min_0based,
     out_skip_max_0based = g_live_skip_max.load(std::memory_order_relaxed);
 }
 
+void TogglePinnedSkip(u32 idx_0based) noexcept {
+    EnsureLiveNativeShaderEnvInit();
+    const u32 n = static_cast<u32>(kNativeRegistry.size());
+    if (idx_0based >= n || idx_0based >= kMaxNativePinBits) {
+        return;
+    }
+    const u64 bit = 1ULL << (idx_0based & 63u);
+    std::scoped_lock lk{g_live_pin_mutex};
+    const u64 cur = g_live_pinned_skips[idx_0based >> 6u].load(std::memory_order_relaxed);
+    g_live_pinned_skips[idx_0based >> 6u].store(cur ^ bit, std::memory_order_release);
+    g_live_bisect_epoch.fetch_add(1u, std::memory_order_release);
+}
+
+void SetPinnedSkip(u32 idx_0based, bool pinned) noexcept {
+    EnsureLiveNativeShaderEnvInit();
+    const u32 n = static_cast<u32>(kNativeRegistry.size());
+    if (idx_0based >= n || idx_0based >= kMaxNativePinBits) {
+        return;
+    }
+    const u64 bit = 1ULL << (idx_0based & 63u);
+    std::scoped_lock lk{g_live_pin_mutex};
+    const u64 cur = g_live_pinned_skips[idx_0based >> 6u].load(std::memory_order_relaxed);
+    const u64 next = pinned ? (cur | bit) : (cur & ~bit);
+    if (next != cur) {
+        g_live_pinned_skips[idx_0based >> 6u].store(next, std::memory_order_release);
+        g_live_bisect_epoch.fetch_add(1u, std::memory_order_release);
+    }
+}
+
+void PinSkipRange(u32 lo_0based, u32 hi_0based) noexcept {
+    EnsureLiveNativeShaderEnvInit();
+    const u32 n = std::min<u32>(static_cast<u32>(kNativeRegistry.size()), kMaxNativePinBits);
+    if (n == 0u || lo_0based > hi_0based || lo_0based >= n) {
+        return;
+    }
+    const u32 hi = std::min<u32>(hi_0based, n - 1u);
+    std::scoped_lock lk{g_live_pin_mutex};
+    bool changed = false;
+    for (u32 idx = lo_0based; idx <= hi; ++idx) {
+        const u64 bit = 1ULL << (idx & 63u);
+        const u64 cur = g_live_pinned_skips[idx >> 6u].load(std::memory_order_relaxed);
+        const u64 next = cur | bit;
+        if (next != cur) {
+            g_live_pinned_skips[idx >> 6u].store(next, std::memory_order_release);
+            changed = true;
+        }
+    }
+    if (changed) {
+        g_live_bisect_epoch.fetch_add(1u, std::memory_order_release);
+    }
+}
+
+void ClearPinnedSkips() noexcept {
+    EnsureLiveNativeShaderEnvInit();
+    std::scoped_lock lk{g_live_pin_mutex};
+    bool changed = false;
+    for (auto& w : g_live_pinned_skips) {
+        if (w.exchange(0ULL, std::memory_order_release) != 0ULL) {
+            changed = true;
+        }
+    }
+    if (changed) {
+        g_live_bisect_epoch.fetch_add(1u, std::memory_order_release);
+    }
+}
+
+bool IsPinnedSkip(u32 idx_0based) noexcept {
+    if (idx_0based >= static_cast<u32>(kNativeRegistry.size())) {
+        return false;
+    }
+    return IsNativePinBitSet(idx_0based);
+}
+
+u32 GetPinnedSkipCount() noexcept {
+    u32 total = 0u;
+    for (const auto& w : g_live_pinned_skips) {
+        total += static_cast<u32>(std::popcount(w.load(std::memory_order_relaxed)));
+    }
+    return total;
+}
+
 u64 NativeShaderBisectEpoch() noexcept {
     return g_live_bisect_epoch.load(std::memory_order_acquire);
 }
@@ -1618,7 +1711,8 @@ bool NativeShadersCustomRange() noexcept {
     return NativeShadersMinIdx() != 0u ||
            static_cast<size_t>(NativeShadersMaxIdx()) + 1u < kNativeRegistry.size() ||
            NativeShadersSkipMinIdx() != 0xFFFFFFFFu ||
-           NativeShadersSkipMaxIdx() != 0xFFFFFFFFu;
+           NativeShadersSkipMaxIdx() != 0xFFFFFFFFu ||
+           GetPinnedSkipCount() != 0u;
 }
 
 bool HasNativeShader(u64 pgm_hash) noexcept {
@@ -1666,6 +1760,9 @@ bool TryReplaceWithNativeShader(u64 pgm_hash, const std::vector<u32>& ref_spv,
     const u32 skip_min = NativeShadersSkipMinIdx();
     const u32 skip_max = NativeShadersSkipMaxIdx();
     const auto is_skipped = [skip_min, skip_max](size_t idx) noexcept -> bool {
+        if (IsNativePinBitSet(static_cast<u32>(idx))) {
+            return true;
+        }
         if (skip_min == 0xFFFFFFFFu && skip_max == 0xFFFFFFFFu) {
             return false;
         }
