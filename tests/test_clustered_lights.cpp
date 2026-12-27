@@ -16,7 +16,8 @@
 //        - Exact 3,456-cluster CPU-vs-GPU parity (Point, SpotPhysical, SpotLegacy far-rim, Muted,
 //          Off-frustum, Distant > 256 m)
 //        - Strict `max_indices` overflow guard + canary zone verifying 0 OOB writes
-//        - Strict `max_per_cluster` cap guard (`64`) across multi-batch LDS (`80` lights)
+//        - Packed 2x u16 `max_per_cluster = 128` capacity (>64..128 lights, 0 overflow, exact unpack)
+//        - Strict `max_per_cluster = 128` cap guard (`144` lights) & `kClusterCullFlagSkipShadowed`
 
 #include <algorithm>
 #include <array>
@@ -76,6 +77,7 @@ static void TestEnvVramAndAbi() {
     static_assert(sizeof(GpuClusterCullPushConstants) == 64u);
     static_assert(sizeof(GpuClusterShadePushConstants) == 48u);
     static_assert(kTotalClusters == 3456u);
+    static_assert(kClusterMaxLightsPerCluster == 128u);
 
     // Meta0 packing/unpacking round-trip with spot_proj_idx [16..23] and shadow_slot [24..31].
     const u32 m_pt = PackClusterLightMeta0(ClusteredLightType::PointPhysical, false, false, 0x65u);
@@ -340,7 +342,7 @@ static void TestVulkanComputeClusterCull() {
         nullptr, d));
 
     // Mirror production Step 2.2 memory types: Stream lights + DeviceLocal stats_dev_buf -> copy -> HostCached stats_rb_buf.
-    static constexpr u32 kMaxLights = 128u;
+    static constexpr u32 kMaxLights = 256u;
     static constexpr u32 kIndicesBufElems = 65536u;
     VideoCore::Buffer lights_buf(instance, 0, kMaxLights * sizeof(GpuClusteredLight),
                                  VideoCore::MemoryType::Stream, "TestLightsStream");
@@ -358,7 +360,7 @@ static void TestVulkanComputeClusterCull() {
     const float inv_proj_y = 1.0f / 1.7777778f;
 
     auto dispatch = [&](const std::vector<GpuClusteredLight>& lights, u32 max_per_cluster,
-                        u32 max_indices, u32 fill_canary_from = 65536u) {
+                        u32 max_indices, u32 fill_canary_from = 65536u, u32 extra_flags = 0u) {
         assert(lights.size() <= kMaxLights);
         if (!lights.empty()) {
             std::memcpy(lights_buf.mapped_data.data(), lights.data(),
@@ -380,7 +382,7 @@ static void TestVulkanComputeClusterCull() {
         pc.light_count = static_cast<u32>(lights.size());
         pc.max_per_cluster = max_per_cluster;
         pc.max_indices = max_indices;
-        pc.flags = kClusterCullFlagYTopPosNdc;
+        pc.flags = kClusterCullFlagYTopPosNdc | extra_flags;
         pc.z_near = dp.z_near;
         pc.z_cluster_far = dp.z_cluster_far;
         pc.cam_far = dp.cam_far;
@@ -615,25 +617,106 @@ static void TestVulkanComputeClusterCull() {
         assert(indices[i] == 0xDEADBEEFu); // 0 OOB writes!
     }
 
-    // Case C: Strict `max_per_cluster = 64` cap guard across multi-batch LDS (80 lights = 64 + 16).
-    std::vector<GpuClusteredLight> case_c(80);
-    for (auto& l : case_c) {
-        l.pos_view_radius[0] = 0.0f;
-        l.pos_view_radius[1] = 0.0f;
-        l.pos_view_radius[2] = 10.0f;
-        l.pos_view_radius[3] = 1.5f;
-        l.spot_dir_cos[2] = 1.0f;
-        l.spot_dir_cos[3] = -1.0f;
-        l.meta[0] = PackClusterLightMeta0(ClusteredLightType::PointLegacy, false, false, 0x6au);
+    // Case C: Packed 2x u16 capacity — 96 and 128 lights in the same cluster MUST have 0 overflow
+    // and unpack every even/odd 16-bit light index cleanly in strictly ascending order.
+    {
+        std::vector<GpuClusteredLight> case_c96(96);
+        for (auto& l : case_c96) {
+            l.pos_view_radius[0] = 0.0f;
+            l.pos_view_radius[1] = 0.0f;
+            l.pos_view_radius[2] = 10.0f;
+            l.pos_view_radius[3] = 1.5f;
+            l.spot_dir_cos[2] = 1.0f;
+            l.spot_dir_cos[3] = -1.0f;
+            l.meta[0] = PackClusterLightMeta0(ClusteredLightType::PointLegacy, false, false, 0x6au);
+        }
+        dispatch(case_c96, kClusterMaxLightsPerCluster, kIndicesBufElems);
+        std::memcpy(&st, stats_rb_buf.mapped_data.data(), sizeof(st));
+        assert(st.overflow_count == 0u);
+        assert(st.per_cluster_clamped == 0u);
+        assert(st.max_lights_per_cluster == 96u);
+
+        std::vector<GpuClusteredLight> case_c128(kClusterMaxLightsPerCluster);
+        for (auto& l : case_c128) {
+            l.pos_view_radius[0] = 0.0f;
+            l.pos_view_radius[1] = 0.0f;
+            l.pos_view_radius[2] = 10.0f;
+            l.pos_view_radius[3] = 1.5f;
+            l.spot_dir_cos[2] = 1.0f;
+            l.spot_dir_cos[3] = -1.0f;
+            l.meta[0] = PackClusterLightMeta0(ClusteredLightType::PointLegacy, false, false, 0x6au);
+        }
+        dispatch(case_c128, kClusterMaxLightsPerCluster, kIndicesBufElems);
+        std::memcpy(&st, stats_rb_buf.mapped_data.data(), sizeof(st));
+        assert(st.overflow_count == 0u);
+        assert(st.per_cluster_clamped == 0u);
+        assert(st.max_lights_per_cluster == kClusterMaxLightsPerCluster);
+        u32 verified_full_clusters = 0u;
+        for (u32 c = 0u; c < kTotalClusters; ++c) {
+            if (grid[c].count == kClusterMaxLightsPerCluster) {
+                ++verified_full_clusters;
+                for (u32 k = 0u; k < kClusterMaxLightsPerCluster; ++k) {
+                    assert(indices[grid[c].offset + k] == k);
+                }
+            }
+        }
+        assert(verified_full_clusters > 0u);
     }
-    dispatch(case_c, kClusterMaxLightsPerCluster, kIndicesBufElems);
-    std::memcpy(&st, stats_rb_buf.mapped_data.data(), sizeof(st));
-    assert(st.max_lights_per_cluster == kClusterMaxLightsPerCluster);
-    assert(st.per_cluster_clamped > 0u);
-    assert(st.overflow_count >= st.per_cluster_clamped * (80u - kClusterMaxLightsPerCluster));
+
+    // Case D: Strict `max_per_cluster = 128` cap guard across 3 LDS batches (144 lights = 64+64+16).
+    {
+        std::vector<GpuClusteredLight> case_d(144);
+        for (auto& l : case_d) {
+            l.pos_view_radius[0] = 0.0f;
+            l.pos_view_radius[1] = 0.0f;
+            l.pos_view_radius[2] = 10.0f;
+            l.pos_view_radius[3] = 1.5f;
+            l.spot_dir_cos[2] = 1.0f;
+            l.spot_dir_cos[3] = -1.0f;
+            l.meta[0] = PackClusterLightMeta0(ClusteredLightType::PointLegacy, false, false, 0x6au);
+        }
+        dispatch(case_d, kClusterMaxLightsPerCluster, kIndicesBufElems);
+        std::memcpy(&st, stats_rb_buf.mapped_data.data(), sizeof(st));
+        assert(st.max_lights_per_cluster == kClusterMaxLightsPerCluster);
+        assert(st.per_cluster_clamped > 0u);
+        assert(st.overflow_count >= st.per_cluster_clamped * (144u - kClusterMaxLightsPerCluster));
+    }
+
+    // Case E: `kClusterCullFlagSkipShadowed` skips shadowed lights (`[100..139]`) so 100 unshadowed
+    // + 40 shadowed lights stay well below the 128 cap with 0 overflow and 0 shadowed indices.
+    {
+        std::vector<GpuClusteredLight> case_e(140);
+        for (u32 i = 0u; i < 140u; ++i) {
+            auto& l = case_e[i];
+            l.pos_view_radius[0] = 0.0f;
+            l.pos_view_radius[1] = 0.0f;
+            l.pos_view_radius[2] = 10.0f;
+            l.pos_view_radius[3] = 1.5f;
+            l.spot_dir_cos[2] = 1.0f;
+            l.spot_dir_cos[3] = -1.0f;
+            const bool shadowed = (i >= 100u);
+            l.meta[0] = PackClusterLightMeta0(ClusteredLightType::PointLegacy, shadowed, false,
+                                              shadowed ? 0x6bu : 0x6au);
+        }
+        dispatch(case_e, kClusterMaxLightsPerCluster, kIndicesBufElems, 65536u, 0u);
+        std::memcpy(&st, stats_rb_buf.mapped_data.data(), sizeof(st));
+        assert(st.per_cluster_clamped > 0u && st.overflow_count > 0u);
+
+        dispatch(case_e, kClusterMaxLightsPerCluster, kIndicesBufElems, 65536u,
+                 kClusterCullFlagSkipShadowed);
+        std::memcpy(&st, stats_rb_buf.mapped_data.data(), sizeof(st));
+        assert(st.overflow_count == 0u);
+        assert(st.per_cluster_clamped == 0u);
+        assert(st.max_lights_per_cluster == 100u);
+        for (u32 c = 0u; c < kTotalClusters; ++c) {
+            for (u32 k = 0u; k < grid[c].count; ++k) {
+                assert(indices[grid[c].offset + k] < 100u);
+            }
+        }
+    }
 
     std::printf(
-        "[clustered-lights-test] Vulkan compute cull (DeviceLocal+LDS+WG-prefix parity, SpotLegacy far-rim, overflow OOB, cap64) PASS\n");
+        "[clustered-lights-test] Vulkan compute cull (DeviceLocal+LDS+WG-prefix parity, SpotLegacy far-rim, overflow OOB, packed cap128, SkipShadowed) PASS\n");
 }
 
 void TestSeqRingSyncAndNoDoublePush() {

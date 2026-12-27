@@ -926,6 +926,12 @@ bool VkClusteredLightPass::ExecuteCull(u32 target_w, u32 target_h) {
     if (z_neg_fwd) {
         pc.flags |= kClusterCullFlagZNegForward;
     }
+    if (mode_ == ClusteredLightsMode::Active) {
+        // Phase B shades only unshadowed local lights (`lidx < unsh_light_count`), so skip
+        // shadowed lights in cluster culling to preserve cluster slots for dense distant streets.
+        // Remove this flag in v1.3.9 once VolFog / RT consumers read shadowed lights from the grid.
+        pc.flags |= kClusterCullFlagSkipShadowed;
+    }
     pc.z_near = dp.z_near;
     pc.z_cluster_far = dp.z_cluster_far;
     pc.cam_far = dp.cam_far;
@@ -934,15 +940,16 @@ bool VkClusteredLightPass::ExecuteCull(u32 target_w, u32 target_h) {
     pc.log_far_over_near = dp.log_far_over_near;
 
     // Decide whether to copy the 128-byte DeviceLocal stats buffer to HostCached readback:
-    // always in Audit, during [AB-SNAPSHOT], on one-shot audit, during overflow recovery,
+    // always in Audit, during [AB-SNAPSHOT], on one-shot audit, at most every 100 ms during
+    // overflow recovery (preventing 170+ PCIe readbacks/s if a mod exceeds 128 lights/cluster),
     // or every ~1.5 s in Active mode for periodic health & stats (0 PCIe copies on 99% of frames!).
     const u64 now_ns = SteadyNowNs();
     const bool ab_snap_active =
         BbSettings::Get().dbg_ab_snapshot_active.load(std::memory_order_relaxed);
-    const bool need_rb_copy = (mode_ == ClusteredLightsMode::Audit) || ab_snap_active ||
-                              one_shot_rb_audit_pending_ || recent_overflow_ ||
-                              (last_rb_copy_ns_ == 0u) ||
-                              (now_ns - last_rb_copy_ns_ >= 1'500'000'000ULL);
+    const bool need_rb_copy =
+        (mode_ == ClusteredLightsMode::Audit) || ab_snap_active || one_shot_rb_audit_pending_ ||
+        (recent_overflow_ && (now_ns - last_rb_copy_ns_ >= 100'000'000ULL)) ||
+        (last_rb_copy_ns_ == 0u) || (now_ns - last_rb_copy_ns_ >= 1'500'000'000ULL);
     if (need_rb_copy) {
         last_rb_copy_ns_ = now_ns;
     }

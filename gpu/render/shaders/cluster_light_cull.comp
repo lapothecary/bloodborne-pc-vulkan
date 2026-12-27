@@ -17,7 +17,8 @@ precision highp int;
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-const uint kMaxLocalLights = 64u;
+const uint kMaxLocalLights = 128u;
+const uint kMaxLocalPackedWords = kMaxLocalLights / 2u;
 const uint kLightTypeMask = 0xFu;
 const uint kLightTypeSpotPhysical = 2u;
 const uint kLightTypeSpotLegacy = 3u;
@@ -180,7 +181,9 @@ void main() {
     bool z_neg_fwd = (pc.flags & kCullFlagZNegForward) != 0u;
     bool skip_shadowed = (pc.flags & kCullFlagSkipShadowed) != 0u;
 
-    uint local_ids[kMaxLocalLights];
+    // Pack two 16-bit light indices per uint (max_lights <= 1024 << 65536) to support 128
+    // lights/cluster within the exact same 256 B per-thread register budget.
+    uint local_ids_packed[kMaxLocalPackedWords];
     uint local_cnt = 0u;
     uint local_overflow = 0u;
 
@@ -249,7 +252,11 @@ void main() {
                 }
 
                 if (local_cnt < cap) {
-                    local_ids[local_cnt] = batch + j;
+                    uint idx = batch + j;
+                    uint word_i = local_cnt >> 1u;
+                    local_ids_packed[word_i] = ((local_cnt & 1u) == 0u)
+                                                   ? idx
+                                                   : (local_ids_packed[word_i] | (idx << 16u));
                     local_cnt += 1u;
                 } else {
                     local_overflow += 1u;
@@ -305,7 +312,8 @@ void main() {
             write_cnt = min(local_cnt, pc.max_indices - base);
             drop_ovf += (local_cnt - write_cnt);
             for (uint k = 0u; k < write_cnt; ++k) {
-                indices_buf.cluster_light_indices[base + k] = local_ids[k];
+                indices_buf.cluster_light_indices[base + k] =
+                    (local_ids_packed[k >> 1u] >> ((k & 1u) * 16u)) & 0xFFFFu;
             }
             grid_buf.cluster_grid[cluster_idx] = uvec2(base, write_cnt);
         }

@@ -69,7 +69,9 @@ static_assert((kTotalClusters % 64u) == 0u);
 
 inline constexpr uint32_t kClusterCullWorkgroupSize = 64u;
 inline constexpr uint32_t kClusteredLightFramesInFlight = 4u;
-inline constexpr uint32_t kClusterMaxLightsPerCluster = 64u;
+/// Packed 2x u16 per uint in `cluster_light_cull.comp` (`uint local_ids_packed[64]`), doubling
+/// per-cluster capacity from 64 -> 128 lights at the exact same 256 B/thread VGPR budget and 0 B extra VRAM.
+inline constexpr uint32_t kClusterMaxLightsPerCluster = 128u;
 inline constexpr uint32_t kClusterMaxSpotLights = 128u;
 inline constexpr uint32_t kClusterNoSpotProj = 0xFFu;
 
