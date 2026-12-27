@@ -1182,11 +1182,11 @@ Rasterizer::MtResolvedSrv VkMtDirectRecorder::ResolveSceneSrv(
 
 vk::Sampler VkMtDirectRecorder::ResolveSampler(u32 worker_id, const Gcn::Sampler& raw_ssharp,
                                                bool is_depth, float lod_bias,
-                                               Gcn::BorderColorBuffer bc_base) {
+                                               Gcn::BorderColorBuffer bc_base, bool no_lod_bias) {
     WorkerSlot* w =
         (worker_id < kMaxWorkers) ? worker_ptrs[worker_id].load(std::memory_order_acquire) : nullptr;
     return rasterizer.ResolveSamplerMt(raw_ssharp, is_depth, lod_bias, bc_base,
-                                       w ? &w->local_stats.native_tex_hits : nullptr);
+                                       w ? &w->local_stats.native_tex_hits : nullptr, no_lod_bias);
 }
 
 void VkMtDirectRecorder::PushGraphicsResources(
@@ -4513,7 +4513,7 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                             const Gcn::Sampler ssharp = smp.GetSharpDirect(flat_ud);
                             const vk::Sampler vk_smp = ResolveSampler(
                                 worker_id, ssharp, smp.is_depth, cur_ts.sampler_lod_bias,
-                                rregs.ta_bc_base);
+                                rregs.ta_bc_base, smp.no_lod_bias);
                             if (!vk_smp) {
                                 return abort_pass(MtBailReason::Target);
                             }

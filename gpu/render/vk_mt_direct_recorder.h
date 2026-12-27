@@ -217,7 +217,8 @@ public:
         const Rasterizer::MtPassTargetSummary& pass_targets);
     [[nodiscard]] vk::Sampler ResolveSampler(u32 worker_id, const Gcn::Sampler& raw_ssharp,
                                              bool is_depth, float lod_bias,
-                                             Gcn::BorderColorBuffer bc_base);
+                                             Gcn::BorderColorBuffer bc_base,
+                                             bool no_lod_bias = false);
 
     /// Overload preserving Substep 4.1 signature (`worker_id = 0` when unspecified).
     [[nodiscard]] vk::ImageView ResolveSrv(const Gcn::Image& raw_sharp,
@@ -225,8 +226,9 @@ public:
         return ResolveSrv(0u, raw_sharp, res);
     }
     [[nodiscard]] vk::Sampler ResolveSampler(const Gcn::Sampler& raw_ssharp, bool is_depth,
-                                             float lod_bias, Gcn::BorderColorBuffer bc_base) {
-        return ResolveSampler(0u, raw_ssharp, is_depth, lod_bias, bc_base);
+                                             float lod_bias, Gcn::BorderColorBuffer bc_base,
+                                             bool no_lod_bias = false) {
+        return ResolveSampler(0u, raw_ssharp, is_depth, lod_bias, bc_base, no_lod_bias);
     }
 
     /// Emits single-pass delta `vkCmdPushConstants` + `vkCmdPushDescriptorSetKHR` directly into

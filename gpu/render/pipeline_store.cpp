@@ -662,7 +662,7 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
     Serialization::Reader reader{ar};
     u32 meta_version{}, binary_version{};
     reader.Read(meta_version);
-    if (meta_version != PipelineStore::ShaderMetaVersion) {
+    if (meta_version != PipelineStore::ShaderMetaDiskVersion) {
         return false;
     }
     reader.Read(binary_version);
@@ -790,7 +790,7 @@ void SaveShaderMeta(const Shader::Info& info, const Shader::StageSpecialization&
     }
     Serialization::Archive ar;
     Serialization::Writer writer{ar};
-    writer.Write(ShaderMetaVersion);
+    writer.Write(ShaderMetaDiskVersion);
     writer.Write(ShaderBinaryVersion);
     writer.Write(perm_hash);
     writer.Write(perm_idx);
@@ -1092,7 +1092,7 @@ std::string PipelineCache::DescribePrewarmStatus() const {
 namespace {
 /// The cache's header: a tag and the versions; the device profile follows.
 constexpr std::array<u32, 4> CacheVersions{0x42425043u, PipelineStore::ShaderBinaryVersion,
-                                           PipelineStore::ShaderMetaVersion,
+                                           PipelineStore::ShaderMetaDiskVersion,
                                            PipelineStore::PipelineKeyVersion};
 constexpr size_t HeaderSize = sizeof(CacheVersions);
 

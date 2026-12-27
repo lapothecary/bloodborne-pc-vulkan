@@ -215,7 +215,8 @@ bool Rasterizer::TryBindTexturesFastOnHelper(const Shader::Info& stage,
             const auto& sampler = stage.samplers[s];
             const Gcn::Sampler ssharp =
                 prepared ? prepared->sampler_sharps[s] : sampler.GetSharpDirect(stage_flat);
-            const u32 variant = sampler.is_depth ? 2u : (pipeline_is_compute ? 1u : 0u);
+            const u32 variant = SamplerLodBiasPolicy::SelectStageBVariant(
+                sampler.is_depth, pipeline_is_compute, sampler.no_lod_bias);
             const u32 dw3 = reinterpret_cast<const u32*>(&ssharp)[3];
             if (((dw3 >> 24) & 0x3Fu) != VideoCore::DirectTextures::kSamplerTagMagic) {
                 image_infos.resize(saved_img_sz);
@@ -230,7 +231,8 @@ bool Rasterizer::TryBindTexturesFastOnHelper(const Shader::Info& stage,
             if (!sc.handles[variant] || sc.tagged_sharp != ssharp ||
                 sc.touched_ticks[variant] != cur_evict_gen || sc.forced_aniso != forced_aniso ||
                 sc.forced_aniso_off != aniso_off ||
-                (variant != 2u && sc.bias_bits != color_bias_bits) ||
+                (SamplerLodBiasPolicy::StageBVariantUsesLodBias(variant) &&
+                 sc.bias_bits != color_bias_bits) ||
                 sc.bc_base.base_addr != bc_base.base_addr) {
                 image_infos.resize(saved_img_sz);
                 return false;
@@ -1260,7 +1262,11 @@ void Rasterizer::BindNativeSamplers(const Shader::Info& stage, std::span<const u
         const u32 packed = samplers[idx];
         const u16 uid = static_cast<u16>(packed & 0xFFFu);
         const auto& sampler = stage.samplers[idx];
-        const u32 variant = sampler.is_depth ? 2u : 0u;
+        const u32 variant = SamplerLodBiasPolicy::SelectStageBVariant(
+            sampler.is_depth, /*pipeline_is_compute=*/false, sampler.no_lod_bias);
+        const bool uses_bias = SamplerLodBiasPolicy::StageBVariantUsesLodBias(variant);
+        const float eff_lod_bias = SamplerLodBiasPolicy::EffectiveLodBias(
+            sampler_lod_bias, sampler.is_depth, sampler.no_lod_bias);
 
         if (uid != 0u && uid < VideoCore::DirectTextures::kMaxNativeSamplers &&
             native_sampler_cache) [[likely]] {
@@ -1268,7 +1274,7 @@ void Rasterizer::BindNativeSamplers(const Shader::Info& stage, std::span<const u
             if (allow_smp_fast && sc.handles[variant] &&
                 sc.touched_ticks[variant] == cur_evict_gen &&
                 sc.forced_aniso == forced_aniso && sc.forced_aniso_off == aniso_off &&
-                (variant == 2u || sc.bias_bits == color_bias_bits) &&
+                (!uses_bias || sc.bias_bits == color_bias_bits) &&
                 sc.bc_base.base_addr == bc_base.base_addr) [[likely]] {
                 ++out_smp_fast;
                 image_infos.push_back(sc.desc_infos[variant]);
@@ -1297,10 +1303,10 @@ void Rasterizer::BindNativeSamplers(const Shader::Info& stage, std::span<const u
                     sc.bc_base = bc_base;
                     sc.forced_aniso = forced_aniso;
                     sc.forced_aniso_off = aniso_off;
-                    sc.touched_ticks = {~0ULL, ~0ULL, ~0ULL};
+                    sc.touched_ticks = {~0ULL, ~0ULL, ~0ULL, ~0ULL};
                     sc.handles = {};
                     sc.desc_infos = {};
-                } else if (variant != 2u && sc.bias_bits != color_bias_bits) {
+                } else if (uses_bias && sc.bias_bits != color_bias_bits) {
                     sc.bias_bits = color_bias_bits;
                     sc.touched_ticks[0] = ~0ULL;
                     sc.touched_ticks[1] = ~0ULL;
@@ -1311,9 +1317,8 @@ void Rasterizer::BindNativeSamplers(const Shader::Info& stage, std::span<const u
                 }
                 auto eff_sharp = clean_ssharp;
                 ForceAnisotropy(eff_sharp, sampler.is_depth);
-                const vk::Sampler vk_sampler = texture_cache.GetSampler(
-                    eff_sharp, bc_base, sampler.is_depth,
-                    sampler.is_depth ? 0.0f : sampler_lod_bias);
+                const vk::Sampler vk_sampler =
+                    texture_cache.GetSampler(eff_sharp, bc_base, sampler.is_depth, eff_lod_bias);
                 sc.tagged_sharp = tagged_ssharp;
                 sc.handles[variant] = vk_sampler;
                 sc.desc_infos[variant] = vk::DescriptorImageInfo{
@@ -1331,8 +1336,8 @@ void Rasterizer::BindNativeSamplers(const Shader::Info& stage, std::span<const u
         }
         ++out_smp_slow;
         Gcn::Sampler fallback{};
-        const vk::Sampler vk_sampler = texture_cache.GetSampler(
-            fallback, bc_base, sampler.is_depth, sampler.is_depth ? 0.0f : sampler_lod_bias);
+        const vk::Sampler vk_sampler =
+            texture_cache.GetSampler(fallback, bc_base, sampler.is_depth, eff_lod_bias);
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         set_writes[write_index++] = vk::WriteDescriptorSet{
             .dstBinding = binding.unified++,
@@ -1949,7 +1954,11 @@ void Rasterizer::BindDirectTextures(
             } else {
                 ssharp = sampler.GetSharpDirect(stage_flat);
             }
-            const u32 variant = sampler.is_depth ? 2u : 0u;
+            const u32 variant = SamplerLodBiasPolicy::SelectStageBVariant(
+                sampler.is_depth, /*pipeline_is_compute=*/false, sampler.no_lod_bias);
+            const bool uses_bias = SamplerLodBiasPolicy::StageBVariantUsesLodBias(variant);
+            const float eff_lod_bias = SamplerLodBiasPolicy::EffectiveLodBias(
+                sampler_lod_bias, sampler.is_depth, sampler.no_lod_bias);
             const u32 dw3 = reinterpret_cast<const u32*>(&ssharp)[3];
             if (allow_smp_fast &&
                 ((dw3 >> 24) & 0x3Fu) == VideoCore::DirectTextures::kSamplerTagMagic &&
@@ -1961,7 +1970,7 @@ void Rasterizer::BindDirectTextures(
                     if (sc.handles[variant] && sc.tagged_sharp == ssharp &&
                         sc.touched_ticks[variant] == cur_evict_gen &&
                         sc.forced_aniso == forced_aniso && sc.forced_aniso_off == aniso_off &&
-                        (variant == 2u || sc.bias_bits == color_bias_bits) &&
+                        (!uses_bias || sc.bias_bits == color_bias_bits) &&
                         sc.bc_base.base_addr == bc_base.base_addr) [[likely]] {
                         ++out_smp_fast;
                         ++local_smp_hits;
@@ -1985,7 +1994,7 @@ void Rasterizer::BindDirectTextures(
             if (allow_smp_fast && rm.variant == static_cast<u8>(variant) &&
                 rm.evict_gen == cur_evict_gen && rm.raw_sharp == ssharp &&
                 rm.forced_aniso == forced_aniso && rm.forced_aniso_off == aniso_off &&
-                (variant == 2u || rm.bias_bits == color_bias_bits) &&
+                (!uses_bias || rm.bias_bits == color_bias_bits) &&
                 rm.bc_base_addr == bc_base.base_addr) [[likely]] {
                 ++out_smp_fast;
                 ++local_smp_hits;
@@ -2021,10 +2030,10 @@ void Rasterizer::BindDirectTextures(
                     sc.bc_base = bc_base;
                     sc.forced_aniso = forced_aniso;
                     sc.forced_aniso_off = aniso_off;
-                    sc.touched_ticks = {~0ULL, ~0ULL, ~0ULL};
+                    sc.touched_ticks = {~0ULL, ~0ULL, ~0ULL, ~0ULL};
                     sc.handles = {};
                     sc.desc_infos = {};
-                } else if (variant != 2u && sc.bias_bits != color_bias_bits) {
+                } else if (uses_bias && sc.bias_bits != color_bias_bits) {
                     sc.bias_bits = color_bias_bits;
                     sc.touched_ticks[0] = ~0ULL;
                     sc.touched_ticks[1] = ~0ULL;
@@ -2039,9 +2048,8 @@ void Rasterizer::BindDirectTextures(
                 } else {
                     auto eff_sharp = ssharp;
                     ForceAnisotropy(eff_sharp, sampler.is_depth);
-                    vk_sampler = texture_cache.GetSampler(
-                        eff_sharp, bc_base, sampler.is_depth,
-                        sampler.is_depth ? 0.0f : sampler_lod_bias);
+                    vk_sampler = texture_cache.GetSampler(eff_sharp, bc_base, sampler.is_depth,
+                                                          eff_lod_bias);
                     sc.tagged_sharp = tagged_ssharp;
                     sc.handles[variant] = vk_sampler;
                     sc.desc_infos[variant] = vk::DescriptorImageInfo{
@@ -2050,9 +2058,8 @@ void Rasterizer::BindDirectTextures(
                 }
             } else {
                 ForceAnisotropy(ssharp, sampler.is_depth);
-                vk_sampler = texture_cache.GetSampler(
-                    ssharp, bc_base, sampler.is_depth,
-                    sampler.is_depth ? 0.0f : sampler_lod_bias);
+                vk_sampler =
+                    texture_cache.GetSampler(ssharp, bc_base, sampler.is_depth, eff_lod_bias);
             }
             const vk::DescriptorImageInfo dinfo{vk_sampler, VK_NULL_HANDLE,
                                                 vk::ImageLayout::eGeneral};
@@ -2153,7 +2160,11 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
         const auto& sampler = stage.samplers[sampler_index];
         auto ssharp = prepared ? prepared->sampler_sharps[sampler_index]
                                : sampler.GetSharpDirect(stage_flat);
-        const u32 variant = sampler.is_depth ? 2u : (pipeline_is_compute ? 1u : 0u);
+        const u32 variant = SamplerLodBiasPolicy::SelectStageBVariant(
+            sampler.is_depth, pipeline_is_compute, sampler.no_lod_bias);
+        const bool uses_bias = SamplerLodBiasPolicy::StageBVariantUsesLodBias(variant);
+        const float eff_lod_bias = SamplerLodBiasPolicy::EffectiveLodBias(
+            sampler_lod_bias, sampler.is_depth, sampler.no_lod_bias);
         const u32 dw3 = reinterpret_cast<const u32*>(&ssharp)[3];
         if (((dw3 >> 24) & 0x3Fu) == VideoCore::DirectTextures::kSamplerTagMagic &&
             native_sampler_cache) [[likely]] {
@@ -2165,7 +2176,7 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
                     sc.touched_ticks[variant] == cur_evict_gen &&
                     sc.forced_aniso == forced_aniso &&
                     sc.forced_aniso_off == aniso_off &&
-                    (variant == 2u || sc.bias_bits == color_bias_bits) &&
+                    (!uses_bias || sc.bias_bits == color_bias_bits) &&
                     sc.bc_base.base_addr == bc_base.base_addr) [[likely]] {
                     ++local_native_hits;
                     image_infos.push_back(sc.desc_infos[variant]);
@@ -2202,10 +2213,10 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
                 sc.bc_base = bc_base;
                 sc.forced_aniso = forced_aniso;
                 sc.forced_aniso_off = aniso_off;
-                sc.touched_ticks = {~0ULL, ~0ULL, ~0ULL};
+                sc.touched_ticks = {~0ULL, ~0ULL, ~0ULL, ~0ULL};
                 sc.handles = {};
                 sc.desc_infos = {};
-            } else if (variant != 2u && sc.bias_bits != color_bias_bits) {
+            } else if (uses_bias && sc.bias_bits != color_bias_bits) {
                 sc.bias_bits = color_bias_bits;
                 sc.touched_ticks[0] = ~0ULL;
                 sc.touched_ticks[1] = ~0ULL;
@@ -2220,29 +2231,44 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
             } else {
                 auto eff_sharp = ssharp;
                 ForceAnisotropy(eff_sharp, sampler.is_depth);
-                vk_sampler = texture_cache.GetSampler(
-                    eff_sharp, bc_base, sampler.is_depth,
-                    sampler.is_depth ? 0.0f : sampler_lod_bias);
+                vk_sampler =
+                    texture_cache.GetSampler(eff_sharp, bc_base, sampler.is_depth, eff_lod_bias);
                 sc.tagged_sharp = tagged_ssharp;
                 sc.handles[variant] = vk_sampler;
                 sc.desc_infos[variant] = vk::DescriptorImageInfo{
                     vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral};
                 sc.touched_ticks[variant] = cur_evict_gen;
-                if (mt_sampler_publish && variant != 1u) {
+                if (mt_sampler_publish &&
+                    variant != SamplerLodBiasPolicy::kStageBVariantCsColor) {
                     auto& mp = mt_sampler_publish[smp_uid];
                     u32 exp = mp.seq.load(std::memory_order_relaxed) & ~1u;
                     if (mp.seq.compare_exchange_strong(exp, exp + 1u, std::memory_order_acquire,
                                                        std::memory_order_relaxed)) {
                         std::memcpy(mp.tagged_words.data(), &tagged_ssharp, sizeof(tagged_ssharp));
-                        mp.bias_bits = color_bias_bits;
+                        mp.bias_bits = sc.bias_bits;
                         mp.bc_base_addr = bc_base.base_addr;
-                        mp.evict_gen = cur_evict_gen;
+                        mp.evict_gen = static_cast<u32>(cur_evict_gen);
                         mp.forced_aniso = forced_aniso;
                         mp.forced_aniso_off = static_cast<u8>(aniso_off);
-                        mp.handles[0] = static_cast<VkSampler>(
-                            sc.touched_ticks[0] == cur_evict_gen ? sc.handles[0] : vk::Sampler{});
-                        mp.handles[1] = static_cast<VkSampler>(
-                            sc.touched_ticks[2] == cur_evict_gen ? sc.handles[2] : vk::Sampler{});
+                        mp.handles[SamplerLodBiasPolicy::kMtSlotGfxColor] =
+                            static_cast<VkSampler>(
+                                sc.touched_ticks[SamplerLodBiasPolicy::kStageBVariantGfxColor] ==
+                                        cur_evict_gen
+                                    ? sc.handles[SamplerLodBiasPolicy::kStageBVariantGfxColor]
+                                    : vk::Sampler{});
+                        mp.handles[SamplerLodBiasPolicy::kMtSlotDepth] = static_cast<VkSampler>(
+                            sc.touched_ticks[SamplerLodBiasPolicy::kStageBVariantDepth] ==
+                                    cur_evict_gen
+                                ? sc.handles[SamplerLodBiasPolicy::kStageBVariantDepth]
+                                : vk::Sampler{});
+                        mp.handles[SamplerLodBiasPolicy::kMtSlotGfxColorUnbiased] =
+                            static_cast<VkSampler>(
+                                sc.touched_ticks
+                                            [SamplerLodBiasPolicy::kStageBVariantGfxColorUnbiased] ==
+                                        cur_evict_gen
+                                    ? sc.handles
+                                          [SamplerLodBiasPolicy::kStageBVariantGfxColorUnbiased]
+                                    : vk::Sampler{});
                         std::atomic_thread_fence(std::memory_order_release);
                         mp.seq.store(exp + 2u, std::memory_order_release);
                     }
@@ -2251,8 +2277,8 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
         } else {
             ++local_native_misses;
             ForceAnisotropy(ssharp, sampler.is_depth);
-            vk_sampler = texture_cache.GetSampler(
-                ssharp, bc_base, sampler.is_depth, sampler.is_depth ? 0.0f : sampler_lod_bias);
+            vk_sampler =
+                texture_cache.GetSampler(ssharp, bc_base, sampler.is_depth, eff_lod_bias);
         }
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         set_writes[write_index++] = vk::WriteDescriptorSet{
@@ -2679,15 +2705,16 @@ Rasterizer::MtResolvedSrv Rasterizer::ResolveSceneSrvViewMt(
 
 vk::Sampler Rasterizer::ResolveSamplerMt(const Gcn::Sampler& raw_ssharp, bool is_depth,
                                          float lod_bias, Gcn::BorderColorBuffer bc_base,
-                                         u64* out_hits) {
+                                         u64* out_hits, bool no_lod_bias) {
     const u32 color_bias_bits = std::bit_cast<u32>(lod_bias);
     const bool aniso_off = BbToggle::Disabled(BbToggle::ForcedAniso);
     const u8 forced_aniso =
         aniso_off ? u8(0)
                   : u8(std::clamp(BbSettings::Get().anisotropic.load(std::memory_order_relaxed),
                                   0, 16));
-    const u64 cur_evict_gen = texture_cache.SamplerEvictGeneration();
-    const u32 slot_idx = is_depth ? 1u : 0u;
+    const u32 cur_evict_gen = static_cast<u32>(texture_cache.SamplerEvictGeneration());
+    const bool skip_bias = is_depth || no_lod_bias;
+    const u32 slot_idx = SamplerLodBiasPolicy::SelectMtSlot(is_depth, no_lod_bias);
 
     std::array<u32, 4> raw_words{};
     std::memcpy(raw_words.data(), &raw_ssharp, sizeof(raw_words));
@@ -2705,7 +2732,7 @@ vk::Sampler Rasterizer::ResolveSamplerMt(const Gcn::Sampler& raw_ssharp, bool is
                     const auto tw = mp.tagged_words;
                     const u32 bb = mp.bias_bits;
                     const u64 bca = mp.bc_base_addr;
-                    const u64 eg = mp.evict_gen;
+                    const u32 eg = mp.evict_gen;
                     const VkSampler h = mp.handles[slot_idx];
                     const u8 fa = mp.forced_aniso;
                     const u8 fa_off = mp.forced_aniso_off;
@@ -2713,7 +2740,7 @@ vk::Sampler Rasterizer::ResolveSamplerMt(const Gcn::Sampler& raw_ssharp, bool is
                     const u32 s2 = mp.seq.load(std::memory_order_relaxed);
                     if (s1 == s2 && h != VK_NULL_HANDLE && eg == cur_evict_gen &&
                         tw == raw_words && fa == forced_aniso && fa_off == u8(aniso_off) &&
-                        (is_depth || bb == color_bias_bits) && bca == bc_base.base_addr)
+                        (skip_bias || bb == color_bias_bits) && bca == bc_base.base_addr)
                         [[likely]] {
                         if (out_hits) {
                             ++(*out_hits);
@@ -2748,8 +2775,9 @@ vk::Sampler Rasterizer::ResolveSamplerMt(const Gcn::Sampler& raw_ssharp, bool is
         }
     }
 
-    const vk::Sampler resolved =
-        texture_cache.GetSamplerMt(clean_sharp, bc_base, is_depth, is_depth ? 0.0f : lod_bias);
+    const vk::Sampler resolved = texture_cache.GetSamplerMt(
+        clean_sharp, bc_base, is_depth,
+        SamplerLodBiasPolicy::EffectiveLodBias(lod_bias, is_depth, no_lod_bias));
     if (smp_uid != 0u && resolved) {
         if (out_hits) {
             ++(*out_hits);
@@ -2759,22 +2787,22 @@ vk::Sampler Rasterizer::ResolveSamplerMt(const Gcn::Sampler& raw_ssharp, bool is
             u32 exp = mp.seq.load(std::memory_order_relaxed) & ~1u;
             if (mp.seq.compare_exchange_strong(exp, exp + 1u, std::memory_order_acquire,
                                                std::memory_order_relaxed)) {
-                const bool same_cfg =
+                const bool same_base =
                     (exp != 0u && mp.tagged_words == raw_words && mp.evict_gen == cur_evict_gen &&
                      mp.forced_aniso == forced_aniso && mp.forced_aniso_off == u8(aniso_off) &&
-                     mp.bc_base_addr == bc_base.base_addr &&
-                     (is_depth || mp.bias_bits == color_bias_bits));
-                if (!same_cfg) {
-                    mp.handles = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-                }
-                mp.tagged_words = raw_words;
-                if (!is_depth || !same_cfg) {
+                     mp.bc_base_addr == bc_base.base_addr);
+                if (!same_base) {
+                    mp.handles = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+                    mp.tagged_words = raw_words;
                     mp.bias_bits = color_bias_bits;
+                    mp.bc_base_addr = bc_base.base_addr;
+                    mp.evict_gen = cur_evict_gen;
+                    mp.forced_aniso = forced_aniso;
+                    mp.forced_aniso_off = u8(aniso_off);
+                } else if (!skip_bias && mp.bias_bits != color_bias_bits) {
+                    mp.bias_bits = color_bias_bits;
+                    mp.handles[SamplerLodBiasPolicy::kMtSlotGfxColor] = VK_NULL_HANDLE;
                 }
-                mp.bc_base_addr = bc_base.base_addr;
-                mp.evict_gen = cur_evict_gen;
-                mp.forced_aniso = forced_aniso;
-                mp.forced_aniso_off = u8(aniso_off);
                 mp.handles[slot_idx] = static_cast<VkSampler>(resolved);
                 std::atomic_thread_fence(std::memory_order_release);
                 mp.seq.store(exp + 2u, std::memory_order_release);

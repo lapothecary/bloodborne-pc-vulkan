@@ -21,8 +21,13 @@ namespace Vulkan::PipelineStore {
 
 /// Increment the one whose layout changes.
 constexpr u32 ShaderBinaryVersion = 26u; // Subgroup GDS append/consume + EarlyFragmentTests + VS Invariant + RADV NMin legacy mul
-constexpr u32 ShaderMetaVersion = 7u;    // ImageResource::needs_native
-constexpr u32 PipelineKeyVersion = 5u;   // Info layout (ImageResource::needs_native)
+/// RecipeCatalog (`.bbrc`) only stores `StageSpecialization` (not `InfoPersistent`/`SamplerResource`),
+/// so `ShaderMetaVersion` remains 7u to keep all shipped `.bbrc` recipes valid while
+/// `ShaderMetaDiskVersion` bumps 7u -> 8u to rebuild cached `.meta` blobs with `SamplerResource::no_lod_bias`.
+constexpr u32 ShaderMetaVersion = 7u;     // ImageResource::needs_native (`.bbrc` compatibility)
+constexpr u32 ShaderMetaDiskVersion = 8u; // SamplerResource::no_lod_bias (disk `.meta` cache)
+static_assert(ShaderMetaDiskVersion > ShaderMetaVersion);
+constexpr u32 PipelineKeyVersion = 5u;    // Info layout (ImageResource::needs_native)
 
 void SaveCompute(const ComputePipelineKey& key, const ComputePipeline::SerializationSupport& sdata,
                  bool capture_recipe = true);

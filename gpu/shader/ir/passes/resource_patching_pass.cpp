@@ -137,11 +137,7 @@ public:
     }
 
     u32 Add(const SamplerResource& desc) {
-        return Find(samplers, desc, [&](const SamplerResource& other) {
-            return desc.sharp_fetch == other.sharp_fetch && desc.post_op == other.post_op &&
-                   desc.post_op_tsharp_dw3_off == other.post_op_tsharp_dw3_off &&
-                   desc.is_depth == other.is_depth;
-        });
+        return AddOrMergeSamplerResource(samplers, desc);
     }
 
     u32 Add(const FMaskResource& desc) {
@@ -333,6 +329,8 @@ void BindImage(const ResourceDiscovery& resource, const Info& info, Descriptors&
         .post_op_tsharp_dw3_off =
             lod_source.IsEmpty() ? UNKNOWN_LOCATION : LocationOf(lod_source.Inst()),
         .is_depth = bool(flags.is_depth), // the compare opcodes
+        .no_lod_bias = bool(flags.has_lod) || desc.is_array ||
+                       (tsharp.post_op == SharpFetchPostOp::ConvertCubeTo2DArray),
     });
     inst.SetArg(0, ir.Imm32(image_binding | sampler_binding << 16));
     if (inst.GetOpcode() == Opcode::ImageQueryLod) {

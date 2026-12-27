@@ -236,6 +236,9 @@ struct SamplerResource {
     SharpFetchPostOp post_op{};
     SharpLocation post_op_tsharp_dw3_off{}; ///< DisableAnisoIfSingleLod: the T#'s dword 3
     bool is_depth{};
+    /// Explicit-LOD (`textureLod`) or array/cubemap sampling: must not receive upscaler negative
+    /// `SceneMipBias` (Vulkan §16.8.7 adds `mipLodBias` even to `OpImageSampleExplicitLod`).
+    bool no_lod_bias{};
 
     constexpr ::Gcn::Sampler GetSharpDirect(const u32* flat) const noexcept {
         ::Gcn::Sampler sampler{};
@@ -273,6 +276,25 @@ struct SamplerResource {
     }
 };
 using SamplerResourceList = boost::container::static_vector<SamplerResource, NUM_SAMPLERS>;
+static_assert(sizeof(SamplerResource) == 36);
+
+/// Deduplicates `SamplerResource` entries WITHOUT comparing `no_lod_bias` (preserving descriptor
+/// binding indices across all native shaders and cached recipes) and merges `no_lod_bias` onto the
+/// existing binding via bitwise OR.
+[[nodiscard]] inline u32 AddOrMergeSamplerResource(SamplerResourceList& samplers,
+                                                   const SamplerResource& desc) {
+    for (u32 i = 0; i < static_cast<u32>(samplers.size()); ++i) {
+        const SamplerResource& other = samplers[i];
+        if (desc.sharp_fetch == other.sharp_fetch && desc.post_op == other.post_op &&
+            desc.post_op_tsharp_dw3_off == other.post_op_tsharp_dw3_off &&
+            desc.is_depth == other.is_depth) {
+            samplers[i].no_lod_bias |= desc.no_lod_bias;
+            return i;
+        }
+    }
+    samplers.push_back(desc);
+    return static_cast<u32>(samplers.size()) - 1u;
+}
 
 /// An FMask T# (its size specializes the shader; reads are answered with constants).
 struct FMaskResource {

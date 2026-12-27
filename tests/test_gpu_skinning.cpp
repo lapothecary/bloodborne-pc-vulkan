@@ -52,6 +52,7 @@
 #include "game_engine/game_engine_registry.h"
 #include "render/bb_draw_bisect.h"
 #include "render/gpu_skinning_types.h"
+#include "render/sampler_lod_bias_policy.h"
 #include "render/runtime.h"
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_native_ao.h"
@@ -59,6 +60,7 @@
 #include "render/vk_gpu_skinning.h"
 #include "render/vk_static_mesh_registry.h"
 #include "shader/backend/spirv/native_shaders.h"
+#include "shader/resource.h"
 #include "shim/bbport_settings.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
@@ -2271,6 +2273,145 @@ static void TestMultiPinBisectors() {
         "[test_gpu_skinning] 11. Multi-Pin Bisectors (GameEngine + NativeShaders + Draw/StaticMDI/SkinMDI) PASS\n");
 }
 
+static void TestSamplerLodBiasNoLeakPolicy() {
+    using namespace Vulkan::SamplerLodBiasPolicy;
+
+    // 1. SamplerResource layout preservation & no_lod_bias merging without shifting bindings.
+    static_assert(sizeof(Shader::SamplerResource) == 36);
+
+    Shader::SamplerResourceList samplers;
+    Shader::SharpFetch<Gcn::Sampler> fetch0{};
+    fetch0.offsets = {4u, 5u, 6u, 7u};
+    fetch0.load_mask = 0x0Fu;
+
+    Shader::SharpFetch<Gcn::Sampler> fetch1{};
+    fetch1.offsets = {8u, 9u, 10u, 11u};
+    fetch1.load_mask = 0x0Fu;
+
+    // Plain color sample first, then explicit-LOD / cubemap sample on the SAME S#:
+    // must reuse binding 0 (zero descriptor binding shift) and merge no_lod_bias = true.
+    const u32 b0 = Shader::AddOrMergeSamplerResource(
+        samplers, Shader::SamplerResource{.sharp_fetch = fetch0,
+                                          .post_op = Shader::SharpFetchPostOp::None,
+                                          .post_op_tsharp_dw3_off = Shader::UNKNOWN_LOCATION,
+                                          .is_depth = false,
+                                          .no_lod_bias = false});
+    assert(b0 == 0u && samplers.size() == 1u && !samplers[0].no_lod_bias);
+
+    const u32 b0_merged = Shader::AddOrMergeSamplerResource(
+        samplers, Shader::SamplerResource{.sharp_fetch = fetch0,
+                                          .post_op = Shader::SharpFetchPostOp::None,
+                                          .post_op_tsharp_dw3_off = Shader::UNKNOWN_LOCATION,
+                                          .is_depth = false,
+                                          .no_lod_bias = true});
+    assert(b0_merged == 0u && samplers.size() == 1u && samplers[0].no_lod_bias);
+
+    // Reverse order on S# 1: explicit-LOD first, then plain sample -> binding 1 stays no_lod_bias.
+    const u32 b1 = Shader::AddOrMergeSamplerResource(
+        samplers, Shader::SamplerResource{.sharp_fetch = fetch1,
+                                          .post_op = Shader::SharpFetchPostOp::None,
+                                          .post_op_tsharp_dw3_off = Shader::UNKNOWN_LOCATION,
+                                          .is_depth = false,
+                                          .no_lod_bias = true});
+    const u32 b1_plain = Shader::AddOrMergeSamplerResource(
+        samplers, Shader::SamplerResource{.sharp_fetch = fetch1,
+                                          .post_op = Shader::SharpFetchPostOp::None,
+                                          .post_op_tsharp_dw3_off = Shader::UNKNOWN_LOCATION,
+                                          .is_depth = false,
+                                          .no_lod_bias = false});
+    assert(b1 == 1u && b1_plain == 1u && samplers.size() == 2u && samplers[1].no_lod_bias);
+
+    // Depth compare sampler on fetch0 must still allocate a separate binding.
+    const u32 b2_depth = Shader::AddOrMergeSamplerResource(
+        samplers, Shader::SamplerResource{.sharp_fetch = fetch0,
+                                          .post_op = Shader::SharpFetchPostOp::None,
+                                          .post_op_tsharp_dw3_off = Shader::UNKNOWN_LOCATION,
+                                          .is_depth = true,
+                                          .no_lod_bias = false});
+    assert(b2_depth == 2u && samplers.size() == 3u && samplers[2].is_depth &&
+           !samplers[2].no_lod_bias);
+
+    // Distinct plain color sampler keeps no_lod_bias == false.
+    Shader::SharpFetch<Gcn::Sampler> fetch2{};
+    fetch2.offsets = {12u, 13u, 14u, 15u};
+    fetch2.load_mask = 0x0Fu;
+    const u32 b3_color = Shader::AddOrMergeSamplerResource(
+        samplers, Shader::SamplerResource{.sharp_fetch = fetch2,
+                                          .post_op = Shader::SharpFetchPostOp::None,
+                                          .post_op_tsharp_dw3_off = Shader::UNKNOWN_LOCATION,
+                                          .is_depth = false,
+                                          .no_lod_bias = false});
+    assert(b3_color == 3u && samplers.size() == 4u && !samplers[3].no_lod_bias);
+
+    // 2. Stage-B & MT variant selection + EffectiveLodBias invariants.
+    static_assert(SelectStageBVariant(false, false, false) == kStageBVariantGfxColor);
+    static_assert(SelectStageBVariant(false, true, false) == kStageBVariantCsColor);
+    static_assert(SelectStageBVariant(false, true, true) == kStageBVariantCsColor);
+    static_assert(SelectStageBVariant(true, false, false) == kStageBVariantDepth);
+    static_assert(SelectStageBVariant(true, false, true) == kStageBVariantDepth);
+    static_assert(SelectStageBVariant(true, true, true) == kStageBVariantDepth);
+    static_assert(SelectStageBVariant(false, false, true) == kStageBVariantGfxColorUnbiased);
+
+    static_assert(StageBVariantUsesLodBias(kStageBVariantGfxColor));
+    static_assert(StageBVariantUsesLodBias(kStageBVariantCsColor));
+    static_assert(!StageBVariantUsesLodBias(kStageBVariantDepth));
+    static_assert(!StageBVariantUsesLodBias(kStageBVariantGfxColorUnbiased));
+
+    static_assert(SelectMtSlot(false, false) == kMtSlotGfxColor);
+    static_assert(SelectMtSlot(true, false) == kMtSlotDepth);
+    static_assert(SelectMtSlot(true, true) == kMtSlotDepth);
+    static_assert(SelectMtSlot(false, true) == kMtSlotGfxColorUnbiased);
+
+    assert(EffectiveLodBias(-1.58f, false, false) == -1.58f);
+    assert(EffectiveLodBias(-1.58f, true, false) == 0.0f);
+    assert(EffectiveLodBias(-1.58f, false, true) == 0.0f);
+    assert(EffectiveLodBias(-2.58f, false, true) == 0.0f);
+
+    // 3. Stage-B 4-variant cache isolation for same S# uid across bias changes (zero thrashing).
+    struct SimStageBSlot {
+        u32 bias_bits = 0u;
+        std::array<u64, kStageBVariantCount> ticks{~0ULL, ~0ULL, ~0ULL, ~0ULL};
+        std::array<u64, kStageBVariantCount> handles{};
+    } slot;
+    constexpr u64 kGen = 1u;
+    const u32 bias_perf = std::bit_cast<u32>(-1.58f);
+    const u32 bias_zero = std::bit_cast<u32>(0.0f);
+
+    // Populate biased color [0], depth [2], and unbiased IBL [3] on the same S# uid.
+    slot.bias_bits = bias_perf;
+    slot.handles[kStageBVariantGfxColor] = 0x1001u;
+    slot.ticks[kStageBVariantGfxColor] = kGen;
+    slot.handles[kStageBVariantDepth] = 0x1002u;
+    slot.ticks[kStageBVariantDepth] = kGen;
+    slot.handles[kStageBVariantGfxColorUnbiased] = 0x1003u;
+    slot.ticks[kStageBVariantGfxColorUnbiased] = kGen;
+
+    auto is_hit = [&](u32 variant, u32 cur_bias_bits) -> bool {
+        return slot.handles[variant] != 0u && slot.ticks[variant] == kGen &&
+               (!StageBVariantUsesLodBias(variant) || slot.bias_bits == cur_bias_bits);
+    };
+
+    // Unbiased [3] and depth [2] hit under ANY draw bias without invalidating [0].
+    assert(is_hit(kStageBVariantGfxColor, bias_perf));
+    assert(is_hit(kStageBVariantGfxColorUnbiased, bias_perf));
+    assert(is_hit(kStageBVariantGfxColorUnbiased, bias_zero));
+    assert(is_hit(kStageBVariantDepth, bias_zero));
+
+    // When a biased draw switches bias (-1.58f -> 0.0f), only [0]/[1] invalidate; [2]/[3] survive.
+    assert(!is_hit(kStageBVariantGfxColor, bias_zero));
+    slot.bias_bits = bias_zero;
+    slot.handles[kStageBVariantGfxColor] = 0u;
+    slot.handles[kStageBVariantCsColor] = 0u;
+    slot.ticks[kStageBVariantGfxColor] = ~0ULL;
+    slot.ticks[kStageBVariantCsColor] = ~0ULL;
+    assert(is_hit(kStageBVariantDepth, bias_perf));
+    assert(is_hit(kStageBVariantGfxColorUnbiased, bias_perf));
+    assert(slot.handles[kStageBVariantGfxColorUnbiased] == 0x1003u);
+
+    std::printf(
+        "[test_gpu_skinning] 12. SamplerResource no_lod_bias & Unbiased Stage-B/MT Cache Isolation PASS\n");
+}
+
 int main() {
     TestEnvVramAndAbi();
     TestSlotAllocatorAndSeqRing();
@@ -2284,6 +2425,7 @@ int main() {
     TestUnifiedDrawAndSkinGbufBisector();
     TestForceLegacyComputeSkipAndNativeAoProxyPolicy();
     TestMultiPinBisectors();
+    TestSamplerLodBiasNoLeakPolicy();
     std::printf("[test_gpu_skinning] ALL TESTS PASSED!\n");
     return 0;
 }

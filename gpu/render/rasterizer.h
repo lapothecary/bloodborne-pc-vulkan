@@ -58,6 +58,7 @@ struct SkinVelMdiDrawArgs;
 }
 
 #include "render/bb_draw_bisect.h"
+#include "render/sampler_lod_bias_policy.h"
 
 namespace Vulkan {
 
@@ -133,7 +134,8 @@ public:
                                                  u64* out_misses = nullptr);
     [[nodiscard]] vk::Sampler ResolveSamplerMt(const Gcn::Sampler& raw_ssharp, bool is_depth,
                                                float lod_bias, Gcn::BorderColorBuffer bc_base,
-                                               u64* out_hits = nullptr);
+                                               u64* out_hits = nullptr,
+                                               bool no_lod_bias = false);
 
     struct MtShadowCullState {
         VAddr cb_addr{0};
@@ -1257,9 +1259,11 @@ private:
         Gcn::BorderColorBuffer bc_base{};
         u8 forced_aniso = 16;
         bool forced_aniso_off = false;
-        std::array<u64, 3> touched_ticks{~0ULL, ~0ULL, ~0ULL}; // [0]=gfx_color, [1]=cs_color, [2]=depth
-        std::array<vk::Sampler, 3> handles{};
-        std::array<vk::DescriptorImageInfo, 3> desc_infos{};
+        // [0]=gfx_color, [1]=cs_color, [2]=depth, [3]=gfx_color_unbiased (bias=0, ignores bias_bits)
+        std::array<u64, SamplerLodBiasPolicy::kStageBVariantCount> touched_ticks{
+            ~0ULL, ~0ULL, ~0ULL, ~0ULL};
+        std::array<vk::Sampler, SamplerLodBiasPolicy::kStageBVariantCount> handles{};
+        std::array<vk::DescriptorImageInfo, SamplerLodBiasPolicy::kStageBVariantCount> desc_infos{};
     };
     std::unique_ptr<NativeSamplerStageBEntry[]> native_sampler_cache;
     /// Point 9 (P9.4): Lock-free 32-entry MRU for untagged & `post_op` (`DisableAniso`) samplers
@@ -1295,11 +1299,13 @@ private:
         u32 bias_bits{0};
         std::array<u32, 4> tagged_words{};
         u64 bc_base_addr{0};
-        u64 evict_gen{~0ULL};
-        std::array<VkSampler, 2> handles{VK_NULL_HANDLE, VK_NULL_HANDLE}; // [0]=gfx_color, [1]=depth
+        // [0]=gfx_color, [1]=depth, [2]=gfx_color_unbiased (bias=0, ignores bias_bits)
+        std::array<VkSampler, SamplerLodBiasPolicy::kMtSlotCount> handles{
+            VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        u32 evict_gen{~0u};
         u8 forced_aniso{16};
         u8 forced_aniso_off{0};
-        std::array<u8, 6> pad{};
+        std::array<u8, 2> pad{};
     };
     static_assert(sizeof(MtSamplerPublishEntry) == 64);
     std::unique_ptr<MtSamplerPublishEntry[]> mt_sampler_publish;
