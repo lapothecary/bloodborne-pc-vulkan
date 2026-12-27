@@ -450,6 +450,18 @@ std::uint32_t GX_SYSV_ABI bb_direct_vk_local_shadow_static_epoch() noexcept {
     return Vulkan::Runtime::LocalShadowStaticEpoch();
 }
 
+static_assert(gx_direct_vk::kMaxNpcLanternCarriers == BbGuestHooks::kMaxNpcLanternCarriers &&
+                  gx_direct_vk::kMaxNpcLanternCarriers == gx_csm::kMaxNpcLanternCarriers,
+              "kMaxNpcLanternCarriers ABI mismatch");
+static_assert(sizeof(gx_direct_vk::NpcLanternCarrier) ==
+                  sizeof(BbGuestHooks::NpcLanternCarrier),
+              "NpcLanternCarrier ABI size mismatch");
+static_assert(offsetof(gx_direct_vk::NpcLanternCarrier, chr_pos) ==
+                  offsetof(BbGuestHooks::NpcLanternCarrier, chr_pos),
+              "NpcLanternCarrier chr_pos offset mismatch");
+static_assert(offsetof(gx_direct_vk::NpcLanternCarrier, disp_entity) ==
+                  offsetof(BbGuestHooks::NpcLanternCarrier, disp_entity),
+              "NpcLanternCarrier disp_entity offset mismatch");
 static_assert(sizeof(gx_direct_vk::LocalShadowTimeSliceInfo) ==
                   sizeof(BbGuestHooks::LocalShadowTimeSliceInfo),
               "LocalShadowTimeSliceInfo ABI size mismatch");
@@ -465,9 +477,15 @@ static_assert(offsetof(gx_direct_vk::LocalShadowTimeSliceInfo, flags) ==
 static_assert(offsetof(gx_direct_vk::LocalShadowTimeSliceInfo, player_lantern_pos) ==
                   offsetof(BbGuestHooks::LocalShadowTimeSliceInfo, player_lantern_pos),
               "LocalShadowTimeSliceInfo player_lantern_pos offset mismatch");
+static_assert(offsetof(gx_direct_vk::LocalShadowTimeSliceInfo, npc_lantern_count) ==
+                  offsetof(BbGuestHooks::LocalShadowTimeSliceInfo, npc_lantern_count),
+              "LocalShadowTimeSliceInfo npc_lantern_count offset mismatch");
 static_assert(offsetof(gx_direct_vk::LocalShadowTimeSliceInfo, player_disp_entity) ==
                   offsetof(BbGuestHooks::LocalShadowTimeSliceInfo, player_disp_entity),
               "LocalShadowTimeSliceInfo player_disp_entity offset mismatch");
+static_assert(offsetof(gx_direct_vk::LocalShadowTimeSliceInfo, npc_lanterns) ==
+                  offsetof(BbGuestHooks::LocalShadowTimeSliceInfo, npc_lanterns),
+              "LocalShadowTimeSliceInfo npc_lanterns offset mismatch");
 
 void GX_SYSV_ABI bb_direct_vk_local_shadow_timeslice_info(void* out_pod) noexcept {
     if (!out_pod) {

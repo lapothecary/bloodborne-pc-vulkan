@@ -819,16 +819,29 @@ inline uint32_t LocalShadowStaticEpoch() noexcept {
     return bb_direct_vk_local_shadow_static_epoch ? bb_direct_vk_local_shadow_static_epoch() : 0u;
 }
 
+inline constexpr uint32_t kMaxNpcLanternCarriers = 4u;
+
+struct NpcLanternCarrier {
+    float lantern_pos[3];
+    float chr_pos[3];
+    uint64_t disp_entity; // SprjFD4ModelDispEntity* of NPC carrier (0 if unavailable)
+};
+static_assert(sizeof(NpcLanternCarrier) == 32, "NpcLanternCarrier is 32 B");
+static_assert(offsetof(NpcLanternCarrier, chr_pos) == 12, "NpcLanternCarrier chr_pos offset");
+static_assert(offsetof(NpcLanternCarrier, disp_entity) == 24,
+              "NpcLanternCarrier disp_entity offset");
+
 struct LocalShadowTimeSliceInfo {
     float player_pos[3];
     float player_torch_pos[3];
     uint32_t stride; // 1 = off / <87 FPS, 2 = 87..145 FPS, 3 = >145 FPS
     uint32_t flags;  // bit 0 = has_player_pos, bit 1 = has_player_torch, bit 2 = shadow_bisect_bypass, bit 3 = force_legacy_mdi, bit 4 = has_player_lantern
     float player_lantern_pos[3];
-    uint32_t reserved;
+    uint32_t npc_lantern_count; // 0..kMaxNpcLanternCarriers active waist-lantern NPCs
     uint64_t player_disp_entity; // SprjFD4ModelDispEntity* of local PlayerIns (0 if unavailable)
+    NpcLanternCarrier npc_lanterns[kMaxNpcLanternCarriers];
 };
-static_assert(sizeof(LocalShadowTimeSliceInfo) == 56, "LocalShadowTimeSliceInfo is 56 B");
+static_assert(sizeof(LocalShadowTimeSliceInfo) == 184, "LocalShadowTimeSliceInfo is 184 B");
 static_assert(offsetof(LocalShadowTimeSliceInfo, player_torch_pos) == 12,
               "LocalShadowTimeSliceInfo player_torch_pos offset");
 static_assert(offsetof(LocalShadowTimeSliceInfo, stride) == 24,
@@ -837,8 +850,12 @@ static_assert(offsetof(LocalShadowTimeSliceInfo, flags) == 28,
               "LocalShadowTimeSliceInfo flags offset");
 static_assert(offsetof(LocalShadowTimeSliceInfo, player_lantern_pos) == 32,
               "LocalShadowTimeSliceInfo player_lantern_pos offset");
+static_assert(offsetof(LocalShadowTimeSliceInfo, npc_lantern_count) == 44,
+              "LocalShadowTimeSliceInfo npc_lantern_count offset");
 static_assert(offsetof(LocalShadowTimeSliceInfo, player_disp_entity) == 48,
               "LocalShadowTimeSliceInfo player_disp_entity offset");
+static_assert(offsetof(LocalShadowTimeSliceInfo, npc_lanterns) == 56,
+              "LocalShadowTimeSliceInfo npc_lanterns offset");
 
 inline void GetLocalShadowTimeSliceInfo(LocalShadowTimeSliceInfo& out) noexcept {
     if (bb_direct_vk_local_shadow_timeslice_info) {

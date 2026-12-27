@@ -2002,6 +2002,137 @@ u64 ReadLocalPlayerDispEntityForHooks() noexcept {
     return disp_ent;
 }
 
+struct NearbyNpcLanternCandidate {
+    float chr_pos[3]{0.0f, 0.0f, 0.0f};
+    u64 disp_entity = 0ull;
+};
+
+/// Collects nearby live, enabled, non-boss humanoid ChrIns instances from WorldChrMan (0x0553E878)
+/// within `kNpcLanternMaxPlayerDistM` (~30 m) of `ref_pos` so waist-mounted NPC Hand Lanterns
+/// (e.g. Simon the Harrowed) can exclude self-shadowing from their own lantern cubemap.
+size_t CollectNearbyHumanoidNpcsForHooks(const float ref_pos[3],
+                                         NearbyNpcLanternCandidate* out,
+                                         size_t cap) noexcept {
+    if (!ref_pos || !out || cap == 0u) {
+        return 0u;
+    }
+    constexpr u64 kWorldChrManPtr = 0x0553E878ull;
+    constexpr u64 kEnemyInsVtable = 0x0538EBC0ull;
+    constexpr u64 kVtblSprjModelDispEntity = 0x053a0820ull;
+    constexpr float kMaxDistSq =
+        BbDynShadow::kNpcLanternMaxPlayerDistM * BbDynShadow::kNpcLanternMaxPlayerDistM;
+
+    const u64 chr_man = *reinterpret_cast<const volatile u64*>(ImageBase + kWorldChrManPtr);
+    if (!IsReadableGuestRange(chr_man, 0x68u)) {
+        return 0u;
+    }
+    const u64 local_player = *reinterpret_cast<const volatile u64*>(chr_man + 0x60u);
+    const std::int32_t block_count =
+        *reinterpret_cast<const volatile std::int32_t*>(chr_man + 0x20u);
+    const u64 blocks = *reinterpret_cast<const volatile u64*>(chr_man + 0x28u);
+    if (block_count <= 0 || block_count > 256 || !IsReadableGuestRange(blocks, 0x160u)) {
+        return 0u;
+    }
+
+    const u64 enemy_vtbl = ImageBase + kEnemyInsVtable;
+    const u64 disp_vtbl = ImageBase + kVtblSprjModelDispEntity;
+    size_t count = 0u;
+
+    for (std::int32_t b = 0; b < block_count && count < cap; ++b) {
+        const u64 block = blocks + static_cast<u64>(b) * 0x160u;
+        if (!IsReadableGuestRange(block, 0xC8u)) {
+            continue;
+        }
+        const std::int32_t chr_count =
+            *reinterpret_cast<const volatile std::int32_t*>(block + 0xB8u);
+        const u64 entries = *reinterpret_cast<const volatile u64*>(block + 0xC0u);
+        if (chr_count <= 0 || chr_count > 16384 || !IsReadableGuestRange(entries, 0x38u)) {
+            continue;
+        }
+        for (std::int32_t i = 0; i < chr_count && count < cap; ++i) {
+            const u64 slot_addr = entries + static_cast<u64>(i) * 0x38u;
+            if (!IsReadableGuestRange(slot_addr, 8u)) {
+                break;
+            }
+            const u64 chr = *reinterpret_cast<const volatile u64*>(slot_addr);
+            if (chr == 0ull || chr == local_player || !IsReadableGuestRange(chr, 0x3D0u)) {
+                continue;
+            }
+            // Skip EMEVD-disabled characters.
+            const u64 entry_ptr = *reinterpret_cast<const volatile u64*>(chr + 0x18u);
+            if (!IsReadableGuestRange(entry_ptr, 0x24u)) {
+                continue;
+            }
+            const u8 entry_flags = *reinterpret_cast<const volatile u8*>(entry_ptr + 0x20u);
+            if ((entry_flags & 0x01u) != 0u) {
+                continue;
+            }
+            // Skip bosses (EnemyIns npc_type == 1).
+            const u64 chr_vtbl = *reinterpret_cast<const volatile u64*>(chr);
+            if (chr_vtbl == enemy_vtbl) {
+                const u64 npc_holder = *reinterpret_cast<const volatile u64*>(chr + 0x3C8u);
+                if (IsReadableGuestRange(npc_holder, 0x10u)) {
+                    const u64 npc_param =
+                        *reinterpret_cast<const volatile u64*>(npc_holder + 0x08u);
+                    if (IsReadableGuestRange(npc_param, 0x130u)) {
+                        const u8 npc_type =
+                            *reinterpret_cast<const volatile u8*>(npc_param + 0x12Eu);
+                        if (npc_type == 1u) {
+                            continue;
+                        }
+                    }
+                }
+            }
+            // Verify alive (hp > 0) and read world position from physics module.
+            const u64 modules = *reinterpret_cast<const volatile u64*>(chr + 0x3B0u);
+            if (!IsReadableGuestRange(modules, 0x70u)) {
+                continue;
+            }
+            const u64 chr_data = *reinterpret_cast<const volatile u64*>(modules + 0x20u);
+            if (!IsReadableGuestRange(chr_data, 0x100u)) {
+                continue;
+            }
+            const std::int32_t hp =
+                *reinterpret_cast<const volatile std::int32_t*>(chr_data + 0xF8u);
+            if (hp <= 0) {
+                continue;
+            }
+            const u64 physics = *reinterpret_cast<const volatile u64*>(modules + 0x68u);
+            if (!IsReadableGuestRange(physics, 0x1ECu)) {
+                continue;
+            }
+            const float x = *reinterpret_cast<const volatile float*>(physics + 0x1E0u);
+            const float y = *reinterpret_cast<const volatile float*>(physics + 0x1E4u);
+            const float z = *reinterpret_cast<const volatile float*>(physics + 0x1E8u);
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+                continue;
+            }
+            const float dx = x - ref_pos[0];
+            const float dy = y - ref_pos[1];
+            const float dz = z - ref_pos[2];
+            if ((dx * dx + dy * dy + dz * dz) > kMaxDistSq) {
+                continue;
+            }
+            // Resolve SprjFD4ModelDispEntity* (+0x48 -> +0x18, vtable 0x053a0820).
+            u64 disp_ent = 0ull;
+            const u64 model_holder = *reinterpret_cast<const volatile u64*>(chr + 0x48u);
+            if (IsReadableGuestRange(model_holder, 0x20u)) {
+                const u64 cand_disp = *reinterpret_cast<const volatile u64*>(model_holder + 0x18u);
+                if (IsReadableGuestRange(cand_disp, 0x220u) &&
+                    *reinterpret_cast<const volatile u64*>(cand_disp) == disp_vtbl) {
+                    disp_ent = cand_disp;
+                }
+            }
+            NearbyNpcLanternCandidate& dst = out[count++];
+            dst.chr_pos[0] = x;
+            dst.chr_pos[1] = y;
+            dst.chr_pos[2] = z;
+            dst.disp_entity = disp_ent;
+        }
+    }
+    return count;
+}
+
 // Exact camera angle snap armed by offline Coordinate Teleport (`Insert -> Travel`).
 // Consumed inside `ChrExFollowCam::Update` at 0x143ce67 (zero overhead when `g_cam_snap_frames == 0`).
 std::atomic<int> g_cam_snap_frames{0};
@@ -4215,6 +4346,10 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     int fadeout_this_frame = 0;
     u64 local_player_disp_ent = 0ull;
     bool queried_player_disp_ent = false;
+    std::array<NearbyNpcLanternCandidate, 64> nearby_npcs{};
+    size_t nearby_npc_count = 0u;
+    bool queried_nearby_npcs = false;
+    const bool lantern_skip_enabled = DynShadowLanternSkipPlayerEnabled();
     for (size_t ci = 0; ci < num_candidates; ++ci) {
         const auto& c = candidates[ci];
         auto& s = g_dyn_shadow_tracks[size_t(c.slot_idx)];
@@ -4325,8 +4460,9 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                 UpdateRadiusStabilizer(s, c.radius);
             }
         }
+        bool is_npc_hand_lantern = false;
         if (c.is_hand_lantern) {
-            if (DynShadowLanternSkipPlayerEnabled()) {
+            if (lantern_skip_enabled) {
                 if (!queried_player_disp_ent) {
                     local_player_disp_ent = ReadLocalPlayerDispEntityForHooks();
                     queried_player_disp_ent = true;
@@ -4342,6 +4478,46 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             ts_pub.player_torch_pos[1] = s.smooth_pos[1];
             ts_pub.player_torch_pos[2] = s.smooth_pos[2];
             ts_pub.flags |= BbDynShadow::kLocalShadowFlagHasPlayerTorch;
+        } else if (lantern_skip_enabled && c.is_warm && have_player_pos &&
+                   c.d_player <= BbDynShadow::kNpcLanternMaxPlayerDistM + 2.0f) {
+            if (!queried_nearby_npcs) {
+                nearby_npc_count = CollectNearbyHumanoidNpcsForHooks(
+                    ref_pos, nearby_npcs.data(), nearby_npcs.size());
+                queried_nearby_npcs = true;
+            }
+            size_t best_ni = nearby_npc_count;
+            float best_d2 = 1e30f;
+            for (size_t ni = 0u; ni < nearby_npc_count; ++ni) {
+                float d2 = 0.0f;
+                if (BbDynShadow::ClassifyNpcHandLantern(s.smooth_pos, nearby_npcs[ni].chr_pos, d2) &&
+                    d2 < best_d2) {
+                    best_d2 = d2;
+                    best_ni = ni;
+                }
+            }
+            if (best_ni < nearby_npc_count) {
+                is_npc_hand_lantern = true;
+                const auto& npc = nearby_npcs[best_ni];
+                bool already_recorded = false;
+                for (u32 k = 0u; k < ts_pub.npc_lantern_count; ++k) {
+                    if (npc.disp_entity != 0ull &&
+                        ts_pub.npc_lanterns[k].disp_entity == npc.disp_entity) {
+                        already_recorded = true;
+                        break;
+                    }
+                }
+                if (!already_recorded &&
+                    ts_pub.npc_lantern_count < BbGuestHooks::kMaxNpcLanternCarriers) {
+                    auto& dst = ts_pub.npc_lanterns[ts_pub.npc_lantern_count++];
+                    dst.lantern_pos[0] = s.smooth_pos[0];
+                    dst.lantern_pos[1] = s.smooth_pos[1];
+                    dst.lantern_pos[2] = s.smooth_pos[2];
+                    dst.chr_pos[0] = npc.chr_pos[0];
+                    dst.chr_pos[1] = npc.chr_pos[1];
+                    dst.chr_pos[2] = npc.chr_pos[2];
+                    dst.disp_entity = npc.disp_entity;
+                }
+            }
         }
 
         int tier = in_active ? s.tier : std::max(s.tier, 1);
@@ -4372,7 +4548,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         }
         if (g_dyn_shadow_near_count < kDynShadowNearCap) {
             const float near_m =
-                c.is_hand_lantern
+                (c.is_hand_lantern || is_npc_hand_lantern)
                     ? DynShadowLanternNearM()
                     : (c.is_player_held
                            ? DynShadowTorchNearM()
@@ -4394,7 +4570,10 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             std::printf("  [%s:%s] r=%.2f d=%.2f hd=%.2f dy=%.2f luma=%.2f sl=%.2f "
                         "tier=%d str=%.2f fade=%.2f stat=%d vf=%d\n",
                         in_active ? "PROMO" : "FADEOUT",
-                        c.is_hand_lantern ? "LANTERN" : (c.is_player_held ? "TORCH" : "WORLD"),
+                        c.is_hand_lantern
+                            ? "LANTERN"
+                            : (is_npc_hand_lantern ? "NPC_LANTERN"
+                                                   : (c.is_player_held ? "TORCH" : "WORLD")),
                         c.radius, c.d_player, c.horiz_d, c.dy, c.diff_luma, c.spec_luma, tier,
                         final_strength, s.promo_fade, int(s.is_stationary_world), c.vis_faces);
         }
@@ -4413,7 +4592,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     }
 
     if ((ts_pub.flags & (BbDynShadow::kLocalShadowFlagHasPlayerTorch |
-                         BbDynShadow::kLocalShadowFlagHasPlayerLantern)) != 0u) {
+                         BbDynShadow::kLocalShadowFlagHasPlayerLantern)) != 0u ||
+        ts_pub.npc_lantern_count > 0u) {
         PublishLocalShadowTimeSliceInfo(ts_pub);
     }
 

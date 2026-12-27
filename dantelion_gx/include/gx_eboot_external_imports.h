@@ -24002,7 +24002,7 @@ __attribute__((weak, visibility("hidden"))) void bb_direct_vk_log_csm_static_sta
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_note_csm_frame(uint32_t, uint32_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_local_shadow_static_cache_allowed() noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) uint32_t bb_direct_vk_local_shadow_static_epoch() noexcept { return 0u; }
-__attribute__((weak, visibility("hidden"))) void bb_direct_vk_local_shadow_timeslice_info(void* out_pod) noexcept { if (out_pod) { __builtin_memset(out_pod, 0, 56u); static_cast<uint32_t*>(out_pod)[6] = 1u; } }
+__attribute__((weak, visibility("hidden"))) void bb_direct_vk_local_shadow_timeslice_info(void* out_pod) noexcept { if (out_pod) { __builtin_memset(out_pod, 0, 184u); static_cast<uint32_t*>(out_pod)[6] = 1u; } }
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_log_local_shadow_static_stats(const uint64_t*) noexcept {}
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_note_ext_shadow_rotate(uint32_t, uint64_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) uint32_t bb_direct_vk_motion_blur_scales(float* a, float* b, float* c, float* d) noexcept { if (a) *a = 1.0f; if (b) *b = 1.0f; if (c) *c = 1.0f; if (d) *d = 1.0f; return 3u; }

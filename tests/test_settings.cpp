@@ -1676,6 +1676,79 @@ int main() {
             assert(ClassifyPlayerHandLantern(true, true, 0.50f, 0.30f));   // dodge roll with sticky latch -> true!
             assert(!ClassifyPlayerHandLantern(true, true, 0.87f, 0.92f));  // Torch still false even if sticky
             assert(!ClassifyPlayerHandLantern(false, true, 0.20f, 0.98f)); // non-player-held always false
+
+            // 7. Generalized NPC Hand Lantern carrier exclusion (e.g. Simon the Harrowed):
+            struct TestNpcCarrier {
+                float lantern_pos[3];
+                float chr_pos[3];
+                std::uint64_t disp_entity;
+            };
+            constexpr std::uint64_t kSimonDispEnt = 0x00000010B0004400ull;
+            const float simon_pos[3] = {15.0f, 2.0f, -5.0f};
+            const float simon_lantern_pos[3] = {14.82f, 2.95f, -5.10f}; // hd=0.206m, dy=0.95m
+            const float world_lamp_pos[3] = {15.0f, 4.10f, -5.0f};      // overhead lamp (dy=2.10m)
+            const float npc_torch_pos[3] = {15.85f, 2.95f, -5.0f};      // extended torch (hd=0.85m)
+            float npc_d2 = 0.0f;
+            assert(ClassifyNpcHandLantern(simon_lantern_pos, simon_pos, npc_d2));
+            assert(!ClassifyNpcHandLantern(world_lamp_pos, simon_pos, npc_d2));
+            assert(!ClassifyNpcHandLantern(npc_torch_pos, simon_pos, npc_d2));
+
+            const TestNpcCarrier simon_arr[1] = {{
+                {simon_lantern_pos[0], simon_lantern_pos[1], simon_lantern_pos[2]},
+                {simon_pos[0], simon_pos[1], simon_pos[2]},
+                kSimonDispEnt,
+            }};
+
+            // 7a. On Simon's own Hand Lantern cubemap -> matches Simon ONLY:
+            const auto simon_match = MatchHandLanternCarrier(
+                kLanternAndTorchFlags, simon_lantern_pos, player_pos, lantern_pos,
+                kPlayerDispEnt, simon_arr, 1u);
+            assert(simon_match.matched && simon_match.has_carrier_pos);
+            assert(simon_match.carrier_disp_entity == kSimonDispEnt);
+            const float simon_cloak_min[3] = {14.5f, 2.1f, -5.5f};
+            const float simon_cloak_max[3] = {15.5f, 3.8f, -4.5f};
+            // Simon himself & his cloak are excluded from his own lantern:
+            assert(IsCarrierSelfCasterAabbForHandLantern(
+                kSimonDispEnt, simon_match.carrier_disp_entity, false,
+                simon_match.has_carrier_pos, simon_match.carrier_pos, far_min, far_max));
+            assert(IsCarrierSelfCasterAabbForHandLantern(
+                kOtherEnt, simon_match.carrier_disp_entity, false,
+                simon_match.has_carrier_pos, simon_match.carrier_pos,
+                simon_cloak_min, simon_cloak_max));
+            // Local player, Map/Obj walls, and giant bosses are NOT excluded from Simon's lantern:
+            assert(!IsCarrierSelfCasterAabbForHandLantern(
+                kPlayerDispEnt, simon_match.carrier_disp_entity, false,
+                simon_match.has_carrier_pos, simon_match.carrier_pos, cloak_min, cloak_max));
+            assert(!IsCarrierSelfCasterAabbForHandLantern(
+                kOtherEnt, simon_match.carrier_disp_entity, true,
+                simon_match.has_carrier_pos, simon_match.carrier_pos,
+                simon_cloak_min, simon_cloak_max));
+            const float simon_boss_min[3] = {12.5f, 2.0f, -7.5f};
+            const float simon_boss_max[3] = {17.5f, 6.2f, -2.5f};
+            assert(!IsCarrierSelfCasterAabbForHandLantern(
+                kOtherEnt, simon_match.carrier_disp_entity, false,
+                simon_match.has_carrier_pos, simon_match.carrier_pos,
+                simon_boss_min, simon_boss_max));
+
+            // 7b. On Player's Torch or world lamp -> NO carrier match (Simon casts full shadows!):
+            const auto torch_match = MatchHandLanternCarrier(
+                kLanternAndTorchFlags, torch_pos, player_pos, lantern_pos,
+                kPlayerDispEnt, simon_arr, 1u);
+            assert(!torch_match.matched);
+            const auto lamp_match = MatchHandLanternCarrier(
+                kLanternAndTorchFlags, world_lamp_pos, player_pos, lantern_pos,
+                kPlayerDispEnt, simon_arr, 1u);
+            assert(!lamp_match.matched);
+
+            // 7c. On Player's Hand Lantern -> matches Player ONLY (Simon still casts shadows!):
+            const auto player_match = MatchHandLanternCarrier(
+                kLanternAndTorchFlags, lantern_pos, player_pos, lantern_pos,
+                kPlayerDispEnt, simon_arr, 1u);
+            assert(player_match.matched && player_match.carrier_disp_entity == kPlayerDispEnt);
+            assert(!IsCarrierSelfCasterAabbForHandLantern(
+                kSimonDispEnt, player_match.carrier_disp_entity, false,
+                player_match.has_carrier_pos, player_match.carrier_pos,
+                simon_cloak_min, simon_cloak_max));
         }
 
         //    6e. Phase 2 GPU Hi-Z Point-Light Sphere Occlusion Culling policy:

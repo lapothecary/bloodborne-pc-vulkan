@@ -5115,11 +5115,14 @@ static inline const uint8_t* resolveLocalShadowFaceEntry(uint32_t viewIdx, uint3
 
 struct LocalShadowPassFilter {
     bool filterLocalBit0 = false;
-    bool skipLanternPlayer = false;
+    bool skipLanternCarrier = false;
+    bool hasCarrierPos = false;
     bool hasTsInfo = false;
     bool catMasksReady = false;
     float lightPos[3] = {0.0f, 0.0f, 0.0f};
+    float carrierPos[3] = {0.0f, 0.0f, 0.0f};
     float cullScaleSq = 0.0f;
+    uint64_t carrierDispEntity = 0ULL;
     uint64_t mapLo = 0ULL;
     uint64_t mapHi = 0ULL;
     uint64_t objLo = 0ULL;
@@ -5127,7 +5130,7 @@ struct LocalShadowPassFilter {
     gx_direct_vk::LocalShadowTimeSliceInfo tsInfo{};
 
     [[nodiscard]] inline bool active() const noexcept {
-        return filterLocalBit0 || skipLanternPlayer;
+        return filterLocalBit0 || skipLanternCarrier;
     }
 };
 
@@ -5167,17 +5170,42 @@ static inline void initLocalShadowPassFilter(const uint8_t* visBytes, uint64_t v
     }
     gx_direct_vk::GetLocalShadowTimeSliceInfo(out.tsInfo);
     out.hasTsInfo = true;
-    if (hasCubemapFacePos &&
-        gx_csm::IsHandLanternShadowFace(out.tsInfo.flags, out.lightPos,
-                                        out.tsInfo.player_lantern_pos)) {
-        out.skipLanternPlayer = true;
-        out.catMasksReady = resolveStaticCategoryMasks(out.mapLo, out.mapHi, out.objLo, out.objHi);
+    if (hasCubemapFacePos) {
+        if (gx_csm::IsHandLanternShadowFace(out.tsInfo.flags, out.lightPos,
+                                            out.tsInfo.player_lantern_pos)) {
+            out.skipLanternCarrier = true;
+            out.hasCarrierPos = (out.tsInfo.flags & gx_csm::kLocalShadowFlagHasPlayerPos) != 0u;
+            out.carrierPos[0] = out.tsInfo.player_pos[0];
+            out.carrierPos[1] = out.tsInfo.player_pos[1];
+            out.carrierPos[2] = out.tsInfo.player_pos[2];
+            out.carrierDispEntity = out.tsInfo.player_disp_entity;
+        } else {
+            const uint32_t npcCnt =
+                (out.tsInfo.npc_lantern_count <= gx_direct_vk::kMaxNpcLanternCarriers)
+                    ? out.tsInfo.npc_lantern_count
+                    : gx_direct_vk::kMaxNpcLanternCarriers;
+            for (uint32_t ni = 0u; ni < npcCnt; ++ni) {
+                const auto& nc = out.tsInfo.npc_lanterns[ni];
+                if (gx_csm::IsPointNearHandLanternPos(out.lightPos, nc.lantern_pos)) {
+                    out.skipLanternCarrier = true;
+                    out.hasCarrierPos = true;
+                    out.carrierPos[0] = nc.chr_pos[0];
+                    out.carrierPos[1] = nc.chr_pos[1];
+                    out.carrierPos[2] = nc.chr_pos[2];
+                    out.carrierDispEntity = nc.disp_entity;
+                    break;
+                }
+            }
+        }
+        if (out.skipLanternCarrier) {
+            out.catMasksReady = resolveStaticCategoryMasks(out.mapLo, out.mapHi, out.objLo, out.objHi);
+        }
     }
 }
 
-static inline bool isPlayerSelfCasterForHandLantern(
+static inline bool isCarrierSelfCasterForHandLantern(
     const uint8_t* entity, const LocalShadowPassFilter& filter) noexcept {
-    if (!filter.skipLanternPlayer || entity == nullptr) {
+    if (!filter.skipLanternCarrier || entity == nullptr) {
         return false;
     }
     // 1. Only filter SprjFD4ModelDispEntity (never MapClusterA / MapClusterB).
@@ -5186,8 +5214,8 @@ static inline bool isPlayerSelfCasterForHandLantern(
         return false;
     }
     const uint64_t entAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(entity));
-    // 2. Exact pointer match against local PlayerIns root SprjFD4ModelDispEntity*.
-    if (filter.tsInfo.player_disp_entity != 0ULL && entAddr == filter.tsInfo.player_disp_entity) {
+    // 2. Exact pointer match against this lantern carrier's root SprjFD4ModelDispEntity*.
+    if (filter.carrierDispEntity != 0ULL && entAddr == filter.carrierDispEntity) {
         return true;
     }
     // 3. Never skip Map or Obj (walls, tables, books, doors, pillars, bottles).
@@ -5203,23 +5231,22 @@ static inline bool isPlayerSelfCasterForHandLantern(
     if (isMapOrObj) {
         return false;
     }
-    // 4. Non-Map/non-Obj Chr/equipment/lantern-cage DispEntity attached around player_pos
-    //    (size guard <= 3.0 m full extent preserves giant bosses towering over the player).
+    // 4. Non-Map/non-Obj Chr/equipment/lantern-cage DispEntity attached around this carrier's pos
+    //    (size guard <= 3.0 m full extent preserves giant bosses towering over the carrier).
     const float* mn = reinterpret_cast<const float*>(entity + gx_csm::kModelDispAabbOffset);
     const float* mx = reinterpret_cast<const float*>(entity + gx_csm::kModelDispAabbOffset + 0x10u);
-    return gx_csm::IsPlayerSelfCasterAabbForHandLantern(
-        entAddr, filter.tsInfo.player_disp_entity, /*isMapOrObj=*/false,
-        (filter.tsInfo.flags & gx_csm::kLocalShadowFlagHasPlayerPos) != 0u,
-        filter.tsInfo.player_pos, mn, mx);
+    return gx_csm::IsCarrierSelfCasterAabbForHandLantern(
+        entAddr, filter.carrierDispEntity, /*isMapOrObj=*/false,
+        filter.hasCarrierPos, filter.carrierPos, mn, mx);
 }
 
 static inline bool allowLocalShadowCaster(const uint8_t* entity,
                                           const LocalShadowPassFilter& filter) noexcept {
-    // CRITICAL ORDER: Hand Lantern player self-caster exclusion MUST run BEFORE the early
+    // CRITICAL ORDER: Hand Lantern carrier self-caster exclusion MUST run BEFORE the early
     // `entMask & 0x4` pass-through in `isLocalShadowSolidCasterEntity`, and even when `visMask`
     // contains only `0x4` (`!filter.filterLocalBit0`), because Chr entities carry vanilla bit 0x4.
-    if (filter.skipLanternPlayer) [[unlikely]] {
-        if (isPlayerSelfCasterForHandLantern(entity, filter)) {
+    if (filter.skipLanternCarrier) [[unlikely]] {
+        if (isCarrierSelfCasterForHandLantern(entity, filter)) {
             static uint32_t s_lantern_filter_logged = 0u;
             if (__atomic_load_n(&s_lantern_filter_logged, __ATOMIC_RELAXED) == 0u &&
                 __atomic_exchange_n(&s_lantern_filter_logged, 1u, __ATOMIC_RELAXED) == 0u) {
@@ -6905,7 +6932,7 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
             isPlayerTorch = ((tdx * tdx + tdy * tdy + tdz * tdz) <= (0.65f * 0.65f));
         }
         const bool isHandLanternFace =
-            tc.localFilter.skipLanternPlayer ||
+            tc.localFilter.skipLanternCarrier ||
             gx_csm::IsHandLanternShadowFace(tsInfo.flags, eye, tsInfo.player_lantern_pos);
         canTimeSlice = (!isPlayerTorch && !isHandLanternFace && dPlayerSq > (4.5f * 4.5f));
     }

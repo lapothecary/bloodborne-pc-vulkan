@@ -1137,18 +1137,16 @@ inline constexpr uint32_t kLocalShadowFlagShadowBisectBypass = 1u << 2;
 inline constexpr uint32_t kLocalShadowFlagForceLegacyMdi = 1u << 3;
 inline constexpr uint32_t kLocalShadowFlagHasPlayerLantern = 1u << 4;
 
+inline constexpr uint32_t kMaxNpcLanternCarriers = 4u;
+
 inline constexpr float kHandLanternFaceMatchRadiusM = 0.35f;
 inline constexpr float kHandLanternPlayerMaxHorizM = 0.55f;
 inline constexpr float kHandLanternPlayerMinDyM = -0.35f;
 inline constexpr float kHandLanternPlayerMaxDyM = 2.20f;
 inline constexpr float kHandLanternPlayerMaxHalfExtentM = 1.50f;
 
-[[nodiscard]] inline constexpr bool IsHandLanternShadowFace(uint32_t tsFlags,
-                                                            const float lightPos[3],
-                                                            const float lanternPos[3]) noexcept {
-    if ((tsFlags & kLocalShadowFlagHasPlayerLantern) == 0u) {
-        return false;
-    }
+[[nodiscard]] inline constexpr bool IsPointNearHandLanternPos(
+    const float lightPos[3], const float lanternPos[3]) noexcept {
     const float dx = lightPos[0] - lanternPos[0];
     const float dy = lightPos[1] - lanternPos[1];
     const float dz = lightPos[2] - lanternPos[2];
@@ -1156,13 +1154,22 @@ inline constexpr float kHandLanternPlayerMaxHalfExtentM = 1.50f;
     return d2 <= (kHandLanternFaceMatchRadiusM * kHandLanternFaceMatchRadiusM);
 }
 
-[[nodiscard]] inline constexpr bool IsPlayerSelfCasterAabbForHandLantern(
-    uint64_t entityAddr, uint64_t playerDispEntity, bool isMapOrObj, bool hasPlayerPos,
-    const float playerPos[3], const float aabbMin[3], const float aabbMax[3]) noexcept {
-    if (playerDispEntity != 0ULL && entityAddr == playerDispEntity) {
+[[nodiscard]] inline constexpr bool IsHandLanternShadowFace(uint32_t tsFlags,
+                                                            const float lightPos[3],
+                                                            const float lanternPos[3]) noexcept {
+    if ((tsFlags & kLocalShadowFlagHasPlayerLantern) == 0u) {
+        return false;
+    }
+    return IsPointNearHandLanternPos(lightPos, lanternPos);
+}
+
+[[nodiscard]] inline constexpr bool IsCarrierSelfCasterAabbForHandLantern(
+    uint64_t entityAddr, uint64_t carrierDispEntity, bool isMapOrObj, bool hasCarrierPos,
+    const float carrierPos[3], const float aabbMin[3], const float aabbMax[3]) noexcept {
+    if (carrierDispEntity != 0ULL && entityAddr == carrierDispEntity) {
         return true;
     }
-    if (isMapOrObj || !hasPlayerPos) {
+    if (isMapOrObj || !hasCarrierPos) {
         return false;
     }
     const float ex = 0.5f * (aabbMax[0] - aabbMin[0]);
@@ -1178,12 +1185,19 @@ inline constexpr float kHandLanternPlayerMaxHalfExtentM = 1.50f;
     const float cx = 0.5f * (aabbMin[0] + aabbMax[0]);
     const float cy = 0.5f * (aabbMin[1] + aabbMax[1]);
     const float cz = 0.5f * (aabbMin[2] + aabbMax[2]);
-    const float dx = cx - playerPos[0];
-    const float dz = cz - playerPos[2];
+    const float dx = cx - carrierPos[0];
+    const float dz = cz - carrierPos[2];
     const float dhSq = dx * dx + dz * dz;
     return (dhSq <= (kHandLanternPlayerMaxHorizM * kHandLanternPlayerMaxHorizM)) &&
-           (cy >= playerPos[1] + kHandLanternPlayerMinDyM) &&
-           (cy <= playerPos[1] + kHandLanternPlayerMaxDyM);
+           (cy >= carrierPos[1] + kHandLanternPlayerMinDyM) &&
+           (cy <= carrierPos[1] + kHandLanternPlayerMaxDyM);
+}
+
+[[nodiscard]] inline constexpr bool IsPlayerSelfCasterAabbForHandLantern(
+    uint64_t entityAddr, uint64_t playerDispEntity, bool isMapOrObj, bool hasPlayerPos,
+    const float playerPos[3], const float aabbMin[3], const float aabbMax[3]) noexcept {
+    return IsCarrierSelfCasterAabbForHandLantern(entityAddr, playerDispEntity, isMapOrObj,
+                                                 hasPlayerPos, playerPos, aabbMin, aabbMax);
 }
 
 __attribute__((visibility("hidden"))) extern GxRtMixedSkipEntry g_rt_mixed_skip_table[kRtMixedSkipSlots];
