@@ -514,6 +514,45 @@ int main() {
     static_assert(!BbLampBonfire::ShouldSuppressSpEffectAttackHit(-1));
     static_assert(!BbLampBonfire::ShouldSuppressSpEffectAttackHit(-500));
 
+    // 1c. Chalice Hunter & Pthumerian mob respawn during Rest at Lamps (e.g. cummmfpk Bone Ash Hunter):
+    //     - In Chalices (is_chalice=true), non-boss hostile hunters (7000..7210 / X00007000..X00007210)
+    //       and Pthumerian mobs (10305005/10305015 & floor variants) MUST respawn (not protected).
+    //     - Bosses (is_active_boss / is_emevd_boss / npc_type!=0), Silverbeast lightning dummy
+    //       (10511100), Wandering Madness (118000/330099), and non-chalice story/DLC hunters
+    //       (is_chalice=false: Djura/Henryk/Bloody Crow/Alfred/Brador/7060) MUST stay protected.
+    static_assert(BbLampBonfire::IsChaliceRespawnableSkipEnemy(7060, 0, 23, 23, false, false, true));
+    static_assert(BbLampBonfire::IsChaliceRespawnableSkipEnemy(100007040, 0, 23, 23, false, false, true));
+    static_assert(BbLampBonfire::IsChaliceRespawnableSkipEnemy(300007160, 0, 23, 23, false, false, true));
+    static_assert(BbLampBonfire::IsChaliceRespawnableSkipEnemy(10305005, 0, 23, 23, false, false, true));
+    static_assert(BbLampBonfire::IsChaliceRespawnableSkipEnemy(210305015, 0, 23, 23, false, false, true));
+    static_assert(!BbLampBonfire::ShouldProtectEnemyFromBonfireReset(7060, 0, 23, 23, false, false, true));
+    static_assert(!BbLampBonfire::ShouldProtectEnemyFromBonfireReset(100007040, 0, 23, 23, false, false, true));
+    static_assert(!BbLampBonfire::ShouldProtectEnemyFromBonfireReset(10305005, 0, 23, 23, false, false, true));
+    static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(7070, 0, 23, 23, false, true, true));
+    static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(7060, 0, 23, 23, true, false, true));
+    static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(100007200, 1, 23, 23, false, false, true));
+    static_assert(!BbLampBonfire::IsChaliceRespawnableSkipEnemy(10511100, 0, 23, 23, false, false, true));
+    static_assert(!BbLampBonfire::IsChaliceRespawnableSkipEnemy(107000, 0, 23, 23, false, false, true));
+    static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(118000, 0, 23, 23, false, false, true));
+    static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(7060, 0, 23, 23, false, false, false));
+    static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(6521, 0, 23, 23, false, false, false));
+    static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(6400, 0, 23, 23, false, false, false));
+    {
+        // Verify PerInstanceNpcParamOverride sets/clears NpcParamSkipBonfireResetBit cleanly.
+        std::array<std::uint8_t, BbLampBonfire::Vma::NpcParamRowSize> fake_row{};
+        const std::size_t off = static_cast<std::size_t>(BbLampBonfire::Vma::NpcParamBonfireFlagsOff);
+        const std::uint32_t bit = BbLampBonfire::Vma::NpcParamSkipBonfireResetBit;
+        std::memcpy(&fake_row[off], &bit, 4u);
+        BbLampBonfire::PerInstanceNpcParamOverride ov{};
+        ov.PrepareClonedRowFrom(fake_row.data(), /*set_skip_bonfire_reset=*/false);
+        std::uint32_t out_flags = 0u;
+        std::memcpy(&out_flags, &ov.cloned_row[off], 4u);
+        assert((out_flags & bit) == 0u);
+        ov.PrepareClonedRowFrom(ov.cloned_row.data(), /*set_skip_bonfire_reset=*/true);
+        std::memcpy(&out_flags, &ov.cloned_row[off], 4u);
+        assert((out_flags & bit) == bit);
+    }
+
     // 2. EMEVD boss entity_id extractor: build synthetic 64-bit EVD\0 buffers mirroring split-file
     //    Chalice Dungeons (m29.emevd + m29_01_19_34.emevd EV 0) and Story/DLC direct boss events.
     {

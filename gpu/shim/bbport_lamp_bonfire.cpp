@@ -206,15 +206,16 @@ struct DisabledEnemySlot {
 };
 
 struct SeamlessResetReport {
-    int  destructibles   = 0;
-    int  traps           = 0;
-    int  decal_blocks    = 0;
-    bool hunter_blood    = false;
-    int  paint_targets   = 0;
-    int  emevd_boss_eids = 0;
-    int  boss_protected  = 0;
-    bool native_pending  = false;
-    bool native_done     = false;
+    int  destructibles     = 0;
+    int  traps             = 0;
+    int  decal_blocks      = 0;
+    bool hunter_blood      = false;
+    int  paint_targets     = 0;
+    int  emevd_boss_eids   = 0;
+    int  boss_protected    = 0;
+    int  chalice_unskipped = 0;
+    bool native_pending    = false;
+    bool native_done       = false;
     Clock::time_point started{};
 };
 
@@ -577,6 +578,7 @@ void ResetRegularEnemiesInPlace(u64 base, EnemyResetStats& st) noexcept {
 
     const u64 enemy_vtbl = base + Vma::EnemyInsVtable;
     auto respawn_fn      = reinterpret_cast<EnemyRespawnFn>(base + Vma::EnemyInsRespawn);
+    const bool is_chalice = (ReadCurrentPackedMap(base) & 0xFF000000u) == Vma::PackedMapChaliceArea;
 
     for (s32 b = 0; b < block_count; ++b) {
         const u64 block = blocks + static_cast<u64>(b) * 0x160u;
@@ -643,7 +645,7 @@ void ResetRegularEnemiesInPlace(u64 base, EnemyResetStats& st) noexcept {
                 }
             }
             if (ShouldProtectEnemyFromBonfireReset(npc_param_id, npc_type, npc_team, chr_team,
-                                                   false, is_emevd_boss)) {
+                                                   false, is_emevd_boss, is_chalice)) {
                 ++st.skip_param;
                 continue;
             }
@@ -1074,10 +1076,40 @@ void CollectLoadedEmevdBossEntityIds(u64 base, std::array<s32, 256>& out_ids,
 }
 
 void RestoreProtectedBossNpcParams() noexcept {
+    const u64 base = g_image_base.load(std::memory_order_acquire);
+    u64 world_chr_man = 0;
+    s32 block_count = 0;
+    u64 blocks = 0;
+    const bool have_wcm =
+        (base != 0u) &&
+        SafeRead(base + Vma::WorldChrManPtr, world_chr_man) && world_chr_man >= 0x10000ull &&
+        SafeReadAt(world_chr_man, 0x20u, block_count) && block_count > 0 && block_count <= 256 &&
+        SafeReadAt(world_chr_man, 0x28u, blocks) && blocks >= 0x10000ull;
+
     for (std::size_t k = 0; k < g_boss_param_override_count; ++k) {
         const auto& ov = g_boss_param_overrides[k];
         if (ov.npc_holder_addr < 0x10000ull || ov.orig_row_addr < 0x10000ull) {
             continue;
+        }
+        // Verify the exact owning EnemyIns slot is still live with the same npc_holder pointer
+        // before writing back (ResetEnemySet destroys & recreates unskipped Chalice Hunters with
+        // fresh stock SoloParamRepository rows, so we must never touch freed npc_holder memory).
+        if (ov.chr_addr >= 0x10000ull && ov.block_idx >= 0 && ov.slot_idx >= 0) {
+            if (!have_wcm || ov.block_idx >= block_count) {
+                continue;
+            }
+            const u64 block = blocks + static_cast<u64>(ov.block_idx) * 0x160u;
+            s32 chr_count = 0;
+            u64 entries = 0;
+            u64 cur_chr = 0;
+            u64 cur_holder = 0;
+            if (!SafeReadAt(block, 0xB8u, chr_count) || ov.slot_idx >= chr_count ||
+                !SafeReadAt(block, 0xC0u, entries) || entries < 0x10000ull ||
+                !SafeRead(entries + static_cast<u64>(ov.slot_idx) * 0x38u, cur_chr) ||
+                cur_chr != ov.chr_addr ||
+                !SafeReadAt(cur_chr, 0x3C8u, cur_holder) || cur_holder != ov.npc_holder_addr) {
+                continue;
+            }
         }
         const u64 cloned_addr = reinterpret_cast<u64>(ov.cloned_row.data());
         u64 cur_row = 0;
@@ -1354,9 +1386,11 @@ int ResetRepeatableEmevdTrapObjects(u64 base) noexcept {
 }
 
 bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected,
-                                         int& out_emevd_boss_eids) noexcept {
+                                         int& out_emevd_boss_eids,
+                                         int& out_chalice_unskipped) noexcept {
     out_boss_protected = 0;
     out_emevd_boss_eids = 0;
+    out_chalice_unskipped = 0;
     g_disabled_enemy_count = 0;
     RestoreProtectedBossNpcParams();
 
@@ -1400,6 +1434,7 @@ bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected,
     }
 
     const u64 enemy_vtbl = base + Vma::EnemyInsVtable;
+    const bool is_chalice = (ReadCurrentPackedMap(base) & 0xFF000000u) == Vma::PackedMapChaliceArea;
     for (s32 b = 0; b < block_count; ++b) {
         const u64 block = blocks + static_cast<u64>(b) * 0x160u;
         s32 chr_count = 0;
@@ -1439,7 +1474,7 @@ bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected,
                 SafeReadAt(npc_param, Vma::NpcParamTeamOff, npc_team) &&
                 SafeReadAt(chr, 0x88u, chr_team)) {
                 if (ShouldProtectEnemyFromBonfireReset(npc_param_id, npc_type, npc_team, chr_team,
-                                                       is_boss_gauge, is_emevd_boss)) {
+                                                       is_boss_gauge, is_emevd_boss, is_chalice)) {
                     // Apply FromSoftware's native isSkipBonfireReset bit (0x02000000 @ NpcParam +0x145)
                     // strictly per-instance on [EnemyIns + 0x3C8]->row during the ~50 ms bonfire reset,
                     // then restore the original row pointer in RestoreProtectedBossNpcParams().
@@ -1452,9 +1487,12 @@ bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected,
                         runtime_memory_is_mapped(static_cast<std::uintptr_t>(npc_param),
                                                  Vma::NpcParamRowSize)) {
                         auto& ov = g_boss_param_overrides[g_boss_param_override_count];
+                        ov.chr_addr = chr;
                         ov.npc_holder_addr = npc_holder;
                         ov.orig_row_addr = npc_param;
-                        ov.PrepareClonedRowFrom(reinterpret_cast<const u8*>(npc_param));
+                        ov.block_idx = b;
+                        ov.slot_idx = i;
+                        ov.PrepareClonedRowFrom(reinterpret_cast<const u8*>(npc_param), true);
                         const u64 cloned_addr = reinterpret_cast<u64>(ov.cloned_row.data());
                         if (SafeWriteAt(npc_holder, 0x08u, cloned_addr)) {
                             ++g_boss_param_override_count;
@@ -1462,6 +1500,32 @@ bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected,
                         }
                     }
                     continue;
+                } else if (IsChaliceRespawnableSkipEnemy(npc_param_id, npc_type, npc_team, chr_team,
+                                                         is_boss_gauge, is_emevd_boss, is_chalice)) {
+                    // Non-boss hostile Chalice Hunters (7000..7210 / X00007000..X00007210, e.g.
+                    // Bone Ash Hunter in cummmfpk) and Pthumerian twin-blade/staff mobs
+                    // (X10305005/X10305015) ship with isSkipBonfireReset=1 in stock NpcParam.param.
+                    // Temporarily clear bit 25 on a per-instance row clone so native ResetEnemySet
+                    // respawns them identically to a map reload / Bold Hunter's Mark.
+                    u32 flags_145 = 0;
+                    if (SafeReadAt(npc_param, Vma::NpcParamBonfireFlagsOff, flags_145) &&
+                        (flags_145 & Vma::NpcParamSkipBonfireResetBit) != 0u &&
+                        g_boss_param_override_count < g_boss_param_overrides.size() &&
+                        runtime_memory_is_mapped(static_cast<std::uintptr_t>(npc_param),
+                                                 Vma::NpcParamRowSize)) {
+                        auto& ov = g_boss_param_overrides[g_boss_param_override_count];
+                        ov.chr_addr = chr;
+                        ov.npc_holder_addr = npc_holder;
+                        ov.orig_row_addr = npc_param;
+                        ov.block_idx = b;
+                        ov.slot_idx = i;
+                        ov.PrepareClonedRowFrom(reinterpret_cast<const u8*>(npc_param), false);
+                        const u64 cloned_addr = reinterpret_cast<u64>(ov.cloned_row.data());
+                        if (SafeWriteAt(npc_holder, 0x08u, cloned_addr)) {
+                            ++g_boss_param_override_count;
+                            ++out_chalice_unskipped;
+                        }
+                    }
                 }
             }
 
@@ -1553,7 +1617,8 @@ void ExecuteSeamlessAreaReset(u64 base) noexcept {
     g_reset_report.traps         = ResetRepeatableEmevdTrapObjects(base);
 
     if (PrepareAndRequestNativeBonfireReset(base, g_reset_report.boss_protected,
-                                            g_reset_report.emevd_boss_eids)) {
+                                            g_reset_report.emevd_boss_eids,
+                                            g_reset_report.chalice_unskipped)) {
         g_reset_report.native_pending = true;
         g_reset_report.native_done = false;
         return;
@@ -2568,12 +2633,13 @@ void TickOnGameThread() noexcept {
                 std::fprintf(stderr,
                              "[bb-lamp] Native bonfire reset done in %lld ms (state=%d): "
                              "destructibles=%d, traps=%d, decal_blocks=%d, hunter_blood=%d (paint=%d), "
-                             "emevd_boss_eids=%d, boss_protected=%d, kept_disabled=%d\n",
+                             "emevd_boss_eids=%d, boss_protected=%d, chalice_unskipped=%d, kept_disabled=%d\n",
                              static_cast<long long>(reset_ms), state,
                              g_reset_report.destructibles, g_reset_report.traps,
                              g_reset_report.decal_blocks, g_reset_report.hunter_blood ? 1 : 0,
                              g_reset_report.paint_targets, g_reset_report.emevd_boss_eids,
-                             g_reset_report.boss_protected, kept_disabled);
+                             g_reset_report.boss_protected, g_reset_report.chalice_unskipped,
+                             kept_disabled);
             }
         }
         if (g_hold_actions_done && elapsed_ms >= static_cast<long long>(kHoldBlackMs) &&

@@ -487,18 +487,56 @@ constexpr std::int32_t ComputeWarpTexId(std::int32_t fmg30_id, std::uint32_t moo
 // ============================================================================
 // 7b. Boss & NPC Bonfire-Reset Protection Helpers (Host-Testable Pure Logic)
 // ============================================================================
+// Identifies non-boss hostile Chalice Dungeon enemies (`m29` / `is_chalice == true`) whose stock
+// NpcParam.param row sets `isSkipBonfireReset = 1` (+0x145 bit 25) even though they respawn on
+// normal map reloads / Bold Hunter's Mark:
+//   - Chalice Hunters: base IDs 7000..7210 and floor-prefixed X00007000..X00007210 (e.g. Bone Ash
+//     Hunter 7060/100007060 in cummmfpk, Church/Cainhurst/Madman hunters — when NOT a boss).
+//   - Regular Pthumerian twin-blade / staff mobs: 10305005/10305015 & X10305005/X10305015.
+// Strictly excludes bosses (`is_active_boss || is_emevd_boss || npc_type != 0`), Silverbeast
+// lightning dummies (511100/10511100), Wandering Madness (118000..119999/330099), talk/dummy NPCs
+// (900000..999999), and ALL story/DLC maps (`!is_chalice`, keeping Djura/Henryk/Bloody Crow/
+// Alfred/Brador 100% protected).
+constexpr bool IsChaliceRespawnableSkipEnemy(std::int32_t npc_param_id,
+                                             std::uint8_t npc_type,
+                                             std::uint8_t npc_team,
+                                             std::int32_t chr_team,
+                                             bool is_active_boss,
+                                             bool is_emevd_boss,
+                                             bool is_chalice) noexcept {
+    if (!is_chalice || is_active_boss || is_emevd_boss || npc_type != 0u || npc_param_id < 0) {
+        return false;
+    }
+    const bool is_hostile_team =
+        (npc_team >= 23u && npc_team <= 25u) && (chr_team >= 23 && chr_team <= 25);
+    if (!is_hostile_team) {
+        return false;
+    }
+    const std::int32_t mod100m = npc_param_id % 100000000;
+    const bool is_chalice_hunter = (mod100m >= 7000 && mod100m <= 7210);
+    const std::int32_t mod10m = npc_param_id % 10000000;
+    const bool is_chalice_pthumerian_mob = (mod10m == 305005 || mod10m == 305015);
+    return is_chalice_hunter || is_chalice_pthumerian_mob;
+}
+
 // Protects all bosses (active boss gauge, EMEVD-referenced story/DLC/Chalice bosses including
 // the 105 Chalice boss NpcParams that have npcType == 0 & isSkipBonfireReset == 0 such as
 // Merciless Watchers, Watchdog, Keeper, and Brainsucker), special/talk NPCs, Wandering Madness,
-// and dummy/human NPCs from native ResetEnemySet / fallback respawn.
+// and dummy/human NPCs from native ResetEnemySet / fallback respawn (while allowing non-boss
+// hostile Chalice Hunters & Pthumerian mobs inside Chalices to respawn cleanly).
 constexpr bool ShouldProtectEnemyFromBonfireReset(std::int32_t npc_param_id,
                                                   std::uint8_t npc_type,
                                                   std::uint8_t npc_team,
                                                   std::int32_t chr_team,
                                                   bool is_active_boss,
-                                                  bool is_emevd_boss = false) noexcept {
+                                                  bool is_emevd_boss = false,
+                                                  bool is_chalice = false) noexcept {
     if (is_active_boss || is_emevd_boss || npc_type != 0u) {
         return true;
+    }
+    if (IsChaliceRespawnableSkipEnemy(npc_param_id, npc_type, npc_team, chr_team,
+                                      is_active_boss, is_emevd_boss, is_chalice)) {
+        return false;
     }
     const bool is_hostile_team =
         (npc_team >= 23u && npc_team <= 25u) && (chr_team >= 23 && chr_team <= 25);
@@ -1201,15 +1239,19 @@ inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* b
 }
 
 // Per-instance NpcParam row override used strictly during the ~50 ms native bonfire reset window
-// so bosses that share an NpcParam row with regular respawning mobs (e.g. Chalice Brainsucker
-// 10127000, Merciless Watchers 304000/10304000, Maneater Boar 313000) get isSkipBonfireReset
-// per EnemyIns without mutating the shared SoloParamRepository NpcParam table.
+// to either set `isSkipBonfireReset` (protecting bosses sharing an NpcParam row with regular mobs)
+// or clear `isSkipBonfireReset` (allowing non-boss hostile Chalice Hunters / Pthumerian mobs to
+// respawn in Chalices) per EnemyIns without mutating the shared SoloParamRepository NpcParam table.
 struct alignas(16) PerInstanceNpcParamOverride {
-    std::uint64_t npc_holder_addr = 0; // EnemyIns->npc_holder ([EnemyIns + 0x3C8])
-    std::uint64_t orig_row_addr   = 0; // Original shared NpcParam* ([npc_holder + 0x08])
+    std::uint64_t chr_addr        = 0;  // Owning EnemyIns* (checked live before restoring)
+    std::uint64_t npc_holder_addr = 0;  // EnemyIns->npc_holder ([EnemyIns + 0x3C8])
+    std::uint64_t orig_row_addr   = 0;  // Original shared NpcParam* ([npc_holder + 0x08])
+    std::int32_t  block_idx       = -1; // WorldChrMan block index
+    std::int32_t  slot_idx        = -1; // WorldChrMan slot index
     alignas(16) std::array<std::uint8_t, Vma::NpcParamRowSize> cloned_row{};
 
-    void PrepareClonedRowFrom(const std::uint8_t* orig_row) noexcept {
+    void PrepareClonedRowFrom(const std::uint8_t* orig_row,
+                              bool set_skip_bonfire_reset = true) noexcept {
         for (std::size_t i = 0; i < Vma::NpcParamRowSize; ++i) {
             cloned_row[i] = orig_row[i];
         }
@@ -1218,7 +1260,11 @@ struct alignas(16) PerInstanceNpcParamOverride {
                               (static_cast<std::uint32_t>(cloned_row[off + 1u]) << 8u) |
                               (static_cast<std::uint32_t>(cloned_row[off + 2u]) << 16u) |
                               (static_cast<std::uint32_t>(cloned_row[off + 3u]) << 24u);
-        flags |= Vma::NpcParamSkipBonfireResetBit;
+        if (set_skip_bonfire_reset) {
+            flags |= Vma::NpcParamSkipBonfireResetBit;
+        } else {
+            flags &= ~Vma::NpcParamSkipBonfireResetBit;
+        }
         cloned_row[off + 0u] = static_cast<std::uint8_t>(flags & 0xFFu);
         cloned_row[off + 1u] = static_cast<std::uint8_t>((flags >> 8u) & 0xFFu);
         cloned_row[off + 2u] = static_cast<std::uint8_t>((flags >> 16u) & 0xFFu);
