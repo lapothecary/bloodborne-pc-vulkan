@@ -7,7 +7,7 @@ at its start (`Environment:` in the log) and warns about `BB_*` names it does no
 `=1: ...` / `=0: ...` / `=N: ...` say what that value does; `set: ...` means any value
 turns it on (even `0`).
 
-## Settings (114)
+## Settings (115)
 
 What players and the launchers set. The menu, bbport.ini and the launcher write most of them; set one by hand to override them.
 
@@ -38,6 +38,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_DLSS_MIP_OFFSET` | =auto/-2..0: alias for BB_UPSCALER_MIP_BIAS |
 | `BB_DMEM_EXTRA_MB` | =N (0-2048, default 1024): direct memory beyond the PS4's for the port's extras |
 | `BB_DMEM_MB` | =N: the game's direct memory size in MiB (PS4: 5056; raised for high resolutions and large heaps) |
+| `BB_DREAM_FIRE` | =default/off/on (or 0..2): visual-only Hunter's Dream Workshop fire override without mutating story flags or quests (default 0) |
 | `BB_DYNAMIC_SHADOWS_ENHANCED` | =0 / 2 / 3 (legacy 1=2): 0=Default, 2=Enhanced (Full), 3=Enhanced (Balanced: player torch & static world lights) |
 | `BB_EVDEV_TOUCHPAD` | =0: no DualSense/DualShock touchpad through evdev |
 | `BB_FFX_DIR` | the folder with AMD's FSR DLLs for Vulkan, amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll (upscaler fsr_amd; default <user>/fsr, then beside the game) |

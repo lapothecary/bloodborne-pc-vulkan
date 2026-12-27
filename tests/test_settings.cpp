@@ -1919,6 +1919,75 @@ int main() {
         assert(s.moon_phase_override.load() == BbSettings::MoonPhaseBloodMoon);
         s.moon_phase_override.store(BbSettings::MoonPhaseStoryDefault);
         BbSettings::Save();
+
+        // 7e. Verified native VMAs, Sky Objects, Sky SFX & Hunter's Dream Fire (m21_00):
+        static_assert(BbMoonPhase::Vma::SetEntityDisp == 0x013CA580ull);
+        static_assert(BbMoonPhase::Vma::SetObjEnable == 0x013CABD0ull);
+        static_assert(BbMoonPhase::Vma::DeleteMapSfx == 0x01315E50ull);
+        static_assert(BbMoonPhase::Vma::CreateMapSfx == 0x01315FA0ull);
+        // ComputeDesiredGparamHookPhase: m21_00 Dream Fire selects calm (0) vs burning (3) when moon==Default;
+        // explicit moon_phase_override takes priority, and dream_fire never leaks outside m21_00:
+        static_assert(BbMoonPhase::ComputeDesiredGparamHookPhase(0, 0, 0x15000000u) == -1);
+        static_assert(BbMoonPhase::ComputeDesiredGparamHookPhase(0, 1, 0x15000000u) == 0);
+        static_assert(BbMoonPhase::ComputeDesiredGparamHookPhase(0, 2, 0x15000000u) == 3);
+        static_assert(BbMoonPhase::ComputeDesiredGparamHookPhase(0, 2, 0x18010000u) == -1);
+        static_assert(BbMoonPhase::ComputeDesiredGparamHookPhase(1, 2, 0x15000000u) == 0);
+        static_assert(BbMoonPhase::ComputeDesiredGparamHookPhase(4, 1, 0x15000000u) == 3);
+        // m21_00 Sky Objects enable exactly 2 objects (1 moon + 1 sky) per phase, mutually exclusive:
+        for (int phase = 0; phase < 4; ++phase) {
+            int dream_obj_on = 0;
+            for (const auto& r : BbMoonPhase::kVisualSkyObjectRules) {
+                if (r.packed_map == BbMoonPhase::Vma::PackedMapHuntersDream &&
+                    BbMoonPhase::ShouldEnableSkyboxRule(r, phase)) {
+                    ++dream_obj_on;
+                }
+            }
+            assert(dream_obj_on == 2);
+        }
+        // Yahar'gul Blood Moon object 2801000 is enabled strictly on phase 3 (Blood Moon):
+        assert(!BbMoonPhase::ShouldEnableSkyboxRule(BbMoonPhase::kVisualSkyObjectRules[0], 0));
+        assert(!BbMoonPhase::ShouldEnableSkyboxRule(BbMoonPhase::kVisualSkyObjectRules[0], 2));
+        assert(BbMoonPhase::ShouldEnableSkyboxRule(BbMoonPhase::kVisualSkyObjectRules[0], 3));
+        // Central Yharnam sky lightshaft SFX: 2413350 strictly Night (2), 2413380 strictly Blood Moon (3):
+        for (const auto& r : BbMoonPhase::kVisualSkySfxRules) {
+            if (r.entity_id == 2413350) {
+                assert(!BbMoonPhase::ShouldEnableSkyboxRule(r, 0));
+                assert(BbMoonPhase::ShouldEnableSkyboxRule(r, 2));
+                assert(!BbMoonPhase::ShouldEnableSkyboxRule(r, 3));
+            }
+            if (r.entity_id == 2413380) {
+                assert(!BbMoonPhase::ShouldEnableSkyboxRule(r, 2));
+                assert(BbMoonPhase::ShouldEnableSkyboxRule(r, 3));
+            }
+        }
+        // Hunter's Dream Fire setting parsing, clamping & INI roundtrip:
+        assert(BbSettings::ClampDreamFireOverride(-2) == BbSettings::DreamFireStoryDefault);
+        assert(BbSettings::ClampDreamFireOverride(9) == BbSettings::DreamFireOn);
+        assert(BbSettings::ParseDreamFireOverride("") == BbSettings::DreamFireStoryDefault);
+        assert(BbSettings::ParseDreamFireOverride("default") == BbSettings::DreamFireStoryDefault);
+        assert(BbSettings::ParseDreamFireOverride("story") == BbSettings::DreamFireStoryDefault);
+        assert(BbSettings::ParseDreamFireOverride("0") == BbSettings::DreamFireStoryDefault);
+        assert(BbSettings::ParseDreamFireOverride("off") == BbSettings::DreamFireOff);
+        assert(BbSettings::ParseDreamFireOverride("calm") == BbSettings::DreamFireOff);
+        assert(BbSettings::ParseDreamFireOverride("1") == BbSettings::DreamFireOff);
+        assert(BbSettings::ParseDreamFireOverride("on") == BbSettings::DreamFireOn);
+        assert(BbSettings::ParseDreamFireOverride("burning") == BbSettings::DreamFireOn);
+        assert(BbSettings::ParseDreamFireOverride("2") == BbSettings::DreamFireOn);
+        assert(BbSettings::ParseDreamFireOverride("garbage") == BbSettings::DreamFireStoryDefault);
+        assert(std::string(BbSettings::DreamFireOverrideIniValue(0)) == "default");
+        assert(std::string(BbSettings::DreamFireOverrideIniValue(1)) == "off");
+        assert(std::string(BbSettings::DreamFireOverrideIniValue(2)) == "on");
+
+        assert(s.dream_fire_override.load() == BbSettings::DreamFireStoryDefault);
+        s.dream_fire_override.store(BbSettings::DreamFireOn);
+        BbSettings::Save();
+        const std::string saved_fire = Read(path);
+        assert(saved_fire.find("dream_fire_override=on\n") != std::string::npos);
+        s.dream_fire_override.store(BbSettings::DreamFireStoryDefault);
+        BbSettings::Load();
+        assert(s.dream_fire_override.load() == BbSettings::DreamFireOn);
+        s.dream_fire_override.store(BbSettings::DreamFireStoryDefault);
+        BbSettings::Save();
     }
 
     unlink(path);

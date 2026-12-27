@@ -4113,6 +4113,33 @@ void DrawSettingsTabBody(bool& keep_open) {
             "Только визуал: скайбокс, освещение, туман и лайтмапы. Не меняет сюжетные флаги, квесты NPC и сохранения. "
             "Применяется на лету в локациях с вариантами времени суток (Центральный Ярнам, Соборный округ, Старый Ярнам, "
             "Хемвик, Яаарг'ул, Верхний собор, Мастерская, Сон); однофазные локации не меняются."));
+
+        const char* fire_labels[BbSettings::DreamFireOverrideCount] = {
+            BbSettings::MenuText("Default (Story)", "По сюжету"),
+            BbSettings::MenuText("Off (Calm)", "Выкл (спокойный Сон)"),
+            BbSettings::MenuText("On (Burning)", "Вкл (пожар Мастерской)"),
+        };
+        int fire_ov = BbSettings::ClampDreamFireOverride(
+            s.dream_fire_override.load(std::memory_order_relaxed));
+        if (ImGui::Combo(
+                BbSettings::MenuText("Hunter's Dream Fire", "Пожар в Сне Охотника"),
+                &fire_ov, fire_labels, BbSettings::DreamFireOverrideCount)) {
+            s.dream_fire_override.store(BbSettings::ClampDreamFireOverride(fire_ov),
+                                        std::memory_order_relaxed);
+            BbSettings::Save();
+        }
+        if (fire_ov != BbSettings::DreamFireStoryDefault) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton(BbSettings::MenuText("Reset###dream_fire_reset",
+                                                        "Сброс###dream_fire_reset"))) {
+                s.dream_fire_override.store(BbSettings::DreamFireStoryDefault,
+                                            std::memory_order_relaxed);
+                BbSettings::Save();
+            }
+        }
+        Hint(BbSettings::MenuText(
+            "Visual-only Hunter's Dream Workshop fire and embers (m21_00). Never mutates Gehrman or ending story flags.",
+            "Только визуальный пожар Мастерской и пепел в Сне Охотника (m21_00). Не меняет сюжетные флаги Германа и концовок."));
     }
     ImGui::SeparatorText(BbSettings::MenuText("Player & Held Lights", "Освещение персонажа"));
     {

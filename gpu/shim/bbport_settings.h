@@ -209,6 +209,22 @@ inline constexpr int ClampMoonPhaseOverride(int mode) noexcept {
 const char* MoonPhaseOverrideIniValue(int mode) noexcept;
 int ParseMoonPhaseOverride(const std::string& raw) noexcept;
 
+/// Visual-only Hunter's Dream (m21_00) Workshop Fire override (refs #62).
+/// Never mutates story flags (9462 / 9900 / 12101800) or Gehrman / ending quests.
+enum DreamFireOverrideMode : int {
+    DreamFireStoryDefault = 0, ///< Follow story progression (flag 9462 untouched)
+    DreamFireOff = 1,          ///< Calm Hunter's Dream (extinguish Workshop fire SFX + calm gparam)
+    DreamFireOn = 2,           ///< Burning Workshop (enable fire/ash SFX + fiery gparam)
+    DreamFireOverrideCount = 3
+};
+inline constexpr int ClampDreamFireOverride(int mode) noexcept {
+    return (mode < DreamFireStoryDefault)
+               ? DreamFireStoryDefault
+               : ((mode >= DreamFireOverrideCount) ? (DreamFireOverrideCount - 1) : mode);
+}
+const char* DreamFireOverrideIniValue(int mode) noexcept;
+int ParseDreamFireOverride(const std::string& raw) noexcept;
+
 /// Mouse cursor visibility & interaction inside in-game menus (Insert God Menu always shows cursor).
 enum MenuMouseCursorMode : int {
     MenuCursorAuto = 0, ///< Hide on gamepad input; wake on >5 px mouse movement
@@ -431,6 +447,10 @@ struct Values {
     ///   0 = Default (Story), 1 = Morning, 2 = Evening, 3 = Night, 4 = Blood Moon.
     /// Overrides visual GParam/lightmaps/lighting/skybox only; never modifies saved event flags.
     std::atomic<int> moon_phase_override{MoonPhaseStoryDefault};
+    /// Visual-only Hunter's Dream (m21_00) Workshop Fire override (refs #62):
+    ///   0 = Default (Story), 1 = Off (Calm), 2 = On (Burning).
+    /// Toggles Workshop fire/ash MapSFX emitters and m21_00 visual gparam only; never mutates flags.
+    std::atomic<int> dream_fire_override{DreamFireStoryDefault};
     /// DLSS model preset: 11 = DLSS 4 Transformer (Preset K), 0 = DLSS 3 CNN Default.
     std::atomic<int> dlss_preset{11};
     /// Extra negative G-buffer texture LOD bias under temporal upscaling (DLSS / FSR).

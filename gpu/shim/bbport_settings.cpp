@@ -625,6 +625,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.urn_incense_fix = i != 0;
     } else if (key == "moon_phase_override" || key == "moon_phase" || key == "timezone_override") {
         v.moon_phase_override = ParseMoonPhaseOverride(value);
+    } else if (key == "dream_fire_override" || key == "dream_fire" || key == "hunters_dream_fire") {
+        v.dream_fire_override = ParseDreamFireOverride(value);
     } else if (key == "dlss_preset") {
         v.dlss_preset = (i == 0 || i == 5 || i == 6 || (i >= 10 && i <= 13)) ? i : 11;
     } else if (key == "upscaler_mip_bias" || key == "dlss_mip_offset" || key == "dlss_mip_bias") {
@@ -1460,6 +1462,7 @@ void Load() {
         {"BB_LAMP_BONFIRE", "lamp_bonfire_mode"},
         {"BB_URN_INCENSE_FIX", "urn_incense_fix"},
         {"BB_MOON_PHASE", "moon_phase_override"},
+        {"BB_DREAM_FIRE", "dream_fire_override"},
         {"BB_TEXTURE_QUALITY", "texture_quality"},       {"BB_SHADOW_QUALITY", "shadow_quality"},
         {"BB_LOW_LATENCY", "low_latency"},
         {"BB_UPSCALER_MIP_BIAS", "upscaler_mip_bias"},
@@ -1928,6 +1931,7 @@ void Save() {
     put("lamp_bonfire_mode", flag(v.lamp_bonfire_mode));
     put("urn_incense_fix", flag(v.urn_incense_fix));
     put("moon_phase_override", MoonPhaseOverrideIniValue(v.moon_phase_override.load()));
+    put("dream_fire_override", DreamFireOverrideIniValue(v.dream_fire_override.load()));
     put("dlss_preset", std::to_string(v.dlss_preset.load()));
     {
         const float mb = v.upscaler_mip_bias.load();
@@ -2246,6 +2250,41 @@ int ParseMoonPhaseOverride(const std::string& raw) noexcept {
         return static_cast<int>(parsed);
     }
     return MoonPhaseStoryDefault;
+}
+
+const char* DreamFireOverrideIniValue(int mode) noexcept {
+    static constexpr const char* names[DreamFireOverrideCount] = {
+        "default",
+        "off",
+        "on",
+    };
+    return names[ClampDreamFireOverride(mode)];
+}
+
+int ParseDreamFireOverride(const std::string& raw) noexcept {
+    std::string lower;
+    lower.reserve(raw.size());
+    for (const char ch : raw) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            continue;
+        }
+        lower.push_back((ch >= 'A' && ch <= 'Z') ? char(ch - 'A' + 'a') : ch);
+    }
+    if (lower.empty() || lower == "default" || lower == "story" || lower == "auto") {
+        return DreamFireStoryDefault;
+    }
+    if (lower == "off" || lower == "calm" || lower == "false" || lower == "no") {
+        return DreamFireOff;
+    }
+    if (lower == "on" || lower == "burning" || lower == "fire" || lower == "true" || lower == "yes") {
+        return DreamFireOn;
+    }
+    char* end = nullptr;
+    const long parsed = std::strtol(lower.c_str(), &end, 10);
+    if (end && end != lower.c_str() && *end == '\0') {
+        return ClampDreamFireOverride(static_cast<int>(parsed));
+    }
+    return DreamFireStoryDefault;
 }
 
 } // namespace BbSettings
