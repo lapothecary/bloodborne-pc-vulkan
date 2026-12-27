@@ -6001,24 +6001,27 @@ bool InstallVisualMoonPhaseHook() {
 
 template <typename T>
 bool SafeReadMoon(u64 addr, T& out) noexcept {
-    if (addr < 0x10000ull || addr + sizeof(T) < addr) {
+    if (addr < 0x10000ull || (addr >> 48) != 0ull || addr + sizeof(T) < addr) {
         return false;
     }
     const bool in_elf = (addr >= ImageBase && addr + sizeof(T) <= ImageBase + 0x5800000ull);
-    if (!in_elf && !runtime_memory_is_mapped(static_cast<std::uintptr_t>(addr), sizeof(T))) {
-        return false;
+    if (in_elf || runtime_memory_is_mapped(static_cast<std::uintptr_t>(addr), sizeof(T)) != 0) {
+        std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
+        return true;
     }
-    std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
-    return true;
+    // MAIN heap singletons (WorldChrMan, CurrentMapList, MenuMan, WorldMapPieceMan, WorldObjMan,
+    // WorldSfxMan) live outside DMEM tracked by runtime_memory_is_mapped(): probe fault-safely
+    // via process_vm_readv on Linux / ReadProcessMemory via posix_win32.cpp on Windows.
+    iovec local_iov{&out, sizeof(T)};
+    iovec remote_iov{reinterpret_cast<void*>(addr), sizeof(T)};
+    return ::process_vm_readv(::getpid(), &local_iov, 1, &remote_iov, 1, 0) ==
+           static_cast<ssize_t>(sizeof(T));
 }
 
 template <typename T>
 bool SafeWriteMoon(u64 addr, const T& val) noexcept {
-    if (addr < 0x10000ull || addr + sizeof(T) < addr) {
-        return false;
-    }
-    const bool in_elf = (addr >= ImageBase && addr + sizeof(T) <= ImageBase + 0x5800000ull);
-    if (!in_elf && !runtime_memory_is_mapped(static_cast<std::uintptr_t>(addr), sizeof(T))) {
+    T probe{};
+    if (!SafeReadMoon(addr, probe)) {
         return false;
     }
     std::memcpy(reinterpret_cast<void*>(addr), &val, sizeof(T));
@@ -7544,7 +7547,7 @@ void Install(RangeCallback on_gpu_range_allocated) {
                         : "not installed");
         std::printf("Guest hooks: Visual-only Moon Phase override %s\n",
                     InstallVisualMoonPhaseHook()
-                        ? "on (0x013CFD80, 8 visual sites + SetMapPartDisp 0x013CA850)"
+                        ? "on (0x013CFD80, 8 visual sites + SetEntityDisp 0x013CA580 + SetObjEnable 0x013CABD0 + MapSfx 0x01315E50/FA0)"
                         : "not installed");
         std::printf("Guest hooks: XeGTAO full-res bilateral upscale %s\n",
                     InstallXeGtaoUpscaleHook() ? "on (all zones, 0xe68639 + 0xe669a0)"
