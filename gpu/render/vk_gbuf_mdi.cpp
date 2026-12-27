@@ -69,12 +69,14 @@ struct alignas(16) PointLightHiZSlotGpu {
     u32 out_count;
     u32 in_gen;
     u32 pad_in[3];
-    u8 pad_tail[2048u - 0x480u];
+    float cam_fwd[4]; // .xyz = unit world-space camera forward (+cw dir), .w = 1.0 valid
+    u8 pad_tail[2048u - 0x490u];
 };
 static_assert(sizeof(PointLightHiZSlotGpu) == 2048u, "PointLightHiZSlotGpu is 2048 B");
 static_assert(offsetof(PointLightHiZSlotGpu, spheres) == 0x060u);
 static_assert(offsetof(PointLightHiZSlotGpu, vis_lo) == 0x460u);
 static_assert(offsetof(PointLightHiZSlotGpu, in_gen) == 0x470u);
+static_assert(offsetof(PointLightHiZSlotGpu, cam_fwd) == 0x480u);
 
 std::mutex g_gbuf_mdi_inst_mutex;
 VkGbufMdiPass* g_gbuf_mdi_active = nullptr;
@@ -320,6 +322,22 @@ void VkGbufMdiPass::RecordPointLightHiZCull(const GbufMdiFrameSubmit& frame,
     gpu_slot->out_gen = 0u;
     gpu_slot->out_count = 0u;
     gpu_slot->in_gen = static_cast<u32>(query.query_gen);
+    const float fx = frame.vp_row3[0];
+    const float fy = frame.vp_row3[1];
+    const float fz = frame.vp_row3[2];
+    const float flen = std::sqrt(fx * fx + fy * fy + fz * fz);
+    if (std::isfinite(flen) && flen > 1.0e-4f) {
+        const float inv_f = 1.0f / flen;
+        gpu_slot->cam_fwd[0] = fx * inv_f;
+        gpu_slot->cam_fwd[1] = fy * inv_f;
+        gpu_slot->cam_fwd[2] = fz * inv_f;
+        gpu_slot->cam_fwd[3] = 1.0f;
+    } else {
+        gpu_slot->cam_fwd[0] = 0.0f;
+        gpu_slot->cam_fwd[1] = 0.0f;
+        gpu_slot->cam_fwd[2] = 0.0f;
+        gpu_slot->cam_fwd[3] = 0.0f;
+    }
 
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
         prof->Mark(0x9A720B06ULL,

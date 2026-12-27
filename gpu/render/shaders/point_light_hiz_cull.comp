@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Enhanced Dynamic Shadows Phase 2: Conservative GPU Hi-Z Point-Light Sphere Occlusion Culler.
+// Enhanced Dynamic Shadows Phase 2: Exact Conservative GPU Hi-Z Point-Light Sphere Culler.
 //
-// Tests up to 64 promoted point-light influence spheres (world-space AABB around padded sphere
-// `r_test = radius * 1.10 + 0.50`) against VkGbufMdiPass's current-frame Forward-Z Max-Z Hi-Z
-// pyramid (`1024x512`, 11 mips) using 1:1 projection math with `gbuf_cull.comp`.
+// Tests up to 64 promoted point-light influence spheres (`r_test = radius * 1.05 + 0.35 m`) against
+// VkGbufMdiPass's current-frame Forward-Z Max-Z Hi-Z pyramid (`1024x512`, 11 mips) with:
+//   1. Exact analytic minimum perspective depth (`p_plane_near = center - cam_fwd * r_test` and
+//      `p_ray_near = center - normalize(center - eye) * r_test`) — zero sqrt(3) cube-corner bloat!
+//   2. Exact Mara-McGuire 2D tangent-silhouette projection of the 3D sphere onto screen UV — zero
+//      axis-aligned cube-corner sky bleed!
+//   3. Finer <= 4x4 texel Hi-Z sampling (1-2 mips sharper than 2x2) with conservative 3D-cone +
+//      ellipse corner rejection on >= 3x3 grids.
 //
 // Strict fail-open contract:
-//   - Camera inside padded box `[bmin - 0.75, bmax + 0.75]` -> VISIBLE.
-//   - Any of the 8 corners with `cw <= 0.05` or `box_min_z <= 0.0` -> VISIBLE.
-//   - Entire projected box off-screen (handled by CPU frustum cull) -> VISIBLE.
-//   - Occluded ONLY when `box_min_z > hiz_max + 1e-5` across the entire covered 2x2 PoT mip footprint.
+//   - Camera within `r_test + 0.75 m` of sphere center, invalid `cam_fwd`/basis, `Lxz <= r_test`
+//     or `Lyz <= r_test`, `cw <= 0.05`, `sphere_min_z <= 0.0`, or off-screen -> VISIBLE.
+//   - Occluded ONLY when `sphere_min_z > hiz_max + 1e-5` across all covered sphere texels.
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
 
@@ -33,65 +37,129 @@ layout(std430, set = 0, binding = 1) buffer PointLightHiZBuf {
     uint pad_in0;
     uint pad_in1;
     uint pad_in2;
+    vec4 cam_fwd;              // .xyz = unit world-space camera forward (+cw dir), .w = 1.0 valid
 } buf;
 
+bool ProjectRelPoint(vec3 r, out vec2 out_uv, out float out_ndc_z) {
+    const float cw = fma(r.x, buf.vp_row3.x,
+                         fma(r.y, buf.vp_row3.y,
+                             fma(r.z, buf.vp_row3.z, buf.vp_row3.w)));
+    if (cw <= 0.05) {
+        out_uv = vec2(0.5);
+        out_ndc_z = 0.0;
+        return false;
+    }
+    const float cx = fma(r.x, buf.vp_row0.x,
+                         fma(r.y, buf.vp_row0.y,
+                             fma(r.z, buf.vp_row0.z, buf.vp_row0.w)));
+    const float cy = fma(r.x, buf.vp_row1.x,
+                         fma(r.y, buf.vp_row1.y,
+                             fma(r.z, buf.vp_row1.z, buf.vp_row1.w)));
+    const float cz = fma(r.x, buf.vp_row2.x,
+                         fma(r.y, buf.vp_row2.y,
+                             fma(r.z, buf.vp_row2.z, buf.vp_row2.w)));
+    const float inv_w = 1.0 / cw;
+    // Y-flipped PS4 GCN viewport (`height = -h`): uv.y = 0.5 - 0.5 * ndc.y.
+    out_uv = vec2(cx * inv_w * 0.5 + 0.5, 0.5 - cy * inv_w * 0.5);
+    out_ndc_z = cz * inv_w;
+    return true;
+}
+
+bool RayHitsSphereCone(vec2 uv, float jx, float jy, float inv_fx, float inv_fy,
+                       vec3 c_cam, float c_len2_m_r2) {
+    const float ndc_x = uv.x * 2.0 - 1.0;
+    const float ndc_y = 1.0 - uv.y * 2.0;
+    const vec3 d = vec3((ndc_x - jx) * inv_fx, (ndc_y - jy) * inv_fy, 1.0);
+    const float dc = dot(d, c_cam);
+    return (dc > 0.0) && ((dc * dc) >= (dot(d, d) * c_len2_m_r2));
+}
+
 bool IsSphereVisibleInHiZ(vec3 center, float r_test) {
-    if (buf.eye_xyz_valid.w <= 0.5 ||
+    if (buf.eye_xyz_valid.w <= 0.5 || buf.cam_fwd.w <= 0.5 ||
         buf.dims_mips_count_gen.x == 0u || buf.dims_mips_count_gen.y == 0u ||
         !(r_test > 0.0)) {
         return true;
     }
 
     const vec3 eye = buf.eye_xyz_valid.xyz;
-    const vec3 bmin = center - vec3(r_test);
-    const vec3 bmax = center + vec3(r_test);
-
-    // Near-camera safety: if camera lies inside padded box [bmin - 0.75, bmax + 0.75] -> VISIBLE.
-    const vec3 guard_min = bmin - vec3(0.75);
-    const vec3 guard_max = bmax + vec3(0.75);
-    if (all(greaterThanEqual(eye, guard_min)) && all(lessThanEqual(eye, guard_max))) {
+    const vec3 to_center = center - eye;
+    const float dist_c = length(to_center);
+    // Near-camera safety: camera inside or within 0.75 m of padded sphere -> VISIBLE.
+    if (dist_c <= (r_test + 0.75)) {
         return true;
     }
 
-    vec2 uv_min = vec2(1e30);
-    vec2 uv_max = vec2(-1e30);
-    float box_min_z = 1.0;
-
-    // Project all 8 world-space AABB corners with camera-relative ViewProj (1:1 with gbuf_cull.comp).
-    for (int i = 0; i < 8; ++i) {
-        const vec3 corner = vec3(
-            ((i & 1) != 0) ? bmax.x : bmin.x,
-            ((i & 2) != 0) ? bmax.y : bmin.y,
-            ((i & 4) != 0) ? bmax.z : bmin.z);
-        const vec3 r = corner - eye;
-        const float cw = fma(r.x, buf.vp_row3.x,
-                             fma(r.y, buf.vp_row3.y,
-                                 fma(r.z, buf.vp_row3.z, buf.vp_row3.w)));
-        if (cw <= 0.05) {
-            return true;
-        }
-        const float cx = fma(r.x, buf.vp_row0.x,
-                             fma(r.y, buf.vp_row0.y,
-                                 fma(r.z, buf.vp_row0.z, buf.vp_row0.w)));
-        const float cy = fma(r.x, buf.vp_row1.x,
-                             fma(r.y, buf.vp_row1.y,
-                                 fma(r.z, buf.vp_row1.z, buf.vp_row1.w)));
-        const float cz = fma(r.x, buf.vp_row2.x,
-                             fma(r.y, buf.vp_row2.y,
-                                 fma(r.z, buf.vp_row2.z, buf.vp_row2.w)));
-        const float inv_w = 1.0 / cw;
-        const float ndc_x = cx * inv_w;
-        const float ndc_y = cy * inv_w;
-        const float ndc_z = cz * inv_w;
-        // Y-flipped PS4 GCN viewport (`height = -h`): uv.y = 0.5 - 0.5 * ndc.y.
-        const vec2 uv = vec2(ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5);
-        uv_min = min(uv_min, uv);
-        uv_max = max(uv_max, uv);
-        box_min_z = min(box_min_z, ndc_z);
+    // 1. Exact analytic minimum perspective depth across the entire sphere (zero cube-corner bloat):
+    //    `p_plane_near = center - cam_fwd * r_test` minimizes clip.w (and therefore Forward-Z ndc_z)
+    //    strictly over all points ||P - center|| <= r_test; taking min with `p_ray_near` also guards
+    //    any tiny oblique projection term.
+    const vec3 cam_fwd = buf.cam_fwd.xyz;
+    vec2 dummy_uv;
+    float z_plane = 0.0;
+    float z_ray = 0.0;
+    if (!ProjectRelPoint(to_center - cam_fwd * r_test, dummy_uv, z_plane)) {
+        return true;
+    }
+    if (!ProjectRelPoint(to_center - (to_center / dist_c) * r_test, dummy_uv, z_ray)) {
+        return true;
+    }
+    const float sphere_min_z = min(z_plane, z_ray);
+    if (sphere_min_z <= 0.0) {
+        return true;
     }
 
-    // Off-screen (CPU frustum handles off-screen) or touching near plane -> conservatively VISIBLE.
-    if (uv_max.x < 0.0 || uv_min.x > 1.0 || uv_max.y < 0.0 || uv_min.y > 1.0 || box_min_z <= 0.0) {
+    // 2. Extract exact camera screen axes (right, up) and focal lengths (fx, fy) from vp_row0..1.
+    const float jx = dot(buf.vp_row0.xyz, cam_fwd);
+    const float jy = dot(buf.vp_row1.xyz, cam_fwd);
+    const vec3 r0_orth = buf.vp_row0.xyz - jx * cam_fwd;
+    const vec3 r1_orth = buf.vp_row1.xyz - jy * cam_fwd;
+    const float fx = length(r0_orth);
+    const float fy = length(r1_orth);
+    if (fx <= 1e-4 || fy <= 1e-4) {
+        return true;
+    }
+    const vec3 cam_right = r0_orth / fx;
+    const vec3 cam_up = r1_orth / fy;
+
+    // 3. Exact Mara-McGuire 2D perspective bounding rectangle of the 3D sphere using its 4
+    //    exact silhouette tangent points in the X-Z and Y-Z camera planes.
+    const float vx = dot(to_center, cam_right);
+    const float vy = dot(to_center, cam_up);
+    const float vz = dot(to_center, cam_fwd);
+    const float r2 = r_test * r_test;
+    const float lxz2 = vx * vx + vz * vz;
+    const float lyz2 = vy * vy + vz * vz;
+    if (vz <= r_test || lxz2 <= r2 || lyz2 <= r2) {
+        return true;
+    }
+
+    const float tx_len = sqrt(lxz2 - r2);
+    const float ty_len = sqrt(lyz2 - r2);
+    const float inv_lxz2 = 1.0 / lxz2;
+    const float inv_lyz2 = 1.0 / lyz2;
+
+    const vec3 a_xz = vx * cam_right + vz * cam_fwd;
+    const vec3 b_xz = vz * cam_right - vx * cam_fwd;
+    const vec3 a_yz = vy * cam_up + vz * cam_fwd;
+    const vec3 b_yz = vz * cam_up - vy * cam_fwd;
+
+    const vec3 t_r0 = (tx_len * tx_len * inv_lxz2) * a_xz + (tx_len * r_test * inv_lxz2) * b_xz + vy * cam_up;
+    const vec3 t_r1 = (tx_len * tx_len * inv_lxz2) * a_xz - (tx_len * r_test * inv_lxz2) * b_xz + vy * cam_up;
+    const vec3 t_u0 = (ty_len * ty_len * inv_lyz2) * a_yz + (ty_len * r_test * inv_lyz2) * b_yz + vx * cam_right;
+    const vec3 t_u1 = (ty_len * ty_len * inv_lyz2) * a_yz - (ty_len * r_test * inv_lyz2) * b_yz + vx * cam_right;
+
+    vec2 uv_r0, uv_r1, uv_u0, uv_u1;
+    float z_tmp;
+    if (!ProjectRelPoint(t_r0, uv_r0, z_tmp) || !ProjectRelPoint(t_r1, uv_r1, z_tmp) ||
+        !ProjectRelPoint(t_u0, uv_u0, z_tmp) || !ProjectRelPoint(t_u1, uv_u1, z_tmp)) {
+        return true;
+    }
+
+    const vec2 uv_min = min(min(uv_r0, uv_r1), min(uv_u0, uv_u1));
+    const vec2 uv_max = max(max(uv_r0, uv_r1), max(uv_u0, uv_u1));
+
+    // Off-screen (CPU frustum handles off-screen) -> conservatively VISIBLE.
+    if (uv_max.x < 0.0 || uv_min.x > 1.0 || uv_max.y < 0.0 || uv_min.y > 1.0) {
         return true;
     }
 
@@ -103,7 +171,8 @@ bool IsSphereVisibleInHiZ(vec3 center, float r_test) {
     const ivec2 p0_min = clamp(ivec2(floor(fmin - 0.5)), ivec2(0), mip0_sz - ivec2(1));
     const ivec2 p0_max = clamp(ivec2(floor(fmax + 0.5)), ivec2(0), mip0_sz - ivec2(1));
 
-    // Exact smallest PoT mip where 2x2 fetch covers 100% of [p0_min..p0_max] (at most +1 bump).
+    // Start at exact 2x2 PoT mip, then refine 1-2 mips finer so covered footprint stays <= 4x4
+    // (at most 16 texelFetch calls, avoiding sky/roof bleed from coarse 128x128..256x256 texels).
     const int span = max(p0_max.x - p0_min.x, p0_max.y - p0_min.y);
     int mip = clamp((span > 0) ? findMSB(span) : 0, 0, max_mip);
     if (mip < max_mip &&
@@ -111,20 +180,67 @@ bool IsSphereVisibleInHiZ(vec3 center, float r_test) {
          ((p0_max.y >> mip) - (p0_min.y >> mip)) > 1)) {
         mip += 1;
     }
+    for (int step = 0; step < 2; ++step) {
+        if (mip > 0 &&
+            (((p0_max.x >> (mip - 1)) - (p0_min.x >> (mip - 1))) <= 3) &&
+            (((p0_max.y >> (mip - 1)) - (p0_min.y >> (mip - 1))) <= 3)) {
+            mip -= 1;
+        }
+    }
 
-    const ivec2 mip_max = max((mip0_sz >> mip) - ivec2(1), ivec2(0));
+    const ivec2 mip_sz = max(mip0_sz >> mip, ivec2(1));
+    const ivec2 mip_max = mip_sz - ivec2(1);
     const ivec2 tmin = clamp(p0_min >> mip, ivec2(0), mip_max);
     const ivec2 tmax = clamp(p0_max >> mip, ivec2(0), mip_max);
 
-    const float d00 = texelFetch(hiz_tex, ivec2(tmin.x, tmin.y), mip).r;
-    const float d10 = texelFetch(hiz_tex, ivec2(tmax.x, tmin.y), mip).r;
-    const float d01 = texelFetch(hiz_tex, ivec2(tmin.x, tmax.y), mip).r;
-    const float d11 = texelFetch(hiz_tex, ivec2(tmax.x, tmax.y), mip).r;
-    const float hiz_max = max(max(d00, d10), max(d01, d11));
+    const bool use_corner_mask = ((tmax.x - tmin.x) >= 2) && ((tmax.y - tmin.y) >= 2);
+    const vec2 uv_c = 0.5 * (uv_min + uv_max);
+    const vec2 inv_rad_uv = 1.0 / max(0.5 * (uv_max - uv_min), vec2(1e-5));
+    const vec2 inv_mip_sz = 1.0 / vec2(mip_sz);
+    const vec2 pad_uv = 0.5 / vec2(mip0_sz);
+    const bool cone_ok = (abs(buf.vp_row3.w) < 1e-4);
+    const float inv_fx = 1.0 / fx;
+    const float inv_fy = 1.0 / fy;
+    const vec3 c_cam = vec3(vx, vy, vz);
+    const float c_len2_m_r2 = max(dot(c_cam, c_cam) - r2, 0.0);
 
-    // Forward-Z (`eLessOrEqual`, 0 = near, 1 = far/sky): occluded ONLY when the closest point
-    // on the inflated influence sphere box lies strictly behind the farthest occluder pixel.
-    return !(box_min_z > hiz_max + 1e-5);
+    float hiz_max = 0.0;
+    bool any_sampled = false;
+    for (int ty = tmin.y; ty <= tmax.y; ++ty) {
+        for (int tx = tmin.x; tx <= tmax.x; ++tx) {
+            if (use_corner_mask) {
+                const vec2 cmin = vec2(tx, ty) * inv_mip_sz - pad_uv;
+                const vec2 cmax = vec2(tx + 1, ty + 1) * inv_mip_sz + pad_uv;
+                const vec2 closest = clamp(uv_c, cmin, cmax);
+                const vec2 ell_d = (closest - uv_c) * inv_rad_uv;
+                bool keep_texel = (dot(ell_d, ell_d) <= 1.15);
+                // Also verify exact 3D cone on tilted perspective ellipses so corner spheres never
+                // drop a silhouette texel even when normalized ellipse d2 > 1.15.
+                if (!keep_texel && cone_ok) {
+                    keep_texel =
+                        RayHitsSphereCone(closest, jx, jy, inv_fx, inv_fy, c_cam, c_len2_m_r2) ||
+                        RayHitsSphereCone(vec2(cmin.x, cmin.y), jx, jy, inv_fx, inv_fy, c_cam, c_len2_m_r2) ||
+                        RayHitsSphereCone(vec2(cmax.x, cmin.y), jx, jy, inv_fx, inv_fy, c_cam, c_len2_m_r2) ||
+                        RayHitsSphereCone(vec2(cmin.x, cmax.y), jx, jy, inv_fx, inv_fy, c_cam, c_len2_m_r2) ||
+                        RayHitsSphereCone(vec2(cmax.x, cmax.y), jx, jy, inv_fx, inv_fy, c_cam, c_len2_m_r2);
+                }
+                if (!keep_texel) {
+                    continue;
+                }
+            }
+            const float d = texelFetch(hiz_tex, ivec2(tx, ty), mip).r;
+            hiz_max = max(hiz_max, d);
+            any_sampled = true;
+        }
+    }
+
+    if (!any_sampled) {
+        return true;
+    }
+
+    // Forward-Z (`eLessOrEqual`, 0 = near, 1 = far/sky): occluded ONLY when the exact nearest
+    // point on the padded sphere lies strictly behind the farthest occluder pixel in the footprint.
+    return !(sphere_min_z > hiz_max + 1e-5);
 }
 
 void main() {

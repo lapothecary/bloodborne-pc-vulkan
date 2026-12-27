@@ -432,10 +432,10 @@ inline constexpr std::uint64_t kDynShadowHizMaxStaleFrames = 6ull;
 inline constexpr float kDynShadowHizCamTurnDotMin = 0.985f; // ~10 deg/frame guard
 inline constexpr float kDynShadowHizCamStepMaxM = 1.50f;
 
-/// Conservative padded sphere radius (`r_test = radius * 1.10 + 0.50 m`) so any light whose
+/// Conservative padded sphere radius (`r_test = radius * 1.05 + 0.35 m`) so any light whose
 /// illumination or shadow spills around a corner or through a doorway projects onto visible pixels.
 [[nodiscard]] constexpr float ComputeDynShadowHizTestRadius(float radius) noexcept {
-    return std::max(0.0f, radius) * 1.10f + 0.50f;
+    return std::max(0.0f, radius) * 1.05f + 0.35f;
 }
 
 /// Hard fail-open bypass: never Hi-Z-cull player-held lights (Torch / Hand Lantern) or lights
@@ -443,6 +443,14 @@ inline constexpr float kDynShadowHizCamStepMaxM = 1.50f;
 [[nodiscard]] constexpr bool ShouldBypassDynShadowHizCull(bool is_player_held, float d_player,
                                                           float radius) noexcept {
     return is_player_held || (d_player <= 4.0f) || (d_player <= (radius + 1.5f));
+}
+
+/// Decouples GPU Hi-Z query submission from occlusion application so Frame 0 bootstrap (before the
+/// first GPU readback arrives) and transient camera-turn fail-open guards NEVER starve the GPU
+/// query stream into a stale deadlock.
+[[nodiscard]] constexpr bool ShouldSubmitDynShadowHizQuery(bool hiz_cull_enabled, bool bypass_hiz,
+                                                           bool balanced_blocked) noexcept {
+    return hiz_cull_enabled && !bypass_hiz && !balanced_blocked;
 }
 
 /// Fail-open camera guard: rapid camera rotation (`dot < 0.985`, > ~10 deg/frame), camera teleport

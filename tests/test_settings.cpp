@@ -1631,10 +1631,10 @@ int main() {
 
         //    6e. Phase 2 GPU Hi-Z Point-Light Sphere Occlusion Culling policy:
         {
-            // Conservative padded sphere radius: r_test = r * 1.10 + 0.50 m.
-            assert(std::fabs(ComputeDynShadowHizTestRadius(0.0f) - 0.50f) < 1e-5f);
-            assert(std::fabs(ComputeDynShadowHizTestRadius(6.0f) - 7.10f) < 1e-5f);
-            assert(std::fabs(ComputeDynShadowHizTestRadius(10.0f) - 11.50f) < 1e-5f);
+            // Conservative padded sphere radius: r_test = r * 1.05 + 0.35 m.
+            assert(std::fabs(ComputeDynShadowHizTestRadius(0.0f) - 0.35f) < 1e-5f);
+            assert(std::fabs(ComputeDynShadowHizTestRadius(6.0f) - 6.65f) < 1e-5f);
+            assert(std::fabs(ComputeDynShadowHizTestRadius(10.0f) - 10.85f) < 1e-5f);
 
             // Fail-open bypass: player-held, d <= 4.0 m, or d <= radius + 1.5 m -> ALWAYS bypass.
             assert(ShouldBypassDynShadowHizCull(true, 12.0f, 4.0f));   // Torch/Lantern
@@ -1643,6 +1643,22 @@ int main() {
             assert(ShouldBypassDynShadowHizCull(false, 11.0f, 10.0f)); // d < r + 1.5 m
             assert(!ShouldBypassDynShadowHizCull(false, 7.6f, 6.0f));  // outside r + 1.5 m -> eligible
             assert(!ShouldBypassDynShadowHizCull(false, 12.0f, 6.0f)); // distant wall-occluded lamp -> eligible
+
+            // Bootstrap & fail-open decoupling regression (Bug #1):
+            // Even when `hiz_fail_open == true` (Frame 0 before first GPU readback, or sharp
+            // camera turn), eligible lights MUST STILL submit queries to the GPU (`true`) while
+            // never marking themselves occluded (`hiz_blocked == false`, counter reset to 0).
+            const bool fail_open_frame0 = true;
+            const bool submit_q = ShouldSubmitDynShadowHizQuery(
+                /*hiz_cull_enabled=*/true, /*bypass_hiz=*/false, /*balanced_blocked=*/false);
+            assert(submit_q);
+            const std::uint8_t occ_frame0 =
+                UpdateDynShadowHizOcclusionFrames(6u, /*visible=*/false, fail_open_frame0);
+            const bool hiz_blocked_frame0 = !fail_open_frame0 && (occ_frame0 >= kDynShadowHizHideFrames);
+            assert(occ_frame0 == 0u && !hiz_blocked_frame0);
+            assert(!ShouldSubmitDynShadowHizQuery(false, false, false)); // disabled env -> no query
+            assert(!ShouldSubmitDynShadowHizQuery(true, true, false));   // bypassed near/player -> no query
+            assert(!ShouldSubmitDynShadowHizQuery(true, false, true));   // balanced-blocked NPC -> no query
 
             // Asymmetric hysteresis: 6 consecutive occluded frames to hide, 0 frames to re-appear!
             std::uint8_t occ = 0u;

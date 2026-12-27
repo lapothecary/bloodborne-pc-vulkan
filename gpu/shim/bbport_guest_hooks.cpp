@@ -3457,8 +3457,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         g_dyn_hiz_last_applied_gen = hiz_res.query_gen;
         if (!g_dyn_hiz_active_logged.exchange(true, std::memory_order_relaxed)) {
             std::printf("[DynShadow] GPU Hi-Z point-light occlusion culling active "
-                        "(reusing VkGbufMdiPass 1024x512 Max-Z pyramid, r_pad=1.10x+0.50m, "
-                        "6-frame hyst)\n");
+                        "(reusing VkGbufMdiPass 1024x512 Max-Z pyramid, r_pad=1.05x+0.35m, "
+                        "4x4 sphere, 6-frame hyst)\n");
         }
         const u32 n_res = std::min<u32>(hiz_res.count, u32(BbGuestHooks::kDynShadowHizMaxLights));
         for (u32 k = 0u; k < n_res; ++k) {
@@ -3876,22 +3876,29 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         }
 
         // Phase 2: GPU Hi-Z Point-Light Sphere Occlusion Culling (strictly for promoted lights
-        // outside near-player fail-open zone; always re-queried every frame even while occluded so
-        // stepping around a corner disoccludes in 0 frames).
+        // outside near-player fail-open zone).
+        // CRITICAL: Decouple occlusion-application fail-open from GPU query submission so Frame 0
+        // bootstrap (`!have_hiz_res`) and sharp camera turns (`cam_hiz_guard`) ALWAYS keep feeding
+        // `hiz_query` to the GPU (preventing a bootstrap/stale deadlock), while occluded lights
+        // also keep re-submitting every frame for 0-frame disocclusion when stepping around corners.
         const bool bypass_hiz =
             !hiz_cull_enabled ||
             BbDynShadow::ShouldBypassDynShadowHizCull(is_player_held, d_player, radius);
         if (bypass_hiz || hiz_fail_open || balanced_blocked) {
             slot.hiz_occluded_frames = 0u;
-        } else if (hiz_query.count < BbGuestHooks::kDynShadowHizMaxLights) {
-            const u32 qi = hiz_query.count++;
-            hiz_query.spheres[qi * 4u + 0u] = orig_world[0];
-            hiz_query.spheres[qi * 4u + 1u] = orig_world[1];
-            hiz_query.spheres[qi * 4u + 2u] = orig_world[2];
-            hiz_query.spheres[qi * 4u + 3u] = BbDynShadow::ComputeDynShadowHizTestRadius(radius);
-            hiz_query.slot_ids[qi] = static_cast<u16>(sidx);
-        } else {
-            slot.hiz_occluded_frames = 0u; // Batch cap overflow -> fail-open
+        }
+        if (BbDynShadow::ShouldSubmitDynShadowHizQuery(hiz_cull_enabled, bypass_hiz,
+                                                       balanced_blocked)) {
+            if (hiz_query.count < BbGuestHooks::kDynShadowHizMaxLights) {
+                const u32 qi = hiz_query.count++;
+                hiz_query.spheres[qi * 4u + 0u] = orig_world[0];
+                hiz_query.spheres[qi * 4u + 1u] = orig_world[1];
+                hiz_query.spheres[qi * 4u + 2u] = orig_world[2];
+                hiz_query.spheres[qi * 4u + 3u] = BbDynShadow::ComputeDynShadowHizTestRadius(radius);
+                hiz_query.slot_ids[qi] = static_cast<u16>(sidx);
+            } else {
+                slot.hiz_occluded_frames = 0u; // Batch cap overflow -> fail-open
+            }
         }
         const bool hiz_blocked =
             !bypass_hiz && !hiz_fail_open && !balanced_blocked &&
@@ -4397,11 +4404,12 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         const int ext_bank_faces = std::max(0, used_faces - 48);
         std::printf("  [SUMMARY] face_cap=%d used_faces=%d ext_bank_faces=%d "
                     "cubes=%d/%d (native=%d promo=%d fade=%d spots=%d) max_total=%d ext=%d "
-                    "hiz_occl=%d\n",
+                    "hiz_q=%u hiz_rb=%d hiz_occl=%d\n",
                     face_cap, used_faces, ext_bank_faces,
                     native_shadow_count + promoted_this_frame + fadeout_this_frame,
                     pool_avail_cubes, native_shadow_count, promoted_this_frame, fadeout_this_frame,
-                    spot_shadow_faces, max_total, int(ext_faces_active), hiz_occl_count);
+                    spot_shadow_faces, max_total, int(ext_faces_active), hiz_query.count,
+                    int(hiz_fresh), hiz_occl_count);
     }
 
     if ((ts_pub.flags & (BbDynShadow::kLocalShadowFlagHasPlayerTorch |
