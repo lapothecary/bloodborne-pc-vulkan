@@ -504,6 +504,16 @@ int main() {
     static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(304090, 0, 23, 23, true, false));
     static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(118000, 0, 23, 23, false, false));
 
+    // 1b. Issue #71: SpEffect heal guard (0x013D5310) MUST suppress non-negative hp_delta
+    //     (SpEffect 110 bonfire reset heal = +maxHp) while letting real SpEffect damage
+    //     (poison/rapid poison/frenzy/bleed, hp_delta < 0) register normally.
+    static_assert(BbLampBonfire::Vma::PushSpEffectAttackHit == 0x013D5310ULL);
+    static_assert(BbLampBonfire::ShouldSuppressSpEffectAttackHit(1000));
+    static_assert(BbLampBonfire::ShouldSuppressSpEffectAttackHit(1));
+    static_assert(BbLampBonfire::ShouldSuppressSpEffectAttackHit(0));
+    static_assert(!BbLampBonfire::ShouldSuppressSpEffectAttackHit(-1));
+    static_assert(!BbLampBonfire::ShouldSuppressSpEffectAttackHit(-500));
+
     // 2. EMEVD boss entity_id extractor: build synthetic 64-bit EVD\0 buffers mirroring split-file
     //    Chalice Dungeons (m29.emevd + m29_01_19_34.emevd EV 0) and Story/DLC direct boss events.
     {

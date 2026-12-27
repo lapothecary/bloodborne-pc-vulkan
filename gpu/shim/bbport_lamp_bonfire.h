@@ -41,6 +41,7 @@ inline constexpr std::uint64_t TalkListSsoStr2       = 0x0557F3A0; // Global SSO
 inline constexpr std::uint64_t IsEventFlag           = 0x01399BF0; // u8(void* unused_or_mgr, s32 flag_id)
 inline constexpr std::uint64_t SetEventFlag          = 0x013CFCC0; // void(void* event_flag_man, s32 flag_id, u8 value)
 inline constexpr std::uint64_t GetEventFlagRange     = 0x013CFD80; // u32(void* event_flag_man, s32 base_flag, s32 bit_count)
+inline constexpr std::uint64_t PushSpEffectAttackHit = 0x013D5310; // u8(void* attack_hit_list, void* victim_chr, s32 hp_delta) — sole caller 0x01A2FEFF (UpdateSpEffectHp)
 inline constexpr std::uint64_t FindObjByEntityId     = 0x013C99E0; // void*(s32 entity_id) -> ObjIns*
 inline constexpr std::uint64_t CreateOneShotSfx      = 0x01319E10; // void(void* unused, s32 eid, s32 dmy, s32 sfx_id) — EMEVD 2006[03]
 inline constexpr std::uint64_t SetObjectHitEnable    = 0x013CA580; // u8(s32 entity_id, s32 enable) — EMEVD 2005[3] Havok collision toggle
@@ -1226,6 +1227,17 @@ struct alignas(16) PerInstanceNpcParamOverride {
 };
 static_assert(Vma::NpcParamBonfireFlagsOff + sizeof(std::uint32_t) <= Vma::NpcParamRowSize,
               "NpcParam isSkipBonfireReset flags must fit within NpcParamRowSize");
+
+// Bloodborne's ChrDamageModule::UpdateSpEffectHp (0x01A2FA40) calls EventMan::PushSpEffectAttackHit
+// (0x013D5310) whenever hp_delta != 0, including positive heals such as SpEffect 110 (bonfire reset
+// full-heal, changeHpRate = -100%, hp_delta = +maxHp). 0x013D5310 hardcodes the local player (10000)
+// as attacker and records a negative-damage hit that EMEVD 3[23] IfAttackedWithDamageType(dmgType=0,
+// 0x01450690) treats as a real player attack — killing Brador in his locked cell (EV 13500944) and
+// aggroing Alfred (EV 12400592) and other friendly NPCs after resting at lamps (refs #71).
+// Real SpEffect damage (poison, rapid poison, frenzy, bleed) has hp_delta < 0 and passes through.
+constexpr bool ShouldSuppressSpEffectAttackHit(std::int32_t hp_delta) noexcept {
+    return hp_delta >= 0;
+}
 
 // ============================================================================
 // 8. Runtime Lifecycle API (Implemented in bbport_lamp_bonfire.cpp)

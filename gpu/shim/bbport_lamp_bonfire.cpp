@@ -73,6 +73,14 @@ constexpr std::array<u8, 8> kPrologueSetEventFlag = {
 constexpr std::array<u8, 8> kPrologueOpenGenericDialog = {
     0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56};
 
+// Exact first 8 bytes of EventMan::PushSpEffectAttackHit (0x013D5310):
+//   55          push rbp
+//   48 89 e5    mov rbp, rsp
+//   41 57       push r15
+//   41 56       push r14
+constexpr std::array<u8, 8> kProloguePushSpEffectAttackHit = {
+    0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56};
+
 // Main menu TalkList slot IDs.
 namespace MainSlot {
 constexpr s32 Travel         = 1;
@@ -2360,6 +2368,21 @@ void BB_GAME_ABI OnSetEventFlag(u64, const Core::GuestRegisterSnapshot* regs) {
                  flag_id, return_point_id, is_chalice ? 1 : 0, packed_map, pos[0], pos[1], pos[2]);
 }
 
+// ---- Guest Hook 3: EventMan::PushSpEffectAttackHit (0x013D5310) ----
+// Thread-safe zero-global-state guard: when hp_delta >= 0 (SpEffect heal such as bonfire reset
+// SpEffect 110, NOT poison/frenzy/bleed where hp_delta < 0), clear rsi (victim ChrIns*) to 0 so
+// 0x013D5338 (`test r14, r14; je 0x13d538a`) takes its native null-victim early return without
+// recording a bogus player attack hit on friendly NPCs (refs #71).
+void BB_GAME_ABI OnPushSpEffectAttackHit(u64, const Core::GuestRegisterSnapshot* regs) {
+    if (!regs) {
+        return;
+    }
+    const s32 hp_delta = static_cast<s32>(regs->rdx & 0xFFFFFFFFu);
+    if (ShouldSuppressSpEffectAttackHit(hp_delta)) {
+        const_cast<Core::GuestRegisterSnapshot*>(regs)->rsi = 0u;
+    }
+}
+
 } // namespace
 
 // ---- Public Runtime API ----
@@ -2369,6 +2392,7 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     g_image_size.store(size, std::memory_order_release);
     bool flag_hook_ok = false;
     bool dlg_hook_ok = false;
+    bool sp_heal_hook_ok = false;
     if (image && Vma::SetEventFlag + kPrologueSetEventFlag.size() <= size &&
         std::memcmp(image + Vma::SetEventFlag, kPrologueSetEventFlag.data(),
                     kPrologueSetEventFlag.size()) == 0) {
@@ -2385,10 +2409,21 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
             std::span<const u8>(kPrologueOpenGenericDialog.data(), kPrologueOpenGenericDialog.size()),
             Vma::OpenGenericDialog, &OnOpenGenericDialog, &g_skip_open_generic_dialog);
     }
+    if (image && Vma::PushSpEffectAttackHit + kProloguePushSpEffectAttackHit.size() <= size &&
+        std::memcmp(image + Vma::PushSpEffectAttackHit, kProloguePushSpEffectAttackHit.data(),
+                    kProloguePushSpEffectAttackHit.size()) == 0) {
+        sp_heal_hook_ok = Core::InstallGuestCodeHook(
+            image + Vma::PushSpEffectAttackHit,
+            std::span<const u8>(kProloguePushSpEffectAttackHit.data(),
+                                kProloguePushSpEffectAttackHit.size()),
+            Vma::PushSpEffectAttackHit, &OnPushSpEffectAttackHit);
+    }
     g_hook_ready.store(flag_hook_ok, std::memory_order_release);
-    std::fprintf(stderr, "[bb-lamp] 1.09 Rest-at-Lamps hooks: SetEventFlag=%s, AutoConfirm=%s (mode=%s)\n",
+    std::fprintf(stderr,
+                 "[bb-lamp] 1.09 Rest-at-Lamps hooks: SetEventFlag=%s, AutoConfirm=%s, SpEffectHealGuard=%s (mode=%s)\n",
                  flag_hook_ok ? "ok" : "MISMATCH",
                  dlg_hook_ok ? "ok" : "MISMATCH",
+                 sp_heal_hook_ok ? "ok" : "MISMATCH",
                  BbSettings::Get().lamp_bonfire_mode.load(std::memory_order_relaxed) ? "on" : "off");
 }
 
