@@ -312,8 +312,8 @@ void Scheduler::BeginRendering(const RenderState& state, u8 color_dont_care_mask
         .renderArea = {{0, 0}, {state.width, state.height}},
         .layerCount = state.num_layers,
         .colorAttachmentCount = state.num_color_attachments,
-        .pDepthAttachment = ds.has_depth ? &pass.depth : nullptr,
-        .pStencilAttachment = ds.has_stencil ? &pass.stencil : nullptr,
+        .pDepthAttachment = (ds.has_depth && ds.image_view) ? &pass.depth : nullptr,
+        .pStencilAttachment = (ds.has_stencil && ds.image_view) ? &pass.stencil : nullptr,
     };
     if (workers.empty()) {
         EnsureSubmissionProfileOpen();

@@ -441,6 +441,7 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline, bool is_in
         prepared_pass.generation = texture_cache.RegistryGeneration();
         prepared_pass.valid = (cur_gen == prepared_pass.generation);
     }
+    target_unregistered_mid_pass = false;
     // bbport: the G-buffer pass (5+ color targets) holds the scene depth, and its constants the
     // main camera (shadow passes bind the same layout with the light's camera). Exclude all
     // offscreen SYSTEX_Menu_* character portrait / preview G-buffers (square Profile/ChrMakeGrid/
@@ -1104,8 +1105,9 @@ void Rasterizer::BindColorAttachments(RenderState& state, const GraphicsPipeline
             attachment = {};
             continue;
         }
-        auto* image = &texture_cache.GetImage(image_id);
-        if (image->binding.needs_rebind) {
+        const bool live = texture_cache.IsImageLive(image_id);
+        auto* image = live ? &texture_cache.GetImage(image_id) : nullptr;
+        if (!image || image->binding.needs_rebind) [[unlikely]] {
             last_targets[cb].generation = ~0ULL; // FindImage may rewrite the description
             last_targets[cb].memo_slot = ~0u;
             fallback_cb_view_memo[cb] = {};
@@ -1116,8 +1118,19 @@ void Rasterizer::BindColorAttachments(RenderState& state, const GraphicsPipeline
             // Reconstruct `desc` cleanly from the live ColorBuffer register so stale sub-mip /
             // sub-slice offsets from a previous FindImage() call never leak into the rebound image.
             std::construct_at(&desc, regs.color_buffers[cb], CbExtent(cb));
-            image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
+            const VideoCore::ImageId rebound =
+                desc.info.guest_address != 0 ? texture_cache.FindImage(desc) : VideoCore::ImageId{};
+            if (!rebound || !texture_cache.IsImageLive(rebound)) {
+                image_id = {};
+                attachment = {};
+                continue;
+            }
+            image_id = bound_images.emplace_back(rebound);
             image = &texture_cache.GetImage(image_id);
+            if (VideoCore::True(image->flags & VideoCore::ImageFlagBits::DirectImmutable)) {
+                texture_cache.DemoteDirectImmutable(image_id);
+            }
+            image->binding.is_target = 1u;
         }
         texture_cache.UpdateImage(image_id);
         runtime.SetBackingSamples(image, key.color_samples[cb]);
@@ -1232,14 +1245,38 @@ void Rasterizer::BindColorAttachments(RenderState& state, const GraphicsPipeline
 
 void Rasterizer::BindDepthAttachment(RenderState& state, bool reduced, TargetRedirect& redirect) {
     auto& attachment = state.depth_stencil_attachment;
-    const auto image_id = db_desc.first;
+    auto& [image_id, desc] = db_desc;
     if (!image_id) {
         attachment = {};
         return;
     }
     const auto& regs = Regs();
-    const auto& desc = db_desc.second;
     const auto htile_address = regs.depth_htile_data_base.GetAddress();
+    const bool live = texture_cache.IsImageLive(image_id);
+    if (!live || texture_cache.GetImageUntouched(image_id).binding.needs_rebind) [[unlikely]] {
+        last_targets[Gcn::NUM_COLOR_BUFFERS].generation = ~0ULL;
+        last_targets[Gcn::NUM_COLOR_BUFFERS].memo_slot = ~0u;
+        fallback_db_view_memo = {};
+        prepared_pass.valid = false;
+        if (active_db_uid != 0 && active_db_uid < direct_target_cache.size()) {
+            direct_target_cache[active_db_uid].registry_generation = ~0ULL;
+        }
+        std::construct_at(&desc, regs.depth_buffer, regs.depth_view, regs.depth_control,
+                          htile_address, DbExtent());
+        const VideoCore::ImageId rebound =
+            desc.info.guest_address != 0 ? texture_cache.FindImage(desc) : VideoCore::ImageId{};
+        if (!rebound || !texture_cache.IsImageLive(rebound)) {
+            image_id = {};
+            attachment = {};
+            return;
+        }
+        image_id = bound_images.emplace_back(rebound);
+        auto& rebound_img = texture_cache.GetImage(image_id);
+        if (VideoCore::True(rebound_img.flags & VideoCore::ImageFlagBits::DirectImmutable)) {
+            texture_cache.DemoteDirectImmutable(image_id);
+        }
+        rebound_img.binding.is_target = 1u;
+    }
     const u32 depth_memo_idx = desc.view_info.is_storage ? 1u : 0u;
     VideoCore::TextureCache::ViewMemo* view_memo = nullptr;
     if (active_db_uid != 0 && active_db_uid < direct_target_cache.size()) {

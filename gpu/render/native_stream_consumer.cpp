@@ -1104,6 +1104,8 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 }
                 if (r.upscaler->Enabled() && r.db_desc.first &&
                     r.db_desc.first == r.camera_motion->Depth() && r.cb_descs[0].first &&
+                    r.texture_cache.IsImageLive(r.cb_descs[0].first) &&
+                    r.texture_cache.IsImageLive(r.db_desc.first) &&
                     std::popcount(gkey.mrt_mask) <= 2) {
                     const auto& color = r.texture_cache.GetImage(r.cb_descs[0].first);
                     const auto& depth = r.texture_cache.GetImage(r.db_desc.first);
@@ -1136,29 +1138,47 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 // (`img.binding.needs_rebind`), external `EndRendering` (e.g. `OnBlendedSceneDraw`
                 // transitioning scene color to `eTransferSrcOptimal`), or cleared `begin_memo` /
                 // feedback-loop exit so `BeginRendering` restores attachment layouts cleanly.
-                bool need_mid_pass_begin = !r.begin_memo.valid || r.attachment_feedback_loop ||
+                bool need_prepare_targets = r.target_unregistered_mid_pass;
+                bool need_mid_pass_begin = need_prepare_targets || !r.begin_memo.valid ||
+                                           r.attachment_feedback_loop ||
                                            !r.scheduler.IsRenderingWith(r.begin_memo.state);
-                if (!need_mid_pass_begin) {
+                if (!need_prepare_targets) {
                     for (u32 c = 0; c < Gcn::NUM_COLOR_BUFFERS; ++c) {
                         if (const auto cid = r.cb_descs[c].first) {
-                            const auto& cimg = r.texture_cache.GetImageUntouched(cid);
-                            if (cimg.binding.is_bound || cimg.binding.needs_rebind) [[unlikely]] {
+                            if (!r.texture_cache.IsImageLive(cid)) [[unlikely]] {
+                                need_prepare_targets = true;
                                 need_mid_pass_begin = true;
                                 break;
+                            }
+                            const auto& cimg = r.texture_cache.GetImageUntouched(cid);
+                            if (cimg.binding.needs_rebind) [[unlikely]] {
+                                need_prepare_targets = true;
+                                need_mid_pass_begin = true;
+                                break;
+                            }
+                            if (cimg.binding.is_bound) [[unlikely]] {
+                                need_mid_pass_begin = true;
                             }
                         }
                     }
                 }
-                if (!need_mid_pass_begin && r.db_desc.first) {
-                    const auto& dimg = r.texture_cache.GetImageUntouched(r.db_desc.first);
-                    const Gcn::Regs* const ref_regs =
-                        (has_pass_regs_ && pass_regs_) ? pass_regs_.get() : &r.pipe_regs;
-                    const bool ro_depth = !r.db_desc.second.view_info.is_storage &&
-                                          !(dimg.info.props.has_stencil &&
-                                            ref_regs->WritesStencil());
-                    if (dimg.binding.needs_rebind || (dimg.binding.is_bound && !ro_depth))
-                        [[unlikely]] {
+                if (!need_prepare_targets && r.db_desc.first) {
+                    if (!r.texture_cache.IsImageLive(r.db_desc.first)) [[unlikely]] {
+                        need_prepare_targets = true;
                         need_mid_pass_begin = true;
+                    } else {
+                        const auto& dimg = r.texture_cache.GetImageUntouched(r.db_desc.first);
+                        const Gcn::Regs* const ref_regs =
+                            (has_pass_regs_ && pass_regs_) ? pass_regs_.get() : &r.pipe_regs;
+                        const bool ro_depth = !r.db_desc.second.view_info.is_storage &&
+                                              !(dimg.info.props.has_stencil &&
+                                                ref_regs->WritesStencil());
+                        if (dimg.binding.needs_rebind) [[unlikely]] {
+                            need_prepare_targets = true;
+                            need_mid_pass_begin = true;
+                        } else if (dimg.binding.is_bound && !ro_depth) [[unlikely]] {
+                            need_mid_pass_begin = true;
+                        }
                     }
                 }
                 if (need_mid_pass_begin) [[unlikely]] {
@@ -1186,6 +1206,9 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                         Rasterizer::stage_regs = pass_regs_.get();
                     }
                     has_begin_pass_cmd = true;
+                    if (need_prepare_targets) {
+                        r.PrepareRenderState(pipeline);
+                    }
                     pass_state = r.BeginRendering(pipeline);
                     will_begin_pass =
                         !r.last_begin_memo_hit && r.scheduler.WillBeginRendering(pass_state);
@@ -2493,6 +2516,8 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         r.FlushDeferredBilateralCopy();
         if (r.upscaler->Enabled() && r.db_desc.first &&
             r.db_desc.first == r.camera_motion->Depth() && r.cb_descs[0].first &&
+            r.texture_cache.IsImageLive(r.cb_descs[0].first) &&
+            r.texture_cache.IsImageLive(r.db_desc.first) &&
             std::popcount(gkey.mrt_mask) <= 2) {
             const auto& color = r.texture_cache.GetImage(r.cb_descs[0].first);
             const auto& depth = r.texture_cache.GetImage(r.db_desc.first);
@@ -2518,32 +2543,58 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                 }
             }
         }
-        bool need_mid_pass_begin = !r.begin_memo.valid || r.attachment_feedback_loop ||
+        bool need_prepare_targets = r.target_unregistered_mid_pass;
+        bool need_mid_pass_begin = need_prepare_targets || !r.begin_memo.valid ||
+                                   r.attachment_feedback_loop ||
                                    !r.scheduler.IsRenderingWith(r.begin_memo.state);
-        if (!need_mid_pass_begin && active_cb_mask != 0u) {
+        if (!need_prepare_targets && active_cb_mask != 0u) {
             u8 cm = active_cb_mask;
             while (cm != 0u) {
                 const u32 c = static_cast<u32>(std::countr_zero(cm));
                 cm &= static_cast<u8>(cm - 1u);
                 if (const auto cid = r.cb_descs[c].first) {
-                    const auto& cimg = r.texture_cache.GetImageUntouched(cid);
-                    if (cimg.binding.is_bound || cimg.binding.needs_rebind) [[unlikely]] {
+                    if (!r.texture_cache.IsImageLive(cid)) [[unlikely]] {
+                        need_prepare_targets = true;
                         need_mid_pass_begin = true;
                         break;
                     }
+                    const auto& cimg = r.texture_cache.GetImageUntouched(cid);
+                    if (cimg.binding.needs_rebind) [[unlikely]] {
+                        need_prepare_targets = true;
+                        need_mid_pass_begin = true;
+                        break;
+                    }
+                    if (cimg.binding.is_bound) [[unlikely]] {
+                        need_mid_pass_begin = true;
+                    }
+                } else {
+                    need_prepare_targets = true;
+                    need_mid_pass_begin = true;
+                    break;
                 }
             }
         }
-        if (!need_mid_pass_begin && r.db_desc.first) {
-            const auto& dimg = r.texture_cache.GetImageUntouched(r.db_desc.first);
-            const bool ro_depth = !r.db_desc.second.view_info.is_storage &&
-                                  !(dimg.info.props.has_stencil && regs.WritesStencil());
-            if (dimg.binding.needs_rebind || (dimg.binding.is_bound && !ro_depth)) [[unlikely]] {
+        if (!need_prepare_targets && r.db_desc.first) {
+            if (!r.texture_cache.IsImageLive(r.db_desc.first)) [[unlikely]] {
+                need_prepare_targets = true;
                 need_mid_pass_begin = true;
+            } else {
+                const auto& dimg = r.texture_cache.GetImageUntouched(r.db_desc.first);
+                const bool ro_depth = !r.db_desc.second.view_info.is_storage &&
+                                      !(dimg.info.props.has_stencil && regs.WritesStencil());
+                if (dimg.binding.needs_rebind) [[unlikely]] {
+                    need_prepare_targets = true;
+                    need_mid_pass_begin = true;
+                } else if (dimg.binding.is_bound && !ro_depth) [[unlikely]] {
+                    need_mid_pass_begin = true;
+                }
             }
         }
         if (need_mid_pass_begin) [[unlikely]] {
             has_begin_pass_cmd = true;
+            if (need_prepare_targets) {
+                r.PrepareRenderState(pipeline);
+            }
             pass_state = r.BeginRendering(pipeline);
             will_begin_pass = !r.last_begin_memo_hit && r.scheduler.WillBeginRendering(pass_state);
             ++total_.mid_pass_rebinds;

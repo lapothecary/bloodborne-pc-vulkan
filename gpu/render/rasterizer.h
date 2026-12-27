@@ -2065,6 +2065,7 @@ private:
     LocalShadowStaticState local_shadow_static_state{};
     struct ShadowMdiLastTarget {
         VideoCore::ImageId id{};
+        u64 uid = 0u;
         u32 layer = 0u;
         u32 dim = 0u;
         bool valid = false;
@@ -2074,6 +2075,8 @@ private:
     ShadowMdiLastTarget skin_shadow_last_color_{};
     ShadowMdiLastTarget skin_shadow_last_depth_{};
     VideoCore::ImageId shadow_mdi_csm_atlas_id_{};
+    u64 shadow_mdi_csm_atlas_uid_{0u};
+    bool target_unregistered_mid_pass{false};
     bool pending_gbuf_mdi_active_{false};
     bool pending_skin_gbuf_target_audit_{false};
     bool pending_skin_gbuf_mdi_active_{false};

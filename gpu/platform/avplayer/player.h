@@ -77,7 +77,7 @@ private:
     void Announce(State state);
     void Post(Event event);
     void ControllerThread(std::stop_token stop);
-    void Handle(const Event& event);
+    void Handle(const Event& event, std::stop_token stop);
     void CheckBuffering();
     void AutoStart();
 

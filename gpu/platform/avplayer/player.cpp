@@ -5,6 +5,7 @@
 
 #include "common/logging/log.h"
 #include "common/thread.h"
+#include "platform/avplayer/movie_player_sync.h"
 #include "platform/avplayer/player.h"
 
 namespace BbAvPlayer {
@@ -163,11 +164,11 @@ void Player::ControllerThread(std::stop_token stop) {
             event = events.front();
             events.pop_front();
         }
-        Handle(event);
+        Handle(event, stop);
     }
 }
 
-void Player::Handle(const Event& event) {
+void Player::Handle(const Event& event, std::stop_token stop) {
     switch (event.kind) {
     case Event::Kind::Warning: {
         s32 code = event.warning;
@@ -181,19 +182,37 @@ void Player::Handle(const Event& event) {
             found = source && source->FindStreams();
         }
         // In MoviePlayer::StartMovie (eboot 0x28fe15f..0x28fe24c), sceAvPlayerAddSource is
-        // called BEFORE Mv_AudioPlayThread is created (0x28fe219) and resumed (0x28fe23a).
-        // MoviePlayer::OnStateReady (0x28ff6a0) requires Mv_AudioPlayThread to have entered
-        // MvAudioPlayRunnable::Run (0x2900423, state1 == 2) before StateReady is processed;
-        // otherwise OnStateReady aborts with movie_state = 3 and immediately destroys the
-        // DLThread while the OS thread is still starting. Give StartMovie and Mv_AudioPlayThread
-        // 20 ms on this background controller thread to complete initialization first.
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        // called BEFORE Mv_AudioPlayThread is created (0x28fe219), resumed (0x28fe23a), and
+        // movie_state is set to 1 (0x28fe24c). MoviePlayer::OnStateReady (0x28ff6a0) requires
+        // Mv_AudioPlayThread to have entered MvAudioPlayRunnable::Run (0x2900423, state1 == 2)
+        // before StateReady is processed; otherwise OnStateReady aborts with movie_state = 3
+        // and wedges New Game -> cutscene -> ChrMake on a black screen. Deterministically wait
+        // until MoviePlayer + Mv_AudioPlayThread report ready instead of a fixed 20 ms sleep.
+        if (found && !auto_start && game_events.event_callback) {
+            const auto wait_res = WaitForMoviePlayerAudioReady(
+                game_events.object_ptr, this, stop,
+                [this] { return state.load(std::memory_order_acquire) != State::AddingSource; });
+            if (wait_res.status == MovieAudioWaitStatus::TimedOut ||
+                wait_res.status == MovieAudioWaitStatus::FallbackComplete ||
+                wait_res.waited_ms >= 50u) {
+                LOG_WARNING(Lib_AvPlayer,
+                            "[AvPlayer] MoviePlayer audio-ready wait: status={} waited={}ms "
+                            "movie_state={} audio_state1={}",
+                            MovieAudioWaitStatusName(wait_res.status), wait_res.waited_ms,
+                            wait_res.last_movie_state, wait_res.last_audio_state1);
+            }
+        }
+        if (stop.stop_requested()) {
+            break;
+        }
         if (found) {
             if (state == State::AddingSource) {
                 SetState(State::Ready);
                 Announce(State::Ready);
             }
         } else {
+            LOG_WARNING(Lib_AvPlayer,
+                        "[AvPlayer] AddSource failed to find streams -> State::Error");
             OnWarning(ErrorNotSupported);
             SetState(State::Error);
         }
@@ -405,6 +424,7 @@ void Player::OnWarning(s32 code) {
 }
 
 void Player::OnError() {
+    LOG_WARNING(Lib_AvPlayer, "[AvPlayer] Source reported error -> State::Error");
     SetState(State::Error);
 }
 

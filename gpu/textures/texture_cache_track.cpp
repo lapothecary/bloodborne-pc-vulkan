@@ -41,6 +41,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
 void TextureCache::UnregisterImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered), "image not registered");
+    const u64 image_uid = image.image_uid;
     if (True(image.flags & ImageFlagBits::DirectImmutable)) {
         DirectTextures::BumpImmutableRoEpoch();
     }
@@ -67,6 +68,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
                 registry.ClearPageActive(page);
             }
         });
+    NotifyImageUnregistered(image_id, image_uid);
 }
 
 // Each image watches the guest pages under it while it is clean: [track_addr, track_addr_end).

@@ -50,6 +50,7 @@
 #include "bbgpu/shaders/skin_vel_mdi_vert.h"
 #include "buffers/buffer.h"
 #include "game_engine/game_engine_registry.h"
+#include "platform/avplayer/movie_player_sync.h"
 #include "render/bb_draw_bisect.h"
 #include "render/gpu_skinning_types.h"
 #include "render/sampler_lod_bias_policy.h"
@@ -2412,6 +2413,85 @@ static void TestSamplerLodBiasNoLeakPolicy() {
         "[test_gpu_skinning] 12. SamplerResource no_lod_bias & Unbiased Stage-B/MT Cache Isolation PASS\n");
 }
 
+static void TestBbAvPlayerMovieAudioReadyWait() {
+    using namespace BbAvPlayer;
+
+    alignas(16) BbMoviePlayerLayout mp{};
+    int fake_handle_obj = 0;
+    void* const handle = &fake_handle_obj;
+    int other_handle_obj = 0;
+    void* const other_handle = &other_handle_obj;
+
+    // 1. Signature validation (object_ptr +0x98 == handle, +0x2dd == 1).
+    assert(!MatchesBbMoviePlayerSignature(nullptr, handle));
+    assert(!MatchesBbMoviePlayerSignature(&mp, nullptr));
+    assert(!MatchesBbMoviePlayerSignature(&mp, handle));
+    mp.av_handle = handle;
+    assert(!MatchesBbMoviePlayerSignature(&mp, handle));
+    mp.initialized_flag = 1u;
+    assert(MatchesBbMoviePlayerSignature(&mp, handle));
+    assert(!MatchesBbMoviePlayerSignature(&mp, other_handle));
+
+    // 2. Immediate wakeup when MoviePlayer::StartMovie & MvAudioPlayRunnable::Run are ready.
+    mp.movie_state = 1u;
+    mp.audio_runnable.av_handle = handle;
+    mp.audio_runnable.state1 = kMovieAudioStateRunning;
+    std::stop_source ss_ok;
+    const auto imm = WaitForMoviePlayerAudioReady(
+        &mp, handle, ss_ok.get_token(), [] { return false; }, 200u, 40u, 2u);
+    assert(imm.status == MovieAudioWaitStatus::Ready);
+    assert(imm.waited_ms < 20u);
+    assert(imm.last_movie_state == 1u && imm.last_audio_state1 == 2u);
+
+    // 3. Deterministic async wait: StartMovie transitions 0 -> 1 -> audio thread sets state1 = 2 ->
+    //    StartMovie finishes movie_state = 1. Must NOT return early on state1==1 or movie_state==0.
+    mp.movie_state = 0u;
+    mp.audio_runnable.av_handle = nullptr;
+    mp.audio_runnable.state1 = 0u;
+    std::thread audio_sim([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        __atomic_store_n(&mp.audio_runnable.av_handle, handle, __ATOMIC_RELEASE);
+        __atomic_store_n(&mp.audio_runnable.state1, 1u, __ATOMIC_RELEASE);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        __atomic_store_n(&mp.audio_runnable.state1, kMovieAudioStateRunning, __ATOMIC_RELEASE);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        __atomic_store_n(&mp.movie_state, 1u, __ATOMIC_RELEASE);
+    });
+    const auto async_res = WaitForMoviePlayerAudioReady(
+        &mp, handle, ss_ok.get_token(), [] { return false; }, 300u, 40u, 2u);
+    audio_sim.join();
+    assert(async_res.status == MovieAudioWaitStatus::Ready);
+    assert(async_res.waited_ms >= 25u && async_res.waited_ms < 250u);
+    assert(async_res.last_movie_state == 1u && async_res.last_audio_state1 == 2u);
+
+    // 4. Bounded timeout when Mv_AudioPlayThread never reaches state1 == 2.
+    mp.audio_runnable.state1 = 1u;
+    const auto to_res = WaitForMoviePlayerAudioReady(
+        &mp, handle, ss_ok.get_token(), [] { return false; }, 20u, 40u, 2u);
+    assert(to_res.status == MovieAudioWaitStatus::TimedOut);
+    assert(to_res.waited_ms >= 18u);
+    assert(to_res.last_audio_state1 == 1u);
+
+    // 5. Immediate abort on stop_token or state-change predicate.
+    std::stop_source ss_abort;
+    ss_abort.request_stop();
+    const auto ab_tok = WaitForMoviePlayerAudioReady(
+        &mp, handle, ss_abort.get_token(), [] { return false; }, 300u, 40u, 2u);
+    assert(ab_tok.status == MovieAudioWaitStatus::Aborted && ab_tok.waited_ms < 20u);
+
+    const auto ab_pred = WaitForMoviePlayerAudioReady(
+        &mp, handle, ss_ok.get_token(), [] { return true; }, 300u, 40u, 2u);
+    assert(ab_pred.status == MovieAudioWaitStatus::Aborted && ab_pred.waited_ms < 20u);
+
+    // 6. Non-matching caller falls back to bounded interruptible wait.
+    const auto fb = WaitForMoviePlayerAudioReady(
+        &mp, other_handle, ss_ok.get_token(), [] { return false; }, 300u, 12u, 2u);
+    assert(fb.status == MovieAudioWaitStatus::FallbackComplete && fb.waited_ms >= 10u);
+
+    std::printf(
+        "[test_gpu_skinning] 13. BbAvPlayer MoviePlayer Audio-Thread Ready Wait PASS\n");
+}
+
 int main() {
     TestEnvVramAndAbi();
     TestSlotAllocatorAndSeqRing();
@@ -2426,6 +2506,7 @@ int main() {
     TestForceLegacyComputeSkipAndNativeAoProxyPolicy();
     TestMultiPinBisectors();
     TestSamplerLodBiasNoLeakPolicy();
+    TestBbAvPlayerMovieAudioReadyWait();
     std::printf("[test_gpu_skinning] ALL TESTS PASSED!\n");
     return 0;
 }

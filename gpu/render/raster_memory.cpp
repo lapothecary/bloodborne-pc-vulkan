@@ -2132,6 +2132,7 @@ void Rasterizer::DirectClearDepthStencil(const DirectClearDepthStencilArgs& args
     if (VideoCore::Image::IsCsmShadowAtlas(image.info) &&
         (aspect & vk::ImageAspectFlagBits::eDepth)) {
         shadow_mdi_csm_atlas_id_ = image_id;
+        shadow_mdi_csm_atlas_uid_ = image.image_uid;
     }
     if (dyn_quad_mask != 0u) {
         // Zero-Copy Dual-Atlas: clear updated quadrants of the 2048x2048 (16 MiB) dynamic CSM atlas
@@ -2176,7 +2177,8 @@ void Rasterizer::DirectClearDepthStencil(const DirectClearDepthStencilArgs& args
             } else if (depth_shape_ok &&
                        runtime.LoadLocalShadowStaticDepth(slot, dim, cam_hash, &image,
                                                           range.base.layer, has_dyn)) {
-                skin_shadow_last_depth_ = {image_id, range.base.layer, image.info.size.width, true};
+                skin_shadow_last_depth_ = {image_id, image.image_uid, range.base.layer,
+                                           image.info.size.width, true};
                 image.gpu_write_tick = scheduler.CurrentTick();
                 return;
             }
@@ -2195,8 +2197,10 @@ void Rasterizer::DirectClearDepthStencil(const DirectClearDepthStencilArgs& args
             (image.info.size.width == 64u || image.info.size.width == 128u ||
              image.info.size.width == 256u || image.info.size.width == 512u) &&
             (aspect & vk::ImageAspectFlagBits::eDepth)) {
-            shadow_mdi_last_depth_ = {image_id, range.base.layer, image.info.size.width, true};
-            skin_shadow_last_depth_ = {image_id, range.base.layer, image.info.size.width, true};
+            shadow_mdi_last_depth_ = {image_id, image.image_uid, range.base.layer,
+                                      image.info.size.width, true};
+            skin_shadow_last_depth_ = {image_id, image.image_uid, range.base.layer,
+                                       image.info.size.width, true};
         }
         runtime.ClearDepthStencilImage(&image, range, aspect, clear_val);
     }
@@ -2650,7 +2654,8 @@ bool Rasterizer::TryHandleLocalShadowStaticClearColor(VideoCore::ImageId image_i
             if (!ls.load_full) {
                 // Keep live face target so SaveFull at (0x3e, 0) captures static + dynamic result,
                 // and let Skinned Shadow MDI render characters onto the restored static face.
-                skin_shadow_last_color_ = {image_id, range.base.layer, image.info.size.width, true};
+                skin_shadow_last_color_ = {image_id, image.image_uid, range.base.layer,
+                                           image.info.size.width, true};
                 ls.face_color_id = image_id;
                 ls.face_color_layer = range.base.layer;
                 ls.face_color_dim = image.info.size.width;
@@ -2679,8 +2684,10 @@ bool Rasterizer::TryHandleLocalShadowStaticClearColor(VideoCore::ImageId image_i
         (image.info.size.width == 64u || image.info.size.width == 128u ||
          image.info.size.width == 256u || image.info.size.width == 512u) &&
         !image.info.props.is_depth && image.info.pixel_format == vk::Format::eR16G16Sfloat) {
-        shadow_mdi_last_color_ = {image_id, range.base.layer, image.info.size.width, true};
-        skin_shadow_last_color_ = {image_id, range.base.layer, image.info.size.width, true};
+        shadow_mdi_last_color_ = {image_id, image.image_uid, range.base.layer,
+                                  image.info.size.width, true};
+        skin_shadow_last_color_ = {image_id, image.image_uid, range.base.layer,
+                                   image.info.size.width, true};
         ls.face_color_id = image_id;
         ls.face_color_layer = range.base.layer;
         ls.face_color_dim = image.info.size.width;
@@ -2737,7 +2744,9 @@ void Rasterizer::DirectLocalShadowStaticOp(const BbCp::DirectVk::LocalShadowStat
         break;
     case BbCp::DirectVk::LocalShadowStaticAction::SaveStatic:
         if (ls.build_active && ls.build_slot == args.slot_id && ls.build_dim == args.dim &&
-            ls.build_cam_hash == args.cam_hash && ls.build_color_id && ls.build_depth_id) {
+            ls.build_cam_hash == args.cam_hash && ls.build_color_id && ls.build_depth_id &&
+            texture_cache.IsImageLive(ls.build_color_id) &&
+            texture_cache.IsImageLive(ls.build_depth_id)) {
             if (vsm_blur_batcher && vsm_blur_batcher->HasPendingCopyBacks() &&
                 vsm_blur_batcher->ConflictsWithCopyBack(ls.build_color_id, 0u,
                                                         ls.build_color_layer)) {
@@ -2757,7 +2766,7 @@ void Rasterizer::DirectLocalShadowStaticOp(const BbCp::DirectVk::LocalShadowStat
         break;
     case BbCp::DirectVk::LocalShadowStaticAction::SaveFull:
         if (args.slot_id < Runtime::kMaxLocalShadowFullSlots && valid_dim && ls.face_color_id &&
-            ls.face_color_dim == args.dim) {
+            ls.face_color_dim == args.dim && texture_cache.IsImageLive(ls.face_color_id)) {
             if (vsm_blur_batcher && vsm_blur_batcher->HasPendingCopyBacks() &&
                 vsm_blur_batcher->ConflictsWithCopyBack(ls.face_color_id, 0u,
                                                         ls.face_color_layer)) {
@@ -2822,13 +2831,17 @@ void Rasterizer::DirectShadowMdiDraw(const BbCp::DirectVk::ShadowMdiDrawArgs& ar
     if ((args.flags & 0x8000u) != 0u) {
         // Phase 2B: Directional CSM cascade depth-only MDI into `live_csm_atlas` quadrant `0..3`.
         const u32 cascade_idx = args.flags & 3u;
-        if (!shadow_mdi_csm_atlas_id_) {
+        if (!shadow_mdi_csm_atlas_id_ ||
+            !texture_cache.IsImageLive(shadow_mdi_csm_atlas_id_, shadow_mdi_csm_atlas_uid_)) {
+            shadow_mdi_csm_atlas_id_ = {};
+            shadow_mdi_csm_atlas_uid_ = 0u;
             shadow_mdi_pass->NoteTargetMiss();
             return;
         }
         auto& depth_img = texture_cache.GetImage(shadow_mdi_csm_atlas_id_);
         if (!depth_img.backing || !VideoCore::Image::IsCsmShadowAtlas(depth_img.info)) {
             shadow_mdi_csm_atlas_id_ = {};
+            shadow_mdi_csm_atlas_uid_ = 0u;
             shadow_mdi_pass->NoteTargetMiss();
             return;
         }
@@ -2856,7 +2869,8 @@ void Rasterizer::DirectShadowMdiDraw(const BbCp::DirectVk::ShadowMdiDrawArgs& ar
     const auto d_tgt = shadow_mdi_last_depth_;
     shadow_mdi_last_color_.valid = false;
     shadow_mdi_last_depth_.valid = false;
-    if (!targets_ok) {
+    if (!targets_ok || !texture_cache.IsImageLive(c_tgt.id, c_tgt.uid) ||
+        !texture_cache.IsImageLive(d_tgt.id, d_tgt.uid)) {
         shadow_mdi_pass->NoteTargetMiss();
         return;
     }
@@ -3588,11 +3602,17 @@ void Rasterizer::DirectSkinShadowMdiDraw(const BbCp::DirectVk::SkinShadowMdiDraw
         // CSM cascade (`live_csm_atlas` or `CsmDynamicAtlas`).
         VideoCore::Image* csm_live_img = nullptr;
         if (shadow_mdi_csm_atlas_id_) {
-            auto& img = texture_cache.GetImage(shadow_mdi_csm_atlas_id_);
-            if (img.backing && VideoCore::Image::IsCsmShadowAtlas(img.info)) {
-                csm_live_img = &img;
+            if (texture_cache.IsImageLive(shadow_mdi_csm_atlas_id_, shadow_mdi_csm_atlas_uid_)) {
+                auto& img = texture_cache.GetImage(shadow_mdi_csm_atlas_id_);
+                if (img.backing && VideoCore::Image::IsCsmShadowAtlas(img.info)) {
+                    csm_live_img = &img;
+                } else {
+                    shadow_mdi_csm_atlas_id_ = {};
+                    shadow_mdi_csm_atlas_uid_ = 0u;
+                }
             } else {
                 shadow_mdi_csm_atlas_id_ = {};
+                shadow_mdi_csm_atlas_uid_ = 0u;
             }
         }
         if (gpu_skinning_pass->ExecuteShadowMdi(args.snap_seq, args.view_idx, csm_live_img, nullptr,
@@ -3612,7 +3632,8 @@ void Rasterizer::DirectSkinShadowMdiDraw(const BbCp::DirectVk::SkinShadowMdiDraw
     const auto d_tgt = skin_shadow_last_depth_;
     skin_shadow_last_color_.valid = false;
     skin_shadow_last_depth_.valid = false;
-    if (!targets_ok) {
+    if (!targets_ok || !texture_cache.IsImageLive(c_tgt.id, c_tgt.uid) ||
+        !texture_cache.IsImageLive(d_tgt.id, d_tgt.uid)) {
         gpu_skinning_pass->NoteShadowTargetMiss();
         return;
     }
@@ -3770,7 +3791,8 @@ void Rasterizer::DirectSkinVelMdiDraw(const BbCp::DirectVk::SkinVelMdiDrawArgs& 
     // the full-resolution HDR scene color / full-res depth buffer).
     u32 main_scene_w = 0u;
     u32 main_scene_h = 0u;
-    if (last_scene_depth_id) {
+    if (last_scene_depth_id &&
+        texture_cache.IsImageLive(last_scene_depth_id, last_scene_depth_uid)) {
         const auto& sc_d = texture_cache.GetImageUntouched(last_scene_depth_id);
         main_scene_w = sc_d.info.size.width;
         main_scene_h = sc_d.info.size.height;
@@ -4309,10 +4331,16 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
         FlushPendingHleCopies(*this);
     }
     if (shadow_mdi_csm_atlas_id_) {
-        const auto& csm_img = texture_cache.GetImage(shadow_mdi_csm_atlas_id_);
-        if (csm_img.info.guest_address < addr + size &&
-            csm_img.info.guest_address + csm_img.info.guest_size > addr) {
+        if (!texture_cache.IsImageLive(shadow_mdi_csm_atlas_id_, shadow_mdi_csm_atlas_uid_)) {
             shadow_mdi_csm_atlas_id_ = {};
+            shadow_mdi_csm_atlas_uid_ = 0u;
+        } else {
+            const auto& csm_img = texture_cache.GetImage(shadow_mdi_csm_atlas_id_);
+            if (csm_img.info.guest_address < addr + size &&
+                csm_img.info.guest_address + csm_img.info.guest_size > addr) {
+                shadow_mdi_csm_atlas_id_ = {};
+                shadow_mdi_csm_atlas_uid_ = 0u;
+            }
         }
     }
     skin_shadow_last_color_.valid = false;

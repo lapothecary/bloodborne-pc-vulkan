@@ -1314,6 +1314,103 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     object_motion->SyncRuntimeState(upscaler->Enabled(), camera_motion->DebugOverlay());
     prompts = std::make_unique<ButtonPrompts>(instance, scheduler, buffer_cache);
     portrait_studio = std::make_unique<PortraitStudio>(instance, scheduler, texture_cache);
+    texture_cache.SetImageUnregisteredCallback([this](VideoCore::ImageId id, u64 uid) {
+        bool hit_active_target = false;
+        for (u32 c = 0; c < Gcn::NUM_COLOR_BUFFERS; ++c) {
+            if (cb_descs[c].first == id) {
+                cb_descs[c].first = {};
+                if (active_cb_uid[c] != 0 && active_cb_uid[c] < direct_target_cache.size()) {
+                    direct_target_cache[active_cb_uid[c]].registry_generation = ~0ULL;
+                    direct_target_cache[active_cb_uid[c]].color_view_memo = {};
+                }
+                active_cb_uid[c] = 0;
+                fallback_cb_view_memo[c] = {};
+                last_targets[c].generation = ~0ULL;
+                last_targets[c].memo_slot = ~0u;
+                last_targets[c].image_id = {};
+                hit_active_target = true;
+            }
+        }
+        if (db_desc.first == id) {
+            db_desc.first = {};
+            if (active_db_uid != 0 && active_db_uid < direct_target_cache.size()) {
+                direct_target_cache[active_db_uid].registry_generation = ~0ULL;
+                direct_target_cache[active_db_uid].depth_view_memo = {};
+            }
+            active_db_uid = 0;
+            fallback_db_view_memo = {};
+            last_targets[Gcn::NUM_COLOR_BUFFERS].generation = ~0ULL;
+            last_targets[Gcn::NUM_COLOR_BUFFERS].memo_slot = ~0u;
+            last_targets[Gcn::NUM_COLOR_BUFFERS].image_id = {};
+            hit_active_target = true;
+        }
+        if (hit_active_target) {
+            target_unregistered_mid_pass = true;
+            begin_memo.valid = false;
+            last_begin_memo_hit = false;
+            prepared_pass.valid = false;
+            native_stage_a_pass.valid = false;
+            native_stage_a_pass.has_dyn = false;
+            if (native_consumer) {
+                native_consumer->InvalidatePass();
+            }
+            if (scheduler.IsRendering()) {
+                scheduler.EndRendering();
+            }
+        }
+        for (auto& tm : target_memo) {
+            if (tm.image_id == id) {
+                tm.generation = ~0ULL;
+                tm.image_id = {};
+                tm.color_view_memo = {};
+                tm.depth_view_memo = {};
+            }
+        }
+        for (auto& lt : last_targets) {
+            if (lt.image_id == id) {
+                lt.generation = ~0ULL;
+                lt.memo_slot = ~0u;
+                lt.image_id = {};
+            }
+        }
+        if (shadow_mdi_csm_atlas_id_ == id) {
+            shadow_mdi_csm_atlas_id_ = {};
+            shadow_mdi_csm_atlas_uid_ = 0u;
+        }
+        if (shadow_mdi_last_color_.id == id) {
+            shadow_mdi_last_color_ = {};
+        }
+        if (shadow_mdi_last_depth_.id == id) {
+            shadow_mdi_last_depth_ = {};
+        }
+        if (skin_shadow_last_color_.id == id) {
+            skin_shadow_last_color_ = {};
+        }
+        if (skin_shadow_last_depth_.id == id) {
+            skin_shadow_last_depth_ = {};
+        }
+        if (last_scene_depth_id == id) {
+            last_scene_depth_id = {};
+            last_scene_depth_uid = 0u;
+        }
+        if (local_shadow_static_state.build_depth_id == id) {
+            local_shadow_static_state.build_depth_id = {};
+            local_shadow_static_state.build_active = false;
+        }
+        if (local_shadow_static_state.build_color_id == id) {
+            local_shadow_static_state.build_color_id = {};
+            local_shadow_static_state.build_active = false;
+        }
+        if (local_shadow_static_state.face_color_id == id) {
+            local_shadow_static_state.face_color_id = {};
+        }
+        if (csm_gbuf_normal_id == id ||
+            (csm_gbuf_normal_uid != 0u && csm_gbuf_normal_uid == uid)) {
+            csm_gbuf_normal_view = vk::ImageView{};
+            csm_gbuf_normal_id = {};
+            csm_gbuf_normal_uid = 0u;
+        }
+    });
     texture_cache.SetImageDeletedCallback([this](u64 uid) {
         if (vsm_blur_batcher && vsm_blur_batcher->HasInFlightAsync()) {
             vsm_blur_batcher->AcquireAsyncOnGraphics();

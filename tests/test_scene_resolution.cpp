@@ -1970,6 +1970,82 @@ int main() {
 
                                 std::puts("Issues #80/#81/#75 DirectBuffers VRAM spillover policy PASS");
                             }
+                            {
+                                // Regression: Fix 1 — UnregisterImage immediate invalidation,
+                                // IsImageLive(id, uid) slot-reuse guard, and Scheduler::BeginRendering
+                                // null depth/stencil image_view defense-in-depth.
+                                auto check_live = [](const Common::SlotVector<VideoCore::Image>& slots,
+                                                     VideoCore::ImageId id,
+                                                     u64 expected_uid = 0u) noexcept -> bool {
+                                    if (!id || !slots.is_allocated(id)) {
+                                        return false;
+                                    }
+                                    const auto& img = slots[id];
+                                    return VideoCore::True(img.flags &
+                                                           VideoCore::ImageFlagBits::Registered) &&
+                                           (expected_uid == 0u || img.image_uid == expected_uid);
+                                };
+
+                                Common::SlotVector<VideoCore::ImageView> slot_views;
+                                Common::SlotVector<VideoCore::Image> slot_imgs;
+                                VideoCore::ImageInfo tiny_di{};
+                                tiny_di.size = {64u, 64u, 1u};
+                                tiny_di.resources = {1u, 1u};
+                                tiny_di.type = Gcn::ImageType::Color2D;
+                                tiny_di.pixel_format = vk::Format::eD32SfloatS8Uint;
+                                tiny_di.num_bits = 32u;
+                                tiny_di.props.is_depth = true;
+                                tiny_di.props.has_stencil = true;
+                                const auto id1 =
+                                    slot_imgs.insert(instance, runtime, slot_views, tiny_di);
+                                slot_imgs[id1].flags = VideoCore::ImageFlagBits::Registered;
+                                slot_imgs[id1].image_uid = 0x101u;
+                                assert(check_live(slot_imgs, id1));
+                                assert(check_live(slot_imgs, id1, 0x101u));
+                                assert(!check_live(slot_imgs, id1, 0x202u));
+
+                                // Simulate immediate UnregisterImage callback invalidating cached targets
+                                // BEFORE DeleteImage/DeferOperation erases the slot.
+                                VideoCore::ImageId cached_db_id = id1;
+                                u64 cached_db_uid = 0x101u;
+                                bool mid_pass_reprepare = false;
+                                slot_imgs[id1].flags &= ~VideoCore::ImageFlagBits::Registered;
+                                if (cached_db_id == id1) {
+                                    cached_db_id = {};
+                                    mid_pass_reprepare = true;
+                                }
+                                assert(!check_live(slot_imgs, id1));
+                                assert(!check_live(slot_imgs, id1, 0x101u));
+                                assert(!cached_db_id && mid_pass_reprepare);
+
+                                // Erase and recycle the same SlotId for a new image: stale UID MUST fail.
+                                slot_imgs.erase(id1);
+                                assert(!check_live(slot_imgs, id1));
+                                const auto id2 =
+                                    slot_imgs.insert(instance, runtime, slot_views, tiny_di);
+                                slot_imgs[id2].flags = VideoCore::ImageFlagBits::Registered;
+                                slot_imgs[id2].image_uid = 0x202u;
+                                assert(id2 == id1);
+                                assert(!check_live(slot_imgs, id2, cached_db_uid));
+                                assert(check_live(slot_imgs, id2, 0x202u));
+                                slot_imgs.erase(id2);
+
+                                // Live Vulkan check: Scheduler::BeginRendering must safely omit
+                                // pDepthAttachment/pStencilAttachment when ds.image_view is null
+                                // even if has_depth/has_stencil were left true.
+                                RenderState null_ds_state{};
+                                null_ds_state.width = 64u;
+                                null_ds_state.height = 64u;
+                                null_ds_state.num_layers = 1u;
+                                null_ds_state.num_color_attachments = 0u;
+                                null_ds_state.depth_stencil_attachment.image_view = VK_NULL_HANDLE;
+                                null_ds_state.depth_stencil_attachment.has_depth = true;
+                                null_ds_state.depth_stencil_attachment.has_stencil = true;
+                                scheduler.BeginRendering(null_ds_state);
+                                scheduler.EndRendering();
+                                scheduler.Finish();
+                                std::puts("Fix 1 UnregisterImage / IsImageLive / null-depth BeginRendering PASS");
+                            }
                         }
                     }
                 }

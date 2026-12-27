@@ -168,11 +168,13 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     // changes.
     FoundImage& found = found_images[FoundSlot(info, desc.type, exact_fmt) % found_images.size()];
     const auto still_exact = [&] {
-        if (found.view_mip >= 0 || found.view_slice >= 0 || !found.image_id) {
+        if (found.view_mip >= 0 || found.view_slice >= 0 || !found.image_id ||
+            !slot_images.is_allocated(found.image_id)) {
             return false;
         }
         const Image& image = slot_images[found.image_id];
         return True(image.flags & ImageFlagBits::Registered) &&
+               (found.image_uid == 0 || image.image_uid == found.image_uid) &&
                image.info.guest_address == info.guest_address &&
                image.info.guest_size == info.guest_size && image.info.size == info.size &&
                image.info.pixel_format == info.pixel_format;
@@ -230,6 +232,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                     .layers = info.resources.layers,
                     .generation = registry_generation.load(std::memory_order_relaxed),
                     .image_id = cand_id,
+                    .image_uid = cand.image_uid,
                     .view_mip = -1,
                     .view_slice = -1,
                 };
@@ -351,6 +354,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         .layers = info.resources.layers,
         .generation = registry_generation.load(std::memory_order_relaxed),
         .image_id = image_id,
+        .image_uid = slot_images[image_id].image_uid,
         .view_mip = view_mip,
         .view_slice = view_slice,
     };
@@ -400,7 +404,12 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
     image.flags &= ~ImageFlagBits::Dirty;
     // A depth buffer made from another image is not cleared on first use.
     image.info.meta_info.htile_clear_mask = 0;
-    runtime.CopyColorAndDepth(&cached, &image);
+    Image& old_cached = slot_images[cache_id];
+    runtime.CopyColorAndDepth(&old_cached, &image);
+    if (old_cached.binding.is_bound || old_cached.binding.is_target) {
+        old_cached.binding.needs_rebind = 1;
+        DemoteDirectImmutableLocked(cache_id, old_cached);
+    }
     FreeImage(cache_id);
     return new_id;
 }

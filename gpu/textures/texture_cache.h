@@ -173,6 +173,16 @@ public:
         }
         return image;
     }
+    /// Returns true iff `id` refers to an allocated, currently registered image (and matches
+    /// `expected_uid` when non-zero). Zero-cost guard against stale cached ImageIds.
+    [[nodiscard]] bool IsImageLive(ImageId id, u64 expected_uid = 0) const noexcept {
+        if (!id || !slot_images.is_allocated(id)) {
+            return false;
+        }
+        const Image& image = slot_images[id];
+        return True(image.flags & ImageFlagBits::Registered) &&
+               (expected_uid == 0 || image.image_uid == expected_uid);
+    }
     /// V3.2: O(1) validation for DirectImmutable asset textures that survives unrelated
     /// registry_generation bumps when other .tpf/.gnf textures stream in.
     [[nodiscard]] bool IsRegisteredImmutable(ImageId id, u64 uid) const noexcept {
@@ -232,6 +242,14 @@ public:
         if (const Image* img = slot_images.try_at_mt(image_id)) [[likely]] {
             img->NoteMtAccess(CurrentTick(), atomic_gc_tick.load(std::memory_order_relaxed));
         }
+    }
+
+    /// Registers a callback fired synchronously inside `UnregisterImage(id)` BEFORE `DeleteImage`
+    /// queues deferred destruction, allowing `Rasterizer` to immediately drop stale cached
+    /// target/pass `ImageId` and `VkImageView` handles before the next tick records them.
+    void SetImageUnregisteredCallback(std::function<void(ImageId, u64)> cb) {
+        std::scoped_lock lk{delete_cb_mutex};
+        on_image_unregistered = std::move(cb);
     }
 
     /// Registers a callback fired with the retired `Image::image_uid` right before a deleted or
@@ -526,6 +544,7 @@ private:
         u32 layers = 0;
         u64 generation = ~0ull;
         ImageId image_id{};
+        u64 image_uid = 0;
         int view_mip = -1;
         int view_slice = -1;
     };
@@ -585,7 +604,18 @@ private:
     int last_applied_sq = 2;
 
     std::mutex delete_cb_mutex;
+    std::function<void(ImageId, u64)> on_image_unregistered;
     std::function<void(u64)> on_image_deleted;
+    void NotifyImageUnregistered(ImageId id, u64 uid) {
+        std::function<void(ImageId, u64)> cb;
+        {
+            std::scoped_lock lk{delete_cb_mutex};
+            cb = on_image_unregistered;
+        }
+        if (cb) {
+            cb(id, uid);
+        }
+    }
     void NotifyImageDeleted(u64 uid) {
         if (uid == 0) {
             return;
