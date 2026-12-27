@@ -18,6 +18,7 @@
 #include "gpu/shim/bbport_camera_follow.h"
 #include "gpu/shim/bbport_dyn_shadow_policy.h"
 #include "gpu/shim/bbport_lamp_bonfire.h"
+#include "gpu/shim/bbport_moon_phase.h"
 #include "gpu/shim/bbport_settings.h"
 
 namespace Common {
@@ -1836,6 +1837,88 @@ int main() {
             assert(ParseDynShadowHizCullEnv("1"));
             assert(!ParseDynShadowHizCullEnv("0"));
         }
+    }
+
+    // 7. Issue #62 — Visual-only Moon Phase / Timezone Override schema, allowlist & INI persistence:
+    {
+        // 7a. Verified 3-bit flag encoding & decoding (eboot.bin 0x04925010 / 0x155f7f8):
+        static_assert(BbMoonPhase::OverrideToFlagBits(BbSettings::MoonPhaseMorning) == 0x0u);
+        static_assert(BbMoonPhase::OverrideToFlagBits(BbSettings::MoonPhaseEvening) == 0x4u);
+        static_assert(BbMoonPhase::OverrideToFlagBits(BbSettings::MoonPhaseNight) == 0x6u);
+        static_assert(BbMoonPhase::OverrideToFlagBits(BbSettings::MoonPhaseBloodMoon) == 0x7u);
+        static_assert(BbMoonPhase::FlagBitsToVisualPhase(0x0u) == 0);
+        static_assert(BbMoonPhase::FlagBitsToVisualPhase(0x4u) == 1);
+        static_assert(BbMoonPhase::FlagBitsToVisualPhase(0x6u) == 2);
+        static_assert(BbMoonPhase::FlagBitsToVisualPhase(0x7u) == 3);
+        static_assert(BbMoonPhase::FlagBitsToVisualPhase(0x2u) == 0); // unknown bits -> Morning fallback
+
+        // 7b. Visual-only return-VMA allowlist (strictly 8 visual sites; rejects EMEVD/TalkESD/debug):
+        for (const std::uint64_t vma : BbMoonPhase::Vma::kVisualReturnVmas) {
+            assert(BbMoonPhase::IsVisualMoonPhaseReturnVma(vma));
+        }
+        assert(!BbMoonPhase::IsVisualMoonPhaseReturnVma(0ull));
+        assert(!BbMoonPhase::IsVisualMoonPhaseReturnVma(0x02042DB3ull)); // TalkESD AddTalkListData
+        assert(!BbMoonPhase::IsVisualMoonPhaseReturnVma(0x014EBBDCull)); // Debug menu
+        assert(!BbMoonPhase::IsVisualMoonPhaseReturnVma(0x01399BF0ull)); // IsEventFlag (EMEVD)
+        assert(!BbMoonPhase::IsVisualMoonPhaseReturnVma(0x0155F7F3ull)); // call start, not return
+
+        // 7c. Skybox MapPiece rules: Central Yharnam (m24_01) enables exactly 1 of 4 skyboxes per phase:
+        for (int phase = 0; phase < 4; ++phase) {
+            int cy_sky_on = 0;
+            int cw_sky_on = 0;
+            for (const auto& r : BbMoonPhase::kVisualSkyboxRules) {
+                if (r.entity_id >= 2414010 && r.entity_id <= 2414013 &&
+                    BbMoonPhase::ShouldEnableSkyboxRule(r, phase)) {
+                    ++cy_sky_on;
+                }
+                if (r.entity_id >= 2404000 && r.entity_id <= 2404002 &&
+                    BbMoonPhase::ShouldEnableSkyboxRule(r, phase)) {
+                    ++cw_sky_on;
+                }
+            }
+            assert(cy_sky_on == 1);
+            assert(cw_sky_on == 1);
+        }
+        assert(!BbMoonPhase::ShouldEnableSkyboxRule(BbMoonPhase::kVisualSkyboxRules[0], -1));
+        assert(!BbMoonPhase::ShouldEnableSkyboxRule(BbMoonPhase::kVisualSkyboxRules[0], 4));
+
+        // 7d. Setting parsing, clamping & INI roundtrip:
+        assert(BbSettings::ClampMoonPhaseOverride(-3) == BbSettings::MoonPhaseStoryDefault);
+        assert(BbSettings::ClampMoonPhaseOverride(99) == BbSettings::MoonPhaseBloodMoon);
+        assert(BbSettings::ParseMoonPhaseOverride("") == BbSettings::MoonPhaseStoryDefault);
+        assert(BbSettings::ParseMoonPhaseOverride("default") == BbSettings::MoonPhaseStoryDefault);
+        assert(BbSettings::ParseMoonPhaseOverride("story") == BbSettings::MoonPhaseStoryDefault);
+        assert(BbSettings::ParseMoonPhaseOverride("0") == BbSettings::MoonPhaseStoryDefault);
+        assert(BbSettings::ParseMoonPhaseOverride("morning") == BbSettings::MoonPhaseMorning);
+        assert(BbSettings::ParseMoonPhaseOverride("1") == BbSettings::MoonPhaseMorning);
+        assert(BbSettings::ParseMoonPhaseOverride("Evening") == BbSettings::MoonPhaseEvening);
+        assert(BbSettings::ParseMoonPhaseOverride("sunset") == BbSettings::MoonPhaseEvening);
+        assert(BbSettings::ParseMoonPhaseOverride("2") == BbSettings::MoonPhaseEvening);
+        assert(BbSettings::ParseMoonPhaseOverride("NIGHT") == BbSettings::MoonPhaseNight);
+        assert(BbSettings::ParseMoonPhaseOverride("3") == BbSettings::MoonPhaseNight);
+        assert(BbSettings::ParseMoonPhaseOverride("blood_moon") == BbSettings::MoonPhaseBloodMoon);
+        assert(BbSettings::ParseMoonPhaseOverride("bloodmoon") == BbSettings::MoonPhaseBloodMoon);
+        assert(BbSettings::ParseMoonPhaseOverride("4") == BbSettings::MoonPhaseBloodMoon);
+        assert(BbSettings::ParseMoonPhaseOverride("-10") == BbSettings::MoonPhaseStoryDefault);
+        assert(BbSettings::ParseMoonPhaseOverride("42") == BbSettings::MoonPhaseBloodMoon);
+        assert(BbSettings::ParseMoonPhaseOverride("invalid_val") == BbSettings::MoonPhaseStoryDefault);
+
+        assert(std::string(BbSettings::MoonPhaseOverrideIniValue(0)) == "default");
+        assert(std::string(BbSettings::MoonPhaseOverrideIniValue(1)) == "morning");
+        assert(std::string(BbSettings::MoonPhaseOverrideIniValue(2)) == "evening");
+        assert(std::string(BbSettings::MoonPhaseOverrideIniValue(3)) == "night");
+        assert(std::string(BbSettings::MoonPhaseOverrideIniValue(4)) == "blood_moon");
+
+        assert(s.moon_phase_override.load() == BbSettings::MoonPhaseStoryDefault);
+        s.moon_phase_override.store(BbSettings::MoonPhaseBloodMoon);
+        BbSettings::Save();
+        const std::string saved_moon = Read(path);
+        assert(saved_moon.find("moon_phase_override=blood_moon\n") != std::string::npos);
+        s.moon_phase_override.store(BbSettings::MoonPhaseStoryDefault);
+        BbSettings::Load();
+        assert(s.moon_phase_override.load() == BbSettings::MoonPhaseBloodMoon);
+        s.moon_phase_override.store(BbSettings::MoonPhaseStoryDefault);
+        BbSettings::Save();
     }
 
     unlink(path);

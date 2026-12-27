@@ -300,6 +300,9 @@ public:
                                              u32 max_count) noexcept;
     [[nodiscard]] static bool ConsumeRetiredTexEntityGlobal(u32 entity_slot,
                                                             u32 expected_gen = 0u) noexcept;
+    /// Marks all currently live static entities for a clean 1-frame cold-data/DOL lightmap resync
+    /// (used after a live TimeZone `.btab` swap so G-Buffer MDI immediately picks up new lightmaps).
+    static void RequestAllEntitiesResyncGlobal() noexcept;
 
     /// Runtime CPU 3 -> CPU 1 safety gate: blocks G-Buffer legacy skip whenever 7th-MRT Motion
     /// Vectors (`0xBF`) or `SceneTargets` raster-scaling proxy is active (deferred to Step 3.3).

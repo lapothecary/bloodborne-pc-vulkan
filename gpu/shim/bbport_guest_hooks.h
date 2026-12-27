@@ -130,4 +130,11 @@ void PublishDynShadowHizQuery(const DynShadowHizQueryBatch& batch) noexcept;
 bool ConsumeDynShadowHizQuery(DynShadowHizQueryBatch& out) noexcept;
 void PublishDynShadowHizResult(const DynShadowHizResult& result) noexcept;
 bool ReadDynShadowHizResult(DynShadowHizResult& out) noexcept;
+
+/// Visual-only Moon Phase / Time-of-Day override tick (refs #62).
+/// Fast-path atomic guard on idle frames (~1 ns); runs on the guest main thread from
+/// TickMainThreadTools() to trigger Bloodborne's native live GParam/lightmap reload
+/// ([CurrentMapListPtr + 0x81] = 1) and apply verified visual-only skybox MapPieces.
+bool NeedsVisualMoonPhaseTick() noexcept;
+void TickVisualMoonPhaseOnGameThread() noexcept;
 } // namespace BbGuestHooks

@@ -42,6 +42,12 @@ struct alignas(16) GuestRegisterSnapshot {
 using GuestCodeHook = void(__attribute__((sysv_abi)) *)(std::uint64_t tag,
                                                          const GuestRegisterSnapshot* registers);
 
+/// Function-entry override hook: return true to skip the original guest function and return
+/// `registers->rax` to the caller immediately (100% thread-safe via `al`, zero shared state).
+/// Return false to run the original guest function with restored registers.
+using GuestFunctionResult = bool(__attribute__((sysv_abi)) *)(std::uint64_t tag,
+                                                               GuestRegisterSnapshot* registers);
+
 #ifndef BB_HOST_EXPORT
 #define BB_HOST_EXPORT
 #endif
@@ -52,6 +58,12 @@ using GuestCodeHook = void(__attribute__((sysv_abi)) *)(std::uint64_t tag,
 BB_HOST_EXPORT bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected_instructions,
                                          std::uint64_t tag, GuestCodeHook hook,
                                          const std::uint8_t* skip_flag = nullptr);
+
+/// Installs a thread-safe function-entry result override at `address` over `expected_instructions`.
+/// Only valid at function entries (`[rsp]` is the return address).
+BB_HOST_EXPORT bool InstallGuestFunctionResult(void* address,
+                                               std::span<const std::uint8_t> expected_instructions,
+                                               std::uint64_t tag, GuestFunctionResult hook);
 
 /// The protection the game's code goes back to after the port patches it: read and execute, or
 /// read, write and execute once a game module writes its own code (BBSC's byte patches, some

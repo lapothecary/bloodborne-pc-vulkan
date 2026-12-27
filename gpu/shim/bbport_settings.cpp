@@ -623,6 +623,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.lamp_bonfire_mode = i != 0;
     } else if (key == "urn_incense_fix" || key == "incense_urns_fix") {
         v.urn_incense_fix = i != 0;
+    } else if (key == "moon_phase_override" || key == "moon_phase" || key == "timezone_override") {
+        v.moon_phase_override = ParseMoonPhaseOverride(value);
     } else if (key == "dlss_preset") {
         v.dlss_preset = (i == 0 || i == 5 || i == 6 || (i >= 10 && i <= 13)) ? i : 11;
     } else if (key == "upscaler_mip_bias" || key == "dlss_mip_offset" || key == "dlss_mip_bias") {
@@ -1457,6 +1459,7 @@ void Load() {
         {"BB_CAMERA_FOV", "camera_fov"},                 {"BB_CAMERA_DISTANCE", "camera_distance"},
         {"BB_LAMP_BONFIRE", "lamp_bonfire_mode"},
         {"BB_URN_INCENSE_FIX", "urn_incense_fix"},
+        {"BB_MOON_PHASE", "moon_phase_override"},
         {"BB_TEXTURE_QUALITY", "texture_quality"},       {"BB_SHADOW_QUALITY", "shadow_quality"},
         {"BB_LOW_LATENCY", "low_latency"},
         {"BB_UPSCALER_MIP_BIAS", "upscaler_mip_bias"},
@@ -1924,6 +1927,7 @@ void Save() {
     put("item_hotkey_use", flag(v.item_hotkey_use));
     put("lamp_bonfire_mode", flag(v.lamp_bonfire_mode));
     put("urn_incense_fix", flag(v.urn_incense_fix));
+    put("moon_phase_override", MoonPhaseOverrideIniValue(v.moon_phase_override.load()));
     put("dlss_preset", std::to_string(v.dlss_preset.load()));
     {
         const float mb = v.upscaler_mip_bias.load();
@@ -2197,6 +2201,51 @@ const char* WindowModeName(int mode) {
 const char* CameraFollowModeName(int mode) {
     static constexpr const char* names[CameraFollowCount] = {"original", "balanced", "locked"};
     return names[std::clamp(mode, 0, CameraFollowCount - 1)];
+}
+
+const char* MoonPhaseOverrideIniValue(int mode) noexcept {
+    static constexpr const char* names[MoonPhaseOverrideCount] = {
+        "default", "morning", "evening", "night", "blood_moon",
+    };
+    return names[ClampMoonPhaseOverride(mode)];
+}
+
+int ParseMoonPhaseOverride(const std::string& raw) noexcept {
+    std::string lower;
+    lower.reserve(raw.size());
+    for (const char ch : raw) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            continue;
+        }
+        lower.push_back((ch >= 'A' && ch <= 'Z') ? char(ch - 'A' + 'a') : ch);
+    }
+    if (lower.empty() || lower == "default" || lower == "story" || lower == "off" || lower == "auto") {
+        return MoonPhaseStoryDefault;
+    }
+    if (lower == "morning" || lower == "afternoon" || lower == "day") {
+        return MoonPhaseMorning;
+    }
+    if (lower == "evening" || lower == "sunset" || lower == "dusk") {
+        return MoonPhaseEvening;
+    }
+    if (lower == "night") {
+        return MoonPhaseNight;
+    }
+    if (lower == "blood_moon" || lower == "bloodmoon" || lower == "blood" || lower == "red_moon") {
+        return MoonPhaseBloodMoon;
+    }
+    char* end = nullptr;
+    const long parsed = std::strtol(lower.c_str(), &end, 10);
+    if (end && end != lower.c_str() && *end == '\0') {
+        if (parsed < MoonPhaseStoryDefault) {
+            return MoonPhaseStoryDefault;
+        }
+        if (parsed >= MoonPhaseOverrideCount) {
+            return MoonPhaseOverrideCount - 1;
+        }
+        return static_cast<int>(parsed);
+    }
+    return MoonPhaseStoryDefault;
 }
 
 } // namespace BbSettings

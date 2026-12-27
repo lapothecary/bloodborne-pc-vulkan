@@ -1020,6 +1020,9 @@ void TickMainThreadTools() noexcept {
     if (BbLampBonfire::NeedsTick()) {
         BbLampBonfire::TickOnGameThread();
     }
+    if (BbGuestHooks::NeedsVisualMoonPhaseTick()) {
+        BbGuestHooks::TickVisualMoonPhaseOnGameThread();
+    }
 }
 
 /// Passive main-loop tick used when frame-rate hooks are disabled (BB_FPS=30 or BB_FRAME_HOOKS=0).

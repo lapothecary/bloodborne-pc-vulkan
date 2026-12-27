@@ -104,6 +104,7 @@ struct GlobalRegistryBridge {
     std::atomic<u64> gbuf_placeholder_resynced{0};
     std::atomic<bool> gbuf_motion_or_proxy_blocked{false};
     RetiredEntityBitset entity_tex_retired_bits{};
+    std::atomic<bool> force_resync_all_entities{false};
     std::atomic<u64> legacy_gbuf_tex_bind_ovr{0};
     std::atomic<u64> legacy_gbuf_tex_bind_plain{0};
     std::mutex legacy_tex_probe_mutex;
@@ -624,6 +625,14 @@ bool StaticMeshRegistry::ConsumeRetiredTexEntityGlobal(u32 entity_slot, u32 expe
         return false;
     }
     return b.entity_tex_retired_bits.TestAndClear(entity_slot, expected_gen);
+}
+
+void StaticMeshRegistry::RequestAllEntitiesResyncGlobal() noexcept {
+    auto& b = Bridge();
+    if (!b.active_registry_present.load(std::memory_order_acquire)) {
+        return;
+    }
+    b.force_resync_all_entities.store(true, std::memory_order_release);
 }
 
 void StaticMeshRegistry::SetGbufLiveMatIdsGlobal(u32 frame_id, const u8* ids, const u8* srcs,
@@ -1173,6 +1182,13 @@ void StaticMeshRegistry::SyncEntityDolSlots(BindlessRegistry* bindless, bool flu
     u32 dummy_dirty_max = 0u;
     scratch_dirty_eslots_.clear();
 
+    if (b.force_resync_all_entities.exchange(false, std::memory_order_acq_rel)) {
+        const u32 hw = std::min<u32>(b.entity_slot_high_water.load(std::memory_order_acquire),
+                                     static_cast<u32>(entity_gen_cpu3_.size()));
+        for (u32 eslot = 0u; eslot < hw; ++eslot) {
+            mark_entity_retired_safe(eslot);
+        }
+    }
     if (bindless->HasRetiredMatIds()) {
         bindless->DrainRetiredMatIds(scratch_retired_mat_ids_);
         if (!scratch_retired_mat_ids_.empty()) {

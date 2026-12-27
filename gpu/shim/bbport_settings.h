@@ -191,6 +191,24 @@ inline bool IsGamepadControlType(int mode) {
     return mode == ControlGamepadPS || mode == ControlGamepadXbox;
 }
 
+/// Visual-only Moon Phase / Time-of-Day override (refs #62).
+/// Never mutates story/saved event flags (9800..9802); overrides visual lighting/GParam/lightmaps/skybox only.
+enum MoonPhaseOverrideMode : int {
+    MoonPhaseStoryDefault = 0, ///< Follow story progression (9800..9802 untouched)
+    MoonPhaseMorning = 1,      ///< Morning / Afternoon (visual phase 0)
+    MoonPhaseEvening = 2,      ///< Evening / Sunset (visual phase 1)
+    MoonPhaseNight = 3,        ///< Night (visual phase 2)
+    MoonPhaseBloodMoon = 4,    ///< Blood Moon (visual phase 3)
+    MoonPhaseOverrideCount = 5
+};
+inline constexpr int ClampMoonPhaseOverride(int mode) noexcept {
+    return (mode < MoonPhaseStoryDefault)
+               ? MoonPhaseStoryDefault
+               : ((mode >= MoonPhaseOverrideCount) ? (MoonPhaseOverrideCount - 1) : mode);
+}
+const char* MoonPhaseOverrideIniValue(int mode) noexcept;
+int ParseMoonPhaseOverride(const std::string& raw) noexcept;
+
 /// Mouse cursor visibility & interaction inside in-game menus (Insert God Menu always shows cursor).
 enum MenuMouseCursorMode : int {
     MenuCursorAuto = 0, ///< Hide on gamepad input; wake on >5 px mouse movement
@@ -409,6 +427,10 @@ struct Values {
     /// sfx 924094) with lid-centered rising incense smoke and smooth residual fade-out on urn break
     /// (false = 100% untouched vanilla PS4 urns & FXR, default Off).
     std::atomic<bool> urn_incense_fix{false};
+    /// Visual-only Moon Phase / Time-of-Day override (refs #62):
+    ///   0 = Default (Story), 1 = Morning, 2 = Evening, 3 = Night, 4 = Blood Moon.
+    /// Overrides visual GParam/lightmaps/lighting/skybox only; never modifies saved event flags.
+    std::atomic<int> moon_phase_override{MoonPhaseStoryDefault};
     /// DLSS model preset: 11 = DLSS 4 Transformer (Preset K), 0 = DLSS 3 CNN Default.
     std::atomic<int> dlss_preset{11};
     /// Extra negative G-buffer texture LOD bias under temporal upscaling (DLSS / FSR).

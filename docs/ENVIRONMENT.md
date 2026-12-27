@@ -7,7 +7,7 @@ at its start (`Environment:` in the log) and warns about `BB_*` names it does no
 `=1: ...` / `=0: ...` / `=N: ...` say what that value does; `set: ...` means any value
 turns it on (even `0`).
 
-## Settings (113)
+## Settings (114)
 
 What players and the launchers set. The menu, bbport.ini and the launcher write most of them; set one by hand to override them.
 
@@ -79,6 +79,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_MENU_LANGUAGE` | =ru / en / ...: the port's menu language (default: the launcher's, else the system's) |
 | `BB_MENU_POINTER` | =0: no mouse pointer in the game's menus |
 | `BB_MODS_ENABLED` | =0: no mods |
+| `BB_MOON_PHASE` | =default/morning/evening/night/blood_moon (or 0..4): visual-only Moon Phase / Time of Day override without mutating story flags or saves (default 0) |
 | `BB_MOTION_BLUR_CAMERA` | =off / low / default / high: FPS-normalized camera motion blur (default = PS4 30-FPS parity) |
 | `BB_MOTION_BLUR_OBJECT` | =off / low / default / high: FPS-normalized per-object motion blur (off also skips CPU Pass 0x2e) |
 | `BB_MOUSE_AUTO_ROTATE` | =1: the game's camera auto rotation also with the mouse |

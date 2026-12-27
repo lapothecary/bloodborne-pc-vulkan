@@ -4079,6 +4079,41 @@ void DrawSettingsTabBody(bool& keep_open) {
             "Replaces Bloodborne's robotic triangle-wave light pulsing on bonfires, torches, and lamps with natural multi-layer combustion flicker.",
             "Заменяет равномерную цикличную пульсацию костров, факелов и ламп на естественное многослойное мерцание пламени."));
     }
+    ImGui::SeparatorText(BbSettings::MenuText("World & Atmosphere", "Мир и атмосфера"));
+    {
+        const char* moon_labels[BbSettings::MoonPhaseOverrideCount] = {
+            BbSettings::MenuText("Default (Story)", "По сюжету"),
+            BbSettings::MenuText("Morning", "Утро"),
+            BbSettings::MenuText("Evening", "Закат"),
+            BbSettings::MenuText("Night", "Ночь"),
+            BbSettings::MenuText("Blood Moon", "Кровавая луна"),
+        };
+        int moon_ov = BbSettings::ClampMoonPhaseOverride(
+            s.moon_phase_override.load(std::memory_order_relaxed));
+        if (ImGui::Combo(
+                BbSettings::MenuText("Moon Phase / Time of Day", "Фаза луны / Время суток"),
+                &moon_ov, moon_labels, BbSettings::MoonPhaseOverrideCount)) {
+            s.moon_phase_override.store(BbSettings::ClampMoonPhaseOverride(moon_ov),
+                                        std::memory_order_relaxed);
+            BbSettings::Save();
+        }
+        if (moon_ov != BbSettings::MoonPhaseStoryDefault) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton(BbSettings::MenuText("Reset###moon_phase_reset",
+                                                        "Сброс###moon_phase_reset"))) {
+                s.moon_phase_override.store(BbSettings::MoonPhaseStoryDefault,
+                                            std::memory_order_relaxed);
+                BbSettings::Save();
+            }
+        }
+        Hint(BbSettings::MenuText(
+            "Visual-only skybox, lighting, fog, and lightmaps. Never modifies story flags, NPC quests, or save files. "
+            "Applies live in areas with time-of-day variants (Central Yharnam, Cathedral Ward, Old Yharnam, Hemwick, "
+            "Yahar'gul, Upper Cathedral, Workshop, Dream); single-phase areas stay unchanged.",
+            "Только визуал: скайбокс, освещение, туман и лайтмапы. Не меняет сюжетные флаги, квесты NPC и сохранения. "
+            "Применяется на лету в локациях с вариантами времени суток (Центральный Ярнам, Соборный округ, Старый Ярнам, "
+            "Хемвик, Яаарг'ул, Верхний собор, Мастерская, Сон); однофазные локации не меняются."));
+    }
     ImGui::SeparatorText(BbSettings::MenuText("Player & Held Lights", "Освещение персонажа"));
     {
         auto light_slider = [&](const char* en_label, const char* ru_label, int pct,

@@ -136,8 +136,11 @@ void KeepGuestCodeWritable() {
     code_writable.store(true, std::memory_order_release);
 }
 
-bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected, std::uint64_t tag,
-                          GuestCodeHook hook, const std::uint8_t* skip_flag) {
+namespace {
+
+bool InstallGuestCodeHookImpl(void* address, std::span<const std::uint8_t> expected,
+                              std::uint64_t tag, const void* hook, const std::uint8_t* skip_flag,
+                              bool return_via_al) {
     constexpr std::size_t SnapshotOffset = 0;
     constexpr std::size_t ScratchR11Offset = sizeof(GuestRegisterSnapshot);
     constexpr std::size_t ScratchRflagsOffset = ScratchR11Offset + sizeof(std::uint64_t);
@@ -215,25 +218,34 @@ bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected,
                        yword[rsp + SnapshotOffset + offsetof(GuestRegisterSnapshot, ymm) + i * 32]);
         }
         t->ldmxcsr(dword[rsp + SnapshotOffset + offsetof(GuestRegisterSnapshot, mxcsr)]);
-        t->mov(rbx, snapshot(offsetof(GuestRegisterSnapshot, rbx)));
-        t->mov(rcx, snapshot(offsetof(GuestRegisterSnapshot, rcx)));
-        t->mov(rdx, snapshot(offsetof(GuestRegisterSnapshot, rdx)));
-        t->mov(rsi, snapshot(offsetof(GuestRegisterSnapshot, rsi)));
-        t->mov(rdi, snapshot(offsetof(GuestRegisterSnapshot, rdi)));
-        t->mov(rbp, snapshot(offsetof(GuestRegisterSnapshot, rbp)));
-        t->mov(r8, snapshot(offsetof(GuestRegisterSnapshot, r8)));
-        t->mov(r9, snapshot(offsetof(GuestRegisterSnapshot, r9)));
-        t->mov(r10, snapshot(offsetof(GuestRegisterSnapshot, r10)));
-        t->mov(r11, snapshot(offsetof(GuestRegisterSnapshot, r11)));
-        t->mov(r12, snapshot(offsetof(GuestRegisterSnapshot, r12)));
-        t->mov(r13, snapshot(offsetof(GuestRegisterSnapshot, r13)));
-        t->mov(r14, snapshot(offsetof(GuestRegisterSnapshot, r14)));
-        t->mov(r15, snapshot(offsetof(GuestRegisterSnapshot, r15)));
-        t->mov(rax, snapshot(offsetof(GuestRegisterSnapshot, rflags)));
-        t->push(rax);
-        t->popfq();
-        t->mov(rax, snapshot(offsetof(GuestRegisterSnapshot, rax)));
-        t->mov(rsp, snapshot(offsetof(GuestRegisterSnapshot, rsp)));
+        Xbyak::Label return_to_caller;
+        if (return_via_al) {
+            // Nothing between `call rax` and here modified `al`.
+            t->test(al, al);
+            t->jnz(return_to_caller, Xbyak::CodeGenerator::LabelType::T_NEAR);
+        }
+        const auto restore_registers = [&] {
+            t->mov(rbx, snapshot(offsetof(GuestRegisterSnapshot, rbx)));
+            t->mov(rcx, snapshot(offsetof(GuestRegisterSnapshot, rcx)));
+            t->mov(rdx, snapshot(offsetof(GuestRegisterSnapshot, rdx)));
+            t->mov(rsi, snapshot(offsetof(GuestRegisterSnapshot, rsi)));
+            t->mov(rdi, snapshot(offsetof(GuestRegisterSnapshot, rdi)));
+            t->mov(rbp, snapshot(offsetof(GuestRegisterSnapshot, rbp)));
+            t->mov(r8, snapshot(offsetof(GuestRegisterSnapshot, r8)));
+            t->mov(r9, snapshot(offsetof(GuestRegisterSnapshot, r9)));
+            t->mov(r10, snapshot(offsetof(GuestRegisterSnapshot, r10)));
+            t->mov(r11, snapshot(offsetof(GuestRegisterSnapshot, r11)));
+            t->mov(r12, snapshot(offsetof(GuestRegisterSnapshot, r12)));
+            t->mov(r13, snapshot(offsetof(GuestRegisterSnapshot, r13)));
+            t->mov(r14, snapshot(offsetof(GuestRegisterSnapshot, r14)));
+            t->mov(r15, snapshot(offsetof(GuestRegisterSnapshot, r15)));
+            t->mov(rax, snapshot(offsetof(GuestRegisterSnapshot, rflags)));
+            t->push(rax);
+            t->popfq();
+            t->mov(rax, snapshot(offsetof(GuestRegisterSnapshot, rax)));
+            t->mov(rsp, snapshot(offsetof(GuestRegisterSnapshot, rsp)));
+        };
+        restore_registers();
         Xbyak::Label run_original;
         if (skip_flag) {
             // Function entries only: [rsp] is the return address, flags are not live across a
@@ -250,6 +262,12 @@ bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected,
         t->db(expected.data(), expected.size());
         t->jmp(reinterpret_cast<const void*>(code + expected.size()),
                Xbyak::CodeGenerator::LabelType::T_NEAR);
+        if (return_via_al) {
+            // Function entry override: restore registers (including hook's `rax`) and return.
+            t->L(return_to_caller);
+            restore_registers();
+            t->ret();
+        }
     } catch (const Xbyak::Error& error) {
         t->setSize(start_offset);
         std::fprintf(stderr, "Guest code hook at %p: trampoline failed (%s)\n", address,
@@ -266,6 +284,20 @@ bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected,
     WriteCode(code, patch.data(), patch.size());
     hooked_sites.insert(begin);
     return true;
+}
+
+} // namespace
+
+bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected, std::uint64_t tag,
+                          GuestCodeHook hook, const std::uint8_t* skip_flag) {
+    return InstallGuestCodeHookImpl(address, expected, tag, reinterpret_cast<const void*>(hook),
+                                    skip_flag, false);
+}
+
+bool InstallGuestFunctionResult(void* address, std::span<const std::uint8_t> expected,
+                                std::uint64_t tag, GuestFunctionResult hook) {
+    return InstallGuestCodeHookImpl(address, expected, tag, reinterpret_cast<const void*>(hook),
+                                    nullptr, true);
 }
 
 } // namespace Core

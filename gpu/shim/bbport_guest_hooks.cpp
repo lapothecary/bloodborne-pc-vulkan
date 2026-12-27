@@ -15,10 +15,12 @@
 #include "bbport_frame_rate.h"
 #include "bbport_crash_blackbox.h"
 #include "bbport_portrait_remaster.h"
+#include "bbport_moon_phase.h"
 #include "platform/gnm/gnm.h"
 #include "upscale/ui_composition.h"
 #include "render/runtime.h"
 #include "render/vk_clustered_lights.h"
+#include "render/vk_static_mesh_registry.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
 #include <algorithm>
@@ -5920,6 +5922,141 @@ bool InstallOrganicFireFlickerHook() {
                                       OrganicFireFlickerHook);
 }
 
+// =================================================================================================
+// Visual-Only Moon Phase / Time-of-Day Override (Issue #62)
+//
+// Strictly visual: NEVER mutates EventFlagMan flags 9800..9802 (0x2648..0x264A) or save data.
+//   1. Hooks GetEventFlagRange (0x013CFD80) via Core::InstallGuestFunctionResult and overrides
+//      the returned 3-bit flag mask ONLY when (base_flag == 0x2648 && bit_count == 3) AND the
+//      guest return address (*r->rsp - ImageBase) matches one of the 8 verified visual-only
+//      callers in BbMoonPhase::Vma::kVisualReturnVmas (MapBlockLoader GParam/BTAB/BTL/BTPB,
+//      WorldMapPieceBlock, WorldObjBlock, RapidReentry). EMEVD, TalkESD, and saves read real flags.
+//   2. On the guest main thread (TickVisualMoonPhaseOnGameThread), live changes poke Bloodborne's
+//      native TimeZone reload flag ([CurrentMapListPtr + 0x81] = 1 -> sub_1549290 -> sub_155f790),
+//      update the 28 verified visual skybox MapPieces via SetMapPartDisp (0x013CA850), and once
+//      the async `.btab` swap finishes ([+0x80] 1 -> 0) request a clean 1-frame StaticMeshRegistry
+//      entity resync so Tier 2 Static G-Buffer MDI immediately samples the new baked lightmaps.
+// =================================================================================================
+std::atomic<bool> g_moon_phase_hook_installed{false};
+std::atomic<int> g_moon_phase_last_applied{BbSettings::MoonPhaseStoryDefault};
+std::atomic<bool> g_moon_phase_tz_reload_pending{false};
+
+bool PS4_SYSV_ABI VisualMoonPhaseEventFlagRangeHook(u64 /*tag*/, Core::GuestRegisterSnapshot* r) {
+    if (!r) {
+        return false;
+    }
+    const int ov = BbSettings::ClampMoonPhaseOverride(
+        BbSettings::Get().moon_phase_override.load(std::memory_order_relaxed));
+    if (ov == BbSettings::MoonPhaseStoryDefault) {
+        return false;
+    }
+    if (static_cast<std::uint32_t>(r->rsi) != BbMoonPhase::Vma::MoonPhaseFlagBase ||
+        static_cast<std::uint32_t>(r->rdx) != BbMoonPhase::Vma::MoonPhaseBitCount) {
+        return false;
+    }
+    if (r->rsp < 0x10000ull) {
+        return false;
+    }
+    const u64 ret_addr = *reinterpret_cast<const u64*>(r->rsp);
+    if (ret_addr < ImageBase || ret_addr >= ImageBase + 0x5800000ull) {
+        return false;
+    }
+    if (!BbMoonPhase::IsVisualMoonPhaseReturnVma(ret_addr - ImageBase)) {
+        return false;
+    }
+    r->rax = static_cast<u64>(BbMoonPhase::OverrideToFlagBits(ov));
+    return true;
+}
+
+bool InstallVisualMoonPhaseHook() {
+    const bool ok = Core::InstallGuestFunctionResult(
+        reinterpret_cast<void*>(ImageBase + BbMoonPhase::Vma::GetEventFlagRange),
+        BbMoonPhase::Vma::kGetEventFlagRangePrologue, 0, VisualMoonPhaseEventFlagRangeHook);
+    if (ok) {
+        g_moon_phase_hook_installed.store(true, std::memory_order_release);
+    }
+    return ok;
+}
+
+template <typename T>
+bool SafeReadMoon(u64 addr, T& out) noexcept {
+    if (addr < 0x10000ull || addr + sizeof(T) < addr) {
+        return false;
+    }
+    const bool in_elf = (addr >= ImageBase && addr + sizeof(T) <= ImageBase + 0x5800000ull);
+    if (!in_elf && !runtime_memory_is_mapped(static_cast<std::uintptr_t>(addr), sizeof(T))) {
+        return false;
+    }
+    std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
+    return true;
+}
+
+template <typename T>
+bool SafeWriteMoon(u64 addr, const T& val) noexcept {
+    if (addr < 0x10000ull || addr + sizeof(T) < addr) {
+        return false;
+    }
+    const bool in_elf = (addr >= ImageBase && addr + sizeof(T) <= ImageBase + 0x5800000ull);
+    if (!in_elf && !runtime_memory_is_mapped(static_cast<std::uintptr_t>(addr), sizeof(T))) {
+        return false;
+    }
+    std::memcpy(reinterpret_cast<void*>(addr), &val, sizeof(T));
+    return true;
+}
+
+int QueryRealStoryMoonPhase() noexcept {
+    u64 efm = 0;
+    if (!SafeReadMoon(ImageBase + BbMoonPhase::Vma::EventFlagManPtr, efm) || efm < 0x10000ull) {
+        return 0;
+    }
+    using GetEventFlagRangeFn = std::uint32_t PS4_SYSV_ABI (*)(void*, std::int32_t, std::int32_t);
+    auto fn = reinterpret_cast<GetEventFlagRangeFn>(ImageBase + BbMoonPhase::Vma::GetEventFlagRange);
+    // Called from host code (return address outside ImageBase), so our hook passes straight
+    // through and reads the untouched real story flags 9800..9802.
+    const std::uint32_t bits = fn(reinterpret_cast<void*>(efm),
+                                  static_cast<std::int32_t>(BbMoonPhase::Vma::MoonPhaseFlagBase),
+                                  static_cast<std::int32_t>(BbMoonPhase::Vma::MoonPhaseBitCount));
+    return BbMoonPhase::FlagBitsToVisualPhase(bits);
+}
+
+std::uint32_t ReadCurrentPackedMapForMoon() noexcept {
+    u64 map_list = 0;
+    std::int32_t active_idx = -1;
+    u64 list_obj = 0;
+    std::int32_t count = 0;
+    u64 entries = 0;
+    std::uint32_t packed = 0xFFFFFFFFu;
+    if (!SafeReadMoon(ImageBase + BbMoonPhase::Vma::CurrentMapListPtr, map_list) ||
+        map_list < 0x10000ull ||
+        !SafeReadMoon(map_list + 0x20ull, active_idx) || active_idx < 0 || active_idx > 256 ||
+        !SafeReadMoon(map_list + 0x10ull, list_obj) || list_obj < 0x10000ull ||
+        !SafeReadMoon(list_obj + 0x18ull, count) || active_idx >= count ||
+        !SafeReadMoon(list_obj + 0x20ull, entries) || entries < 0x10000ull ||
+        !SafeReadMoon(entries + static_cast<u64>(active_idx) * 0xA0ull + 0x08ull, packed)) {
+        return 0xFFFFFFFFu;
+    }
+    return packed;
+}
+
+void ApplyVisualSkyboxes(int visual_phase) noexcept {
+    if (visual_phase < 0 || visual_phase > 3) {
+        return;
+    }
+    // WorldMapPieceMan singleton must be alive before invoking SetMapPartDisp (0x013CA850).
+    constexpr u64 kWorldMapPieceManPtr = 0x0553B158ull;
+    u64 map_piece_man = 0;
+    if (!SafeReadMoon(ImageBase + kWorldMapPieceManPtr, map_piece_man) ||
+        map_piece_man < 0x10000ull) {
+        return;
+    }
+    using SetMapPartDispFn = void PS4_SYSV_ABI (*)(std::int32_t, std::int32_t);
+    auto set_disp = reinterpret_cast<SetMapPartDispFn>(ImageBase + BbMoonPhase::Vma::SetMapPartDisp);
+    for (const auto& rule : BbMoonPhase::kVisualSkyboxRules) {
+        const std::int32_t enable = BbMoonPhase::ShouldEnableSkyboxRule(rule, visual_phase) ? 1 : 0;
+        set_disp(rule.entity_id, enable);
+    }
+}
+
 // Bloodborne's SSAO2 render path (VMA 0xe67c00) gates ScreenSpaceAO2_BilateralUpScale (ps_c45c51cb,
 // full-res R8Unorm at [r13+0xc0]) on GPARAM flag [r13+0x1b8]. While Hunter's Dream sets 0x1b8=1,
 // heavy PS4 maps such as Central Yharnam / Iosefka's Clinic (m24_01) set 0x1b8=0 and feed the raw
@@ -7293,6 +7430,10 @@ void Install(RangeCallback on_gpu_range_allocated) {
                     InstallOrganicFireFlickerHook()
                         ? "on (0x00ea2700, LightBlinkCtrl::Update)"
                         : "not installed");
+        std::printf("Guest hooks: Visual-only Moon Phase override %s\n",
+                    InstallVisualMoonPhaseHook()
+                        ? "on (0x013CFD80, 8 visual sites + SetMapPartDisp 0x013CA850)"
+                        : "not installed");
         std::printf("Guest hooks: XeGTAO full-res bilateral upscale %s\n",
                     InstallXeGtaoUpscaleHook() ? "on (all zones, 0xe68639 + 0xe669a0)"
                                                : "not installed");
@@ -8279,6 +8420,153 @@ bool ReadDynShadowHizResult(DynShadowHizResult& out) noexcept {
     }
     out = g_dyn_hiz_result_box;
     return true;
+}
+
+bool NeedsVisualMoonPhaseTick() noexcept {
+    if (!g_moon_phase_hook_installed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const int desired = BbSettings::ClampMoonPhaseOverride(
+        BbSettings::Get().moon_phase_override.load(std::memory_order_relaxed));
+    return desired != BbSettings::MoonPhaseStoryDefault ||
+           g_moon_phase_last_applied.load(std::memory_order_relaxed) != BbSettings::MoonPhaseStoryDefault ||
+           g_moon_phase_tz_reload_pending.load(std::memory_order_relaxed);
+}
+
+void TickVisualMoonPhaseOnGameThread() noexcept {
+    static bool was_loading_or_menu = true;
+    static std::uint32_t last_packed_map = 0xFFFFFFFFu;
+    static int last_applied = BbSettings::MoonPhaseStoryDefault;
+    static bool tz_reload_waiting = false;
+    static bool tz_reload_saw_busy = false;
+    static int tz_reload_wait_frames = 0;
+    static int post_load_skybox_ticks = 0;
+    static int periodic_skybox_ticks = 0;
+
+    if (!g_moon_phase_hook_installed.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    const int desired = BbSettings::ClampMoonPhaseOverride(
+        BbSettings::Get().moon_phase_override.load(std::memory_order_relaxed));
+
+    u8 now_loading = 0u;
+    SafeReadMoon(ImageBase + BbMoonPhase::Vma::NowLoadingOpenFlag, now_loading);
+    u64 menu_man = 0;
+    std::uint32_t load_state = 0u;
+    if (SafeReadMoon(ImageBase + BbMoonPhase::Vma::MenuManPtr, menu_man) && menu_man >= 0x10000ull) {
+        SafeReadMoon(menu_man + BbMoonPhase::Vma::MenuManLoadingOff, load_state);
+    }
+    const bool loading = (now_loading != 0u) || (load_state != 0u);
+
+    u64 world_chr_man = 0;
+    u64 local_player = 0;
+    const bool in_world =
+        !loading &&
+        SafeReadMoon(ImageBase + BbMoonPhase::Vma::WorldChrManPtr, world_chr_man) &&
+        world_chr_man >= 0x10000ull &&
+        SafeReadMoon(world_chr_man + 0x60ull, local_player) && local_player >= 0x10000ull;
+
+    if (!in_world) {
+        was_loading_or_menu = true;
+        tz_reload_waiting = false;
+        tz_reload_saw_busy = false;
+        tz_reload_wait_frames = 0;
+        post_load_skybox_ticks = 0;
+        g_moon_phase_tz_reload_pending.store(false, std::memory_order_relaxed);
+        return;
+    }
+
+    u64 map_list = 0;
+    if (!SafeReadMoon(ImageBase + BbMoonPhase::Vma::CurrentMapListPtr, map_list) ||
+        map_list < 0x10000ull) {
+        return;
+    }
+    const std::uint32_t packed_map = ReadCurrentPackedMapForMoon();
+    if (packed_map == 0xFFFFFFFFu) {
+        return;
+    }
+
+    u8 tz_busy = 0u;
+    SafeReadMoon(map_list + BbMoonPhase::Vma::MapListTzBusyOff, tz_busy);
+
+    auto effective_phase_for = [](int mode) noexcept -> int {
+        return (mode >= BbSettings::MoonPhaseMorning && mode <= BbSettings::MoonPhaseBloodMoon)
+                   ? (mode - 1)
+                   : QueryRealStoryMoonPhase();
+    };
+
+    if (tz_reload_waiting) {
+        if (tz_busy != 0u) {
+            tz_reload_saw_busy = true;
+        }
+        ++tz_reload_wait_frames;
+        const bool finished = (tz_reload_saw_busy && tz_busy == 0u) ||
+                              (!tz_reload_saw_busy && tz_reload_wait_frames >= 6) ||
+                              tz_reload_wait_frames >= 120;
+        if (finished) {
+            tz_reload_waiting = false;
+            tz_reload_saw_busy = false;
+            tz_reload_wait_frames = 0;
+            g_moon_phase_tz_reload_pending.store(false, std::memory_order_relaxed);
+            Vulkan::StaticMeshRegistry::RequestAllEntitiesResyncGlobal();
+            ApplyVisualSkyboxes(effective_phase_for(last_applied));
+        }
+    }
+
+    const bool entered_or_changed_map = was_loading_or_menu || (packed_map != last_packed_map);
+    if (entered_or_changed_map) {
+        was_loading_or_menu = false;
+        last_packed_map = packed_map;
+        if (desired != BbSettings::MoonPhaseStoryDefault) {
+            // MapBlockLoader::Load already loaded initial GParam/BTAB/BTL/BTPB using our visual
+            // hook; schedule idempotent skybox applies after map-init EMEVDs finish (frames +2/+20/+64).
+            last_applied = desired;
+            g_moon_phase_last_applied.store(desired, std::memory_order_relaxed);
+            post_load_skybox_ticks = 65;
+        } else {
+            last_applied = BbSettings::MoonPhaseStoryDefault;
+            g_moon_phase_last_applied.store(BbSettings::MoonPhaseStoryDefault,
+                                            std::memory_order_relaxed);
+            post_load_skybox_ticks = 0;
+        }
+    }
+
+    if (desired != last_applied && tz_busy == 0u) {
+        const int eff_phase = effective_phase_for(desired);
+        const u8 req_one = 1u;
+        SafeWriteMoon(map_list + BbMoonPhase::Vma::MapListTzRequestOff, req_one);
+        ApplyVisualSkyboxes(eff_phase);
+        last_applied = desired;
+        g_moon_phase_last_applied.store(desired, std::memory_order_relaxed);
+        tz_reload_waiting = true;
+        tz_reload_saw_busy = false;
+        tz_reload_wait_frames = 0;
+        g_moon_phase_tz_reload_pending.store(true, std::memory_order_relaxed);
+        std::fprintf(stderr,
+                     "[bb-moon] Visual moon phase -> %s (eff_phase=%d, map=0x%08x; story flags untouched)\n",
+                     BbSettings::MoonPhaseOverrideIniValue(desired), eff_phase, packed_map);
+    }
+
+    if (post_load_skybox_ticks > 0) {
+        --post_load_skybox_ticks;
+        if (desired != BbSettings::MoonPhaseStoryDefault &&
+            (post_load_skybox_ticks == 63 || post_load_skybox_ticks == 45 ||
+             post_load_skybox_ticks == 0)) {
+            ApplyVisualSkyboxes(desired - 1);
+            periodic_skybox_ticks = 0;
+        }
+    } else if (desired != BbSettings::MoonPhaseStoryDefault && !tz_reload_waiting) {
+        // Re-apply idempotently every ~120 ticks (~1-2 s) so seamlessly streamed adjacent map
+        // blocks (e.g. Tomb of Oedon -> Cathedral Ward -> Hemwick / Old Yharnam) also pick up
+        // the visual skybox immediately after their map-init EMEVD runs.
+        if (++periodic_skybox_ticks >= 120) {
+            periodic_skybox_ticks = 0;
+            ApplyVisualSkyboxes(desired - 1);
+        }
+    } else {
+        periodic_skybox_ticks = 0;
+    }
 }
 } // namespace BbGuestHooks
 
