@@ -821,11 +821,14 @@ void SaveOptShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx) 
 }
 
 void ScanSpirvInterfaceLocations(std::span<const u32> spv, u64& in_mask, u64& out_mask,
-                                 bool* out_has_cldist) noexcept {
+                                 bool* out_has_cldist, bool* out_uses_set1) noexcept {
     in_mask = 0;
     out_mask = 0;
     if (out_has_cldist) {
         *out_has_cldist = false;
+    }
+    if (out_uses_set1) {
+        *out_uses_set1 = false;
     }
     if (spv.size() < 5 || spv[0] != 0x07230203u) {
         return;
@@ -864,6 +867,9 @@ void ScanSpirvInterfaceLocations(std::span<const u32> spv, u64& in_mask, u64& ou
             }
         } else if (op == 71u && wc >= 4u && spv[i + 2] == 30u) { // OpDecorate Location
             var_locs.emplace_back(spv[i + 1], spv[i + 3]);
+        } else if (op == 71u && wc == 4u && spv[i + 2] == 34u && spv[i + 3] == 1u &&
+                   out_uses_set1) { // OpDecorate DescriptorSet 1 (ObjectMotion UBO)
+            *out_uses_set1 = true;
         } else if (op == 59u && wc >= 4u && (spv[i + 3] == 1u || spv[i + 3] == 3u)) {
             // OpVariable Input(1) / Output(3)
             var_scs.emplace_back(spv[i + 2], spv[i + 3]);
@@ -1626,8 +1632,7 @@ void PipelineCache::WarmUp() {
                         upgraded_from_raw = !bypass_opt_cache;
                     }
                     if (item.program->info.hw_stage == Shader::HwStage::Vertex &&
-                        item.spec.runtime_info.hw.vs.motion_vectors &&
-                        !IsMotionVsSet1UboSpv(spv)) {
+                        IsMotionVsSet1UboSpv(spv) != item.spec.runtime_info.hw.vs.motion_vectors) {
                         continue;
                     }
                     if (item.program->info.hw_stage == Shader::HwStage::Fragment &&
@@ -1646,7 +1651,7 @@ void PipelineCache::WarmUp() {
                     NoteShaderModuleSpv(created, spv);
                     PipelineStore::ScanSpirvInterfaceLocations(
                         spv, item.spv_io.in_loc_mask, item.spv_io.out_loc_mask,
-                        &item.spv_io.has_cldist);
+                        &item.spv_io.has_cldist, &item.spv_io.uses_motion_set1);
                     item.spv_io.valid = true;
                     if (upgraded_from_raw) {
                         PipelineStore::SaveOptShaderBinary(std::move(spv), pgm_hash, item.perm_idx);
@@ -1821,10 +1826,22 @@ void PipelineCache::WarmUp() {
                 break;
             }
             it->second.info->AddBindings(check_bnd);
+            // Cross-session `perm_idx` reuse can map a non-motion `g_*.key` (`setLayoutCount=1`)
+            // onto a Set-1 `motion_addr` VS (or vice versa), triggering VUID-07988 on WarmUp.
+            const bool key_mv = (item.key.motion_vectors != 0u);
             if (stage == static_cast<u32>(Shader::SwStage::Fragment)) {
+                if (it->second.runtime_info.hw.fs.motion_vectors != key_mv) {
+                    all_stages_ok = false;
+                    break;
+                }
                 has_fs = true;
                 fs_in_locs = it->second.spv_io.in_loc_mask;
             } else if (stage == static_cast<u32>(Shader::SwStage::Vertex)) {
+                if (it->second.runtime_info.hw.vs.motion_vectors != key_mv ||
+                    it->second.spv_io.uses_motion_set1 != key_mv) {
+                    all_stages_ok = false;
+                    break;
+                }
                 has_vs = true;
                 vs_out_locs = it->second.spv_io.out_loc_mask;
             } else if (stage == static_cast<u32>(Shader::SwStage::Geometry) ||
@@ -2147,8 +2164,7 @@ void PipelineCache::WarmUp() {
                         upgraded = !bypass_opt_cache;
                     }
                     if (item.program->info.hw_stage == Shader::HwStage::Vertex &&
-                        item.spec.runtime_info.hw.vs.motion_vectors &&
-                        !IsMotionVsSet1UboSpv(spv)) {
+                        IsMotionVsSet1UboSpv(spv) != item.spec.runtime_info.hw.vs.motion_vectors) {
                         continue;
                     }
                     if (item.program->info.hw_stage == Shader::HwStage::Fragment &&
@@ -2167,7 +2183,7 @@ void PipelineCache::WarmUp() {
                     NoteShaderModuleSpv(created, spv);
                     PipelineStore::ScanSpirvInterfaceLocations(
                         spv, item.spv_io.in_loc_mask, item.spv_io.out_loc_mask,
-                        &item.spv_io.has_cldist);
+                        &item.spv_io.has_cldist, &item.spv_io.uses_motion_set1);
                     item.spv_io.valid = true;
                     if (upgraded) {
                         PipelineStore::SaveOptShaderBinary(std::move(spv), pgm_hash, item.perm_idx);

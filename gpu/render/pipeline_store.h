@@ -34,8 +34,9 @@ void SaveShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx);
 void SaveOptShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx);
 
 /// Scans SPIR-V header/entry-point declarations to extract exact user-defined Input/Output
-/// Location bitmasks (and optional `cldist_attr*` clip-distance emulation marker).
+/// Location bitmasks (plus optional `cldist_attr*` and `DescriptorSet 1` motion UBO markers).
 void ScanSpirvInterfaceLocations(std::span<const u32> spv, u64& in_mask, u64& out_mask,
-                                 bool* out_has_cldist = nullptr) noexcept;
+                                 bool* out_has_cldist = nullptr,
+                                 bool* out_uses_set1 = nullptr) noexcept;
 
 } // namespace Vulkan::PipelineStore

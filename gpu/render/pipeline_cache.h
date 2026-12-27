@@ -54,6 +54,7 @@ struct SpirvIoInfo {
     u64 out_loc_mask = 0;
     bool valid = false;
     bool has_cldist = false;
+    bool uses_motion_set1 = false;
 };
 
 /// A guest shader program and its translated permutations (one per specialization).

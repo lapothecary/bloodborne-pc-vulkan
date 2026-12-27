@@ -2285,7 +2285,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
         const auto& active = !opt_spv.empty() ? opt_spv : raw_spv;
         if (active.size() >= 5) {
             PipelineStore::ScanSpirvInterfaceLocations(active, io.in_loc_mask, io.out_loc_mask,
-                                                       &io.has_cldist);
+                                                       &io.has_cldist, &io.uses_motion_set1);
             if (!io.has_cldist && !raw_spv.empty() && !opt_spv.empty()) {
                 u64 tmp_in = 0;
                 u64 tmp_out = 0;
@@ -3194,6 +3194,19 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         const Program* p = it->second.first;
                         const size_t pidx = it->second.second;
                         if (!(p->modules[pidx].spec.start == check_bnd)) {
+                            all_stages_ready = false;
+                            break;
+                        }
+                        const bool key_mv = (key.motion_vectors != 0u);
+                        if (s == static_cast<u32>(SwStage::Vertex) &&
+                            (p->modules[pidx].spec.runtime_info.hw.vs.motion_vectors != key_mv ||
+                             (p->modules[pidx].spv_io.valid &&
+                              p->modules[pidx].spv_io.uses_motion_set1 != key_mv))) {
+                            all_stages_ready = false;
+                            break;
+                        }
+                        if (s == static_cast<u32>(SwStage::Fragment) &&
+                            p->modules[pidx].spec.runtime_info.hw.fs.motion_vectors != key_mv) {
                             all_stages_ready = false;
                             break;
                         }
