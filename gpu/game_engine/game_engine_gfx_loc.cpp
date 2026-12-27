@@ -22,6 +22,7 @@
 
 #include "bbport_frame_rate.h"
 #include "game_engine/game_engine_runtime.h"
+#include "shim/bbport_cheats.h"
 
 namespace BbGameEngine {
 
@@ -685,19 +686,21 @@ void PS4_SYSV_ABI GameEngine_GraphicsStep_UpdateMain(void* gfx_man, void* step_a
     auto* arg = static_cast<const std::uint8_t*>(step_arg);
     const bool opt = NativeOptActive();
     const bool sample = g_s2_xray.gfx_sample_active;
+    const bool world_frozen = BbCheats::IsWorldFreezeAbLive();
 
     if (auto* gx_dev = *GuestPtr<std::uint8_t*>(kVmaSingletonGxDev)) {
         const float dt = *reinterpret_cast<const float*>(arg + 0x08);
+        const float eff_dt = world_frozen ? 0.0f : dt;
         const std::uint64_t t0 = sample ? NowNs() : 0ULL;
-        ResolveFn<void (PS4_SYSV_ABI*)(void*, float)>(0x0e464d0ULL)(gx_dev + 0x78c8, dt);
+        ResolveFn<void (PS4_SYSV_ABI*)(void*, float)>(0x0e464d0ULL)(gx_dev + 0x78c8, eff_dt);
         if (sample) {
             g_s2_xray.gfx_timer_ns.fetch_add(NowNs() - t0, std::memory_order_relaxed);
         }
 
         if (opt) {
-            GameEngine_GXEnvManager_Update(gx_dev + 0x5860, dt);
+            GameEngine_GXEnvManager_Update(gx_dev + 0x5860, eff_dt);
         } else {
-            ResolveFn<void (PS4_SYSV_ABI*)(void*, float)>(0x221b8c0ULL)(gx_dev + 0x5860, dt);
+            ResolveFn<void (PS4_SYSV_ABI*)(void*, float)>(0x221b8c0ULL)(gx_dev + 0x5860, eff_dt);
         }
 
         auto* s6070 = *reinterpret_cast<std::uint8_t**>(gx_dev + 0x6070);
@@ -719,11 +722,12 @@ void PS4_SYSV_ABI GameEngine_GraphicsStep_UpdateMain(void* gfx_man, void* step_a
 
     if (void* sub070 = *GuestPtr<void*>(kVmaSingletonGfx070)) {
         const float dt = *reinterpret_cast<const float*>(arg + 0x08);
+        const float eff_dt = world_frozen ? 0.0f : dt;
         const std::uint64_t t1 = sample ? NowNs() : 0ULL;
         if (opt) {
-            GameEngine_GfxSub_10180b0(sub070, dt);
+            GameEngine_GfxSub_10180b0(sub070, eff_dt);
         } else {
-            ResolveFn<void (PS4_SYSV_ABI*)(void*, float)>(0x10180b0ULL)(sub070, dt);
+            ResolveFn<void (PS4_SYSV_ABI*)(void*, float)>(0x10180b0ULL)(sub070, eff_dt);
         }
         if (sample) {
             g_s2_xray.gfx_sub1018_ns.fetch_add(NowNs() - t1, std::memory_order_relaxed);
@@ -1170,9 +1174,11 @@ void PS4_SYSV_ABI GameEngine_GfxMan2_1f77bd0_Update(void* man, void* step_arg) n
         obj70[0x20] = self[0x98];
         auto* vtbl = *reinterpret_cast<void***>(obj70);
         auto fn_vt40 = reinterpret_cast<VtblFloatFn>(vtbl[0x40 / 8]);
-        const float step_dt =
-            (*reinterpret_cast<const std::uint32_t*>(self + 0x8c) != 0u) ? 0.0f
-                                                                         : BbFrameRate::LiveDt();
+        float step_dt = BbFrameRate::LiveDt();
+        if (*reinterpret_cast<const std::uint32_t*>(self + 0x8c) != 0u ||
+            BbCheats::IsWorldFreezeAbLive()) [[unlikely]] {
+            step_dt = 0.0f;
+        }
         const std::uint64_t t0 = sample ? NowNs() : 0ULL;
         fn_vt40(obj70, step_dt);
         if (sample) {

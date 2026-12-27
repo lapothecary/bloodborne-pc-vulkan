@@ -607,7 +607,7 @@ struct Values {
     std::atomic<bool> dbg_bisect_skip_skin_vel{false};
     // Live Point-Light Inspector (Insert -> Developer Debug only; 0 overhead when OFF).
     std::atomic<bool> dbg_light_inspect{false};
-    std::atomic<std::uint64_t> dbg_light_mute_key{0};
+    std::atomic<bool> dbg_light_mute_all{false};
     std::atomic<int> dbg_draw_filter{1};
     std::atomic<int> dbg_draw_min{0};
     std::atomic<int> dbg_draw_max{0};

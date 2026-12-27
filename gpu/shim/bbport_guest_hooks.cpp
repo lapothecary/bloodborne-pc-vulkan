@@ -2622,6 +2622,13 @@ std::mutex g_light_inspect_mutex;
 std::array<BbGuestHooks::PointLightInspectEntry, kLightInspectCap> g_light_inspect_snap{};
 size_t g_light_inspect_count = 0;
 
+// Thread-safe multi-mute key set for Nearby Lights Inspector (<= 64 keys, 0 mutexes per light).
+std::mutex g_light_mute_mutex;
+std::array<u64, BbGuestHooks::kMaxMutedLightKeys> g_light_mute_keys{};
+size_t g_light_mute_len = 0u;
+std::atomic<size_t> g_light_mute_count{0u};
+std::atomic<u64> g_light_mute_epoch{0u};
+
 inline u64 ComputePointLightInspectKey(const float pos[3], float radius) noexcept {
     // Quantize position to 0.5 m grid + radius to 0.5 m so static & slightly flickering lights keep a stable key.
     const auto qx = static_cast<u64>(static_cast<s64>(std::llround(double(pos[0]) * 2.0))) & 0xFFFFFull;
@@ -3309,8 +3316,13 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     }
     const int mode = BbSettings::EffectiveDynamicShadowsMode();
     const bool inspect_on = BbSettings::Get().dbg_light_inspect.load(std::memory_order_relaxed);
-    const u64 mute_key =
-        inspect_on ? BbSettings::Get().dbg_light_mute_key.load(std::memory_order_relaxed) : 0ull;
+    const bool mute_all =
+        inspect_on && BbSettings::Get().dbg_light_mute_all.load(std::memory_order_relaxed);
+    std::array<u64, BbGuestHooks::kMaxMutedLightKeys> muted_keys{};
+    const size_t muted_key_count =
+        (inspect_on && !mute_all && BbGuestHooks::GetMutedLightKeyCount() > 0u)
+            ? BbGuestHooks::SnapshotMutedLightKeys(muted_keys.data(), muted_keys.size())
+            : 0u;
     if (mode < 1 && !inspect_on) {
         SyncLightQueueMaxFaces(48u);
         PublishLocalShadowTimeSliceInfo({});
@@ -3804,8 +3816,16 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         const float light_energy = std::max(diff_luma, max_rgb * 0.60f);
         const bool is_warm = (diff_rgb[0] > diff_rgb[2] * 1.18f) && (diff_rgb[0] >= diff_rgb[1] * 0.85f);
 
-        const bool is_muted =
-            (mute_key != 0ull && ComputePointLightInspectKey(orig_world, radius) == mute_key);
+        bool is_muted = mute_all;
+        if (!is_muted && muted_key_count > 0u) {
+            const u64 lkey = ComputePointLightInspectKey(orig_world, radius);
+            for (size_t mi = 0u; mi < muted_key_count; ++mi) {
+                if (muted_keys[mi] == lkey) {
+                    is_muted = true;
+                    break;
+                }
+            }
+        }
         if (is_muted) {
             const float z3[3]{0.0f, 0.0f, 0.0f};
             std::memcpy(packed + 0x30, z3, sizeof(z3));
@@ -8475,6 +8495,70 @@ std::size_t GetPointLightInspectSnapshot(PointLightInspectEntry* out, std::size_
     const std::size_t n = std::min(cap, g_light_inspect_count);
     for (std::size_t i = 0; i < n; ++i) {
         out[i] = g_light_inspect_snap[i];
+    }
+    return n;
+}
+
+bool ToggleMutedLightKey(std::uint64_t key) noexcept {
+    if (key == 0ull) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_light_mute_mutex);
+    for (std::size_t i = 0; i < g_light_mute_len; ++i) {
+        if (g_light_mute_keys[i] == key) {
+            g_light_mute_keys[i] = g_light_mute_keys[--g_light_mute_len];
+            g_light_mute_count.store(g_light_mute_len, std::memory_order_release);
+            g_light_mute_epoch.fetch_add(1ull, std::memory_order_release);
+            return false;
+        }
+    }
+    if (g_light_mute_len >= kMaxMutedLightKeys) {
+        return false;
+    }
+    g_light_mute_keys[g_light_mute_len++] = key;
+    g_light_mute_count.store(g_light_mute_len, std::memory_order_release);
+    g_light_mute_epoch.fetch_add(1ull, std::memory_order_release);
+    return true;
+}
+
+bool IsMutedLightKey(std::uint64_t key) noexcept {
+    if (key == 0ull || g_light_mute_count.load(std::memory_order_acquire) == 0u) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_light_mute_mutex);
+    for (std::size_t i = 0; i < g_light_mute_len; ++i) {
+        if (g_light_mute_keys[i] == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ClearMutedLightKeys() noexcept {
+    std::lock_guard<std::mutex> lk(g_light_mute_mutex);
+    if (g_light_mute_len != 0u) {
+        g_light_mute_len = 0u;
+        g_light_mute_count.store(0u, std::memory_order_release);
+        g_light_mute_epoch.fetch_add(1ull, std::memory_order_release);
+    }
+}
+
+std::size_t GetMutedLightKeyCount() noexcept {
+    return g_light_mute_count.load(std::memory_order_acquire);
+}
+
+std::uint64_t GetMutedLightKeysEpoch() noexcept {
+    return g_light_mute_epoch.load(std::memory_order_acquire);
+}
+
+std::size_t SnapshotMutedLightKeys(std::uint64_t* out, std::size_t cap) noexcept {
+    if (!out || cap == 0u || g_light_mute_count.load(std::memory_order_acquire) == 0u) {
+        return 0u;
+    }
+    std::lock_guard<std::mutex> lk(g_light_mute_mutex);
+    const std::size_t n = std::min(cap, g_light_mute_len);
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] = g_light_mute_keys[i];
     }
     return n;
 }

@@ -8259,15 +8259,32 @@ bool Rasterizer::CheckDebugDrawBisect(const GraphicsPipeline* pipeline, const Re
     bool hit = false;
     u32 hit_ord = 0u;
     if (range_active) {
-        // Match against the frozen sorted unique-mesh slice [skip_min-1 .. skip_max-1].
-        const u32 lo = static_cast<u32>(skip_min - 1);
-        const u32 hi = std::min<u32>(static_cast<u32>(skip_max - 1), dbg_bisect_table_count - 1u);
-        for (u32 i = lo; i <= hi; ++i) {
-            const auto& k = dbg_bisect_table[i];
-            if (k.idx_cnt == num_indices && k.vs == vs_hash && k.ps == ps_hash) {
-                hit = true;
-                hit_ord = i + 1u;
-                break;
+        if (skip_min == 1 && static_cast<u32>(skip_max) >= dbg_bisect_table_count) {
+            // Full range All (1..N): immediately catch every draw passing the current filter
+            // (`match`), including dynamic FXR particles/sparks whose `num_indices` fluctuates
+            // frame-to-frame relative to the frozen snapshot table.
+            hit = true;
+            if (dbg_bisect_log_frame && dbg_bisect_logged_count < 32u) {
+                for (u32 i = 0u; i < dbg_bisect_table_count; ++i) {
+                    const auto& k = dbg_bisect_table[i];
+                    if (k.idx_cnt == num_indices && k.vs == vs_hash && k.ps == ps_hash) {
+                        hit_ord = i + 1u;
+                        break;
+                    }
+                }
+            }
+        } else {
+            // Match against the frozen sorted unique-mesh slice [skip_min-1 .. skip_max-1].
+            const u32 lo = static_cast<u32>(skip_min - 1);
+            const u32 hi =
+                std::min<u32>(static_cast<u32>(skip_max - 1), dbg_bisect_table_count - 1u);
+            for (u32 i = lo; i <= hi; ++i) {
+                const auto& k = dbg_bisect_table[i];
+                if (k.idx_cnt == num_indices && k.vs == vs_hash && k.ps == ps_hash) {
+                    hit = true;
+                    hit_ord = i + 1u;
+                    break;
+                }
             }
         }
     }

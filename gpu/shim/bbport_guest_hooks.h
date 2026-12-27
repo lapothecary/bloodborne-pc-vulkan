@@ -80,6 +80,16 @@ struct PointLightInspectEntry {
 };
 std::size_t GetPointLightInspectSnapshot(PointLightInspectEntry* out, std::size_t cap) noexcept;
 
+/// Thread-safe multi-mute light key set for Insert -> Developer Debug -> Point Light Inspector.
+inline constexpr std::size_t kMaxMutedLightKeys = 64u;
+/// Toggles a light key in the muted set (returns true if now muted, false if unmuted/full/invalid).
+bool ToggleMutedLightKey(std::uint64_t key) noexcept;
+bool IsMutedLightKey(std::uint64_t key) noexcept;
+void ClearMutedLightKeys() noexcept;
+std::size_t GetMutedLightKeyCount() noexcept;
+std::uint64_t GetMutedLightKeysEpoch() noexcept;
+std::size_t SnapshotMutedLightKeys(std::uint64_t* out, std::size_t cap) noexcept;
+
 inline constexpr std::uint32_t kMaxNpcLanternCarriers = 4u;
 
 struct NpcLanternCarrier {

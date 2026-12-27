@@ -1963,7 +1963,7 @@ private:
         u64 vs = 0;
         u64 ps = 0;
     };
-    static constexpr u32 kMaxDbgBisectKeys = 1024u;
+    static constexpr u32 kMaxDbgBisectKeys = 2048u;
     static constexpr u32 kMaxDbgShadowSeen = 2048u;
     int dbg_bisect_last_filter = -1;
     bool dbg_bisect_frozen = false;

@@ -7487,19 +7487,39 @@ void DrawSettingsTabBody(bool& keep_open) {
                                 &li_on)) {
                 s.dbg_light_inspect.store(li_on, std::memory_order_relaxed);
                 if (!li_on) {
-                    s.dbg_light_mute_key.store(0ull, std::memory_order_relaxed);
+                    s.dbg_light_mute_all.store(false, std::memory_order_relaxed);
+                    BbGuestHooks::ClearMutedLightKeys();
                 }
             }
             if (li_on) {
                 BbGuestHooks::PointLightInspectEntry entries[16]{};
                 const size_t n = BbGuestHooks::GetPointLightInspectSnapshot(entries, 16);
-                const u64 muted_key = s.dbg_light_mute_key.load(std::memory_order_relaxed);
-                if (muted_key != 0ull) {
-                    if (ImGui::Button(BbSettings::MenuText("Unmute All", "Включить все"))) {
-                        s.dbg_light_mute_key.store(0ull, std::memory_order_relaxed);
-                    }
-                    ImGui::SameLine();
+                bool mute_all = s.dbg_light_mute_all.load(std::memory_order_relaxed);
+                std::array<u64, BbGuestHooks::kMaxMutedLightKeys> ui_muted_keys{};
+                size_t ui_muted_n = BbGuestHooks::SnapshotMutedLightKeys(ui_muted_keys.data(),
+                                                                         ui_muted_keys.size());
+                const bool pushed_mute_all_col = mute_all;
+                if (pushed_mute_all_col) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.65f, 0.18f, 0.18f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.80f, 0.24f, 0.24f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.55f, 0.14f, 0.14f, 1.0f));
                 }
+                if (ImGui::Button(BbSettings::MenuText("Mute All##li", "Заглушить все##li"))) {
+                    mute_all = !mute_all;
+                    s.dbg_light_mute_all.store(mute_all, std::memory_order_relaxed);
+                }
+                if (pushed_mute_all_col) {
+                    ImGui::PopStyleColor(3);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button(BbSettings::MenuText("Unmute All / Reset##li",
+                                                       "Включить все / Сброс##li"))) {
+                    mute_all = false;
+                    s.dbg_light_mute_all.store(false, std::memory_order_relaxed);
+                    BbGuestHooks::ClearMutedLightKeys();
+                    ui_muted_n = 0u;
+                }
+                ImGui::SameLine();
                 static double li_copied_until = 0.0;
                 if (ImGui::Button(BbSettings::MenuText("Copy List", "Копировать список")) && n > 0) {
                     std::string clip;
@@ -7517,6 +7537,16 @@ void DrawSettingsTabBody(bool& keep_open) {
                     ImGui::SetClipboardText(clip.c_str());
                     li_copied_until = ImGui::GetTime() + 1.5;
                 }
+                if (mute_all) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(1.0f, 0.40f, 0.40f, 1.0f), "%s",
+                                       BbSettings::MenuText("(ALL muted)", "(ВСЕ заглушены)"));
+                } else if (ui_muted_n > 0u) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.35f, 1.0f),
+                                       BbSettings::MenuText("(%zu muted)", "(заглушено: %zu)"),
+                                       ui_muted_n);
+                }
                 if (ImGui::GetTime() < li_copied_until) {
                     ImGui::SameLine();
                     ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
@@ -7526,13 +7556,30 @@ void DrawSettingsTabBody(bool& keep_open) {
                     ImGui::TextDisabled("%s", BbSettings::MenuText("No nearby point lights.",
                                                                    "Нет ближайших точечных источников."));
                 }
+                auto is_key_in_ui_muted = [&](u64 key) noexcept -> bool {
+                    for (size_t k = 0; k < ui_muted_n; ++k) {
+                        if (ui_muted_keys[k] == key) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
                 for (size_t i = 0; i < n; ++i) {
                     const auto& e = entries[i];
                     ImGui::PushID(int(i));
-                    const bool is_muted = (muted_key != 0ull && e.key == muted_key);
-                    if (ImGui::SmallButton(is_muted ? "Unmute" : "Mute")) {
-                        s.dbg_light_mute_key.store(is_muted ? 0ull : e.key,
-                                                   std::memory_order_relaxed);
+                    const bool key_muted = is_key_in_ui_muted(e.key);
+                    const bool is_muted = mute_all || key_muted;
+                    ImGui::BeginDisabled(mute_all);
+                    if (ImGui::SmallButton(mute_all ? "Muted" : (key_muted ? "Unmute" : "Mute"))) {
+                        BbGuestHooks::ToggleMutedLightKey(e.key);
+                        ui_muted_n = BbGuestHooks::SnapshotMutedLightKeys(ui_muted_keys.data(),
+                                                                          ui_muted_keys.size());
+                    }
+                    ImGui::EndDisabled();
+                    if (mute_all && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                        ImGui::SetTooltip("%s", BbSettings::MenuText(
+                                                    "Mute All is active — disable Mute All to toggle individual lights.",
+                                                    "Активен режим «Заглушить все» — отключи его для выбора отдельных огней."));
                     }
                     ImGui::SameLine();
                     const float cmax = std::max({e.rgb[0], e.rgb[1], e.rgb[2], 0.001f});

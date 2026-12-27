@@ -110,6 +110,9 @@ constexpr u64 kSfxManagerOff = 0x70ULL;
 constexpr u64 kTypeSimulationOff = 0x6b0ULL;
 
 inline bool IsSfxStillFrame() noexcept {
+    if (BbCheats::IsWorldFreezeAbLive()) [[unlikely]] {
+        return true;
+    }
     const std::uintptr_t sfx = LoadMem<std::uintptr_t>(ResolveVma(kVmaSprjSfxSingleton));
     return sfx != 0 && LoadMem<u32>(sfx + 0x8cu) != 0u;
 }
@@ -218,6 +221,9 @@ using GxRecordFn = void(PS4_SYSV_ABI*)(void*, void*);
 
 bool RunEmissionWindowCall(GxRecordFn game, void* record_ptr, void* item_ptr,
                            std::uintptr_t type) noexcept {
+    if (BbCheats::IsWorldFreezeAbLive()) [[unlikely]] {
+        return false;
+    }
     const std::uintptr_t sfx = LoadMem<std::uintptr_t>(ResolveVma(kVmaSprjSfxSingleton));
     if (sfx == 0 || LoadMem<u32>(sfx + 0x8cu) != 0u) {
         return false;
