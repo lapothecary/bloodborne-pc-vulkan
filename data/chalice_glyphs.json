@@ -2579,20 +2579,20 @@
       }
     },
     {
-      "glyph": "kecz",
+      "glyph": "3n7q",
       "featured": true,
-      "category": "materials",
+      "category": "original",
       "name": {
-        "en": "Story: Great Pthumeru Ihyll (Queen Yharnam L3)",
-        "ru": "Сюжетная: Великая чаша Птумеру-Иил (Королева Ярнам)"
+        "en": "Original: Pthumeru Chalice (Depth 1)",
+        "ru": "Сюжетная: Чаша Птумеру (Глубина 1)"
       },
       "description": {
-        "en": "Official fixed Depth 5 Pthumeru Ihyll story dungeon: L1 Pthumerian Descendant, L2 Headless Bloodletting Beast, L3 Yharnam, Pthumerian Queen.",
-        "ru": "Официальная сюжетная чаша 5-й глубины: Слой 1 Потомок Птумеру, Слой 2 Безголовый Кровопуск, Слой 3 Ярнам, королева Птумеру."
+        "en": "Official story Depth 1 Pthumeru dungeon (dropped by Blood-starved Beast in Old Yharnam). Bosses: L1 Undead Giant, L2 Merciless Watchers (Pthumeru Root Chalice), L3 Watchdog of the Old Lords (drops Central Pthumeru Chalice).",
+        "ru": "Официальная сюжетная чаша Птумеру 1-й глубины (падает с Кровоглота в Старом Ярнаме). Боссы: Слой 1 Неупокоенный гигант, Слой 2 Безжалостные хранители (Корневая чаша Птумеру), Слой 3 Сторожевой пёс Древних Богов (даёт Чашу Центрального Птумеру)."
       },
       "chalice_type": "pthumeru",
       "holy_grail_type_id": 0,
-      "depth": 5,
+      "depth": 1,
       "fixed_or_general": 2,
       "sub_feature_flag": 256,
       "rites": {
@@ -2603,17 +2603,50 @@
         "terrible_curse": false
       },
       "form": {
-        "map_id": "0x1D325A00",
-        "holygrail_id": 6509,
+        "map_id": "0x1D0A5A00",
+        "holygrail_id": 6109,
         "features": [
           [
-            996200000,
-            62
+            995010110,
+            90
           ],
           [
-            998700000,
-            87
-          ],
+            994500000,
+            45
+          ]
+        ],
+        "creator_psn": "FromSoftware",
+        "creator_name": "StoryChalice"
+      }
+    },
+    {
+      "glyph": "3itx",
+      "featured": true,
+      "category": "original",
+      "name": {
+        "en": "Original: Central Pthumeru Chalice (Depth 2)",
+        "ru": "Сюжетная: Центральный Птумеру (Глубина 2)"
+      },
+      "description": {
+        "en": "Official story Depth 2 Central Pthumeru dungeon (L2 side-area coffin holds Hintertomb Chalice). Bosses: L1 Beast-Possessed Soul, L2 Keeper of the Old Lords (Central Pthumeru Root Chalice + Bone Ash Set), L3 Pthumerian Descendant (drops Lower Pthumeru Chalice).",
+        "ru": "Официальная сюжетная чаша Центрального Птумеру (2-я глубина; в боковой комнате 2-го слоя лежит Чаша Задней гробницы). Боссы: Слой 1 Одержимая чудовищем душа, Слой 2 Хранитель Древних Богов (Корневая чаша + сет Костяного праха), Слой 3 Потомок Птумеру (даёт Чашу Нижнего Птумеру)."
+      },
+      "chalice_type": "pthumeru",
+      "holy_grail_type_id": 0,
+      "depth": 2,
+      "fixed_or_general": 2,
+      "sub_feature_flag": 256,
+      "rites": {
+        "fetid": false,
+        "rotted": false,
+        "sinister": false,
+        "cursed": false,
+        "terrible_curse": false
+      },
+      "form": {
+        "map_id": "0x1D145A00",
+        "holygrail_id": 6209,
+        "features": [
           [
             995010110,
             90
@@ -2623,29 +2656,25 @@
             91
           ],
           [
-            995010140,
-            93
-          ],
-          [
             994500000,
             45
           ]
         ],
-        "creator_psn": "-",
-        "creator_name": "-"
+        "creator_psn": "FromSoftware",
+        "creator_name": "StoryChalice"
       }
     },
     {
-      "glyph": "3itx",
+      "glyph": "jjph",
       "featured": true,
-      "category": "materials",
+      "category": "original",
       "name": {
-        "en": "Story: Lower Pthumeru Chalice (Depth 3)",
+        "en": "Original: Lower Pthumeru Chalice (Depth 3)",
         "ru": "Сюжетная: Нижний Птумеру (Глубина 3)"
       },
       "description": {
-        "en": "Official fixed Depth 3 Lower Pthumeru story dungeon: L1 Merciless Watchers, L2 Undead Giant, L3 Rom, L4 Bloodletting Beast.",
-        "ru": "Официальная сюжетная чаша Нижнего Птумеру (3-я глубина): Хранители, Неупокоенный гигант, Ром, Кровопуск."
+        "en": "Official story Depth 3 Lower Pthumeru dungeon (4 layers; L2 side room holds Workshop Haze Extractor). Bosses: L1 Merciless Watchers, L2 Undead Giant, L3 Rom, the Vacuous Spider (Lower Pthumeru Root Chalice), L4 Bloodletting Beast (drops Cursed and Defiled Chalice).",
+        "ru": "Официальная сюжетная чаша Нижнего Птумеру (3-я глубина, 4 слоя; в боковой комнате 2-го слоя — Извлекатель мглы). Боссы: Слой 1 Безжалостные хранители, Слой 2 Неупокоенный гигант, Слой 3 Ром, Праздный Паук (Корневая чаша), Слой 4 Чудовище-кровопуск (даёт Проклятую и Осквернённую чашу)."
       },
       "chalice_type": "pthumeru",
       "holy_grail_type_id": 0,
@@ -2689,166 +2718,19 @@
       }
     },
     {
-      "glyph": "3n7q",
+      "glyph": "kjrn",
       "featured": true,
-      "category": "materials",
+      "category": "original",
       "name": {
-        "en": "Story: Pthumeru Chalice (Depth 1)",
-        "ru": "Сюжетная: Чаша Птумеру (Глубина 1)"
+        "en": "Original: Hintertomb Chalice (Depth 2)",
+        "ru": "Сюжетная: Чаша Задней гробницы (Глубина 2)"
       },
       "description": {
-        "en": "Official fixed Depth 1 Pthumeru story dungeon: L1 Undead Giant, L2 Merciless Watchers, L3 Watchdog of the Old Lords.",
-        "ru": "Официальная сюжетная чаша Птумеру 1-й глубины: Слой 1 Неупокоенный гигант, Слой 2 Хранители, Слой 3 Сторожевой пёс."
+        "en": "Official story Depth 2 Hintertomb dungeon (found on Central Pthumeru L2; poison swamps). Bosses: L1 Maneater Boar, L2 Undead Giant (Hintertomb Root Chalice), L3 Blood-starved Beast (drops Lower Hintertomb Chalice).",
+        "ru": "Официальная сюжетная чаша Задней гробницы (2-я глубина, находится на 2-м слое Центрального Птумеру; ядовитые болота). Боссы: Слой 1 Вепрь-людоед, Слой 2 Неупокоенный гигант (Корневая чаша Задней гробницы), Слой 3 Кровоглот (даёт Чашу Нижней Задней гробницы)."
       },
-      "chalice_type": "pthumeru",
-      "holy_grail_type_id": 0,
-      "depth": 1,
-      "fixed_or_general": 2,
-      "sub_feature_flag": 256,
-      "rites": {
-        "fetid": false,
-        "rotted": false,
-        "sinister": false,
-        "cursed": false,
-        "terrible_curse": false
-      },
-      "form": {
-        "map_id": "0x1D0A5A00",
-        "holygrail_id": 6109,
-        "features": [
-          [
-            995010110,
-            90
-          ],
-          [
-            994500000,
-            45
-          ]
-        ],
-        "creator_psn": "FromSoftware",
-        "creator_name": "StoryChalice"
-      }
-    },
-    {
-      "glyph": "irhi",
-      "featured": true,
-      "category": "materials",
-      "name": {
-        "en": "Story: Lower Loran Chalice (Depth 5)",
-        "ru": "Сюжетная: Нижний Лоран (Глубина 5)"
-      },
-      "description": {
-        "en": "Official fixed Depth 5 Lower Loran story dungeon: L1 Loran Silverbeast, L2 Abhorrent Beast, L3 Loran Darkbeast.",
-        "ru": "Официальная сюжетная чаша Нижнего Лорана (5-я глубина): Серебряное чудовище, Отвратительное чудовище, Тёмное чудовище Лорана."
-      },
-      "chalice_type": "loran",
-      "holy_grail_type_id": 2,
-      "depth": 5,
-      "fixed_or_general": 2,
-      "sub_feature_flag": 256,
-      "rites": {
-        "fetid": false,
-        "rotted": false,
-        "sinister": false,
-        "cursed": false,
-        "terrible_curse": false
-      },
-      "form": {
-        "map_id": "0x1D345A00",
-        "holygrail_id": 6529,
-        "features": [
-          [
-            998800000,
-            88
-          ],
-          [
-            995010340,
-            96
-          ],
-          [
-            995010350,
-            97
-          ],
-          [
-            994500000,
-            45
-          ]
-        ],
-        "creator_psn": "FromSoftware",
-        "creator_name": "StoryChalice"
-      }
-    },
-    {
-      "glyph": "it8w",
-      "featured": true,
-      "category": "materials",
-      "name": {
-        "en": "Story: Great Isz Chalice (Depth 5)",
-        "ru": "Сюжетная: Великая чаша Изз (Глубина 5)"
-      },
-      "description": {
-        "en": "Official fixed Depth 5 Great Isz story dungeon: L1 Brainsucker, L2 Celestial Emissary, L3 Ebrietas, Daughter of the Cosmos.",
-        "ru": "Официальная сюжетная Великая чаша Изз (5-я глубина): Мозгосос, Небесный эмиссар, Ибраитас, Дочь Космоса."
-      },
-      "chalice_type": "isz",
-      "holy_grail_type_id": 3,
-      "depth": 5,
-      "fixed_or_general": 2,
-      "sub_feature_flag": 256,
-      "rites": {
-        "fetid": false,
-        "rotted": false,
-        "sinister": false,
-        "cursed": false,
-        "terrible_curse": false
-      },
-      "form": {
-        "map_id": "0x1D355A00",
-        "holygrail_id": 6539,
-        "features": [
-          [
-            995010110,
-            90
-          ],
-          [
-            998900000,
-            89
-          ],
-          [
-            995010450,
-            98
-          ],
-          [
-            995010120,
-            91
-          ],
-          [
-            995010220,
-            94
-          ],
-          [
-            994500000,
-            45
-          ]
-        ],
-        "creator_psn": "FromSoftware",
-        "creator_name": "StoryChalice"
-      }
-    },
-    {
-      "glyph": "jjph",
-      "featured": true,
-      "category": "materials",
-      "name": {
-        "en": "Story: Central Pthumeru Chalice (Depth 2)",
-        "ru": "Сюжетная: Центральный Птумеру (Глубина 2)"
-      },
-      "description": {
-        "en": "Official fixed Depth 2 Central Pthumeru story dungeon: L1 Beast-Possessed Soul, L2 Keeper of the Old Lords, L3 Pthumerian Descendant.",
-        "ru": "Официальная сюжетная чаша Центрального Птумеру (2-я глубина): Душа чудовища, Хранитель Древних Богов, Потомок Птумеру."
-      },
-      "chalice_type": "pthumeru",
-      "holy_grail_type_id": 0,
+      "chalice_type": "hintertomb",
+      "holy_grail_type_id": 1,
       "depth": 2,
       "fixed_or_general": 2,
       "sub_feature_flag": 256,
@@ -2860,16 +2742,110 @@
         "terrible_curse": false
       },
       "form": {
-        "map_id": "0x1D145A00",
-        "holygrail_id": 6209,
+        "map_id": "0x1D155A00",
+        "holygrail_id": 6219,
         "features": [
           [
-            995010110,
-            90
+            995010220,
+            94
           ],
           [
-            995010120,
-            91
+            991000000,
+            10
+          ],
+          [
+            994500000,
+            45
+          ]
+        ],
+        "creator_psn": "FromSoftware",
+        "creator_name": "StoryChalice"
+      }
+    },
+    {
+      "glyph": "4j56",
+      "featured": true,
+      "category": "original",
+      "name": {
+        "en": "Original: Lower Hintertomb Chalice (Depth 3)",
+        "ru": "Сюжетная: Нижняя Задняя гробница (Глубина 3)"
+      },
+      "description": {
+        "en": "Official story Depth 3 Lower Hintertomb dungeon (optional side branch). Bosses: L1 Brainsucker, L2 Forgotten Madman & Escort (Madman Set + Lower Hintertomb Root Chalice), L3 Pthumerian Elder (drops Short Ritual Root Chalice).",
+        "ru": "Официальная сюжетная чаша Нижней Задней гробницы (3-я глубина, опциональная ветка). Боссы: Слой 1 Мозгосос, Слой 2 Забытый безумец и страж (сет Безумца + Корневая чаша), Слой 3 Старейшина Птумеру (даёт Корневую чашу короткого ритуала)."
+      },
+      "chalice_type": "hintertomb",
+      "holy_grail_type_id": 1,
+      "depth": 3,
+      "fixed_or_general": 2,
+      "sub_feature_flag": 256,
+      "rites": {
+        "fetid": false,
+        "rotted": false,
+        "sinister": false,
+        "cursed": false,
+        "terrible_curse": false
+      },
+      "form": {
+        "map_id": "0x1D1F5A00",
+        "holygrail_id": 6319,
+        "features": [
+          [
+            998600000,
+            86
+          ],
+          [
+            995010220,
+            94
+          ],
+          [
+            995010230,
+            95
+          ],
+          [
+            991000000,
+            10
+          ],
+          [
+            994500000,
+            45
+          ]
+        ],
+        "creator_psn": "FromSoftware",
+        "creator_name": "StoryChalice"
+      }
+    },
+    {
+      "glyph": "zmyp",
+      "featured": true,
+      "category": "original",
+      "name": {
+        "en": "Original: Ailing Loran Chalice (Depth 4)",
+        "ru": "Сюжетная: Больной Лоран (Глубина 4)"
+      },
+      "description": {
+        "en": "Official story Depth 4 Ailing Loran dungeon (dropped by Amygdala in Nightmare Frontier; Beast Claw & Bastard of Loran on L2/L3). Bosses: L1 Beast-Possessed Soul, L2 Blood-starved Beast (Ailing Loran Root Chalice), L3 Abhorrent Beast (drops Lower Loran Chalice).",
+        "ru": "Официальная сюжетная чаша Больного Лорана (4-я глубина, падает с Амигдалы в Границе Кошмара; Когти чудовища и Бастард Лорана на 2–3 слоях). Боссы: Слой 1 Одержимая чудовищем душа, Слой 2 Кровоглот (Корневая чаша), Слой 3 Отвратительное чудовище (даёт Чашу Нижнего Лорана)."
+      },
+      "chalice_type": "loran",
+      "holy_grail_type_id": 2,
+      "depth": 4,
+      "fixed_or_general": 2,
+      "sub_feature_flag": 256,
+      "rites": {
+        "fetid": false,
+        "rotted": false,
+        "sinister": false,
+        "cursed": false,
+        "terrible_curse": false
+      },
+      "form": {
+        "map_id": "0x1D2A5A00",
+        "holygrail_id": 6429,
+        "features": [
+          [
+            995010340,
+            96
           ],
           [
             994500000,
@@ -2883,14 +2859,14 @@
     {
       "glyph": "wma2",
       "featured": true,
-      "category": "materials",
+      "category": "original",
       "name": {
-        "en": "Story: Cursed and Defiled Chalice (Depth 4)",
+        "en": "Original: Cursed and Defiled Chalice (Depth 4)",
         "ru": "Сюжетная: Проклятая и Осквернённая чаша (Глубина 4)"
       },
       "description": {
-        "en": "Official fixed Depth 4 Defiled Pthumeru story dungeon (50% HP): L1 Keeper, L2 Watchdog of the Old Lords, L3 Amygdala.",
-        "ru": "Официальная Осквернённая чаша (4-я глубина, 50% HP): Хранитель, Сторожевой пёс Древних Богов, Амигдала."
+        "en": "Official story Depth 4 Cursed & Defiled Pthumeru dungeon (fixed 50% HP curse). Bosses: L1 Keeper of the Old Lords, L2 Watchdog of the Old Lords (Defiled Root Chalice), L3 Amygdala (drops Great Pthumeru Ihyll Chalice).",
+        "ru": "Официальная сюжетная Проклятая и Осквернённая чаша (4-я глубина, фиксированное проклятие 50% HP). Боссы: Слой 1 Хранитель Древних Богов, Слой 2 Сторожевой пёс Древних Богов (Корневая осквернённая чаша), Слой 3 Амигдала (даёт Великую чашу Птумеру-Иил)."
       },
       "chalice_type": "pthumeru",
       "holy_grail_type_id": 0,
@@ -2938,20 +2914,20 @@
       }
     },
     {
-      "glyph": "zmyp",
+      "glyph": "irhi",
       "featured": true,
-      "category": "materials",
+      "category": "original",
       "name": {
-        "en": "Story: Ailing Loran Chalice (Depth 4)",
-        "ru": "Сюжетная: Больной Лоран (Глубина 4)"
+        "en": "Original: Lower Loran Chalice (Depth 5)",
+        "ru": "Сюжетная: Нижний Лоран (Глубина 5)"
       },
       "description": {
-        "en": "Official fixed Depth 4 Ailing Loran story dungeon: L1 Beast-Possessed Soul, L2 Blood-Starved Beast (+ Beast Claw), L3 Abhorrent Beast.",
-        "ru": "Официальная сюжетная чаша Больного Лорана (4-я глубина): Душа чудовища, Кровоглот (+ Когти чудовища), Отвратительное чудовище."
+        "en": "Official story Depth 5 Lower Loran dungeon (Red Jelly & Blooming Coldblood Flower materials). Bosses: L1 Loran Silverbeast, L2 Abhorrent Beast, L3 Loran Darkbeast (drops Lower Loran Root Chalice).",
+        "ru": "Официальная сюжетная чаша Нижнего Лорана (5-я глубина; материалы Красное желе и Цветущий хладнокровный бутон). Боссы: Слой 1 Серебряное чудовище Лорана, Слой 2 Отвратительное чудовище, Слой 3 Тёмное чудовище Лорана (даёт Корневую чашу Нижнего Лорана)."
       },
       "chalice_type": "loran",
       "holy_grail_type_id": 2,
-      "depth": 4,
+      "depth": 5,
       "fixed_or_general": 2,
       "sub_feature_flag": 256,
       "rites": {
@@ -2962,12 +2938,134 @@
         "terrible_curse": false
       },
       "form": {
-        "map_id": "0x1D2A5A00",
-        "holygrail_id": 6429,
+        "map_id": "0x1D345A00",
+        "holygrail_id": 6529,
         "features": [
+          [
+            998800000,
+            88
+          ],
           [
             995010340,
             96
+          ],
+          [
+            995010350,
+            97
+          ],
+          [
+            994500000,
+            45
+          ]
+        ],
+        "creator_psn": "FromSoftware",
+        "creator_name": "StoryChalice"
+      }
+    },
+    {
+      "glyph": "it8w",
+      "featured": true,
+      "category": "original",
+      "name": {
+        "en": "Original: Great Isz Chalice (Depth 5)",
+        "ru": "Сюжетная: Великая чаша Изз (Глубина 5)"
+      },
+      "description": {
+        "en": "Official story Depth 5 Great Isz dungeon (dropped by Ebrietas in Upper Cathedral Ward; Red Jelly on L3 for Ihyll). Bosses: L1 Brainsucker, L2 Celestial Emissary, L3 Ebrietas, Daughter of the Cosmos (drops Isz Root Chalice).",
+        "ru": "Официальная сюжетная Великая чаша Изз (5-я глубина, падает с Ибраитас в Верхнем Соборном округе; на 3-м слое — Красное желе для Птумеру-Иил). Боссы: Слой 1 Мозгосос, Слой 2 Небесный эмиссар, Слой 3 Ибраитас, Дочь Космоса (даёт Корневую чашу Изз)."
+      },
+      "chalice_type": "isz",
+      "holy_grail_type_id": 3,
+      "depth": 5,
+      "fixed_or_general": 2,
+      "sub_feature_flag": 256,
+      "rites": {
+        "fetid": false,
+        "rotted": false,
+        "sinister": false,
+        "cursed": false,
+        "terrible_curse": false
+      },
+      "form": {
+        "map_id": "0x1D355A00",
+        "holygrail_id": 6539,
+        "features": [
+          [
+            995010110,
+            90
+          ],
+          [
+            998900000,
+            89
+          ],
+          [
+            995010450,
+            98
+          ],
+          [
+            995010120,
+            91
+          ],
+          [
+            995010220,
+            94
+          ],
+          [
+            994500000,
+            45
+          ]
+        ],
+        "creator_psn": "FromSoftware",
+        "creator_name": "StoryChalice"
+      }
+    },
+    {
+      "glyph": "kecz",
+      "featured": true,
+      "category": "original",
+      "name": {
+        "en": "Original: Great Pthumeru Ihyll (Queen Yharnam L3)",
+        "ru": "Сюжетная: Великая чаша Птумеру-Иил (Королева Ярнам)"
+      },
+      "description": {
+        "en": "Official story Depth 5 finale (requires Living String + Red Jelly). Bosses: L1 Pthumerian Descendant, L2 Headless Bloodletting Beast (Pthumeru Ihyll Root Chalice), L3 Yharnam, Pthumerian Queen (drops Yharnam Stone + Platinum trophy).",
+        "ru": "Финальная официальная сюжетная чаша 5-й глубины (требует Живую нить и Красное желе). Боссы: Слой 1 Потомок Птумеру, Слой 2 Безголовый кровопуск (Корневая чаша Птумеру-Иил), Слой 3 Ярнам, королева Птумеру (даёт Камень Ярнам и трофей)."
+      },
+      "chalice_type": "pthumeru",
+      "holy_grail_type_id": 0,
+      "depth": 5,
+      "fixed_or_general": 2,
+      "sub_feature_flag": 256,
+      "rites": {
+        "fetid": false,
+        "rotted": false,
+        "sinister": false,
+        "cursed": false,
+        "terrible_curse": false
+      },
+      "form": {
+        "map_id": "0x1D325A00",
+        "holygrail_id": 6509,
+        "features": [
+          [
+            996200000,
+            62
+          ],
+          [
+            998700000,
+            87
+          ],
+          [
+            995010110,
+            90
+          ],
+          [
+            995010120,
+            91
+          ],
+          [
+            995010140,
+            93
           ],
           [
             994500000,

@@ -24,7 +24,7 @@ import sys
 import zlib
 from pathlib import Path
 
-VALID_CATEGORIES = {"echoes", "weapons", "gems", "runes", "materials", "cut_content"}
+VALID_CATEGORIES = {"original", "echoes", "weapons", "gems", "runes", "materials", "cut_content"}
 VALID_CHALICE_TYPES = {"pthumeru": 0, "hintertomb": 1, "loran": 2, "isz": 3}
 GLYPH_RE = re.compile(r"^[a-z0-9]{1,8}$")
 FORM_DATA_V5_SIZE = 0x8C

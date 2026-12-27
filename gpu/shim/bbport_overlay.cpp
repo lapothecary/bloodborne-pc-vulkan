@@ -750,6 +750,7 @@ void DrawChaliceGlyphsTab() {
     };
     static constexpr CatTab kCats[] = {
         {"all", "All", "Все"},
+        {"original", "Original", "Сюжетные"},
         {"echoes", "Echoes", "Отголоски"},
         {"weapons", "Weapons", "Оружие"},
         {"gems", "Gems", "Самоцветы"},

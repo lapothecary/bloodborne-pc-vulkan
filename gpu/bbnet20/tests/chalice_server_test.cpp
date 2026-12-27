@@ -111,6 +111,18 @@ void TestCatalogAndIsaacFallback(const std::filesystem::path& db_path) {
     assert(f1->map_id == 0x1D321558u);
     assert(f1->holygrail_id == 6809u);
 
+    // 1b. Issue #61: verify all 10 Original story chalices incl. Hintertomb (kjrn/4j56) & 3itx/jjph
+    for (const auto& [glyph, exp_map, exp_hg] : std::array<std::tuple<const char*, std::uint32_t, std::uint32_t>, 4>{
+             {{"3itx", 0x1D145A00u, 6209u},
+              {"jjph", 0x1D1E5A00u, 6309u},
+              {"kjrn", 0x1D155A00u, 6219u},
+              {"4j56", 0x1D1F5A00u, 6319u}}}) {
+        const auto st = cat.LookupOrGenerate(glyph);
+        assert(st.has_value() && !st->is_isaac_generated);
+        const auto sf = DecodeFormDataV5(st->form_data_b64);
+        assert(sf.has_value() && sf->map_id == exp_map && sf->holygrail_id == exp_hg);
+    }
+
     // 2. Deterministic Isaac-seed fallback
     const auto s1 = cat.LookupOrGenerate("BloodBrn");
     const auto s2 = cat.LookupOrGenerate("bloodbrn");

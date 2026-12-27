@@ -30,7 +30,7 @@ namespace BbChaliceOverlay {
 struct GlyphItem {
     std::string glyph;
     std::string display_code; // Split into 4+4 halves ("cumm mfpk") for couch/gamepad legibility
-    std::string category;     // echoes, weapons, gems, runes, materials, cut_content
+    std::string category;     // original, echoes, weapons, gems, runes, materials, cut_content
     std::string chalice_type; // pthumeru, hintertomb, loran, isz
     std::string name_en;
     std::string name_ru;
