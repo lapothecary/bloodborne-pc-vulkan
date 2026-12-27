@@ -1386,7 +1386,13 @@ extern "C" std::uint32_t sub_21c29b0(std::uint32_t width, std::uint32_t height) 
 // Hardware mipmap chain generator using full-screen quad draw calls
 // ============================================================================
 extern "C" bool sub_21c2100(void* self, void* src_tex, void* dst_tex) {
-    if (!dst_tex) {
+    // Note: src_tex == nullptr is valid (SSR glossy mip-pyramid in sub_22b1530 uses dst_tex as
+    // source), whereas null dst_tex or a null backing m_pGnmTexture (+0x48) occurs when heavy
+    // asset-overhaul mods exhaust fixed PS4 heaps (refs #83) and must safely return false.
+    if (!self || !dst_tex || !MemRef<void*>(dst_tex, 0x48)) {
+        return false;
+    }
+    if (src_tex && !MemRef<void*>(src_tex, 0x48)) {
         return false;
     }
 
@@ -1448,11 +1454,14 @@ extern "C" bool sub_21c2100(void* self, void* src_tex, void* dst_tex) {
     std::uint32_t width = VCall<std::uint32_t(*)(void*, std::uint32_t)>(query_tex, 0x48)(query_tex, 0);
     std::uint32_t height = VCall<std::uint32_t(*)(void*, std::uint32_t)>(query_tex, 0x50)(query_tex, 0);
     std::uint32_t mip_levels = VCall<std::uint32_t(*)(void*)>(query_tex, 0x40)(query_tex);
+    void* fmt_holder = MemRef<void*>(query_tex, 0x48);
+    if (!fmt_holder || width == 0 || height == 0) {
+        return false;
+    }
     if (mip_levels == 0) {
         mip_levels = sub_21c29b0(width, height);
     }
 
-    void* fmt_holder = MemRef<void*>(query_tex, 0x48);
     std::uint32_t format = MemRef<std::uint32_t>(fmt_holder, 0x30);
 
     __atomic_fetch_add(&MemRef<std::int32_t>(dst_tex, 0x08), 1, __ATOMIC_RELAXED);

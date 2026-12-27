@@ -759,22 +759,31 @@ uint32_t GXTextureResource_GetArrayOrSliceCount() {
 
 // 0x219f880 (14 B): GXTextureResource_GetMipHeight
 uint32_t GXTextureResource_GetMipHeight(const GXRenderTargetResource* pThis, uint8_t mipLevel) {
+    if (!pThis || !pThis->m_pGnmTexture) {
+        return 0;
+    }
     return static_cast<uint32_t>(pThis->m_pGnmTexture->m_height) >> mipLevel;
 }
 
 // 0x219f870 (14 B): GXTextureResource_GetMipWidth
 uint32_t GXTextureResource_GetMipWidth(const GXRenderTargetResource* pThis, uint8_t mipLevel) {
+    if (!pThis || !pThis->m_pGnmTexture) {
+        return 0;
+    }
     return static_cast<uint32_t>(pThis->m_pGnmTexture->m_width) >> mipLevel;
 }
 
 // 0x219f860 (9 B): GXTextureResource_GetMipLevels
 uint32_t GXTextureResource_GetMipLevels(const GXRenderTargetResource* pThis) {
+    if (!pThis || !pThis->m_pGnmTexture) {
+        return 0;
+    }
     return pThis->m_pGnmTexture->m_mipLevels;
 }
 
 // 0x219f850 (16 B): GXTextureResource_GetFormat
 uint32_t GXTextureResource_GetFormat(const GXRenderTargetResource* pThis) {
-    return pThis->m_pGnmTexture ? pThis->m_pGnmTexture->m_format : 0;
+    return (pThis && pThis->m_pGnmTexture) ? pThis->m_pGnmTexture->m_format : 0;
 }
 
 // 0x219f840 (3 B): GXTextureResource_GetZeroStub
