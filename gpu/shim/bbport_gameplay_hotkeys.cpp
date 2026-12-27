@@ -69,6 +69,7 @@ namespace Vma {
 inline constexpr u64 PadManipUpdateHook    = 0x01527b52ULL; // mov ebx, DWORD PTR [rax+0x1e8] (6 B)
 inline constexpr u64 HksHasSpEffectHook    = 0x01a14308ULL; // mov esi, 0x1 (5 B, pre-loop @ 0x1a1430d)
 inline constexpr u64 GetMenuBlockMask      = 0x0176b7e0ULL; // u32()
+inline constexpr u64 CloseCurrentMenu      = 0x0176bca0ULL; // void() — closes active top menu (0x1c18f6c & 0x16e2555)
 inline constexpr u64 CanUseGoodNow         = 0x016e38d0ULL; // u8()
 inline constexpr u64 GameDataManPtr        = 0x0553b130ULL; // +0x08 -> PlayerGameData*
 inline constexpr u64 WorldChrManPtr        = 0x0553e878ULL; // +0x60 -> local PlayerIns*
@@ -462,6 +463,15 @@ void BB_GAME_ABI OnPadManipulatorUpdate(u64, const Core::GuestRegisterSnapshot* 
                 *reinterpret_cast<s32*>(menu_man + 0x5b0) = 1;
                 *reinterpret_cast<s32*>(menu_man + 0x1e8) = 1;
                 *GuestAt<u8>(base, Vma::PersonalUseActiveFlag) = 1u;
+                if (Mapped(reinterpret_cast<std::uintptr_t>(menu_man) + 0x3c, 4) &&
+                    Mapped(reinterpret_cast<std::uintptr_t>(menu_man) + 0x78, 4) &&
+                    *reinterpret_cast<const s32*>(menu_man + 0x3c) != 0 &&
+                    *reinterpret_cast<const s32*>(menu_man + 0x78) == 9) {
+                    // Vanilla Personal Effects menu (0x1c18f6c & 0x16e2555) always calls
+                    // CloseCurrentMenu after queueing the item; mirror that when a Personal
+                    // Effect hotkey is pressed while the Personal Effects tab (mm78 == 9) is open.
+                    reinterpret_cast<void(BB_GAME_ABI*)()>(base + Vma::CloseCurrentMenu)();
+                }
             }
             break;
         }
