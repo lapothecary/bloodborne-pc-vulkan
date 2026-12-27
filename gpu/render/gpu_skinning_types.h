@@ -1063,11 +1063,11 @@ struct GpuSkinGbufCollectResult {
 };
 
 /// Pure gate helper: true iff active Skinned G-Buffer MDI rendering & CPU-1 legacy skipping are armed.
-[[nodiscard]] constexpr bool IsGpuSkinGbufMdiSkipEffective(GpuSkinningMode skin_mode,
-                                                           GpuSkinGbufMode gbuf_mode,
-                                                           bool gbuf_force_legacy) noexcept {
+[[nodiscard]] constexpr bool IsGpuSkinGbufMdiSkipEffective(
+    GpuSkinningMode skin_mode, GpuSkinGbufMode gbuf_mode, bool gbuf_force_legacy,
+    bool master_force_legacy = false) noexcept {
     return (skin_mode == GpuSkinningMode::Active) && (gbuf_mode == GpuSkinGbufMode::Active) &&
-           !gbuf_force_legacy;
+           !gbuf_force_legacy && !master_force_legacy;
 }
 
 // ============================================================================
@@ -1167,12 +1167,31 @@ struct GpuSkinVelCollectResult {
 };
 
 /// Pure live-A/B gate: true iff 720p Skinned Velocity MDI rendering & CPU-1 skip are armed.
-[[nodiscard]] constexpr bool IsGpuSkinVelMdiSkipEffective(GpuSkinningMode skin_mode,
-                                                          bool vel_env_enabled,
-                                                          bool native_postfx_active,
-                                                          bool vel_force_legacy) noexcept {
+[[nodiscard]] constexpr bool IsGpuSkinVelMdiSkipEffective(
+    GpuSkinningMode skin_mode, bool vel_env_enabled, bool native_postfx_active,
+    bool vel_force_legacy, bool master_force_legacy = false) noexcept {
     return (skin_mode == GpuSkinningMode::Active) && vel_env_enabled && native_postfx_active &&
-           !vel_force_legacy;
+           !vel_force_legacy && !master_force_legacy;
+}
+
+/// Returns true when `VkGpuSkinningPass::ExecuteCompute` should skip dispatching
+/// `gpu_skinning.comp` (`0.00 ms` GPU) because GPU skinning is forced to Legacy A/B mode and no
+/// skinned MDI consumer (Shadow, G-Buffer, Velocity) is active or has in-flight recorded draws.
+/// Audit mode (`BB_GPU_SKINNING=2`) ALWAYS runs compute skinning so CPU-ref verification works.
+[[nodiscard]] constexpr bool ShouldSkipGpuSkinningCompute(GpuSkinningMode mode,
+                                                          bool master_force_legacy,
+                                                          bool gbuf_active, bool vel_active,
+                                                          bool snap_has_mdi_draws = false) noexcept {
+    if (mode == GpuSkinningMode::Off) {
+        return true;
+    }
+    if (mode == GpuSkinningMode::Audit) {
+        return false;
+    }
+    if (snap_has_mdi_draws) {
+        return false;
+    }
+    return master_force_legacy && !gbuf_active && !vel_active;
 }
 
 /// Sealed `shader_pass == 7` (`pass_kind == 1`, `b_vel{0x2fu, 7u, 0xffu}`) material predicate for

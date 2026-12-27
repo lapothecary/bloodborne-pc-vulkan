@@ -60,8 +60,10 @@ float DepthWeightedReduce(float z0, float z1, float z2, float z3) {
     return (w_sum > 1e-5) ? ((w0 * z0 + w1 * z1 + w2 * z2 + w3 * z3) / w_sum) : z_min;
 }
 
-float FetchLinearZ(ivec2 coord, ivec2 src_max) {
-    const ivec2 c = clamp(coord, ivec2(0), src_max);
+float FetchLinearZ(ivec2 coord, ivec2 src_max, bool same_sz, vec2 src_scale) {
+    const ivec2 sc =
+        same_sz ? coord : ivec2(floor((vec2(coord) + vec2(0.5)) * src_scale));
+    const ivec2 c = clamp(sc, ivec2(0), src_max);
     return LinearizeDepth(texelFetch(full_depth_tex, c, 0).r);
 }
 
@@ -72,13 +74,16 @@ void main() {
 
     const ivec2 src_sz = max(textureSize(full_depth_tex, 0), ivec2(1));
     const ivec2 src_max = src_sz - ivec2(1);
+    const ivec2 dst_sz = max(ivec2(pc.mip0_size), ivec2(1));
+    const bool same_sz = (src_sz == dst_sz);
+    const vec2 src_scale = vec2(src_sz) / vec2(dst_sz);
 
     // Mip 0: 32x32 full-res pixels per 16x16 workgroup (2x2 pixels per thread).
     const uvec2 base0 = wg * 32u + uvec2(lx * 2u, ly * 2u);
-    const float z00 = FetchLinearZ(ivec2(base0 + uvec2(0u, 0u)), src_max);
-    const float z10 = FetchLinearZ(ivec2(base0 + uvec2(1u, 0u)), src_max);
-    const float z01 = FetchLinearZ(ivec2(base0 + uvec2(0u, 1u)), src_max);
-    const float z11 = FetchLinearZ(ivec2(base0 + uvec2(1u, 1u)), src_max);
+    const float z00 = FetchLinearZ(ivec2(base0 + uvec2(0u, 0u)), src_max, same_sz, src_scale);
+    const float z10 = FetchLinearZ(ivec2(base0 + uvec2(1u, 0u)), src_max, same_sz, src_scale);
+    const float z01 = FetchLinearZ(ivec2(base0 + uvec2(0u, 1u)), src_max, same_sz, src_scale);
+    const float z11 = FetchLinearZ(ivec2(base0 + uvec2(1u, 1u)), src_max, same_sz, src_scale);
 
     if (base0.x < pc.mip0_size.x && base0.y < pc.mip0_size.y) {
         imageStore(dst_mip0, ivec2(base0), vec4(z00, 0.0, 0.0, 0.0));

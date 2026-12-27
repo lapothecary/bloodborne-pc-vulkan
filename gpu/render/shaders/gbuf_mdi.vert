@@ -131,6 +131,8 @@ layout(location = 6) flat out uvec2 out_mat_ent;
 layout(location = 7) out vec4 out_tangent1;
 layout(location = 8) out vec2 out_uv1;
 
+invariant gl_Position;
+
 vec4 unpack_u8x4(uint w) {
     return vec4(
         float(w & 0xFFu),

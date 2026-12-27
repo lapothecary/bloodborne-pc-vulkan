@@ -642,7 +642,8 @@ const GraphicsPipeline* PipelineCache::LookupPipelineByPsoId(u16 pso_id) const n
 }
 
 PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
-                             BbCp::CommandProcessor* liverpool_, u32 sparse_page_shift)
+                             BbCp::CommandProcessor* liverpool_, u32 sparse_page_shift,
+                             bool defer_prewarm)
     : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
       desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes},
       profile{MakeProfile(instance_, sparse_page_shift)} {
@@ -666,6 +667,18 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         std::printf("[bb_vulkan] V4.2 Async PipelineCompiler prewarmed with %u worker threads\n",
                     threads);
     }
+
+    if (!defer_prewarm) {
+        StartPrewarm();
+    }
+}
+
+void PipelineCache::StartPrewarm(std::function<void()> cb) {
+    if (prewarm_started) {
+        return;
+    }
+    prewarm_started = true;
+    post_warmup_cb = std::move(cb);
 
     const bool auto_bake = (liverpool != nullptr && EmulatorSettings.IsPipelineCacheEnabled());
     const char* sync_prewarm_env = std::getenv("BB_PREWARM_SYNC");
@@ -757,6 +770,14 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     }
 }
 
+void PipelineCache::CancelAndJoinPrewarm() {
+    prewarm_cancel.store(true, std::memory_order_release);
+    std::scoped_lock lk{prewarm_join_mutex};
+    if (prewarm_thread.joinable()) {
+        prewarm_thread.join();
+    }
+}
+
 void PipelineCache::EnsurePrewarmDone() {
     if (prewarm_done.load(std::memory_order_acquire)) [[likely]] {
         return;
@@ -768,13 +789,7 @@ void PipelineCache::EnsurePrewarmDone() {
 }
 
 PipelineCache::~PipelineCache() {
-    prewarm_cancel.store(true, std::memory_order_release);
-    {
-        std::scoped_lock lk{prewarm_join_mutex};
-        if (prewarm_thread.joinable()) {
-            prewarm_thread.join();
-        }
-    }
+    CancelAndJoinPrewarm();
     StopBackgroundAutoBake();
     compiler.reset();
     {
@@ -795,6 +810,7 @@ PipelineCache::~PipelineCache() {
     if (driver_cache_dirty.load(std::memory_order_relaxed)) {
         SaveDriverPipelineCache();
     }
+    raw_driver_cache.store(VK_NULL_HANDLE, std::memory_order_release);
     RecipeCatalog::Get().Shutdown();
     const auto tel = DirectShaders::ReadTelemetry();
     if (tel.registered_binaries != 0 || tel.stage_a_direct_hits != 0 ||

@@ -21,6 +21,7 @@ class TextureCache;
 namespace Vulkan {
 
 class Instance;
+class PipelineCache;
 class Runtime;
 class Scheduler;
 
@@ -52,11 +53,14 @@ public:
     };
 
     NativeAo(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
-             VideoCore::TextureCache& texture_cache);
+             VideoCore::TextureCache& texture_cache, PipelineCache* pipeline_cache = nullptr);
     ~NativeAo();
 
     NativeAo(const NativeAo&) = delete;
     NativeAo& operator=(const NativeAo&) = delete;
+
+    /// Startup compute PSO prewarm (invoked on `bb:PsoPrewarm` before gameplay; 0 VRAM targets).
+    void PrewarmPipelines();
 
     /// Captures exact per-frame camera/normal/GPARAM SSAO parameters from `ps_cbbca5dc` or
     /// `ps_83da8467`. Returns true if the caller can safely skip the half-res fragment pass.
@@ -78,6 +82,16 @@ public:
         return scene_params.valid;
     }
 
+    /// Pure policy deciding whether NativeAo should target the reduced-resolution SceneTargets
+    /// proxy (independent of whether depth was transiently resolved to native earlier in the
+    /// frame — `native_ao_prefilter.comp` handles `src_sz != mip0_size` cleanly with zero shift).
+    [[nodiscard]] static constexpr bool ShouldUseProxyTarget(bool scene_reduced, bool dst_eligible,
+                                                             u32 dst_layer, bool dst_has_storage,
+                                                             u32 proxy_w, u32 proxy_h) noexcept {
+        return scene_reduced && dst_eligible && dst_layer == 0u && dst_has_storage &&
+               proxy_w >= 32u && proxy_h >= 32u;
+    }
+
 private:
     static constexpr u32 kPyramidMips = 5u;
 
@@ -88,6 +102,7 @@ private:
     Scheduler& scheduler;
     Runtime& runtime;
     VideoCore::TextureCache& texture_cache;
+    PipelineCache* pipeline_cache{nullptr};
 
     bool initialized = false;
     bool init_failed = false;

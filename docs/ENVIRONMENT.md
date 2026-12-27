@@ -129,7 +129,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 | `BB_WINDOW_MODE` | =fullscreen / borderless / windowed: startup window mode |
 
-## Tuning (372)
+## Tuning (373)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -247,6 +247,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_FX_INIT_CLEAR` | =0: the effect buffers' initialization clears through the game's path |
 | `BB_GAME_ENGINE` | =0/1/2: Native C++20 CPU 1 Game Engine mode (2=NativeOpt [default], 1=1:1 PS4 parity, 0=off/stock eboot.bin) |
 | `BB_GARLIC_VRAM` | =0 / 1: VRAM copies of the game's GPU memory off / on (default: on discrete GPUs) |
+| `BB_GBUF_DEPTH_PREPASS` | =0 / 1: Position-only opaque depth pre-pass before Static G-Buffer MDI color shading to eliminate overdraw (1=on [default], 0=off) |
 | `BB_GBUF_SORT` | =1 / 0: coarse 4-bucket front-to-back G-Buffer draw reordering (default 0: opt-in, breaks coplanar ground blood decals) |
 | `BB_GC_BUDGET_MB` | =N: texture cache budget in MiB, as on integrated GPUs |
 | `BB_GC_IDLE_SECONDS` | =N (default 20): unused textures evicted after N seconds |

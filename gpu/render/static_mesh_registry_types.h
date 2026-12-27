@@ -180,6 +180,25 @@ enum class GbufMdiMode : uint32_t {
     return enabled;
 }
 
+/// GPU-Driven Tier 2 (Module 3): Opaque Depth Pre-Pass env (`BB_GBUF_DEPTH_PREPASS`: default `1`
+/// = ON when `GbufMdi` is Active; explicit `0` = Off -> single-pass `eLessOrEqual` opaque PSOs).
+[[nodiscard]] inline bool ParseGbufDepthPrepassEnv(const char* env) noexcept {
+    if (!env || !env[0]) {
+        return true;
+    }
+    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
+        std::strcmp(env, "OFF") == 0 || std::strcmp(env, "false") == 0 ||
+        std::strcmp(env, "FALSE") == 0) {
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool GetGbufDepthPrepassEnvEnabled() noexcept {
+    static const bool enabled = ParseGbufDepthPrepassEnv(std::getenv("BB_GBUF_DEPTH_PREPASS"));
+    return enabled;
+}
+
 inline constexpr uint32_t kGbufMdiDrawCountWords = 80u;      // 320 B: P1/P2 counts+idx, Hi-Z stats, P2 VkDispatchIndirectCommand
 inline constexpr uint32_t kGbufMdiCullViewSlotStride = 512u; // >= max minStorageBufferOffsetAlignment (256 B); [0]=P1, [1]=P2
 
@@ -352,6 +371,34 @@ template <typename RenderStateLike>
         color.is_clear = 0u;
         color.clear_value = {};
     }
+    rs.depth_stencil_attachment.depth_clear = false;
+    rs.depth_stencil_attachment.stencil_clear = false;
+    rs.depth_stencil_attachment.clear_value = {};
+    return rs;
+}
+
+/// Builds a depth-only `RenderState` for `GbufMdi:DepthPrePass` from a G-Buffer render state:
+/// clears `num_color_attachments = 0` so color target `is_clear` flags are deferred untouched to the
+/// subsequent color pass, while preserving the depth/stencil attachment (and any initial clear).
+template <typename RenderStateLike>
+[[nodiscard]] inline RenderStateLike MakeGbufMdiDepthPrepassRenderState(
+    const RenderStateLike& base_state) noexcept {
+    RenderStateLike rs = base_state;
+    rs.num_color_attachments = 0u;
+    for (auto& color : rs.color_attachments) {
+        color = {};
+    }
+    return rs;
+}
+
+/// Builds the color G-Buffer `RenderState` executed immediately after `GbufMdi:DepthPrePass`:
+/// preserves all color attachments (and any initial color `is_clear` flags), while switching the
+/// depth/stencil attachment to `LOAD` (`depth_clear = false, stencil_clear = false`) so the depth
+/// written by the pre-pass and any cleared stencil are retained intact.
+template <typename RenderStateLike>
+[[nodiscard]] inline RenderStateLike MakeGbufMdiColorAfterDepthPrepassRenderState(
+    const RenderStateLike& base_state) noexcept {
+    RenderStateLike rs = base_state;
     rs.depth_stencil_attachment.depth_clear = false;
     rs.depth_stencil_attachment.stencil_clear = false;
     rs.depth_stencil_attachment.clear_value = {};

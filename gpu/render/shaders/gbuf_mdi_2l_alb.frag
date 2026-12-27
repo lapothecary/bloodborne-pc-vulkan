@@ -102,19 +102,14 @@ vec2 xform_uv(vec2 s, vec2 uv) {
     return fma(uv, s, (vec2(1.0) - s) * 0.5);
 }
 
-// Constant-index sampler dispatch over the 4 immutable wrap samplers (0=RR, 1=CC, 2=CR, 3=RC)
-// with explicit `textureGrad` gradients computed in uniform control flow before any non-uniform
-// branch (100% SPIR-V uniform-control-flow compliant on NVIDIA/AMD/Intel, zero second waterfall).
+// Direct non-uniform bindless texture+sampler fetch over the 4 immutable wrap samplers (0..3)
+// with explicit `textureGrad` gradients computed in uniform control flow (100% SPIR-V compliant,
+// 4x fewer OpImageSampleExplicitLod instructions & branches than a 4-way if/else chain).
 vec4 sample_bindless_grad(uint tex_slot, uint samp_idx, vec2 uv, vec2 ddx, vec2 ddy) {
-    if (samp_idx == 0u) {
-        return textureGrad(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[0]), uv, ddx, ddy);
-    } else if (samp_idx == 1u) {
-        return textureGrad(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[1]), uv, ddx, ddy);
-    } else if (samp_idx == 2u) {
-        return textureGrad(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[2]), uv, ddx, ddy);
-    } else {
-        return textureGrad(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[3]), uv, ddx, ddy);
-    }
+    return textureGrad(
+        sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
+        uv, ddx, ddy);
 }
 
 void main() {

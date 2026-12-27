@@ -48,6 +48,7 @@ namespace Vulkan {
 class BindlessRegistry;
 struct GbufMdiRenderTargets;
 class Instance;
+class PipelineCache;
 class Runtime;
 class Scheduler;
 
@@ -424,11 +425,15 @@ struct SkinGbufBisectRangeSnapshot {
 class VkGpuSkinningPass {
 public:
     VkGpuSkinningPass(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
-                      BindlessRegistry* bindless = nullptr);
+                      BindlessRegistry* bindless = nullptr,
+                      PipelineCache* pipeline_cache = nullptr);
     ~VkGpuSkinningPass();
 
     VkGpuSkinningPass(const VkGpuSkinningPass&) = delete;
     VkGpuSkinningPass& operator=(const VkGpuSkinningPass&) = delete;
+
+    /// Startup PSO prewarm (invoked on `bb:PsoPrewarm` before gameplay; safe no-op when Off).
+    void PrewarmPipelines(bool motion_mrt);
 
     [[nodiscard]] bool IsEnabled() const noexcept { return mode_ != GpuSkinningMode::Off; }
     [[nodiscard]] GpuSkinningMode Mode() const noexcept { return mode_; }
@@ -788,6 +793,7 @@ private:
     Scheduler& scheduler;
     Runtime& runtime;
     BindlessRegistry* bindless_{nullptr};
+    PipelineCache* pipeline_cache_{nullptr};
     GpuSkinningMode mode_{GpuSkinningMode::Off};
     GpuSkinGbufMode gbuf_mode_{GpuSkinGbufMode::Off};
     GpuSkinningPoolProfile pool_{};

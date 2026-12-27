@@ -21,6 +21,23 @@ namespace Vulkan {
 class Instance;
 class Scheduler;
 
+/// Builds a collision-free 64-bit `GpuProfiler::Mark` key incorporating active `(width, height,
+/// extra)` so live resolution or quality switches (e.g. DLSS proxy <-> Native, Standard <-> Ultra)
+/// never freeze stale resolution labels from earlier frames.
+[[nodiscard]] constexpr u64 MakeGpuProfilerResKey(u64 base_tag, u32 width, u32 height,
+                                                  u32 extra = 0u) noexcept {
+    u64 h = base_tag;
+    h ^= (static_cast<u64>(width & 0xFFFFu) << 32) |
+         (static_cast<u64>(height & 0xFFFFu) << 16) |
+         static_cast<u64>(extra & 0xFFFFu);
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+    return h;
+}
+
 class GpuProfiler {
 public:
     /// The profiler when BB_GPU_PROFILE=1, else null.

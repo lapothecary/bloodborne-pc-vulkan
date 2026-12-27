@@ -594,7 +594,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     const bool sample_proxies = !BbToggle::Disabled(BbToggle::SampleSceneProxies) &&
                                 !on_helper && scene_targets->Reduced();
     const bool stage_proxy_safe =
-        sample_proxies && Shader::Backend::SPIRV::IsNativeProxySafeShader(stage.pgm_hash);
+        sample_proxies &&
+        (Shader::Backend::SPIRV::IsNativeProxySafeShader(stage.pgm_hash) ||
+         (stage.pgm_hash == 0x00000000c45c51cbULL && BbSettings::EffectiveAoAlgorithm() > 0));
     // An invalid T# binds a null descriptor.
     const auto bind_null = [&] {
         image_bindings.emplace_back(VideoCore::ImageId{}, &image_desc_storage.emplace_back());
@@ -1376,7 +1378,9 @@ void Rasterizer::BindNativeTextures(
         const u8 cur_tick8 = static_cast<u8>(scheduler.CurrentTick());
         const bool reduced_proxies = scene_targets && scene_targets->Reduced();
         const bool stage_proxy_safe =
-            reduced_proxies && Shader::Backend::SPIRV::IsNativeProxySafeShader(stage.pgm_hash);
+            reduced_proxies &&
+            (Shader::Backend::SPIRV::IsNativeProxySafeShader(stage.pgm_hash) ||
+             (stage.pgm_hash == 0x00000000c45c51cbULL && BbSettings::EffectiveAoAlgorithm() > 0));
         const bool prompts_active = prompts && prompts->Active();
         const u8 tq_bits = static_cast<u8>(
             std::clamp(BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3)
@@ -1635,7 +1639,10 @@ void Rasterizer::BindDirectTextures(
             const u8 cur_tick8 = static_cast<u8>(scheduler.CurrentTick());
             const bool reduced_proxies = scene_targets && scene_targets->Reduced();
             const bool stage_proxy_safe =
-                reduced_proxies && Shader::Backend::SPIRV::IsNativeProxySafeShader(stage.pgm_hash);
+                reduced_proxies &&
+                (Shader::Backend::SPIRV::IsNativeProxySafeShader(stage.pgm_hash) ||
+                 (stage.pgm_hash == 0x00000000c45c51cbULL &&
+                  BbSettings::EffectiveAoAlgorithm() > 0));
             const bool prompts_active = prompts && prompts->Active();
             const u8 tq_bits = static_cast<u8>(
                 std::clamp(BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3)

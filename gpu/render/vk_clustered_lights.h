@@ -36,6 +36,7 @@
 namespace Vulkan {
 
 class Instance;
+class PipelineCache;
 class Scheduler;
 
 /// CPU-1 captured main-scene local light snapshot pushed once per frame (`passId == 0x3e`).
@@ -162,11 +163,15 @@ struct ClusteredLightsGlobalTelemetry {
 
 class VkClusteredLightPass {
 public:
-    VkClusteredLightPass(const Instance& instance, Scheduler& scheduler);
+    VkClusteredLightPass(const Instance& instance, Scheduler& scheduler,
+                         PipelineCache* pipeline_cache = nullptr);
     ~VkClusteredLightPass();
 
     VkClusteredLightPass(const VkClusteredLightPass&) = delete;
     VkClusteredLightPass& operator=(const VkClusteredLightPass&) = delete;
+
+    /// Startup PSO prewarm (invoked on `bb:PsoPrewarm` before gameplay; safe no-op when Off).
+    void PrewarmPipelines();
 
     [[nodiscard]] bool IsEnabled() const noexcept {
         return mode_ != ClusteredLightsMode::Off;
@@ -328,6 +333,7 @@ private:
 
     ClusteredLightsMode mode_{ClusteredLightsMode::Off};
     ClusteredLightPoolProfile pool_{};
+    PipelineCache* pipeline_cache_{nullptr};
     bool gpu_ready_{false};
     bool gpu_init_failed_{false};
     bool shade_res_ready_{false};

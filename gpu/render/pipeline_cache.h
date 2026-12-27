@@ -181,8 +181,26 @@ struct MtWorkerPsoState {
 class PipelineCache {
 public:
     explicit PipelineCache(const Instance& instance, Scheduler& scheduler,
-                           BbCp::CommandProcessor* liverpool, u32 sparse_page_shift);
+                           BbCp::CommandProcessor* liverpool, u32 sparse_page_shift,
+                           bool defer_prewarm = false);
     ~PipelineCache();
+
+    /// Starts startup shader/PSO prewarm (called automatically from ctor unless `defer_prewarm` is
+    /// true, in which case `Rasterizer` invokes it once all native passes are constructed).
+    void StartPrewarm(std::function<void()> post_warmup_cb = {});
+    /// Cancels and joins the background prewarm thread before owning passes are destroyed.
+    void CancelAndJoinPrewarm();
+    void EnsurePrewarmDone();
+
+    /// Returns the shared persistent driver `VkPipelineCache` handle (or null before init).
+    [[nodiscard]] vk::PipelineCache GetVkPipelineCache() const noexcept {
+        return vk::PipelineCache{raw_driver_cache.load(std::memory_order_acquire)};
+    }
+    /// Marks the persistent driver `VkPipelineCache` dirty after an external native pass compiles
+    /// a new Vulkan pipeline so it gets flushed to disk cleanly.
+    void NoteExternalPipelineCompiled() noexcept {
+        NoteDriverPipelineCacheDirty();
+    }
 
     /// Closes the pipeline cache on disk (writes what is pending).
     void Sync();
@@ -309,7 +327,6 @@ private:
 
     // The pipeline cache on disk (pipeline_store.cpp).
     void WarmUp();
-    void EnsurePrewarmDone();
     bool InitDriverPipelineCache(bool load_from_store, size_t* loaded_bytes = nullptr);
     void SaveDriverPipelineCache();
     void NoteDriverPipelineCacheDirty();
@@ -337,6 +354,7 @@ private:
     BbCp::CommandProcessor* liverpool;
     DescriptorHeap desc_heap;
     vk::UniquePipelineCache pipeline_cache;
+    std::atomic<VkPipelineCache> raw_driver_cache{VK_NULL_HANDLE};
     Shader::Profile profile{};
     Shader::Pools pools;
     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;
@@ -440,6 +458,8 @@ private:
     std::atomic<u64> prewarm_start_ns{0};
     std::mutex prewarm_join_mutex;
     std::thread prewarm_thread;
+    std::function<void()> post_warmup_cb;
+    bool prewarm_started = false;
     std::unique_ptr<PipelineCompiler> compiler; ///< last: its threads are joined first
 };
 

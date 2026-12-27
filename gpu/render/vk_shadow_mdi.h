@@ -28,6 +28,7 @@ class Image;
 namespace Vulkan {
 
 class Instance;
+class PipelineCache;
 class Runtime;
 class Scheduler;
 
@@ -62,11 +63,14 @@ public:
     };
 
     VkShadowMdiPass(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
-                    StaticMeshRegistry& registry);
+                    StaticMeshRegistry& registry, PipelineCache* pipeline_cache = nullptr);
     ~VkShadowMdiPass();
 
     VkShadowMdiPass(const VkShadowMdiPass&) = delete;
     VkShadowMdiPass& operator=(const VkShadowMdiPass&) = delete;
+
+    /// Startup PSO prewarm (invoked on `bb:PsoPrewarm` before gameplay; safe no-op when Off).
+    void PrewarmPipelines();
 
     /// Runs batched GPU culling (if `batch_id` is new) and draws all MDI static casters for
     /// `(batch_id, view_idx)` into `(color_img, color_layer)` + `(depth_img, depth_layer)`.
@@ -123,6 +127,7 @@ private:
     Scheduler& scheduler;
     Runtime& runtime;
     StaticMeshRegistry& registry;
+    PipelineCache* pipeline_cache_{nullptr};
 
     bool base_ready_{false};
 

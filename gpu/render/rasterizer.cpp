@@ -1195,7 +1195,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
       buffer_cache{instance, scheduler, runtime, liverpool_, texture_cache, page_watch},
       texture_cache{instance, scheduler, runtime, liverpool_, buffer_cache, page_watch},
       liverpool{liverpool_}, memory{Core::Memory::Instance()},
-      pipeline_cache{instance, scheduler, liverpool, buffer_cache.GetSparsePageShift()},
+      pipeline_cache{instance, scheduler, liverpool, buffer_cache.GetSparsePageShift(),
+                     /*defer_prewarm=*/true},
       host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
       guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
     // Before the rasterizer is bound: Liverpool enqueues buffers only once it sees it.
@@ -1268,7 +1269,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                                                         texture_cache, async_compute.get());
     bilateral_blur = std::make_unique<BilateralBlurCompute>(instance, scheduler, runtime,
                                                             texture_cache);
-    native_ao = std::make_unique<NativeAo>(instance, scheduler, runtime, texture_cache);
+    native_ao =
+        std::make_unique<NativeAo>(instance, scheduler, runtime, texture_cache, &pipeline_cache);
     light_shaft = std::make_unique<LightShaftCompute>(instance, scheduler, runtime, texture_cache);
     ssr_spd = std::make_unique<SsrSpdCompute>(instance, scheduler, runtime, texture_cache);
     if (!EmulatorSettings.IsNullGPU()) {
@@ -1324,14 +1326,16 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     }
     bindless_registry = std::make_unique<BindlessRegistry>(instance, scheduler);
     static_mesh_registry = std::make_unique<StaticMeshRegistry>(instance, scheduler, runtime);
-    shadow_mdi_pass =
-        std::make_unique<VkShadowMdiPass>(instance, scheduler, runtime, *static_mesh_registry);
+    shadow_mdi_pass = std::make_unique<VkShadowMdiPass>(instance, scheduler, runtime,
+                                                        *static_mesh_registry, &pipeline_cache);
     gbuf_mdi_pass = std::make_unique<VkGbufMdiPass>(instance, scheduler, runtime,
-                                                    *static_mesh_registry, *bindless_registry);
-    clustered_light_pass = std::make_unique<VkClusteredLightPass>(instance, scheduler);
+                                                    *static_mesh_registry, *bindless_registry,
+                                                    &pipeline_cache);
+    clustered_light_pass =
+        std::make_unique<VkClusteredLightPass>(instance, scheduler, &pipeline_cache);
     clustered_light_pass_enabled_ = clustered_light_pass && clustered_light_pass->IsEnabled();
-    gpu_skinning_pass =
-        std::make_unique<VkGpuSkinningPass>(instance, scheduler, runtime, bindless_registry.get());
+    gpu_skinning_pass = std::make_unique<VkGpuSkinningPass>(
+        instance, scheduler, runtime, bindless_registry.get(), &pipeline_cache);
     gpu_skinning_pass_enabled_ = gpu_skinning_pass && gpu_skinning_pass->IsEnabled();
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         // work_semaphore.NextTick() has already advanced CurrentTick() to (submitted + 1).
@@ -1354,9 +1358,52 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         buffer_cache.SetSubmittingTick(0);
         buffer_cache.SubmitPendingArenaBinds(info);
     });
+    // Start startup shader/PSO prewarm now that all native GPU-Driven & AO passes exist,
+    // prewarming their Vulkan pipelines into the persistent `VkPipelineCache` before gameplay.
+    pipeline_cache.StartPrewarm([this]() { PrewarmNativeMdiPipelines(); });
+}
+
+void Rasterizer::PrewarmNativeMdiPipelines() {
+    if (EmulatorSettings.IsNullGPU()) {
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool want_motion_mrt = (object_motion && object_motion->Enabled());
+    u32 passes_warmed = 0u;
+    if (shadow_mdi_pass && static_mesh_registry && static_mesh_registry->IsAvailable()) {
+        shadow_mdi_pass->PrewarmPipelines();
+        ++passes_warmed;
+    }
+    if (gbuf_mdi_pass && gbuf_mdi_pass->IsEnabled()) {
+        gbuf_mdi_pass->PrewarmPipelines(want_motion_mrt);
+        ++passes_warmed;
+    }
+    if (clustered_light_pass && clustered_light_pass->IsEnabled()) {
+        clustered_light_pass->PrewarmPipelines();
+        ++passes_warmed;
+    }
+    if (gpu_skinning_pass && gpu_skinning_pass->IsEnabled()) {
+        gpu_skinning_pass->PrewarmPipelines(want_motion_mrt);
+        ++passes_warmed;
+    }
+    if (native_ao && BbSettings::EffectiveAoAlgorithm() > 0) {
+        native_ao->PrewarmPipelines();
+        ++passes_warmed;
+    }
+    if (passes_warmed > 0u) {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+        std::fprintf(stderr,
+                     "[bb_vulkan] Native GPU-Driven/AO PSO prewarm complete (%u passes, "
+                     "motion_mrt=%u) in %.1f ms\n",
+                     passes_warmed, want_motion_mrt ? 1u : 0u, ms);
+        std::fflush(stderr);
+    }
 }
 
 Rasterizer::~Rasterizer() {
+    pipeline_cache.CancelAndJoinPrewarm();
     texture_cache.SetImageDeletedCallback({});
     gpu_skinning_pass_enabled_ = false;
     gpu_skinning_pass.reset();

@@ -19,8 +19,10 @@
 #include "bbgpu/shaders/gbuf_mdi_2l_alb_frag.h"
 #include "bbgpu/shaders/gbuf_mdi_2l_full_frag.h"
 #include "bbgpu/shaders/gbuf_mdi_cutout_1l_frag.h"
+#include "bbgpu/shaders/gbuf_mdi_depth_vert.h"
 #include "bbgpu/shaders/gbuf_mdi_vert.h"
 #include "bbgpu/shaders/point_light_hiz_cull_comp.h"
+#include "render/pipeline_cache.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_bindless_registry.h"
@@ -84,11 +86,38 @@ VkGbufMdiPass* g_gbuf_mdi_active = nullptr;
 } // namespace
 
 VkGbufMdiPass::VkGbufMdiPass(const Instance& instance_, Scheduler& scheduler_, Runtime& runtime_,
-                             StaticMeshRegistry& registry_, BindlessRegistry& bindless_)
+                             StaticMeshRegistry& registry_, BindlessRegistry& bindless_,
+                             PipelineCache* pipeline_cache)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, registry{registry_},
-      bindless{bindless_}, mode_{GetGbufMdiMode()} {
+      bindless{bindless_}, pipeline_cache_{pipeline_cache}, mode_{GetGbufMdiMode()},
+      depth_prepass_enabled_{GetGbufDepthPrepassEnvEnabled()} {
     std::scoped_lock lk{g_gbuf_mdi_inst_mutex};
     g_gbuf_mdi_active = this;
+}
+
+void VkGbufMdiPass::PrewarmPipelines(bool motion_mrt) {
+    if (!IsEnabled()) {
+        return;
+    }
+    if (!EnsurePipelines()) {
+        return;
+    }
+    if (mode_ == GbufMdiMode::Active) {
+        // Sealed Bloodborne Main Scene 6-MRT G-Buffer formats (RT4 aliases B10G11R11UfloatPack32
+        // on R8G8B8A8Unorm backing; depth is D32SfloatS8Uint).
+        static constexpr std::array<vk::Format, 6> kMainGbufFormats = {
+            vk::Format::eR8G8B8A8Unorm,
+            vk::Format::eR8G8B8A8Unorm,
+            vk::Format::eR8G8B8A8Srgb,
+            vk::Format::eR8G8B8A8Unorm,
+            vk::Format::eB10G11R11UfloatPack32,
+            vk::Format::eR16G16B16A16Sfloat,
+        };
+        (void)EnsureGraphicsPipelines(kMainGbufFormats, vk::Format::eD32SfloatS8Uint, motion_mrt);
+        if (BbSettings::Get().dynamic_shadows_enhanced.load(std::memory_order_relaxed) > 0) {
+            (void)EnsurePointLightHiZResources();
+        }
+    }
 }
 
 VkGbufMdiPass::~VkGbufMdiPass() {
@@ -182,16 +211,18 @@ bool VkGbufMdiPass::EnsurePointLightHiZResources() {
             pl_hiz_failed_ = true;
             return false;
         }
+        const vk::PipelineCache vk_cache =
+            pipeline_cache_ ? pipeline_cache_->GetVkPipelineCache() : vk::PipelineCache{};
         auto [res, pipe] = dev.createComputePipelineUnique(
-            {}, vk::ComputePipelineCreateInfo{
-                    .stage =
-                        {
-                            .stage = vk::ShaderStageFlagBits::eCompute,
-                            .module = cs_mod,
-                            .pName = "main",
-                        },
-                    .layout = *pl_hiz_pipe_layout_,
-                });
+            vk_cache, vk::ComputePipelineCreateInfo{
+                          .stage =
+                              {
+                                  .stage = vk::ShaderStageFlagBits::eCompute,
+                                  .module = cs_mod,
+                                  .pName = "main",
+                              },
+                          .layout = *pl_hiz_pipe_layout_,
+                      });
         dev.destroyShaderModule(cs_mod);
         if (res != vk::Result::eSuccess) {
             DestroyPointLightHiZResourcesImmediate();
@@ -199,6 +230,9 @@ bool VkGbufMdiPass::EnsurePointLightHiZResources() {
             return false;
         }
         pl_hiz_pipeline_ = std::move(pipe);
+        if (pipeline_cache_) {
+            pipeline_cache_->NoteExternalPipelineCompiled();
+        }
         Vulkan::SetObjectName(dev, *pl_hiz_pipeline_, "DynShadowPointLightHiZCullPipeline");
     }
 
@@ -531,12 +565,17 @@ bool VkGbufMdiPass::EnsurePipelines() {
                 },
             .layout = *cull_pipe_layout_,
         };
-        auto [res, pipe] = dev.createComputePipelineUnique({}, ci);
+        const vk::PipelineCache vk_cache =
+            pipeline_cache_ ? pipeline_cache_->GetVkPipelineCache() : vk::PipelineCache{};
+        auto [res, pipe] = dev.createComputePipelineUnique(vk_cache, ci);
         dev.destroyShaderModule(cs_mod);
         if (res != vk::Result::eSuccess) {
             return false;
         }
         cull_pipeline_ = std::move(pipe);
+        if (pipeline_cache_) {
+            pipeline_cache_->NoteExternalPipelineCompiled();
+        }
         Vulkan::SetObjectName(dev, *cull_pipeline_, "GbufMdiCullPipeline");
     }
 
@@ -617,21 +656,26 @@ bool VkGbufMdiPass::EnsurePipelines() {
         if (!hmod) {
             return false;
         }
+        const vk::PipelineCache vk_cache =
+            pipeline_cache_ ? pipeline_cache_->GetVkPipelineCache() : vk::PipelineCache{};
         auto [rpipe, hpipe] = dev.createComputePipelineUnique(
-            {}, vk::ComputePipelineCreateInfo{
-                    .stage =
-                        {
-                            .stage = vk::ShaderStageFlagBits::eCompute,
-                            .module = hmod,
-                            .pName = "main",
-                        },
-                    .layout = *hiz_build_pipe_layout_,
-                });
+            vk_cache, vk::ComputePipelineCreateInfo{
+                          .stage =
+                              {
+                                  .stage = vk::ShaderStageFlagBits::eCompute,
+                                  .module = hmod,
+                                  .pName = "main",
+                              },
+                          .layout = *hiz_build_pipe_layout_,
+                      });
         dev.destroyShaderModule(hmod);
         if (rpipe != vk::Result::eSuccess) {
             return false;
         }
         hiz_build_pipeline_ = std::move(hpipe);
+        if (pipeline_cache_) {
+            pipeline_cache_->NoteExternalPipelineCompiled();
+        }
         Vulkan::SetObjectName(dev, *hiz_build_pipeline_, "GbufMdiHiZBuildPipeline");
 
         hiz_dummy_image_ = VideoCore::HostImage(dev, instance.GetAllocator());
@@ -745,9 +789,10 @@ bool VkGbufMdiPass::EnsurePipelines() {
     pipelines_ready_ = true;
     std::fprintf(stderr,
                  "[VkGbufMdiPass] Initialized (mode=%u [1=Active(1L+2LAlb+2LFull+Cutout),2=DryRunAudit] | "
-                 "buckets=%u [incl. NearEarlyZ<16m] | TwoPhaseHiZ=%s | Set0=PushDesc "
-                 "Set1=ReservedCharMV Set2=Bindless)\n",
+                 "buckets=%u [incl. NearEarlyZ<16m] | DepthPrePass=%s | TwoPhaseHiZ=%s | "
+                 "Set0=PushDesc Set1=ReservedCharMV Set2=Bindless)\n",
                  static_cast<unsigned>(mode_), kNumGbufMdiBuckets,
+                 depth_prepass_enabled_ ? "ON(eEqual)" : "OFF",
                  (GetGbufHiZEnvEnabled() && hiz_r32f_storage_supported_) ? "ON(MaxZ)" : "OFF");
     std::fflush(stderr);
     return true;
@@ -1102,12 +1147,16 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
     }
 
     const vk::Device dev = instance.GetDevice();
+    const vk::ShaderModule vs_depth_mod =
+        depth_prepass_enabled_ ? CompileSPV(GBUF_MDI_DEPTH_VERT, dev) : vk::ShaderModule{};
     const vk::ShaderModule vs_mod = CompileSPV(GBUF_MDI_VERT, dev);
     const vk::ShaderModule fs_1l_mod = CompileSPV(GBUF_MDI_1L_FRAG, dev);
     const vk::ShaderModule fs_2l_alb_mod = CompileSPV(GBUF_MDI_2L_ALB_FRAG, dev);
     const vk::ShaderModule fs_2l_full_mod = CompileSPV(GBUF_MDI_2L_FULL_FRAG, dev);
     const vk::ShaderModule fs_cutout_1l_mod = CompileSPV(GBUF_MDI_CUTOUT_1L_FRAG, dev);
-    if (!vs_mod || !fs_1l_mod || !fs_2l_alb_mod || !fs_2l_full_mod || !fs_cutout_1l_mod) {
+    if ((depth_prepass_enabled_ && !vs_depth_mod) || !vs_mod || !fs_1l_mod || !fs_2l_alb_mod ||
+        !fs_2l_full_mod || !fs_cutout_1l_mod) {
+        if (vs_depth_mod) dev.destroyShaderModule(vs_depth_mod);
         if (vs_mod) dev.destroyShaderModule(vs_mod);
         if (fs_1l_mod) dev.destroyShaderModule(fs_1l_mod);
         if (fs_2l_alb_mod) dev.destroyShaderModule(fs_2l_alb_mod);
@@ -1157,12 +1206,26 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
         .writeMask = 0xFFu,
         .reference = 0x09u,
     };
-    const vk::PipelineDepthStencilStateCreateInfo ds{
+    const vk::PipelineDepthStencilStateCreateInfo ds_cutout{
         .depthTestEnable = VK_TRUE,
         .depthWriteEnable = VK_TRUE,
         // Bloodborne Main Scene Forward-Z (`depthFunc = 3` LessEqual, clear = 1.0, sky >= 0.99999;
         // sealed from `GXStatePresetCacheAndDebugProps.cpp:649-652` preset +0x1d0 -> DSS +0x6598).
         .depthCompareOp = vk::CompareOp::eLessOrEqual,
+        .depthBoundsTestEnable = VK_FALSE,
+        .stencilTestEnable = has_stencil ? VK_TRUE : VK_FALSE,
+        .front = stencil_op,
+        .back = stencil_op,
+    };
+    // When `GbufMdi:DepthPrePass` is enabled, opaque buckets (`1L`, `2LAlb`, `2LFull`) shade strictly
+    // on winning pre-pass depth (`eEqual`, `depthWrite = VK_FALSE`) with zero fragment overdraw,
+    // while `Cutout1L` stays `eLessOrEqual` + `depthWrite = VK_TRUE` because alpha-tested cutout
+    // meshes do not participate in the opaque depth pre-pass.
+    const vk::PipelineDepthStencilStateCreateInfo ds_opaque{
+        .depthTestEnable = VK_TRUE,
+        .depthWriteEnable = depth_prepass_enabled_ ? VK_FALSE : VK_TRUE,
+        .depthCompareOp =
+            depth_prepass_enabled_ ? vk::CompareOp::eEqual : vk::CompareOp::eLessOrEqual,
         .depthBoundsTestEnable = VK_FALSE,
         .stencilTestEnable = has_stencil ? VK_TRUE : VK_FALSE,
         .front = stencil_op,
@@ -1198,6 +1261,7 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
     };
 
     auto build_one = [&](u32 vertex_mode, vk::ShaderModule fs_mod, bool cull_none,
+                         const vk::PipelineDepthStencilStateCreateInfo& ds_state,
                          const char* dbg_name) -> vk::UniquePipeline {
         const vk::SpecializationMapEntry spec_entry{
             .constantID = 0u,
@@ -1241,12 +1305,14 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
             .pViewportState = &vp,
             .pRasterizationState = &rs,
             .pMultisampleState = &ms,
-            .pDepthStencilState = &ds,
+            .pDepthStencilState = &ds_state,
             .pColorBlendState = &cb,
             .pDynamicState = &dyn,
             .layout = *gfx_pipe_layout_,
         };
-        auto [res, pipe] = dev.createGraphicsPipelineUnique({}, ci);
+        const vk::PipelineCache vk_cache =
+            pipeline_cache_ ? pipeline_cache_->GetVkPipelineCache() : vk::PipelineCache{};
+        auto [res, pipe] = dev.createGraphicsPipelineUnique(vk_cache, ci);
         if (res != vk::Result::eSuccess) {
             return {};
         }
@@ -1254,30 +1320,104 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
         return std::move(pipe);
     };
 
-    auto p1b = build_one(0u, fs_1l_mod, false, "GbufMdiPipe_1L_CullBack");
-    auto p1n = build_one(0u, fs_1l_mod, true, "GbufMdiPipe_1L_CullNone");
-    auto p2ab = build_one(1u, fs_2l_alb_mod, false, "GbufMdiPipe_2LAlb_CullBack");
-    auto p2an = build_one(1u, fs_2l_alb_mod, true, "GbufMdiPipe_2LAlb_CullNone");
-    auto p2fb = build_one(2u, fs_2l_full_mod, false, "GbufMdiPipe_2LFull_CullBack");
-    auto p2fn = build_one(2u, fs_2l_full_mod, true, "GbufMdiPipe_2LFull_CullNone");
-    auto pcb = build_one(0u, fs_cutout_1l_mod, false, "GbufMdiPipe_Cutout1L_CullBack");
-    auto pcn = build_one(0u, fs_cutout_1l_mod, true, "GbufMdiPipe_Cutout1L_CullNone");
+    auto build_depth_only = [&](bool cull_none, const char* dbg_name) -> vk::UniquePipeline {
+        if (!depth_prepass_enabled_ || !vs_depth_mod) {
+            return {};
+        }
+        const vk::PipelineRenderingCreateInfo depth_rendering_ci{
+            .colorAttachmentCount = 0u,
+            .pColorAttachmentFormats = nullptr,
+            .depthAttachmentFormat = depth_format,
+            .stencilAttachmentFormat = has_stencil ? depth_format : vk::Format::eUndefined,
+        };
+        const vk::PipelineShaderStageCreateInfo depth_stage{
+            .stage = vk::ShaderStageFlagBits::eVertex,
+            .module = vs_depth_mod,
+            .pName = "main",
+        };
+        const vk::PipelineRasterizationStateCreateInfo depth_rs{
+            .depthClampEnable = VK_FALSE,
+            .rasterizerDiscardEnable = VK_FALSE,
+            .polygonMode = vk::PolygonMode::eFill,
+            .cullMode = cull_none ? vk::CullModeFlagBits::eNone : vk::CullModeFlagBits::eBack,
+            .frontFace = vk::FrontFace::eCounterClockwise,
+            .depthBiasEnable = VK_FALSE,
+            .lineWidth = 1.0f,
+        };
+        const vk::PipelineDepthStencilStateCreateInfo depth_ds{
+            .depthTestEnable = VK_TRUE,
+            .depthWriteEnable = VK_TRUE,
+            .depthCompareOp = vk::CompareOp::eLessOrEqual,
+            .depthBoundsTestEnable = VK_FALSE,
+            .stencilTestEnable = VK_FALSE,
+        };
+        const vk::PipelineColorBlendStateCreateInfo depth_cb{
+            .attachmentCount = 0u,
+            .pAttachments = nullptr,
+        };
+        const std::array<vk::DynamicState, 2> depth_dyn_states{
+            vk::DynamicState::eViewport,
+            vk::DynamicState::eScissor,
+        };
+        const vk::PipelineDynamicStateCreateInfo depth_dyn{
+            .dynamicStateCount = static_cast<u32>(depth_dyn_states.size()),
+            .pDynamicStates = depth_dyn_states.data(),
+        };
+        vk::GraphicsPipelineCreateInfo ci{
+            .pNext = &depth_rendering_ci,
+            .stageCount = 1u,
+            .pStages = &depth_stage,
+            .pVertexInputState = &vi,
+            .pInputAssemblyState = &ia,
+            .pViewportState = &vp,
+            .pRasterizationState = &depth_rs,
+            .pMultisampleState = &ms,
+            .pDepthStencilState = &depth_ds,
+            .pColorBlendState = &depth_cb,
+            .pDynamicState = &depth_dyn,
+            .layout = *gfx_pipe_layout_,
+        };
+        const vk::PipelineCache vk_cache =
+            pipeline_cache_ ? pipeline_cache_->GetVkPipelineCache() : vk::PipelineCache{};
+        auto [res, pipe] = dev.createGraphicsPipelineUnique(vk_cache, ci);
+        if (res != vk::Result::eSuccess) {
+            return {};
+        }
+        Vulkan::SetObjectName(dev, *pipe, dbg_name);
+        return std::move(pipe);
+    };
 
+    auto pdb = build_depth_only(false, "GbufMdiPipe_DepthPrePass_CullBack");
+    auto pdn = build_depth_only(true, "GbufMdiPipe_DepthPrePass_CullNone");
+    auto p1b = build_one(0u, fs_1l_mod, false, ds_opaque, "GbufMdiPipe_1L_CullBack");
+    auto p1n = build_one(0u, fs_1l_mod, true, ds_opaque, "GbufMdiPipe_1L_CullNone");
+    auto p2ab = build_one(1u, fs_2l_alb_mod, false, ds_opaque, "GbufMdiPipe_2LAlb_CullBack");
+    auto p2an = build_one(1u, fs_2l_alb_mod, true, ds_opaque, "GbufMdiPipe_2LAlb_CullNone");
+    auto p2fb = build_one(2u, fs_2l_full_mod, false, ds_opaque, "GbufMdiPipe_2LFull_CullBack");
+    auto p2fn = build_one(2u, fs_2l_full_mod, true, ds_opaque, "GbufMdiPipe_2LFull_CullNone");
+    auto pcb = build_one(0u, fs_cutout_1l_mod, false, ds_cutout, "GbufMdiPipe_Cutout1L_CullBack");
+    auto pcn = build_one(0u, fs_cutout_1l_mod, true, ds_cutout, "GbufMdiPipe_Cutout1L_CullNone");
+
+    if (vs_depth_mod) dev.destroyShaderModule(vs_depth_mod);
     dev.destroyShaderModule(vs_mod);
     dev.destroyShaderModule(fs_1l_mod);
     dev.destroyShaderModule(fs_2l_alb_mod);
     dev.destroyShaderModule(fs_2l_full_mod);
     dev.destroyShaderModule(fs_cutout_1l_mod);
 
-    if (!p1b || !p1n || !p2ab || !p2an || !p2fb || !p2fn || !pcb || !pcn) {
-        std::fprintf(stderr, "[VkGbufMdiPass][ERR] Failed to compile 8 native 6-MRT G-Buffer MDI PSOs!\n");
+    if ((depth_prepass_enabled_ && (!pdb || !pdn)) || !p1b || !p1n || !p2ab || !p2an || !p2fb ||
+        !p2fn || !pcb || !pcn) {
+        std::fprintf(stderr,
+                     "[VkGbufMdiPass][ERR] Failed to compile native G-Buffer MDI PSOs!\n");
         std::fflush(stderr);
         return false;
     }
 
-    // P0-3: Defer destruction of all 8 replaced pipelines until in-flight frames retire
+    // P0-3: Defer destruction of all replaced pipelines until in-flight frames retire
     // (closes VUID-vkDestroyPipeline-pipeline-00765 on format/target transitions).
-    const std::array<vk::Pipeline, 8> old_pipes = {
+    const std::array<vk::Pipeline, 10> old_pipes = {
+        gfx_pipe_depth_back_.release(),
+        gfx_pipe_depth_none_.release(),
         gfx_pipe_1l_back_.release(),
         gfx_pipe_1l_none_.release(),
         gfx_pipe_2l_alb_back_.release(),
@@ -1303,6 +1443,8 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
             }
         });
     }
+    gfx_pipe_depth_back_ = std::move(pdb);
+    gfx_pipe_depth_none_ = std::move(pdn);
     gfx_pipe_1l_back_ = std::move(p1b);
     gfx_pipe_1l_none_ = std::move(p1n);
     gfx_pipe_2l_alb_back_ = std::move(p2ab);
@@ -1315,12 +1457,18 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
     cached_depth_format_ = depth_format;
     cached_motion_mrt_ = motion_mrt;
     gfx_pipelines_ready_ = true;
+    if (pipeline_cache_) {
+        pipeline_cache_->NoteExternalPipelineCompiled();
+    }
 
     std::fprintf(stderr,
-                 "[VkGbufMdiPass] Compiled 8 native %s G-Buffer MDI PSOs "
-                 "(1L/2LAlb/2LFull/Cutout1L x CullBack/CullNone | depth_fmt=%u stencil=%u | Early-Z <16m)\n",
+                 "[VkGbufMdiPass] Compiled %u native %s G-Buffer MDI PSOs "
+                 "(1L/2LAlb/2LFull/Cutout1L x CullBack/CullNone | depth_fmt=%u stencil=%u | "
+                 "DepthPrePass=%s | Early-Z <16m)\n",
+                 depth_prepass_enabled_ ? 10u : 8u,
                  motion_mrt ? "7-MRT Motion (0xBF)" : "6-MRT (0x3F)",
-                 static_cast<unsigned>(depth_format), has_stencil ? 1u : 0u);
+                 static_cast<unsigned>(depth_format), has_stencil ? 1u : 0u,
+                 depth_prepass_enabled_ ? "ON(eEqual)" : "OFF");
     std::fflush(stderr);
     return true;
 }
@@ -1847,6 +1995,13 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         const vk::PipelineLayout gfx_layout = *gfx_pipe_layout_;
         const vk::DescriptorSet gfx_set1_empty_set = gfx_set1_empty_set_;
         const vk::DescriptorSet bindless_set2 = bindless.DescriptorSet();
+        const vk::Pipeline p_depth_back =
+            gfx_pipe_depth_back_ ? *gfx_pipe_depth_back_ : vk::Pipeline{};
+        const vk::Pipeline p_depth_none =
+            gfx_pipe_depth_none_ ? *gfx_pipe_depth_none_ : vk::Pipeline{};
+        const bool use_depth_prepass =
+            depth_prepass_enabled_ && static_cast<bool>(p_depth_back) &&
+            static_cast<bool>(p_depth_none);
         const vk::Pipeline p_1l_back = *gfx_pipe_1l_back_;
         const vk::Pipeline p_1l_none = *gfx_pipe_1l_none_;
         const vk::Pipeline p_2l_alb_back = *gfx_pipe_2l_alb_back_;
@@ -1855,6 +2010,10 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         const vk::Pipeline p_2l_full_none = *gfx_pipe_2l_full_none_;
         const vk::Pipeline p_cutout_1l_back = *gfx_pipe_cutout_1l_back_;
         const vk::Pipeline p_cutout_1l_none = *gfx_pipe_cutout_1l_none_;
+        const vk::Image depth_img = render_targets->depth_image;
+        const vk::ImageLayout depth_layout = render_targets->depth_layout;
+        const vk::ImageAspectFlags depth_aspect_mask = render_targets->depth_aspect_mask;
+        const u32 depth_base_layer = render_targets->depth_base_layer;
         const u32 w = render_targets->width;
         const u32 h = render_targets->height;
         const float jitter_x = render_targets->jitter[0];
@@ -1863,6 +2022,135 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         const u32 s_cmask = render_targets->stencil_compare_mask;
         const u32 s_wmask = render_targets->stencil_write_mask;
         const u32 max_draws = ring.max_draws_per_bucket;
+
+        auto emit_gbuf_depth_prepass = [&](const RenderState& depth_rs, u64 count_base_bytes,
+                                           u64 prof_key, const char* prof_label) {
+            GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_GBuf_WorldAndChr);
+            if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
+                prof->Mark(prof_key, [prof_label] { return std::string{prof_label}; });
+            }
+
+            scheduler.BeginRendering(depth_rs);
+            scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+                const vk::Viewport vp{jitter_x, static_cast<float>(h) + jitter_y,
+                                      static_cast<float>(w), -static_cast<float>(h), 0.0f, 1.0f};
+                const vk::Rect2D sc{{0, 0}, {w, h}};
+                cmdbuf.setViewport(0u, 1u, &vp);
+                cmdbuf.setScissor(0u, 1u, &sc);
+
+                const std::array<vk::DescriptorBufferInfo, 6> gfx_bufs{{
+                    {mesh_hot_buf, 0u, VK_WHOLE_SIZE},
+                    {mesh_cold_buf, 0u, VK_WHOLE_SIZE},
+                    {inst_buf, 0u, VK_WHOLE_SIZE},
+                    {ring.visible_inst_buf, 0u, VK_WHOLE_SIZE},
+                    {entity_cold_buf, 0u, VK_WHOLE_SIZE},
+                    {ring.frame_ubo_buf, 0u, sizeof(GpuGbufFrameUbo)},
+                }};
+                std::array<vk::WriteDescriptorSet, 6> gfx_writes{};
+                for (u32 i = 0; i < 6u; ++i) {
+                    gfx_writes[i] = {
+                        .dstBinding = i,
+                        .descriptorCount = 1u,
+                        .descriptorType = (i == 5u) ? vk::DescriptorType::eUniformBuffer
+                                                    : vk::DescriptorType::eStorageBuffer,
+                        .pBufferInfo = &gfx_bufs[i],
+                    };
+                }
+                cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, gfx_layout, 0u,
+                                            gfx_writes);
+
+                auto issue_bucket = [&](u32 bucket_id) {
+                    const u64 cmd_off =
+                        static_cast<u64>(bucket_id) * max_draws * sizeof(GpuIndirectDrawCmd);
+                    const u64 cnt_off = count_base_bytes + static_cast<u64>(bucket_id) * sizeof(u32);
+                    cmdbuf.drawIndexedIndirectCount(ring.indirect_cmd_buf, cmd_off,
+                                                    ring.draw_count_buf, cnt_off, max_draws,
+                                                    sizeof(GpuIndirectDrawCmd));
+                };
+
+                // Opaque buckets ONLY (Cutout1L alpha-test runs in the color pass with eLessOrEqual).
+                // Issue Near <16 m bucket 16 first to prime hardware ZCULL/Hi-Z before far draws.
+                if (!has_u32) {
+                    if (mega_u16) {
+                        cmdbuf.bindIndexBuffer(mega_u16, 0u, vk::IndexType::eUint16);
+                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_depth_back);
+                        issue_bucket(16u);
+                        issue_bucket(0u);
+                        issue_bucket(2u);
+                        issue_bucket(4u);
+                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_depth_none);
+                        issue_bucket(1u);
+                        issue_bucket(3u);
+                        issue_bucket(5u);
+                    }
+                } else {
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_depth_back);
+                    if (mega_u16) {
+                        cmdbuf.bindIndexBuffer(mega_u16, 0u, vk::IndexType::eUint16);
+                        issue_bucket(16u);
+                        issue_bucket(0u);
+                        issue_bucket(2u);
+                        issue_bucket(4u);
+                    }
+                    cmdbuf.bindIndexBuffer(mega_u32, 0u, vk::IndexType::eUint32);
+                    issue_bucket(8u);
+                    issue_bucket(10u);
+                    issue_bucket(12u);
+
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_depth_none);
+                    if (mega_u16) {
+                        cmdbuf.bindIndexBuffer(mega_u16, 0u, vk::IndexType::eUint16);
+                        issue_bucket(1u);
+                        issue_bucket(3u);
+                        issue_bucket(5u);
+                    }
+                    cmdbuf.bindIndexBuffer(mega_u32, 0u, vk::IndexType::eUint32);
+                    issue_bucket(9u);
+                    issue_bucket(11u);
+                    issue_bucket(13u);
+                }
+            });
+            scheduler.EndRendering();
+
+            // Explicit Sync2 depth write -> depth read/write barrier before Color G-Buffer pass
+            // (`eEqual` opaque shading + `eLessOrEqual` cutout shading).
+            scheduler.Record([depth_img, depth_layout, depth_aspect_mask,
+                              depth_base_layer](vk::CommandBuffer cmdbuf) {
+                if (depth_img && depth_layout != vk::ImageLayout::eUndefined) {
+                    const vk::ImageMemoryBarrier2 depth_barrier{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                        vk::PipelineStageFlagBits2::eLateFragmentTests,
+                        .srcAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                        vk::PipelineStageFlagBits2::eLateFragmentTests,
+                        .dstAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                         vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                        .oldLayout = depth_layout,
+                        .newLayout = depth_layout,
+                        .image = depth_img,
+                        .subresourceRange = {depth_aspect_mask, 0u, 1u, depth_base_layer, 1u},
+                    };
+                    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                        .imageMemoryBarrierCount = 1u,
+                        .pImageMemoryBarriers = &depth_barrier,
+                    });
+                } else {
+                    const vk::MemoryBarrier2 depth_barrier{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                        vk::PipelineStageFlagBits2::eLateFragmentTests,
+                        .srcAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                        vk::PipelineStageFlagBits2::eLateFragmentTests,
+                        .dstAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                         vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                    };
+                    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                        .memoryBarrierCount = 1u,
+                        .pMemoryBarriers = &depth_barrier,
+                    });
+                }
+            });
+        };
 
         auto emit_gbuf_draw_pass = [&](const RenderState& rs, u64 count_base_bytes, u64 prof_key,
                                        const char* prof_label) {
@@ -1972,8 +2260,19 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         };
 
         // 1. Phase 1 Draw (all frustum-visible geometry not occluded by prev-frame Hi-Z).
-        emit_gbuf_draw_pass(render_targets->render_state, 0u, 0x9A720B02ULL,
-                            "GbufMdi:Draw (1L+2LAlb+2LFull+Cutout) [VULKAN-NATIVE]");
+        if (use_depth_prepass) {
+            const RenderState p1_depth_rs =
+                MakeGbufMdiDepthPrepassRenderState(render_targets->render_state);
+            const RenderState p1_color_rs =
+                MakeGbufMdiColorAfterDepthPrepassRenderState(render_targets->render_state);
+            emit_gbuf_depth_prepass(p1_depth_rs, 0u, 0x9A720B07ULL,
+                                    "GbufMdi:DepthPrePass [VULKAN-NATIVE]");
+            emit_gbuf_draw_pass(p1_color_rs, 0u, 0x9A720B02ULL,
+                                "GbufMdi:Draw (1L+2LAlb+2LFull+Cutout) [VULKAN-NATIVE]");
+        } else {
+            emit_gbuf_draw_pass(render_targets->render_state, 0u, 0x9A720B02ULL,
+                                "GbufMdi:Draw (1L+2LAlb+2LFull+Cutout) [VULKAN-NATIVE]");
+        }
         did_render_active = true;
 
         // 2. Two-Phase Hi-Z: Build cur_hiz from Phase 1 depth, rescue disoccluded Phase 2
@@ -2109,8 +2408,18 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                 });
 
                 const RenderState phase2_rs = MakeGbufMdiPhase2RenderState(render_targets->render_state);
-                emit_gbuf_draw_pass(phase2_rs, 34u * sizeof(u32), 0x9A720B05ULL,
-                                    "GbufMdi:DrawP2 (Disoccluded) [VULKAN-NATIVE]");
+                if (use_depth_prepass) {
+                    const RenderState p2_depth_rs = MakeGbufMdiDepthPrepassRenderState(phase2_rs);
+                    const RenderState p2_color_rs =
+                        MakeGbufMdiColorAfterDepthPrepassRenderState(phase2_rs);
+                    emit_gbuf_depth_prepass(p2_depth_rs, 34u * sizeof(u32), 0x9A720B08ULL,
+                                            "GbufMdi:DepthPrePassP2 [VULKAN-NATIVE]");
+                    emit_gbuf_draw_pass(p2_color_rs, 34u * sizeof(u32), 0x9A720B05ULL,
+                                        "GbufMdi:DrawP2 (Disoccluded) [VULKAN-NATIVE]");
+                } else {
+                    emit_gbuf_draw_pass(phase2_rs, 34u * sizeof(u32), 0x9A720B05ULL,
+                                        "GbufMdi:DrawP2 (Disoccluded) [VULKAN-NATIVE]");
+                }
             }
 
             std::memcpy(prev_vp_row0_.data(), frame.vp_row0, 16u);

@@ -11,6 +11,7 @@
 #include <fmt/format.h>
 
 #include "render/dynamic_state.h"
+#include "render/pipeline_cache.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_gpu_profiler.h"
@@ -53,10 +54,26 @@ VkShadowMdiPass* g_shadow_mdi_active = nullptr;
 } // namespace
 
 VkShadowMdiPass::VkShadowMdiPass(const Instance& instance_, Scheduler& scheduler_,
-                                 Runtime& runtime_, StaticMeshRegistry& registry_)
-    : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, registry{registry_} {
+                                 Runtime& runtime_, StaticMeshRegistry& registry_,
+                                 PipelineCache* pipeline_cache)
+    : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, registry{registry_},
+      pipeline_cache_{pipeline_cache} {
     std::scoped_lock lk{g_shadow_mdi_inst_mutex};
     g_shadow_mdi_active = this;
+}
+
+void VkShadowMdiPass::PrewarmPipelines() {
+    if (!EnsureBasePipelines()) {
+        return;
+    }
+    for (bool cull_none : {false, true}) {
+        (void)GetOrCreateGfxPipeline(vk::Format::eUndefined, vk::Format::eD32Sfloat, false,
+                                     Mode::CsmDepth, cull_none);
+        (void)GetOrCreateGfxPipeline(vk::Format::eR16G16Sfloat, vk::Format::eD32Sfloat, false,
+                                     Mode::LocalPcss, cull_none);
+        (void)GetOrCreateGfxPipeline(vk::Format::eR16G16Sfloat, vk::Format::eD32Sfloat, false,
+                                     Mode::LocalVsm, cull_none);
+    }
 }
 
 VkShadowMdiPass::~VkShadowMdiPass() {
@@ -237,13 +254,18 @@ bool VkShadowMdiPass::EnsureBasePipelines() {
             .module = cs,
             .pName = "main",
         };
+        const vk::PipelineCache vk_cache =
+            pipeline_cache_ ? pipeline_cache_->GetVkPipelineCache() : vk::PipelineCache{};
         cull_pipeline_ = Check<"shadow mdi cull pipe">(dev.createComputePipelineUnique(
-            {}, {
-                    .stage = stage,
-                    .layout = *cull_pipe_layout_,
-                }));
+            vk_cache, {
+                          .stage = stage,
+                          .layout = *cull_pipe_layout_,
+                      }));
         SetObjectName(dev, *cull_pipeline_, "shadow_cull.comp");
         dev.destroyShaderModule(cs);
+        if (pipeline_cache_) {
+            pipeline_cache_->NoteExternalPipelineCompiled();
+        }
     }
 
     // 2. Shared graphics MDI layout & shader modules (`shadow_mdi.vert` + lean PCSS/VSM FS).
@@ -379,21 +401,26 @@ vk::Pipeline VkShadowMdiPass::GetOrCreateGfxPipeline(vk::Format color_fmt, vk::F
         .pDynamicStates = dyn_states.data(),
     };
 
+    const vk::PipelineCache vk_cache =
+        pipeline_cache_ ? pipeline_cache_->GetVkPipelineCache() : vk::PipelineCache{};
     auto pipe = Check<"shadow mdi gfx pipe">(dev.createGraphicsPipelineUnique(
-        {}, {
-                .pNext = &rend,
-                .stageCount = stage_count,
-                .pStages = stages.data(),
-                .pVertexInputState = &vi,
-                .pInputAssemblyState = &ia,
-                .pViewportState = &vp,
-                .pRasterizationState = &rs,
-                .pMultisampleState = &ms,
-                .pDepthStencilState = &ds,
-                .pColorBlendState = &cb,
-                .pDynamicState = &dyn,
-                .layout = *gfx_pipe_layout_,
-            }));
+        vk_cache, {
+                      .pNext = &rend,
+                      .stageCount = stage_count,
+                      .pStages = stages.data(),
+                      .pVertexInputState = &vi,
+                      .pInputAssemblyState = &ia,
+                      .pViewportState = &vp,
+                      .pRasterizationState = &rs,
+                      .pMultisampleState = &ms,
+                      .pDepthStencilState = &ds,
+                      .pColorBlendState = &cb,
+                      .pDynamicState = &dyn,
+                      .layout = *gfx_pipe_layout_,
+                  }));
+    if (pipeline_cache_) {
+        pipeline_cache_->NoteExternalPipelineCompiled();
+    }
     const char* pipe_name = "shadow_mdi_vsm_cullback";
     if (mode == Mode::LocalPcss) {
         pipe_name = cull_none ? "shadow_mdi_pcss_cullnone" : "shadow_mdi_pcss_cullback";

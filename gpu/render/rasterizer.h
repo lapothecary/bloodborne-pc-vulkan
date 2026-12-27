@@ -1184,6 +1184,7 @@ private:
     bool IsComputeMetaClear(const Pipeline* pipeline);
     bool IsComputeImageCopy(const Pipeline* pipeline, bool dry_run = false);
     bool IsComputeImageClear(const Pipeline* pipeline);
+    void PrewarmNativeMdiPipelines();
 
 private:
     friend class VideoCore::BufferCache;

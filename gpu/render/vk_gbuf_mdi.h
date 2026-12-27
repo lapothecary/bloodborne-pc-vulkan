@@ -30,6 +30,7 @@ namespace Vulkan {
 class BindlessRegistry;
 struct BindlessMaterialCbAuditSample;
 class Instance;
+class PipelineCache;
 class Runtime;
 class Scheduler;
 
@@ -110,11 +111,15 @@ struct GbufMdiGlobalTelemetry {
 class VkGbufMdiPass {
 public:
     VkGbufMdiPass(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
-                  StaticMeshRegistry& registry, BindlessRegistry& bindless);
+                  StaticMeshRegistry& registry, BindlessRegistry& bindless,
+                  PipelineCache* pipeline_cache = nullptr);
     ~VkGbufMdiPass();
 
     VkGbufMdiPass(const VkGbufMdiPass&) = delete;
     VkGbufMdiPass& operator=(const VkGbufMdiPass&) = delete;
+
+    /// Startup PSO prewarm (invoked on `bb:PsoPrewarm` before gameplay; safe no-op when Off).
+    void PrewarmPipelines(bool motion_mrt);
 
     /// Executes main-scene `gbuf_cull.comp` outside RenderPass + zero-stall readback; when
     /// `BB_GPU_GBUF_MDI == 1`, `frame.flags` enables ActiveRender, and `render_targets` is ready,
@@ -166,8 +171,10 @@ private:
     Runtime& runtime;
     StaticMeshRegistry& registry;
     BindlessRegistry& bindless;
+    PipelineCache* pipeline_cache_{nullptr};
 
     GbufMdiMode mode_{GbufMdiMode::Off};
+    bool depth_prepass_enabled_{true};
     bool pipelines_ready_{false};
     bool gfx_pipelines_ready_{false};
     bool cb_audit_logged_{false};
@@ -244,6 +251,8 @@ private:
     std::array<vk::Format, 6> cached_color_formats_{};
     vk::Format cached_depth_format_{vk::Format::eUndefined};
     bool cached_motion_mrt_{false};
+    vk::UniquePipeline gfx_pipe_depth_back_;
+    vk::UniquePipeline gfx_pipe_depth_none_;
     vk::UniquePipeline gfx_pipe_1l_back_;
     vk::UniquePipeline gfx_pipe_1l_none_;
     vk::UniquePipeline gfx_pipe_2l_alb_back_;

@@ -1874,6 +1874,95 @@ static void TestStep32dSkinVelMdiParityAndSkip() {
     assert(GpuSkinVelSortLess(k_back, k_none) && !GpuSkinVelSortLess(k_none, k_back));
 }
 
+static void TestGbufDepthPrepassContracts() {
+    // 1. Env override `BB_GBUF_DEPTH_PREPASS` (default ON; explicit 0/off/false disables).
+    assert(ParseGbufDepthPrepassEnv(nullptr) == true);
+    assert(ParseGbufDepthPrepassEnv("") == true);
+    assert(ParseGbufDepthPrepassEnv("1") == true);
+    assert(ParseGbufDepthPrepassEnv("true") == true);
+    assert(ParseGbufDepthPrepassEnv("0") == false);
+    assert(ParseGbufDepthPrepassEnv("off") == false);
+    assert(ParseGbufDepthPrepassEnv("OFF") == false);
+    assert(ParseGbufDepthPrepassEnv("false") == false);
+
+    // 2. DepthPrePass + ColorAfterDepthPrepass render-state splitting (Phase 1 & Phase 2).
+    struct FakeColorAtt {
+        uint64_t image_view{0u};
+        uint32_t is_clear{0u};
+        std::array<uint32_t, 4> clear_value{};
+    };
+    struct FakeDsAtt {
+        uint64_t image_view{0u};
+        bool has_depth{false};
+        bool depth_clear{false};
+        bool has_stencil{false};
+        bool stencil_clear{false};
+        std::array<uint32_t, 2> clear_value{};
+    };
+    struct FakeRenderState {
+        uint32_t num_color_attachments{0u};
+        std::array<FakeColorAtt, 8> color_attachments{};
+        FakeDsAtt depth_stencil_attachment{};
+    };
+
+    FakeRenderState base{};
+    base.num_color_attachments = 8u;
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        base.color_attachments[i].image_view = 0x1000u + i;
+        base.color_attachments[i].is_clear = 1u;
+        base.color_attachments[i].clear_value = {i, i + 1u, i + 2u, i + 3u};
+    }
+    base.color_attachments[7].image_view = 0x7777u; // 0xBF ObjectMotion RG32UI
+    base.color_attachments[7].is_clear = 1u;
+    base.color_attachments[7].clear_value = {0u, 0xBF800000u, 0u, 0u};
+    base.depth_stencil_attachment.image_view = 0xD320u;
+    base.depth_stencil_attachment.has_depth = true;
+    base.depth_stencil_attachment.depth_clear = true;
+    base.depth_stencil_attachment.has_stencil = true;
+    base.depth_stencil_attachment.stencil_clear = true;
+    base.depth_stencil_attachment.clear_value = {0x3F800000u, 0u};
+
+    // Phase 1 DepthPrePass: 0 color attachments, preserves initial depth+stencil fast-clear.
+    const FakeRenderState p1_depth = MakeGbufMdiDepthPrepassRenderState(base);
+    assert(p1_depth.num_color_attachments == 0u);
+    for (const auto& ca : p1_depth.color_attachments) {
+        assert(ca.image_view == 0u && ca.is_clear == 0u);
+    }
+    assert(p1_depth.depth_stencil_attachment.image_view == 0xD320u);
+    assert(p1_depth.depth_stencil_attachment.has_depth && p1_depth.depth_stencil_attachment.depth_clear);
+    assert(p1_depth.depth_stencil_attachment.has_stencil &&
+           p1_depth.depth_stencil_attachment.stencil_clear);
+    assert(p1_depth.depth_stencil_attachment.clear_value[0] == 0x3F800000u);
+
+    // Phase 1 ColorAfterDepthPrepass: keeps ALL 6+RT7 color clears intact, switches DS to LOAD.
+    const FakeRenderState p1_color = MakeGbufMdiColorAfterDepthPrepassRenderState(base);
+    assert(p1_color.num_color_attachments == 8u);
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        assert(p1_color.color_attachments[i].image_view == 0x1000u + i);
+        assert(p1_color.color_attachments[i].is_clear == 1u);
+    }
+    assert(p1_color.color_attachments[7].image_view == 0x7777u);
+    assert(p1_color.color_attachments[7].is_clear == 1u);
+    assert(p1_color.color_attachments[7].clear_value[1] == 0xBF800000u);
+    assert(p1_color.depth_stencil_attachment.has_depth && !p1_color.depth_stencil_attachment.depth_clear);
+    assert(p1_color.depth_stencil_attachment.has_stencil &&
+           !p1_color.depth_stencil_attachment.stencil_clear);
+
+    // Phase 2 Hi-Z rescue: strictly LOAD on both DepthPrePassP2 and DrawP2 (0 clears).
+    const FakeRenderState p2 = MakeGbufMdiPhase2RenderState(base);
+    const FakeRenderState p2_depth = MakeGbufMdiDepthPrepassRenderState(p2);
+    const FakeRenderState p2_color = MakeGbufMdiColorAfterDepthPrepassRenderState(p2);
+    assert(p2_depth.num_color_attachments == 0u);
+    assert(!p2_depth.depth_stencil_attachment.depth_clear &&
+           !p2_depth.depth_stencil_attachment.stencil_clear);
+    assert(p2_color.num_color_attachments == 8u);
+    for (const auto& ca : p2_color.color_attachments) {
+        assert(ca.is_clear == 0u);
+    }
+    assert(!p2_color.depth_stencil_attachment.depth_clear &&
+           !p2_color.depth_stencil_attachment.stencil_clear);
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -1902,6 +1991,7 @@ int main() {
     TestStep41cHiZTextureGatherAndLocklessDispX();
     TestStep42GpuLodSelectionAndDistanceCulling();
     TestStep32dSkinVelMdiParityAndSkip();
+    TestGbufDepthPrepassContracts();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

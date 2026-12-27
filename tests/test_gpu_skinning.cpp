@@ -26,7 +26,14 @@
 #include <string>
 #include <vector>
 
+#include "bbgpu/shaders/gbuf_mdi_1l_frag.h"
+#include "bbgpu/shaders/gbuf_mdi_2l_alb_frag.h"
+#include "bbgpu/shaders/gbuf_mdi_2l_full_frag.h"
+#include "bbgpu/shaders/gbuf_mdi_cutout_1l_frag.h"
+#include "bbgpu/shaders/gbuf_mdi_depth_vert.h"
+#include "bbgpu/shaders/gbuf_mdi_vert.h"
 #include "bbgpu/shaders/gpu_skinning_comp.h"
+#include "bbgpu/shaders/native_ao_prefilter_comp.h"
 #include "bbgpu/shaders/skin_gbuf_mdi_cutout_frag.h"
 #include "bbgpu/shaders/skin_gbuf_mdi_cutout_mv_frag.h"
 #include "bbgpu/shaders/skin_gbuf_mdi_mv_vert.h"
@@ -43,6 +50,8 @@
 #include "buffers/buffer.h"
 #include "render/gpu_skinning_types.h"
 #include "render/runtime.h"
+#include "render/vk_gpu_profiler.h"
+#include "render/vk_native_ao.h"
 #include "render/scheduler.h"
 #include "render/vk_gpu_skinning.h"
 #include "shim/bbport_settings.h"
@@ -2003,6 +2012,91 @@ static void TestUnifiedDrawAndSkinGbufBisector() {
         "[test_gpu_skinning] 9. Unified Draw & MDI Bisector + PaintTex Bypass PASS\n");
 }
 
+static void TestForceLegacyComputeSkipAndNativeAoProxyPolicy() {
+    // 1. Master Force Legacy (`dbg_gpu_skinning_force_legacy`) gates Shadow + G-Buffer + Velocity
+    //    together and lets `ExecuteCompute` skip `gpu_skinning.comp` cleanly (0.00 ms GPU), while
+    //    preserving in-flight snapshots and `BB_GPU_SKINNING=2` Audit mode.
+    static_assert(IsGpuSkinGbufMdiSkipEffective(GpuSkinningMode::Active, GpuSkinGbufMode::Active,
+                                                false, false));
+    static_assert(!IsGpuSkinGbufMdiSkipEffective(GpuSkinningMode::Active, GpuSkinGbufMode::Active,
+                                                 false, true));
+    static_assert(IsGpuSkinVelMdiSkipEffective(GpuSkinningMode::Active, true, true, false, false));
+    static_assert(!IsGpuSkinVelMdiSkipEffective(GpuSkinningMode::Active, true, true, false, true));
+
+    static_assert(ShouldSkipGpuSkinningCompute(GpuSkinningMode::Off, false, false, false, false));
+    static_assert(!ShouldSkipGpuSkinningCompute(GpuSkinningMode::Audit, true, false, false, false));
+    static_assert(!ShouldSkipGpuSkinningCompute(GpuSkinningMode::Active, false, false, false, false));
+    static_assert(ShouldSkipGpuSkinningCompute(GpuSkinningMode::Active, true, false, false, false));
+    // In-flight snapshot from before toggle still runs compute to avoid 1-frame draw drops.
+    static_assert(!ShouldSkipGpuSkinningCompute(GpuSkinningMode::Active, true, false, false, true));
+    // If any consumer remained active, compute must not skip.
+    static_assert(!ShouldSkipGpuSkinningCompute(GpuSkinningMode::Active, true, true, false, false));
+    static_assert(!ShouldSkipGpuSkinningCompute(GpuSkinningMode::Active, true, false, true, false));
+
+    // 2. NativeAo proxy-resolution policy (`854x480` DLSS proxy regardless of `depth_is_proxy`).
+    static_assert(NativeAo::ShouldUseProxyTarget(true, true, 0u, true, 854u, 480u));
+    static_assert(NativeAo::ShouldUseProxyTarget(true, true, 0u, true, 1280u, 720u));
+    static_assert(!NativeAo::ShouldUseProxyTarget(false, true, 0u, true, 2560u, 1440u));
+    static_assert(!NativeAo::ShouldUseProxyTarget(true, false, 0u, true, 854u, 480u));
+    static_assert(!NativeAo::ShouldUseProxyTarget(true, true, 1u, true, 854u, 480u));
+    static_assert(!NativeAo::ShouldUseProxyTarget(true, true, 0u, false, 854u, 480u));
+    static_assert(!NativeAo::ShouldUseProxyTarget(true, true, 0u, true, 16u, 16u));
+
+    // 3. Resolution- & mode-aware `MakeGpuProfilerResKey`: distinct across SSR v2 vs PostFX
+    //    (formerly colliding on 0x9A71FE10..12) and across live resolution/quality switches.
+    const std::array<u64, 12> keys = {
+        MakeGpuProfilerResKey(0x9A715510ULL, 427u, 240u, 6u),  // SSR HiZ+SPD 427x240
+        MakeGpuProfilerResKey(0x9A715510ULL, 1280u, 720u, 7u), // SSR HiZ+SPD 1280x720
+        MakeGpuProfilerResKey(0x9A715511ULL, 427u, 240u, 0u),  // SSR Trace Standard
+        MakeGpuProfilerResKey(0x9A715511ULL, 854u, 480u, 1u),  // SSR Trace Ultra
+        MakeGpuProfilerResKey(0x9A715512ULL, 427u, 240u, 0u),  // SSR Resolve Standard
+        MakeGpuProfilerResKey(0x9A71FE10ULL, 2560u, 1440u),    // PostFX MotionBlur 1440p
+        MakeGpuProfilerResKey(0x9A71FE11ULL, 2560u, 1440u),    // PostFX DoF 1440p
+        MakeGpuProfilerResKey(0x9A71FE12ULL, 2560u, 1440u),    // PostFX Bloom+AutoExp 1440p
+        MakeGpuProfilerResKey(0x9A71A000ULL, 854u, 480u, 1u),  // NativeAo VBAO 480p
+        MakeGpuProfilerResKey(0x9A71A000ULL, 2560u, 1440u, 1u),// NativeAo VBAO 1440p
+        MakeGpuProfilerResKey(0x9A71A000ULL, 854u, 480u, 2u),  // NativeAo XeGTAO 480p
+        MakeGpuProfilerResKey(0x9A71A010ULL, 854u, 480u),      // NativeAo Denoise 480p
+    };
+    for (std::size_t i = 0u; i < keys.size(); ++i) {
+        assert(keys[i] != 0u && keys[i] != 0x5B317ULL);
+        for (std::size_t j = i + 1u; j < keys.size(); ++j) {
+            assert(keys[i] != keys[j]);
+        }
+    }
+
+    // 4. Verify all updated GbufMdi & NativeAo SPIR-V binaries pass spirv-val (vulkan1.3).
+    const std::array<std::pair<const char*, std::span<const u32>>, 7> extra_shaders{{
+        {"gbuf_mdi_depth.vert", GBUF_MDI_DEPTH_VERT},
+        {"gbuf_mdi.vert", GBUF_MDI_VERT},
+        {"gbuf_mdi_1l.frag", GBUF_MDI_1L_FRAG},
+        {"gbuf_mdi_2l_alb.frag", GBUF_MDI_2L_ALB_FRAG},
+        {"gbuf_mdi_2l_full.frag", GBUF_MDI_2L_FULL_FRAG},
+        {"gbuf_mdi_cutout_1l.frag", GBUF_MDI_CUTOUT_1L_FRAG},
+        {"native_ao_prefilter.comp", NATIVE_AO_PREFILTER_COMP},
+    }};
+    if (std::system("command -v spirv-val >/dev/null 2>&1") == 0) {
+        for (const auto& [name, words] : extra_shaders) {
+            assert(!words.empty());
+            const std::string spv_path = std::string("/tmp/test_extra_") + name + ".spv";
+            {
+                std::ofstream f(spv_path, std::ios::binary | std::ios::trunc);
+                assert(f.good());
+                f.write(reinterpret_cast<const char*>(words.data()),
+                        static_cast<std::streamsize>(words.size() * sizeof(u32)));
+            }
+            const std::string cmd = "spirv-val --target-env vulkan1.3 " + spv_path;
+            const int rc = std::system(cmd.c_str());
+            std::filesystem::remove(spv_path);
+            assert(rc == 0);
+        }
+    }
+
+    std::printf(
+        "[test_gpu_skinning] 10. Force-Legacy Compute Skip + NativeAo Proxy + Profiler Keys + "
+        "GbufMdi DepthPrePass SPIR-V PASS\n");
+}
+
 int main() {
     TestEnvVramAndAbi();
     TestSlotAllocatorAndSeqRing();
@@ -2014,6 +2108,7 @@ int main() {
     TestStep32CSkinnedShadowCutout();
     TestStep32EMaterialRetirementTombstone();
     TestUnifiedDrawAndSkinGbufBisector();
+    TestForceLegacyComputeSkipAndNativeAoProxyPolicy();
     std::printf("[test_gpu_skinning] ALL TESTS PASSED!\n");
     return 0;
 }

@@ -37,6 +37,7 @@
 #include "gcn/sharps.h"
 #include "render/dynamic_state.h"
 #include "render/gcn_to_vk.h"
+#include "render/pipeline_cache.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/static_mesh_registry_types.h"
@@ -1532,9 +1533,11 @@ GpuSkinGbufMode GetGpuSkinGbufMode() noexcept {
 }
 
 bool IsGpuSkinGbufMdiActiveGlobal() noexcept {
+    const auto& s = BbSettings::Get();
     return IsGpuSkinGbufMdiSkipEffective(
                GetGpuSkinningMode(), GetGpuSkinGbufMode(),
-               BbSettings::Get().dbg_skin_gbuf_force_legacy.load(std::memory_order_relaxed)) &&
+               s.dbg_skin_gbuf_force_legacy.load(std::memory_order_relaxed),
+               s.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed)) &&
            g_gpu_skin_gbuf_bindless_avail.load(std::memory_order_acquire);
 }
 
@@ -1597,10 +1600,12 @@ bool IsGpuSkinVelEnvEnabledGlobal() noexcept {
 }
 
 bool IsGpuSkinVelMdiActiveGlobal() noexcept {
+    const auto& s = BbSettings::Get();
     return IsGpuSkinVelMdiSkipEffective(
         GetGpuSkinningMode(), g_gpu_skin_vel_env_enabled.load(std::memory_order_relaxed),
         BbSettings::NativePostFxActive(),
-        BbSettings::Get().dbg_skin_vel_force_legacy.load(std::memory_order_relaxed));
+        s.dbg_skin_vel_force_legacy.load(std::memory_order_relaxed),
+        s.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed));
 }
 
 bool SubmitGpuSkinVelFrameGlobal(const GpuSkinVelFrameSubmit& frame) noexcept {
@@ -1854,6 +1859,12 @@ GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
         if (enc != 0u) {
             armed_view_idx = enc - 1u;
         }
+    }
+    // Skip CPU-1 bone/task staging cleanly when master Force Legacy A/B is active (no armed
+    // shadow view and not in Audit mode), saving both CPU-1 work and GPU compute skinning.
+    if (armed_view_idx == 0xFFFFFFFFu && !is_audit &&
+        BbSettings::Get().dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed)) {
+        return shadow_res;
     }
 
     const ModelPairKey pair_key{
@@ -3662,8 +3673,10 @@ void AuditObservePlaybackDrawGlobal(GpuSkinAuditDrawSrc src, const u8* model_res
 // ============================================================================
 
 VkGpuSkinningPass::VkGpuSkinningPass(const Instance& instance_, Scheduler& scheduler_,
-                                     Runtime& runtime_, BindlessRegistry* bindless)
-    : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, bindless_{bindless} {
+                                     Runtime& runtime_, BindlessRegistry* bindless,
+                                     PipelineCache* pipeline_cache)
+    : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, bindless_{bindless},
+      pipeline_cache_{pipeline_cache} {
     const GpuSkinningMode requested = ParseGpuSkinningModeEnv();
     const GpuSkinGbufMode requested_gbuf = ParseGpuSkinGbufModeEnv();
     shadow_cutout_enabled_ = ParseGpuSkinShadowCutoutEnv();
@@ -4020,14 +4033,19 @@ bool VkGpuSkinningPass::EnsureGpuResources() {
         gpu_init_failed_ = true;
         return false;
     }
+    const vk::PipelineCache vk_cache =
+        pipeline_cache_ ? pipeline_cache_->GetVkPipelineCache() : vk::PipelineCache{};
     compute_pipeline_ = Check(dev.createComputePipelineUnique(
-        {}, vk::ComputePipelineCreateInfo{
-                .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
-                          .module = mod,
-                          .pName = "main"},
-                .layout = *pipe_layout_,
-            }));
+        vk_cache, vk::ComputePipelineCreateInfo{
+                      .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
+                                .module = mod,
+                                .pName = "main"},
+                      .layout = *pipe_layout_,
+                  }));
     dev.destroyShaderModule(mod);
+    if (pipeline_cache_) {
+        pipeline_cache_->NoteExternalPipelineCompiled();
+    }
 
     const u64 vb_bank_bytes = static_cast<u64>(pool_.max_vertices) * sizeof(GpuSkinnedVertex);
     vb_pool_[0] = std::make_unique<VideoCore::Buffer>(
@@ -4289,6 +4307,35 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
 
     ++skin_frame_idx_;
     curr_bank_ = static_cast<u32>(skin_frame_idx_ & 1ULL);
+
+    // Fix 3.2: Skip `gpu_skinning.comp` (`0.00 ms` GPU) when master Force Legacy A/B is active
+    // and no in-flight MDI shadow/gbuf/vel draws remain in this snapshot (Audit mode always runs).
+    {
+        const bool master_force_legacy =
+            BbSettings::Get().dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed);
+        const bool snap_has_mdi_draws = !snap.shadow_draws.empty() || !snap.gbuf_draws.empty() ||
+                                        !snap.vel_draws.empty();
+        if (ShouldSkipGpuSkinningCompute(mode_, master_force_legacy, IsGpuSkinGbufMdiActiveGlobal(),
+                                         IsGpuSkinVelMdiActiveGlobal(), snap_has_mdi_draws)) {
+            const bool has_bindless = (bindless_ != nullptr && bindless_->IsAvailable());
+            if (mode_ == GpuSkinningMode::Active || gbuf_mode_ != GpuSkinGbufMode::Off) {
+                g_gpu_skin_gbuf_bindless_avail.store(has_bindless, std::memory_order_release);
+            }
+            if (has_bindless &&
+                (gbuf_mode_ != GpuSkinGbufMode::Off || mode_ == GpuSkinningMode::Active)) {
+                RetireStaleGbufMaterials(/*release_all=*/false);
+            }
+            if (slot_allocator_.ActiveSlotCount() > 0u) {
+                slot_allocator_.Reset(pool_.max_vertices, pool_.retire_grace_frames);
+            }
+            prev_gbuf_cam_valid_ = false;
+            prev_vel_cam_valid_ = false;
+            ++stats_.empty_frames;
+            PublishTelemetry();
+            MaybeLogPeriodicStats(SteadyNowNs());
+            return false;
+        }
+    }
 
     if (snap.tasks.empty() || snap.bones.empty()) {
         const bool has_bindless = (bindless_ != nullptr && bindless_->IsAvailable());
@@ -5352,21 +5399,26 @@ vk::Pipeline VkGpuSkinningPass::GetOrCreateShadowPipeline(vk::Format color_fmt,
         .pDynamicStates = dyn_states.data(),
     };
 
+    const vk::PipelineCache vk_cache =
+        pipeline_cache_ ? pipeline_cache_->GetVkPipelineCache() : vk::PipelineCache{};
     auto pipe = Check<"skin shadow mdi gfx pipe">(dev.createGraphicsPipelineUnique(
-        {}, {
-                .pNext = &rend,
-                .stageCount = stage_count,
-                .pStages = stages.data(),
-                .pVertexInputState = &vi,
-                .pInputAssemblyState = &ia,
-                .pViewportState = &vp,
-                .pRasterizationState = &rs,
-                .pMultisampleState = &ms,
-                .pDepthStencilState = &ds,
-                .pColorBlendState = &cb,
-                .pDynamicState = &dyn,
-                .layout = *shadow_pipe_layout_,
-            }));
+        vk_cache, {
+                      .pNext = &rend,
+                      .stageCount = stage_count,
+                      .pStages = stages.data(),
+                      .pVertexInputState = &vi,
+                      .pInputAssemblyState = &ia,
+                      .pViewportState = &vp,
+                      .pRasterizationState = &rs,
+                      .pMultisampleState = &ms,
+                      .pDepthStencilState = &ds,
+                      .pColorBlendState = &cb,
+                      .pDynamicState = &dyn,
+                      .layout = *shadow_pipe_layout_,
+                  }));
+    if (pipeline_cache_) {
+        pipeline_cache_->NoteExternalPipelineCompiled();
+    }
     const char* name = "skin_shadow_vsm_back";
     if (mode == ShadowMode::LocalPcss) {
         name = cull_none ? "skin_shadow_pcss_none" : "skin_shadow_pcss_back";
@@ -5599,21 +5651,26 @@ vk::Pipeline VkGpuSkinningPass::GetOrCreateShadowCutoutPipeline(vk::Format color
         .pDynamicStates = dyn_states.data(),
     };
 
+    const vk::PipelineCache vk_cache =
+        pipeline_cache_ ? pipeline_cache_->GetVkPipelineCache() : vk::PipelineCache{};
     auto pipe = Check<"skin shadow cutout mdi gfx pipe">(dev.createGraphicsPipelineUnique(
-        {}, {
-                .pNext = &rend,
-                .stageCount = static_cast<u32>(stages.size()),
-                .pStages = stages.data(),
-                .pVertexInputState = &vi,
-                .pInputAssemblyState = &ia,
-                .pViewportState = &vp,
-                .pRasterizationState = &rs,
-                .pMultisampleState = &ms,
-                .pDepthStencilState = &ds,
-                .pColorBlendState = &cb,
-                .pDynamicState = &dyn,
-                .layout = *shadow_cutout_pipe_layout_,
-            }));
+        vk_cache, {
+                      .pNext = &rend,
+                      .stageCount = static_cast<u32>(stages.size()),
+                      .pStages = stages.data(),
+                      .pVertexInputState = &vi,
+                      .pInputAssemblyState = &ia,
+                      .pViewportState = &vp,
+                      .pRasterizationState = &rs,
+                      .pMultisampleState = &ms,
+                      .pDepthStencilState = &ds,
+                      .pColorBlendState = &cb,
+                      .pDynamicState = &dyn,
+                      .layout = *shadow_cutout_pipe_layout_,
+                  }));
+    if (pipeline_cache_) {
+        pipeline_cache_->NoteExternalPipelineCompiled();
+    }
     const char* name = "skin_shadow_cutout_vsm_back";
     if (mode == ShadowMode::LocalPcss) {
         name = cull_none ? "skin_shadow_cutout_pcss_none" : "skin_shadow_cutout_pcss_back";
@@ -6548,7 +6605,9 @@ const VkGpuSkinningPass::GbufPipeSet* VkGpuSkinningPass::GetOrCreateGbufPipeline
             .pDynamicState = &dyn,
             .layout = *gbuf_pipe_layout_,
         };
-        auto [res, pipe] = dev.createGraphicsPipelineUnique({}, ci);
+        const vk::PipelineCache vk_cache =
+            pipeline_cache_ ? pipeline_cache_->GetVkPipelineCache() : vk::PipelineCache{};
+        auto [res, pipe] = dev.createGraphicsPipelineUnique(vk_cache, ci);
         if (res != vk::Result::eSuccess) {
             return {};
         }
@@ -6564,6 +6623,9 @@ const VkGpuSkinningPass::GbufPipeSet* VkGpuSkinningPass::GetOrCreateGbufPipeline
     if (!set.opaque_back || !set.opaque_none || !set.cutout_back || !set.cutout_none) {
         std::fprintf(stderr, "[VkGpuSkinning][ERR] Failed to create Skinned G-Buffer MDI PSOs!\n");
         return nullptr;
+    }
+    if (pipeline_cache_) {
+        pipeline_cache_->NoteExternalPipelineCompiled();
     }
     std::fprintf(stderr,
                  "[VkGpuSkinning] Compiled 4 native %s Skinned G-Buffer MDI PSOs "
@@ -7505,7 +7567,9 @@ vk::Pipeline VkGpuSkinningPass::GetOrCreateVelPipeline(vk::Format color_fmt, vk:
         .pDynamicState = &dyn,
         .layout = *vel_pipe_layout_,
     };
-    auto [res, pipe] = instance.GetDevice().createGraphicsPipelineUnique(VK_NULL_HANDLE, pci);
+    const vk::PipelineCache vk_cache =
+        pipeline_cache_ ? pipeline_cache_->GetVkPipelineCache() : vk::PipelineCache{};
+    auto [res, pipe] = instance.GetDevice().createGraphicsPipelineUnique(vk_cache, pci);
     if (res != vk::Result::eSuccess) {
         std::fprintf(stderr,
                      "[VkGpuSkinning][ERR] Failed to build Velocity MDI pipeline (cfmt=%u dfmt=%u "
@@ -7514,9 +7578,65 @@ vk::Pipeline VkGpuSkinningPass::GetOrCreateVelPipeline(vk::Format color_fmt, vk:
                      has_stencil ? 1u : 0u, cull_none ? 1u : 0u);
         return VK_NULL_HANDLE;
     }
+    if (pipeline_cache_) {
+        pipeline_cache_->NoteExternalPipelineCompiled();
+    }
     const vk::Pipeline handle = *pipe;
     vel_pipelines_.emplace(key, std::move(pipe));
     return handle;
+}
+
+void VkGpuSkinningPass::PrewarmPipelines(bool motion_mrt) {
+    if (!IsEnabled()) {
+        return;
+    }
+    if (!EnsureGpuResources()) {
+        return;
+    }
+    if (mode_ != GpuSkinningMode::Active) {
+        return;
+    }
+    if (EnsureShadowBasePipelines()) {
+        for (bool cull_none : {false, true}) {
+            (void)GetOrCreateShadowPipeline(vk::Format::eUndefined, vk::Format::eD32Sfloat, false,
+                                            ShadowMode::CsmDepth, cull_none);
+            (void)GetOrCreateShadowPipeline(vk::Format::eR16G16Sfloat, vk::Format::eD32Sfloat,
+                                            false, ShadowMode::LocalPcss, cull_none);
+            (void)GetOrCreateShadowPipeline(vk::Format::eR16G16Sfloat, vk::Format::eD32Sfloat,
+                                            false, ShadowMode::LocalVsm, cull_none);
+        }
+    }
+    if (shadow_cutout_enabled_ && bindless_ && bindless_->IsAvailable() &&
+        EnsureShadowCutoutResources()) {
+        for (bool cull_none : {false, true}) {
+            (void)GetOrCreateShadowCutoutPipeline(vk::Format::eUndefined, vk::Format::eD32Sfloat,
+                                                  false, ShadowMode::CsmDepth, cull_none);
+            (void)GetOrCreateShadowCutoutPipeline(vk::Format::eR16G16Sfloat,
+                                                  vk::Format::eD32Sfloat, false,
+                                                  ShadowMode::LocalPcss, cull_none);
+            (void)GetOrCreateShadowCutoutPipeline(vk::Format::eR16G16Sfloat,
+                                                  vk::Format::eD32Sfloat, false,
+                                                  ShadowMode::LocalVsm, cull_none);
+        }
+    }
+    if (gbuf_mode_ == GpuSkinGbufMode::Active && bindless_ && bindless_->IsAvailable() &&
+        EnsureGbufResources()) {
+        static constexpr std::array<vk::Format, 6> kMainGbufFormats = {
+            vk::Format::eR8G8B8A8Unorm,
+            vk::Format::eR8G8B8A8Unorm,
+            vk::Format::eR8G8B8A8Srgb,
+            vk::Format::eR8G8B8A8Unorm,
+            vk::Format::eB10G11R11UfloatPack32,
+            vk::Format::eR16G16B16A16Sfloat,
+        };
+        (void)GetOrCreateGbufPipelines(kMainGbufFormats, vk::Format::eD32SfloatS8Uint, motion_mrt);
+    }
+    if (vel_env_enabled_ && EnsureVelResources()) {
+        for (bool cull_none : {false, true}) {
+            (void)GetOrCreateVelPipeline(vk::Format::eR16G16B16A16Sfloat,
+                                         vk::Format::eD32SfloatS8Uint, true, cull_none);
+        }
+    }
 }
 
 void VkGpuSkinningPass::ClearActiveVelState() noexcept {

@@ -12,6 +12,7 @@
 #include "bbgpu/shaders/native_ao_main_vbao_comp.h"
 #include "bbgpu/shaders/native_ao_main_xegtao_comp.h"
 #include "bbgpu/shaders/native_ao_prefilter_comp.h"
+#include "render/pipeline_cache.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_gpu_profiler.h"
@@ -109,11 +110,15 @@ const char* AlgoDisplayName(NativeAo::Algorithm algo) noexcept {
 } // namespace
 
 NativeAo::NativeAo(const Instance& instance_, Scheduler& scheduler_, Runtime& runtime_,
-                   VideoCore::TextureCache& texture_cache_)
+                   VideoCore::TextureCache& texture_cache_, PipelineCache* pipeline_cache_)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_},
-      texture_cache{texture_cache_} {}
+      texture_cache{texture_cache_}, pipeline_cache{pipeline_cache_} {}
 
 NativeAo::~NativeAo() = default;
+
+void NativeAo::PrewarmPipelines() {
+    (void)EnsureInit();
+}
 
 bool NativeAo::EnsureInit() {
     if (initialized) {
@@ -135,19 +140,24 @@ bool NativeAo::EnsureInit() {
         .maxLod = 16.0f,
     }));
 
+    const vk::PipelineCache vk_cache =
+        pipeline_cache ? pipeline_cache->GetVkPipelineCache() : vk::PipelineCache{};
     auto make_cs_pipe = [&](std::span<const u32> spv, vk::PipelineLayout layout,
                             const char* name) -> vk::UniquePipeline {
         const vk::ShaderModule mod = CompileSPV(spv, dev);
         ASSERT_MSG(mod, "{} failed to compile", name);
         auto pipe = Check<"native ao cs pipeline">(dev.createComputePipelineUnique(
-            {}, vk::ComputePipelineCreateInfo{
-                    .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
-                              .module = mod,
-                              .pName = "main"},
-                    .layout = layout,
-                }));
+            vk_cache, vk::ComputePipelineCreateInfo{
+                          .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
+                                    .module = mod,
+                                    .pName = "main"},
+                          .layout = layout,
+                      }));
         SetObjectName(dev, *pipe, name);
         dev.destroyShaderModule(mod);
+        if (pipeline_cache) {
+            pipeline_cache->NoteExternalPipelineCompiled();
+        }
         return pipe;
     };
 
@@ -459,15 +469,19 @@ bool NativeAo::TryDispatch(Algorithm algo, VideoCore::ImageId depth_id, vk::Imag
         return false;
     }
 
-    const bool depth_is_proxy =
+    bool depth_is_proxy =
         runtime.scene_targets && runtime.scene_targets->OwnsView(depth_img.image_uid, depth_view);
     bool dst_is_proxy = false;
     u32 full_w = native_w;
     u32 full_h = native_h;
-    if (depth_is_proxy && runtime.scene_targets->Reduced() &&
-        runtime.scene_targets->Eligible(dst_img) && dst_layer == 0u) {
+    if (runtime.scene_targets) {
         const auto proxy_sz = runtime.scene_targets->ProxySize(dst_img, dst_mip);
-        if (proxy_sz.width >= 32u && proxy_sz.height >= 32u) {
+        const bool dst_has_storage =
+            dst_img.backing &&
+            bool(dst_img.backing->image.image_ci.usage & vk::ImageUsageFlagBits::eStorage);
+        if (ShouldUseProxyTarget(runtime.scene_targets->Reduced(),
+                                 runtime.scene_targets->Eligible(dst_img), dst_layer,
+                                 dst_has_storage, proxy_sz.width, proxy_sz.height)) {
             dst_is_proxy = true;
             full_w = proxy_sz.width;
             full_h = proxy_sz.height;
@@ -508,8 +522,46 @@ bool NativeAo::TryDispatch(Algorithm algo, VideoCore::ImageId depth_id, vk::Imag
         return false;
     }
 
-    // End any active graphics renderpass before compute transitions/dispatches.
+    // End any active graphics renderpass before proxy transitions/barriers/dispatches.
     scheduler.EndRendering();
+
+    // Proactively prefer existing reduced proxies for depth & normal whenever current (never
+    // triggering a native resolve), while falling back gracefully to native views if a prior pass
+    // transiently resolved depth (`native_ao_prefilter.comp` rescales `src_sz != mip0_size`).
+    if (dst_is_proxy && !depth_is_proxy && runtime.scene_targets->ProxyCurrent(depth_img, 0u, 1u)) {
+        VideoCore::ImageViewInfo d_vi{};
+        d_vi.type = Gcn::ImageType::Color2D;
+        d_vi.format =
+            depth_img.info.props.is_depth ? vk::Format::eD32Sfloat : depth_img.info.pixel_format;
+        d_vi.range = VideoCore::SubresourceRange{
+            .base = {.level = 0u, .layer = 0u},
+            .extent = {.levels = 1u, .layers = 1u},
+        };
+        d_vi.is_storage = false;
+        if (const auto d_proxy = runtime.scene_targets->SampleProxy(depth_img, d_vi);
+            d_proxy && d_proxy->view) {
+            depth_view = d_proxy->view;
+            depth_is_proxy = true;
+        }
+    }
+
+    bool nrm_is_proxy =
+        runtime.scene_targets && runtime.scene_targets->OwnsView(nrm_img->image_uid, nrm_view);
+    if (dst_is_proxy && !nrm_is_proxy && runtime.scene_targets->ProxyCurrent(*nrm_img, 0u, 1u)) {
+        VideoCore::ImageViewInfo n_vi{};
+        n_vi.type = Gcn::ImageType::Color2D;
+        n_vi.format = nrm_img->info.pixel_format;
+        n_vi.range = VideoCore::SubresourceRange{
+            .base = {.level = 0u, .layer = 0u},
+            .extent = {.levels = 1u, .layers = 1u},
+        };
+        n_vi.is_storage = false;
+        if (const auto n_proxy = runtime.scene_targets->SampleProxy(*nrm_img, n_vi);
+            n_proxy && n_proxy->view) {
+            nrm_view = n_proxy->view;
+            nrm_is_proxy = true;
+        }
+    }
 
     vk::ImageView dst_view{};
     if (dst_is_proxy) {
@@ -522,8 +574,6 @@ bool NativeAo::TryDispatch(Algorithm algo, VideoCore::ImageId depth_id, vk::Imag
         return false;
     }
 
-    const bool nrm_is_proxy =
-        runtime.scene_targets && runtime.scene_targets->OwnsView(nrm_img->image_uid, nrm_view);
     const vk::ImageLayout depth_layout =
         depth_is_proxy
             ? runtime.scene_targets->PrepareSample(depth_img, 0u)
@@ -560,10 +610,12 @@ bool NativeAo::TryDispatch(Algorithm algo, VideoCore::ImageId depth_id, vk::Imag
     // -------------------------------------------------------------------------
     GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Ssao_GenReproj);
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-        prof->Mark(0x9A71A000ULL + u64(algo), [algo, full_w, full_h] {
-            return std::string{"NativeAo: Prefilter + "} + AlgoDisplayName(algo) + " " +
-                   std::to_string(full_w) + "x" + std::to_string(full_h) + " [VULKAN-NATIVE]";
-        });
+        prof->Mark(MakeGpuProfilerResKey(0x9A71A000ULL, full_w, full_h, static_cast<u32>(algo)),
+                   [algo, full_w, full_h] {
+                       return std::string{"NativeAo: Prefilter + "} + AlgoDisplayName(algo) + " " +
+                              std::to_string(full_w) + "x" + std::to_string(full_h) +
+                              " [VULKAN-NATIVE]";
+                   });
     }
 
     AoPrefilterPush pf_pc{};
@@ -731,7 +783,7 @@ bool NativeAo::TryDispatch(Algorithm algo, VideoCore::ImageId depth_id, vk::Imag
     // -------------------------------------------------------------------------
     GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Ssao_BilateralBlur);
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-        prof->Mark(0x9A71A010ULL, [full_w, full_h] {
+        prof->Mark(MakeGpuProfilerResKey(0x9A71A010ULL, full_w, full_h), [full_w, full_h] {
             return std::string{"NativeAo: 2-Pass Normal+Depth LDS Denoise "} +
                    std::to_string(full_w) + "x" + std::to_string(full_h) + " [VULKAN-NATIVE]";
         });
@@ -841,10 +893,11 @@ bool NativeAo::TryDispatch(Algorithm algo, VideoCore::ImageId depth_id, vk::Imag
         last_logged_algo = int(algo);
         last_logged_w = full_w;
         last_logged_h = full_h;
-        std::printf("[NativeAo] Active: %s (%ux%u%s, %u-mip R32F, nrm %ux%u fmt=%d, "
-                    "ao_s=%.2f ao_b=%.2f r_half=(%.1f,%.1f,%.1f))\n",
+        std::printf("[NativeAo] Active: %s (%ux%u%s, depth_proxy=%d nrm_proxy=%d, %u-mip R32F, "
+                    "nrm %ux%u fmt=%d, ao_s=%.2f ao_b=%.2f r_half=(%.1f,%.1f,%.1f))\n",
                     AlgoDisplayName(algo), full_w, full_h, dst_is_proxy ? " proxy" : "",
-                    allocated_mips, nrm_img->info.size.width, nrm_img->info.size.height,
+                    depth_is_proxy ? 1 : 0, nrm_is_proxy ? 1 : 0, allocated_mips,
+                    nrm_img->info.size.width, nrm_img->info.size.height,
                     int(nrm_img->info.pixel_format), scene_params.ao_scale, scene_params.ao_bias,
                     scene_params.r_scale_half, scene_params.r_min_half, scene_params.r_max_half);
     }

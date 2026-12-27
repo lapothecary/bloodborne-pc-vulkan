@@ -17,6 +17,7 @@
 #include "bbgpu/shaders/cluster_light_cull_comp.h"
 #include "bbgpu/shaders/clustered_lights_shade_frag.h"
 #include "bbgpu/shaders/clustered_lights_shade_vert.h"
+#include "render/pipeline_cache.h"
 #include "render/scheduler.h"
 #include "render/vk_gpu_profiler.h"
 #include "shim/bbport_settings.h"
@@ -230,8 +231,9 @@ LegacyLightAccCategory ClassifyLegacyLightAccPsHash(u64 ps_hash) noexcept {
     }
 }
 
-VkClusteredLightPass::VkClusteredLightPass(const Instance& instance_, Scheduler& scheduler_)
-    : instance{instance_}, scheduler{scheduler_} {
+VkClusteredLightPass::VkClusteredLightPass(const Instance& instance_, Scheduler& scheduler_,
+                                           PipelineCache* pipeline_cache)
+    : instance{instance_}, scheduler{scheduler_}, pipeline_cache_{pipeline_cache} {
     mode_ = ParseClusteredLightsModeEnv(std::getenv("BB_GPU_CLUSTERED_LIGHTS"));
     pool_ = ComputeClusteredLightPoolProfile(instance.IsTightVramDevice());
 
@@ -447,14 +449,19 @@ bool VkClusteredLightPass::EnsureGpuResources() {
         gpu_init_failed_ = true;
         return false;
     }
+    const vk::PipelineCache vk_cache =
+        pipeline_cache_ ? pipeline_cache_->GetVkPipelineCache() : vk::PipelineCache{};
     cull_pipeline_ = Check(dev.createComputePipelineUnique(
-        {}, vk::ComputePipelineCreateInfo{
-                .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
-                          .module = mod,
-                          .pName = "main"},
-                .layout = *cull_pipe_layout_,
-            }));
+        vk_cache, vk::ComputePipelineCreateInfo{
+                      .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
+                                .module = mod,
+                                .pName = "main"},
+                      .layout = *cull_pipe_layout_,
+                  }));
     dev.destroyShaderModule(mod);
+    if (pipeline_cache_) {
+        pipeline_cache_->NoteExternalPipelineCompiled();
+    }
 
     const u64 lights_bytes = static_cast<u64>(pool_.max_lights) * sizeof(GpuClusteredLight);
     const u64 spots_bytes = static_cast<u64>(pool_.max_spots) * sizeof(GpuClusteredSpotProj);
@@ -691,10 +698,34 @@ vk::Pipeline VkClusteredLightPass::GetOrCreateShadePipeline(const ShadePipelineK
         .pDynamicState = &dyn,
         .layout = *shade_pipe_layout_,
     };
-    vk::UniquePipeline pipe = Check(dev.createGraphicsPipelineUnique({}, gp_ci));
+    const vk::PipelineCache vk_cache =
+        pipeline_cache_ ? pipeline_cache_->GetVkPipelineCache() : vk::PipelineCache{};
+    vk::UniquePipeline pipe = Check(dev.createGraphicsPipelineUnique(vk_cache, gp_ci));
+    if (pipeline_cache_) {
+        pipeline_cache_->NoteExternalPipelineCompiled();
+    }
     const vk::Pipeline handle = *pipe;
     shade_pipelines_.push_back(CachedShadePipeline{key, std::move(pipe)});
     return handle;
+}
+
+void VkClusteredLightPass::PrewarmPipelines() {
+    if (!IsEnabled()) {
+        return;
+    }
+    if (!EnsureGpuResources()) {
+        return;
+    }
+    if (mode_ == ClusteredLightsMode::Active && EnsureShadeResources()) {
+        // Gameplay 2-MRT LightAcc (`B10G11R11UfloatPack32 + R8G8B8A8Unorm`) + Title/Menu 2-MRT
+        // (`B10G11R11UfloatPack32 + B10G11R11UfloatPack32`), depth/stencil unbound (`ds=(0,0)`).
+        (void)GetOrCreateShadePipeline(ShadePipelineKey{
+            vk::Format::eB10G11R11UfloatPack32, vk::Format::eR8G8B8A8Unorm,
+            vk::Format::eUndefined, vk::Format::eUndefined});
+        (void)GetOrCreateShadePipeline(ShadePipelineKey{
+            vk::Format::eB10G11R11UfloatPack32, vk::Format::eB10G11R11UfloatPack32,
+            vk::Format::eUndefined, vk::Format::eUndefined});
+    }
 }
 
 void VkClusteredLightPass::DrainCompletedReadbacks(bool force_all) {

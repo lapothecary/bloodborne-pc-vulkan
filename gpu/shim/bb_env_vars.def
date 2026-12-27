@@ -392,6 +392,7 @@ BB_ENV(BB_GPU_SKIN_GBUF, TUNING, "=0 / 1 / 2: Stage 3 Step 3.2B Skinned G-Buffer
 BB_ENV(BB_GPU_SKIN_LOG, DEBUG, "=0 / 1: Enable verbose 5s periodic [VkGpuSkinning] diagnostic logs in Active mode (0=off [default], 1=on)")
 BB_ENV(BB_GPU_GBUF_HIZ, TUNING, "=0 / 1: Two-Phase Forward-Z Max-Z Hi-Z GPU occlusion culling for Static G-Buffer MDI (1=on [default], 0=off)")
 BB_ENV(BB_GPU_GBUF_LOD, TUNING, "=0 / 1: GPU-driven LOD 0/1/2 selection and distance culling for Static G-Buffer & Shadow MDI (1=on [default], 0=off -> CPU LOD)")
+BB_ENV(BB_GBUF_DEPTH_PREPASS, TUNING, "=0 / 1: Position-only opaque depth pre-pass before Static G-Buffer MDI color shading to eliminate overdraw (1=on [default], 0=off)")
 BB_ENV(BB_LOCAL_SHADOW_TIMESLICE, TUNING, "=0 / 1: staggered ~60 Hz time-slicing + color-only FullFaceCache for distant (>4.5 m) local lights at high FPS (default 1)")
 BB_ENV(BB_CSM_DEFER_FALLBACK, TUNING, "=0 / 1: defer simultaneous second far-CSM cascade rebuild by 1 frame on soft transitions instead of running kCsmFilterFull in the same frame (default 1)")
 BB_ENV(BB_CSM_SLOPE_BIAS, TUNING, "=float (default 4.0, 0: raw gparam 0.005): minimum slope-scaled depth bias floor for CSM shadow atlas passes")

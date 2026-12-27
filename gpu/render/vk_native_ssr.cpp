@@ -813,10 +813,12 @@ void NativeSsr::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     // Passes 1 + 2: Hi-Z Depth Pyramid + Glossy Tile Classification + Pre-VFX Radiance SPD
     GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Ssr_HiZAndMips);
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-        prof->Mark(0x9A71FE10ULL, [hiz_ext, mips] {
-            return fmt::format("NativeSSR v2: HiZ+Classify + Radiance SPD {}x{} ({} mips) [VULKAN-NATIVE]",
-                               hiz_ext[0].width, hiz_ext[0].height, mips);
-        });
+        prof->Mark(MakeGpuProfilerResKey(0x9A715510ULL, hiz_ext[0].width, hiz_ext[0].height, mips),
+                   [hiz_ext, mips] {
+                       return fmt::format(
+                           "NativeSSR v2: HiZ+Classify + Radiance SPD {}x{} ({} mips) [VULKAN-NATIVE]",
+                           hiz_ext[0].width, hiz_ext[0].height, mips);
+                   });
     }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         const vk::ImageSubresourceRange all_mips{vk::ImageAspectFlagBits::eColor, 0u, mips, 0u, 1u};
@@ -1069,10 +1071,13 @@ void NativeSsr::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     // Pass 3: Indirect Tile-Culled Hi-Z DDA + GGX VNDF Checkerboard Raymarch
     GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Ssr_Raymarch);
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-        prof->Mark(0x9A71FE11ULL, [tr_ext, ultra_mode] {
-            return fmt::format("NativeSSR v2: Indirect DDA+GGX Trace {}x{} ({}) [VULKAN-NATIVE]",
-                               tr_ext.width, tr_ext.height, ultra_mode ? "Ultra" : "Standard");
-        });
+        prof->Mark(MakeGpuProfilerResKey(0x9A715511ULL, tr_ext.width, tr_ext.height,
+                                         ultra_mode ? 1u : 0u),
+                   [tr_ext, ultra_mode] {
+                       return fmt::format(
+                           "NativeSSR v2: Indirect DDA+GGX Trace {}x{} ({}) [VULKAN-NATIVE]",
+                           tr_ext.width, tr_ext.height, ultra_mode ? "Ultra" : "Standard");
+                   });
     }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         const vk::DescriptorImageInfo d_in{VK_NULL_HANDLE, in.depth_view, in.depth_layout};
@@ -1173,10 +1178,13 @@ void NativeSsr::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
 
     // Pass 4: Indirect Active-Tile Spatiotemporal Resolve & Variance Filter
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-        prof->Mark(0x9A71FE12ULL, [tr_ext, ultra_mode] {
-            return fmt::format("NativeSSR v2: Temporal Resolve+Composite {}x{} ({}) [VULKAN-NATIVE]",
-                               tr_ext.width, tr_ext.height, ultra_mode ? "Ultra" : "Standard");
-        });
+        prof->Mark(MakeGpuProfilerResKey(0x9A715512ULL, tr_ext.width, tr_ext.height,
+                                         ultra_mode ? 1u : 0u),
+                   [tr_ext, ultra_mode] {
+                       return fmt::format(
+                           "NativeSSR v2: Temporal Resolve+Composite {}x{} ({}) [VULKAN-NATIVE]",
+                           tr_ext.width, tr_ext.height, ultra_mode ? "Ultra" : "Standard");
+                   });
     }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         const vk::DescriptorImageInfo rtr_in{VK_NULL_HANDLE, rtr_v, vk::ImageLayout::eShaderReadOnlyOptimal};

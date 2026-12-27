@@ -1840,10 +1840,12 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
     const u32 norm_flag = has_norm ? 1u : 0u;
 
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-        prof->Mark(0x9A71FE02ULL, [half_ext, mips] {
-            return fmt::format("NativePostFX: SSGI v3.5 {}x{} ({} mips, 2x1 CB) [VULKAN-NATIVE]",
-                               half_ext.width, half_ext.height, mips);
-        });
+        prof->Mark(MakeGpuProfilerResKey(0x9A71FE02ULL, half_ext.width, half_ext.height, mips),
+                   [half_ext, mips] {
+                       return fmt::format(
+                           "NativePostFX: SSGI v3.5 {}x{} ({} mips, 2x1 CB) [VULKAN-NATIVE]",
+                           half_ext.width, half_ext.height, mips);
+                   });
     }
 
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
@@ -3327,10 +3329,12 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         const u32 plume_cnt = fire_haze_plume_count;
 
         if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-            prof->Mark(0x9A71FE03ULL, [haze_ext, plume_cnt] {
-                return fmt::format("NativePostFX: FireHeatHaze 3D {}x{} ({} plumes) [VULKAN-NATIVE]",
-                                   haze_ext.width, haze_ext.height, plume_cnt);
-            });
+            prof->Mark(MakeGpuProfilerResKey(0x9A71FE03ULL, haze_ext.width, haze_ext.height),
+                       [haze_ext, plume_cnt] {
+                           return fmt::format(
+                               "NativePostFX: FireHeatHaze 3D {}x{} ({} plumes) [VULKAN-NATIVE]",
+                               haze_ext.width, haze_ext.height, plume_cnt);
+                       });
         }
 
         scheduler.Record([=](vk::CommandBuffer cmdbuf) {
@@ -4257,10 +4261,12 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     if (mb_active) {
         GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Post_MotionBlur);
         if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-            prof->Mark(0x9A71FE10ULL, [render_extent] {
-                return fmt::format("NativePostFX: MotionBlur {}x{} [VULKAN-NATIVE]",
-                                   render_extent.width, render_extent.height);
-            });
+            prof->Mark(MakeGpuProfilerResKey(0x9A71FE10ULL, render_extent.width,
+                                             render_extent.height),
+                       [render_extent] {
+                           return fmt::format("NativePostFX: MotionBlur {}x{} [VULKAN-NATIVE]",
+                                              render_extent.width, render_extent.height);
+                       });
         }
         scheduler.Record([=](vk::CommandBuffer cmdbuf) {
             const vk::ImageSubresourceRange one_range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
@@ -4472,10 +4478,12 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     if (dof_active) {
         GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Post_DoF);
         if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-            prof->Mark(0x9A71FE11ULL, [render_extent] {
-                return fmt::format("NativePostFX: DoF {}x{} [VULKAN-NATIVE]",
-                                   render_extent.width, render_extent.height);
-            });
+            prof->Mark(MakeGpuProfilerResKey(0x9A71FE11ULL, render_extent.width,
+                                             render_extent.height),
+                       [render_extent] {
+                           return fmt::format("NativePostFX: DoF {}x{} [VULKAN-NATIVE]",
+                                              render_extent.width, render_extent.height);
+                       });
         }
         scheduler.Record([=](vk::CommandBuffer cmdbuf) {
             const vk::ImageSubresourceRange one_range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
@@ -4836,13 +4844,17 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         GpuProfiler::HudMarkPass(&scheduler, bloom_on ? BbStats::GpuSub_Post_BloomGlare
                                                       : BbStats::GpuSub_Post_TonemapLut);
         if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-            prof->Mark(bloom_on ? 0x9A71FE12ULL : 0x9A71FE14ULL, [post_aa_extent, bloom_on] {
-                return bloom_on
-                           ? fmt::format("NativePostFX: Bloom+AutoExp {}x{} [VULKAN-NATIVE]",
-                                         post_aa_extent.width, post_aa_extent.height)
-                           : fmt::format("NativePostFX: AutoExposure {}x{} [VULKAN-NATIVE]",
-                                         post_aa_extent.width, post_aa_extent.height);
-            });
+            prof->Mark(MakeGpuProfilerResKey(bloom_on ? 0x9A71FE12ULL : 0x9A71FE14ULL,
+                                             post_aa_extent.width, post_aa_extent.height),
+                       [post_aa_extent, bloom_on] {
+                           return bloom_on
+                                      ? fmt::format(
+                                            "NativePostFX: Bloom+AutoExp {}x{} [VULKAN-NATIVE]",
+                                            post_aa_extent.width, post_aa_extent.height)
+                                      : fmt::format(
+                                            "NativePostFX: AutoExposure {}x{} [VULKAN-NATIVE]",
+                                            post_aa_extent.width, post_aa_extent.height);
+                       });
         }
         const vk::ImageView sync_bloom_view =
             (dbg_npfx_mask & (1u << 10)) ? raw_hdr_view : post_scene_view;
@@ -4858,11 +4870,15 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     // (or 3-in-1 Fused MotionBlur + DoF Composite + Tonemap when fuse_postfx is active).
     GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Post_TonemapLut);
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-        prof->Mark(0x9A71FE13ULL, [final_out_extent, bloom_on, fuse_postfx] {
-            return fmt::format("NativePostFX: {} {}x{} [Bloom:{}] [VULKAN-NATIVE]",
-                               fuse_postfx ? "Fused(MB+DoF+Tonemap+LUT)" : "Tonemap+LUT",
-                               final_out_extent.width, final_out_extent.height, bloom_on ? 1 : 0);
-        });
+        prof->Mark(MakeGpuProfilerResKey(0x9A71FE13ULL, final_out_extent.width,
+                                         final_out_extent.height,
+                                         (bloom_on ? 1u : 0u) | (fuse_postfx ? 2u : 0u)),
+                   [final_out_extent, bloom_on, fuse_postfx] {
+                       return fmt::format("NativePostFX: {} {}x{} [Bloom:{}] [VULKAN-NATIVE]",
+                                          fuse_postfx ? "Fused(MB+DoF+Tonemap+LUT)" : "Tonemap+LUT",
+                                          final_out_extent.width, final_out_extent.height,
+                                          bloom_on ? 1 : 0);
+                   });
     }
     const FusedPostPush fused_pc{
         .width = final_out_extent.width,

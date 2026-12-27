@@ -986,6 +986,8 @@ bool PipelineCache::InitDriverPipelineCache(bool load_from_store, size_t* loaded
                 });
                 if (res == vk::Result::eSuccess) {
                     pipeline_cache = std::move(cache);
+                    raw_driver_cache.store(static_cast<VkPipelineCache>(*pipeline_cache),
+                                           std::memory_order_release);
                     if (loaded_bytes) {
                         *loaded_bytes = driver_blob.size();
                     }
@@ -1004,6 +1006,8 @@ bool PipelineCache::InitDriverPipelineCache(bool load_from_store, size_t* loaded
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(cache_result));
     pipeline_cache = std::move(cache);
+    raw_driver_cache.store(static_cast<VkPipelineCache>(*pipeline_cache),
+                           std::memory_order_release);
     return false;
 }
 
@@ -1328,10 +1332,17 @@ void PipelineCache::WarmUp() {
     prewarm_done_items.store(0u, std::memory_order_relaxed);
     prewarm_total_items.store(0u, std::memory_order_relaxed);
 
+    auto run_post_warmup = [&]() {
+        if (post_warmup_cb && !prewarm_cancel.load(std::memory_order_acquire)) {
+            post_warmup_cb();
+        }
+    };
+
     DirectShaders::InitializeManifestLibrary();
     RecipeCatalog::Get().Initialize();
     if (!EmulatorSettings.IsPipelineCacheEnabled()) {
         InitDriverPipelineCache(false);
+        run_post_warmup();
         return;
     }
     Store().Open();
@@ -1340,6 +1351,7 @@ void PipelineCache::WarmUp() {
         Store().Clear();
         Store().FinishPreload();
         SaveProfile();
+        run_post_warmup();
     };
 
     std::vector<u8> header{};
@@ -2248,10 +2260,13 @@ void PipelineCache::WarmUp() {
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_meta0)
             .count();
 
+    run_post_warmup();
+
     prewarm_phase.store(6u, std::memory_order_release);
-    if ((!had_driver_cache || driver_cache_dirty.load(std::memory_order_relaxed)) &&
+    const bool dirty_after_warmup = driver_cache_dirty.load(std::memory_order_relaxed);
+    if ((!had_driver_cache || dirty_after_warmup) &&
         !boot_bake_pending.load(std::memory_order_relaxed) &&
-        (total_items > 0 || !program_cache.empty())) {
+        (total_items > 0 || !program_cache.empty() || dirty_after_warmup)) {
         const char* sync_env = std::getenv("BB_PREWARM_SYNC");
         const char* exp_env = std::getenv("BB_EXPORT_RECIPES");
         if ((sync_env && sync_env[0] == '1') || (exp_env && exp_env[0] == '1')) {
