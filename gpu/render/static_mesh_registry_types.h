@@ -199,6 +199,13 @@ enum class GbufMdiMode : uint32_t {
     return enabled;
 }
 
+/// Live A/B predicate for Static G-Buffer MDI Depth Pre-Pass (`BB_GBUF_DEPTH_PREPASS` env AND
+/// `!dbg_gbuf_mdi_depth_prepass_force_off`).
+[[nodiscard]] constexpr bool IsGbufDepthPrepassEffective(bool env_enabled,
+                                                         bool force_off) noexcept {
+    return env_enabled && !force_off;
+}
+
 inline constexpr uint32_t kGbufMdiDrawCountWords = 80u;      // 320 B: P1/P2 counts+idx, Hi-Z stats, P2 VkDispatchIndirectCommand
 inline constexpr uint32_t kGbufMdiCullViewSlotStride = 512u; // >= max minStorageBufferOffsetAlignment (256 B); [0]=P1, [1]=P2
 

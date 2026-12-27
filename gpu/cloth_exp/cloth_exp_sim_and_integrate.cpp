@@ -23,6 +23,7 @@
 #include "cloth_exp/cloth_exp_registry.h"
 #include "cloth_exp/cloth_exp_runtime.h"
 #include "cloth_exp/cloth_exp_xpbd.h"
+#include "shim/bbport_cheats.h"
 
 namespace BbClothExp {
 
@@ -239,11 +240,22 @@ void PS4_SYSV_ABI ClothExp_hclSimulateOperator_preStep(u8* op, u8* step_info) no
 // 32. hclSimulateOperator::simulate @ 0x076e370 (3276 B)
 // ============================================================================
 int PS4_SYSV_ABI ClothExp_hclSimulateOperator_simulate(u8* op, u8* ctx, float dt) noexcept {
-    if (IsLocalFp64Mode()) {
-        return LocalFp64_Simulate(op, ctx, dt);
-    }
     if (IsXpbdMode()) {
         return Xpbd_Simulate(op, ctx, dt);
+    }
+    if (BbCheats::IsWorldFreezeAbLive()) [[unlikely]] {
+        const std::int32_t sim_idx = *reinterpret_cast<const std::int32_t*>(op + 0x1c);
+        u8* sim = (*reinterpret_cast<u8* const* const*>(ctx + 0x20))[sim_idx];
+        const std::int32_t n_part = sim ? *reinterpret_cast<const std::int32_t*>(sim + 0x20) : 0;
+        float* cur_pos_f = sim ? *reinterpret_cast<float* const*>(sim + 0x18) : nullptr;
+        float* prev_pos_f = sim ? *reinterpret_cast<float* const*>(sim + 0x28) : nullptr;
+        if (cur_pos_f && prev_pos_f && n_part > 0 && n_part <= 16384) {
+            std::memcpy(prev_pos_f, cur_pos_f, static_cast<std::size_t>(n_part) * 4u * sizeof(float));
+        }
+        return 0;
+    }
+    if (IsLocalFp64Mode()) {
+        return LocalFp64_Simulate(op, ctx, dt);
     }
     MonitorPushTimer(0x47b31afULL);
 

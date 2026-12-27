@@ -143,6 +143,17 @@ static void TestLiveShadeGating() {
     // toggled ON, finish shading this frame via clustered lighting so 0 lights vanish for 1 frame.
     assert(IsClusteredLightsShadeEffective(ClusteredLightsMode::Active, true, true, true, false,
                                            false, true));
+
+    // Force Legacy zero-overhead cull skip: in Active mode (NOT Audit/Off), once CPU 1 stopped
+    // compacting (!cpu1_compacted), ExecuteCull skips upload & vkCmdDispatch (0.000 ms GPU), while
+    // the 1 transition frame (cpu1_compacted == true) still runs cull+shade for zero flicker.
+    assert(!ShouldSkipClusteredLightCullForForceLegacy(ClusteredLightsMode::Off, true, false));
+    assert(!ShouldSkipClusteredLightCullForForceLegacy(ClusteredLightsMode::Audit, true, false));
+    assert(!ShouldSkipClusteredLightCullForForceLegacy(ClusteredLightsMode::Audit, true, true));
+    assert(!ShouldSkipClusteredLightCullForForceLegacy(ClusteredLightsMode::Active, false, false));
+    assert(!ShouldSkipClusteredLightCullForForceLegacy(ClusteredLightsMode::Active, false, true));
+    assert(!ShouldSkipClusteredLightCullForForceLegacy(ClusteredLightsMode::Active, true, true));
+    assert(ShouldSkipClusteredLightCullForForceLegacy(ClusteredLightsMode::Active, true, false));
 }
 
 static void TestLogarithmicZSlicing() {

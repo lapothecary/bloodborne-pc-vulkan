@@ -1885,6 +1885,12 @@ static void TestGbufDepthPrepassContracts() {
     assert(ParseGbufDepthPrepassEnv("OFF") == false);
     assert(ParseGbufDepthPrepassEnv("false") == false);
 
+    // 1b. Live A/B DepthPrePass toggle respects startup `BB_GBUF_DEPTH_PREPASS=0`.
+    assert(IsGbufDepthPrepassEffective(true, false) == true);
+    assert(IsGbufDepthPrepassEffective(true, true) == false);
+    assert(IsGbufDepthPrepassEffective(false, false) == false);
+    assert(IsGbufDepthPrepassEffective(false, true) == false);
+
     // 2. DepthPrePass + ColorAfterDepthPrepass render-state splitting (Phase 1 & Phase 2).
     struct FakeColorAtt {
         uint64_t image_view{0u};

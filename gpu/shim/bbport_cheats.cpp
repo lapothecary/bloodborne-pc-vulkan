@@ -70,6 +70,7 @@ enum DbgOwnedBit : u32 {
     DbgBitPlayerSilence     = 1u << 5,
     DbgBitAllNoAttack       = 1u << 6,
     DbgBitAllNoUpdateAi     = 1u << 7,
+    DbgBitAllNoMove         = 1u << 8,
 };
 
 // Zero thread_local variables (preserves PT_TLS <= 0x124e8).
@@ -79,6 +80,7 @@ std::atomic<bool> g_hooks_ready{false};
 std::atomic<bool> g_needs_tick{false};
 std::atomic<bool> g_want_refresh{false};
 std::atomic<bool> g_fly_active{false};
+std::atomic<bool> g_world_freeze_ab_live{false};
 std::atomic<bool> g_lamp_hook_ready{false};
 std::atomic<bool> g_unlock_all_lamps_live{false};
 std::atomic<bool> g_capturing_fly_hotkey{false};
@@ -486,6 +488,7 @@ void RevertAllDbgBools(u64 base, bool dbg_ready) noexcept {
     SyncDbgBool(base, dbg_ready, Vma::DbgPlayerHide, DbgBitPlayerHide, false);
     SyncDbgBool(base, dbg_ready, Vma::DbgPlayerSilence, DbgBitPlayerSilence, false);
     SyncDbgBool(base, dbg_ready, Vma::DbgAllNoAttack, DbgBitAllNoAttack, false);
+    SyncDbgBool(base, dbg_ready, Vma::DbgAllNoMove, DbgBitAllNoMove, false);
     SyncDbgBool(base, dbg_ready, Vma::DbgAllNoUpdateAi, DbgBitAllNoUpdateAi, false);
     g_owned_dbg_bits = 0;
 }
@@ -1120,7 +1123,13 @@ void PatchImage(unsigned char* image, u64 size) {
 
 bool NeedsTick() noexcept {
     return g_needs_tick.load(std::memory_order_relaxed) ||
-           g_want_refresh.load(std::memory_order_relaxed);
+           g_want_refresh.load(std::memory_order_relaxed) ||
+           BbSettings::Get().dbg_freeze_world_ab.load(std::memory_order_relaxed) ||
+           g_world_freeze_ab_live.load(std::memory_order_relaxed);
+}
+
+bool IsWorldFreezeAbLive() noexcept {
+    return g_world_freeze_ab_live.load(std::memory_order_relaxed);
 }
 
 bool IsFlyActive() noexcept {
@@ -1286,6 +1295,8 @@ void TickOnGameThread() noexcept {
     if (base == 0 || !g_hooks_ready.load(std::memory_order_acquire)) {
         g_needs_tick.store(false, std::memory_order_relaxed);
         g_want_refresh.store(false, std::memory_order_relaxed);
+        BbSettings::Get().dbg_freeze_world_ab.store(false, std::memory_order_relaxed);
+        g_world_freeze_ab_live.store(false, std::memory_order_release);
         return;
     }
 
@@ -1330,6 +1341,9 @@ void TickOnGameThread() noexcept {
     }
 
     if (online_blocked || !lp.in_world) {
+        // Auto-clear Dev A/B World Freeze on main menu, loading screen, map transition, or co-op.
+        BbSettings::Get().dbg_freeze_world_ab.store(false, std::memory_order_relaxed);
+        g_world_freeze_ab_live.store(false, std::memory_order_release);
         RevertAll(base, lp);
         {
             std::scoped_lock lock{g_mutex};
@@ -1379,9 +1393,15 @@ void TickOnGameThread() noexcept {
     }
     SyncDbgBool(base, lp.dbg_ready, Vma::DbgPlayerHide, DbgBitPlayerHide, desired.stealth);
     SyncDbgBool(base, lp.dbg_ready, Vma::DbgPlayerSilence, DbgBitPlayerSilence, desired.stealth);
+    const bool freeze_world_live =
+        BbSettings::Get().dbg_freeze_world_ab.load(std::memory_order_relaxed);
+    g_world_freeze_ab_live.store(freeze_world_live, std::memory_order_release);
+
     SyncDbgBool(base, lp.dbg_ready, Vma::DbgAllNoAttack, DbgBitAllNoAttack,
                 desired.no_enemy_attack);
-    SyncDbgBool(base, lp.dbg_ready, Vma::DbgAllNoUpdateAi, DbgBitAllNoUpdateAi, desired.freeze_ai);
+    SyncDbgBool(base, lp.dbg_ready, Vma::DbgAllNoMove, DbgBitAllNoMove, freeze_world_live);
+    SyncDbgBool(base, lp.dbg_ready, Vma::DbgAllNoUpdateAi, DbgBitAllNoUpdateAi,
+                desired.freeze_ai || freeze_world_live);
 
     // Read-only headstone lamp unlock: spoof the 44 lamp flags + 5 headstone flags ONLY while
     // offline inside Hunter's Dream (m21_00_00_00), leaving save-file EventFlags completely untouched.

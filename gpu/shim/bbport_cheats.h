@@ -28,6 +28,7 @@ inline constexpr std::uint64_t DbgAllNoMagicQty       = 0x0553E88D; // Infinite 
 inline constexpr std::uint64_t DbgPlayerHide          = 0x0553E88E; // Invisible to enemies
 inline constexpr std::uint64_t DbgPlayerSilence       = 0x0553E88F; // Silent footsteps
 inline constexpr std::uint64_t DbgAllNoAttack         = 0x0553E893; // Enemies cannot attack
+inline constexpr std::uint64_t DbgAllNoMove           = 0x0553E894; // Freeze character movement
 inline constexpr std::uint64_t DbgAllNoUpdateAi       = 0x0553E895; // Freeze enemy AI
 
 inline constexpr std::uint64_t GiveItems              = 0x017D89F0; // void(MapItemMan*, GiveList*)
@@ -140,6 +141,9 @@ void PatchImage(unsigned char* image, std::uint64_t size);
 
 // Single relaxed atomic check for BbFrameRate::FrameStep() (zero overhead when idle).
 bool NeedsTick() noexcept;
+/// True strictly while offline, in-world, and `Developer Debug -> Freeze World Simulation (Dev A/B)`
+/// is active; automatically resets on main menu, loading screens, map changes, and Online Co-op.
+bool IsWorldFreezeAbLive() noexcept;
 
 // Single relaxed atomic check: true when offline Flight is active in-world.
 bool IsFlyActive() noexcept;

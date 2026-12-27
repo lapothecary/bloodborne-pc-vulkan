@@ -5290,13 +5290,16 @@ void DrawSettingsTabBody(bool& keep_open) {
             bool force_legacy_hiz = !s.dbg_gbuf_mdi_hiz_enable.load(std::memory_order_relaxed);
             bool force_legacy_lod =
                 !s.dbg_gbuf_mdi_gpu_lod_enable.load(std::memory_order_relaxed);
+            bool force_off_depth_prepass =
+                s.dbg_gbuf_mdi_depth_prepass_force_off.load(std::memory_order_relaxed);
             {
                 const int initial_legacy_cnt =
                     (force_legacy_shadow ? 1 : 0) + (force_legacy_gbuf ? 1 : 0) +
                     (force_legacy_cl ? 1 : 0) + (force_legacy_skin ? 1 : 0) +
                     (force_legacy_skin_gbuf ? 1 : 0) + (force_legacy_skin_vel ? 1 : 0) +
-                    (force_legacy_hiz ? 1 : 0) + (force_legacy_lod ? 1 : 0);
-                bool all_legacy = (initial_legacy_cnt == 8);
+                    (force_legacy_hiz ? 1 : 0) + (force_legacy_lod ? 1 : 0) +
+                    (force_off_depth_prepass ? 1 : 0);
+                bool all_legacy = (initial_legacy_cnt == 9);
                 if (ImGui::Checkbox(BbSettings::MenuText("ALL GPU-Driven: Force Legacy (A/B)",
                                                          "ВСЕ GPU-Driven: Принуд. Legacy (A/B)"),
                                     &all_legacy)) {
@@ -5309,6 +5312,8 @@ void DrawSettingsTabBody(bool& keep_open) {
                     s.dbg_skin_vel_force_legacy.store(all_legacy, std::memory_order_relaxed);
                     s.dbg_gbuf_mdi_hiz_enable.store(!all_legacy, std::memory_order_relaxed);
                     s.dbg_gbuf_mdi_gpu_lod_enable.store(!all_legacy, std::memory_order_relaxed);
+                    s.dbg_gbuf_mdi_depth_prepass_force_off.store(all_legacy,
+                                                                 std::memory_order_relaxed);
                     Vulkan::Runtime::BumpLocalShadowStaticEpoch();
                     force_legacy_shadow = all_legacy;
                     force_legacy_gbuf = all_legacy;
@@ -5318,14 +5323,16 @@ void DrawSettingsTabBody(bool& keep_open) {
                     force_legacy_skin_vel = all_legacy;
                     force_legacy_hiz = all_legacy;
                     force_legacy_lod = all_legacy;
+                    force_off_depth_prepass = all_legacy;
                 }
                 const int shown_legacy_cnt =
                     (force_legacy_shadow ? 1 : 0) + (force_legacy_gbuf ? 1 : 0) +
                     (force_legacy_cl ? 1 : 0) + (force_legacy_skin ? 1 : 0) +
                     (force_legacy_skin_gbuf ? 1 : 0) + (force_legacy_skin_vel ? 1 : 0) +
-                    (force_legacy_hiz ? 1 : 0) + (force_legacy_lod ? 1 : 0);
+                    (force_legacy_hiz ? 1 : 0) + (force_legacy_lod ? 1 : 0) +
+                    (force_off_depth_prepass ? 1 : 0);
                 ImGui::SameLine();
-                ImGui::TextDisabled("(%d/8 Legacy)", shown_legacy_cnt);
+                ImGui::TextDisabled("(%d/9 Legacy)", shown_legacy_cnt);
             }
 
             const auto shadow_mdi_mode = Vulkan::GetShadowMdiMode();
@@ -5528,12 +5535,64 @@ void DrawSettingsTabBody(bool& keep_open) {
                                                                "(BB_GPU_GBUF_LOD=0 при старте)"));
             }
 
+            const bool gbuf_dp_env_on = Vulkan::GetGbufDepthPrepassEnvEnabled();
+            ImGui::BeginDisabled(!gbuf_mdi_active_env || !gbuf_dp_env_on || force_legacy_gbuf);
+            if (ImGui::Checkbox(
+                    BbSettings::MenuText("G-Buffer Depth Pre-Pass: Force Off (A/B)",
+                                         "G-Buffer Depth Pre-Pass: Принуд. Выкл (A/B)"),
+                    &force_off_depth_prepass)) {
+                s.dbg_gbuf_mdi_depth_prepass_force_off.store(force_off_depth_prepass,
+                                                             std::memory_order_relaxed);
+            }
+            ImGui::EndDisabled();
+            if (!gbuf_dp_env_on) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GBUF_DEPTH_PREPASS=0 at startup)",
+                                                               "(BB_GBUF_DEPTH_PREPASS=0 при старте)"));
+            }
+
             bool auto_hud_log = s.dbg_auto_hud_log_15s.load(std::memory_order_relaxed);
             if (ImGui::Checkbox(BbSettings::MenuText("Auto 15s HUD Log",
                                                      "Авто-лог HUD каждые 15с"),
                                 &auto_hud_log)) {
                 s.dbg_auto_hud_log_15s.store(auto_hud_log, std::memory_order_relaxed);
                 BbSettings::Save();
+            }
+
+            {
+                const bool online_coop = (bbcoop_active() != 0 && !BbGameMenu::IsOfflineMode());
+                bool freeze_world =
+                    !online_coop && s.dbg_freeze_world_ab.load(std::memory_order_relaxed);
+                ImGui::BeginDisabled(online_coop);
+                if (ImGui::Checkbox(
+                        BbSettings::MenuText("Freeze World Simulation (Dev A/B)",
+                                             "Заморозить симуляцию мира (Dev A/B)"),
+                        &freeze_world)) {
+                    s.dbg_freeze_world_ab.store(freeze_world, std::memory_order_relaxed);
+                }
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip(
+                        "%s",
+                        BbSettings::MenuText(
+                            "Offline-only laboratory freeze for exact A/B telemetry & bisection: "
+                            "halts enemy AI, movement, character animation graphs, cloth, and "
+                            "fire flicker while keeping full rendering, GpuSkinning, Vulkan, and "
+                            "Insert running at full FPS. Auto-resets on map load, main menu, or co-op.",
+                            "Офлайн-заморозка мира для лабораторно-чистых A/B-замеров и бисекции: "
+                            "останавливает ИИ, движение, анимации персонажей, ткань и мерцание "
+                            "огня, сохраняя полный рендер, GpuSkinning, Vulkan и Insert на полном "
+                            "FPS. Автоматически сбрасывается при загрузке карты, в меню и в коопе."));
+                }
+                if (online_coop) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%s", BbSettings::MenuText("(offline only)",
+                                                                   "(только офлайн)"));
+                } else if (BbCheats::IsWorldFreezeAbLive()) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(0.45f, 0.90f, 1.0f, 1.0f), "%s",
+                                       BbSettings::MenuText("[FROZEN]", "[ЗАМОРОЖЕНО]"));
+                }
             }
 
             int ab_state = 0;
@@ -11578,6 +11637,9 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
     const bool gb_hiz_cfg = cfg.dbg_gbuf_mdi_hiz_enable.load(std::memory_order_relaxed);
     const bool gb_lod_env = Vulkan::GetGbufLodEnvEnabled();
     const bool gb_lod_cfg = cfg.dbg_gbuf_mdi_gpu_lod_enable.load(std::memory_order_relaxed);
+    const bool gb_dp_env = Vulkan::GetGbufDepthPrepassEnvEnabled();
+    const bool gb_dp_force_off =
+        cfg.dbg_gbuf_mdi_depth_prepass_force_off.load(std::memory_order_relaxed);
     const char* gb_str =
         gb_mode == Vulkan::GbufMdiMode::Off ? "OFF(env=0)"
         : gb_mode == Vulkan::GbufMdiMode::DryRunAudit ? "AUDIT(env=2)"
@@ -11594,6 +11656,11 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         : (gb_force && sh_force) ? "OFF(MdiLegacy)"
         : !gb_lod_cfg ? "OFF(ForceLegacy)"
                       : "ON";
+    const char* dp_str =
+        !gb_dp_env ? "OFF(env=0)"
+        : gb_force ? "OFF(GbufLegacy)"
+        : gb_dp_force_off ? "OFF(ForceOff)"
+                          : "ON";
     const char* bl_str =
         !b.bindless.available ? "OFF"
         : (b.bindless.mode == Vulkan::BindlessMode::Active ? "ON" : "AUDIT");
@@ -11634,7 +11701,8 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
     const int legacy_toggle_cnt =
         (sh_force ? 1 : 0) + (gb_force ? 1 : 0) + (cl_force ? 1 : 0) + (skin_force ? 1 : 0) +
         (skin_gb_force ? 1 : 0) + (skin_vel_force ? 1 : 0) + (!gb_hiz_cfg ? 1 : 0) +
-        (!gb_lod_cfg ? 1 : 0);
+        (!gb_lod_cfg ? 1 : 0) + (gb_dp_force_off ? 1 : 0);
+    const char* freeze_str = BbCheats::IsWorldFreezeAbLive() ? "ON" : "OFF";
     static constexpr const char* kSqNames[5] = {"Off", "Low", "Default", "High", "Ultra"};
     const int sq_idx = std::clamp(cfg.shadow_quality.load(std::memory_order_relaxed), 0, 4);
     const char* dyn_sh_name =
@@ -11756,8 +11824,8 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
     AppendLogFmt(
         out,
         "\n=== [AB-SNAPSHOT #%u BEGIN] (%s) ===\n"
-        "Mode (%d/8 Legacy): ShadowMDI=%s | GbufMDI=%s | GbufHiZ=%s | GbufLOD=%s | Bindless=%s | "
-        "ClusteredLights=%s | GpuSkinning=%s | SkinGbuf=%s | SkinVel=%s\n"
+        "Mode (%d/9 Legacy): ShadowMDI=%s | GbufMDI=%s | GbufHiZ=%s | GbufLOD=%s | DepthPrePass=%s | "
+        "Bindless=%s | ClusteredLights=%s | GpuSkinning=%s | SkinGbuf=%s | SkinVel=%s | WorldFreeze=%s\n"
         "Scene: ShadowQuality=%s/%s | Res=%dx%d->%dx%d | Cap=%d | Up=%s (%s)%s%s | Loc=%s%s\n"
         "Perf (%lluf / %.2fs): FPS=%.1f (%.2f ms/f, 1%%Low=%.1f, Jit=%.2f ms, "
         "p50=%.2f p95=%.2f p99=%.2f max=%.2f) | Draws/f=%.1f | Disp/f=%.1f | Subm/f=%.1f\n"
@@ -11775,8 +11843,8 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         "B_Sub[Unpack %.2f DrawMisc %.2f (OccSort %.2f DrawEmit %.2f) BindBuf %.2f VtxIdx %.2f "
         "BindTex %.2f PipeBind %.2f PrepSt %.2f BeginRP %.2f EmitVtx %.2f DynSt %.2f Kick %.2f Mot %.2f]\n",
         snap_id, stamp_iso.c_str(),
-        legacy_toggle_cnt, sh_str, gb_str, hiz_str, lod_str, bl_str, cl_str, skin_str, skin_gb_str,
-        skin_vel_str,
+        legacy_toggle_cnt, sh_str, gb_str, hiz_str, lod_str, dp_str, bl_str, cl_str, skin_str,
+        skin_gb_str, skin_vel_str, freeze_str,
         kSqNames[sq_idx], dyn_sh_name,
         cfg.active_render_width.load(std::memory_order_relaxed),
         cfg.active_render_height.load(std::memory_order_relaxed),

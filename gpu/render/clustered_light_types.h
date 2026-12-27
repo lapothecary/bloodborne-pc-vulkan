@@ -136,6 +136,14 @@ inline constexpr uint32_t kClusterShadeFlagZNegForward = 1u << 1u; ///< `0` for 
     return radius;
 }
 
+/// Live A/B gating decision for skipping `ClusteredLights:Cull` completely in `Force Legacy`
+/// (`0.000 ms` GPU). Preserves zero-flicker on the single transition frame where CPU 1 already
+/// compacted unshadowed lights (`cpu1_compacted == true`), and keeps `Audit` (`=2`) active.
+[[nodiscard]] constexpr bool ShouldSkipClusteredLightCullForForceLegacy(
+    ClusteredLightsMode mode, bool force_legacy, bool cpu1_compacted) noexcept {
+    return (mode == ClusteredLightsMode::Active) && force_legacy && !cpu1_compacted;
+}
+
 /// Live A/B gating decision for single-pass clustered unshadowed deferred shading.
 /// Guarantees zero-flicker transitions when `Force Legacy` toggles mid-flight (if CPU 1 already
 /// compacted this frame's unshadowed lights out of `ptrs_addr`, we still shade this frame via

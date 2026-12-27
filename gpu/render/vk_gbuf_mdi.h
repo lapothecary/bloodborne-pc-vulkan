@@ -92,6 +92,7 @@ struct GbufMdiPassStats {
     bool last_rendered_active{false};
     bool last_hiz_active{false};
     bool last_gpu_lod_active{false};
+    bool last_depth_prepass_active{false};
     u32 last_hiz_mip0_w{0};
     u32 last_hiz_mip0_h{0};
     u64 trig_st_bad{0};
@@ -155,7 +156,7 @@ private:
                         u32 depth_base_layer, u32 src_w, u32 src_h, u64 prof_key,
                         const char* prof_label);
     bool EnsureGraphicsPipelines(const std::array<vk::Format, 6>& color_formats,
-                                 vk::Format depth_format, bool motion_mrt);
+                                 vk::Format depth_format, bool motion_mrt, bool use_depth_prepass);
     void MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
                              const GbufMdiTargetAudit& target_audit);
     void LogCbAuditLine(const char* tag, const GbufMdiFrameSubmit& frame,
@@ -174,9 +175,8 @@ private:
     PipelineCache* pipeline_cache_{nullptr};
 
     GbufMdiMode mode_{GbufMdiMode::Off};
-    bool depth_prepass_enabled_{true};
+    bool depth_prepass_env_enabled_{true};
     bool pipelines_ready_{false};
-    bool gfx_pipelines_ready_{false};
     bool cb_audit_logged_{false};
     bool cb_audit_post_resync_logged_{false};
     bool tex_probe_logged_{false};
@@ -248,19 +248,26 @@ private:
     vk::UniquePipelineLayout gfx_pipe_layout_;
 
     // Lazy Phase B Graphics PSOs (allocated ONLY when BB_GPU_GBUF_MDI == 1; 0 B in Off / Audit).
-    std::array<vk::Format, 6> cached_color_formats_{};
-    vk::Format cached_depth_format_{vk::Format::eUndefined};
-    bool cached_motion_mrt_{false};
-    vk::UniquePipeline gfx_pipe_depth_back_;
-    vk::UniquePipeline gfx_pipe_depth_none_;
-    vk::UniquePipeline gfx_pipe_1l_back_;
-    vk::UniquePipeline gfx_pipe_1l_none_;
-    vk::UniquePipeline gfx_pipe_2l_alb_back_;
-    vk::UniquePipeline gfx_pipe_2l_alb_none_;
-    vk::UniquePipeline gfx_pipe_2l_full_back_;
-    vk::UniquePipeline gfx_pipe_2l_full_none_;
-    vk::UniquePipeline gfx_pipe_cutout_1l_back_;
-    vk::UniquePipeline gfx_pipe_cutout_1l_none_;
+    // Two independent slots allow instant zero-stall live A/B switching of DepthPrePass ON/OFF:
+    //   [0] = DepthPrePass OFF (`eLessOrEqual` + `depthWrite = VK_TRUE`)
+    //   [1] = DepthPrePass ON  (`eEqual` + `depthWrite = VK_FALSE` + 2 depth-only pre-pass PSOs)
+    struct GfxPipeSet {
+        bool ready{false};
+        std::array<vk::Format, 6> color_formats{};
+        vk::Format depth_format{vk::Format::eUndefined};
+        bool motion_mrt{false};
+        vk::UniquePipeline depth_back;
+        vk::UniquePipeline depth_none;
+        vk::UniquePipeline p1l_back;
+        vk::UniquePipeline p1l_none;
+        vk::UniquePipeline p2l_alb_back;
+        vk::UniquePipeline p2l_alb_none;
+        vk::UniquePipeline p2l_full_back;
+        vk::UniquePipeline p2l_full_none;
+        vk::UniquePipeline cutout_1l_back;
+        vk::UniquePipeline cutout_1l_none;
+    };
+    std::array<GfxPipeSet, 2> gfx_pipe_sets_{};
 
     GbufMdiPassStats stats_{};
     u64 last_log_ns_{0};

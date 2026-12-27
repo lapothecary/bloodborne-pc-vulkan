@@ -15,6 +15,7 @@
 
 #include "bbport_frame_rate.h"
 #include "game_engine/game_engine_registry.h"
+#include "shim/bbport_cheats.h"
 
 extern "C" void runtime_memory_note_write(std::uintptr_t address, std::uint64_t size);
 
@@ -404,6 +405,9 @@ template <std::uint64_t Vma, typename Fn>
 // M4-2: GX Torch / Brazier / Candle 30 Hz Blink Hold (`0x00ea25f0`)
 // ============================================================================
 void PS4_SYSV_ABI GameEngine_GxBlink_Update(void* blink_ptr, float step) noexcept {
+    if (BbCheats::IsWorldFreezeAbLive()) [[unlikely]] {
+        return;
+    }
     using BlinkFn = void(PS4_SYSV_ABI*)(void*, float);
     auto orig = CachedOrigTrampoline<kVmaGxBlinkUpdate, BlinkFn>();
     if (!orig) {

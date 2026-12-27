@@ -849,6 +849,23 @@ bool VkClusteredLightPass::ExecuteCull(u32 target_w, u32 target_h) {
         snap.cpu1_compacted = false;
     }
 
+    // Live A/B Force Legacy zero-overhead cull skip: in Active mode (NOT Audit), once CPU 1 has
+    // stopped compacting unshadowed lights (`!snap.cpu1_compacted`), skip light upload and
+    // `vkCmdDispatch` completely (`0.000 ms` GPU) while keeping the single transition frame
+    // (`snap.cpu1_compacted == true`) 100% flicker-free.
+    {
+        const auto& s = BbSettings::Get();
+        const bool force_legacy =
+            s.dbg_clustered_lights_force_legacy.load(std::memory_order_relaxed) ||
+            BbUnifiedBisect::IsAllEverythingActive(s);
+        if (ShouldSkipClusteredLightCullForForceLegacy(mode_, force_legacy, snap.cpu1_compacted)) {
+            UpdateCpu1CompactGate();
+            active_snap_valid_ = false;
+            active_cpu1_compacted_ = false;
+            return false;
+        }
+    }
+
     if (!EnsureGpuResources()) {
         active_snap_valid_ = false;
         return false;

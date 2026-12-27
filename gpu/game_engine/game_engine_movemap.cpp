@@ -1137,6 +1137,9 @@ void PS4_SYSV_ABI GameEngine_HkCpuJobThreadPool_SetNumThreads(void* pool_ptr, in
 // ============================================================================
 void PS4_SYSV_ABI GameEngine_HkbWorld_PreCharUpdate(void* char_info, void* character, void* world,
                                     float dt) noexcept {
+    if (BbCheats::IsWorldFreezeAbLive()) [[unlikely]] {
+        dt = 0.0f;
+    }
     const bool opt = NativeOptActive();
     if (!opt) {
         HkMonitorPush16(kVmaStrHkbCharBegin);
@@ -1194,7 +1197,9 @@ std::uint8_t PS4_SYSV_ABI GameEngine_HkbWorld_AddNextJobs(void* world_ptr, void*
                 std::uint8_t* arr = *reinterpret_cast<std::uint8_t**>(ctx + 0x00);
                 std::uint8_t* entry = arr + static_cast<std::size_t>(i) * 0x60u;
                 std::uint8_t* ch = *reinterpret_cast<std::uint8_t**>(entry + 0x00);
-                const float ch_dt = *reinterpret_cast<const float*>(ch + 0xd8);
+                const float ch_dt = BbCheats::IsWorldFreezeAbLive()
+                                        ? 0.0f
+                                        : *reinterpret_cast<const float*>(ch + 0xd8);
                 job[0x00] = 0x02u;
                 job[0x01] = 0x07u;
                 job[0x02] = 0x02u;
@@ -1315,6 +1320,9 @@ std::uint8_t PS4_SYSV_ABI GameEngine_HkbWorld_AddNextJobs(void* world_ptr, void*
 // ============================================================================
 void PS4_SYSV_ABI GameEngine_HkbWorld_StepMultithreaded(void* world_ptr, void* job_queue, void* thread_pool,
                                         float dt) noexcept {
+    if (BbCheats::IsWorldFreezeAbLive()) [[unlikely]] {
+        dt = 0.0f;
+    }
     if (g_main_thread_id_bits.load(std::memory_order_relaxed) == 0ULL) {
         g_main_thread_id_bits.store(CurrentThreadIdBits(), std::memory_order_relaxed);
     }
@@ -6270,20 +6278,21 @@ void PS4_SYSV_ABI GameEngine_WorldChrMan_StepActive(void* wcm_ptr, float dt) noe
     AssertNonNullWcm(hkb, 0x04935c22ULL);
     hkb = *hkb_slot;
 
+    const float hkb_dt = BbCheats::IsWorldFreezeAbLive() ? 0.0f : dt;
     if (auto* p8 = *reinterpret_cast<void***>(hkb + 0x08); p8 != nullptr) {
         void* hkb_world = *p8;
         if (hkb[0x58] != 0u) {
             void* jq   = *reinterpret_cast<void**>(hkb + 0x10);
             void* pool = *reinterpret_cast<void**>(hkb + 0x20);
             if (opt) {
-                GameEngine_HkbWorld_StepMultithreaded(hkb_world, jq, pool, dt);
+                GameEngine_HkbWorld_StepMultithreaded(hkb_world, jq, pool, hkb_dt);
             } else {
                 ResolveFn<void (PS4_SYSV_ABI*)(void*, void*, void*, float)>(0x0094c490ULL)(
-                    hkb_world, jq, pool, dt);
+                    hkb_world, jq, pool, hkb_dt);
             }
         } else {
             ResolveFn<void (PS4_SYSV_ABI*)(void*, void*, void*, float)>(0x0094c160ULL)(
-                hkb_world, nullptr, nullptr, dt);
+                hkb_world, nullptr, nullptr, hkb_dt);
         }
     }
 
@@ -6292,7 +6301,7 @@ void PS4_SYSV_ABI GameEngine_WorldChrMan_StepActive(void* wcm_ptr, float dt) noe
         float dt_val;
         std::uint32_t pad;
     };
-    StepArgObj step_obj{ResolveVma(0x052efd30ULL) + 0x10u, dt, 0u};
+    StepArgObj step_obj{ResolveVma(0x052efd30ULL) + 0x10u, hkb_dt, 0u};
     hkb = *hkb_slot;
     if (!opt) {
         AssertNonNullWcm(*GuestPtr<void*>(kVmaWcm5540210), 0x0493ad50ULL);

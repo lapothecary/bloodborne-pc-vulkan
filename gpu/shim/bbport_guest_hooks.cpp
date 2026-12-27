@@ -17,6 +17,7 @@
 #include "bbport_crash_blackbox.h"
 #include "bbport_portrait_remaster.h"
 #include "bbport_moon_phase.h"
+#include "bbport_cheats.h"
 #include "platform/gnm/gnm.h"
 #include "upscale/ui_composition.h"
 #include "render/runtime.h"
@@ -5895,7 +5896,20 @@ void PS4_SYSV_ABI OrganicFireFlickerHook(u64 /*user*/, const Core::GuestRegister
     const float p3 = float((h >> 32) & 0xFFFFu) * (6.2831853f / 65536.0f);
     const float p4 = float((h >> 48) & 0xFFFFu) * (6.2831853f / 65536.0f);
 
-    const double t_sec = double(SteadyNowUsDyn()) * 1e-6;
+    static std::atomic<std::int64_t> s_frozen_fire_us{0};
+    const std::int64_t now_us = SteadyNowUsDyn();
+    std::int64_t eff_us = now_us;
+    if (BbCheats::IsWorldFreezeAbLive()) [[unlikely]] {
+        std::int64_t frozen = s_frozen_fire_us.load(std::memory_order_relaxed);
+        if (frozen == 0) {
+            frozen = now_us;
+            s_frozen_fire_us.store(frozen, std::memory_order_relaxed);
+        }
+        eff_us = frozen;
+    } else if (s_frozen_fire_us.load(std::memory_order_relaxed) != 0) {
+        s_frozen_fire_us.store(0, std::memory_order_relaxed);
+    }
+    const double t_sec = double(eff_us) * 1e-6;
     const float cycle_avg = std::clamp(0.5f * (cycle_min + cycle_max), 0.20f, 4.0f);
     const float speed = std::clamp(1.25f / cycle_avg, 0.45f, 3.0f);
     const float u = static_cast<float>(std::fmod(t_sec * double(speed), 10000.0));

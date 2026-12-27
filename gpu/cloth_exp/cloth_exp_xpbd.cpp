@@ -42,6 +42,7 @@
 
 #include "cloth_exp/cloth_exp_local_fp64.h"
 #include "cloth_exp/cloth_exp_runtime.h"
+#include "shim/bbport_cheats.h"
 
 namespace BbClothExp {
 
@@ -3539,6 +3540,16 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
                      .count();
     }
     const std::uint64_t wseq = g_xpbd_world_seq.load(std::memory_order_relaxed);
+    if (BbCheats::IsWorldFreezeAbLive()) [[unlikely]] {
+        // Dev A/B World Freeze: hold exact current vertex positions with zero integration and zero
+        // velocity (`prev_pos == cur_pos`), keeping timestamps fresh for smooth resume on unfreeze.
+        st->last_world_seq = wseq;
+        st->last_sim_ns = now_ns;
+        std::memcpy(prev_pos_f, cur_pos_f, static_cast<std::size_t>(n_part) * 4u * sizeof(float));
+        std::fill(st->v_world.begin(), st->v_world.end(), 0.0);
+        MonitorPushTimer(0x47b317fULL);
+        return 0;
+    }
     const std::uint64_t prev_wseq = st->last_world_seq;
     const std::int64_t elapsed_ns =
         (st->last_sim_ns > 0 && now_ns >= st->last_sim_ns) ? (now_ns - st->last_sim_ns) : 0;
