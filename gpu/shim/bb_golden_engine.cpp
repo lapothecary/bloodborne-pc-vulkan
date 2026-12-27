@@ -1793,6 +1793,10 @@ void DisableGpuGbufMdi() noexcept {
     __atomic_store_n(&g_gx_runtime_flags.gpu_gbuf_mdi_mode, 0u, __ATOMIC_RELEASE);
 }
 
+void NoteDolStreamBurst(std::uint32_t frames) noexcept {
+    bb_gx_note_dol_stream_burst(frames);
+}
+
 void PatchImage(unsigned char* image, u64 size) {
     gx_runtime_flags_init();
     EnsureHostSymbolTable();

@@ -1963,6 +1963,72 @@ static void TestGbufDepthPrepassContracts() {
            !p2_color.depth_stencil_attachment.stencil_clear);
 }
 
+static void TestGbufDolStateHashAndPlaceholder() {
+    constexpr uint64_t kDefaultTexVa = 0x10fbf3a400ULL;
+    constexpr uint64_t kNightDol1Va = 0x10c1000000ULL;
+    constexpr uint64_t kNightDol2Va = 0x10c1080000ULL;
+    constexpr uint64_t kBloodDol1Va = 0x10d2000000ULL;
+    constexpr uint64_t kBloodDol2Va = 0x10d2080000ULL;
+    constexpr float kUvBase[4] = {0.496f, 0.496f, 0.001f, 0.001f};
+    constexpr float kUvShifted[4] = {0.496f, 0.496f, 0.501f, 0.001f};
+    constexpr float kTintNight[3] = {1.25f, 1.10f, 1.00f};
+    constexpr float kTintBlood[3] = {2.14f, 1.05f, 1.25f};
+
+    // 1. Placeholder classification (flagD1 == 0 vs explicitly disabled flagD1 != 0)
+    static_assert(gx_csm::IsDolPlaceholderVa(0u, 0ULL, 0ULL, kDefaultTexVa));
+    static_assert(gx_csm::IsDolPlaceholderVa(0u, kDefaultTexVa, kDefaultTexVa, kDefaultTexVa));
+    static_assert(gx_csm::IsDolPlaceholderVa(0u, kDefaultTexVa, kNightDol2Va, kDefaultTexVa));
+    static_assert(gx_csm::IsDolPlaceholderVa(0u, kNightDol1Va, kDefaultTexVa, kDefaultTexVa));
+    static_assert(gx_csm::IsDolPlaceholderVa(0u, kNightDol1Va, 0ULL, kDefaultTexVa));
+    static_assert(gx_csm::IsDolPlaceholderVa(0u, 0ULL, kNightDol2Va, kDefaultTexVa));
+    static_assert(!gx_csm::IsDolPlaceholderVa(0u, kNightDol1Va, kNightDol2Va, kDefaultTexVa));
+    static_assert(!gx_csm::IsDolPlaceholderVa(0u, kNightDol1Va, kNightDol2Va, 0ULL));
+    static_assert(!gx_csm::IsDolPlaceholderVa(1u, 0ULL, 0ULL, kDefaultTexVa));
+    static_assert(!gx_csm::IsDolPlaceholderVa(1u, kDefaultTexVa, kDefaultTexVa, kDefaultTexVa));
+
+    // 2. MixGbufDolStateHash: always non-zero & idempotent
+    const uint64_t hPlaceholder =
+        gx_csm::MixGbufDolStateHash(0u, 0u, kDefaultTexVa, kDefaultTexVa, kUvBase, kTintNight);
+    const uint64_t hPlaceholderRepeat =
+        gx_csm::MixGbufDolStateHash(0u, 0u, kDefaultTexVa, kDefaultTexVa, kUvBase, kTintNight);
+    assert(hPlaceholder != 0ULL);
+    assert(hPlaceholder == hPlaceholderRepeat);
+
+    const uint64_t hZero = gx_csm::MixGbufDolStateHash(0u, 0u, 0ULL, 0ULL, nullptr, nullptr);
+    assert(hZero != 0ULL);
+
+    // 3. Detects 1x1 placeholder -> real BC7 DOL1/DOL2 arrival
+    const uint64_t hNight =
+        gx_csm::MixGbufDolStateHash(0u, 0u, kNightDol1Va, kNightDol2Va, kUvBase, kTintNight);
+    assert(hNight != 0ULL && hNight != hPlaceholder);
+
+    // 4. Detects Night BC7 -> Blood Moon BC7 (both DOL1 and DOL2 individually and together)
+    const uint64_t hBloodDol1Only =
+        gx_csm::MixGbufDolStateHash(0u, 0u, kBloodDol1Va, kNightDol2Va, kUvBase, kTintNight);
+    const uint64_t hBloodDol2Only =
+        gx_csm::MixGbufDolStateHash(0u, 0u, kNightDol1Va, kBloodDol2Va, kUvBase, kTintNight);
+    const uint64_t hBloodBoth =
+        gx_csm::MixGbufDolStateHash(0u, 0u, kBloodDol1Va, kBloodDol2Va, kUvBase, kTintNight);
+    assert(hBloodDol1Only != hNight);
+    assert(hBloodDol2Only != hNight);
+    assert(hBloodBoth != hNight && hBloodBoth != hBloodDol1Only && hBloodBoth != hBloodDol2Only);
+
+    // 5. Detects lm_tint, lm_uv, flagD0, and flagD1 changes
+    const uint64_t hTintDiff =
+        gx_csm::MixGbufDolStateHash(0u, 0u, kNightDol1Va, kNightDol2Va, kUvBase, kTintBlood);
+    const uint64_t hUvDiff =
+        gx_csm::MixGbufDolStateHash(0u, 0u, kNightDol1Va, kNightDol2Va, kUvShifted, kTintNight);
+    const uint64_t hFlagD0Diff =
+        gx_csm::MixGbufDolStateHash(1u, 0u, kNightDol1Va, kNightDol2Va, kUvBase, kTintNight);
+    const uint64_t hFlagD1Diff =
+        gx_csm::MixGbufDolStateHash(0u, 1u, kNightDol1Va, kNightDol2Va, kUvBase, kTintNight);
+    assert(hTintDiff != hNight);
+    assert(hUvDiff != hNight);
+    assert(hFlagD0Diff != hNight);
+    assert(hFlagD1Diff != hNight);
+    assert(hFlagD0Diff != hFlagD1Diff);
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -1992,6 +2058,7 @@ int main() {
     TestStep42GpuLodSelectionAndDistanceCulling();
     TestStep32dSkinVelMdiParityAndSkip();
     TestGbufDepthPrepassContracts();
+    TestGbufDolStateHashAndPlaceholder();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

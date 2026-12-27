@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 
@@ -1773,6 +1774,53 @@ static inline uint64_t MixGbufTexVaHashStep(uint64_t h, uint32_t subIdx, uint64_
     return (h != 0ULL) ? h : 1ULL;
 }
 
+static constexpr uint64_t MixGbufDolStateHash(uint8_t flagD0, uint8_t flagD1,
+                                              uint64_t dol1Va, uint64_t dol2Va,
+                                              const float lmUv[4],
+                                              const float lmTint[3]) noexcept {
+    auto mix = [](uint64_t v) noexcept -> uint64_t {
+        v ^= v >> 30u;
+        v *= 0xbf58476d1ce4e5b9ULL;
+        v ^= v >> 27u;
+        v *= 0x94d049bb133111ebULL;
+        v ^= v >> 31u;
+        return v;
+    };
+    const uint64_t flagsWord =
+        static_cast<uint64_t>(flagD0) | (static_cast<uint64_t>(flagD1) << 8u);
+    uint64_t h = kModelTexVaHashSeed ^ mix(flagsWord + 0x9e3779b97f4a7c15ULL);
+    h = (h * 0x100000001b3ULL) ^ mix(dol1Va);
+    h = (h * 0x100000001b3ULL) ^ mix(dol2Va);
+    if (lmUv != nullptr) {
+        const uint64_t uv01 = static_cast<uint64_t>(std::bit_cast<uint32_t>(lmUv[0])) |
+                              (static_cast<uint64_t>(std::bit_cast<uint32_t>(lmUv[1])) << 32u);
+        const uint64_t uv23 = static_cast<uint64_t>(std::bit_cast<uint32_t>(lmUv[2])) |
+                              (static_cast<uint64_t>(std::bit_cast<uint32_t>(lmUv[3])) << 32u);
+        h = (h * 0x100000001b3ULL) ^ mix(uv01);
+        h = (h * 0x100000001b3ULL) ^ mix(uv23);
+    }
+    if (lmTint != nullptr) {
+        const uint64_t t01 = static_cast<uint64_t>(std::bit_cast<uint32_t>(lmTint[0])) |
+                             (static_cast<uint64_t>(std::bit_cast<uint32_t>(lmTint[1])) << 32u);
+        const uint64_t t2 = static_cast<uint64_t>(std::bit_cast<uint32_t>(lmTint[2]));
+        h = (h * 0x100000001b3ULL) ^ mix(t01);
+        h = (h * 0x100000001b3ULL) ^ mix(t2);
+    }
+    return (h != 0ULL) ? h : 1ULL;
+}
+
+static constexpr bool IsDolPlaceholderVa(uint8_t flagD1, uint64_t dol1Va, uint64_t dol2Va,
+                                         uint64_t defaultTexVa) noexcept {
+    if (flagD1 != 0u) {
+        return false;
+    }
+    if (dol1Va == 0ULL || dol2Va == 0ULL) {
+        return true;
+    }
+    return (defaultTexVa != 0ULL) &&
+           (dol1Va == defaultTexVa || dol2Va == defaultTexVa);
+}
+
 // Stage 3 Phase B (Step 3.2A): Plain-data per-view descriptor matching `Vulkan::GpuSkinShadowViewDesc`.
 struct GxGpuSkinShadowViewDesc {
     float vp_row0[4]{};
@@ -1873,4 +1921,14 @@ __attribute__((visibility("hidden"))) uint32_t bb_gx_resolve_gbuf_live_mat_ids(
 // `sortKey >= 0x0D400000u` (passId 0x35 reflections / 0x3d CSM / 0x3e main scene).
 __attribute__((visibility("hidden"))) void bb_gx_rotate_ext_local_shadow_jobs(
     void* firstEntry, int64_t count) noexcept;
+#if defined(_WIN32) || defined(GX_TARGET_WINDOWS_MINGW)
+// Opens an accelerated DOL1/DOL2 d30 lightmap change-detection burst window (SysV ABI for
+// cross-ABI Win64 host -> COFF64 dantelion_gx calls after Moon Phase / TimeZone reloads).
+__attribute__((visibility("hidden"))) void __attribute__((sysv_abi))
+bb_gx_note_dol_stream_burst(uint32_t frames) noexcept;
+#else
+// Opens an accelerated DOL1/DOL2 d30 lightmap change-detection burst window after Moon Phase /
+// TimeZone reloads so async .btab lightmap swaps update G-Buffer MDI without full-map stalls.
+__attribute__((visibility("hidden"))) void bb_gx_note_dol_stream_burst(uint32_t frames) noexcept;
+#endif
 }

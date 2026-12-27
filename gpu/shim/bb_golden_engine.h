@@ -113,6 +113,9 @@ std::uint32_t GetGbufMdiLifecycleHooksMask() noexcept;
 /// Forces dantelion_gx GPU-Driven Shadow MDI off when Vulkan hardware lacks required MDI features.
 void DisableGpuShadowMdi() noexcept;
 void DisableGpuGbufMdi() noexcept;
+/// Opens a short accelerated DOL1/DOL2 d30 lightmap change-detection window (in frames)
+/// after Moon Phase / TimeZone reloads so async .btab lightmap swaps refresh G-Buffer MDI cleanly.
+void NoteDolStreamBurst(std::uint32_t frames) noexcept;
 
 /// In-game GX (dantelion_gx) Bisector config persisted to `gx_bisect.cfg` beside `bbport.ini`
 /// so Windows & Linux users can bisect GX modules/functions without Python scripts.

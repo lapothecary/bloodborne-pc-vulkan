@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "common/types.h"
 #include "bbport_guest_hooks.h"
+#include "bb_golden_engine.h"
 #include "bbport_settings.h"
 #include "bbport_sections.h"
 #include "bbport_guest_code.h"
@@ -8656,6 +8657,7 @@ void TickVisualMoonPhaseOnGameThread() noexcept {
             if (counts.sky_toggled > 0 || counts.obj_toggled > 0) {
                 Vulkan::StaticMeshRegistry::RequestAllEntitiesResyncGlobal();
             }
+            BbGoldenEngine::NoteDolStreamBurst(240u);
             std::fprintf(stderr,
                          "[bb-moon] Map enter: mode=%s dream_fire=%s eff_phase=%d map=0x%08x "
                          "hook_hits=%llu sky_toggled=%d obj_toggled=%d sfx_toggled=%d fire_toggled=%d\n",
@@ -8688,6 +8690,7 @@ void TickVisualMoonPhaseOnGameThread() noexcept {
                 packed_map, eff_sky_phase, eff_dream_sky_phase, desired_fire, true,
                 packed_map == BbMoonPhase::Vma::PackedMapHuntersDream);
             Vulkan::StaticMeshRegistry::RequestAllEntitiesResyncGlobal();
+            BbGoldenEngine::NoteDolStreamBurst(240u);
             std::fprintf(stderr,
                          "[bb-moon] TimeZone reload done: mode=%s dream_fire=%s eff_phase=%d "
                          "map=0x%08x hook_hits=%llu (+%llu) tz_busy_seen=%d wait_frames=%d "
@@ -8759,6 +8762,7 @@ void TickVisualMoonPhaseOnGameThread() noexcept {
             if (counts.sky_toggled > 0 || counts.obj_toggled > 0) {
                 Vulkan::StaticMeshRegistry::RequestAllEntitiesResyncGlobal();
             }
+            BbGoldenEngine::NoteDolStreamBurst(240u);
             periodic_apply_ticks = 0;
         }
     } else if (any_active_override && !tz_reload_waiting) {
