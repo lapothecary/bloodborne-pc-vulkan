@@ -1332,15 +1332,7 @@ struct WriteLockGuard {
     const u64 eff_vram = (!instance.IsIntegrated() && instance.GetPhysicalVramBytes() > 0)
                              ? instance.GetPhysicalVramBytes()
                              : instance.GetTotalMemoryBudget();
-    constexpr u64 kLowVram45GiB = (4ULL << 30) + (512ULL << 20);
-    constexpr u64 kMidVram65GiB = (6ULL << 30) + (512ULL << 20);
-    if (instance.IsLowVramDevice() || (eff_vram > 0 && eff_vram <= kLowVram45GiB)) {
-        return 512ULL << 20; // 512 MiB DeviceLocal cap on <= 4.5 GiB GPUs (e.g. 4 GB GTX 1650)
-    }
-    if (eff_vram > 0 && eff_vram <= kMidVram65GiB) {
-        return 1024ULL << 20; // 1024 MiB DeviceLocal cap on <= 6.5 GiB GPUs (e.g. 6 GB cards)
-    }
-    return UINT64_MAX;
+    return ComputeDefaultVramCapBytes(instance.IsLowVramDevice(), eff_vram);
 }
 
 } // namespace
@@ -1353,31 +1345,27 @@ Manager::Manager(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler
 
 Manager::~Manager() = default;
 
-std::unique_ptr<Buffer> Manager::CreateManagedBuffer(VAddr addr, u64 vk_alloc_size,
+std::unique_ptr<Buffer> Manager::CreateManagedBuffer(VAddr addr, u64 vk_alloc_size, u8 usage_type,
                                                      std::string_view debug_name,
                                                      u64& batch_vram_usage,
                                                      u64 batch_vram_budget) {
     MemoryType req_type = MemoryType::DeviceLocal;
-    if (device_local_cap_bytes != UINT64_MAX) {
-        const bool over_cap =
-            (device_local_cap_bytes == 0ULL) ||
-            (live_device_local_bytes + vk_alloc_size > device_local_cap_bytes);
-        const bool over_pressure =
-            (batch_vram_budget > 0ULL) &&
-            ((batch_vram_usage + vk_alloc_size) * 100ULL >= batch_vram_budget * 65ULL);
-        if (over_cap || over_pressure) {
-            req_type = MemoryType::HostUncached;
-            if (!logged_low_vram_spillover) {
-                logged_low_vram_spillover = true;
-                std::printf("DirectBuffers: low-VRAM spillover active (%s, cap=%llu MiB, "
-                            "live=%llu MiB, vram=%llu/%llu MiB) - further buffers use system RAM "
-                            "(HostUncached)\n",
-                            over_cap ? "cap" : "65%-budget",
-                            static_cast<unsigned long long>(device_local_cap_bytes >> 20),
-                            static_cast<unsigned long long>(live_device_local_bytes >> 20),
-                            static_cast<unsigned long long>(batch_vram_usage >> 20),
-                            static_cast<unsigned long long>(batch_vram_budget >> 20));
-            }
+    const SpilloverDecision decision =
+        EvaluateSpillover(device_local_cap_bytes, live_device_local_bytes, vk_alloc_size,
+                          usage_type, batch_vram_usage, batch_vram_budget);
+    if (decision.spill) {
+        req_type = MemoryType::HostUncached;
+        if (!logged_low_vram_spillover) {
+            logged_low_vram_spillover = true;
+            std::printf("DirectBuffers: low-VRAM spillover active (%s, usage=%u, cap=%llu MiB, "
+                        "live=%llu MiB, vram=%llu/%llu MiB) - further buffers use system RAM "
+                        "(HostUncached)\n",
+                        decision.reason ? decision.reason : "cap",
+                        static_cast<unsigned>(usage_type),
+                        static_cast<unsigned long long>(device_local_cap_bytes >> 20),
+                        static_cast<unsigned long long>(live_device_local_bytes >> 20),
+                        static_cast<unsigned long long>(batch_vram_usage >> 20),
+                        static_cast<unsigned long long>(batch_vram_budget >> 20));
         }
     }
     auto buf = std::make_unique<Buffer>(instance, addr, vk_alloc_size, req_type, debug_name);
@@ -2761,7 +2749,7 @@ void Manager::ProcessEvents(Core::MemoryManager* memory) {
     }
 
     if (!is_rendering && !zero_buffer) {
-        auto zb = CreateManagedBuffer(0, kSharedZeroBytes, "DirectSharedZeroBuf",
+        auto zb = CreateManagedBuffer(0, kSharedZeroBytes, /*usage_type=*/1u, "DirectSharedZeroBuf",
                                       batch_vram_usage, batch_vram_budget);
         runtime.FillBuffer(zb.get(), 0, kSharedZeroBytes, 0);
         {
@@ -2849,7 +2837,7 @@ void Manager::ProcessEvents(Core::MemoryManager* memory) {
                     continue;
                 }
                 RetireOverlapping(ev.addr, guest_span, /*clear_global_owned=*/false);
-                auto buf = CreateManagedBuffer(ev.addr, vk_alloc_size, debug_name,
+                auto buf = CreateManagedBuffer(ev.addr, vk_alloc_size, ev.usage_type, debug_name,
                                                batch_vram_usage, batch_vram_budget);
                 Entry entry{};
                 entry.resource_id = ev.resource_id;
@@ -2893,7 +2881,7 @@ void Manager::ProcessEvents(Core::MemoryManager* memory) {
             // ev.has_initial_data == 0 inside an active RenderPass:
             if (zero_buffer && vk_alloc_size <= kSharedZeroBytes) {
                 RetireOverlapping(ev.addr, guest_span, /*clear_global_owned=*/false);
-                auto buf = CreateManagedBuffer(ev.addr, vk_alloc_size, debug_name,
+                auto buf = CreateManagedBuffer(ev.addr, vk_alloc_size, ev.usage_type, debug_name,
                                                batch_vram_usage, batch_vram_budget);
                 Entry entry{};
                 entry.resource_id = ev.resource_id;
@@ -2927,7 +2915,7 @@ void Manager::ProcessEvents(Core::MemoryManager* memory) {
                 continue;
             }
             RetireOverlapping(ev.addr, guest_span, /*clear_global_owned=*/false);
-            auto buf = CreateManagedBuffer(ev.addr, vk_alloc_size, debug_name,
+            auto buf = CreateManagedBuffer(ev.addr, vk_alloc_size, ev.usage_type, debug_name,
                                            batch_vram_usage, batch_vram_budget);
             Entry entry{};
             entry.resource_id = ev.resource_id;
@@ -2960,7 +2948,7 @@ void Manager::ProcessEvents(Core::MemoryManager* memory) {
 
         // Outside any active RenderPass (!is_rendering):
         RetireOverlapping(ev.addr, guest_span, /*clear_global_owned=*/false);
-        auto buf = CreateManagedBuffer(ev.addr, vk_alloc_size, debug_name,
+        auto buf = CreateManagedBuffer(ev.addr, vk_alloc_size, ev.usage_type, debug_name,
                                        batch_vram_usage, batch_vram_budget);
         bool lazy_zero = false;
         bool noted_ext = false;

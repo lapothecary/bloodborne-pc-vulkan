@@ -9,6 +9,7 @@
 #include "common/slot_vector.h"
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
+#include "buffers/direct_buffers.h"
 #include "cp/command_processor.h"
 #include "vulkan/instance.h"
 #include "render/direct_pso.h"
@@ -1901,6 +1902,73 @@ int main() {
                                                    VideoCore::ImageFlagBits::Registered |
                                                    VideoCore::ImageFlagBits::Picked)) == 0u);
                                 std::puts("Issue #81 4-6-8-24 GB VRAM collector marks & NoGuestBacking PASS");
+                            }
+                            {
+                                // Regression (Issues #80, #81, #75): DirectBuffers low-VRAM spillover
+                                // MUST keep hot immutable world geometry (usage_type == 1) in GDDR
+                                // VRAM when ample OS budget remains (preventing 4 GB TQ=3 60->14 FPS
+                                // PCIe cliff), while still spilling under real VRAM pressure (>80%
+                                // for immutable geometry, >72% for transient buffers) and hard caps
+                                // (1280 MiB on <=4.5 GiB, 1792 MiB on <=6.5 GiB).
+                                constexpr u64 MiB = 1ull << 20;
+                                using VideoCore::DirectBuffers::ComputeDefaultVramCapBytes;
+                                using VideoCore::DirectBuffers::EvaluateSpillover;
+
+                                // 1) Default caps by VRAM tier
+                                constexpr u64 cap4 = ComputeDefaultVramCapBytes(true, 3995 * MiB);
+                                constexpr u64 cap6 = ComputeDefaultVramCapBytes(false, 5966 * MiB);
+                                constexpr u64 cap8 = ComputeDefaultVramCapBytes(false, 8192 * MiB);
+                                static_assert(cap4 == 1280 * MiB);
+                                static_assert(cap6 == 1792 * MiB);
+                                static_assert(cap8 == UINT64_MAX);
+
+                                // 2) #80 (GTX 1050 Ti 4 GB, TQ=3): 1853/3451 MiB VRAM used,
+                                //    live=940 MiB immutable world geometry -> MUST stay in VRAM!
+                                const auto d80 = EvaluateSpillover(
+                                    cap4, 940 * MiB, 8 * MiB, /*usage_type=*/1u,
+                                    1853 * MiB, 3451 * MiB);
+                                assert(!d80.spill);
+
+                                // 3) #75 (GTX 1650 4 GB, TQ=0 high texture pressure):
+                                //    a) transient buffer at 74% budget (2480/3354 MiB) -> spills!
+                                //    b) immutable buffer at 74% budget -> still in VRAM (<80%)
+                                //    c) immutable buffer at 81% budget (2715/3354 MiB) -> spills!
+                                //    d) over 1280 MiB hard cap -> spills regardless of usage_type!
+                                const auto d75_dyn = EvaluateSpillover(
+                                    cap4, 900 * MiB, 4 * MiB, /*usage_type=*/0u,
+                                    2480 * MiB, 3354 * MiB);
+                                assert(d75_dyn.spill && std::strcmp(d75_dyn.reason, "72%-budget") == 0);
+                                const auto d75_imm_ok = EvaluateSpillover(
+                                    cap4, 900 * MiB, 4 * MiB, /*usage_type=*/1u,
+                                    2480 * MiB, 3354 * MiB);
+                                assert(!d75_imm_ok.spill);
+                                const auto d75_imm_hi = EvaluateSpillover(
+                                    cap4, 900 * MiB, 4 * MiB, /*usage_type=*/1u,
+                                    2715 * MiB, 3354 * MiB);
+                                assert(d75_imm_hi.spill && std::strcmp(d75_imm_hi.reason, "80%-budget") == 0);
+                                const auto d75_cap = EvaluateSpillover(
+                                    cap4, 1278 * MiB, 4 * MiB, /*usage_type=*/1u,
+                                    1500 * MiB, 3354 * MiB);
+                                assert(d75_cap.spill && std::strcmp(d75_cap.reason, "cap") == 0);
+
+                                // 4) #81 (GTX 1660 SUPER 6 GB): 2852/5246 MiB used, live=1650 MiB -> VRAM!
+                                const auto d81 = EvaluateSpillover(
+                                    cap6, 1650 * MiB, 16 * MiB, /*usage_type=*/1u,
+                                    2852 * MiB, 5246 * MiB);
+                                assert(!d81.spill);
+
+                                // 5) 8+ GB GPU: never spills regardless of live/usage
+                                const auto d8 = EvaluateSpillover(
+                                    cap8, 4000 * MiB, 64 * MiB, /*usage_type=*/0u,
+                                    7500 * MiB, 7800 * MiB);
+                                assert(!d8.spill);
+
+                                // 6) Explicit BB_DIRECT_BUF_VRAM_MB=0 always spills
+                                const auto d0 = EvaluateSpillover(
+                                    0, 0, 4 * MiB, /*usage_type=*/1u, 100 * MiB, 4000 * MiB);
+                                assert(d0.spill && std::strcmp(d0.reason, "cap") == 0);
+
+                                std::puts("Issues #80/#81/#75 DirectBuffers VRAM spillover policy PASS");
                             }
                         }
                     }

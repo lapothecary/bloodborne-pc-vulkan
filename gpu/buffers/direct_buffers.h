@@ -88,6 +88,54 @@ struct StaticDeviceBufInfo {
     u32 resource_id{0};
 };
 
+struct SpilloverDecision {
+    bool spill{false};
+    const char* reason{nullptr};
+};
+
+/// Computes the default DeviceLocal VRAM cap for DirectBuffers given effective VRAM bytes.
+/// - <= 4.5 GiB (e.g. 4 GB GTX 1050 Ti / GTX 1650): 1280 MiB (prevents premature PCIe spillover
+///   of hot world geometry when Texture Quality is lowered, while bounding DirectBuffers below
+///   WDDM's ~3.4 GiB budget so 4 GB high-texture scenes still spill safely before OOM).
+/// - <= 6.5 GiB (e.g. 6 GB GTX 1660 SUPER): 1792 MiB.
+/// - > 6.5 GiB: unlimited (`UINT64_MAX`).
+[[nodiscard]] constexpr u64 ComputeDefaultVramCapBytes(bool is_low_vram,
+                                                       u64 eff_vram_bytes) noexcept {
+    constexpr u64 kLowVram45GiB = (4ULL << 30) + (512ULL << 20);
+    constexpr u64 kMidVram65GiB = (6ULL << 30) + (512ULL << 20);
+    if (is_low_vram || (eff_vram_bytes > 0ULL && eff_vram_bytes <= kLowVram45GiB)) {
+        return 1280ULL << 20;
+    }
+    if (eff_vram_bytes > 0ULL && eff_vram_bytes <= kMidVram65GiB) {
+        return 1792ULL << 20;
+    }
+    return UINT64_MAX;
+}
+
+/// Evaluates whether a new DirectBuffers allocation should spill to `HostUncached` system RAM.
+/// Hot immutable world geometry (`usage_type == 1`: `DirectImmutableBuf` FLVER VB/IB/materials)
+/// keeps fast DeviceLocal VRAM up to 80% of live OS VRAM budget (matching TextureCache pressure),
+/// whereas transient/default/dynamic buffers (`usage_type != 1`) spill earlier at 72% budget.
+[[nodiscard]] constexpr SpilloverDecision EvaluateSpillover(u64 cap_bytes,
+                                                            u64 live_device_local,
+                                                            u64 alloc_size, u8 usage_type,
+                                                            u64 vram_usage,
+                                                            u64 vram_budget) noexcept {
+    if (cap_bytes == UINT64_MAX) {
+        return {};
+    }
+    const bool over_cap = (cap_bytes == 0ULL) || (live_device_local + alloc_size > cap_bytes);
+    if (over_cap) {
+        return {true, "cap"};
+    }
+    const bool is_immutable_geom = (usage_type == 1u);
+    const u64 pct = is_immutable_geom ? 80ULL : 72ULL;
+    if (vram_budget > 0ULL && (vram_usage + alloc_size) * 100ULL >= vram_budget * pct) {
+        return {true, is_immutable_geom ? "80%-budget" : "72%-budget"};
+    }
+    return {};
+}
+
 void SetActiveCaches(BufferCache* buf_cache, TextureCache* tex_cache) noexcept;
 [[nodiscard]] bool HasPendingEvents() noexcept;
 void DrainEvents(std::vector<Event>& out);
@@ -475,8 +523,8 @@ private:
     void RetireOverlapping(VAddr addr, u64 size, bool clear_global_owned = true);
     void ReclaimCompleted() noexcept;
     [[nodiscard]] std::unique_ptr<Buffer> CreateManagedBuffer(
-        VAddr addr, u64 vk_alloc_size, std::string_view debug_name, u64& batch_vram_usage,
-        u64 batch_vram_budget);
+        VAddr addr, u64 vk_alloc_size, u8 usage_type, std::string_view debug_name,
+        u64& batch_vram_usage, u64 batch_vram_budget);
     void ClearMruFor(const Buffer* buf) noexcept;
     void UpdateMruEntry(VAddr base_addr, u64 alloc_size, const Buffer* buf,
                         u64 base_offset) noexcept;
