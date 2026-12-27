@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -46,6 +48,7 @@ extern "C" void runtime_wait_report(double frames);
 #include "bbport_item_spawner.h"
 #include "bbport_respec.h"
 #include "bbport_cheats.h"
+#include "common/path_util.h"
 #include "coop_ui/bbport_god_menu_grimoire.h"
 #include "coop_ui/bbport_grimoire_art.h"
 #include "sdl_window.h"
@@ -306,6 +309,7 @@ bool IsAbTelemetrySnapshotActive() noexcept;
 void GetAbTelemetrySnapshotUiState(int& out_state, std::uint32_t& out_progress,
                                    std::uint32_t& out_target, std::uint32_t& out_last_id,
                                    bool& out_has_text) noexcept;
+std::string GetLastAbTelemetrySnapshotPath();
 std::string CopyLastAbTelemetrySnapshot();
 void AbSnapshotNotePresent(float ms) noexcept;
 void TickAbTelemetrySnapshot(HudBreakdown& h);
@@ -5543,6 +5547,17 @@ void DrawSettingsTabBody(bool& keep_open) {
                 StartAbTelemetrySnapshot();
                 GetAbTelemetrySnapshotUiState(ab_state, ab_prog, ab_target, ab_last_id, ab_has_text);
             }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "%s",
+                    BbSettings::MenuText(
+                        "Captures 120 clean frames (after 15f warmup) with zero profiling overhead: "
+                        "all F9 X-Ray CPU/GPU/RHI/HW metrics + all 8 GPU-Driven modules. Appends "
+                        "every snapshot cleanly to a dedicated logs/ab_snapshots_*.txt file.",
+                        "Снимает 120 чистых кадров (после 15f прогрева) без оверхеда профилировщика: "
+                        "всю телеметрию F9 (CPU/GPU/RHI/сенсоры) + все 8 модулей GPU-Driven. "
+                        "Сохраняет каждый снимок в отдельный чистый файл logs/ab_snapshots_*.txt."));
+            }
             ImGui::SameLine();
             ImGui::BeginDisabled(!ab_has_text);
             static double ab_snap_copied_until = 0.0;
@@ -5568,9 +5583,21 @@ void DrawSettingsTabBody(bool& keep_open) {
                                                         "Сбор... %u/%uf"),
                                    ab_prog, ab_target);
             } else if (ab_last_id > 0u) {
+                const std::string ab_path = GetLastAbTelemetrySnapshotPath();
+                const auto slash = ab_path.find_last_of("/\\");
+                const std::string short_ab =
+                    (slash != std::string::npos) ? ab_path.substr(slash + 1) : ab_path;
                 ImGui::SameLine();
-                ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f),
-                                   "OK: [AB-SNAPSHOT #%u]", ab_last_id);
+                if (!short_ab.empty()) {
+                    ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f),
+                                       "OK: #%u -> %s", ab_last_id, short_ab.c_str());
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%s", ab_path.c_str());
+                    }
+                } else {
+                    ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f),
+                                       "OK: [AB-SNAPSHOT #%u]", ab_last_id);
+                }
             }
             if (ImGui::GetTime() < ab_snap_copied_until) {
                 ImGui::SameLine();
@@ -8362,6 +8389,17 @@ public:
         cv.notify_one();
     }
 
+    void EnqueueFileAppend(std::string path, std::string text) {
+        if (path.empty() || text.empty()) {
+            return;
+        }
+        {
+            std::scoped_lock lk{job_mutex};
+            pending_file_appends.emplace_back(std::move(path), std::move(text));
+        }
+        cv.notify_one();
+    }
+
     void EnqueueThreadCpuAndFlush(bool sample_cpu, std::uint64_t frames, double window_sec,
                                   bool print_cpu, std::string stdout_text = {}) {
         {
@@ -8418,6 +8456,7 @@ private:
         while (true) {
             std::string hud_file_text;
             std::string stdout_log;
+            std::vector<std::pair<std::string, std::string>> file_appends;
             bool do_hud_file = false;
             bool do_cpu = false;
             std::uint64_t cpu_frames = 0;
@@ -8430,7 +8469,8 @@ private:
                 std::unique_lock lk{job_mutex};
                 auto has_work = [this] {
                     return stop || has_hud_file || pending_cpu_sample || pending_stdout_flush ||
-                           !pending_stdout_log.empty() || wake_sensors;
+                           !pending_stdout_log.empty() || !pending_file_appends.empty() ||
+                           wake_sensors;
                 };
                 // When HUD/telemetry is off, sleep indefinitely with zero NVML/PDH timer wakeups.
                 if (BbStats::HudTelemetryActive()) {
@@ -8455,6 +8495,9 @@ private:
                 if (!pending_stdout_log.empty()) {
                     stdout_log = std::move(pending_stdout_log);
                     pending_stdout_log.clear();
+                }
+                if (!pending_file_appends.empty()) {
+                    file_appends.swap(pending_file_appends);
                 }
                 if (pending_cpu_sample) {
                     do_cpu = true;
@@ -8534,6 +8577,19 @@ private:
 #endif
                 if (FILE* f = std::fopen("logs/bb_frame_hud.txt", "w")) {
                     std::fputs(hud_file_text.c_str(), f);
+                    std::fclose(f);
+                }
+            }
+
+            for (const auto& [fpath, fdata] : file_appends) {
+                std::error_code fec;
+                const std::filesystem::path p{fpath};
+                if (p.has_parent_path()) {
+                    std::filesystem::create_directories(p.parent_path(), fec);
+                }
+                if (FILE* f = std::fopen(fpath.c_str(), "a")) {
+                    std::fwrite(fdata.data(), 1, fdata.size(), f);
+                    std::fflush(f);
                     std::fclose(f);
                 }
             }
@@ -8697,6 +8753,7 @@ private:
     bool has_hud_file = false;
     std::string pending_hud_file;
     std::string pending_stdout_log;
+    std::vector<std::pair<std::string, std::string>> pending_file_appends;
     bool pending_cpu_sample = false;
     std::uint64_t pending_cpu_frames = 0;
     double pending_cpu_window = 0.0;
@@ -10993,11 +11050,113 @@ void UpdateHudBreakdown(HudBreakdown& h) {
 
 namespace {
 
+struct AbThreadCpuSample {
+    int tid{0};
+    std::uint64_t runtime_ns{0};
+    char name[24]{};
+};
+
+std::string FormatAbTimestamp(bool iso) {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t now_t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_now{};
+#ifdef _WIN32
+    localtime_s(&tm_now, &now_t);
+#else
+    localtime_r(&now_t, &tm_now);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof(buf), iso ? "%Y-%m-%d %H:%M:%S" : "%Y%m%d_%H%M%S", &tm_now);
+    return std::string(buf);
+}
+
+std::string CreateAbSnapshotSessionFilePath() {
+    std::error_code ec;
+    std::filesystem::path log_dir{"logs"};
+    if (!std::filesystem::is_directory(log_dir, ec) &&
+        !std::filesystem::create_directories(log_dir, ec)) {
+        log_dir = Common::FS::GetUserPath(Common::FS::PathType::LogDir);
+        std::filesystem::create_directories(log_dir, ec);
+    }
+    const std::string stamp = FormatAbTimestamp(false);
+    std::filesystem::path candidate = log_dir / ("ab_snapshots_" + stamp + ".txt");
+    for (int suffix = 2; std::filesystem::exists(candidate, ec) && suffix < 1000; ++suffix) {
+        candidate = log_dir / ("ab_snapshots_" + stamp + "_" + std::to_string(suffix) + ".txt");
+    }
+    return candidate.string();
+}
+
+#ifndef _WIN32
+std::vector<AbThreadCpuSample> CaptureLinuxThreadCpuSamples() {
+    static const long clk_tck = std::max<long>(1, sysconf(_SC_CLK_TCK));
+    std::vector<AbThreadCpuSample> samples;
+    samples.reserve(64);
+    if (DIR* dir = opendir("/proc/self/task")) {
+        char path[128];
+        char buf[512];
+        while (struct dirent* ent = readdir(dir)) {
+            if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
+                continue;
+            }
+            const int tid = std::atoi(ent->d_name);
+            if (tid <= 0) {
+                continue;
+            }
+            std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+            const int fd = open(path, O_RDONLY);
+            if (fd < 0) {
+                continue;
+            }
+            const ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n <= 0) {
+                continue;
+            }
+            buf[n] = '\0';
+            const char* rparen = std::strrchr(buf, ')');
+            if (!rparen || rparen[1] == '\0') {
+                continue;
+            }
+            const char* p = rparen + 2;
+            for (int field = 0; field < 11 && *p; ++field) {
+                while (*p == ' ') ++p;
+                while (*p && *p != ' ') ++p;
+            }
+            char* endp = nullptr;
+            const unsigned long long utime = std::strtoull(p, &endp, 10);
+            if (!endp || endp == p) {
+                continue;
+            }
+            const unsigned long long stime = std::strtoull(endp, &endp, 10);
+            AbThreadCpuSample row{};
+            row.tid = tid;
+            row.runtime_ns =
+                static_cast<std::uint64_t>((double(utime + stime) * 1e9) / double(clk_tck));
+            const char* lparen = std::strchr(buf, '(');
+            if (lparen && rparen > lparen + 1) {
+                const std::size_t len = std::min<std::size_t>(
+                    static_cast<std::size_t>(rparen - lparen - 1), sizeof(row.name) - 1);
+                std::memcpy(row.name, lparen + 1, len);
+                row.name[len] = '\0';
+            }
+            if (row.name[0] == '\0') {
+                std::snprintf(row.name, sizeof(row.name), "tid:%d", tid);
+            }
+            samples.push_back(row);
+        }
+        closedir(dir);
+    }
+    return samples;
+}
+#endif
+
 struct AbRawSnapshot {
     std::chrono::steady_clock::time_point tp{};
     std::uint64_t tsc{0};
     std::uint64_t frames{0};
     std::uint64_t fg_frames{0};
+    std::uint64_t fg_hudless{0};
+    std::uint64_t fg_dispatches{0};
     std::uint64_t draws{0};
     std::uint64_t dispatches{0};
     std::uint64_t submits{0};
@@ -11023,6 +11182,22 @@ struct AbRawSnapshot {
     std::uint64_t b_wait_res_cyc{0};
     std::uint64_t fpso_hits{0};
     std::uint64_t fpso_full{0};
+    std::uint64_t faults{0};
+    std::uint64_t eop{0};
+    std::uint64_t native_buf_hits{0};
+    std::uint64_t native_buf_misses{0};
+    std::uint64_t native_tex_hits{0};
+    std::uint64_t native_tex_misses{0};
+    std::uint64_t native_stream_draws{0};
+    std::uint64_t legacy_stream_draws{0};
+    std::uint64_t desc_saved{0};
+    std::uint64_t desc_total{0};
+    std::uint64_t dont_care_passes{0};
+    std::uint64_t total_render_passes{0};
+    std::uint64_t async_comp_submits{0};
+    std::uint64_t async_comp_busy_ns{0};
+    std::uint64_t async_comp_vsm{0};
+    std::uint64_t async_comp_bloom{0};
     std::uint64_t hw_busy_ns{0};
     std::uint64_t hw_gap_ns{0};
     std::uint64_t hw_inter_gap_ns{0};
@@ -11033,6 +11208,9 @@ struct AbRawSnapshot {
     std::array<std::uint64_t, BbSections::Count> cb{};
     bool main_xray_ok{false};
     std::array<std::uint64_t, 5> main_xray_buckets{}; // 0=AdhocDraw,1=MoveMap,2=GfxLoc,3=Havok,4=Misc
+#ifndef _WIN32
+    std::vector<AbThreadCpuSample> thread_cpu{};
+#endif
     Vulkan::ShadowMdiGlobalTelemetry shadow_mdi{};
     Vulkan::GbufMdiGlobalTelemetry gbuf_mdi{};
     Vulkan::BindlessRegistry::GlobalTelemetry bindless{};
@@ -11047,6 +11225,8 @@ AbRawSnapshot CaptureAbRawSnapshot() noexcept {
     s.tsc = __rdtsc();
     s.frames = BbStats::frame_number.load(std::memory_order_relaxed);
     s.fg_frames = BbStats::fg_interpolated_frames.load(std::memory_order_relaxed);
+    s.fg_hudless = BbStats::fg_hudless_frames.load(std::memory_order_relaxed);
+    s.fg_dispatches = BbStats::fg_total_dispatches.load(std::memory_order_relaxed);
     s.draws = BbStats::draws.load(std::memory_order_relaxed);
     s.dispatches = BbStats::dispatches.load(std::memory_order_relaxed);
     s.submits = Vulkan::Scheduler::recorded_submissions.load(std::memory_order_relaxed);
@@ -11074,6 +11254,22 @@ AbRawSnapshot CaptureAbRawSnapshot() noexcept {
     s.b_wait_res_cyc = BbSections::stage_b_wait_res_cycles.load(std::memory_order_relaxed);
     s.fpso_hits = BbSections::fast_pso_hits.load(std::memory_order_relaxed);
     s.fpso_full = BbSections::fast_pso_full.load(std::memory_order_relaxed);
+    s.faults = BbStats::tracker_faults_total.load(std::memory_order_relaxed);
+    s.eop = BbStats::legacy_eop_decoded.load(std::memory_order_relaxed);
+    s.native_buf_hits = BbStats::native_buf_hits.load(std::memory_order_relaxed);
+    s.native_buf_misses = BbStats::native_buf_misses.load(std::memory_order_relaxed);
+    s.native_tex_hits = BbStats::native_tex_hits.load(std::memory_order_relaxed);
+    s.native_tex_misses = BbStats::native_tex_misses.load(std::memory_order_relaxed);
+    s.native_stream_draws = BbStats::native_stream_draws.load(std::memory_order_relaxed);
+    s.legacy_stream_draws = BbStats::legacy_stream_draws.load(std::memory_order_relaxed);
+    s.desc_saved = BbStats::desc_push_saved.load(std::memory_order_relaxed);
+    s.desc_total = BbStats::desc_push_total.load(std::memory_order_relaxed);
+    s.dont_care_passes = BbStats::dont_care_passes.load(std::memory_order_relaxed);
+    s.total_render_passes = BbStats::total_render_passes.load(std::memory_order_relaxed);
+    s.async_comp_submits = BbStats::async_compute_submits.load(std::memory_order_relaxed);
+    s.async_comp_busy_ns = BbStats::async_compute_busy_ns.load(std::memory_order_relaxed);
+    s.async_comp_vsm = BbStats::async_compute_vsm_waves.load(std::memory_order_relaxed);
+    s.async_comp_bloom = BbStats::async_compute_bloom_waves.load(std::memory_order_relaxed);
     s.hw_busy_ns = BbStats::hw_gpu_busy_ns.load(std::memory_order_relaxed);
     s.hw_gap_ns = BbStats::hw_gpu_gap_ns.load(std::memory_order_relaxed);
     s.hw_inter_gap_ns = BbStats::hw_gpu_inter_gap_ns.load(std::memory_order_relaxed);
@@ -11116,6 +11312,9 @@ AbRawSnapshot CaptureAbRawSnapshot() noexcept {
             s.main_xray_buckets[bi] += cyc;
         }
     }
+#ifndef _WIN32
+    s.thread_cpu = CaptureLinuxThreadCpuSamples();
+#endif
     s.shadow_mdi = Vulkan::VkShadowMdiPass::SnapshotTelemetryGlobal();
     s.gbuf_mdi = Vulkan::VkGbufMdiPass::SnapshotTelemetryGlobal();
     s.bindless = Vulkan::BindlessRegistry::SnapshotTelemetryGlobal();
@@ -11148,6 +11347,7 @@ struct AbTelemetryBench {
     double ms_sq_sum{0.0};
     std::array<float, 256> ms_samples{};
     std::uint32_t ms_count{0};
+    std::string session_file_path;
     std::string last_text;
 };
 
@@ -11376,13 +11576,24 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
                             !Vulkan::BindlessRegistry::IsAvailableGlobal();
     const bool gb_hiz_env = Vulkan::GetGbufHiZEnvEnabled();
     const bool gb_hiz_cfg = cfg.dbg_gbuf_mdi_hiz_enable.load(std::memory_order_relaxed);
+    const bool gb_lod_env = Vulkan::GetGbufLodEnvEnabled();
+    const bool gb_lod_cfg = cfg.dbg_gbuf_mdi_gpu_lod_enable.load(std::memory_order_relaxed);
     const char* gb_str =
         gb_mode == Vulkan::GbufMdiMode::Off ? "OFF(env=0)"
         : gb_mode == Vulkan::GbufMdiMode::DryRunAudit ? "AUDIT(env=2)"
         : gb_force ? "OFF(ForceLegacy)"
         : gb_blocked ? "OFF(Target/Bindless)"
-        : (gb_hiz_env && gb_hiz_cfg) ? "ON+HiZ"
-                                     : "ON(HiZ=OFF)";
+                     : "ON";
+    const char* hiz_str =
+        !gb_hiz_env ? "OFF(env=0)"
+        : gb_force ? "OFF(GbufLegacy)"
+        : !gb_hiz_cfg ? "OFF(ForceLegacy)"
+                      : "ON";
+    const char* lod_str =
+        !gb_lod_env ? "OFF(env=0)"
+        : (gb_force && sh_force) ? "OFF(MdiLegacy)"
+        : !gb_lod_cfg ? "OFF(ForceLegacy)"
+                      : "ON";
     const char* bl_str =
         !b.bindless.available ? "OFF"
         : (b.bindless.mode == Vulkan::BindlessMode::Active ? "ON" : "AUDIT");
@@ -11397,27 +11608,33 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
     const auto skin_mode = b.gpu_skinning.mode;
     const bool skin_force = cfg.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed);
     const char* skin_str =
-        skin_mode == Vulkan::GpuSkinningMode::Off ? "Off"
-        : skin_mode == Vulkan::GpuSkinningMode::Audit ? "Audit"
-        : skin_force ? "LEGACY"
+        skin_mode == Vulkan::GpuSkinningMode::Off ? "OFF(env=0)"
+        : skin_mode == Vulkan::GpuSkinningMode::Audit ? "AUDIT(env=2)"
+        : skin_force ? "OFF(ForceLegacy)"
                      : "ON";
     const auto skin_gb_mode = b.gpu_skinning.gbuf_mode;
     const bool skin_gb_force = cfg.dbg_skin_gbuf_force_legacy.load(std::memory_order_relaxed);
     const char* skin_gb_str =
         (skin_mode == Vulkan::GpuSkinningMode::Off ||
-         skin_gb_mode == Vulkan::GpuSkinGbufMode::Off) ? "Off"
+         skin_gb_mode == Vulkan::GpuSkinGbufMode::Off) ? "OFF(env=0)"
         : (skin_mode == Vulkan::GpuSkinningMode::Audit ||
-           skin_gb_mode == Vulkan::GpuSkinGbufMode::Audit) ? "Audit"
-        : skin_gb_force ? "LEGACY"
+           skin_gb_mode == Vulkan::GpuSkinGbufMode::Audit) ? "AUDIT(env=2)"
+        : skin_force ? "OFF(SkinLegacy)"
+        : skin_gb_force ? "OFF(ForceLegacy)"
                         : "ON";
     const bool skin_vel_env = Vulkan::IsGpuSkinVelEnvEnabledGlobal();
     const bool skin_vel_force = cfg.dbg_skin_vel_force_legacy.load(std::memory_order_relaxed);
     const char* skin_vel_str =
-        (skin_mode == Vulkan::GpuSkinningMode::Off || !skin_vel_env) ? "Off"
-        : (skin_mode == Vulkan::GpuSkinningMode::Audit) ? "Audit"
-        : !BbSettings::NativePostFxActive() ? "LEGACY(Yebis2)"
-        : skin_vel_force ? "LEGACY"
+        (skin_mode == Vulkan::GpuSkinningMode::Off || !skin_vel_env) ? "OFF(env=0)"
+        : (skin_mode == Vulkan::GpuSkinningMode::Audit) ? "AUDIT(env=2)"
+        : !BbSettings::NativePostFxActive() ? "OFF(Yebis2)"
+        : skin_force ? "OFF(SkinLegacy)"
+        : skin_vel_force ? "OFF(ForceLegacy)"
                          : "ON";
+    const int legacy_toggle_cnt =
+        (sh_force ? 1 : 0) + (gb_force ? 1 : 0) + (cl_force ? 1 : 0) + (skin_force ? 1 : 0) +
+        (skin_gb_force ? 1 : 0) + (skin_vel_force ? 1 : 0) + (!gb_hiz_cfg ? 1 : 0) +
+        (!gb_lod_cfg ? 1 : 0);
     static constexpr const char* kSqNames[5] = {"Off", "Low", "Default", "High", "Ultra"};
     const int sq_idx = std::clamp(cfg.shadow_quality.load(std::memory_order_relaxed), 0, 4);
     const char* dyn_sh_name =
@@ -11426,41 +11643,153 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
     const std::string loc_label = BbGuestHooks::CurrentLocationLabel();
     const std::string loc_pose = BbGuestHooks::CurrentLocationTelemetrySuffix();
     const bool ns_on = bb_native_stream::Enabled();
+    const std::string stamp_iso = FormatAbTimestamp(true);
+
+    // Extra F9 / 15s-HUD metrics computed over the exact 120f window
+    const double base_fps = double(df) / dt;
+    const double base_frame_ms = (dt * 1000.0) / double(df);
+    const double low1_fps = p99_ms > 0.05f ? (1000.0 / double(p99_ms)) : 0.0;
+    const double cpu_sum_ms = c1_work_ms + a_total_ms + b_total_ms;
+    const double gpu_busy_pct =
+        base_frame_ms > 0.05 ? std::clamp(100.0 * gpu_busy / base_frame_ms, 0.0, 100.0) : 0.0;
+    const double b_busy_pct =
+        base_frame_ms > 0.05 ? std::clamp(100.0 * b_total_ms / base_frame_ms, 0.0, 100.0) : 0.0;
+    const double pipe_drains_pf = double(d64(b.pipe_drains, a.pipe_drains)) * inv_f;
+    const double res_wakes_pf = double(d64(b.res_wakes, a.res_wakes)) * inv_f;
+    const double faults_ps = double(d64(b.faults, a.faults)) / dt;
+    const double eop_pf = double(d64(b.eop, a.eop)) * inv_f;
+    const std::uint64_t dh = d64(b.native_buf_hits, a.native_buf_hits);
+    const std::uint64_t dm = d64(b.native_buf_misses, a.native_buf_misses);
+    const double nat_buf_pct = (dh + dm) > 0u ? (100.0 * double(dh) / double(dh + dm)) : 0.0;
+    const std::uint64_t dth = d64(b.native_tex_hits, a.native_tex_hits);
+    const std::uint64_t dtm = d64(b.native_tex_misses, a.native_tex_misses);
+    const double nat_tex_pct = (dth + dtm) > 0u ? (100.0 * double(dth) / double(dth + dtm)) : 0.0;
+    const std::uint64_t dns = d64(b.native_stream_draws, a.native_stream_draws);
+    const std::uint64_t dls = d64(b.legacy_stream_draws, a.legacy_stream_draws);
+    const double nat_strm_pct = (dns + dls) > 0u ? (100.0 * double(dns) / double(dns + dls)) : 0.0;
+    const std::uint64_t dds = d64(b.desc_saved, a.desc_saved);
+    const std::uint64_t ddt = d64(b.desc_total, a.desc_total);
+    const double desc_saved_pct = ddt > 0u ? (100.0 * double(dds) / double(ddt)) : 0.0;
+    const std::uint64_t d_dc = d64(b.dont_care_passes, a.dont_care_passes);
+    const std::uint64_t d_rp = d64(b.total_render_passes, a.total_render_passes);
+    const double ac_busy_ms = ns_to_ms(d64(b.async_comp_busy_ns, a.async_comp_busy_ns));
+    const double ac_sub_pf = double(d64(b.async_comp_submits, a.async_comp_submits)) * inv_f;
+    const std::uint64_t d_ac_vsm = d64(b.async_comp_vsm, a.async_comp_vsm);
+    const std::uint64_t d_ac_bloom = d64(b.async_comp_bloom, a.async_comp_bloom);
+
+    const double a_fpso_sig_ms = cyc_to_ms(dca[BbSections::AFpsoSig]);
+    const double a_fpso_flat_ms = cyc_to_ms(dca[BbSections::AFpsoFlat]);
+    const double a_fpso_match_ms = cyc_to_ms(dca[BbSections::AFpsoMatch]);
+    const double a_cull_batch_ms = cyc_to_ms(dca[BbSections::ACullBatch]);
+    const double a_cull_micro_ms = cyc_to_ms(dca[BbSections::ACullMicro]);
+    const double a_cull_vsm_ms = cyc_to_ms(dca[BbSections::ACullVsm]);
+    const double a_cull_light_ms = cyc_to_ms(dca[BbSections::ACullLight]);
+    const double a_cull_vel_ms = cyc_to_ms(dca[BbSections::ACullVel]);
+    const double a_cull_vfx_ms = cyc_to_ms(dca[BbSections::ACullVfx]);
+    const double b_occ_sort_ms =
+        cyc_to_ms(a_pipelined ? dcb[BbSections::BOccSort] : dca[BbSections::BOccSort]);
+    const double b_draw_emit_ms =
+        cyc_to_ms(a_pipelined ? dcb[BbSections::BDrawEmit] : dca[BbSections::BDrawEmit]);
+
+    // Bottleneck verdict over the 120f window (mirrors F9 LIMIT logic)
+    const char* limit_name = "GPU";
+    double limit_ms = gpu_busy;
+    if (cap_limit > 0 && c1_cap_ms >= 0.40) {
+        limit_name = "FPS Cap";
+        limit_ms = base_frame_ms;
+    } else {
+        struct Cand { const char* name; double ms; };
+        const Cand cands[] = {
+            {"GPU", gpu_busy},
+            {"CPU 1 (Game Engine)", c1_work_ms},
+            {a_pipelined ? (ns_on ? "CPU 2 (Native Stream)" : "CPU 2 (Stage A)")
+                         : "CPU 2 (Unified)", a_total_ms},
+            {ns_on ? "CPU 3 (Vulkan Record)" : "CPU 3 (Stage B)", b_total_ms},
+        };
+        limit_name = cands[0].name;
+        limit_ms = cands[0].ms;
+        for (const auto& c : cands) {
+            if (c.ms > limit_ms) {
+                limit_name = c.name;
+                limit_ms = c.ms;
+            }
+        }
+    }
+
+    char fg_str[64] = "";
+    if (d_fg > 0u) {
+        const int fg_mult = std::clamp(BbStats::fg_multiplier.load(std::memory_order_relaxed), 2, 4);
+        const int fg_be = BbStats::fg_backend.load(std::memory_order_relaxed);
+        const std::uint64_t d_fgh = d64(b.fg_hudless, a.fg_hudless);
+        const std::uint64_t d_fgd = d64(b.fg_dispatches, a.fg_dispatches);
+        const double hudless_pct = d_fgd > 0u ? (100.0 * double(d_fgh) / double(d_fgd)) : 0.0;
+        std::snprintf(fg_str, sizeof(fg_str), " | FG=%s %dx (Base %.1f FPS, HUDless %.0f%%)",
+                      fg_be == 2 ? "DLSS" : "FSR3", fg_mult, base_fps, hudless_pct);
+    } else if (const int fg_eff = BbSettings::EffectiveFrameGen();
+               fg_eff != BbSettings::FrameGenOff) {
+        std::snprintf(fg_str, sizeof(fg_str), " | FG=%s(idle)",
+                      BbSettings::IsDlssFrameGen(fg_eff) ? "DLSS" : "FSR3");
+    }
+    char ll_str[48] = "";
+    {
+        const int ll_b = cfg.low_latency_backend.load(std::memory_order_relaxed);
+        const int ll_m = Vulkan::LowLatency::EffectiveMode(
+            ll_b, cfg.low_latency.load(std::memory_order_relaxed));
+        const std::uint32_t pc_us = BbStats::reflex_pc_latency_us.load(std::memory_order_relaxed);
+        if (ll_b == BbSettings::LowLatencyBackendNvReflex) {
+            const char* m_str = ll_m == BbSettings::LowLatencyBoost ? "+Boost"
+                                : (ll_m == BbSettings::LowLatencyOn ? "On" : "Off");
+            if (ll_m != BbSettings::LowLatencyOff && pc_us > 0u) {
+                std::snprintf(ll_str, sizeof(ll_str), " | Reflex=%s (%.1fms PC)", m_str,
+                              double(pc_us) / 1000.0);
+            } else {
+                std::snprintf(ll_str, sizeof(ll_str), " | Reflex=%s", m_str);
+            }
+        } else if (ll_b == BbSettings::LowLatencyBackendAmdAntiLag) {
+            std::snprintf(ll_str, sizeof(ll_str), " | AntiLag2=%s",
+                          ll_m != BbSettings::LowLatencyOff ? "On" : "Off");
+        }
+    }
 
     std::string out;
-    out.reserve(4096u);
+    out.reserve(6144u);
     AppendLogFmt(
         out,
-        "\n=== [AB-SNAPSHOT #%u BEGIN] ===\n"
-        "Mode: ShadowMDI=%s | GbufMDI=%s | Bindless=%s | ClusteredLights=%s | GpuSkinning=%s | "
-        "SkinGbuf=%s | SkinVel=%s | ShadowQuality=%s/%s | "
-        "Res=%dx%d->%dx%d | Cap=%d | Up=%s (%s) | Loc=%s%s\n"
-        "Perf (%lluf / %.2fs): FPS=%.1f (%.2f ms/f, Jit %.2f ms, p50=%.2f p95=%.2f p99=%.2f max=%.2f) | "
-        "Draws/f=%.1f | Disp/f=%.1f | Subm/f=%.1f\n"
+        "\n=== [AB-SNAPSHOT #%u BEGIN] (%s) ===\n"
+        "Mode (%d/8 Legacy): ShadowMDI=%s | GbufMDI=%s | GbufHiZ=%s | GbufLOD=%s | Bindless=%s | "
+        "ClusteredLights=%s | GpuSkinning=%s | SkinGbuf=%s | SkinVel=%s\n"
+        "Scene: ShadowQuality=%s/%s | Res=%dx%d->%dx%d | Cap=%d | Up=%s (%s)%s%s | Loc=%s%s\n"
+        "Perf (%lluf / %.2fs): FPS=%.1f (%.2f ms/f, 1%%Low=%.1f, Jit=%.2f ms, "
+        "p50=%.2f p95=%.2f p99=%.2f max=%.2f) | Draws/f=%.1f | Disp/f=%.1f | Subm/f=%.1f\n"
+        "Summary: LIMIT=%s (%.2f ms) | CPU_Sum(1+2+3)=%.2f ms | HW_GPU_Busy=%.2f ms (%.0f%% of frame)\n"
+        "RHI Health (120f): Faults=%.1f/s | EoP=%.1f/f | PipeDrains=%.1f/f | B-Busy=%.0f%% | "
+        "NatBuf=%.1f%% | NatTex=%.1f%% | NatStrm=%.1f%% | DescSaved=%.1f%% | DontCare=%llu/%llu | "
+        "AsyncComp=%.2f ms (Sub=%.1f/f, VSM=+%llu, Bloom=+%llu)\n"
         "CPU 1 Game Engine: Work %.2f ms (AdhocDraw %.2f | MoveMap %.2f | GfxLoc %.2f | Havok %.2f | Misc %.2f) | "
         "ThreadSync %.2f | FpsCapSleep %.2f | LLSleep %.2f | GnmWait %.2f ms\n"
         "%s: Total %.2f ms -> [%s %.2f | %s %.2f | %s %.2f | %s %.2f | %s %.2f]\n"
         "%s: Total %.2f ms -> [3a.Buffers %.2f | 3b.Tex+Desc %.2f | 3c.Pass+Draw+Disp %.2f | 3d.Tasks %.2f | %s %.2f]\n"
-        "PipeXRay/f: Pkts %.0f (Tasks %.0f, Resolve %.0f / %.2f ms, B_WaitRes %.2f ms) | "
-        "FastPSO %.1f%% (full %.0f/f) | B_Sub[Unpack %.2f DrawMisc %.2f BindBuf %.2f VtxIdx %.2f "
-        "BindTex %.2f PipeBind %.2f PrepSt %.2f BeginRP %.2f EmitVtx %.2f DynSt %.2f Kick %.2f Mot %.2f]\n"
-        "GPU Render Passes (%lluf): TotalBusy %.2f ms | MidBubble %.2f ms | InterWait %.2f ms | PresentSync %.2f ms\n"
-        "  1.Shadow %.2f ms (1a.CSM/Spot %.2f | 1b.VSM/PCF %.2f) | 2.GBuf %.2f ms (2a.World/Chr %.2f | 2b.Foliage %.2f)\n"
-        "  3.SSAO %.2f ms (3a.RawGen %.2f | 3b.Blur/Up %.3f) | 4.DefPBR %.2f ms (4a.Sun/IBL/Local %.2f | 4b.Sky/Fog/Shafts %.2f | 4c.SSGI %.2f)\n"
-        "  5.SSR %.2f ms (5a.Raymarch %.2f | 5b.HiZ/Mips %.2f) | 6.FwdAlpha %.2f ms (6a.Hair/Blood/Water %.2f | 6b.Particles/VFX %.2f)\n"
-        "  7.CompCopy %.2f ms (7a.ParticleCS %.2f | 7b.Copies/HLE %.2f) | %s %.2f ms (8a.DoF %.2f | 8b.MotBlur %.2f | 8c.Bloom/Glow %.2f | 8d.Tonemap/LUT %.2f)\n"
-        "  9.AA/Upscale %.2f ms (9a.Upscaler %.2f) | 10.UI/Present %.2f ms (10a.ScaleformHUD %.2f | 10b.RCAS+Overlay+Flip %.2f)\n"
-        "GPU HW: %.1f W | %d MHz | %d C | DrvBusy %d%% | VRAM Proc %.2f GB (Sys %.2f/%.2f GB)\n",
-        snap_id,
-        sh_str, gb_str, bl_str, cl_str, skin_str, skin_gb_str, skin_vel_str, kSqNames[sq_idx],
-        dyn_sh_name,
+        "PipeXRay/f: Pkts %.0f (Tasks %.0f, Resolve %.0f / %.2f ms, ResWakes %.0f, B_WaitRes %.2f ms) | "
+        "FastPSO %.1f%% (full %.0f/f, Sig %.2f Flat %.2f Match %.2f) | "
+        "A_Cull[Tot %.2f Micro %.2f Vsm %.2f Light %.2f Vel %.2f Vfx %.2f] | "
+        "B_Sub[Unpack %.2f DrawMisc %.2f (OccSort %.2f DrawEmit %.2f) BindBuf %.2f VtxIdx %.2f "
+        "BindTex %.2f PipeBind %.2f PrepSt %.2f BeginRP %.2f EmitVtx %.2f DynSt %.2f Kick %.2f Mot %.2f]\n",
+        snap_id, stamp_iso.c_str(),
+        legacy_toggle_cnt, sh_str, gb_str, hiz_str, lod_str, bl_str, cl_str, skin_str, skin_gb_str,
+        skin_vel_str,
+        kSqNames[sq_idx], dyn_sh_name,
         cfg.active_render_width.load(std::memory_order_relaxed),
         cfg.active_render_height.load(std::memory_order_relaxed),
         out_dim.width, out_dim.height, cap_limit,
         up_label.c_str(), BbSettings::PresetName(BbSettings::RenderPreset()),
-        loc_label.c_str(), loc_pose.c_str(),
-        static_cast<unsigned long long>(df), dt, fps, frame_ms, jitter_ms,
+        fg_str, ll_str, loc_label.c_str(), loc_pose.c_str(),
+        static_cast<unsigned long long>(df), dt, fps, frame_ms, low1_fps, jitter_ms,
         p50_ms, p95_ms, p99_ms, max_ms, draws_pf, disps_pf, submits_pf,
+        limit_name, limit_ms, cpu_sum_ms, gpu_busy, gpu_busy_pct,
+        faults_ps, eop_pf, pipe_drains_pf, b_busy_pct, nat_buf_pct, nat_tex_pct, nat_strm_pct,
+        desc_saved_pct, static_cast<unsigned long long>(d_dc),
+        static_cast<unsigned long long>(d_rp), ac_busy_ms, ac_sub_pf,
+        static_cast<unsigned long long>(d_ac_vsm), static_cast<unsigned long long>(d_ac_bloom),
         c1_work_ms, c1_adhoc, c1_movemap, c1_gfxloc, c1_havok, c1_misc,
         c1_sync_ms, c1_cap_ms, c1_ll_ms, c1_gnm_ms,
         a_pipelined ? (ns_on ? "CPU 2 Native Stream" : "CPU 2 Stage A")
@@ -11474,10 +11803,65 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         ns_on ? "CPU 3 Vulkan Record" : "CPU 3 Stage B",
         b_total_ms, b_buffers_ms, b_tex_desc_ms, b_state_pass_ms, b_tasks_ms,
         ns_on ? "3e.UI+Bridge" : "3e.Packet+Regs", b_packet_misc_ms,
-        pipe_pkts_pf, pipe_tasks_pf, res_pkts_pf, res_busy_ms, b_wait_res_ms,
-        fpso_pct, fpso_full_pf, b_unpack_ms, b_draw_misc_ms, b_bind_buf_ms, b_vtx_idx_ms,
+        pipe_pkts_pf, pipe_tasks_pf, res_pkts_pf, res_busy_ms, res_wakes_pf, b_wait_res_ms,
+        fpso_pct, fpso_full_pf, a_fpso_sig_ms, a_fpso_flat_ms, a_fpso_match_ms,
+        a_cull_batch_ms, a_cull_micro_ms, a_cull_vsm_ms, a_cull_light_ms, a_cull_vel_ms,
+        a_cull_vfx_ms,
+        b_unpack_ms, b_draw_misc_ms, b_occ_sort_ms, b_draw_emit_ms, b_bind_buf_ms, b_vtx_idx_ms,
         b_bind_tex_ms, b_pipe_bind_ms, b_prep_state_ms, b_begin_rp_ms, b_emit_vtx_ms,
-        b_dyn_state_ms, b_kick_ms, b_motion_hle_ms,
+        b_dyn_state_ms, b_kick_ms, b_motion_hle_ms);
+
+#ifndef _WIN32
+    // Exact per-thread OS CPU time over this exact 120f window (matches SampleThreadCpu)
+    if (!a.thread_cpu.empty() && !b.thread_cpu.empty()) {
+        struct TRow {
+            double ms;
+            const char* name;
+        };
+        std::vector<TRow> trows;
+        trows.reserve(b.thread_cpu.size());
+        double all_ms = 0.0;
+        for (const auto& cur : b.thread_cpu) {
+            std::uint64_t prev_ns = 0u;
+            bool found = false;
+            for (const auto& prv : a.thread_cpu) {
+                if (prv.tid == cur.tid) {
+                    prev_ns = prv.runtime_ns;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found || cur.runtime_ns <= prev_ns) {
+                continue;
+            }
+            const double ms = (double(cur.runtime_ns - prev_ns) * 1e-6) * inv_f;
+            if (ms < 0.005) {
+                continue;
+            }
+            all_ms += ms;
+            trows.push_back({ms, cur.name});
+        }
+        std::sort(trows.begin(), trows.end(),
+                  [](const TRow& x, const TRow& y) { return x.ms > y.ms; });
+        AppendLogFmt(out, "Threads CPU (120f OS): All=%.2f ms/f |", all_ms);
+        const std::size_t max_show = std::min<std::size_t>(trows.size(), 10u);
+        for (std::size_t i = 0; i < max_show; ++i) {
+            AppendLogFmt(out, "%s %s %.2f", i ? "," : "", trows[i].name, trows[i].ms);
+        }
+        out += "\n";
+    }
+#endif
+
+    AppendLogFmt(
+        out,
+        "GPU Render Passes (%lluf): TotalBusy %.2f ms | MidBubble %.2f ms | InterWait %.2f ms | PresentSync %.2f ms\n"
+        "  1.Shadow %.2f ms (1a.CSM/Spot %.2f | 1b.VSM/PCF %.2f) | 2.GBuf %.2f ms (2a.World/Chr %.2f | 2b.Foliage %.2f)\n"
+        "  3.SSAO %.2f ms (3a.RawGen %.2f | 3b.Blur/Up %.3f) | 4.DefPBR %.2f ms (4a.Sun/IBL/Local %.2f | 4b.Sky/Fog/Shafts %.2f | 4c.SSGI %.2f)\n"
+        "  5.SSR %.2f ms (5a.Raymarch %.2f | 5b.HiZ/Mips %.2f) | 6.FwdAlpha %.2f ms (6a.Hair/Blood/Water %.2f | 6b.Particles/VFX %.2f)\n"
+        "  7.CompCopy %.2f ms (7a.ParticleCS %.2f | 7b.Copies/HLE %.2f) | %s %.2f ms (8a.DoF %.2f | 8b.MotBlur %.2f | 8c.Bloom/Glow %.2f | 8d.Tonemap/LUT %.2f)\n"
+        "  9.AA/Upscale %.2f ms (9a.Upscaler %.2f) | 10.UI/Present %.2f ms (10a.ScaleformHUD %.2f | 10b.RCAS+Overlay+Flip %.2f)\n"
+        "HW Sensors: CPU=%d%%/%d%% (%d MHz, %d C) | RAM Proc=%.2f GB (Sys %.2f/%.2f GB) | "
+        "GPU=%.0f%%(Drv %d%%) %.1f W | %d MHz | %d C | VRAM Proc %.2f GB (Sys %.2f/%.2f GB)\n",
         static_cast<unsigned long long>(d_hw_f), gpu_busy, gpu_gap, gpu_inter, present_sync_ms,
         cat[0], sub[BbStats::GpuSub_Shadow_CascadeAtlas], sub[BbStats::GpuSub_Shadow_VsmAndPcf],
         cat[1], sub[BbStats::GpuSub_GBuf_WorldAndChr], sub[BbStats::GpuSub_GBuf_FoliageAndCloth],
@@ -11491,7 +11875,10 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         sub[BbStats::GpuSub_Post_BloomGlare], sub[BbStats::GpuSub_Post_TonemapLut],
         cat[8], sub[BbStats::GpuSub_Aa_Upscaler],
         cat[9], sub[BbStats::GpuSub_Ui_ScaleformHud], sub[BbStats::GpuSub_Ui_RcasPresent],
-        h.gpu_power_w, h.gpu_clock_mhz, h.gpu_temp_c, h.gpu_drv_util_pct,
+        h.proc_cpu_pct, h.sys_cpu_pct, h.cpu_clock_mhz, h.cpu_temp_c,
+        h.has_sys_ram ? h.ram_proc_gb : 0.0f, h.has_sys_ram ? h.ram_sys_used_gb : 0.0f,
+        h.has_sys_ram ? h.ram_sys_total_gb : 0.0f,
+        gpu_busy_pct, h.gpu_drv_util_pct, h.gpu_power_w, h.gpu_clock_mhz, h.gpu_temp_c,
         h.vram_proc_gb > 0.01f ? h.vram_proc_gb : h.vram_used_gb, h.vram_used_gb, h.vram_total_gb);
 
     // 1-line slice: [ShadowMDI] (120f deltas)
@@ -11816,16 +12203,19 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
 } // namespace
 
 void StartAbTelemetrySnapshot() noexcept {
-    std::scoped_lock lk{g_ab_bench.mtx};
-    g_ab_bench.state = AbTelemetryBench::State::Warmup;
-    g_ab_bench.warmup_done = 0u;
-    g_ab_bench.capture_done = 0u;
-    g_ab_bench.last_seen_frame = BbStats::frame_number.load(std::memory_order_relaxed);
-    g_ab_bench.ms_sum = 0.0;
-    g_ab_bench.ms_sq_sum = 0.0;
-    g_ab_bench.ms_count = 0u;
-    g_ab_bench.active.store(true, std::memory_order_release);
-    BbSettings::Get().dbg_ab_snapshot_active.store(true, std::memory_order_relaxed);
+    {
+        std::scoped_lock lk{g_ab_bench.mtx};
+        g_ab_bench.state = AbTelemetryBench::State::Warmup;
+        g_ab_bench.warmup_done = 0u;
+        g_ab_bench.capture_done = 0u;
+        g_ab_bench.last_seen_frame = BbStats::frame_number.load(std::memory_order_relaxed);
+        g_ab_bench.ms_sum = 0.0;
+        g_ab_bench.ms_sq_sum = 0.0;
+        g_ab_bench.ms_count = 0u;
+        g_ab_bench.active.store(true, std::memory_order_release);
+        BbSettings::Get().dbg_ab_snapshot_active.store(true, std::memory_order_relaxed);
+    }
+    AsyncTelemetryWorker::Get().WakeForSensors();
 }
 
 bool IsAbTelemetrySnapshotActive() noexcept {
@@ -11849,6 +12239,11 @@ void GetAbTelemetrySnapshotUiState(int& out_state, std::uint32_t& out_progress,
     }
     out_last_id = g_ab_bench.snapshot_seq;
     out_has_text = !g_ab_bench.last_text.empty();
+}
+
+std::string GetLastAbTelemetrySnapshotPath() {
+    std::scoped_lock lk{g_ab_bench.mtx};
+    return g_ab_bench.session_file_path;
 }
 
 std::string CopyLastAbTelemetrySnapshot() {
@@ -11881,6 +12276,8 @@ void TickAbTelemetrySnapshot(HudBreakdown& h) {
     }
     const std::uint64_t cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
     std::string completed_report;
+    std::string file_path;
+    std::string file_payload;
     {
         std::scoped_lock lk{g_ab_bench.mtx};
         if (g_ab_bench.state != AbTelemetryBench::State::Warmup &&
@@ -11921,12 +12318,35 @@ void TickAbTelemetrySnapshot(HudBreakdown& h) {
         completed_report = FormatAbSnapshotReport(seq, g_ab_bench.start, end_snap,
                                                   g_ab_bench.ms_sum, g_ab_bench.ms_sq_sum,
                                                   g_ab_bench.ms_samples.data(), sample_cnt, h);
+        const bool need_file_header = g_ab_bench.session_file_path.empty();
+        if (need_file_header) {
+            g_ab_bench.session_file_path = CreateAbSnapshotSessionFilePath();
+        }
+        file_path = g_ab_bench.session_file_path;
+        if (need_file_header) {
+            const std::string cpu_brand = BbSysInfo::CpuBrandString();
+            const std::string settings_line = BbSysInfo::FormatActiveSettingsLine();
+            AppendLogFmt(
+                file_payload,
+                "================================================================================\n"
+                "Bloodborne PC Vulkan — Manual A/B Telemetry Snapshots (120f Zero-Overhead)\n"
+                "Created: %s | CPU: %s\n"
+                "%s\n"
+                "================================================================================\n",
+                FormatAbTimestamp(true).c_str(),
+                cpu_brand.empty() ? "Unknown CPU" : cpu_brand.c_str(), settings_line.c_str());
+        }
+        file_payload += completed_report;
         g_ab_bench.last_text = completed_report;
         g_ab_bench.state = AbTelemetryBench::State::Done;
         g_ab_bench.active.store(false, std::memory_order_release);
         BbSettings::Get().dbg_ab_snapshot_active.store(false, std::memory_order_relaxed);
     }
     if (!completed_report.empty()) {
+        if (!file_path.empty()) {
+            AsyncTelemetryWorker::Get().EnqueueFileAppend(file_path, std::move(file_payload));
+            AppendLogFmt(completed_report, "[AB-SNAPSHOT] Saved -> %s\n", file_path.c_str());
+        }
         AsyncTelemetryWorker::Get().EnqueueThreadCpuAndFlush(false, 0, 0.0, false,
                                                              std::move(completed_report));
     }
