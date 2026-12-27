@@ -886,7 +886,10 @@ inline void ClassifyGpuSkinGbufSpx(const char16_t* spx, std::size_t slen, u32 ma
         GpuSkinU16ContainsAscii(spx, slen, "Displacement") ||
         GpuSkinU16ContainsAscii(spx, slen, "SOPos") || GpuSkinU16ContainsAscii(spx, slen, "FRPG_") ||
         GpuSkinU16ContainsAscii(spx, slen, "Grass") || GpuSkinU16ContainsAscii(spx, slen, "Snow") ||
-        GpuSkinU16ContainsAscii(spx, slen, "Pom") || GpuSkinU16ContainsAscii(spx, slen, "DOL");
+        GpuSkinU16ContainsAscii(spx, slen, "Pom") || GpuSkinU16ContainsAscii(spx, slen, "DOL") ||
+        GpuSkinU16ContainsAscii(spx, slen, "_Burn") ||
+        GpuSkinU16ContainsAscii(spx, slen, "_Decal") ||
+        GpuSkinU16ContainsAscii(spx, slen, "_ZFeather");
     if (is_excluded || !GpuSkinU16ContainsAscii(spx, slen, "ColDifSpcBumpIbl")) {
         out_rej_kind = 2u;
         return;
@@ -1365,7 +1368,7 @@ struct alignas(16) GpuSkinGbufEntityCb {
     float sh_r[4]{};                   ///< +0x00 (16 B): L1 Spherical Harmonics Red (`out_inst_row + 0x90`)
     float sh_g[4]{};                   ///< +0x10 (16 B): L1 Spherical Harmonics Green (`+0xa0`)
     float sh_b[4]{};                   ///< +0x20 (16 B): L1 Spherical Harmonics Blue (`+0xb0`)
-    float env_w[4]{0.0f, 1.0f, 1.0f, 1.0f}; ///< +0x30 (16 B): `{blend, env1_s, env0_s, RT5.w}` (`item_env+0x14c`)
+    float env_w[4]{0.0f, 1.0f, 1.0f, 1.0f}; ///< +0x30 (16 B): `{blend, env0_s, env1_s, RT5.w}` (`item_env+0x14c`: `x=envMapInterpRatio`, `y=scale0` for `T#30`/`env0`, `z=scale1` for `T#31`/`env1`)
     float blood_alpha_rt1z_dith[4]{0.0f, 1.0f, 1.0f, 0.0f}; ///< +0x40 (16 B): `{blood_amt, inst_alpha, rt1_z, dither_scale}`
     u32 mat_id_u8{0u};                 ///< +0x50 (4 B): Live `LightEnvTable` `lset` (`RT3.w`)
     u32 stencil_ref{0x09u};            ///< +0x54 (4 B): Sealed G-Buffer stencil reference (`0x09` default)
@@ -1377,6 +1380,16 @@ static_assert(alignof(GpuSkinGbufEntityCb) == 16u);
 static_assert(offsetof(GpuSkinGbufEntityCb, env_w) == 48u);
 static_assert(offsetof(GpuSkinGbufEntityCb, blood_alpha_rt1z_dith) == 64u);
 static_assert(offsetof(GpuSkinGbufEntityCb, mat_id_u8) == 80u);
+
+/// Sealed dual-EnvMap IBL blend weights matching `eboot.bin` (`0x22efbf0 -> 0x22f3c40..0x22f3d14`)
+/// and `skin_gbuf_mdi_{opaque,cutout}.frag`:
+///   - `T#30` (`env0`, primary zone cubemap) receives `c_env0 = (1 - blend) * scale0`
+///   - `T#31` (`env1`, secondary/default cubemap) receives `c_env1 = blend * scale1`
+[[nodiscard]] constexpr std::array<float, 2> ComputeGpuSkinEnvBlendWeights(float blend,
+                                                                           float scale0,
+                                                                           float scale1) noexcept {
+    return {(1.0f - blend) * scale0, blend * scale1};
+}
 
 /// CPU-1 / CPU-3 Skinned G-Buffer Dry-Run Audit rejection & coverage breakdown (`[gbuf_audit]`).
 struct GpuSkinGbufAuditStats {

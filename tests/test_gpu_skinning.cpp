@@ -1460,8 +1460,9 @@ static void TestStep32B1GbufContractsAndAudit() {
         assert(b == GpuSkinGbufBucket::CutoutIbl && rk == 0u && !cm);
     }
     {
-        // Excluded character shaders & static DOL shaders stay on legacy.
-        const std::array<std::u16string, 7> excluded{
+        // Excluded character shaders & static DOL shaders stay on legacy
+        // (including specialized `_Burn`, `_Decal`, and `_ZFeather` `.ppo` variants).
+        const std::array<std::u16string, 10> excluded{
             u"GXFlver_ColDifSpcBumpIbl_SSS_Bloody.spx",
             u"GXFlver_ColDifSpcBumpIbl_Skin.spx",
             u"GXFlver_ColDifSpcBumpIbl_Hair.spx",
@@ -1469,6 +1470,9 @@ static void TestStep32B1GbufContractsAndAudit() {
             u"GXFlver_ColDifSpcBumpIbl_Emi.spx",
             u"GXFlver_ColDifSpcBumpIbl_Ghost.spx",
             u"GXFlver_ColDifSpcBumpDOL.spx",
+            u"GXFlver_ColDifSpcBumpIbl_Burn.spx",
+            u"GXFlver_ColDifSpcBumpIbl_Decal.spx",
+            u"GXFlver_ColDifSpcBumpIbl_ZFeather.spx",
         };
         for (const auto& spx : excluded) {
             auto [b, rk, cm] = classify(spx, 1u, 0u);
@@ -1479,6 +1483,22 @@ static void TestStep32B1GbufContractsAndAudit() {
             auto [b, rk, cm] = classify(u"GXFlver_ColDifSpcBumpIbl_Bloody.spx", mf, 0u);
             assert(b == GpuSkinGbufBucket::Fallback && rk == 1u);
         }
+    }
+
+    // 4b. Dual EnvMap IBL blend weights (`T#30` env0 = (1 - blend) * scale0, `T#31` env1 = blend * scale1).
+    {
+        // 99% case: blend == 0.0 -> 100% live primary zone cubemap (env0), 0% secondary/default (env1).
+        constexpr auto w0 = ComputeGpuSkinEnvBlendWeights(0.0f, 1.5f, 0.8f);
+        static_assert(w0[0] == 1.5f && w0[1] == 0.0f);
+
+        // Full secondary blend: blend == 1.0 -> 0% env0, 100% env1.
+        constexpr auto w1 = ComputeGpuSkinEnvBlendWeights(1.0f, 1.5f, 0.8f);
+        static_assert(w1[0] == 0.0f && w1[1] == 0.8f);
+
+        // Partial zone transition: blend == 0.25 -> 0.75 * scale0, 0.25 * scale1.
+        constexpr auto wq = ComputeGpuSkinEnvBlendWeights(0.25f, 2.0f, 0.4f);
+        assert(std::fabs(wq[0] - 1.5f) < 1e-6f);
+        assert(std::fabs(wq[1] - 0.1f) < 1e-6f);
     }
 
     // 5. Sealed Main Scene G-Buffer `stencil_ref` (`game_engine_adhoc_gx.cpp:4862-4872`,

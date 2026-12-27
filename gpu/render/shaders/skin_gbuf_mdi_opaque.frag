@@ -36,7 +36,7 @@ struct GpuSkinGbufEntityCb {
     vec4 sh_r;
     vec4 sh_g;
     vec4 sh_b;
-    vec4 env_w;                 // {blend, env1_s, env0_s, RT5.w}
+    vec4 env_w;                 // {blend, env0_s, env1_s, RT5.w}
     vec4 blood_alpha_rt1z_dith; // {blood_amt, inst_alpha, rt1_z, dither_scale}
     uint mat_id_u8;             // live LightEnvTable compacted index [0..255]
     uint stencil_ref;
@@ -153,27 +153,17 @@ vec3 cube_uv(vec3 r) {
 }
 
 vec4 sample_bindless_grad(uint tex_slot, uint samp_idx, vec2 uv, vec2 ddx, vec2 ddy) {
-    if (samp_idx == 0u) {
-        return textureGrad(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[0]), uv, ddx, ddy);
-    } else if (samp_idx == 1u) {
-        return textureGrad(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[1]), uv, ddx, ddy);
-    } else if (samp_idx == 2u) {
-        return textureGrad(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[2]), uv, ddx, ddy);
-    } else {
-        return textureGrad(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[3]), uv, ddx, ddy);
-    }
+    return textureGrad(
+        sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
+        uv, ddx, ddy);
 }
 
 vec4 sample_paint_grad(uint tex_slot, uint samp_idx, vec2 uv, vec2 ddx, vec2 ddy) {
-    if (samp_idx == 0u) {
-        return textureGrad(sampler2D(paint_texs[nonuniformEXT(tex_slot)], g_bindless_samplers[0]), uv, ddx, ddy);
-    } else if (samp_idx == 1u) {
-        return textureGrad(sampler2D(paint_texs[nonuniformEXT(tex_slot)], g_bindless_samplers[1]), uv, ddx, ddy);
-    } else if (samp_idx == 2u) {
-        return textureGrad(sampler2D(paint_texs[nonuniformEXT(tex_slot)], g_bindless_samplers[2]), uv, ddx, ddy);
-    } else {
-        return textureGrad(sampler2D(paint_texs[nonuniformEXT(tex_slot)], g_bindless_samplers[3]), uv, ddx, ddy);
-    }
+    return textureGrad(
+        sampler2D(paint_texs[nonuniformEXT(tex_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
+        uv, ddx, ddy);
 }
 
 void main() {
@@ -240,8 +230,11 @@ void main() {
         ((det_w != 0.0) ? (det_w * ((det_alb.w * shin_x + det_gs.x) - shin_x) + shin_x) : shin_x) *
         gloss_scale;
 
-    const mediump float c_env0 = ec.env_w.x * ec.env_w.z;
-    const mediump float c_env1 = fma(-ec.env_w.x, ec.env_w.y, ec.env_w.y);
+    // Sealed from eboot.bin 0x22efbf0 -> 0x22f3c40..0x22f3d14 + GXFlver_ColDifSpcBumpIbl_Bloody_Gbuf.ppo:
+    // T#30 (env0, primary zone cubemap) uses (1 - blend) * scale0 (env_w.y);
+    // T#31 (env1, secondary/default cubemap) uses blend * scale1 (env_w.z).
+    const mediump float c_env0 = fma(-ec.env_w.x, ec.env_w.y, ec.env_w.y);
+    const mediump float c_env1 = ec.env_w.x * ec.env_w.z;
     mediump vec3 env_blend = vec3(0.0);
     if (horizon > 0.0 && (c_env0 != 0.0 || c_env1 != 0.0)) {
         const mediump float mip_lod = min(6.0, 6.5 - gloss * 6.5);

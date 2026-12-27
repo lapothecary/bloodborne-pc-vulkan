@@ -5337,6 +5337,10 @@ void DrawSettingsTabBody(bool& keep_open) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("%s", BbSettings::MenuText("(Audit mode)",
                                                                "(Режим аудита)"));
+            } else if (force_legacy_skin) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(via GPU Skinning Legacy)",
+                                                               "(через GPU Skinning Legacy)"));
             } else if (!force_legacy_skin_gbuf) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("%s", BbSettings::MenuText("(G-Buffer + RT7 MV active)",
@@ -5374,6 +5378,10 @@ void DrawSettingsTabBody(bool& keep_open) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("%s", BbSettings::MenuText("(Yebis2 fallback)",
                                                                "(Фоллбэк Yebis2)"));
+            } else if (force_legacy_skin) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("(via GPU Skinning Legacy)",
+                                                               "(через GPU Skinning Legacy)"));
             } else if (!force_legacy_skin_vel) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("%s", BbSettings::MenuText("(720p Vel MDI active)",
