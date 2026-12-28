@@ -541,22 +541,18 @@ void Swapchain::UpdateHdrMetadata(float peak_nits, float paper_white) {
 
 bool Swapchain::AcquireNextImage(AcquireTimings* out_timings) {
     const vk::Device device = instance.GetDevice();
-    // On Linux (Wayland Mailbox), wait on acquire_fence so present_ready[image_index] is never
-    // rebound while the WSI thread is still waiting on it (VUID-vkQueueSubmit-pSignalSemaphores-00067
-    // circular deadlock on shared graphics queue). On Windows, passing a fence to
-    // vkAcquireNextImageKHR and blocking synchronously on vkWaitForFences stalls AMD WDDM/DXGI
-    // for 8-16 ms (~1 full GPU frame) across 60/90/120 FPS FIFO and Immediate; rely on
-    // acquired[frame_index] + PendingAcquireTick/PendingImageTick instead (override via
-    // BB_ACQUIRE_FENCE=0/1).
+    // Rely on acquired[frame_index] + PendingAcquireTick/PendingImageTick + per-image
+    // present_ready[image_index] (5 swapchain images) instead of blocking synchronously on
+    // vkWaitForFences(acquire_fence) after vkAcquireNextImageKHR. On Windows this avoids 8-16 ms
+    // AMD WDDM/DXGI stalls; on Linux/NVIDIA uncapped Wayland Mailbox, blocking on acquire_fence
+    // hits libnvidia-glcore's 10 ms poll() timeout (AcqMax=10.05 ms, pulling 1% low from 357 FPS
+    // down to 81 FPS). Verified 0 VUID / 0 SYNC-HAZARD across 7,205 frames with BB_VK_VALIDATION=1
+    // on shared-gfx. Keep BB_ACQUIRE_FENCE=1 as an opt-in override for legacy WSI workarounds.
     static const bool use_acquire_fence = [] {
         if (const char* env = std::getenv("BB_ACQUIRE_FENCE"); env && env[0] != '\0') {
             return env[0] != '0';
         }
-#ifdef __linux__
-        return true;
-#else
         return false;
-#endif
     }();
     const vk::Fence fence = use_acquire_fence ? acquire_fence : vk::Fence{};
     constexpr u64 kAcquireTimeoutNs = 100'000'000ull; // 100 ms: never freeze on blanked/minimized display

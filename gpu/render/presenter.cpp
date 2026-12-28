@@ -1868,6 +1868,10 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             static BbHitchLog::RecentDtRing pres_dt_ring{};
             static double pres_draws_ema = 0.0;
             static double pres_dt_ema_ns = 0.0;
+            static bool prev_hitch_paced = false;
+            static u64 prev_hitch_period_ns = 0;
+            static u64 prev_hitch_pacer_epoch = 0;
+            static u32 cap_transition_skip = 0;
             const u64 delta_draws = shared_draws;
             auto pres_delta = [](const std::atomic<u64>& atom, u64& prev) noexcept -> u64 {
                 const u64 cur = atom.load(std::memory_order_relaxed);
@@ -1899,7 +1903,20 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
                     BbHitchLog::RecordIgnoredNonGameplay();
                 }
                 pres_dt_ring.Reset();
+                cap_transition_skip = 3u;
             } else {
+                // Reset baseline & skip transient frames on live FPS Cap, BG-30, or pacer-epoch
+                // transitions so intentional short frames (e.g. 5.9 ms -> 0.44 ms when uncapping)
+                // never pollute bb_hitch.log with false-positive cause=UNKNOWN entries.
+                if (pres_paced != prev_hitch_paced || active_period_ns != prev_hitch_period_ns ||
+                    pres_seen_epoch != prev_hitch_pacer_epoch) {
+                    prev_hitch_paced = pres_paced;
+                    prev_hitch_period_ns = active_period_ns;
+                    prev_hitch_pacer_epoch = pres_seen_epoch;
+                    pres_dt_ema_ns = 0.0;
+                    pres_dt_ring.Reset();
+                    cap_transition_skip = 3u;
+                }
                 if (pres_dt_ema_ns <= 0.0) {
                     const u64 init_floor = active_period_ns > 0 ? active_period_ns : 4'000'000ull;
                     pres_dt_ema_ns = double(std::clamp<u64>(dt_ns, init_floor, 50'000'000ull));
@@ -1913,7 +1930,12 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
                     pres_paced ? std::max<u64>(9'500'000ull, (base_period_ns * 16ull) / 10ull)
                                : std::max<u64>(20'000'000ull, (base_period_ns * 25ull) / 10ull);
                 const u64 lo_thresh_ns = pres_paced ? ((active_period_ns * 6ull) / 10ull) : 0ull;
-                if (dt_ns < 2'000'000'000ull && (dt_ns >= hi_thresh_ns || dt_ns <= lo_thresh_ns))
+                const bool skip_transition = (cap_transition_skip > 0u);
+                if (skip_transition) {
+                    --cap_transition_skip;
+                }
+                if (!skip_transition && dt_ns < 2'000'000'000ull &&
+                    (dt_ns >= hi_thresh_ns || dt_ns <= lo_thresh_ns))
                     [[unlikely]] {
                     const u64 wait_q_ns =
                         (prev_pres_end_ns != 0 && enter_ns > prev_pres_end_ns)

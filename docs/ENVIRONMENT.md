@@ -128,7 +128,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 
 | Variable | What it does |
 |---|---|
-| `BB_ACQUIRE_FENCE` | =0/1: override synchronous vkWaitForFences on vkAcquireNextImageKHR (default 1 on Linux Wayland, 0 on Windows) |
+| `BB_ACQUIRE_FENCE` | =0/1: override synchronous vkWaitForFences on vkAcquireNextImageKHR (default 0; set 1 for legacy WSI workarounds) |
 | `BB_ADB` | path of adb for BB_APP0_ADB (default: adb) |
 | `BB_ADHOC_OPT` | =0: disable Track #2 CPU-1 AdhocDraw optimizations (AVX2 Frustum/Skin, FastDeque, TLSF; default 1) |
 | `BB_AMD_ANTILAG_CAPPED` | =1: opt-in (default off): allow AMD Anti-Lag 2 while an FPS cap is active (auto-paused under FPS cap by default) |
@@ -689,6 +689,7 @@ Passed between the launchers, run.py / run.sh and the game. Not meant to be set 
 |---|---|
 | `BB_BUNDLED_VK_DRIVER_FILES` | the package's own Vulkan driver manifests (set by the launcher) |
 | `BB_CLIENT_VERSION` | the online client's name for the server (bbport VERSION, set by run.py) |
+| `BB_CRASH_SHM_FILE` | POSIX shared-memory file path for the out-of-process crash black-box watcher (set by run.sh) |
 | `BB_CRASH_SHM_NAME` | shared-memory name for the out-of-process crash black-box watcher (set by launcher) |
 | `BB_DATA_DIR` | the port's data folder (set by run.py) |
 | `BB_FSR411_OUT` | where the launcher's FSR 4.1.1 build puts its assets |
