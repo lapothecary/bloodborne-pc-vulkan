@@ -33,8 +33,12 @@ struct PreparedDraw;
 inline bool IsSpecialStageBInterceptPs(u64 ps_hash) noexcept {
     return ps_hash == 0x000000000f61fd27ULL || // VSM Blur Compute Batcher
            ps_hash == 0x0000000011ffdfb5ULL || // Bilateral Shadow Blur Compute HLE
-           ps_hash == 0x00000000cbbca5dcULL || // Native Full-Res Compute AO (scene param capture)
-           ps_hash == 0x0000000083da8467ULL || // Native Full-Res Compute AO (scene param capture)
+           ps_hash == 0x00000000cbbca5dcULL || // Native Full-Res Compute AO & Clustered SSAO capture
+           ps_hash == 0x0000000083da8467ULL || // Native Full-Res Compute AO & Clustered SSAO capture
+           ps_hash == 0x000000007b1a6a02ULL || // Vanilla ScreenSpaceAO2 -> Clustered SSAO capture
+           ps_hash == 0x0000000063bf8617ULL || // Vanilla ScreenSpaceAO2_ReProj -> Clustered SSAO capture
+           ps_hash == 0x000000005196090eULL || // Vanilla BilateralBlurAO4 -> Clustered SSAO capture
+           ps_hash == 0x00000000a707b215ULL || // Vanilla BilateralBlurAOWithDepthNormal -> Clustered SSAO
            ps_hash == 0x00000000c45c51cbULL || // Native Full-Res Compute AO (VBAO/XeGTAO/HBAO+/Temporal)
            ps_hash == 0x0000000038d65b32ULL || // Display Gamma LUT1D PassFusion
            ps_hash == 0x00000000abf92450ULL || // Dead Yebis2 MotionBlurDilateVelocity skip

@@ -318,6 +318,8 @@ int main() {
 
     // Native Vulkan 1.3 Compute Hi-Z SSR unified 3-level mode (Off / Standard / Ultra) round-trip.
     assert(BbSettings::EffectiveSsrMode() == 0); // Default = Off
+    assert(!s.contact_shadows.load());           // Default = Off (lightweight out-of-the-box)
+    assert(!s.pcss_shadows.load());              // Default = Off (lightweight out-of-the-box)
     BbSettings::SetSsrMode(2);
     assert(BbSettings::EffectiveSsrMode() == 2);
     BbSettings::Save();

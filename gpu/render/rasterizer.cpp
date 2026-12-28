@@ -4399,26 +4399,46 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     }
 
-    // Stage 2 (v1.3.8): Capture Bloodborne's full-res R8Unorm `g_SSAOTexture` (`slot=33`, written
-    // by `ps_c45c51cb` in SSAO=Default AND replaced in-place by `NativeAo` in XeGTAO/VBAO) so
+    // Stage 2 (v1.3.8): Capture Bloodborne's active `g_SSAOTexture` (`slot=33`, AO in `.x`) so
     // `VkClusteredLightPass::ExecuteShade` samples the exact same SSAO texture as legacy local
-    // lights — NEVER `ps_3fe9e964`'s `g_ShadowTexture` (`slot=32`, CSM shadow in `.x`).
+    // lights — NEVER `ps_3fe9e964`'s `g_ShadowTexture` (`slot=32`, CSM shadow in `.x`):
+    //   - `AO = Default` on maps with `ssao[0x1b8] == 0` (e.g. Central Yharnam `m24_01`):
+    //     Bloodborne skips `ps_c45c51cb` and feeds half-res `R8G8B8A8Unorm` `[r13+0x68]` from
+    //     `ps_cbbca5dc`/`ps_83da8467`/`ps_7b1a6a02`/`ps_63bf8617` directly to deferred lighting.
+    //   - `AO = Default` on `0x1b8 == 1` maps (e.g. Hunter's Dream) OR `AO = XeGTAO/VBAO`:
+    //     `ps_c45c51cb` (or `NativeAo` replacing it in-place) runs after the half-res pass and
+    //     overwrites `clustered_ssao_target_id_` with the full-res `R8Unorm` `[r13+0xc0]` RT.
     if (clustered_light_pass_enabled_ && cb_descs[0].first) {
         const auto* ao_cap_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-        if (ao_cap_ps && ao_cap_ps->pgm_hash == 0x00000000c45c51cbULL) [[unlikely]] {
-            const auto& ao_dst_img = texture_cache.GetImage(cb_descs[0].first);
-            const auto base_sz = scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
-            const bool is_main_ao =
-                (base_sz.width == 0u || base_sz.height == 0u) ||
-                SceneTargets::MatchesGnmSceneDim(ao_dst_img.info.size.width,
-                                                 ao_dst_img.info.size.height, base_sz.width,
-                                                 base_sz.height);
-            if (is_main_ao) {
-                clustered_ssao_target_id_ = cb_descs[0].first;
-                clustered_ssao_target_uid_ = ao_dst_img.image_uid;
-                clustered_ssao_target_range_ = cb_descs[0].second.view_info.range;
-                clustered_ssao_captured_this_frame_ = true;
-                clustered_ssao_prepared_this_frame_ = false;
+        const auto ao_src_kind =
+            ao_cap_ps ? ClassifyClusteredSsaoSourcePs(ao_cap_ps->pgm_hash)
+                      : ClusteredSsaoSourceKind::None;
+        if (ao_src_kind != ClusteredSsaoSourceKind::None) [[unlikely]] {
+            const bool skip_armed_half =
+                (ao_src_kind == ClusteredSsaoSourceKind::HalfRes) && native_ao &&
+                !FrameCapture::Active() && BbSettings::EffectiveAoAlgorithm() > 0 &&
+                native_ao_upscale_armed;
+            if (!skip_armed_half) {
+                const auto& ao_dst_img = texture_cache.GetImage(cb_descs[0].first);
+                const auto base_sz =
+                    scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
+                const u32 dst_w = ao_dst_img.info.size.width;
+                const u32 dst_h = ao_dst_img.info.size.height;
+                const bool is_main_full =
+                    (base_sz.width == 0u || base_sz.height == 0u) ||
+                    SceneTargets::MatchesGnmSceneDim(dst_w, dst_h, base_sz.width, base_sz.height);
+                const bool is_main_half =
+                    (ao_src_kind == ClusteredSsaoSourceKind::HalfRes) &&
+                    ((base_sz.width == 0u || base_sz.height == 0u) ||
+                     SceneTargets::MatchesGnmSceneDim(dst_w, dst_h, base_sz.width / 2u,
+                                                      base_sz.height / 2u));
+                if (is_main_full || is_main_half) {
+                    clustered_ssao_target_id_ = cb_descs[0].first;
+                    clustered_ssao_target_uid_ = ao_dst_img.image_uid;
+                    clustered_ssao_target_range_ = cb_descs[0].second.view_info.range;
+                    clustered_ssao_captured_this_frame_ = true;
+                    clustered_ssao_prepared_this_frame_ = false;
+                }
             }
         }
     }

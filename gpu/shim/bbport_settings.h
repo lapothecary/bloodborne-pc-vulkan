@@ -501,7 +501,7 @@ struct Values {
     // (Legacy INI `dynamic_shadows_enhanced = 1 / true` maps cleanly to 2 = Enhanced Full.)
     std::atomic<int> dynamic_shadows_enhanced{0};
     /// Screen-Space Contact Micro-Shadows + 12-Tap Vogel Disk Soft PCF in ps_f55643de.frag.
-    std::atomic<bool> contact_shadows{true};
+    std::atomic<bool> contact_shadows{false};
     /// Native Vulkan 1.3 Compute Hi-Z SSR quality: false = Standard (half-res, default), true = Ultra (full-res).
     std::atomic<bool> ssr_quality{false};
     /// True Black / OLED Contrast De-Haze & Vibrance in Yebis2 3D LUT pass (ps_ed4c7668_lut3d.frag).
@@ -524,7 +524,7 @@ struct Values {
     std::atomic<float> display_hdr_peak_nits{0.0f};
     std::atomic<float> display_sdr_white_nits{0.0f};
     /// PCSS Contact-Hardening Soft Shadows (blocker-distance penumbra for 4K CSM + VSM point lights).
-    std::atomic<bool> pcss_shadows{true};
+    std::atomic<bool> pcss_shadows{false};
     /// Horizon-Based Screen-Space Global Illumination (HBIL indirect bounce lighting in GXLightComposite).
     std::atomic<bool> ssgi_enabled{false};
     /// SSGI v3.5 indirect bounce intensity multiplier (0.00..2.00, 1.00 = 100% default when enabled).

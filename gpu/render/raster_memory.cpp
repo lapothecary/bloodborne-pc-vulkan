@@ -4192,8 +4192,9 @@ void Rasterizer::TryExecuteClusteredLightShadeAfterIbl(const vk::ImageView ps_im
     // ps_3fe9e964 (GXLightDeferredAO) binds: [0]=mat(gloss/trans), [1]=depth, [2]=normal,
     // [3]=spec, buffer_infos[0]=ssbo_1 (cbSceneParam: InvProj + View 3x3).
     // NOTE: ps_imgs[4] is `g_ShadowTexture` (`slot=32`, CSM shadow in `.x`), NOT `g_SSAOTexture`!
-    // We bind `clustered_ssao_view_` (`g_SSAOTexture`, `slot=33`, captured from `ps_c45c51cb`/
-    // `NativeAo`), or null -> 1x1 white R8Unorm fallback when SSAO is Off.
+    // We bind `clustered_ssao_view_` (`g_SSAOTexture`, `slot=33`, captured from half-res
+    // `ps_cbbca5dc`/`83da8467` in `AO=Default` or full-res `ps_c45c51cb`/`NativeAo`), or null ->
+    // 1x1 white R8Unorm fallback when SSAO is Off.
     ClusteredLightShadeInputs in{};
     in.depth_view = ps_imgs[1];
     in.depth_layout = ps_img_layouts[1];

@@ -110,6 +110,20 @@ static void TestEnvVramAndAbi() {
     assert(ClassifyLegacyLightAccPsHash(0x82951fa5ULL) == LegacyLightAccCategory::ShadowedSpot);
     assert(ClassifyLegacyLightAccPsHash(0x02aee188ULL) == LegacyLightAccCategory::Line);
     assert(ClassifyLegacyLightAccPsHash(0x12345678ULL) == LegacyLightAccCategory::Other);
+
+    // SSAO source PS classification (AO=Default half-res [r13+0x68] vs full-res [r13+0xc0]).
+    assert(ClassifyClusteredSsaoSourcePs(0xc45c51cbULL) == ClusteredSsaoSourceKind::FullRes);
+    assert(ClassifyClusteredSsaoSourcePs(0x114b2257ULL) == ClusteredSsaoSourceKind::FullRes);
+    assert(ClassifyClusteredSsaoSourcePs(0x7efecca6ULL) == ClusteredSsaoSourceKind::FullRes);
+    assert(ClassifyClusteredSsaoSourcePs(0xb5f8c858ULL) == ClusteredSsaoSourceKind::FullRes);
+    assert(ClassifyClusteredSsaoSourcePs(0xcbbca5dcULL) == ClusteredSsaoSourceKind::HalfRes);
+    assert(ClassifyClusteredSsaoSourcePs(0x83da8467ULL) == ClusteredSsaoSourceKind::HalfRes);
+    assert(ClassifyClusteredSsaoSourcePs(0x7b1a6a02ULL) == ClusteredSsaoSourceKind::HalfRes);
+    assert(ClassifyClusteredSsaoSourcePs(0x63bf8617ULL) == ClusteredSsaoSourceKind::HalfRes);
+    assert(ClassifyClusteredSsaoSourcePs(0x5196090eULL) == ClusteredSsaoSourceKind::HalfRes);
+    assert(ClassifyClusteredSsaoSourcePs(0xa707b215ULL) == ClusteredSsaoSourceKind::HalfRes);
+    assert(ClassifyClusteredSsaoSourcePs(0x3fe9e964ULL) == ClusteredSsaoSourceKind::None);
+    assert(ClassifyClusteredSsaoSourcePs(0xd92266b9ULL) == ClusteredSsaoSourceKind::None);
 }
 
 static void TestLiveShadeGating() {

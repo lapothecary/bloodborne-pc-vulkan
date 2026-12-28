@@ -468,6 +468,40 @@ inline void ExtractSpotConeFromProjRows(const float row0[4], const float row1[4]
     return false;
 }
 
+/// Classifies Bloodborne's ScreenSpaceAO2 / bilateral-AO pixel shaders whose RT0 output carries
+/// `g_SSAOTexture` (`slot=33`, AO in `.x`) for `VkClusteredLightPass::ExecuteShade`:
+///   - `HalfRes`: half-res `R8G8B8A8Unorm` `[r13+0x68]` written by `ScreenSpaceAO2_*` / bilateral
+///     blur (fed directly to deferred lighting in `AO = Default` on heavy maps with `ssao[0x1b8]==0`
+///     such as Central Yharnam `m24_01`, where `ps_c45c51cb` does not run).
+///   - `FullRes`: full-res `R8Unorm` `[r13+0xc0]` written by `ScreenSpaceAO2_BilateralUpScale`
+///     (`ps_c45c51cb`, or replaced in-place by `NativeAo` in XeGTAO/VBAO) or `CombineAO*`; when it
+///     runs later in the same frame it supersedes any earlier `HalfRes` capture.
+enum class ClusteredSsaoSourceKind : uint8_t {
+    None = 0,
+    HalfRes = 1,
+    FullRes = 2,
+};
+
+[[nodiscard]] constexpr ClusteredSsaoSourceKind ClassifyClusteredSsaoSourcePs(
+    uint64_t ps_hash) noexcept {
+    switch (ps_hash) {
+    case 0x00000000c45c51cbULL: // ScreenSpaceAO2_BilateralUpScale (full-res & NativeAo in-place)
+    case 0x00000000114b2257ULL: // CombineAO3Texture
+    case 0x000000007efecca6ULL: // CombineAOTexture
+    case 0x00000000b5f8c858ULL: // ScreenSpaceAOAndCombine
+        return ClusteredSsaoSourceKind::FullRes;
+    case 0x00000000cbbca5dcULL: // ScreenSpaceAO2_WithNormal (half-res [r13+0x68])
+    case 0x0000000083da8467ULL: // ScreenSpaceAO2_WithNormalReProj (half-res [r13+0x68])
+    case 0x000000007b1a6a02ULL: // ScreenSpaceAO2 (half-res)
+    case 0x0000000063bf8617ULL: // ScreenSpaceAO2_ReProj (half-res)
+    case 0x000000005196090eULL: // BilateralBlurAO4 (half-res)
+    case 0x00000000a707b215ULL: // BilateralBlurAOWithDepthNormal (half-res)
+        return ClusteredSsaoSourceKind::HalfRes;
+    default:
+        return ClusteredSsaoSourceKind::None;
+    }
+}
+
 /// Fixed power-of-two `seq`-indexed ring buffer for exact CPU-1 -> CPU-3 frame handoff (`0` lag).
 /// Unlike a blind `pop_front()` FIFO, CPU 1 running ahead or skipping menu/loading frames never
 /// shifts clustered lighting behind CPU 3's active camera.
