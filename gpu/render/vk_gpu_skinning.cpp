@@ -135,6 +135,7 @@ constexpr std::size_t kResolvedMatDispMaskOffset = 0x08u;
 constexpr std::size_t kResolvedMatFlagsOffset = 0x18u;
 constexpr std::size_t kResolvedMatStencilBit2Offset = 0x25u;
 constexpr std::size_t kResolvedMatStencilBit4Offset = 0x29u;
+constexpr std::size_t kResolvedMatIsTessellatedOffset = 0x30u; // uint8_t (GX04/GX90 HS+DS tessellation; eboot 0x0e5826f)
 constexpr std::size_t kResolvedMatShaderMgrOffset = 0x80u;
 constexpr std::size_t kResolvedMatFlverMatPtrOffset = 0x88u;
 constexpr std::size_t kResolvedMatTexBeginOffset = 0xb8u;
@@ -2397,7 +2398,7 @@ GpuSkinShadowCollectResult CollectGpuSkinningModelGlobal(
             }
             ++total_vis_shadow_subs;
 
-            if (m >= 128) {
+            if (m >= 128 || mat[kResolvedMatIsTessellatedOffset] != 0u) {
                 ++loc_rej.matflg;
                 continue;
             }
@@ -2904,6 +2905,11 @@ GpuSkinGbufCollectResult CollectGpuSkinningGbufGlobal(
         }
 
         // 4. Classify `.spx` & `mat_flags` (`OpaqueIbl` = `ps_e21e283a`, `CutoutIbl` = `ps_70bb42af`).
+        // Route hardware-tessellated (`GX04`/`GX90`) submeshes to Legacy HS+DS for 1:1 silhouettes.
+        if (mat[kResolvedMatIsTessellatedOffset] != 0u) {
+            ++loc.rej_mat_unsup;
+            continue;
+        }
         const u32 mat_flags = *reinterpret_cast<const u32*>(mat + kResolvedMatFlagsOffset);
         const u8* flver_mat =
             *reinterpret_cast<const u8* const*>(mat + kResolvedMatFlverMatPtrOffset);
@@ -3350,7 +3356,8 @@ GpuSkinVelCollectResult CollectGpuSkinningVelGlobal(
         const void* smgr = *reinterpret_cast<void* const*>(mat + kResolvedMatShaderMgrOffset);
         const u8* flver_mat =
             *reinterpret_cast<const u8* const*>(mat + kResolvedMatFlverMatPtrOffset);
-        if (!IsSaneGuestPtr(smgr) || !IsSaneGuestPtr(flver_mat)) {
+        if (!IsSaneGuestPtr(smgr) || !IsSaneGuestPtr(flver_mat) ||
+            mat[kResolvedMatIsTessellatedOffset] != 0u) {
             continue;
         }
         const u32 mat_flags = *reinterpret_cast<const u32*>(mat + kResolvedMatFlagsOffset);

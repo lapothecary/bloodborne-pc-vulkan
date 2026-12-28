@@ -601,7 +601,13 @@ struct Values {
     std::atomic<int> dbg_skin_gbuf_bisect_max{0};
     std::atomic<bool> dbg_skin_gbuf_bisect_refresh{false};
     std::atomic<bool> dbg_bypass_paint_tex{false};
-    // Temporary compute-pass skips inside Unified Draw Bisector (`ALL DRAWS` filter; auto-reset on OFF/filter change/Reset).
+    // Temporary overrides inside Unified Draw Bisector (`ALL DRAWS` filter; auto-reset on OFF/filter change/Reset).
+    // `dbg_bisect_all_force_legacy` defaults OFF so `ALL DRAWS` respects active GPU-Driven / 8/8 Force Legacy toggles.
+    std::atomic<bool> dbg_bisect_all_force_legacy{false};
+    std::atomic<bool> dbg_bisect_skip_static_gbuf_mdi{false};
+    std::atomic<bool> dbg_bisect_skip_skin_gbuf_mdi{false};
+    std::atomic<bool> dbg_bisect_skip_clustered_lights{false};
+    std::atomic<bool> dbg_bisect_skip_shadow_mdi{false};
     std::atomic<bool> dbg_bisect_skip_native_ao{false};
     std::atomic<bool> dbg_bisect_skip_native_ssr{false};
     std::atomic<bool> dbg_bisect_skip_skin_vel{false};
@@ -1102,12 +1108,29 @@ struct BackendState {
            s.dbg_skin_gbuf_bisect_enable.load(std::memory_order_relaxed);
 }
 
-/// True iff the master Unified Draw Bisector is active on `kFilterAllEverything` (temporarily
-/// forces Static/Shadow/Skinned MDI, Shadow Caches, and Clustered Lights to Legacy without
-/// mutating the user's persistent A/B `Force Legacy` toggles).
-[[nodiscard]] inline bool IsAllEverythingActive(const BbSettings::Values& s) noexcept {
+/// True iff the master Unified Draw Bisector is active on the `ALL DRAWS` filter.
+[[nodiscard]] inline bool IsAllDrawsFilterActive(const BbSettings::Values& s) noexcept {
     return s.dbg_draw_bisect.load(std::memory_order_relaxed) &&
            s.dbg_draw_filter.load(std::memory_order_relaxed) == kFilterAllEverything;
+}
+
+/// True iff `ALL DRAWS` has explicitly opted into temporarily forcing Static/Shadow/Skinned MDI,
+/// Shadow Caches, and Clustered Lights to Legacy (default OFF so `ALL DRAWS` respects the user's
+/// active GPU-Driven / 8/8 Force Legacy toggles).
+[[nodiscard]] inline bool IsAllEverythingActive(const BbSettings::Values& s) noexcept {
+    return IsAllDrawsFilterActive(s) &&
+           s.dbg_bisect_all_force_legacy.load(std::memory_order_relaxed);
+}
+
+inline void ResetAllDrawsTempToggles(BbSettings::Values& s) noexcept {
+    s.dbg_bisect_all_force_legacy.store(false, std::memory_order_relaxed);
+    s.dbg_bisect_skip_static_gbuf_mdi.store(false, std::memory_order_relaxed);
+    s.dbg_bisect_skip_skin_gbuf_mdi.store(false, std::memory_order_relaxed);
+    s.dbg_bisect_skip_clustered_lights.store(false, std::memory_order_relaxed);
+    s.dbg_bisect_skip_shadow_mdi.store(false, std::memory_order_relaxed);
+    s.dbg_bisect_skip_native_ao.store(false, std::memory_order_relaxed);
+    s.dbg_bisect_skip_native_ssr.store(false, std::memory_order_relaxed);
+    s.dbg_bisect_skip_skin_vel.store(false, std::memory_order_relaxed);
 }
 
 inline void ApplyMode(BbSettings::Values& s, bool master_enabled, int filter_id,
@@ -1131,9 +1154,7 @@ inline void ApplyMode(BbSettings::Values& s, bool master_enabled, int filter_id,
         s.dbg_draw_force_legacy_shadows.store(false, std::memory_order_relaxed);
     }
     if (!st.legacy_enabled || f != kFilterAllEverything || reset_ranges) {
-        s.dbg_bisect_skip_native_ao.store(false, std::memory_order_relaxed);
-        s.dbg_bisect_skip_native_ssr.store(false, std::memory_order_relaxed);
-        s.dbg_bisect_skip_skin_vel.store(false, std::memory_order_relaxed);
+        ResetAllDrawsTempToggles(s);
     }
     if (st.static_mdi_enabled && reset_ranges) {
         s.dbg_gbuf_mdi_bisect_refresh.store(true, std::memory_order_release);

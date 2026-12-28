@@ -2811,6 +2811,7 @@ void Rasterizer::DirectShadowMdiDraw(const BbCp::DirectVk::ShadowMdiDrawArgs& ar
     const auto& dbg_s = BbSettings::Get();
     if (dbg_s.dbg_shadow_mdi_force_legacy.load(std::memory_order_relaxed) ||
         BbUnifiedBisect::IsAllEverythingActive(dbg_s) ||
+        dbg_s.dbg_bisect_skip_shadow_mdi.load(std::memory_order_relaxed) ||
         (dbg_s.dbg_draw_bisect.load(std::memory_order_relaxed) &&
          dbg_s.dbg_draw_filter.load(std::memory_order_relaxed) ==
              BbUnifiedBisect::kFilterShadowPasses &&
@@ -3065,20 +3066,29 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
         FlushPendingHleCopies(*this);
     }
 
+    const auto& gbuf_s = BbSettings::Get();
     const bool force_legacy =
-        BbSettings::Get().dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed);
+        gbuf_s.dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed) ||
+        BbUnifiedBisect::IsAllEverythingActive(gbuf_s);
+    const bool bisect_skip_static =
+        gbuf_s.dbg_bisect_skip_static_gbuf_mdi.load(std::memory_order_relaxed);
     const bool want_active_static =
         run_gbuf_mdi && (gbuf_mdi_pass->Mode() == GbufMdiMode::Active) && !force_legacy &&
-        audit.valid && (static_mesh_registry && static_mesh_registry->LiveInstanceCount() > 0u) &&
+        !bisect_skip_static && audit.valid &&
+        (static_mesh_registry && static_mesh_registry->LiveInstanceCount() > 0u) &&
         (bindless_registry && bindless_registry->IsAvailable());
 
     const bool skin_force_legacy =
-        BbSettings::Get().dbg_skin_gbuf_force_legacy.load(std::memory_order_relaxed);
-    if (run_skin_gbuf_mdi && skin_force_legacy) {
+        gbuf_s.dbg_skin_gbuf_force_legacy.load(std::memory_order_relaxed) ||
+        gbuf_s.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed) ||
+        BbUnifiedBisect::IsAllEverythingActive(gbuf_s);
+    const bool bisect_skip_skin =
+        gbuf_s.dbg_bisect_skip_skin_gbuf_mdi.load(std::memory_order_relaxed);
+    if (run_skin_gbuf_mdi && (skin_force_legacy || bisect_skip_skin)) {
         gpu_skinning_pass->ClearActiveGbufState();
     }
     const bool want_active_skin =
-        run_skin_gbuf_mdi && !skin_force_legacy && audit.valid &&
+        run_skin_gbuf_mdi && !skin_force_legacy && !bisect_skip_skin && audit.valid &&
         (bindless_registry && bindless_registry->IsAvailable());
 
     const bool want_active_render = want_active_static || want_active_skin;
@@ -3594,7 +3604,8 @@ void Rasterizer::DirectSkinShadowMdiDraw(const BbCp::DirectVk::SkinShadowMdiDraw
         bisect_on ? dbg_s.dbg_draw_filter.load(std::memory_order_relaxed) : -1;
     const bool skip_skin_shadow =
         dbg_s.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed) ||
-        (bisect_on && bisect_filt == BbUnifiedBisect::kFilterAllEverything) ||
+        BbUnifiedBisect::IsAllEverythingActive(dbg_s) ||
+        dbg_s.dbg_bisect_skip_shadow_mdi.load(std::memory_order_relaxed) ||
         (bisect_on && bisect_filt == BbUnifiedBisect::kFilterShadowPasses &&
          (dbg_s.dbg_draw_skip_shadow_mdi.load(std::memory_order_relaxed) ||
           dbg_s.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed)));

@@ -2016,15 +2016,30 @@ int main() {
         static_assert(BbUnifiedBisect::FilterToComboIndex(BbUnifiedBisect::kFilterAllEverything) ==
                       0);
         BbSettings::Values bcfg{};
+        assert(!BbUnifiedBisect::IsAllDrawsFilterActive(bcfg));
         assert(!BbUnifiedBisect::IsAllEverythingActive(bcfg));
+        // Default ALL DRAWS respects user's GPU-Driven toggles (does NOT force Legacy unless opted in).
         BbUnifiedBisect::ApplyMode(bcfg, true, BbUnifiedBisect::kFilterAllEverything, true);
+        assert(BbUnifiedBisect::IsAllDrawsFilterActive(bcfg));
+        assert(!BbUnifiedBisect::IsAllEverythingActive(bcfg));
+        bcfg.dbg_bisect_all_force_legacy.store(true);
         assert(BbUnifiedBisect::IsAllEverythingActive(bcfg));
+        bcfg.dbg_bisect_skip_static_gbuf_mdi.store(true);
+        bcfg.dbg_bisect_skip_skin_gbuf_mdi.store(true);
+        bcfg.dbg_bisect_skip_clustered_lights.store(true);
+        bcfg.dbg_bisect_skip_shadow_mdi.store(true);
         bcfg.dbg_bisect_skip_native_ao.store(true);
         bcfg.dbg_bisect_skip_native_ssr.store(true);
         bcfg.dbg_bisect_skip_skin_vel.store(true);
         BbUnifiedBisect::ApplyMode(bcfg, true, BbUnifiedBisect::kFilterStaticGbufMdi, true);
+        assert(!BbUnifiedBisect::IsAllDrawsFilterActive(bcfg));
         assert(!BbUnifiedBisect::IsAllEverythingActive(bcfg));
-        assert(!bcfg.dbg_bisect_skip_native_ao.load() &&
+        assert(!bcfg.dbg_bisect_all_force_legacy.load() &&
+               !bcfg.dbg_bisect_skip_static_gbuf_mdi.load() &&
+               !bcfg.dbg_bisect_skip_skin_gbuf_mdi.load() &&
+               !bcfg.dbg_bisect_skip_clustered_lights.load() &&
+               !bcfg.dbg_bisect_skip_shadow_mdi.load() &&
+               !bcfg.dbg_bisect_skip_native_ao.load() &&
                !bcfg.dbg_bisect_skip_native_ssr.load() &&
                !bcfg.dbg_bisect_skip_skin_vel.load());
         BbUnifiedBisect::ApplyMode(bcfg, false, BbUnifiedBisect::kFilterAllEverything, true);

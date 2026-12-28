@@ -107,8 +107,11 @@ vec3 load_s1_v3(uint i) {
 
 void main() {
     vec2 uv = v_uv;
-    ivec2 pix = ivec2(gl_FragCoord.xy);
-    float depth = texelFetch(sampler2D(tex_depth, samp_point), pix, 0).x;
+    // Always sample G-Buffer textures via normalized `uv` + point sampler (`eNearest`, LOD 0):
+    // under DLSS/FSR/XeSS reduced proxy scaling, `LightAcc` may render at proxy resolution while
+    // G-Buffer attachments (e.g. after vanilla `AO=Default` `ps_cbbca5dc`) are native full-res.
+    // Raw `texelFetch(ivec2(gl_FragCoord.xy))` would sample only the top-left `1/scale` corner!
+    float depth = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).x;
     if (depth >= 0.999999) {
         discard;
     }
@@ -146,9 +149,9 @@ void main() {
         discard;
     }
 
-    vec4 t_norm = texelFetch(sampler2D(tex_normal, samp_point), pix, 0);
-    vec4 t_mat  = texelFetch(sampler2D(tex_mat, samp_point), pix, 0);
-    vec4 t_spec = texelFetch(sampler2D(tex_spec, samp_point), pix, 0);
+    vec4 t_norm = textureLod(sampler2D(tex_normal, samp_point), uv, 0.0);
+    vec4 t_mat  = textureLod(sampler2D(tex_mat, samp_point), uv, 0.0);
+    vec4 t_spec = textureLod(sampler2D(tex_spec, samp_point), uv, 0.0);
     // Keep `tex_ao` on bilinear `textureLod` because `ao_view` may be 1x1 white fallback or half-res SSAO.
     float ao    = textureLod(sampler2D(tex_ao, samp_linear), uv, 0.0).x;
 

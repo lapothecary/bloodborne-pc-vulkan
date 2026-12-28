@@ -2673,6 +2673,21 @@ std::string LauncherBridge::HandleCommand(const std::string& action, const std::
         ToggleMod(ExtractJsonField(payload, "name"), ExtractJsonField(payload, "enabled") == "true");
         return BuildStateJson();
     }
+    if (action == "listMods") {
+        bool mods_dir_custom = false;
+        bool mods_dir_missing = false;
+        const fs::path mods_dir = ResolveModsDir(&mods_dir_custom, &mods_dir_missing);
+        const std::string mods_dir_configured = ReadIniValue("mods_dir");
+        std::ostringstream os;
+        os << "{"
+           << "\"modsDir\":\"" << JsonEscape(PathToUtf8(mods_dir)) << "\","
+           << "\"modsDirConfigured\":\"" << JsonEscape(mods_dir_configured) << "\","
+           << "\"modsDirCustom\":" << (mods_dir_custom ? "true" : "false") << ","
+           << "\"modsDirMissing\":" << (mods_dir_missing ? "true" : "false") << ","
+           << "\"mods\":" << BuildModsJson()
+           << "}";
+        return os.str();
+    }
     if (action == "clearShaderCache") {
         ClearShaderCache();
         return BuildStateJson();

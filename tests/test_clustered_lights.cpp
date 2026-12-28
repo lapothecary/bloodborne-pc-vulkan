@@ -315,8 +315,34 @@ static void TestSpirvValidation() {
                    sizeof(CLUSTERED_LIGHTS_SHADE_VERT));
     ValidateOneSpv(validator, "clustered_lights_shade_frag", CLUSTERED_LIGHTS_SHADE_FRAG,
                    sizeof(CLUSTERED_LIGHTS_SHADE_FRAG));
+
+    // DLSS/FSR/XeSS proxy resolution safety guard: `clustered_lights_shade.frag` MUST sample
+    // all G-Buffer + AO textures via normalized UV (`OpImageSampleExplicitLod` = 88) and NEVER
+    // via raw integer `OpImageFetch` (`texelFetch`, opcode 95), because `LightAcc` can run at
+    // reduced proxy size while G-Buffer attachments are native full-res (e.g. `AO=Default`).
+    {
+        const u32* words = CLUSTERED_LIGHTS_SHADE_FRAG;
+        const size_t nwords = sizeof(CLUSTERED_LIGHTS_SHADE_FRAG) / sizeof(u32);
+        assert(nwords >= 5u && words[0] == 0x07230203u);
+        u32 op_image_fetch = 0u;
+        u32 op_sample_explicit_lod = 0u;
+        for (size_t i = 5u; i < nwords;) {
+            const u32 wc = words[i] >> 16u;
+            const u32 op = words[i] & 0xFFFFu;
+            assert(wc >= 1u && i + wc <= nwords);
+            if (op == 95u) { // SpvOpImageFetch
+                ++op_image_fetch;
+            } else if (op == 88u) { // SpvOpImageSampleExplicitLod
+                ++op_sample_explicit_lod;
+            }
+            i += wc;
+        }
+        assert(op_image_fetch == 0u);
+        assert(op_sample_explicit_lod >= 5u);
+    }
+
     std::printf(
-        "[clustered-lights-test] spirv-val --target-env vulkan1.3 (cull + shade.vert + shade.frag) PASS\n");
+        "[clustered-lights-test] spirv-val --target-env vulkan1.3 (cull + shade.vert + shade.frag + 0 OpImageFetch proxy guard) PASS\n");
 }
 
 static void TestVulkanComputeClusterCull() {

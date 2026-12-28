@@ -1215,6 +1215,12 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
         return false;
     }
 
+    if (s.dbg_bisect_skip_clustered_lights.load(std::memory_order_relaxed)) [[unlikely]] {
+        // Unified Draw Bisector hide-only skip: hide ClusteredLights:Shade without falling back to Legacy.
+        shaded_unshadowed_this_frame_ = true;
+        return false;
+    }
+
     if (!in.depth_view || !in.normal_view || !in.mat_view || !in.spec_view ||
         !in.ssbo1_info.buffer) {
         return false;

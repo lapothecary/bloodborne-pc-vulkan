@@ -1958,17 +1958,31 @@ static void TestUnifiedDrawAndSkinGbufBisector() {
         assert(!BbUnifiedBisect::IsMasterEnabled(cfg));
         assert(!BbUnifiedBisect::IsAllEverythingActive(cfg));
 
-        // ALL DRAWS (7): legacy backend on, IsAllEverythingActive == true, compute skips reset on filter switch.
+        // ALL DRAWS (7): legacy backend on, respects active GPU-Driven toggles by default;
+        // opt-in Force Legacy activates `IsAllEverythingActive`; all temp skips reset on filter switch.
         BbUnifiedBisect::ApplyMode(cfg, true, BbUnifiedBisect::kFilterAllEverything, true);
+        assert(BbUnifiedBisect::IsAllDrawsFilterActive(cfg));
+        assert(!BbUnifiedBisect::IsAllEverythingActive(cfg));
+        cfg.dbg_bisect_all_force_legacy.store(true);
         assert(BbUnifiedBisect::IsAllEverythingActive(cfg));
+        cfg.dbg_bisect_skip_static_gbuf_mdi.store(true);
+        cfg.dbg_bisect_skip_skin_gbuf_mdi.store(true);
+        cfg.dbg_bisect_skip_clustered_lights.store(true);
+        cfg.dbg_bisect_skip_shadow_mdi.store(true);
         cfg.dbg_bisect_skip_native_ao.store(true);
         cfg.dbg_bisect_skip_native_ssr.store(true);
         cfg.dbg_bisect_skip_skin_vel.store(true);
 
-        // Shadow mode with shadow overrides enabled -> clears ALL DRAWS compute skips; switching to Decals (4) clears shadow overrides & ranges.
+        // Shadow mode with shadow overrides enabled -> clears ALL DRAWS temp skips; switching to Decals (4) clears shadow overrides & ranges.
         BbUnifiedBisect::ApplyMode(cfg, true, BbUnifiedBisect::kFilterShadowPasses, true);
+        assert(!BbUnifiedBisect::IsAllDrawsFilterActive(cfg));
         assert(!BbUnifiedBisect::IsAllEverythingActive(cfg));
-        assert(!cfg.dbg_bisect_skip_native_ao.load() && !cfg.dbg_bisect_skip_native_ssr.load() &&
+        assert(!cfg.dbg_bisect_all_force_legacy.load() &&
+               !cfg.dbg_bisect_skip_static_gbuf_mdi.load() &&
+               !cfg.dbg_bisect_skip_skin_gbuf_mdi.load() &&
+               !cfg.dbg_bisect_skip_clustered_lights.load() &&
+               !cfg.dbg_bisect_skip_shadow_mdi.load() &&
+               !cfg.dbg_bisect_skip_native_ao.load() && !cfg.dbg_bisect_skip_native_ssr.load() &&
                !cfg.dbg_bisect_skip_skin_vel.load());
         assert(BbUnifiedBisect::IsMasterEnabled(cfg));
         assert(cfg.dbg_draw_bisect.load() && !cfg.dbg_gbuf_mdi_bisect_enable.load() &&

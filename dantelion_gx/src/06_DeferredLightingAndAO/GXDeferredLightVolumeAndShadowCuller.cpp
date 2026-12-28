@@ -2743,13 +2743,18 @@ static bool extractSubmeshesFromModelRes(
         }
         ++outTotalShadowSubs;
 
-        const uint8_t isSkinned = mat[gx_csm::kResolvedMatIsSkinnedOffset];
-        const uint8_t dualSkin  = mat[gx_csm::kResolvedMatDualSkinOffset];
+        const uint8_t isSkinned     = mat[gx_csm::kResolvedMatIsSkinnedOffset];
+        const uint8_t dualSkin      = mat[gx_csm::kResolvedMatDualSkinOffset];
+        const uint8_t isTessellated = mat[gx_csm::kResolvedMatIsTessellatedOffset];
         const uint8_t* flverMat = *reinterpret_cast<const uint8_t* const*>(mat + gx_csm::kResolvedMatFlverMatPtrOffset);
         const uint32_t info8c   = isSaneGuestPtr(flverMat)
                                       ? *reinterpret_cast<const uint32_t*>(flverMat + gx_csm::kFlverMatAlphaTestFlagOffset)
                                       : 0u;
-        if (isSkinned != 0u || dualSkin != 0u || isAnimatedOrSpecialFlverSpx(flverMat)) {
+        // Hardware tessellation / displacement (`GX04` 0x0edb6c0 / `GX90` 0x0edb740 -> `mat[0x30]`,
+        // 0.60% of map materials such as Forbidden Woods PN-Triangle tree trunks `m009001..m009007`
+        // that share `GXFlver_ColDifSpcBumpDOL.spx` with untessellated walls): route to Legacy HS+DS
+        // so both G-Buffer silhouettes and shadows match PS4 1:1.
+        if (isSkinned != 0u || dualSkin != 0u || isTessellated != 0u || isAnimatedOrSpecialFlverSpx(flverMat)) {
             ++outFallbackCount;
             ++outGbufFallbackCount;
             ++outWindOrSkinCount;

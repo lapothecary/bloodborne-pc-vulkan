@@ -2704,9 +2704,7 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
             Vulkan::StaticMeshRegistry::ClearGbufMdiPinsGlobal();
             Vulkan::VkGpuSkinningPass::ClearSkinGbufPinsGlobal();
             s.dbg_bypass_paint_tex.store(false, std::memory_order_relaxed);
-            s.dbg_bisect_skip_native_ao.store(false, std::memory_order_relaxed);
-            s.dbg_bisect_skip_native_ssr.store(false, std::memory_order_relaxed);
-            s.dbg_bisect_skip_skin_vel.store(false, std::memory_order_relaxed);
+            BbUnifiedBisect::ResetAllDrawsTempToggles(s);
             Vulkan::BbDrawBisect::g_hide_selected.store(true, std::memory_order_relaxed);
             Vulkan::BbDrawBisect::g_force_twosided_shadow.store(false, std::memory_order_relaxed);
             // NativePostFX Sub-Pass Bisector
@@ -2796,8 +2794,8 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
             if (bisect_on) {
                 const char* filt_labels[BbUnifiedBisect::kFilterCount] = {
                     BbSettings::MenuText(
-                        "ALL DRAWS (100% Everything: World + NPC + Shadows + Lights + VFX)",
-                        "ВСЕ ДРОУКОЛЫ (100% всё: мир + NPC + тени + свет + VFX)"),
+                        "ALL DRAWS (Active Mode: GPU-Driven + Legacy + Pass Skips)",
+                        "ВСЕ ДРОУКОЛЫ (Текущий режим: GPU-Driven + Legacy + Пропуски)"),
                     BbSettings::MenuText("Static World (G-Buffer MDI)",
                                          "Статика мира (G-Buffer MDI)"),
                     BbSettings::MenuText("Characters & NPC (Skinned G-Buffer MDI)",
@@ -2832,26 +2830,88 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                 const bool is_legacy = (!is_static_mdi && !is_skin_mdi);
 
                 if (is_all_everything) {
-                    ImGui::TextDisabled(
-                        "%s",
-                        BbSettings::MenuText(
-                            "World/NPC/Shadow MDI, Shadow Caches & Clustered Lights temporarily routed to Legacy (A/B toggles untouched).",
-                            "Мир/NPC/тени MDI, кэши теней и Clustered Lights временно переведены в Legacy (ваши A/B не тронуты)."));
+                    bool force_legacy_all =
+                        s.dbg_bisect_all_force_legacy.load(std::memory_order_relaxed);
+                    if (ImGui::Checkbox(
+                            BbSettings::MenuText(
+                                "Force All GPU-Driven -> Legacy (single 1..N list)",
+                                "Временно все GPU-Driven -> Legacy (единый список 1..N)"),
+                            &force_legacy_all)) {
+                        s.dbg_bisect_all_force_legacy.store(force_legacy_all,
+                                                            std::memory_order_relaxed);
+                        if (force_legacy_all) {
+                            s.dbg_bisect_skip_static_gbuf_mdi.store(false,
+                                                                    std::memory_order_relaxed);
+                            s.dbg_bisect_skip_skin_gbuf_mdi.store(false,
+                                                                  std::memory_order_relaxed);
+                            s.dbg_bisect_skip_clustered_lights.store(false,
+                                                                     std::memory_order_relaxed);
+                            s.dbg_bisect_skip_shadow_mdi.store(false, std::memory_order_relaxed);
+                        }
+                    }
+                    if (force_legacy_all) {
+                        ImGui::TextDisabled(
+                            "%s",
+                            BbSettings::MenuText(
+                                "All MDI/Clustered/Shadow Caches routed to Legacy (your 8/8 toggles untouched).",
+                                "Все MDI/Clustered/кэши теней временно в Legacy (галочки 8/8 не тронуты)."));
+                    } else {
+                        ImGui::TextDisabled(
+                            "%s",
+                            BbSettings::MenuText(
+                                "Respects your 8/8 GPU-Driven / Legacy toggles above. Hide-only pass skips:",
+                                "Работает в текущем режиме 8/8 выше. Скрытие нативных проходов (без Legacy):"));
+                        bool skip_smdi =
+                            s.dbg_bisect_skip_static_gbuf_mdi.load(std::memory_order_relaxed);
+                        if (ImGui::Checkbox(BbSettings::MenuText("Skip Static MDI",
+                                                                 "Скрыть Static MDI"),
+                                            &skip_smdi)) {
+                            s.dbg_bisect_skip_static_gbuf_mdi.store(skip_smdi,
+                                                                    std::memory_order_relaxed);
+                        }
+                        ImGui::SameLine();
+                        bool skip_skmdi =
+                            s.dbg_bisect_skip_skin_gbuf_mdi.load(std::memory_order_relaxed);
+                        if (ImGui::Checkbox(BbSettings::MenuText("Skip Skinned MDI",
+                                                                 "Скрыть Skinned MDI"),
+                                            &skip_skmdi)) {
+                            s.dbg_bisect_skip_skin_gbuf_mdi.store(skip_skmdi,
+                                                                  std::memory_order_relaxed);
+                        }
+                        ImGui::SameLine();
+                        bool skip_cl =
+                            s.dbg_bisect_skip_clustered_lights.load(std::memory_order_relaxed);
+                        if (ImGui::Checkbox(BbSettings::MenuText("Skip Clustered Lights",
+                                                                 "Скрыть Clustered Lights"),
+                                            &skip_cl)) {
+                            s.dbg_bisect_skip_clustered_lights.store(skip_cl,
+                                                                     std::memory_order_relaxed);
+                        }
+                        ImGui::SameLine();
+                        bool skip_shmdi =
+                            s.dbg_bisect_skip_shadow_mdi.load(std::memory_order_relaxed);
+                        if (ImGui::Checkbox(BbSettings::MenuText("Skip Shadow MDI",
+                                                                 "Скрыть Shadow MDI"),
+                                            &skip_shmdi)) {
+                            s.dbg_bisect_skip_shadow_mdi.store(skip_shmdi,
+                                                               std::memory_order_relaxed);
+                        }
+                    }
                     bool skip_ao = s.dbg_bisect_skip_native_ao.load(std::memory_order_relaxed);
-                    if (ImGui::Checkbox(BbSettings::MenuText("Skip Native AO", "Выкл Native AO"),
+                    if (ImGui::Checkbox(BbSettings::MenuText("Skip Native AO", "Скрыть Native AO"),
                                         &skip_ao)) {
                         s.dbg_bisect_skip_native_ao.store(skip_ao, std::memory_order_relaxed);
                     }
                     ImGui::SameLine();
                     bool skip_ssr = s.dbg_bisect_skip_native_ssr.load(std::memory_order_relaxed);
-                    if (ImGui::Checkbox(BbSettings::MenuText("Skip Native SSR", "Выкл Native SSR"),
+                    if (ImGui::Checkbox(BbSettings::MenuText("Skip Native SSR", "Скрыть Native SSR"),
                                         &skip_ssr)) {
                         s.dbg_bisect_skip_native_ssr.store(skip_ssr, std::memory_order_relaxed);
                     }
                     ImGui::SameLine();
                     bool skip_svel = s.dbg_bisect_skip_skin_vel.load(std::memory_order_relaxed);
                     if (ImGui::Checkbox(BbSettings::MenuText("Skip Skinned Velocity",
-                                                             "Выкл Skinned Velocity"),
+                                                             "Скрыть Skinned Velocity"),
                                         &skip_svel)) {
                         s.dbg_bisect_skip_skin_vel.store(skip_svel, std::memory_order_relaxed);
                     }
@@ -3120,9 +3180,7 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     Vulkan::BbDrawBisect::ClearPinnedDraws();
                     Vulkan::StaticMeshRegistry::ClearGbufMdiPinsGlobal();
                     Vulkan::VkGpuSkinningPass::ClearSkinGbufPinsGlobal();
-                    s.dbg_bisect_skip_native_ao.store(false, std::memory_order_relaxed);
-                    s.dbg_bisect_skip_native_ssr.store(false, std::memory_order_relaxed);
-                    s.dbg_bisect_skip_skin_vel.store(false, std::memory_order_relaxed);
+                    BbUnifiedBisect::ResetAllDrawsTempToggles(s);
                     if (is_legacy) {
                         s.dbg_draw_skip_shadow_mdi.store(false, std::memory_order_relaxed);
                         s.dbg_draw_force_legacy_shadows.store(false, std::memory_order_relaxed);

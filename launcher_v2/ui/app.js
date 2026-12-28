@@ -673,12 +673,72 @@
     toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
   }
 
+  let currentTab = "home";
+  let modsPollTimer = null;
+  let modsRefreshInFlight = false;
+  let lastModsSig = "";
+
+  function isModsTabActive() {
+    return currentTab === "mods";
+  }
+
+  function computeModsSignature(s) {
+    if (!s) return "";
+    return JSON.stringify({
+      d: s.modsDir || "",
+      c: !!s.modsDirCustom,
+      m: !!s.modsDirMissing,
+      cfg: s.modsDirConfigured || "",
+      mods: s.mods || [],
+    });
+  }
+
+  async function refreshModsIfChanged() {
+    if (!state || modsRefreshInFlight) return;
+    modsRefreshInFlight = true;
+    try {
+      const res = await window.bbInvoke("listMods", {});
+      if (!res || !Array.isArray(res.mods)) return;
+      const nextSig = computeModsSignature(res);
+      if (nextSig !== lastModsSig) {
+        state.modsDir = res.modsDir;
+        state.modsDirConfigured = res.modsDirConfigured;
+        state.modsDirCustom = res.modsDirCustom;
+        state.modsDirMissing = res.modsDirMissing;
+        state.mods = res.mods;
+        renderModsSection();
+      }
+    } catch (_) {
+    } finally {
+      modsRefreshInFlight = false;
+    }
+  }
+
+  function syncModsAutoPoll() {
+    const shouldPoll = isModsTabActive() && document.visibilityState !== "hidden";
+    if (shouldPoll && !modsPollTimer) {
+      modsPollTimer = setInterval(() => {
+        if (isModsTabActive() && document.visibilityState !== "hidden") {
+          refreshModsIfChanged();
+        }
+      }, 1500);
+    } else if (!shouldPoll && modsPollTimer) {
+      clearInterval(modsPollTimer);
+      modsPollTimer = null;
+    }
+  }
+
   function switchTab(tabId, silent = false) {
+    currentTab = tabId;
     document.querySelectorAll(".page").forEach((p) => p.classList.toggle("active", p.id === "tab-" + tabId));
     document.querySelectorAll(".rail-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabId));
     document.getElementById("hero-backdrop").classList.toggle("dimmed", tabId !== "home");
     closeAllDropdowns();
     if (!silent) playSfx("tab");
+    if (tabId === "mods") {
+      refreshModsIfChanged();
+    }
+    syncModsAutoPoll();
   }
 
   let thdPollTimer = null;
@@ -1031,6 +1091,12 @@
       item.classList.toggle("selected", item.dataset.val === bgmTrack);
     });
     updateBgmRailVisual();
+    renderModsSection();
+  }
+
+  function renderModsSection() {
+    if (!state) return;
+    lastModsSig = computeModsSignature(state);
 
     const modsDirSub = document.getElementById("mods-dir-sub");
     const btnResetModsDir = document.getElementById("btn-reset-mods-dir");
@@ -1837,6 +1903,18 @@
     }
     document.getElementById("btn-open-saves").addEventListener("click", () => { playSfx("click"); window.bbInvoke("openFolder", { which: "saves" }); });
     document.getElementById("btn-open-logs").addEventListener("click", () => { playSfx("click"); window.bbInvoke("openFolder", { which: "logs" }); });
+
+    // Auto-detect mods added/removed on disk when returning focus or while Mods tab is open.
+    window.addEventListener("focus", () => {
+      if (isModsTabActive()) refreshModsIfChanged();
+      syncModsAutoPoll();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && isModsTabActive()) {
+        refreshModsIfChanged();
+      }
+      syncModsAutoPoll();
+    });
 
     const boot = window.__BB_BOOT || null;
     state = (boot && boot.state) ? boot.state : await window.bbInvoke("getState", {});

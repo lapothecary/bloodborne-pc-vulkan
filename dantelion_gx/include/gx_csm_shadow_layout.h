@@ -366,9 +366,11 @@ constexpr size_t kRefBufRequestedSizeOffset     = 0x2cu;  // +0x18 (hwResource) 
 
 constexpr size_t kResolvedMatDispMaskOffset     = 0x08u;  // uint64_t[2] 128-bit matMask128 vs ModelDispMask (sub_21cfb30:2997)
 constexpr size_t kResolvedMatFlagsOffset        = 0x18u;  // uint32_t (1=opaque, 4=alpha-test, 2/8/0x40/0x80=special)
-constexpr size_t kResolvedMatIsSkinnedOffset    = 0x1du;  // uint8_t (0=rigid, !=0=skinned)
-constexpr size_t kResolvedMatDualSkinOffset     = 0x2cu;  // uint8_t (0=rigid)
-constexpr size_t kResolvedMatFlverMatPtrOffset  = 0x88u;  // uint8_t* GXFlverMaterial*
+constexpr size_t kResolvedMatIsSkinnedOffset     = 0x1du;  // uint8_t (0=rigid, !=0=skinned)
+constexpr size_t kResolvedMatDualSkinOffset      = 0x2cu;  // uint8_t (0=rigid)
+constexpr size_t kResolvedMatIsTessellatedOffset = 0x30u;  // uint8_t (0=flat, 1=GX04/GX90 HS+DS tessellated; ctor 0x0e56f1e, LoadGx 0x0e5826f/0x0e58293)
+constexpr size_t kResolvedMatTessModeOffset      = 0x34u;  // uint32_t (0=none, 1..4 from GX04/GX90 mat+0x1b0/+0x1b4; 0x0e56f17, 0x0e582b5, 0x0e571f8)
+constexpr size_t kResolvedMatFlverMatPtrOffset   = 0x88u;  // uint8_t* GXFlverMaterial*
 constexpr size_t kResolvedMatTexListOffset      = 0xb0u;  // GXMaterialTextureList (sub_0e553b0)
 constexpr size_t kResolvedMatTexBeginOffset     = 0xb8u;  // const uint8_t* texEntry[count] (stride 0x38)
 constexpr size_t kResolvedMatTexEndOffset       = 0xc0u;  // const uint8_t* texEntryEnd
