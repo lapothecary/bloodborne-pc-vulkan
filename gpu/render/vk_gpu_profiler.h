@@ -26,7 +26,9 @@ class Scheduler;
 /// never freeze stale resolution labels from earlier frames.
 [[nodiscard]] constexpr u64 MakeGpuProfilerResKey(u64 base_tag, u32 width, u32 height,
                                                   u32 extra = 0u) noexcept {
-    u64 h = base_tag;
+    // Mix `base_tag` before folding `(width, height, extra)` so adjacent base tags
+    // (e.g. 0x9A71FE10..0x9A71FE14 in NativePostFX) never collide under XOR with small `extra`.
+    u64 h = base_tag * 0x9E3779B97F4A7C15ULL;
     h ^= (static_cast<u64>(width & 0xFFFFu) << 32) |
          (static_cast<u64>(height & 0xFFFFu) << 16) |
          static_cast<u64>(extra & 0xFFFFu);
@@ -37,6 +39,15 @@ class Scheduler;
     h ^= h >> 31;
     return h;
 }
+static_assert(MakeGpuProfilerResKey(0x9A71FE13ULL, 2560, 1440, 2) !=
+                  MakeGpuProfilerResKey(0x9A71FE11ULL, 2560, 1440, 0),
+              "MakeGpuProfilerResKey collision between Tonemap(fused) and DoF");
+static_assert(MakeGpuProfilerResKey(0x9A71FE13ULL, 2560, 1440, 3) !=
+                  MakeGpuProfilerResKey(0x9A71FE10ULL, 2560, 1440, 0),
+              "MakeGpuProfilerResKey collision between Tonemap(bloom+fused) and MotionBlur");
+static_assert(MakeGpuProfilerResKey(0x9A71FE13ULL, 2560, 1440, 1) !=
+                  MakeGpuProfilerResKey(0x9A71FE12ULL, 2560, 1440, 0),
+              "MakeGpuProfilerResKey collision between Tonemap(bloom) and Bloom+AutoExp");
 
 class GpuProfiler {
 public:

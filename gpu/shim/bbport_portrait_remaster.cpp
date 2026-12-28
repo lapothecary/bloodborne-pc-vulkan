@@ -1063,7 +1063,11 @@ void PS4_SYSV_ABI OnOffscreenSceneTargetsReady(u64 image_base,
             u8((has_ssao_target && settings.effects[3].load(std::memory_order_relaxed)) ? 1 : 0);
         const u8 want_fxaa = u8(settings.effects[4].load(std::memory_order_relaxed) ? 1 : 0);
         const u8 want_shad = u8(settings.effects[5].load(std::memory_order_relaxed) ? 1 : 0);
-        const u8 want_bloom = u8(settings.effects[7].load(std::memory_order_relaxed) ? 1 : 0);
+        const u8 want_bloom =
+            u8((settings.effects[7].load(std::memory_order_relaxed) &&
+                !BbSettings::NativePostFxActive())
+                   ? 1
+                   : 0);
         __atomic_store_n(reinterpret_cast<u8*>(obj + 0x2968), want_ssao, __ATOMIC_RELAXED);
         __atomic_store_n(reinterpret_cast<u8*>(obj + 0x296a), want_fxaa, __ATOMIC_RELAXED);
         __atomic_store_n(reinterpret_cast<u8*>(obj + 0x296e), want_shad, __ATOMIC_RELAXED);

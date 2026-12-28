@@ -446,6 +446,14 @@ void ApplyHotEffectsLocked(bool force, u64 fresh = 0) {
                 want = BbSettings::GuestGameAaWanted() ? 1 : 0;
             } else if (flag.effect == 5) {
                 want = BbSettings::EffectiveDynamicShadowsMode() > 0 ? 1 : 0;
+            } else if (flag.effect == 7 && flag.offset == 0x2979u) {
+                // Under Native Vulkan PostFX, skip FromSoftware's post-Yebis GXGlowFilter
+                // (`sub_e5bb70`) so toggling Bloom drives only NativePostFX HDR Bloom with zero
+                // double-bloom passes. Re-enables automatically when NativePostFX is turned Off.
+                want = (settings.effects[7].load(std::memory_order_relaxed) &&
+                        !BbSettings::NativePostFxActive())
+                           ? 1
+                           : 0;
             } else {
                 want = settings.effects[flag.effect].load(std::memory_order_relaxed) ? 1 : 0;
             }

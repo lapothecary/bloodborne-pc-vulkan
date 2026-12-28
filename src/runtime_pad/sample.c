@@ -450,9 +450,12 @@ static void sample(PadData *d) {
         apply_mouse_look(d,injected.mouse[0],injected.mouse[1],d->timestamp,1);
     /* Game modules (a menu pointer's presses) + optional Yharnam Together Seamless Co-op input. */
     uint8_t sticks[4]={d->left_x,d->left_y,d->right_x,d->right_y};
+    const uint32_t pre_filter_buttons=d->buttons;
     bbgpu_filter_pad(&d->buttons,sticks);
     if (d->buttons & BTN_L2) d->l2=255;
+    else if (pre_filter_buttons & BTN_L2) d->l2=0;
     if (d->buttons & BTN_R2) d->r2=255;
+    else if (pre_filter_buttons & BTN_R2) d->r2=0;
     if (bbcoop_active()) {
         uint32_t auto_btn=0;
         uint8_t auto_sticks[4]={128,128,128,128};

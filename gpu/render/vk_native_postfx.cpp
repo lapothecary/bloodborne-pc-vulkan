@@ -5,6 +5,7 @@
 
 #include "render/vk_native_postfx.h"
 #include "render/yebis_bloom_math.h"
+#include "shim/bbport_cheats.h"
 #include "shim/bbport_guest_hooks.h"
 #include "shim/bbport_threads.h"
 
@@ -3147,8 +3148,23 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                 if (fire_haze_start_ns == 0u) {
                     fire_haze_start_ns = now_ns;
                 }
-                const float t_sec =
-                    static_cast<float>(static_cast<double>(now_ns - fire_haze_start_ns) * 1e-9);
+                u64 effective_ns = now_ns;
+                if (BbCheats::IsWorldFreezeAbLive()) [[unlikely]] {
+                    if (fire_haze_freeze_start_ns == 0u) {
+                        fire_haze_freeze_start_ns = now_ns;
+                    }
+                    effective_ns = fire_haze_freeze_start_ns;
+                } else if (fire_haze_freeze_start_ns != 0u) {
+                    if (now_ns > fire_haze_freeze_start_ns) {
+                        fire_haze_start_ns += (now_ns - fire_haze_freeze_start_ns);
+                    }
+                    fire_haze_freeze_start_ns = 0u;
+                }
+                const float t_sec = static_cast<float>(
+                    static_cast<double>(effective_ns > fire_haze_start_ns
+                                            ? (effective_ns - fire_haze_start_ns)
+                                            : 0u) *
+                    1e-9);
                 fire_haze_ubo.screen_time[0] = static_cast<float>(render_extent.width);
                 fire_haze_ubo.screen_time[1] = static_cast<float>(render_extent.height);
                 fire_haze_ubo.screen_time[2] = t_sec;

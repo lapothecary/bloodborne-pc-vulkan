@@ -238,6 +238,7 @@ private:
     vk::UniqueImageView fire_haze_hdr_view;
     vk::Extent2D fire_haze_extent{};
     u64 fire_haze_start_ns = 0u;
+    u64 fire_haze_freeze_start_ns = 0u;
 
     // Lazily allocated only when HDR10 swapchain + hdr_native are active (0 MiB in SDR).
     VideoCore::HostImage native_hdr_img;

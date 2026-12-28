@@ -861,7 +861,12 @@ __attribute__((noinline)) void sub_229e990(void* pSelf, void* pRenderDev, void* 
         if ((ctxFlags & 0x8u) != 0u) {
             const uint8_t wantBloom = gx_direct_vk::IsEffectEnabled(gx_direct_vk::kEffectBloom) ? 1u : 0u;
             viewBytes[0x296b] = wantBloom;
-            viewBytes[0x2979] = wantBloom;
+            // Under Native Vulkan PostFX, our 5-mip HDR Bloom replaces both Yebis2 Bloom and
+            // FromSoftware's post-Yebis GXGlowFilter (`sub_e5bb70`, 10 passes / ~0.12 ms + RT1
+            // glow mask writes on soft particles) so Bloom never double-runs. Legacy Yebis2 A/B
+            // (`IsNativePostFxEnabled() == false`) retains `0x2979` for 1:1 PS4 comparison.
+            viewBytes[0x2979] =
+                (wantBloom != 0u && !gx_direct_vk::IsNativePostFxEnabled()) ? 1u : 0u;
             if (*reinterpret_cast<const uint64_t*>(viewBytes + 0x10d0) != 0ULL) {
                 viewBytes[0x2968] = gx_direct_vk::IsEffectEnabled(gx_direct_vk::kEffectSsao) ? 1u : 0u;
             }
@@ -1597,7 +1602,9 @@ __attribute__((noinline)) void sub_229e990(void* pSelf, void* pRenderDev, void* 
             sub_e5a010(viewBytes + 0x2430, passCtx, 0x34, 0x0a, pSubBlock130);
         }
 
-        if (viewBytes[0x2979] != 0 && gx_direct_vk::IsEffectEnabled(gx_direct_vk::kEffectBloom)) {
+        if (viewBytes[0x2979] != 0 &&
+            gx_direct_vk::IsEffectEnabled(gx_direct_vk::kEffectBloom) &&
+            !gx_direct_vk::IsNativePostFxEnabled()) {
             float wC = *reinterpret_cast<float*>(viewBytes + 0x2b70);
             uint8_t* pCA = static_cast<uint8_t*>(sub_e7b3b0(*reinterpret_cast<void**>(selfBytes + 0x59b8), viewBytes + 0x2ac8));
             uint8_t* pCB = static_cast<uint8_t*>(sub_e7b3b0(*reinterpret_cast<void**>(selfBytes + 0x59b8), viewBytes + 0x2b30));

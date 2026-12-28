@@ -42,6 +42,7 @@ inline constexpr std::uint32_t HuntersDreamPackedMap  = 0x15000000u; // m21_00_0
 inline constexpr std::uint16_t ChrFlagNoDead          = 0x0001u;
 inline constexpr std::uint16_t ChrFlagNoDamage        = 0x0008u;
 inline constexpr std::uint16_t ChrFlagNoHit           = 0x0010u;
+inline constexpr std::uint16_t ChrFlagNoAttack        = 0x0020u; // Suppresses PadManipulator action requests (0x15279FF)
 inline constexpr std::uint16_t ChrFlagNoMove          = 0x0040u; // Suppresses ground locomotion (0x1513F2E)
 inline constexpr std::uint16_t ChrFlagNoStamina       = 0x0080u;
 inline constexpr std::uint16_t ChrFlagNoGoodsConsume  = 0x0200u;
@@ -149,8 +150,8 @@ bool IsWorldFreezeAbLive() noexcept;
 bool IsFlyActive() noexcept;
 
 // Called from bbgpu_filter_pad() on pad polls to read gamepad sticks and suppress
-// dodge/sprint/jump triggers while flying (no-op when Flight is off or a menu is open).
-void FilterPadInput(std::uint32_t* buttons, const std::uint8_t* sticks) noexcept;
+// conflicting gameplay inputs while Flight or Dev WorldFreeze is active.
+void FilterPadInput(std::uint32_t* buttons, std::uint8_t* sticks) noexcept;
 
 // Hotkey toggle invoked from overlay SDL event handler (toggles Fly ON/OFF safely).
 void ToggleFlyFromHotkey(bool& out_now_enabled, bool& out_blocked) noexcept;

@@ -1136,13 +1136,49 @@ bool IsFlyActive() noexcept {
     return g_fly_active.load(std::memory_order_relaxed);
 }
 
-void FilterPadInput(std::uint32_t* buttons, const std::uint8_t* sticks) noexcept {
-    if (!g_fly_active.load(std::memory_order_relaxed) || InUiOrGameMenu()) {
+void FilterPadInput(std::uint32_t* buttons, std::uint8_t* sticks) noexcept {
+    const bool fly_live = g_fly_active.load(std::memory_order_relaxed);
+    const bool freeze_live = g_world_freeze_ab_live.load(std::memory_order_relaxed);
+    if ((!fly_live && !freeze_live) || InUiOrGameMenu()) {
         g_pad_fwd.store(0.0f, std::memory_order_relaxed);
         g_pad_right.store(0.0f, std::memory_order_relaxed);
         g_pad_up.store(0.0f, std::memory_order_relaxed);
         g_pad_fast.store(false, std::memory_order_relaxed);
         g_pad_slow.store(false, std::memory_order_relaxed);
+        return;
+    }
+    if (!fly_live) {
+        g_pad_fwd.store(0.0f, std::memory_order_relaxed);
+        g_pad_right.store(0.0f, std::memory_order_relaxed);
+        g_pad_up.store(0.0f, std::memory_order_relaxed);
+        g_pad_fast.store(false, std::memory_order_relaxed);
+        g_pad_slow.store(false, std::memory_order_relaxed);
+        // WorldFreeze A/B: suppress left-stick locomotion (WASD) and combat/action buttons
+        // (R1/R2/L1/L2/face/L3/R3/D-pad) so WASD cannot twitch the Hunter and LMB cannot drive
+        // torch/attack upper-body camera-pitch tracking, while keeping mouse / right-stick camera
+        // orbit, Options/Esc, and Insert overlay fully responsive.
+        if (sticks) {
+            sticks[0] = 128u;
+            sticks[1] = 128u;
+        }
+        if (buttons) {
+            constexpr u32 kFreezeGameplayButtonsMask =
+                0x0002u | // L3
+                0x0004u | // R3 (lock-on)
+                0x0010u | // D-pad Up
+                0x0020u | // D-pad Right
+                0x0040u | // D-pad Down
+                0x0080u | // D-pad Left
+                0x0100u | // L2
+                0x0200u | // R2
+                0x0400u | // L1
+                0x0800u | // R1 (LMB)
+                0x1000u | // Triangle
+                0x2000u | // Circle
+                0x4000u | // Cross
+                0x8000u;  // Square
+            *buttons &= ~kFreezeGameplayButtonsMask;
+        }
         return;
     }
     // OrbisPad button bits (from src/runtime_pad.c):
@@ -1363,8 +1399,18 @@ void TickOnGameThread() noexcept {
         return;
     }
 
+    const bool freeze_world_live =
+        BbSettings::Get().dbg_freeze_world_ab.load(std::memory_order_relaxed);
+    g_world_freeze_ab_live.store(freeze_world_live, std::memory_order_release);
+
     // Apply per-character ChrDataModule (+0x200) flags to LocalPlayer ONLY.
-    SyncChrFlags(lp.chr_data, ComputeDesiredChrFlags(desired));
+    // While WorldFreeze is active (and not flying), also hold NoAttack + NoMove so
+    // PadManipulator::Update (0x15279ff / 0x1527afd) suppresses WASD twitch and LMB aim pitch.
+    u16 desired_chr_flags = ComputeDesiredChrFlags(desired);
+    if (freeze_world_live && !desired.fly) {
+        desired_chr_flags |= static_cast<u16>(Vma::ChrFlagNoAttack | Vma::ChrFlagNoMove);
+    }
+    SyncChrFlags(lp.chr_data, desired_chr_flags);
 
     // Apply native DisableMapHit ([+0x58]+0x114 bit 4) strictly while flying, and always
     // restore solid map collision BEFORE re-enabling gravity so turning Fly OFF never
@@ -1393,9 +1439,6 @@ void TickOnGameThread() noexcept {
     }
     SyncDbgBool(base, lp.dbg_ready, Vma::DbgPlayerHide, DbgBitPlayerHide, desired.stealth);
     SyncDbgBool(base, lp.dbg_ready, Vma::DbgPlayerSilence, DbgBitPlayerSilence, desired.stealth);
-    const bool freeze_world_live =
-        BbSettings::Get().dbg_freeze_world_ab.load(std::memory_order_relaxed);
-    g_world_freeze_ab_live.store(freeze_world_live, std::memory_order_release);
 
     SyncDbgBool(base, lp.dbg_ready, Vma::DbgAllNoAttack, DbgBitAllNoAttack,
                 desired.no_enemy_attack);

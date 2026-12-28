@@ -342,6 +342,10 @@ void TestCheatsPureSafety() {
     assert((mask & BbCheats::Vma::ChrFlagNoHit) == 0u);
     assert((mask & BbCheats::Vma::ChrFlagNoStamina) != 0u);
     assert((mask & BbCheats::Vma::ChrFlagNoGoodsConsume) != 0u);
+    static_assert(BbCheats::Vma::ChrFlagNoAttack == 0x0020u,
+                  "ChrFlagNoAttack must match eboot.bin 0x15279ff");
+    static_assert(BbCheats::Vma::ChrFlagNoMove == 0x0040u,
+                  "ChrFlagNoMove must match eboot.bin 0x1527afd");
 
     // Friendly NPCs (6), Host (19), Co-op Guest (20), Invader (21) must NEVER be targeted by Kill Nearby.
     assert(!BbCheats::IsHostileEnemyTeam(6));
