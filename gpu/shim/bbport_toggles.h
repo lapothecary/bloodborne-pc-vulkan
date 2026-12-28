@@ -29,7 +29,6 @@ enum : std::uint64_t {
     LockFreeUploadCheck = 64,
     FindImageCache = 128,
     DeferredUploads = 256,
-    AccessMemo = 512, ///< retired (the access tracker merges ranges itself)
     TextureBindingMemo = 1024,
     CoarseReadTracking = 2048,
     PreparedResources = 4096,
