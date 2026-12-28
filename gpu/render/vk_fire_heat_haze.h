@@ -10,6 +10,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <span>
@@ -61,6 +62,12 @@ public:
 
     /// True when bonfire 3D heat haze tracking should inspect fire draws (NativePostFX + Fire Heat Haze).
     [[nodiscard]] static bool Active() noexcept;
+
+    /// True on frames scheduled to rescan fire vertex buffers (~60 Hz cadence; skipped frames reuse
+    /// temporally smoothed plumes projected with the live camera for 0-frame camera lag).
+    [[nodiscard]] bool ShouldInspectThisFrame() const noexcept {
+        return scan_this_frame_.load(std::memory_order_relaxed);
+    }
 
     /// Inspects a single fire or vanilla distortion draw call and stages world-space particles.
     /// Thread-safe: callable from both the main recording thread and MT DirectVk worker threads.
@@ -116,6 +123,8 @@ private:
     std::vector<TrackedPlume> tracked_;
     u32 next_id_ = 1u;
     u64 last_ns_ = 0u;
+    u64 last_frame_ns_ = 0u;
+    std::atomic<bool> scan_this_frame_{true};
 };
 
 } // namespace Vulkan

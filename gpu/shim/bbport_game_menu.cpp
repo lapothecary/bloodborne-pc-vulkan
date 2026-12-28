@@ -4215,7 +4215,7 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
      "Выкл / Стандарт / Баланс (факел игрока и статичные огни мира) / Полные (включая факелы врагов)", true},
     {"SSR Reflections", "Отражения SSR",
      "Vulkan 1.3 Compute Hi-Z reflections on puddles, blood, wet stone, and armor (Off / Standard / Ultra)",
-     "Нативные Vulkan 1.3 Hi-Z отражения в лужах, крови, мокром камне и броне (Выкл / Стандарт / Ультра)", true},
+     "Нативные Vulkan 1.3 Hi-Z отражения в лужах, крови, мокром камне и броне (Выкл / Стандарт / Ультра)", false},
     {"Bloom", "Свечение (Bloom)",
      "Bloom glow intensity (0% = Off, default 100%, range 0..250%, step 10%)",
      "Интенсивность свечения Bloom (0% — выкл, по умолч. 100%, диапазон 0..250%, шаг 10%)", true},
@@ -4388,7 +4388,7 @@ void SetEffectsItemActive(int item_idx, bool active, bool commit = true) {
             break;
         case 4:
             s.ao_algo.store(1, std::memory_order_relaxed);
-            BbSettings::SetAoMode(active ? 2 : 0); // VBAO when Reset to Defaults runs
+            BbSettings::SetAoMode(active ? 1 : 0); // Default lightweight SSAO when Reset to Defaults runs
             SyncSsaoLegacyFlag();
             break;
         case 5:
@@ -5588,9 +5588,9 @@ void ResetDisplayPageToDefaults() {
         s.shadow_quality = 2;
         s.shadow_quality_chosen = false;
         s.anisotropic = 16;
-        s.model_lod = -2;
-        values[ModelLod] = 0;
-        applied[ModelLod] = 0;
+        s.model_lod = 0;
+        values[ModelLod] = 1;
+        applied[ModelLod] = 1;
         BbGuestHooks::ApplyGameEffects();
         s.ui_upscale = true;
         s.ui_interp = true;

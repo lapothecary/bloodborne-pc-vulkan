@@ -46,6 +46,9 @@ public:
     [[nodiscard]] vk::Image Output() const {
         return last_output;
     }
+    [[nodiscard]] vk::ImageView OutputView() const {
+        return last_output_view;
+    }
 
 private:
     bool EnsureImages(u32 width, u32 height, bool temporal, bool fxaa_only = false);
@@ -75,6 +78,7 @@ private:
     bool history_valid = false;
     int last_reported_mode = -1;
     vk::Image last_output{};
+    vk::ImageView last_output_view{};
     u32 image_width = 0, image_height = 0;
 };
 

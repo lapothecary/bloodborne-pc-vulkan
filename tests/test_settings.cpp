@@ -317,7 +317,7 @@ int main() {
     assert(s.background_fps_limit.load() == 0);
 
     // Native Vulkan 1.3 Compute Hi-Z SSR unified 3-level mode (Off / Standard / Ultra) round-trip.
-    assert(BbSettings::EffectiveSsrMode() == 1); // Default = Standard (half-res Hi-Z)
+    assert(BbSettings::EffectiveSsrMode() == 0); // Default = Off
     BbSettings::SetSsrMode(2);
     assert(BbSettings::EffectiveSsrMode() == 2);
     BbSettings::Save();
@@ -330,7 +330,7 @@ int main() {
     BbSettings::SetSsrMode(2);
     BbSettings::Load();
     assert(BbSettings::EffectiveSsrMode() == 0);
-    BbSettings::SetSsrMode(1);
+    BbSettings::SetSsrMode(0);
     BbSettings::Save();
 
     // God Menu visual theme (Native Grimoire default / Classic ImGui) round-trip.

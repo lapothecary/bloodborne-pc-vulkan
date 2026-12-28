@@ -319,8 +319,10 @@ bool Smaa::Record(vk::ImageView color_view, vk::ImageLayout color_layout, u32 wi
         history_next = prev_hist;
         history_valid = true;
         last_output = vk::Image(history_images[cur_hist]);
+        last_output_view = *history_views[cur_hist];
     } else {
         last_output = vk::Image(output_image);
+        last_output_view = *output_view;
     }
 
     const vk::Image hist_cur_img = temporal ? vk::Image(history_images[cur_hist]) : vk::Image{};
@@ -432,6 +434,7 @@ bool Smaa::RecordFxaa(vk::ImageView color_view, vk::ImageLayout color_layout, u3
     // FXAA 3.11 Quality defaults: subpix=0.75, edge_threshold=0.125, edge_threshold_min=0.0625.
     const std::array<float, 4> params{0.75f, 0.125f, 0.0625f, 0.0f};
     last_output = vk::Image(output_image);
+    last_output_view = *output_view;
 
     scheduler.RecordCrumb(
         {.name = "FXAA 3.11"},

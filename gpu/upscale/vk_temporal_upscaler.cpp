@@ -27,6 +27,7 @@
 #include "bbgpu/shaders/taa_comp.h"
 #include "bbgpu/shaders/taa_sharpen_comp.h"
 #include "bbgpu/shaders/taa_sharpen_ldr_comp.h"
+#include "bbgpu/shaders/taa_sharpen_ldr_in_comp.h"
 #include "bbgpu/shaders/fsr4_decode_comp.h"
 #include "bbgpu/shaders/fsr4_encode_comp.h"
 #include "bbgpu/shaders/fsr4_reactive_comp.h"
@@ -1676,6 +1677,7 @@ void TemporalUpscaler::CreatePipelines() {
     storage_layout(2, taa_sharpen_desc_layout, taa_sharpen_pipeline_layout, sizeof(float));
     taa_sharpen_pipeline = compute(TAA_SHARPEN_COMP, *taa_sharpen_pipeline_layout);
     taa_sharpen_ldr_pipeline = compute(TAA_SHARPEN_LDR_COMP, *taa_sharpen_pipeline_layout);
+    taa_sharpen_ldr_in_pipeline = compute(TAA_SHARPEN_LDR_IN_COMP, *taa_sharpen_pipeline_layout);
     storage_layout(1, fsr4_encode_desc_layout, fsr4_encode_pipeline_layout, sizeof(u32));
     fsr4_encode_pipeline = compute(FSR4_ENCODE_COMP, *fsr4_encode_pipeline_layout);
     {
@@ -2096,6 +2098,97 @@ void TemporalUpscaler::RecordDebugOverlay(vk::Image target, bool ldr, u32 ow, u3
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &post_target});
     });
     scheduler.BumpDescriptorStateEpoch();
+}
+
+vk::Image TemporalUpscaler::RunLdrRcasDirect(vk::ImageView src_view, vk::ImageView dst_view, u32 w,
+                                             u32 h) {
+    const auto& settings = BbSettings::Get();
+    const float amount = std::clamp(settings.sharpness.load(std::memory_order_relaxed), 0.0f, 2.0f);
+    if (!settings.sharpen.load(std::memory_order_relaxed) || amount <= 0.0f || !src_view ||
+        w == 0 || h == 0) {
+        return {};
+    }
+    if (!taa_sharpen_ldr_in_pipeline) {
+        CreatePipelines();
+    }
+    const bool direct_to_target = bool(dst_view);
+    vk::Image scratch_img{};
+    if (!direct_to_target) {
+        const auto device = instance.GetDevice();
+        if (extra_sharpen_ldr_width != w || extra_sharpen_ldr_height != h) {
+            scheduler.DeferOperation([image = std::move(extra_sharpen_ldr_image),
+                                      view = std::move(extra_sharpen_ldr_view)]() mutable {
+                view.reset();
+                image.Destroy();
+            });
+            extra_sharpen_ldr_image = VideoCore::HostImage(device, instance.GetAllocator());
+            extra_sharpen_ldr_image.Create(vk::ImageCreateInfo{
+                .imageType = vk::ImageType::e2D,
+                .format = vk::Format::eR8G8B8A8Unorm,
+                .extent = {w, h, 1},
+                .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
+                .tiling = vk::ImageTiling::eOptimal,
+                .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc,
+                .initialLayout = vk::ImageLayout::eUndefined,
+            });
+            extra_sharpen_ldr_view = Check(device.createImageViewUnique({
+                .image = vk::Image(extra_sharpen_ldr_image), .viewType = vk::ImageViewType::e2D,
+                .format = vk::Format::eR8G8B8A8Unorm,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            }));
+            extra_sharpen_ldr_width = w;
+            extra_sharpen_ldr_height = h;
+        }
+        scratch_img = vk::Image(extra_sharpen_ldr_image);
+        dst_view = *extra_sharpen_ldr_view;
+    }
+    scheduler.RecordCrumb({.name = direct_to_target ? "AMD RCAS pre-UI LDR (direct)"
+                                                    : "AMD RCAS pre-UI LDR (RGBA8)"},
+                          [src_view, dst_view, scratch_img, direct_to_target, amount, w, h,
+                           pipeline = *taa_sharpen_ldr_in_pipeline,
+                           layout = *taa_sharpen_pipeline_layout](vk::CommandBuffer cmdbuf) {
+        if (!direct_to_target) {
+            const vk::ImageMemoryBarrier2 prep{
+                .srcStageMask = vk::PipelineStageFlagBits2::eCopy |
+                                vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .image = scratch_img,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            };
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &prep});
+        }
+        const std::array<vk::DescriptorImageInfo, 2> infos{{
+            {.imageView = src_view, .imageLayout = vk::ImageLayout::eGeneral},
+            {.imageView = dst_view, .imageLayout = vk::ImageLayout::eGeneral}}};
+        const std::array<vk::WriteDescriptorSet, 2> writes{{
+            {.dstBinding = 0, .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &infos[0]},
+            {.dstBinding = 1, .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &infos[1]}}};
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+        cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(amount), &amount);
+        cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        if (!direct_to_target) {
+            const vk::ImageMemoryBarrier2 done{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .image = scratch_img,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            };
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &done});
+        }
+    });
+    scheduler.BumpDescriptorStateEpoch();
+    return direct_to_target ? vk::Image{} : scratch_img;
 }
 
 vk::Image TemporalUpscaler::RunLdrRcas(vk::Image src_img, vk::ImageLayout src_layout, u32 w,
@@ -2833,11 +2926,13 @@ bool TemporalUpscaler::SharpenLdrWanted() const noexcept {
     if (Active() || hdr_prepost_done) {
         return false;
     }
-    // Under True Native HDR10 (hdr == 3) without a temporal upscaler, Presenter::EncodePass
-    // sharpens the pre-HUD HDR scene from pre_hud_sdr_tex so HUD masking stays bit-exact.
+    // Under True Native HDR10 (hdr == 3) without a temporal upscaler or post-LDR AA,
+    // Presenter::EncodePass sharpens the pre-HUD HDR scene from pre_hud_sdr_tex so HUD masking
+    // stays bit-exact. When post-LDR AA (FXAA/SMAA) is active, NativePostFX disables hdr==3
+    // (falling back to ITMO hdr==2 where EncodePass sharpen is 0), so run LDR RCAS here.
     if (BbSettings::NativePostFxActive() &&
         s.hdr_swapchain_active.load(std::memory_order_relaxed) &&
-        s.hdr_native.load(std::memory_order_relaxed)) {
+        s.hdr_native.load(std::memory_order_relaxed) && !PostLdrAaWanted()) {
         return false;
     }
     return camera_motion.Ready();
@@ -2859,18 +2954,45 @@ void TemporalUpscaler::ApplyPreUiPostLdr(VideoCore::ImageId color_id) {
     vk::Image copy_src = smoothed;
     if (do_rcas && image.info.pixel_format == vk::Format::eR8G8B8A8Unorm) {
         GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Aa_Upscaler);
-        vk::Image src_img = smoothed ? smoothed : image.GetImage();
-        vk::ImageLayout src_layout = vk::ImageLayout::eGeneral;
-        if (!smoothed) {
-            scheduler.EndRendering();
-            runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal,
-                            vk::PipelineStageFlagBits2::eBlit,
-                            vk::AccessFlagBits2::eTransferRead);
+        const bool img_storage = bool(image.usage_flags & vk::ImageUsageFlagBits::eStorage);
+        if (smoothed && img_storage && smaa && smaa->OutputView()) {
+            // Zero-copy fast path (FXAA/SMAA + RCAS): read RGBA8 AA output directly and write
+            // sharpened RGBA8 straight back into `image` (0 RGBA32F, 0 blit, 0 copyImage).
+            const vk::ImageView dst_view =
+                CachedView(image, vk::Format::eR8G8B8A8Unorm, vk::ImageAspectFlagBits::eColor);
+            runtime.Transit(&image, vk::ImageLayout::eGeneral,
+                            vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlagBits2::eShaderWrite);
             runtime.FlushBarriers();
-            src_layout = vk::ImageLayout::eTransferSrcOptimal;
-        }
-        if (const vk::Image sharpened = RunLdrRcas(src_img, src_layout, w, h)) {
-            copy_src = sharpened;
+            (void)RunLdrRcasDirect(smaa->OutputView(), dst_view, w, h);
+            copy_src = vk::Image{};
+        } else if (!smoothed && img_storage) {
+            // Direct RGBA8 read path (AA Off + RCAS): read guest RGBA8 directly into RGBA8 scratch
+            // (0 RGBA32F, 0 blitImage), then copy back into `image`.
+            scheduler.EndRendering();
+            const vk::ImageView src_view =
+                CachedView(image, vk::Format::eR8G8B8A8Unorm, vk::ImageAspectFlagBits::eColor);
+            runtime.Transit(&image, vk::ImageLayout::eGeneral,
+                            vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlagBits2::eShaderRead);
+            runtime.FlushBarriers();
+            if (const vk::Image sharpened = RunLdrRcasDirect(src_view, {}, w, h)) {
+                copy_src = sharpened;
+            }
+        } else {
+            vk::Image src_img = smoothed ? smoothed : image.GetImage();
+            vk::ImageLayout src_layout = vk::ImageLayout::eGeneral;
+            if (!smoothed) {
+                scheduler.EndRendering();
+                runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal,
+                                vk::PipelineStageFlagBits2::eBlit,
+                                vk::AccessFlagBits2::eTransferRead);
+                runtime.FlushBarriers();
+                src_layout = vk::ImageLayout::eTransferSrcOptimal;
+            }
+            if (const vk::Image sharpened = RunLdrRcas(src_img, src_layout, w, h)) {
+                copy_src = sharpened;
+            }
         }
     }
     if (copy_src) {

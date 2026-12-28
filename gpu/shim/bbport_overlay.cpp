@@ -11272,6 +11272,8 @@ struct AbRawSnapshot {
     std::uint64_t main_sync_wait_ns{0};
     std::uint64_t ll_sleep_ns{0};
     std::uint64_t present_ns{0};
+    std::uint64_t swap_acq_ns{0};
+    std::uint64_t swap_pres_ns{0};
     std::uint64_t sync_rec_ns{0};
     std::uint64_t host_copy_ns{0};
     std::uint64_t pipe_drains{0};
@@ -11342,6 +11344,8 @@ AbRawSnapshot CaptureAbRawSnapshot() noexcept {
     s.main_sync_wait_ns = BbStats::main_sync_wait_ns.load(std::memory_order_relaxed);
     s.ll_sleep_ns = BbStats::low_latency_sleep_ns.load(std::memory_order_relaxed);
     s.present_ns = BbStats::present_wait_ns.load(std::memory_order_relaxed);
+    s.swap_acq_ns = BbStats::swapchain_acquire_wait_ns.load(std::memory_order_relaxed);
+    s.swap_pres_ns = BbStats::swapchain_present_wait_ns.load(std::memory_order_relaxed);
     s.sync_rec_ns = BbStats::sync_recording_ns.load(std::memory_order_relaxed) +
                     BbStats::tick_wait_ns.load(std::memory_order_relaxed);
     s.host_copy_ns = BbStats::host_copies_wait_ns.load(std::memory_order_relaxed) +
@@ -11549,6 +11553,8 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
     const double sync_rec_ms = std::max(0.0, raw_sync_rec_ms - gpu_present_ms);
     const double host_copy_ms = ns_to_ms(d64(b.host_copy_ns, a.host_copy_ns));
     const double present_sync_ms = gpu_present_ms + sync_rec_ms + host_copy_ms;
+    const double swap_acq_ms = ns_to_ms(d64(b.swap_acq_ns, a.swap_acq_ns));
+    const double swap_pres_ms = ns_to_ms(d64(b.swap_pres_ns, a.swap_pres_ns));
 
     const double a_decode_ms = cyc_to_ms(dca[BbSections::ADecode]);
     const double a_ring_ms = cyc_to_ms(dca[BbSections::ARing]);
@@ -11966,7 +11972,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
 
     AppendLogFmt(
         out,
-        "GPU Render Passes (%lluf): TotalBusy %.2f ms | MidBubble %.2f ms | InterWait %.2f ms | PresentSync %.2f ms\n"
+        "GPU Render Passes (%lluf): TotalBusy %.2f ms | MidBubble %.2f ms | InterWait %.2f ms | PresentSync %.2f ms | AcqWait %.2f ms | PresKHR %.2f ms\n"
         "  1.Shadow %.2f ms (1a.CSM/Spot %.2f | 1b.VSM/PCF %.2f) | 2.GBuf %.2f ms (2a.World/Chr %.2f | 2b.Foliage %.2f)\n"
         "  3.SSAO %.2f ms (3a.RawGen %.2f | 3b.Blur/Up %.3f) | 4.DefPBR %.2f ms (4a.Sun/IBL/Local %.2f | 4b.Sky/Fog/Shafts %.2f | 4c.SSGI %.2f)\n"
         "  5.SSR %.2f ms (5a.Raymarch %.2f | 5b.HiZ/Mips %.2f) | 6.FwdAlpha %.2f ms (6a.Hair/Blood/Water %.2f | 6b.Particles/VFX %.2f)\n"
@@ -11975,6 +11981,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         "HW Sensors: CPU=%d%%/%d%% (%d MHz, %d C) | RAM Proc=%.2f GB (Sys %.2f/%.2f GB) | "
         "GPU=%.0f%%(Drv %d%%) %.1f W | %d MHz | %d C | VRAM Proc %.2f GB (Sys %.2f/%.2f GB)\n",
         static_cast<unsigned long long>(d_hw_f), gpu_busy, gpu_gap, gpu_inter, present_sync_ms,
+        swap_acq_ms, swap_pres_ms,
         cat[0], sub[BbStats::GpuSub_Shadow_CascadeAtlas], sub[BbStats::GpuSub_Shadow_VsmAndPcf],
         cat[1], sub[BbStats::GpuSub_GBuf_WorldAndChr], sub[BbStats::GpuSub_GBuf_FoliageAndCloth],
         cat[2], sub[BbStats::GpuSub_Ssao_GenReproj], sub[BbStats::GpuSub_Ssao_BilateralBlur],

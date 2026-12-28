@@ -820,7 +820,8 @@ void Rasterizer::ResolveVertexBuffersImpl(const GraphicsPipeline* pipeline,
     const u64 fire_ps_hash = fire_ps_stage ? fire_ps_stage->pgm_hash : 0ull;
     const bool track_fire_haze =
         FireHeatHazeTracker::IsTrackedDraw(fire_vs_hash, fire_ps_hash) &&
-        FireHeatHazeTracker::Active();
+        FireHeatHazeTracker::Active() &&
+        FireHeatHazeTracker::Get().ShouldInspectThisFrame();
     const auto inspect_fire_haze =
         [&](std::span<const vk::VertexInputAttributeDescription2EXT> a_span,
             std::span<const vk::VertexInputBindingDescription2EXT> b_span,

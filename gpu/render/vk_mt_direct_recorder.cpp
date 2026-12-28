@@ -4049,7 +4049,8 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                     if (!dp.is_indirect && ps_stage &&
                         FireHeatHazeTracker::IsTrackedDraw(vs_stage->pgm_hash,
                                                            ps_stage->pgm_hash) &&
-                        FireHeatHazeTracker::Active()) [[unlikely]] {
+                        FireHeatHazeTracker::Active() &&
+                        FireHeatHazeTracker::Get().ShouldInspectThisFrame()) [[unlikely]] {
                         FireHeatHazeTracker::Get().InspectDraw(
                             vs_stage->pgm_hash, ps_stage->pgm_hash, rregs.num_indices,
                             vertex_offset, rregs.num_instances.NumInstances(), instance_offset,
@@ -4678,6 +4679,8 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                         vs_stage->pgm_hash == 0x0000000065dd13b5ULL &&
                         !BbSettings::Get().fire_heat_haze.load(std::memory_order_relaxed))
                         [[unlikely]] {
+                        cur += dp.pkt_words;
+                        rem -= dp.pkt_words;
                         continue;
                     }
 

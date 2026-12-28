@@ -325,8 +325,12 @@ private:
     [[nodiscard]] bool SharpenLdrWanted() const noexcept;
     /// Runs pre-UI post-LDR AA (FXAA/SMAA) and/or AMD FidelityFX RCAS on guest `ldr_target`.
     void ApplyPreUiPostLdr(VideoCore::ImageId color);
-    /// Runs AMD FidelityFX RCAS (`taa_sharpen_ldr_pipeline`, FSR_RCAS_DENOISE=1) on an LDR 3D
-    /// scene image, returning `extra_sharpen_ldr_image` in GENERAL layout ready for transfer copy.
+    /// Runs AMD FidelityFX RCAS (`taa_sharpen_ldr_in_pipeline`, FSR_RCAS_DENOISE=1) directly on an
+    /// 8-bit `RGBA8` `eGeneral` source view (zero `RGBA32F` copy / `blitImage`). When `dst_view` is
+    /// non-null, writes directly into `dst_view` (eliminating the final `copyImage` too) and
+    /// returns null; otherwise writes into `extra_sharpen_ldr_image` and returns it for copy-back.
+    vk::Image RunLdrRcasDirect(vk::ImageView src_view, vk::ImageView dst_view, u32 w, u32 h);
+    /// Legacy fallback for non-`eStorage` LDR images.
     vk::Image RunLdrRcas(vk::Image src_img, vk::ImageLayout src_layout, u32 w, u32 h);
     /// Runs SMAA 1x / SMAA T2x / native FXAA 3.11 on `color` (or its `scene_targets` proxy) and
     /// returns the smoothed image in GENERAL layout (null if it could not run).
@@ -498,6 +502,7 @@ private:
     vk::UniquePipelineLayout taa_sharpen_pipeline_layout;
     vk::UniquePipeline taa_sharpen_pipeline;
     vk::UniquePipeline taa_sharpen_ldr_pipeline;
+    vk::UniquePipeline taa_sharpen_ldr_in_pipeline;
     // bbport: FSR 4 in linear light on the scaled presets (fsr4_color.comp): the decoded input
     // and the passes that decode it and encode the output again.
     VideoCore::HostImage fsr4_linear_image;

@@ -159,6 +159,8 @@ void FireHeatHazeTracker::Clear() noexcept {
         std::scoped_lock lk{track_mu_};
         tracked_.clear();
         last_ns_ = 0u;
+        last_frame_ns_ = 0u;
+        scan_this_frame_.store(true, std::memory_order_relaxed);
     }
 }
 
@@ -169,7 +171,14 @@ void FireHeatHazeTracker::InspectDraw(
     std::span<const vk::VertexInputBindingDescription2EXT> bindings,
     std::span<const Gcn::Buffer> guest_vbs, ConstantRing* constant_ring, u64 const_ring_vbase,
     VideoCore::DirectBuffers::Manager* direct_buffers) noexcept {
-    if (!Active() || num_indices == 0u || attrs.empty() || guest_vbs.empty()) {
+    if (!Active() || !ShouldInspectThisFrame() || num_indices == 0u || attrs.empty() ||
+        guest_vbs.empty()) {
+        return;
+    }
+
+    const bool is_vanilla = IsVanillaDistortDraw(vs_hash, ps_hash);
+    const bool is_flame = !is_vanilla && IsFireFlameDraw(vs_hash, ps_hash);
+    if (!is_vanilla && !is_flame) {
         return;
     }
 
@@ -186,6 +195,33 @@ void FireHeatHazeTracker::InspectDraw(
         return nullptr;
     };
 
+    const size_t n_vbs = std::min<size_t>(guest_vbs.size(), 16u);
+    const vk::VertexInputAttributeDescription2EXT* a_pos = nullptr;
+    const vk::VertexInputAttributeDescription2EXT* a_col = nullptr;
+    const vk::VertexInputAttributeDescription2EXT* a_m0 = nullptr;
+    const vk::VertexInputAttributeDescription2EXT* a_m1 = nullptr;
+    const vk::VertexInputAttributeDescription2EXT* a_m2 = nullptr;
+
+    u32 needed_vb_mask = 0u;
+    if (is_vanilla) {
+        a_pos = find_attr(0u);
+        if (!a_pos || a_pos->binding >= n_vbs) return;
+        needed_vb_mask = 1u << a_pos->binding;
+    } else {
+        a_col = find_attr(1u);
+        a_m0 = find_attr(5u);
+        a_m1 = find_attr(6u);
+        a_m2 = find_attr(7u);
+        if (!a_m0 || !a_m1 || !a_m2 || a_m0->binding >= n_vbs || a_m1->binding >= n_vbs ||
+            a_m2->binding >= n_vbs) {
+            return;
+        }
+        needed_vb_mask |= (1u << a_m0->binding) | (1u << a_m1->binding) | (1u << a_m2->binding);
+        if (a_col && a_col->binding < n_vbs) {
+            needed_vb_mask |= (1u << a_col->binding);
+        }
+    }
+
     struct Slice {
         const u8* ptr = nullptr;
         size_t size = 0;
@@ -193,8 +229,8 @@ void FireHeatHazeTracker::InspectDraw(
         bool is_instance = false;
     };
     std::array<Slice, 16> slices{};
-    const size_t n_vbs = std::min<size_t>(guest_vbs.size(), slices.size());
     for (size_t i = 0; i < n_vbs; ++i) {
+        if ((needed_vb_mask & (1u << i)) == 0u) continue;
         ResolveMemSlice(guest_vbs[i].base_address, guest_vbs[i].GetSize(), constant_ring,
                         const_ring_vbase, direct_buffers, slices[i].ptr, slices[i].size);
         if (const auto* b = find_binding(static_cast<u32>(i))) {
@@ -215,10 +251,12 @@ void FireHeatHazeTracker::InspectDraw(
         return DecodeAttrVec4(sl.ptr + off, sl.size - off, a->format, out);
     };
 
+    const bool primary_is_inst =
+        is_vanilla ? slices[a_pos->binding].is_instance : slices[a_m0->binding].is_instance;
     const u8* idx_ptr = nullptr;
     size_t idx_size = 0;
     const u32 idx_stride = index16 ? 2u : 4u;
-    if (is_indexed && index_va != 0ULL) {
+    if (is_indexed && !primary_is_inst && index_va != 0ULL) {
         ResolveMemSlice(index_va, static_cast<u64>(num_indices) * idx_stride, constant_ring,
                         const_ring_vbase, direct_buffers, idx_ptr, idx_size);
     }
@@ -252,10 +290,8 @@ void FireHeatHazeTracker::InspectDraw(
 
     // Case 1: Vanilla GXFfxdistortionBump (`VS=0x65dd13b5 / PS=0x0150b093`, e.g. Hunter's Torch).
     // Capture its 3D centroid so we never apply double heat haze on top of native distortion.
-    if (IsVanillaDistortDraw(vs_hash, ps_hash)) {
-        const auto* a_pos = find_attr(0u);
-        if (!a_pos || a_pos->binding >= n_vbs) return;
-        const bool is_inst = slices[a_pos->binding].is_instance;
+    if (is_vanilla) {
+        const bool is_inst = primary_is_inst;
         const u32 count = std::min<u32>(is_inst ? std::max(1u, num_instances) : num_indices, 64u);
         double sx = 0.0, sy = 0.0, sz = 0.0;
         u32 valid = 0u;
@@ -289,19 +325,7 @@ void FireHeatHazeTracker::InspectDraw(
 
     // Case 2: Tessellated warm fire flame draws (`VS=0x4cd21a0f / 0x4dde1a10`,
     // `PS=0xd729c469 / 0x20739372` — both large bonfire core plumes and scattered tongues).
-    if (!IsFireFlameDraw(vs_hash, ps_hash)) {
-        return;
-    }
-
-    const auto* a_col = find_attr(1u);
-    const auto* a_m0 = find_attr(5u);
-    const auto* a_m1 = find_attr(6u);
-    const auto* a_m2 = find_attr(7u);
-    if (!a_m0 || !a_m1 || !a_m2 || a_m0->binding >= n_vbs) {
-        return;
-    }
-
-    const bool m0_is_inst = slices[a_m0->binding].is_instance;
+    const bool m0_is_inst = primary_is_inst;
     const u32 elem_count = m0_is_inst ? std::max(1u, num_instances) : num_indices;
     if (elem_count == 0u) {
         return;
@@ -375,177 +399,205 @@ void FireHeatHazeTracker::InspectDraw(
 u32 FireHeatHazeTracker::BuildRenderPlumes(
     const std::array<float, 12>& view_row, const std::array<float, 4>& proj,
     std::array<GpuFireHeatPlume, kMaxPlumes>& out_plumes) noexcept {
+    constexpr u64 kScanIntervalNs = 16'000'000ULL; // ~60 Hz vertex-buffer scan cadence
+    const bool did_scan = scan_this_frame_.load(std::memory_order_relaxed);
     std::vector<RawParticle> raw;
     std::vector<VanillaHazeCenter> vanilla;
-    {
+    if (did_scan) {
         std::scoped_lock lk{stage_mu_};
         raw.swap(stage_particles_);
         vanilla.swap(stage_vanilla_);
     }
 
     std::scoped_lock tlk{track_mu_};
-    if (raw.empty() && tracked_.empty()) {
-        return 0u;
-    }
-
     const u64 now_ns = SteadyNowNs();
-    float dt_sec = 1.0f / 60.0f;
-    if (last_ns_ != 0u && now_ns > last_ns_) {
-        dt_sec = std::clamp(static_cast<float>(now_ns - last_ns_) * 1e-9f, 1.0f / 500.0f, 0.20f);
-    }
-    last_ns_ = now_ns;
+    const u64 frame_dt_ns =
+        (last_frame_ns_ != 0u && now_ns > last_frame_ns_)
+            ? std::min<u64>(now_ns - last_frame_ns_, 50'000'000ULL)
+            : 0ULL;
+    last_frame_ns_ = now_ns;
 
-    // 1. Cluster raw flame particles into coherent 3D world fire columns.
-    struct Cluster {
-        float sum_x = 0.0f, sum_y = 0.0f, sum_z = 0.0f;
-        float min_x = 1e9f, max_x = -1e9f;
-        float min_y = 1e9f, max_y = -1e9f;
-        float min_z = 1e9f, max_z = -1e9f;
-        float max_size = 0.0f;
-        u32 count = 0u;
-        bool is_large_core = false;
-    };
-    std::vector<Cluster> clusters;
-    clusters.reserve(32u);
+    if (did_scan) {
+        float dt_sec = 1.0f / 60.0f;
+        if (last_ns_ != 0u && now_ns > last_ns_) {
+            dt_sec =
+                std::clamp(static_cast<float>(now_ns - last_ns_) * 1e-9f, 1.0f / 500.0f, 0.25f);
+        }
+        last_ns_ = now_ns;
 
-    for (const auto& p : raw) {
-        int best = -1;
-        float best_d2 = 1e9f;
-        for (int i = 0; i < static_cast<int>(clusters.size()); ++i) {
-            const auto& c = clusters[i];
-            const float inv = 1.0f / static_cast<float>(c.count);
-            const float dx = p.x - c.sum_x * inv;
-            const float dy = p.y - c.sum_y * inv;
-            const float dz = p.z - c.sum_z * inv;
-            const float d2_xz = dx * dx + dz * dz;
-            // Merge flame particles belonging to the same pyre/bonfire (<= 1.15m XZ, <= 2.4m Y).
-            if (d2_xz <= 1.32f && std::abs(dy) <= 2.40f) {
-                const float score = d2_xz + 0.25f * dy * dy;
-                if (score < best_d2) {
-                    best_d2 = score;
-                    best = i;
+        if (!raw.empty() || !tracked_.empty()) {
+            // 1. Cluster raw flame particles into coherent 3D world fire columns.
+            struct Cluster {
+                float sum_x = 0.0f, sum_y = 0.0f, sum_z = 0.0f;
+                float min_x = 1e9f, max_x = -1e9f;
+                float min_y = 1e9f, max_y = -1e9f;
+                float min_z = 1e9f, max_z = -1e9f;
+                float max_size = 0.0f;
+                u32 count = 0u;
+                bool is_large_core = false;
+            };
+            std::vector<Cluster> clusters;
+            clusters.reserve(32u);
+
+            for (const auto& p : raw) {
+                int best = -1;
+                float best_d2 = 1e9f;
+                for (int i = 0; i < static_cast<int>(clusters.size()); ++i) {
+                    const auto& c = clusters[i];
+                    const float inv = 1.0f / static_cast<float>(c.count);
+                    const float dx = p.x - c.sum_x * inv;
+                    const float dy = p.y - c.sum_y * inv;
+                    const float dz = p.z - c.sum_z * inv;
+                    const float d2_xz = dx * dx + dz * dz;
+                    // Merge flame particles belonging to the same pyre/bonfire (<= 1.15m XZ, <= 2.4m Y).
+                    if (d2_xz <= 1.32f && std::abs(dy) <= 2.40f) {
+                        const float score = d2_xz + 0.25f * dy * dy;
+                        if (score < best_d2) {
+                            best_d2 = score;
+                            best = i;
+                        }
+                    }
+                }
+                if (best < 0) {
+                    if (clusters.size() >= 64u) continue;
+                    best = static_cast<int>(clusters.size());
+                    clusters.emplace_back();
+                }
+                auto& c = clusters[best];
+                c.sum_x += p.x;
+                c.sum_y += p.y;
+                c.sum_z += p.z;
+                c.min_x = std::min(c.min_x, p.x - p.half_w);
+                c.max_x = std::max(c.max_x, p.x + p.half_w);
+                c.min_y = std::min(c.min_y, p.y - p.half_h);
+                c.max_y = std::max(c.max_y, p.y + p.half_h);
+                c.min_z = std::min(c.min_z, p.z - p.half_w);
+                c.max_z = std::max(c.max_z, p.z + p.half_w);
+                c.max_size = std::max(c.max_size, 2.0f * std::max(p.half_w, p.half_h));
+                c.is_large_core = c.is_large_core || p.is_large_core;
+                ++c.count;
+            }
+
+            // 2. Temporally match clusters to persistent tracked plumes (eliminates 0.5s flipbook /
+            //    fast-flickering tongue popping while smoothly fading in & out).
+            for (auto& t : tracked_) {
+                t.matched_this_frame = false;
+            }
+            const float smooth_pos = 1.0f - std::exp(-dt_sec / 0.14f);
+            const float smooth_dim = 1.0f - std::exp(-dt_sec / 0.22f);
+
+            for (const auto& c : clusters) {
+                // Filter isolated tiny sparks.
+                if (c.count == 1u && c.max_size < 0.26f) {
+                    continue;
+                }
+                const float inv = 1.0f / static_cast<float>(c.count);
+                const float cx = c.sum_x * inv;
+                const float cz = c.sum_z * inv;
+                const float raw_h = std::max(c.max_y - c.min_y, 0.28f);
+                const float base_y = c.min_y + 0.22f * raw_h;
+                const float rad_xz =
+                    std::max(0.5f * std::max(c.max_x - c.min_x, c.max_z - c.min_z), 0.18f);
+
+                int best_t = -1;
+                float best_d2 = 1.25f * 1.25f;
+                for (int i = 0; i < static_cast<int>(tracked_.size()); ++i) {
+                    if (tracked_[i].matched_this_frame) continue;
+                    const float dx = cx - tracked_[i].base_pos[0];
+                    const float dy = base_y - tracked_[i].base_pos[1];
+                    const float dz = cz - tracked_[i].base_pos[2];
+                    const float d2 = dx * dx + dz * dz + 0.5f * dy * dy;
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        best_t = i;
+                    }
+                }
+
+                if (best_t >= 0) {
+                    auto& t = tracked_[best_t];
+                    t.matched_this_frame = true;
+                    t.missing_sec = 0.0f;
+                    ++t.seen_frames;
+                    t.base_pos[0] += (cx - t.base_pos[0]) * smooth_pos;
+                    t.base_pos[1] += (base_y - t.base_pos[1]) * smooth_pos;
+                    t.base_pos[2] += (cz - t.base_pos[2]) * smooth_pos;
+                    t.radius_xz += (rad_xz - t.radius_xz) * smooth_dim;
+                    t.height_y += (raw_h - t.height_y) * smooth_dim;
+                    t.max_size = std::max(
+                        t.max_size * (1.0f - smooth_dim) + c.max_size * smooth_dim,
+                        c.max_size * 0.7f);
+                    t.is_large_core = t.is_large_core || c.is_large_core;
+                    if (t.seen_frames >= 2u) {
+                        t.fade = std::min(1.0f, t.fade + dt_sec / 0.16f);
+                    }
+                } else if (tracked_.size() < 96u) {
+                    TrackedPlume nt{};
+                    nt.id = next_id_++;
+                    nt.base_pos = {cx, base_y, cz};
+                    nt.radius_xz = rad_xz;
+                    nt.height_y = raw_h;
+                    nt.max_size = c.max_size;
+                    nt.fade = 0.0f;
+                    nt.vanilla_suppress = 1.0f;
+                    nt.missing_sec = 0.0f;
+                    nt.seen_frames = 1u;
+                    nt.is_large_core = c.is_large_core;
+                    nt.matched_this_frame = true;
+                    tracked_.push_back(nt);
                 }
             }
-        }
-        if (best < 0) {
-            if (clusters.size() >= 64u) continue;
-            best = static_cast<int>(clusters.size());
-            clusters.emplace_back();
-        }
-        auto& c = clusters[best];
-        c.sum_x += p.x;
-        c.sum_y += p.y;
-        c.sum_z += p.z;
-        c.min_x = std::min(c.min_x, p.x - p.half_w);
-        c.max_x = std::max(c.max_x, p.x + p.half_w);
-        c.min_y = std::min(c.min_y, p.y - p.half_h);
-        c.max_y = std::max(c.max_y, p.y + p.half_h);
-        c.min_z = std::min(c.min_z, p.z - p.half_w);
-        c.max_z = std::max(c.max_z, p.z + p.half_w);
-        c.max_size = std::max(c.max_size, 2.0f * std::max(p.half_w, p.half_h));
-        c.is_large_core = c.is_large_core || p.is_large_core;
-        ++c.count;
-    }
 
-    // 2. Temporally match clusters to persistent tracked plumes (eliminates 0.5s flipbook /
-    //    fast-flickering tongue popping while smoothly fading in & out).
-    for (auto& t : tracked_) {
-        t.matched_this_frame = false;
-    }
-    const float smooth_pos = 1.0f - std::exp(-dt_sec / 0.14f);
-    const float smooth_dim = 1.0f - std::exp(-dt_sec / 0.22f);
-
-    for (const auto& c : clusters) {
-        // Filter isolated tiny sparks.
-        if (c.count == 1u && c.max_size < 0.26f) {
-            continue;
-        }
-        const float inv = 1.0f / static_cast<float>(c.count);
-        const float cx = c.sum_x * inv;
-        const float cz = c.sum_z * inv;
-        const float raw_h = std::max(c.max_y - c.min_y, 0.28f);
-        const float base_y = c.min_y + 0.22f * raw_h;
-        const float rad_xz =
-            std::max(0.5f * std::max(c.max_x - c.min_x, c.max_z - c.min_z), 0.18f);
-
-        int best_t = -1;
-        float best_d2 = 1.25f * 1.25f;
-        for (int i = 0; i < static_cast<int>(tracked_.size()); ++i) {
-            if (tracked_[i].matched_this_frame) continue;
-            const float dx = cx - tracked_[i].base_pos[0];
-            const float dy = base_y - tracked_[i].base_pos[1];
-            const float dz = cz - tracked_[i].base_pos[2];
-            const float d2 = dx * dx + dz * dz + 0.5f * dy * dy;
-            if (d2 < best_d2) {
-                best_d2 = d2;
-                best_t = i;
+            // 3. Fade out unmatched plumes smoothly (bridges brief tongue gaps cleanly) and check
+            //    proximity to active vanilla GXFfxdistortionBump billboards (no double-haze on Torch).
+            for (auto& t : tracked_) {
+                if (!t.matched_this_frame) {
+                    t.missing_sec += dt_sec;
+                    if (t.missing_sec > 0.12f) {
+                        t.fade = std::max(0.0f, t.fade - dt_sec / 0.35f);
+                    }
+                }
+                bool near_vanilla = false;
+                const float cy = t.base_pos[1] + 0.5f * t.height_y;
+                for (const auto& vh : vanilla) {
+                    const float dx = t.base_pos[0] - vh.x;
+                    const float dy = cy - vh.y;
+                    const float dz = t.base_pos[2] - vh.z;
+                    if (dx * dx + dy * dy + dz * dz <= 0.95f * 0.95f) {
+                        near_vanilla = true;
+                        break;
+                    }
+                }
+                const float target_sup = near_vanilla ? 0.0f : 1.0f;
+                t.vanilla_suppress +=
+                    (target_sup - t.vanilla_suppress) * (1.0f - std::exp(-dt_sec / 0.08f));
             }
-        }
 
-        if (best_t >= 0) {
-            auto& t = tracked_[best_t];
-            t.matched_this_frame = true;
-            t.missing_sec = 0.0f;
-            ++t.seen_frames;
-            t.base_pos[0] += (cx - t.base_pos[0]) * smooth_pos;
-            t.base_pos[1] += (base_y - t.base_pos[1]) * smooth_pos;
-            t.base_pos[2] += (cz - t.base_pos[2]) * smooth_pos;
-            t.radius_xz += (rad_xz - t.radius_xz) * smooth_dim;
-            t.height_y += (raw_h - t.height_y) * smooth_dim;
-            t.max_size = std::max(t.max_size * (1.0f - smooth_dim) + c.max_size * smooth_dim,
-                                  c.max_size * 0.7f);
-            t.is_large_core = t.is_large_core || c.is_large_core;
-            if (t.seen_frames >= 2u) {
-                t.fade = std::min(1.0f, t.fade + dt_sec / 0.16f);
-            }
-        } else if (tracked_.size() < 96u) {
-            TrackedPlume nt{};
-            nt.id = next_id_++;
-            nt.base_pos = {cx, base_y, cz};
-            nt.radius_xz = rad_xz;
-            nt.height_y = raw_h;
-            nt.max_size = c.max_size;
-            nt.fade = 0.0f;
-            nt.vanilla_suppress = 1.0f;
-            nt.missing_sec = 0.0f;
-            nt.seen_frames = 1u;
-            nt.is_large_core = c.is_large_core;
-            nt.matched_this_frame = true;
-            tracked_.push_back(nt);
+            tracked_.erase(
+                std::remove_if(tracked_.begin(), tracked_.end(),
+                               [](const TrackedPlume& t) {
+                                   return (!t.matched_this_frame && t.fade <= 0.001f &&
+                                           t.missing_sec > 0.15f) ||
+                                          t.missing_sec > 1.2f;
+                               }),
+                tracked_.end());
         }
     }
 
-    // 3. Fade out unmatched plumes smoothly (bridges brief tongue gaps cleanly) and check
-    //    proximity to active vanilla GXFfxdistortionBump billboards (no double-haze on Torch).
-    for (auto& t : tracked_) {
-        if (!t.matched_this_frame) {
-            t.missing_sec += dt_sec;
-            if (t.missing_sec > 0.12f) {
-                t.fade = std::max(0.0f, t.fade - dt_sec / 0.35f);
-            }
+    bool any_unconfirmed = false;
+    for (const auto& t : tracked_) {
+        if (t.seen_frames < 2u) {
+            any_unconfirmed = true;
+            break;
         }
-        bool near_vanilla = false;
-        const float cy = t.base_pos[1] + 0.5f * t.height_y;
-        for (const auto& vh : vanilla) {
-            const float dx = t.base_pos[0] - vh.x;
-            const float dy = cy - vh.y;
-            const float dz = t.base_pos[2] - vh.z;
-            if (dx * dx + dy * dy + dz * dz <= 0.95f * 0.95f) {
-                near_vanilla = true;
-                break;
-            }
-        }
-        const float target_sup = near_vanilla ? 0.0f : 1.0f;
-        t.vanilla_suppress += (target_sup - t.vanilla_suppress) * (1.0f - std::exp(-dt_sec / 0.08f));
     }
+    const u64 since_scan_ns = (last_ns_ != 0u && now_ns >= last_ns_) ? (now_ns - last_ns_) : kScanIntervalNs;
+    const bool scan_next = tracked_.empty() || any_unconfirmed ||
+                           (since_scan_ns + frame_dt_ns >= kScanIntervalNs);
+    scan_this_frame_.store(scan_next, std::memory_order_relaxed);
 
-    tracked_.erase(
-        std::remove_if(tracked_.begin(), tracked_.end(),
-                       [](const TrackedPlume& t) {
-                           return (!t.matched_this_frame && t.fade <= 0.001f && t.missing_sec > 0.15f) ||
-                                  t.missing_sec > 1.2f;
-                       }),
-        tracked_.end());
+    if (tracked_.empty()) {
+        return 0u;
+    }
 
     // 4. Frustum/distance cull & sort back-to-front so overlapping distant+near plumes blend cleanly.
     struct Candidate {

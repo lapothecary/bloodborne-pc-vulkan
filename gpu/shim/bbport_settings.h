@@ -96,7 +96,7 @@ inline constexpr Effect Effects[] = {
     {"effect_ssao", "Ambient occlusion (SSAO)", "Затенение SSAO", true},
     {"effect_game_aa", "Game's own anti-aliasing", "Собственное сглаживание игры", true},
     {"effect_dynamic_shadows", "Shadows from dynamic lights", "Тени от динамических источников", true},
-    {"effect_ssr", "SSR reflections (Vulkan 1.3)", "Отражения SSR (Vulkan 1.3)", true},
+    {"effect_ssr", "SSR reflections (Vulkan 1.3)", "Отражения SSR (Vulkan 1.3)", false},
     {"effect_bloom", "Bloom", "Свечение (Bloom)", true},
     {"skip_intro", "Skip startup intros", "Пропуск заставок при запуске", true},
     {"debug_camera", "Free camera (Cross + L3)", "Свободная камера (Cross + L3)", false},
@@ -385,7 +385,7 @@ struct Values {
     std::atomic<int> active_render_width{1920}, active_render_height{1080};
     /// Applied at start (patches.py); the menu shows when a restart is needed.
     std::atomic<bool> effects[EffectCount]{};
-    std::atomic<int> model_lod{-2}; ///< -2 highest .. 2 lowest, 0 the game's
+    std::atomic<int> model_lod{0}; ///< -2 highest .. 2 lowest, 0 the game's
     std::atomic<int> aspect{AspectAuto};
     std::atomic<int> window_mode{WindowModeBorderless};
     std::atomic<bool> window_mode_chosen{false};
@@ -490,7 +490,7 @@ struct Values {
     /// (default On; toggled via Insert overlay or BB_UI_INTERP=0).
     std::atomic<bool> ui_interp{true};
     /// Enhanced Ambient Occlusion toggle (paired with `ao_algo` for full-res compute AO selection).
-    std::atomic<bool> ssao_quality{true};
+    std::atomic<bool> ssao_quality{false};
     /// Active Native Vulkan 1.3 Compute AO algorithm when AO is Enhanced (ao_mode >= 2):
     ///   1 = VBAO (32-bit Visibility Bitmask AO, default)
     ///   2 = XeGTAO (Full-Res Intel XeGTAO)
