@@ -30,6 +30,11 @@ struct PresentTimingSample {
     bool same_clock_as_host = false;
 };
 
+struct AcquireTimings {
+    u64 acquire_khr_ns = 0;
+    u64 acquire_fence_ns = 0;
+};
+
 class Swapchain {
 public:
     Swapchain(const Instance& instance, const Frontend::WindowSDL& window);
@@ -40,7 +45,7 @@ public:
     /// A swapchain for the window's size (`width` x `height` when the surface leaves it open).
     void Recreate(u32 width, u32 height);
     /// Acquires the next image; false when the swapchain has to be recreated first.
-    bool AcquireNextImage();
+    bool AcquireNextImage(AcquireTimings* out_timings = nullptr);
     /// Presents the acquired image; false when the swapchain has to be recreated.
     /// When `request_timing` is true and VK_EXT_present_timing or VK_GOOGLE_display_timing is
     /// active on this swapchain, attaches a unique monotonic present ID (written to

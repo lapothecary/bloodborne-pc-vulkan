@@ -13,6 +13,7 @@
 #include "bbport_settings.h"
 #include "bbport_system_info.h"
 #include "bbport_toggles.h"
+#include "buffers/buffer_cache.h"
 #include "cloth_exp/cloth_exp_registry.h"
 #include "cloth_exp/cloth_exp_xpbd.h"
 #include "common/path_util.h"
@@ -3472,6 +3473,11 @@ struct AbRawSnapshot {
     std::uint64_t ll_sleep_ns{0};
     std::uint64_t present_ns{0};
     std::uint64_t swap_acq_ns{0};
+    std::uint64_t swap_acq_pending_acq_ns{0};
+    std::uint64_t swap_acq_khr_ns{0};
+    std::uint64_t swap_acq_fence_ns{0};
+    std::uint64_t swap_acq_pending_img_ns{0};
+    std::uint64_t swap_acq_max_ns{0};
     std::uint64_t swap_pres_ns{0};
     std::uint64_t sync_rec_ns{0};
     std::uint64_t host_copy_ns{0};
@@ -3521,6 +3527,7 @@ struct AbRawSnapshot {
     Vulkan::StaticMeshRegistry::GlobalTelemetry static_reg{};
     Vulkan::ClusteredLightsGlobalTelemetry clustered_lights{};
     Vulkan::GpuSkinningGlobalTelemetry gpu_skinning{};
+    VideoCore::BufferCache::SyncStreamTelemetry sync_stream{};
 };
 
 AbRawSnapshot CaptureAbRawSnapshot() noexcept {
@@ -3544,7 +3551,15 @@ AbRawSnapshot CaptureAbRawSnapshot() noexcept {
     s.ll_sleep_ns = BbStats::low_latency_sleep_ns.load(std::memory_order_relaxed);
     s.present_ns = BbStats::present_wait_ns.load(std::memory_order_relaxed);
     s.swap_acq_ns = BbStats::swapchain_acquire_wait_ns.load(std::memory_order_relaxed);
+    s.swap_acq_pending_acq_ns =
+        BbStats::swapchain_acq_pending_acq_ns.load(std::memory_order_relaxed);
+    s.swap_acq_khr_ns = BbStats::swapchain_acq_khr_ns.load(std::memory_order_relaxed);
+    s.swap_acq_fence_ns = BbStats::swapchain_acq_fence_ns.load(std::memory_order_relaxed);
+    s.swap_acq_pending_img_ns =
+        BbStats::swapchain_acq_pending_img_ns.load(std::memory_order_relaxed);
+    s.swap_acq_max_ns = BbStats::swapchain_acq_max_ns.load(std::memory_order_relaxed);
     s.swap_pres_ns = BbStats::swapchain_present_wait_ns.load(std::memory_order_relaxed);
+    s.sync_stream = VideoCore::BufferCache::SnapshotSyncStreamTelemetry();
     s.sync_rec_ns = BbStats::sync_recording_ns.load(std::memory_order_relaxed) +
                     BbStats::tick_wait_ns.load(std::memory_order_relaxed);
     s.host_copy_ns = BbStats::host_copies_wait_ns.load(std::memory_order_relaxed) +
@@ -3753,7 +3768,21 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
     const double host_copy_ms = ns_to_ms(d64(b.host_copy_ns, a.host_copy_ns));
     const double present_sync_ms = gpu_present_ms + sync_rec_ms + host_copy_ms;
     const double swap_acq_ms = ns_to_ms(d64(b.swap_acq_ns, a.swap_acq_ns));
+    const double swap_acq_pending_acq_ms =
+        ns_to_ms(d64(b.swap_acq_pending_acq_ns, a.swap_acq_pending_acq_ns));
+    const double swap_acq_khr_ms = ns_to_ms(d64(b.swap_acq_khr_ns, a.swap_acq_khr_ns));
+    const double swap_acq_fence_ms = ns_to_ms(d64(b.swap_acq_fence_ns, a.swap_acq_fence_ns));
+    const double swap_acq_pending_img_ms =
+        ns_to_ms(d64(b.swap_acq_pending_img_ns, a.swap_acq_pending_img_ns));
+    const double swap_acq_max_ms = double(b.swap_acq_max_ns) * 1e-6;
     const double swap_pres_ms = ns_to_ms(d64(b.swap_pres_ns, a.swap_pres_ns));
+    const double sync_strm_kib_pf =
+        (double(d64(b.sync_stream.streamed_bytes, a.sync_stream.streamed_bytes)) / 1024.0) * inv_f;
+    const double sync_strm_cp_pf =
+        double(d64(b.sync_stream.streamed_copies, a.sync_stream.streamed_copies)) * inv_f;
+    const double sync_strm_max_kib = double(b.sync_stream.max_copy_bytes) / 1024.0;
+    const double sync_strm_big_pf =
+        double(d64(b.sync_stream.promoted_big_blocks, a.sync_stream.promoted_big_blocks)) * inv_f;
 
     const double a_decode_ms = cyc_to_ms(dca[BbSections::ADecode]);
     const double a_ring_ms = cyc_to_ms(dca[BbSections::ARing]);
@@ -4090,6 +4119,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         "FastPSO %.1f%% (full %.0f/f, Sig %.2f Flat %.2f Match %.2f) | "
         "A_Cull[Tot %.2f Micro %.2f Vsm %.2f Light %.2f Vel %.2f Vfx %.2f] | "
         "B_Sub[Unpack %.2f DrawMisc %.2f (OccSort %.2f DrawEmit %.2f) BindBuf %.2f VtxIdx %.2f "
+        "(SyncStrm %.1f KiB/f, %.1f cp/f, max %.1f KiB, bigBlk %.1f/f) "
         "BindTex %.2f PipeBind %.2f PrepSt %.2f BeginRP %.2f EmitVtx %.2f DynSt %.2f Kick %.2f Mot %.2f]\n",
         snap_id, stamp_iso.c_str(),
         legacy_toggle_cnt, sh_str, gb_str, hiz_str, lod_str, dp_str, bl_str, cl_str, skin_str,
@@ -4125,6 +4155,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         a_cull_batch_ms, a_cull_micro_ms, a_cull_vsm_ms, a_cull_light_ms, a_cull_vel_ms,
         a_cull_vfx_ms,
         b_unpack_ms, b_draw_misc_ms, b_occ_sort_ms, b_draw_emit_ms, b_bind_buf_ms, b_vtx_idx_ms,
+        sync_strm_kib_pf, sync_strm_cp_pf, sync_strm_max_kib, sync_strm_big_pf,
         b_bind_tex_ms, b_pipe_bind_ms, b_prep_state_ms, b_begin_rp_ms, b_emit_vtx_ms,
         b_dyn_state_ms, b_kick_ms, b_motion_hle_ms);
 
@@ -4171,7 +4202,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
 
     AppendLogFmt(
         out,
-        "GPU Render Passes (%lluf): TotalBusy %.2f ms | MidBubble %.2f ms | InterWait %.2f ms | PresentSync %.2f ms | AcqWait %.2f ms | PresKHR %.2f ms\n"
+        "GPU Render Passes (%lluf): TotalBusy %.2f ms | MidBubble %.2f ms | InterWait %.2f ms | PresentSync %.2f ms | AcqWait %.2f ms (PendingAcq %.2f | AcquireKHR %.2f | AcqFence %.2f | PendingImg %.2f | AcqMax %.2f ms) | PresKHR %.2f ms\n"
         "  1.Shadow %.2f ms (1a.CSM/Spot %.2f | 1b.VSM/PCF %.2f) | 2.GBuf %.2f ms (2a.World/Chr %.2f | 2b.Foliage %.2f)\n"
         "  3.SSAO %.2f ms (3a.RawGen %.2f | 3b.Blur/Up %.3f) | 4.DefPBR %.2f ms (4a.Sun/IBL/Local %.2f | 4b.Sky/Fog/Shafts %.2f | 4c.SSGI %.2f)\n"
         "  5.SSR %.2f ms (5a.Raymarch %.2f | 5b.HiZ/Mips %.2f) | 6.FwdAlpha %.2f ms (6a.Hair/Blood/Water %.2f | 6b.Particles/VFX %.2f)\n"
@@ -4180,7 +4211,8 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         "HW Sensors: CPU=%d%%/%d%% (%d MHz, %d C) | RAM Proc=%.2f GB (Sys %.2f/%.2f GB) | "
         "GPU=%.0f%%(Drv %d%%) %.1f W | %d MHz | %d C | VRAM Proc %.2f GB (Sys %.2f/%.2f GB)\n",
         static_cast<unsigned long long>(d_hw_f), gpu_busy, gpu_gap, gpu_inter, present_sync_ms,
-        swap_acq_ms, swap_pres_ms,
+        swap_acq_ms, swap_acq_pending_acq_ms, swap_acq_khr_ms, swap_acq_fence_ms,
+        swap_acq_pending_img_ms, swap_acq_max_ms, swap_pres_ms,
         cat[0], sub[BbStats::GpuSub_Shadow_CascadeAtlas], sub[BbStats::GpuSub_Shadow_VsmAndPcf],
         cat[1], sub[BbStats::GpuSub_GBuf_WorldAndChr], sub[BbStats::GpuSub_GBuf_FoliageAndCloth],
         cat[2], sub[BbStats::GpuSub_Ssao_GenReproj], sub[BbStats::GpuSub_Ssao_BilateralBlur],
@@ -4616,6 +4648,8 @@ void TickAbTelemetrySnapshot(HudBreakdown& h) {
                 g_ab_bench.ms_sum = 0.0;
                 g_ab_bench.ms_sq_sum = 0.0;
                 g_ab_bench.ms_count = 0u;
+                BbStats::swapchain_acq_max_ns.store(0u, std::memory_order_relaxed);
+                VideoCore::BufferCache::ResetSyncStreamWindowMax();
                 g_ab_bench.start = CaptureAbRawSnapshot();
             }
             return;

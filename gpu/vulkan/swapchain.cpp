@@ -539,7 +539,7 @@ void Swapchain::UpdateHdrMetadata(float peak_nits, float paper_white) {
     instance.GetDevice().setHdrMetadataEXT(swapchain, meta);
 }
 
-bool Swapchain::AcquireNextImage() {
+bool Swapchain::AcquireNextImage(AcquireTimings* out_timings) {
     const vk::Device device = instance.GetDevice();
     // On Linux (Wayland Mailbox), wait on acquire_fence so present_ready[image_index] is never
     // rebound while the WSI thread is still waiting on it (VUID-vkQueueSubmit-pSignalSemaphores-00067
@@ -560,11 +560,16 @@ bool Swapchain::AcquireNextImage() {
     }();
     const vk::Fence fence = use_acquire_fence ? acquire_fence : vk::Fence{};
     constexpr u64 kAcquireTimeoutNs = 100'000'000ull; // 100 ms: never freeze on blanked/minimized display
+    const u64 khr_t0 = out_timings ? BbFrameRate::NowMonotonicNs() : 0ull;
     vk::Result result{};
     {
         LowLatency::ScopedSwapchainAccess swapchain_lock;
         result = device.acquireNextImageKHR(swapchain, kAcquireTimeoutNs, acquired[frame_index],
                                             fence, &image_index);
+    }
+    const u64 khr_t1 = out_timings ? BbFrameRate::NowMonotonicNs() : 0ull;
+    if (out_timings && khr_t1 > khr_t0) {
+        out_timings->acquire_khr_ns += (khr_t1 - khr_t0);
     }
     switch (result) {
     case vk::Result::eSuccess:
@@ -592,6 +597,12 @@ bool Swapchain::AcquireNextImage() {
                 Check<"wait for swapchain acquire fence">(wait_res);
             }
             Check<"reset swapchain acquire fence">(device.resetFences(acquire_fence));
+            if (out_timings) {
+                const u64 fence_t1 = BbFrameRate::NowMonotonicNs();
+                if (fence_t1 > khr_t1) {
+                    out_timings->acquire_fence_ns += (fence_t1 - khr_t1);
+                }
+            }
         }
         // Only trigger recreation on VK_SUBOPTIMAL_KHR when the surface extent actually changed:
         // avoids per-frame vkDeviceWaitIdle rebuild storms after Windows Borderless Alt-Tab.

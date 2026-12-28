@@ -1366,12 +1366,20 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     // graphics queue right behind frame N's draw work). A failed acquire skips cleanly without
     // touching pacer state or resetting frame->present_done.
     const u64 acq_t0 = BbFrameRate::NowMonotonicNs();
+    u64 pending_acq_ns = 0ull;
+    u64 pending_img_ns = 0ull;
+    AcquireTimings acq_timings{};
     // Ensure the previous present_scheduler submit waiting on acquired[frame_index] has finished
     // before vkAcquireNextImageKHR re-signals it (VUID-vkAcquireNextImageKHR-semaphore-01779).
     if (const u64 acquire_tick = swapchain.PendingAcquireTick(); acquire_tick != 0) {
+        const u64 pa_t0 = BbFrameRate::NowMonotonicNs();
         present_scheduler.Wait(acquire_tick);
+        const u64 pa_t1 = BbFrameRate::NowMonotonicNs();
+        if (pa_t1 > pa_t0) {
+            pending_acq_ns += (pa_t1 - pa_t0);
+        }
     }
-    if (!swapchain.AcquireNextImage()) {
+    if (!swapchain.AcquireNextImage(&acq_timings)) {
         if (!swapchain.NeedsRecreation()) {
             // Transient 100 ms acquire timeout (e.g. blanked Wayland/Deck screen or minimized):
             // skip presenting this frame cleanly without tearing down the swapchain.
@@ -1382,9 +1390,14 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             return false;
         }
         if (const u64 acquire_tick = swapchain.PendingAcquireTick(); acquire_tick != 0) {
+            const u64 pa_t0 = BbFrameRate::NowMonotonicNs();
             present_scheduler.Wait(acquire_tick);
+            const u64 pa_t1 = BbFrameRate::NowMonotonicNs();
+            if (pa_t1 > pa_t0) {
+                pending_acq_ns += (pa_t1 - pa_t0);
+            }
         }
-        if (!swapchain.AcquireNextImage()) {
+        if (!swapchain.AcquireNextImage(&acq_timings)) {
             // Resized faster than the swapchain can follow: this frame is skipped.
             LOG_WARNING(Render_Vulkan, "Skipping a frame: no swapchain image");
             return false;
@@ -1393,12 +1406,38 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     // Ensure our previous present_scheduler submit that wrote this swapchain image and signaled
     // present_ready[image_index] has also completed on the GPU before reusing it.
     if (const u64 image_tick = swapchain.PendingImageTick(); image_tick != 0) {
+        const u64 pi_t0 = BbFrameRate::NowMonotonicNs();
         present_scheduler.Wait(image_tick);
+        const u64 pi_t1 = BbFrameRate::NowMonotonicNs();
+        if (pi_t1 > pi_t0) {
+            pending_img_ns += (pi_t1 - pi_t0);
+        }
     }
     const u64 acq_t1 = BbFrameRate::NowMonotonicNs();
     const u64 acq_ns = acq_t1 > acq_t0 ? (acq_t1 - acq_t0) : 0ull;
     if (acq_ns > 0) {
         BbStats::swapchain_acquire_wait_ns.fetch_add(acq_ns, std::memory_order_relaxed);
+        u64 prev_max = BbStats::swapchain_acq_max_ns.load(std::memory_order_relaxed);
+        if (acq_ns > prev_max) [[unlikely]] {
+            while (acq_ns > prev_max &&
+                   !BbStats::swapchain_acq_max_ns.compare_exchange_weak(
+                       prev_max, acq_ns, std::memory_order_relaxed)) {
+            }
+        }
+    }
+    if (pending_acq_ns > 0) {
+        BbStats::swapchain_acq_pending_acq_ns.fetch_add(pending_acq_ns, std::memory_order_relaxed);
+    }
+    if (acq_timings.acquire_khr_ns > 0) {
+        BbStats::swapchain_acq_khr_ns.fetch_add(acq_timings.acquire_khr_ns,
+                                                std::memory_order_relaxed);
+    }
+    if (acq_timings.acquire_fence_ns > 0) {
+        BbStats::swapchain_acq_fence_ns.fetch_add(acq_timings.acquire_fence_ns,
+                                                  std::memory_order_relaxed);
+    }
+    if (pending_img_ns > 0) {
+        BbStats::swapchain_acq_pending_img_ns.fetch_add(pending_img_ns, std::memory_order_relaxed);
     }
     const auto run_pacer = [&](u64 ready_ns) {
         const u64 epoch = BbFrameRate::PacerEpoch();

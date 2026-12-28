@@ -314,6 +314,11 @@ inline std::atomic<std::uint64_t> pacer_sleep_ns{0}, pacer_frames{0}, main_sync_
 /// Output present pacing sleep (nanoseconds on bb:Present) + swapchain Acquire/Present wait + simulation dt min/max.
 inline std::atomic<std::uint64_t> present_pace_sleep_ns{0};
 inline std::atomic<std::uint64_t> swapchain_acquire_wait_ns{0};
+inline std::atomic<std::uint64_t> swapchain_acq_pending_acq_ns{0};
+inline std::atomic<std::uint64_t> swapchain_acq_khr_ns{0};
+inline std::atomic<std::uint64_t> swapchain_acq_fence_ns{0};
+inline std::atomic<std::uint64_t> swapchain_acq_pending_img_ns{0};
+inline std::atomic<std::uint64_t> swapchain_acq_max_ns{0};
 inline std::atomic<std::uint64_t> swapchain_present_wait_ns{0};
 inline std::atomic<std::uint64_t> last_nvml_poll_ns{0};
 /// Per-frame monotonic far-CSM static shadow cache telemetry (Phase 4A spike attribution).

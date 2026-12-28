@@ -117,6 +117,16 @@ public:
         return stream_buffer;
     }
 
+    /// Lightweight diagnostic counters for synchronous stream uploads in ObtainBuffer() (F3).
+    struct SyncStreamTelemetry {
+        u64 streamed_bytes = 0;
+        u64 streamed_copies = 0;
+        u64 max_copy_bytes = 0;
+        u64 promoted_big_blocks = 0;
+    };
+    static SyncStreamTelemetry SnapshotSyncStreamTelemetry() noexcept;
+    static void ResetSyncStreamWindowMax() noexcept;
+
     /// Returns minimum granularity of a sparse memory bind.
     u32 GetSparsePageShift() const noexcept {
         return block_shift;

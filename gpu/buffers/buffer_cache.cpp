@@ -374,6 +374,26 @@ FastReadback& SharedReadback(const Vulkan::Instance& instance) {
     return readback;
 }
 
+std::atomic<u64> g_sync_stream_bytes{0};
+std::atomic<u64> g_sync_stream_copies{0};
+std::atomic<u64> g_sync_stream_max_copy_bytes{0};
+std::atomic<u64> g_sync_stream_promoted_big_blocks{0};
+
+inline void RecordSyncStreamCopy(u32 copy_bytes, bool promoted_big_blk) noexcept {
+    g_sync_stream_bytes.fetch_add(copy_bytes, std::memory_order_relaxed);
+    g_sync_stream_copies.fetch_add(1u, std::memory_order_relaxed);
+    if (promoted_big_blk) [[unlikely]] {
+        g_sync_stream_promoted_big_blocks.fetch_add(1u, std::memory_order_relaxed);
+    }
+    u64 prev_max = g_sync_stream_max_copy_bytes.load(std::memory_order_relaxed);
+    if (copy_bytes > prev_max) [[unlikely]] {
+        while (copy_bytes > prev_max &&
+               !g_sync_stream_max_copy_bytes.compare_exchange_weak(
+                   prev_max, copy_bytes, std::memory_order_relaxed)) {
+        }
+    }
+}
+
 // bbport: BB_GPU_WRITE_TWINS=1 — a guest write into a page that holds bytes the GPU is still
 // writing (counters, small compute outputs rewritten every frame) does not wait for the GPU: the
 // guest's copy of those bytes is kept as a "twin" and the page becomes CPU-modified at once.
@@ -1463,6 +1483,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             memory->CopySparseMemory(upload_addr, data, upload_size);
         }
         stream_buffer.Commit();
+        RecordSyncStreamCopy(upload_size, promote_big_blk);
         memo = {upload_addr, upload_size, 0u, scheduler.CurrentTick(), cur_inv, cur_stamp, offset};
         TraceBinding(device_addr, size, false, 3);
         return {&stream_buffer, offset + sub_off};
@@ -1639,6 +1660,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             memory->CopySparseMemory(device_addr, data, size);
         }
         stream_buffer.Commit();
+        RecordSyncStreamCopy(size, false);
         TraceBinding(device_addr, size, false, 3);
         return {&stream_buffer, offset};
     }
@@ -4915,5 +4937,18 @@ void BufferCache::NoteBindingWriteTick(VAddr address, u64 size) {
             WatchGpuWrite(from, to - from, __LINE__), PreciseTicks().Note(from, to - from, scheduler.CurrentTick());
         }
     }
+}
+
+BufferCache::SyncStreamTelemetry BufferCache::SnapshotSyncStreamTelemetry() noexcept {
+    return SyncStreamTelemetry{
+        .streamed_bytes = g_sync_stream_bytes.load(std::memory_order_relaxed),
+        .streamed_copies = g_sync_stream_copies.load(std::memory_order_relaxed),
+        .max_copy_bytes = g_sync_stream_max_copy_bytes.load(std::memory_order_relaxed),
+        .promoted_big_blocks = g_sync_stream_promoted_big_blocks.load(std::memory_order_relaxed),
+    };
+}
+
+void BufferCache::ResetSyncStreamWindowMax() noexcept {
+    g_sync_stream_max_copy_bytes.store(0u, std::memory_order_relaxed);
 }
 } // namespace VideoCore
