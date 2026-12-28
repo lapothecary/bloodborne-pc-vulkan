@@ -36,8 +36,14 @@ namespace Vulkan {
 inline constexpr uint32_t kMaxCullViewsPerBatch = 12u; // Up to 2 full cubemaps (12 faces) or all 4 CSM cascades per dispatch
 inline constexpr uint32_t kNumShadowMdiBuckets = 5u;   // 0=u16_CullBack_Far, 1=u16_CullNone, 2=u32_CullBack, 3=u32_CullNone, 4=u16_CullBack_Near (Local Early-Z)
 inline constexpr uint32_t kGbufMdiCullRingSlots = 8u;  // Main-scene G-Buffer single-view cull/indirect ring (lazy 0 B when BB_GPU_GBUF_MDI=0)
-inline constexpr uint32_t kNumGbufMdiBuckets = 17u;    // 0..7=u16 (1L/2LAlb/2LFull/Cutout x Back/None), 8..15=u32, 16=u16_1L_Back_Near (<16m Early-Z)
-inline constexpr float kGbufMdiEarlyZNearDistSq = 256.0f; // 16.0 m squared for Early-Z near bucket
+inline constexpr uint32_t kNumGbufMdiOpaqueBands = 6u; // Wave 5: 6 logarithmic Front-to-Back bands (<10, 10..18, 18..30, 30..50, 50..90, >=90 m)
+inline constexpr uint32_t kNumGbufMdiBuckets = 46u;    // 0..5=u16 Band5 Far (>=90m), 6..7=u16 Cutout, 8..15=u32, 16..21=Band0 (<10m), 22..27=Band1, 28..33=Band2, 34..39=Band3, 40..45=Band4
+inline constexpr float kGbufMdiBand0MaxDistSq = 100.0f;  // 10.0 m squared
+inline constexpr float kGbufMdiBand1MaxDistSq = 324.0f;  // 18.0 m squared
+inline constexpr float kGbufMdiBand2MaxDistSq = 900.0f;  // 30.0 m squared
+inline constexpr float kGbufMdiBand3MaxDistSq = 2500.0f; // 50.0 m squared
+inline constexpr float kGbufMdiBand4MaxDistSq = 8100.0f; // 90.0 m squared
+inline constexpr float kGbufMdiEarlyZNearDistSq = 256.0f; // Legacy compatibility sentinel (> 0 enables banded Early-Z)
 inline constexpr uint32_t kShadowMdiFramesInFlight = 4u; // Staging upload ring depth
 inline constexpr uint32_t kShadowMdiCullRingSlots = 32u; // Per-batch cull/indirect ring (eliminates CPU 3/GPU stalls at 5-6 batches/frame)
 inline constexpr uint32_t kMaxStaticMeshEntities = 16384u;
@@ -67,7 +73,7 @@ struct StaticMeshRegistryPoolProfile {
     uint32_t shadow_max_draws_per_view_bucket{1536u};
     uint32_t shadow_cull_ring_slots{kShadowMdiCullRingSlots};
     uint64_t upload_staging_bytes{4ULL << 20};
-    uint32_t gbuf_max_draws_per_bucket{4096u};
+    uint32_t gbuf_max_draws_per_bucket{1024u};
 };
 
 [[nodiscard]] constexpr StaticMeshRegistryPoolProfile ComputeStaticMeshRegistryPoolProfile(
@@ -79,7 +85,7 @@ struct StaticMeshRegistryPoolProfile {
             .shadow_max_draws_per_view_bucket = 1024u,     // 1024 (vs 1536)
             .shadow_cull_ring_slots = 16u,                 // 16 slots (vs 32)
             .upload_staging_bytes = 2ULL << 20,            // 2 MiB/slot (vs 4 MiB)
-            .gbuf_max_draws_per_bucket = 2048u,            // 2048 (vs 4096)
+            .gbuf_max_draws_per_bucket = 512u,             // 512 (vs 1024 across 46 banded buckets + sort_pairs)
         };
     }
     return StaticMeshRegistryPoolProfile{};
@@ -180,18 +186,28 @@ enum class GbufMdiMode : uint32_t {
     return enabled;
 }
 
-/// GPU-Driven Tier 2 (Module 3): Opaque Depth Pre-Pass env (`BB_GBUF_DEPTH_PREPASS`: default `1`
-/// = ON when `GbufMdi` is Active; explicit `0` = Off -> single-pass `eLessOrEqual` opaque PSOs).
+/// GPU-Driven Tier 2 (Module 3): Opaque Depth Pre-Pass env (`BB_GBUF_DEPTH_PREPASS`: default `0`
+/// = OFF after Wave 2 `4x4` Hi-Z + 3-Band Front-to-Back; explicit `1`/`on`/`true` enables at
+/// startup; explicit `0`/`off`/`false` locks OFF even against the live God Menu A/B toggle).
 [[nodiscard]] inline bool ParseGbufDepthPrepassEnv(const char* env) noexcept {
     if (!env || !env[0]) {
-        return true;
-    }
-    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
-        std::strcmp(env, "OFF") == 0 || std::strcmp(env, "false") == 0 ||
-        std::strcmp(env, "FALSE") == 0) {
         return false;
     }
-    return true;
+    if (std::strcmp(env, "1") == 0 || std::strcmp(env, "on") == 0 ||
+        std::strcmp(env, "ON") == 0 || std::strcmp(env, "true") == 0 ||
+        std::strcmp(env, "TRUE") == 0) {
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] inline bool ParseGbufDepthPrepassLockedOffEnv(const char* env) noexcept {
+    if (!env || !env[0]) {
+        return false;
+    }
+    return std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
+           std::strcmp(env, "OFF") == 0 || std::strcmp(env, "false") == 0 ||
+           std::strcmp(env, "FALSE") == 0;
 }
 
 [[nodiscard]] inline bool GetGbufDepthPrepassEnvEnabled() noexcept {
@@ -199,17 +215,35 @@ enum class GbufMdiMode : uint32_t {
     return enabled;
 }
 
-/// Live A/B predicate for Static G-Buffer MDI Depth Pre-Pass (`BB_GBUF_DEPTH_PREPASS` env AND
-/// `!dbg_gbuf_mdi_depth_prepass_force_off`).
-[[nodiscard]] constexpr bool IsGbufDepthPrepassEffective(bool env_enabled,
-                                                         bool force_off) noexcept {
-    return env_enabled && !force_off;
+[[nodiscard]] inline bool GetGbufDepthPrepassEnvLockedOff() noexcept {
+    static const bool locked_off =
+        ParseGbufDepthPrepassLockedOffEnv(std::getenv("BB_GBUF_DEPTH_PREPASS"));
+    return locked_off;
 }
 
-inline constexpr uint32_t kGbufMdiDrawCountWords = 80u;      // 320 B: P1/P2 counts+idx, Hi-Z stats, P2 VkDispatchIndirectCommand
+/// Live A/B predicate for Static G-Buffer MDI Depth Pre-Pass (`!locked_off && !force_off`).
+[[nodiscard]] constexpr bool IsGbufDepthPrepassEffective(bool env_allowed,
+                                                         bool force_off) noexcept {
+    return env_allowed && !force_off;
+}
+
+inline constexpr uint32_t kGbufMdiOffP1Draws = 0u;                                   // [0..45]
+inline constexpr uint32_t kGbufMdiOffP1Indices = kNumGbufMdiBuckets;                 // [46..91]
+inline constexpr uint32_t kGbufMdiOffP2Draws = 2u * kNumGbufMdiBuckets;              // [92..137]
+inline constexpr uint32_t kGbufMdiOffP2Indices = 3u * kNumGbufMdiBuckets;            // [138..183]
+inline constexpr uint32_t kGbufMdiOffP1OccDraws = 4u * kNumGbufMdiBuckets;           // 184
+inline constexpr uint32_t kGbufMdiOffP1OccIndices = kGbufMdiOffP1OccDraws + 1u;      // 185
+inline constexpr uint32_t kGbufMdiOffP2RescDraws = kGbufMdiOffP1OccDraws + 2u;       // 186
+inline constexpr uint32_t kGbufMdiOffP2RescIndices = kGbufMdiOffP1OccDraws + 3u;     // 187
+inline constexpr uint32_t kGbufMdiOffP2DispX = kGbufMdiOffP1OccDraws + 4u;           // 188
+inline constexpr uint32_t kGbufMdiOffP2CandCount = kGbufMdiOffP2DispX + 3u;          // 191
+inline constexpr uint32_t kGbufMdiOffLod0Draws = kGbufMdiOffP2CandCount + 1u;        // [192..194]
+inline constexpr uint32_t kGbufMdiOffDistCulled = kGbufMdiOffLod0Draws + 3u;         // 195
+inline constexpr uint32_t kGbufMdiDrawCountWords = 256u; // 1024 B: 46-bucket P1/P2 counts+idx, Hi-Z stats, P2 VkDispatchIndirectCommand
 inline constexpr uint32_t kGbufMdiCullViewSlotStride = 512u; // >= max minStorageBufferOffsetAlignment (256 B); [0]=P1, [1]=P2
 
-/// Conservative power-of-2 Hi-Z pyramid dimensions (`prev_pow2` clamped to `[64..1024] x [64..512]`).
+/// Conservative power-of-2 Hi-Z pyramid dimensions (`prev_pow2` clamped to `[64..2048] x [64..1024]`,
+/// or `[64..1024] x [64..512]` on `tight_vram` GPUs <= 6.5 GiB to save 8 MiB VRAM).
 struct HiZPyramidDims {
     uint32_t mip0_w{0u};
     uint32_t mip0_h{0u};
@@ -228,9 +262,12 @@ struct HiZPyramidDims {
     return p;
 }
 
-[[nodiscard]] constexpr HiZPyramidDims ComputeHiZMip0Size(uint32_t src_w, uint32_t src_h) noexcept {
-    const uint32_t w0 = std::clamp(PrevPow2U32(src_w), 64u, 1024u);
-    const uint32_t h0 = std::clamp(PrevPow2U32(src_h), 64u, 512u);
+[[nodiscard]] constexpr HiZPyramidDims ComputeHiZMip0Size(uint32_t src_w, uint32_t src_h,
+                                                          bool tight_vram = false) noexcept {
+    const uint32_t max_w = tight_vram ? 1024u : 2048u;
+    const uint32_t max_h = tight_vram ? 512u : 1024u;
+    const uint32_t w0 = std::clamp(PrevPow2U32(src_w), 64u, max_w);
+    const uint32_t h0 = std::clamp(PrevPow2U32(src_h), 64u, max_h);
     uint32_t max_dim = (w0 > h0) ? w0 : h0;
     uint32_t mips = 1u;
     while (max_dim > 1u) {
@@ -549,23 +586,55 @@ inline constexpr uint32_t kGbufCullFlagHasDrawGroup = 1u << 0;
 inline constexpr uint32_t kGbufCullFlagNearEarlyZ = 1u << 1;
 inline constexpr uint32_t kGbufCullFlagAllowCutout = 1u << 2;
 inline constexpr uint32_t kGbufCullFlagGpuLod = 1u << 3;
+inline constexpr uint32_t kGbufCullFlagWriteStats = 1u << 4; // Emit telemetry-only atomicAdd counters
+inline constexpr uint32_t kGbufCullFlagSkipPhase2 = 1u << 5; // Stationary Hi-Z: skip phase2_candidates writes
 
-/// Computes Tier 2 G-Buffer indirect bucket index in `[0..16]`:
-///   - `16`: `u16` + `Opaque1Layer (1)` + `CullBack` + `is_near (< 16 m)` (Early-Z priority)
-///   - `0..7`:  `u16` + `(pso_bucket_id - 1) * 2 + (is_cull_none ? 1 : 0)` for `pso_bucket_id in [1..4]`
-///   - `8..15`: `u32` + `(pso_bucket_id - 1) * 2 + (is_cull_none ? 1 : 0)` for `pso_bucket_id in [1..4]`
+/// Computes Tier 2 G-Buffer indirect bucket index in `[0..45]` (Wave 5 6-Band Front-to-Back):
+///   - `16..21`: `u16` opaque (`pso in 1..3`) Band 0 (`< 10 m`), `(pso - 1) * 2 + cull_none`
+///   - `22..27`: `u16` opaque (`pso in 1..3`) Band 1 (`10..18 m`)
+///   - `28..33`: `u16` opaque (`pso in 1..3`) Band 2 (`18..30 m`)
+///   - `34..39`: `u16` opaque (`pso in 1..3`) Band 3 (`30..50 m`)
+///   - `40..45`: `u16` opaque (`pso in 1..3`) Band 4 (`50..90 m`)
+///   - `0..5`:   `u16` opaque (`pso in 1..3`) Band 5 Far (`>= 90 m`)
+///   - `6..7`:   `u16` Cutout1L (`pso == 4`, drawn strictly LAST for Early-Z)
+///   - `8..15`:  `u32` mirror of `0..7`
+/// `dist_band`: `0..4 = Bands 0..4`, `5 = Band 5 Far (>= 90 m)`.
 /// Returns `0xFFu` if `pso_bucket_id` is out of `[1..4]`.
-[[nodiscard]] constexpr uint8_t ComputeGbufMdiBucket(bool is_u32_index, uint8_t pso_bucket_id,
-                                                     bool is_cull_none, bool is_near) noexcept {
+[[nodiscard]] constexpr uint8_t ComputeGbufMdiBucketBanded(bool is_u32_index, uint8_t pso_bucket_id,
+                                                           bool is_cull_none,
+                                                           uint8_t dist_band) noexcept {
     if (pso_bucket_id < 1u || pso_bucket_id > 4u) {
         return 0xFFu;
     }
-    if (!is_u32_index && pso_bucket_id == 1u && !is_cull_none && is_near) {
-        return 16u;
+    const uint32_t sub = static_cast<uint32_t>(pso_bucket_id - 1u) * 2u + (is_cull_none ? 1u : 0u);
+    if (!is_u32_index && pso_bucket_id <= 3u && dist_band < (kNumGbufMdiOpaqueBands - 1u)) {
+        return static_cast<uint8_t>(16u + static_cast<uint32_t>(dist_band) * 6u + sub);
     }
-    const uint32_t base = is_u32_index ? 8u : 0u;
-    return static_cast<uint8_t>(base + static_cast<uint32_t>(pso_bucket_id - 1u) * 2u +
-                                (is_cull_none ? 1u : 0u));
+    return static_cast<uint8_t>((is_u32_index ? 8u : 0u) + sub);
+}
+
+[[nodiscard]] constexpr uint8_t ComputeGbufMdiBucket(bool is_u32_index, uint8_t pso_bucket_id,
+                                                     bool is_cull_none, bool is_near) noexcept {
+    return ComputeGbufMdiBucketBanded(is_u32_index, pso_bucket_id, is_cull_none,
+                                      is_near ? 0u : static_cast<uint8_t>(kNumGbufMdiOpaqueBands - 1u));
+}
+
+[[nodiscard]] constexpr uint8_t ClassifyGbufMdiBucketPso(uint32_t b) noexcept {
+    if (b >= 16u && b < kNumGbufMdiBuckets) {
+        return static_cast<uint8_t>((((b - 16u) % 6u) >> 1u) + 1u);
+    }
+    if (b < 16u) {
+        return static_cast<uint8_t>(((b & 7u) >> 1u) + 1u);
+    }
+    return 0u;
+}
+
+[[nodiscard]] constexpr bool IsGbufMdiBucketNear(uint32_t b) noexcept {
+    return b >= 16u && b < 22u;
+}
+
+[[nodiscard]] constexpr bool IsGbufMdiBucketU16(uint32_t b) noexcept {
+    return b < 8u || (b >= 16u && b < kNumGbufMdiBuckets);
 }
 
 /// Entity-level classification for honest mixed-entity accounting (`PureOpaqueMdi` / `MixedMdi` / `Fallback`).
@@ -1170,27 +1239,25 @@ inline constexpr uint32_t kGbufFrameFlagActiveRender = 1u << 1;
     return pso_bucket_id == 1u || pso_bucket_id == 2u;
 }
 
-/// Per-frame GPU UBO (`Set 0, binding 5`, `std140`, 192 B) read by `gbuf_mdi.vert` &
-/// `gbuf_mdi_{1l,2l_alb}.frag`. Ring-buffered across `kGbufMdiCullRingSlots` (zero CPU/GPU race).
+/// Per-frame GPU UBO (`Set 0, binding 5`, `std140`, 128 B) read by `gbuf_mdi.vert`,
+/// `gbuf_mdi_depth.vert` & `gbuf_mdi_{1l,2l_alb,2l_full,cutout_1l}.frag`. Ring-buffered across
+/// `kGbufMdiCullRingSlots` (zero CPU/GPU race). `screen_size_pad.z` carries raw `mip_lod_bias`
+/// (`0.0` at native, negative when DLSS/FSR/XeSS upscaler is active) for implicit `texture()`.
 struct alignas(16) GpuGbufFrameUbo {
     float vp_row0[4]{};                        // +0x00 (16 B)
     float vp_row1[4]{};                        // +0x10 (16 B)
     float vp_row2[4]{};                        // +0x20 (16 B)
     float vp_row3[4]{};                        // +0x30 (16 B)
-    float inv_proj_row0[4]{};                  // +0x40 (16 B)
-    float inv_proj_row1[4]{};                  // +0x50 (16 B)
-    float inv_proj_row2[4]{};                  // +0x60 (16 B)
-    float inv_proj_row3[4]{};                  // +0x70 (16 B)
-    float eye_xyz_pad[4]{};                    // +0x80 (16 B): xyz = camera world pos
-    float gparam_lm[4]{};                      // +0x90 (16 B): {pow_min, dir_bias, pow_exp, int_scale}
-    float default_lm_tint_spec[4]{1, 1, 1, 1}; // +0xA0 (16 B): {def_tint.rgb, global_spec_scale}
-    float screen_size_pad[4]{1920, 1080, 0, 0};// +0xB0 (16 B)
+    float eye_xyz_pad[4]{};                    // +0x40 (16 B): xyz = camera world pos
+    float gparam_lm[4]{};                      // +0x50 (16 B): {pow_min, dir_bias, pow_exp, int_scale}
+    float default_lm_tint_spec[4]{1, 1, 1, 1}; // +0x60 (16 B): {def_tint.rgb, global_spec_scale}
+    float screen_size_pad[4]{1920, 1080, 0, 0};// +0x70 (16 B): {w, h, mip_lod_bias, 0}
 };
-static_assert(sizeof(GpuGbufFrameUbo) == 192u, "GpuGbufFrameUbo must be exactly 192 bytes");
-static_assert(offsetof(GpuGbufFrameUbo, inv_proj_row0) == 0x40u);
-static_assert(offsetof(GpuGbufFrameUbo, eye_xyz_pad) == 0x80u);
-static_assert(offsetof(GpuGbufFrameUbo, gparam_lm) == 0x90u);
-static_assert(offsetof(GpuGbufFrameUbo, default_lm_tint_spec) == 0xA0u);
+static_assert(sizeof(GpuGbufFrameUbo) == 128u, "GpuGbufFrameUbo must be exactly 128 bytes");
+static_assert(offsetof(GpuGbufFrameUbo, eye_xyz_pad) == 0x40u);
+static_assert(offsetof(GpuGbufFrameUbo, gparam_lm) == 0x50u);
+static_assert(offsetof(GpuGbufFrameUbo, default_lm_tint_spec) == 0x60u);
+static_assert(offsetof(GpuGbufFrameUbo, screen_size_pad) == 0x70u);
 
 /// CPU 1 (`passId == 0x3e`) -> CPU 3 (`VkGbufMdiPass`) main-scene frame submission POD (480 B).
 struct alignas(16) GbufMdiFrameSubmit {

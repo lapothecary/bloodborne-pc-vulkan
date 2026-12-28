@@ -19,6 +19,14 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Raw
     uint val;
 };
 
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer RawVec3Ptr {
+    vec3 val;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer RawUvec2Ptr {
+    uvec2 val;
+};
+
 struct GpuSkinDispatchTask {
     uint64_t src_vb0_bda;
     uint64_t src_vb1_bda;
@@ -52,8 +60,8 @@ layout(push_constant) uniform PushConstants {
     uint total_vertices;
     uint max_output_verts;
     uint max_bones;
-    uint flags; // bit 0 = write DeviceLocal stats
-    uint pad0;
+    uint flags;            // bit 0 = write DeviceLocal stats
+    uint total_workgroups; // valid entries in `wg_map[]`
     uint pad1;
     uint pad2;
 } pc;
@@ -79,6 +87,12 @@ layout(set = 0, binding = 3, std430) buffer StatsBuf {
     uint pad[4];
 } stats;
 
+// Workgroup-to-task map (`low16 = task_idx`, `high16 = 64-vertex chunk index`).
+// Guarantees 100% WG-uniform task metadata with zero binary search and zero branch divergence.
+layout(set = 0, binding = 4, std430) readonly buffer WgMapBuf {
+    uint wg_map[];
+};
+
 const uint kFlagBoneIdxU16   = 1u << 0u;
 const uint kFlagHasTangent   = 1u << 1u;
 const uint kFlagNrmStream1   = 1u << 2u;
@@ -94,21 +108,20 @@ uint readStreamU32(uint64_t base_bda, uint byte_off) {
     return RawU32Ptr(base_bda + uint64_t(byte_off)).val;
 }
 
-uint findTaskIndex(uint global_vtx) {
-    uint lo = 0u;
-    uint hi = pc.task_count;
-    while (lo + 1u < hi) {
-        uint mid = (lo + hi) >> 1u;
-        if (tasks[mid].first_global_vtx <= global_vtx) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
-}
-
 void main() {
+    // Workgroup-uniform guard before any shared-memory barrier.
+    const uint wg_idx = gl_WorkGroupID.x;
+    if (wg_idx >= pc.total_workgroups || pc.task_count == 0u || pc.max_bones == 0u) {
+        return;
+    }
+
+    const uint wg_entry  = wg_map[wg_idx];
+    const uint task_idx  = wg_entry & 0xFFFFu;
+    const uint chunk_idx = wg_entry >> 16u;
+    if (task_idx >= pc.task_count) {
+        return;
+    }
+
     const uint lid = gl_LocalInvocationID.x;
     const bool track_stats = (pc.flags & 1u) != 0u;
     if (track_stats && lid == 0u) {
@@ -120,162 +133,155 @@ void main() {
         barrier();
     }
 
-    const uint global_vtx = gl_GlobalInvocationID.x;
-    if (global_vtx < pc.total_vertices && pc.task_count > 0u && pc.max_bones > 0u) {
-        const uint task_idx = findTaskIndex(global_vtx);
-        const GpuSkinDispatchTask t = tasks[task_idx];
-        const uint local_vtx = global_vtx - t.first_global_vtx;
+    // 100% WG-uniform task descriptor: all layout/flag branches below are scalar across the wave!
+    const GpuSkinDispatchTask t = tasks[task_idx];
+    const uint local_vtx = (chunk_idx << 6u) + lid;
 
-        if (local_vtx < t.vertex_count && t.bone_count > 0u && t.src_vb0_bda != 0ul) {
-            const uint dst_idx = t.dst_curr_vtx_off + local_vtx;
-            if (dst_idx < pc.max_output_verts) {
-                const uint stride0 = t.strides_packed & 0xFFFFu;
-                const uint stride1 = t.strides_packed >> 16u;
-                const uint pos_off = t.attr_pack0 & 0xFFu;
-                const uint nrm_off = (t.attr_pack0 >> 8u) & 0xFFu;
-                const uint tan_off = (t.attr_pack0 >> 16u) & 0xFFu;
-                const uint bi_off  = (t.attr_pack0 >> 24u) & 0xFFu;
-                const uint bw_off  = t.attr_pack1 & 0xFFu;
-                const uint tflags  = t.attr_pack1 >> 16u;
+    if (local_vtx < t.vertex_count && t.bone_count > 0u && t.src_vb0_bda != 0ul) {
+        const uint dst_idx = t.dst_curr_vtx_off + local_vtx;
+        if (dst_idx < pc.max_output_verts) {
+            const uint stride0 = t.strides_packed & 0xFFFFu;
+            const uint stride1 = t.strides_packed >> 16u;
+            const uint pos_off = t.attr_pack0 & 0xFFu;
+            const uint nrm_off = (t.attr_pack0 >> 8u) & 0xFFu;
+            const uint tan_off = (t.attr_pack0 >> 16u) & 0xFFu;
+            const uint bi_off  = (t.attr_pack0 >> 24u) & 0xFFu;
+            const uint bw_off  = t.attr_pack1 & 0xFFu;
+            const uint tflags  = t.attr_pack1 >> 16u;
 
-                const uint64_t v0_bda = t.src_vb0_bda + uint64_t(local_vtx) * uint64_t(stride0);
-                const uint64_t v1_bda = (t.src_vb1_bda != 0ul)
-                                            ? (t.src_vb1_bda + uint64_t(local_vtx) * uint64_t(stride1))
-                                            : v0_bda;
+            const uint64_t v0_bda = t.src_vb0_bda + uint64_t(local_vtx) * uint64_t(stride0);
+            const uint64_t v1_bda = (t.src_vb1_bda != 0ul)
+                                        ? (t.src_vb1_bda + uint64_t(local_vtx) * uint64_t(stride1))
+                                        : v0_bda;
 
-                // Position: 100.0% R32G32B32_FLOAT in stream 0.
-                const vec3 pos_in = vec3(
-                    uintBitsToFloat(readStreamU32(v0_bda, pos_off + 0u)),
-                    uintBitsToFloat(readStreamU32(v0_bda, pos_off + 4u)),
-                    uintBitsToFloat(readStreamU32(v0_bda, pos_off + 8u)));
+            // Position: 100.0% R32G32B32_FLOAT in stream 0 (vectorized 12 B scalar-aligned load).
+            const vec3 pos_in = RawVec3Ptr(v0_bda + uint64_t(pos_off)).val;
 
-                // Normal: 100.0% R8G8B8A8_UINT unpacked via `(u8 - 127) / 127`.
-                const uint64_t nrm_bda = ((tflags & kFlagNrmStream1) != 0u) ? v1_bda : v0_bda;
-                const uint nrm_raw = readStreamU32(nrm_bda, nrm_off);
-                const float kInv127 = 1.0 / 127.0;
-                const vec3 nrm_in = (vec3(
-                    float(nrm_raw & 0xFFu),
-                    float((nrm_raw >> 8u) & 0xFFu),
-                    float((nrm_raw >> 16u) & 0xFFu)) - 127.0) * kInv127;
+            // Normal: 100.0% R8G8B8A8_UINT unpacked via `(u8 - 127) / 127`.
+            const uint64_t nrm_bda = ((tflags & kFlagNrmStream1) != 0u) ? v1_bda : v0_bda;
+            const uint nrm_raw = readStreamU32(nrm_bda, nrm_off);
+            const float kInv127 = 1.0 / 127.0;
+            const vec3 nrm_in = (vec3(
+                float(nrm_raw & 0xFFu),
+                float((nrm_raw >> 8u) & 0xFFu),
+                float((nrm_raw >> 16u) & 0xFFu)) - 127.0) * kInv127;
 
-                // Optional Tangent0: R8G8B8A8_UINT unpacked via `(u8 - 127) / 127`, w = bitangent sign.
-                const bool has_tan = (tflags & kFlagHasTangent) != 0u;
-                vec4 tan_in = vec4(1.0, 0.0, 0.0, 1.0);
-                if (has_tan) {
-                    const uint64_t tan_bda = ((tflags & kFlagTanStream1) != 0u) ? v1_bda : v0_bda;
-                    const uint tan_raw = readStreamU32(tan_bda, tan_off);
-                    tan_in = (vec4(
-                        float(tan_raw & 0xFFu),
-                        float((tan_raw >> 8u) & 0xFFu),
-                        float((tan_raw >> 16u) & 0xFFu),
-                        float((tan_raw >> 24u) & 0xFFu)) - 127.0) * kInv127;
+            // Optional Tangent0: R8G8B8A8_UINT unpacked via `(u8 - 127) / 127`, w = bitangent sign.
+            const bool has_tan = (tflags & kFlagHasTangent) != 0u;
+            vec4 tan_in = vec4(1.0, 0.0, 0.0, 1.0);
+            if (has_tan) {
+                const uint64_t tan_bda = ((tflags & kFlagTanStream1) != 0u) ? v1_bda : v0_bda;
+                const uint tan_raw = readStreamU32(tan_bda, tan_off);
+                tan_in = (vec4(
+                    float(tan_raw & 0xFFu),
+                    float((tan_raw >> 8u) & 0xFFu),
+                    float((tan_raw >> 16u) & 0xFFu),
+                    float((tan_raw >> 24u) & 0xFFu)) - 127.0) * kInv127;
+            }
+
+            // BoneIndices: 98.3% R8G8B8A8_UINT + 1.7% R16G16B16A16_UINT (bosses > 255 bones).
+            const uint64_t bi_bda = ((tflags & kFlagBoneIStream1) != 0u) ? v1_bda : v0_bda;
+            uvec4 bidx;
+            if ((tflags & kFlagBoneIdxU16) != 0u) {
+                const uvec2 w01 = RawUvec2Ptr(bi_bda + uint64_t(bi_off)).val;
+                bidx = uvec4(w01.x & 0xFFFFu, w01.x >> 16u, w01.y & 0xFFFFu, w01.y >> 16u);
+            } else {
+                const uint w0 = readStreamU32(bi_bda, bi_off);
+                bidx = uvec4(w0 & 0xFFu, (w0 >> 8u) & 0xFFu, (w0 >> 16u) & 0xFFu, w0 >> 24u);
+            }
+
+            // BoneWeights: 100.0% R8G8B8A8_UNORM (`u8 / 255`), normalized with exact `vs_3deaa573` floor.
+            const uint64_t bw_bda = ((tflags & kFlagBoneWStream1) != 0u) ? v1_bda : v0_bda;
+            const uint bw_raw = readStreamU32(bw_bda, bw_off);
+            const float kInv255 = 1.0 / 255.0;
+            vec4 w = vec4(
+                float(bw_raw & 0xFFu),
+                float((bw_raw >> 8u) & 0xFFu),
+                float((bw_raw >> 16u) & 0xFFu),
+                float((bw_raw >> 24u) & 0xFFu)) * kInv255;
+            const float w_sum = w.x + w.y + w.z + w.w;
+            if (track_stats && w_sum < 1e-4) {
+                atomicAdd(s_wg_zero_weights, 1u);
+            }
+            w *= (1.0 / max(0.00100000005, w_sum));
+
+            // Blend up to 4 row-major 3x4 world * invBind bone matrices.
+            const uint max_local = t.bone_count - 1u;
+            const uint max_global = pc.max_bones - 1u;
+            uint local_oob = 0u;
+
+            uint lb0 = bidx.x;
+            if (lb0 > max_local) { lb0 = max_local; ++local_oob; }
+            uint gb0 = min(t.bone_base_idx + lb0, max_global);
+            vec4 m0 = bone_rows[gb0 * 3u + 0u] * w.x;
+            vec4 m1 = bone_rows[gb0 * 3u + 1u] * w.x;
+            vec4 m2 = bone_rows[gb0 * 3u + 2u] * w.x;
+
+            if (w.y > 0.0) {
+                uint lb1 = bidx.y;
+                if (lb1 > max_local) { lb1 = max_local; ++local_oob; }
+                uint gb1 = min(t.bone_base_idx + lb1, max_global);
+                m0 += bone_rows[gb1 * 3u + 0u] * w.y;
+                m1 += bone_rows[gb1 * 3u + 1u] * w.y;
+                m2 += bone_rows[gb1 * 3u + 2u] * w.y;
+            }
+            if (w.z > 0.0) {
+                uint lb2 = bidx.z;
+                if (lb2 > max_local) { lb2 = max_local; ++local_oob; }
+                uint gb2 = min(t.bone_base_idx + lb2, max_global);
+                m0 += bone_rows[gb2 * 3u + 0u] * w.z;
+                m1 += bone_rows[gb2 * 3u + 1u] * w.z;
+                m2 += bone_rows[gb2 * 3u + 2u] * w.z;
+            }
+            if (w.w > 0.0) {
+                uint lb3 = bidx.w;
+                if (lb3 > max_local) { lb3 = max_local; ++local_oob; }
+                uint gb3 = min(t.bone_base_idx + lb3, max_global);
+                m0 += bone_rows[gb3 * 3u + 0u] * w.w;
+                m1 += bone_rows[gb3 * 3u + 1u] * w.w;
+                m2 += bone_rows[gb3 * 3u + 2u] * w.w;
+            }
+
+            const vec3 out_pos = vec3(
+                dot(m0.xyz, pos_in) + m0.w,
+                dot(m1.xyz, pos_in) + m1.w,
+                dot(m2.xyz, pos_in) + m2.w);
+
+            vec3 out_nrm = vec3(
+                dot(m0.xyz, nrm_in),
+                dot(m1.xyz, nrm_in),
+                dot(m2.xyz, nrm_in));
+            const float nlen = length(out_nrm);
+            out_nrm = (nlen > 1e-6) ? (out_nrm / nlen) : vec3(0.0, 1.0, 0.0);
+
+            vec3 out_tan = vec3(1.0, 0.0, 0.0);
+            if (has_tan) {
+                out_tan = vec3(
+                    dot(m0.xyz, tan_in.xyz),
+                    dot(m1.xyz, tan_in.xyz),
+                    dot(m2.xyz, tan_in.xyz));
+                const float tlen = length(out_tan);
+                out_tan = (tlen > 1e-6) ? (out_tan / tlen) : vec3(1.0, 0.0, 0.0);
+            }
+
+            GpuSkinnedVertex vout;
+            vout.pos_x = out_pos.x;
+            vout.pos_y = out_pos.y;
+            vout.pos_z = out_pos.z;
+            vout.meta = (has_tan ? 1u : 0u) | ((has_tan && tan_in.w < 0.0) ? 2u : 0u);
+            vout.nrm_xy = packSnorm2x16(out_nrm.xy);
+            vout.nrm_z_tan_x = packSnorm2x16(vec2(out_nrm.z, out_tan.x));
+            vout.tan_yz = packSnorm2x16(out_tan.yz);
+            vout.reserved = 0u;
+            dst_verts[dst_idx] = vout;
+
+            if (track_stats) {
+                atomicAdd(s_wg_written, 1u);
+                if (local_oob > 0u) {
+                    atomicAdd(s_wg_oob_clamps, local_oob);
                 }
-
-                // BoneIndices: 98.3% R8G8B8A8_UINT + 1.7% R16G16B16A16_UINT (bosses > 255 bones).
-                const uint64_t bi_bda = ((tflags & kFlagBoneIStream1) != 0u) ? v1_bda : v0_bda;
-                uvec4 bidx;
-                if ((tflags & kFlagBoneIdxU16) != 0u) {
-                    const uint w0 = readStreamU32(bi_bda, bi_off + 0u);
-                    const uint w1 = readStreamU32(bi_bda, bi_off + 4u);
-                    bidx = uvec4(w0 & 0xFFFFu, w0 >> 16u, w1 & 0xFFFFu, w1 >> 16u);
-                } else {
-                    const uint w0 = readStreamU32(bi_bda, bi_off);
-                    bidx = uvec4(w0 & 0xFFu, (w0 >> 8u) & 0xFFu, (w0 >> 16u) & 0xFFu, w0 >> 24u);
-                }
-
-                // BoneWeights: 100.0% R8G8B8A8_UNORM (`u8 / 255`), normalized with exact `vs_3deaa573` floor.
-                const uint64_t bw_bda = ((tflags & kFlagBoneWStream1) != 0u) ? v1_bda : v0_bda;
-                const uint bw_raw = readStreamU32(bw_bda, bw_off);
-                const float kInv255 = 1.0 / 255.0;
-                vec4 w = vec4(
-                    float(bw_raw & 0xFFu),
-                    float((bw_raw >> 8u) & 0xFFu),
-                    float((bw_raw >> 16u) & 0xFFu),
-                    float((bw_raw >> 24u) & 0xFFu)) * kInv255;
-                const float w_sum = w.x + w.y + w.z + w.w;
-                if (track_stats && w_sum < 1e-4) {
-                    atomicAdd(s_wg_zero_weights, 1u);
-                }
-                w *= (1.0 / max(0.00100000005, w_sum));
-
-                // Blend up to 4 row-major 3x4 world * invBind bone matrices.
-                const uint max_local = t.bone_count - 1u;
-                const uint max_global = pc.max_bones - 1u;
-                uint local_oob = 0u;
-
-                uint lb0 = bidx.x;
-                if (lb0 > max_local) { lb0 = max_local; ++local_oob; }
-                uint gb0 = min(t.bone_base_idx + lb0, max_global);
-                vec4 m0 = bone_rows[gb0 * 3u + 0u] * w.x;
-                vec4 m1 = bone_rows[gb0 * 3u + 1u] * w.x;
-                vec4 m2 = bone_rows[gb0 * 3u + 2u] * w.x;
-
-                if (w.y > 0.0) {
-                    uint lb1 = bidx.y;
-                    if (lb1 > max_local) { lb1 = max_local; ++local_oob; }
-                    uint gb1 = min(t.bone_base_idx + lb1, max_global);
-                    m0 += bone_rows[gb1 * 3u + 0u] * w.y;
-                    m1 += bone_rows[gb1 * 3u + 1u] * w.y;
-                    m2 += bone_rows[gb1 * 3u + 2u] * w.y;
-                }
-                if (w.z > 0.0) {
-                    uint lb2 = bidx.z;
-                    if (lb2 > max_local) { lb2 = max_local; ++local_oob; }
-                    uint gb2 = min(t.bone_base_idx + lb2, max_global);
-                    m0 += bone_rows[gb2 * 3u + 0u] * w.z;
-                    m1 += bone_rows[gb2 * 3u + 1u] * w.z;
-                    m2 += bone_rows[gb2 * 3u + 2u] * w.z;
-                }
-                if (w.w > 0.0) {
-                    uint lb3 = bidx.w;
-                    if (lb3 > max_local) { lb3 = max_local; ++local_oob; }
-                    uint gb3 = min(t.bone_base_idx + lb3, max_global);
-                    m0 += bone_rows[gb3 * 3u + 0u] * w.w;
-                    m1 += bone_rows[gb3 * 3u + 1u] * w.w;
-                    m2 += bone_rows[gb3 * 3u + 2u] * w.w;
-                }
-
-                const vec3 out_pos = vec3(
-                    dot(m0.xyz, pos_in) + m0.w,
-                    dot(m1.xyz, pos_in) + m1.w,
-                    dot(m2.xyz, pos_in) + m2.w);
-
-                vec3 out_nrm = vec3(
-                    dot(m0.xyz, nrm_in),
-                    dot(m1.xyz, nrm_in),
-                    dot(m2.xyz, nrm_in));
-                const float nlen = length(out_nrm);
-                out_nrm = (nlen > 1e-6) ? (out_nrm / nlen) : vec3(0.0, 1.0, 0.0);
-
-                vec3 out_tan = vec3(1.0, 0.0, 0.0);
-                if (has_tan) {
-                    out_tan = vec3(
-                        dot(m0.xyz, tan_in.xyz),
-                        dot(m1.xyz, tan_in.xyz),
-                        dot(m2.xyz, tan_in.xyz));
-                    const float tlen = length(out_tan);
-                    out_tan = (tlen > 1e-6) ? (out_tan / tlen) : vec3(1.0, 0.0, 0.0);
-                }
-
-                GpuSkinnedVertex vout;
-                vout.pos_x = out_pos.x;
-                vout.pos_y = out_pos.y;
-                vout.pos_z = out_pos.z;
-                vout.meta = (has_tan ? 1u : 0u) | ((has_tan && tan_in.w < 0.0) ? 2u : 0u);
-                vout.nrm_xy = packSnorm2x16(out_nrm.xy);
-                vout.nrm_z_tan_x = packSnorm2x16(vec2(out_nrm.z, out_tan.x));
-                vout.tan_yz = packSnorm2x16(out_tan.yz);
-                vout.reserved = 0u;
-                dst_verts[dst_idx] = vout;
-
-                if (track_stats) {
-                    atomicAdd(s_wg_written, 1u);
-                    if (local_oob > 0u) {
-                        atomicAdd(s_wg_oob_clamps, local_oob);
-                    }
-                    if (local_vtx == 0u) {
-                        atomicAdd(stats.tasks_dispatched, 1u);
-                    }
+                if (local_vtx == 0u) {
+                    atomicAdd(stats.tasks_dispatched, 1u);
                 }
             }
         }

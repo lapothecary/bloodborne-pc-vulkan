@@ -616,6 +616,7 @@ void BindlessRegistry::RepatchMaterialsForTexKeyLocked(const BindlessTexLookupKe
         const u16 dst_slot = valid ? static_cast<u16>(active_slot)
                                    : DefaultFallbackTexSlotForIndex(sub.tex_idx);
         material_table_.PatchTexSlot(sub.mat_id, sub.tex_idx, dst_slot);
+        has_dirty_materials_.store(true, std::memory_order_release);
         if (valid && sub.is_resolved == 0u) {
             sub.is_resolved = 1u;
             ++stat_mat_tex_resolved_;
@@ -967,6 +968,7 @@ void BindlessRegistry::UnregisterSampledImageView(u32 slot, VAddr guest_addr,
     // `TextureCache` keeps the underlying `VkImageView` alive via `scheduler_.DeferOperation`, and
     // `ProcessFrameMaintenance()` overwrites `slot` with fallback slot 0 strictly post-retire.
     (void)tex_alloc_.Retire(slot, retire_tick);
+    has_quarantined_slots_.store(true, std::memory_order_release);
 }
 
 u32 BindlessRegistry::LookupTextureSlot(VAddr guest_addr, bool is_srgb) const noexcept {
@@ -1300,6 +1302,7 @@ u32 BindlessRegistry::AcquireMaterial(const GpuMaterialEntry& base_entry,
             MaterialTexSub{mat_id, static_cast<u8>(i), is_res ? u8{1u} : u8{0u}});
     }
     material_table_.UpdateEntry(mat_id, resolved);
+    has_dirty_materials_.store(true, std::memory_order_release);
     return mat_id;
 }
 
@@ -1316,6 +1319,7 @@ void BindlessRegistry::ReleaseMaterial(u32 mat_id, u64 retire_tick) noexcept {
     if (!material_table_.Release(mat_id, retire_tick)) {
         return; // Still referenced by other live meshes
     }
+    has_quarantined_slots_.store(true, std::memory_order_release);
 
     for (u32 i = 0; i < kMatTexSlotCount; ++i) {
         const u64 va = prev_key.tex_guest_addrs[i];
@@ -1390,6 +1394,9 @@ void BindlessRegistry::NoteTexExtractDiag(const u64 delta[kTexExtractDiagCount])
 }
 
 void BindlessRegistry::FlushDirtyMaterials(bool wait_if_busy) {
+    if (!has_dirty_materials_.load(std::memory_order_acquire)) {
+        return;
+    }
     while (true) {
         u32 ring_idx = kInvalidBindlessSlot;
         std::vector<vk::BufferCopy> copies;
@@ -1399,6 +1406,7 @@ void BindlessRegistry::FlushDirtyMaterials(bool wait_if_busy) {
         {
             std::scoped_lock lk{mutex_};
             if (!material_table_.HasDirtySlots()) {
+                has_dirty_materials_.store(false, std::memory_order_release);
                 return;
             }
             auto is_free = [this](u64 tick) { return scheduler_.IsFree(tick); };
@@ -1693,49 +1701,69 @@ void BindlessRegistry::ProcessFrameMaintenance() {
         return;
     }
 
+    // B6-1: Zero-mutex, zero-clock steady-state fast path (~2 ns when no slots are quarantined,
+    // no material patches are dirty, and fallback textures are already uploaded).
+    const bool log_poll = ((++maint_log_poll_ & 63u) == 0u);
+    const bool has_quarantine = has_quarantined_slots_.load(std::memory_order_acquire);
+    const bool has_dirty = has_dirty_materials_.load(std::memory_order_acquire);
+    if (fallback_textures_uploaded_ && !has_quarantine && !has_dirty && !log_poll) {
+        return;
+    }
+
     // NOTE: Called from `scheduler_.SetPreSubmitCallback` inside `Flush()`/`Finish()`. NEVER
     // call `SyncImmutableSamplersAf()` / `scheduler_.Finish()` here (infinite recursion).
-    EnsureFallbackTexturesUploaded();
+    if (!fallback_textures_uploaded_) {
+        EnsureFallbackTexturesUploaded();
+    }
 
     bool should_log = false;
-    {
+    if (has_quarantine || log_poll) {
         std::scoped_lock lk{mutex_};
-        auto is_free = [this](u64 retire_tick) { return scheduler_.IsFree(retire_tick); };
-        // P1-11: Batch all reclaimed texture slot fallback writes into ONE vkUpdateDescriptorSets.
-        std::vector<u32> reclaimed_tex_slots;
-        tex_alloc_.ReclaimCompletedIf(is_free, [&](u32 reclaimed_slot) {
-            reclaimed_tex_slots.push_back(reclaimed_slot);
-        });
-        if (!reclaimed_tex_slots.empty()) {
-            const vk::DescriptorImageInfo fb_info{
-                .imageView = *fallback_views_[kBindlessTexFallbackWhite],
-                .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-            };
-            std::vector<vk::WriteDescriptorSet> writes;
-            writes.reserve(reclaimed_tex_slots.size());
-            for (u32 slot : reclaimed_tex_slots) {
-                writes.push_back(vk::WriteDescriptorSet{
-                    .dstSet = set2_,
-                    .dstBinding = kBindlessBindingTextures,
-                    .dstArrayElement = slot,
-                    .descriptorCount = 1u,
-                    .descriptorType = vk::DescriptorType::eSampledImage,
-                    .pImageInfo = &fb_info,
-                });
+        if (has_quarantine) {
+            auto is_free = [this](u64 retire_tick) { return scheduler_.IsFree(retire_tick); };
+            // P1-11: Batch all reclaimed texture slot fallback writes into ONE vkUpdateDescriptorSets.
+            std::vector<u32> reclaimed_tex_slots;
+            tex_alloc_.ReclaimCompletedIf(is_free, [&](u32 reclaimed_slot) {
+                reclaimed_tex_slots.push_back(reclaimed_slot);
+            });
+            if (!reclaimed_tex_slots.empty()) {
+                const vk::DescriptorImageInfo fb_info{
+                    .imageView = *fallback_views_[kBindlessTexFallbackWhite],
+                    .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                };
+                std::vector<vk::WriteDescriptorSet> writes;
+                writes.reserve(reclaimed_tex_slots.size());
+                for (u32 slot : reclaimed_tex_slots) {
+                    writes.push_back(vk::WriteDescriptorSet{
+                        .dstSet = set2_,
+                        .dstBinding = kBindlessBindingTextures,
+                        .dstArrayElement = slot,
+                        .descriptorCount = 1u,
+                        .descriptorType = vk::DescriptorType::eSampledImage,
+                        .pImageInfo = &fb_info,
+                    });
+                }
+                instance_.GetDevice().updateDescriptorSets(static_cast<u32>(writes.size()),
+                                                           writes.data(), 0u, nullptr);
             }
-            instance_.GetDevice().updateDescriptorSets(static_cast<u32>(writes.size()),
-                                                       writes.data(), 0u, nullptr);
+            material_table_.ReclaimCompletedIf(is_free);
+            has_quarantined_slots_.store(tex_alloc_.QuarantinedCount() > 0u ||
+                                             material_table_.QuarantinedCount() > 0u,
+                                         std::memory_order_release);
         }
-        material_table_.ReclaimCompletedIf(is_free);
 
-        const auto now = std::chrono::steady_clock::now();
-        if (now - last_log_tp_ >= std::chrono::seconds(5)) {
-            last_log_tp_ = now;
-            should_log = true;
+        if (log_poll) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_log_tp_ >= std::chrono::seconds(5)) {
+                last_log_tp_ = now;
+                should_log = true;
+            }
         }
     }
 
-    FlushDirtyMaterials();
+    if (has_dirty) {
+        FlushDirtyMaterials();
+    }
 
     if (should_log) {
         LogAuditSummary("5s");

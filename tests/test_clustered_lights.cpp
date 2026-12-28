@@ -55,16 +55,18 @@ static void TestEnvVramAndAbi() {
     assert(ParseClusteredLightsModeEnv("2") == ClusteredLightsMode::Audit);
     assert(ParseClusteredLightsModeEnv("7") == ClusteredLightsMode::Active);
 
-    // Compact vs full VRAM profiles (including SpotProj sidecar + dev/rb stats).
+    // Compact vs full VRAM profiles (fixed-stride packed 2x u16 indices + SpotProj + stats).
     const auto full = ComputeClusteredLightPoolProfile(false);
     const auto compact = ComputeClusteredLightPoolProfile(true);
     assert(!full.tight_vram && full.max_lights == 1024u && full.max_spots == 128u &&
-           full.max_cluster_indices == 65536u);
+           full.max_lights_per_cluster == 128u &&
+           full.max_cluster_indices == kTotalClusters * 64u);
     assert(compact.tight_vram && compact.max_lights == 512u && compact.max_spots == 128u &&
-           compact.max_cluster_indices == 32768u);
+           compact.max_lights_per_cluster == 64u &&
+           compact.max_cluster_indices == kTotalClusters * 32u);
     assert(full.ring_slots == 4u && compact.ring_slots == 4u);
-    assert(full.total_ring_bytes < 2u * 1024u * 1024u);
-    assert(compact.total_ring_bytes < 1u * 1024u * 1024u);
+    assert(full.total_ring_bytes < 5u * 1024u * 1024u);
+    assert(compact.total_ring_bytes < 3u * 1024u * 1024u);
     assert(compact.total_ring_bytes < full.total_ring_bytes);
 
     // Sealed ABI checks.
@@ -352,14 +354,14 @@ static void TestVulkanComputeClusterCull() {
         },
         nullptr, d));
 
-    // Mirror production Step 2.2 memory types: Stream lights + DeviceLocal stats_dev_buf -> copy -> HostCached stats_rb_buf.
+    // Mirror production Step 2.2 + B4-1 fixed-stride packed u16 memory types.
     static constexpr u32 kMaxLights = 256u;
-    static constexpr u32 kIndicesBufElems = 65536u;
+    static constexpr u32 kIndicesBufWords = kTotalClusters * (kClusterMaxLightsPerCluster / 2u);
     VideoCore::Buffer lights_buf(instance, 0, kMaxLights * sizeof(GpuClusteredLight),
                                  VideoCore::MemoryType::Stream, "TestLightsStream");
     VideoCore::Buffer grid_buf(instance, 0, kTotalClusters * sizeof(GpuClusterGridEntry),
                                VideoCore::MemoryType::HostCached, "TestGrid");
-    VideoCore::Buffer indices_buf(instance, 0, kIndicesBufElems * sizeof(u32),
+    VideoCore::Buffer indices_buf(instance, 0, kIndicesBufWords * sizeof(u32),
                                   VideoCore::MemoryType::HostCached, "TestIndices");
     VideoCore::Buffer stats_dev_buf(instance, 0, sizeof(GpuClusterCullStats),
                                     VideoCore::MemoryType::DeviceLocal, "TestStatsDev");
@@ -371,19 +373,21 @@ static void TestVulkanComputeClusterCull() {
     const float inv_proj_y = 1.0f / 1.7777778f;
 
     auto dispatch = [&](const std::vector<GpuClusteredLight>& lights, u32 max_per_cluster,
-                        u32 max_indices, u32 fill_canary_from = 65536u, u32 extra_flags = 0u) {
+                        u32 max_index_words,
+                        u32 fill_canary_from = kTotalClusters * (kClusterMaxLightsPerCluster / 2u),
+                        u32 extra_flags = kClusterCullFlagWriteStats) {
         assert(lights.size() <= kMaxLights);
         if (!lights.empty()) {
             std::memcpy(lights_buf.mapped_data.data(), lights.data(),
                         lights.size() * sizeof(GpuClusteredLight));
             lights_buf.Flush(0u, lights.size() * sizeof(GpuClusteredLight));
         }
-        if (fill_canary_from < kIndicesBufElems) {
+        if (fill_canary_from < kIndicesBufWords) {
             auto* idx_ptr = reinterpret_cast<u32*>(indices_buf.mapped_data.data());
-            for (u32 i = fill_canary_from; i < kIndicesBufElems; ++i) {
+            for (u32 i = fill_canary_from; i < kIndicesBufWords; ++i) {
                 idx_ptr[i] = 0xDEADBEEFu;
             }
-            indices_buf.Flush(0u, kIndicesBufElems * sizeof(u32));
+            indices_buf.Flush(0u, kIndicesBufWords * sizeof(u32));
         }
 
         GpuClusterCullPushConstants pc{};
@@ -392,7 +396,7 @@ static void TestVulkanComputeClusterCull() {
         pc.slices_z = kClusterSlicesZ;
         pc.light_count = static_cast<u32>(lights.size());
         pc.max_per_cluster = max_per_cluster;
-        pc.max_indices = max_indices;
+        pc.max_indices = max_index_words;
         pc.flags = kClusterCullFlagYTopPosNdc | extra_flags;
         pc.z_near = dp.z_near;
         pc.z_cluster_far = dp.z_cluster_far;
@@ -463,8 +467,11 @@ static void TestVulkanComputeClusterCull() {
         });
         scheduler.Finish();
         grid_buf.Invalidate(0u, kTotalClusters * sizeof(GpuClusterGridEntry));
-        indices_buf.Invalidate(0u, kIndicesBufElems * sizeof(u32));
+        indices_buf.Invalidate(0u, kIndicesBufWords * sizeof(u32));
         stats_rb_buf.Invalidate(0u, sizeof(GpuClusterCullStats));
+    };
+    auto unpack_idx = [](const u32* words, u32 base_word, u32 k) noexcept -> u32 {
+        return (words[base_word + (k >> 1u)] >> ((k & 1u) * 16u)) & 0xFFFFu;
     };
 
     // Case A: Exact 3,456-cluster CPU vs GPU parity across Point, Muted, Off-frustum, SpotPhysical,
@@ -520,7 +527,7 @@ static void TestVulkanComputeClusterCull() {
     case_a[5].spot_dir_cos[3] = std::cos(45.0f * 3.14159265f / 180.0f);
     case_a[5].meta[0] = PackClusterLightMeta0(ClusteredLightType::SpotLegacy, false, false, 0x6cu, 1u);
 
-    dispatch(case_a, kClusterMaxLightsPerCluster, kIndicesBufElems);
+    dispatch(case_a, kClusterMaxLightsPerCluster, kIndicesBufWords);
 
     GpuClusterCullStats st{};
     std::memcpy(&st, stats_rb_buf.mapped_data.data(), sizeof(st));
@@ -580,14 +587,14 @@ static void TestVulkanComputeClusterCull() {
         }
 
         assert(grid[c].count == expected.size());
-        assert(grid[c].offset + grid[c].count <= kIndicesBufElems);
+        assert(grid[c].offset + ((grid[c].count + 1u) >> 1u) <= kIndicesBufWords);
         if (grid[c].count > 0u) {
             ++cpu_non_empty;
             cpu_total_written += grid[c].count;
             cpu_max_per_cluster = std::max(cpu_max_per_cluster, grid[c].count);
         }
         for (u32 k = 0u; k < grid[c].count; ++k) {
-            const u32 lid = indices[grid[c].offset + k];
+            const u32 lid = unpack_idx(indices, grid[c].offset, k);
             assert(lid == expected[k]);
             assert(lid != 1u && lid != 2u);
             if (lid == 3u) {
@@ -606,7 +613,14 @@ static void TestVulkanComputeClusterCull() {
     assert(far_bonfire_hits > 0u);
     assert(found_spot_legacy_at_far_rim);
 
-    // Case B: Strict `max_indices` overflow guard + canary OOB proof with workgroup prefix sum.
+    // Case A2: Fast-path without `kClusterCullFlagWriteStats` leaves `stats_buf` zeroed while
+    // writing identical grid & packed u16 indices.
+    dispatch(case_a, kClusterMaxLightsPerCluster, kIndicesBufWords, kIndicesBufWords, 0u);
+    std::memcpy(&st, stats_rb_buf.mapped_data.data(), sizeof(st));
+    assert(st.non_empty_clusters == 0u && st.total_indices_written == 0u);
+    assert(grid[rim_cidx].count > 0u);
+
+    // Case B: Strict `max_indices` (u32 word cap) overflow guard + canary OOB proof.
     std::vector<GpuClusteredLight> case_b(10);
     for (auto& l : case_b) {
         l.pos_view_radius[2] = 50.0f;
@@ -615,16 +629,18 @@ static void TestVulkanComputeClusterCull() {
         l.spot_dir_cos[3] = -1.0f;
         l.meta[0] = PackClusterLightMeta0(ClusteredLightType::PointPhysical, false, false, 0x65u);
     }
-    constexpr u32 kTinyMaxIndices = 16u;
-    dispatch(case_b, kClusterMaxLightsPerCluster, kTinyMaxIndices, kTinyMaxIndices);
+    // Cluster 0 owns words `[0..63]`, cluster 1 starts at word `64`. Cap at 3 words -> cluster 0
+    // writes exactly 6 lights (3 packed u32 words), all other clusters write 0, canary untouched!
+    constexpr u32 kTinyMaxWords = 3u;
+    dispatch(case_b, kClusterMaxLightsPerCluster, kTinyMaxWords, kTinyMaxWords);
     std::memcpy(&st, stats_rb_buf.mapped_data.data(), sizeof(st));
     assert(st.total_indices_allocated == kTotalClusters * 10u);
-    assert(st.total_indices_written == kTinyMaxIndices);
-    assert(st.overflow_count == (kTotalClusters * 10u) - kTinyMaxIndices);
+    assert(st.total_indices_written == kTinyMaxWords * 2u);
+    assert(st.overflow_count == (kTotalClusters * 10u) - (kTinyMaxWords * 2u));
     for (u32 c = 0u; c < kTotalClusters; ++c) {
-        assert(grid[c].offset + grid[c].count <= kTinyMaxIndices);
+        assert(grid[c].offset + ((grid[c].count + 1u) >> 1u) <= kTinyMaxWords);
     }
-    for (u32 i = kTinyMaxIndices; i < kTinyMaxIndices + 1024u; ++i) {
+    for (u32 i = kTinyMaxWords; i < kTinyMaxWords + 1024u; ++i) {
         assert(indices[i] == 0xDEADBEEFu); // 0 OOB writes!
     }
 
@@ -641,7 +657,7 @@ static void TestVulkanComputeClusterCull() {
             l.spot_dir_cos[3] = -1.0f;
             l.meta[0] = PackClusterLightMeta0(ClusteredLightType::PointLegacy, false, false, 0x6au);
         }
-        dispatch(case_c96, kClusterMaxLightsPerCluster, kIndicesBufElems);
+        dispatch(case_c96, kClusterMaxLightsPerCluster, kIndicesBufWords);
         std::memcpy(&st, stats_rb_buf.mapped_data.data(), sizeof(st));
         assert(st.overflow_count == 0u);
         assert(st.per_cluster_clamped == 0u);
@@ -657,7 +673,7 @@ static void TestVulkanComputeClusterCull() {
             l.spot_dir_cos[3] = -1.0f;
             l.meta[0] = PackClusterLightMeta0(ClusteredLightType::PointLegacy, false, false, 0x6au);
         }
-        dispatch(case_c128, kClusterMaxLightsPerCluster, kIndicesBufElems);
+        dispatch(case_c128, kClusterMaxLightsPerCluster, kIndicesBufWords);
         std::memcpy(&st, stats_rb_buf.mapped_data.data(), sizeof(st));
         assert(st.overflow_count == 0u);
         assert(st.per_cluster_clamped == 0u);
@@ -667,7 +683,7 @@ static void TestVulkanComputeClusterCull() {
             if (grid[c].count == kClusterMaxLightsPerCluster) {
                 ++verified_full_clusters;
                 for (u32 k = 0u; k < kClusterMaxLightsPerCluster; ++k) {
-                    assert(indices[grid[c].offset + k] == k);
+                    assert(unpack_idx(indices, grid[c].offset, k) == k);
                 }
             }
         }
@@ -686,7 +702,7 @@ static void TestVulkanComputeClusterCull() {
             l.spot_dir_cos[3] = -1.0f;
             l.meta[0] = PackClusterLightMeta0(ClusteredLightType::PointLegacy, false, false, 0x6au);
         }
-        dispatch(case_d, kClusterMaxLightsPerCluster, kIndicesBufElems);
+        dispatch(case_d, kClusterMaxLightsPerCluster, kIndicesBufWords);
         std::memcpy(&st, stats_rb_buf.mapped_data.data(), sizeof(st));
         assert(st.max_lights_per_cluster == kClusterMaxLightsPerCluster);
         assert(st.per_cluster_clamped > 0u);
@@ -709,25 +725,26 @@ static void TestVulkanComputeClusterCull() {
             l.meta[0] = PackClusterLightMeta0(ClusteredLightType::PointLegacy, shadowed, false,
                                               shadowed ? 0x6bu : 0x6au);
         }
-        dispatch(case_e, kClusterMaxLightsPerCluster, kIndicesBufElems, 65536u, 0u);
+        dispatch(case_e, kClusterMaxLightsPerCluster, kIndicesBufWords, kIndicesBufWords,
+                 kClusterCullFlagWriteStats);
         std::memcpy(&st, stats_rb_buf.mapped_data.data(), sizeof(st));
         assert(st.per_cluster_clamped > 0u && st.overflow_count > 0u);
 
-        dispatch(case_e, kClusterMaxLightsPerCluster, kIndicesBufElems, 65536u,
-                 kClusterCullFlagSkipShadowed);
+        dispatch(case_e, kClusterMaxLightsPerCluster, kIndicesBufWords, kIndicesBufWords,
+                 kClusterCullFlagWriteStats | kClusterCullFlagSkipShadowed);
         std::memcpy(&st, stats_rb_buf.mapped_data.data(), sizeof(st));
         assert(st.overflow_count == 0u);
         assert(st.per_cluster_clamped == 0u);
         assert(st.max_lights_per_cluster == 100u);
         for (u32 c = 0u; c < kTotalClusters; ++c) {
             for (u32 k = 0u; k < grid[c].count; ++k) {
-                assert(indices[grid[c].offset + k] < 100u);
+                assert(unpack_idx(indices, grid[c].offset, k) < 100u);
             }
         }
     }
 
     std::printf(
-        "[clustered-lights-test] Vulkan compute cull (DeviceLocal+LDS+WG-prefix parity, SpotLegacy far-rim, overflow OOB, packed cap128, SkipShadowed) PASS\n");
+        "[clustered-lights-test] Vulkan compute cull (fixed-stride packed u16 + LDS parity, !WriteStats fast path, SpotLegacy far-rim, overflow OOB, cap128, SkipShadowed) PASS\n");
 }
 
 void TestSeqRingSyncAndNoDoublePush() {

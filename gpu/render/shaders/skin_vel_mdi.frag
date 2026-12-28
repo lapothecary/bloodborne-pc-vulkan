@@ -18,8 +18,8 @@ layout(set = 0, binding = 3, std140) uniform SkinVelFrameUbo {
     vec4 vel_params;     // xy = enc_scale, z = obj_fps_scale, w = 0
 } frame_ubo;
 
-layout(location = 0) in vec4 in_cur_clip;
-layout(location = 1) in vec4 in_prev_clip;
+layout(location = 0) in vec3 in_cur_xyw;
+layout(location = 1) in vec3 in_prev_xyw;
 
 layout(location = 0) out vec4 frag_color0;
 
@@ -27,11 +27,11 @@ void main() {
     const vec2 enc_scale = frame_ubo.vel_params.xy;
     const float obj_fps_scale = frame_ubo.vel_params.z;
 
-    const vec2 cur_ndc = (in_cur_clip.w > 1e-5) ? (in_cur_clip.xy / in_cur_clip.w) : vec2(0.0);
-    const vec2 prev_ndc = (in_prev_clip.w > 1e-5) ? (in_prev_clip.xy / in_prev_clip.w) : cur_ndc;
+    const vec2 cur_ndc = (in_cur_xyw.z > 1e-5) ? (in_cur_xyw.xy / in_cur_xyw.z) : vec2(0.0);
+    const vec2 prev_ndc = (in_prev_xyw.z > 1e-5) ? (in_prev_xyw.xy / in_prev_xyw.z) : cur_ndc;
     const vec2 vel =
         clamp((enc_scale * (cur_ndc - prev_ndc) * obj_fps_scale) * 0.5 + 0.5, 0.0, 1.0);
-    const float depth_norm = in_cur_clip.w / (10.0 + in_cur_clip.w);
+    const float depth_norm = in_cur_xyw.z / (10.0 + in_cur_xyw.z);
 
     frag_color0 = vec4(vel, depth_norm, 1.0);
 }

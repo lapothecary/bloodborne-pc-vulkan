@@ -272,13 +272,13 @@ void TestTightVramCompactPoolProfile() {
     assert(compact.u32_cap_indices == (2u << 20));
     assert(compact.shadow_cull_ring_slots == 16u);
     assert(compact.shadow_max_draws_per_view_bucket == 1024u);
-    assert(compact.gbuf_max_draws_per_bucket == 2048u);
+    assert(compact.gbuf_max_draws_per_bucket == 512u);
 
     assert(full.u16_cap_indices == (48u << 20));
     assert(full.u32_cap_indices == (8u << 20));
     assert(full.shadow_cull_ring_slots == Vulkan::kShadowMdiCullRingSlots);
     assert(full.shadow_max_draws_per_view_bucket == 1536u);
-    assert(full.gbuf_max_draws_per_bucket == 4096u);
+    assert(full.gbuf_max_draws_per_bucket == 1024u);
 
     // Verify DeviceLocal pool math matches audit (~88.9 MiB compact vs ~228.3 MiB full, saving ~139.4 MiB).
     auto calc_registry_device_local_bytes = [](const Vulkan::StaticMeshRegistryPoolProfile& p) -> uint64_t {
@@ -299,7 +299,7 @@ void TestTightVramCompactPoolProfile() {
                 (Vulkan::kNumShadowMdiBuckets + 1u) * sizeof(uint32_t);
         const uint64_t gbuf_per_slot =
             static_cast<uint64_t>(Vulkan::kNumGbufMdiBuckets) * p.gbuf_max_draws_per_bucket *
-                (sizeof(Vulkan::GpuIndirectDrawCmd) + sizeof(uint32_t)) +
+                (sizeof(Vulkan::GpuIndirectDrawCmd) + sizeof(uint32_t) + 2u * sizeof(uint32_t)) +
             static_cast<uint64_t>(Vulkan::kGbufMdiDrawCountWords) * sizeof(uint32_t) +
             static_cast<uint64_t>(Vulkan::kMaxStaticInstances) * sizeof(uint32_t);
         return mega + ssbos + shadow_per_slot * p.shadow_cull_ring_slots +

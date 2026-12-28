@@ -3472,23 +3472,50 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
                                                               !render_targets.ready);
     }
 
+    // B6-3: Prepare Skinned G-Buffer MDI descriptors & EnvMap/PaintTex image transitions strictly
+    // OUTSIDE Dynamic Rendering BEFORE `gbuf_mdi_pass->ExecuteFrame`, so Static + Skinned G-Buffer
+    // MDI execute inside ONE continuous Dynamic Rendering pass (0 extra RenderPass break/ROP flush)!
+    Vulkan::VkGpuSkinningPass::PreparedGbufMdi skin_prep{};
+    if (want_active_skin) {
+        if (render_targets.ready) {
+            skin_prep = gpu_skinning_pass->PrepareGbufMdi(skin_snap_seq, render_targets,
+                                                          texture_cache);
+        } else {
+            gpu_skinning_pass->NoteGbufTargetMiss();
+        }
+    }
+
+    struct SkinOverlayBridge {
+        Vulkan::VkGpuSkinningPass* pass;
+        Vulkan::VkGpuSkinningPass::PreparedGbufMdi* prep;
+    } skin_bridge{gpu_skinning_pass.get(), &skin_prep};
+    Vulkan::GbufMdiInlineOverlay skin_overlay{};
+    if (skin_prep.valid) {
+        skin_overlay.ctx = &skin_bridge;
+        skin_overlay.record_fn = [](void* ctx) {
+            auto* b = static_cast<SkinOverlayBridge*>(ctx);
+            b->pass->RecordPreparedGbufMdiInline(*b->prep);
+        };
+    }
+
     bool static_executed = false;
     bool static_rendered_active = false;
     if (run_gbuf_mdi) {
         static_executed = gbuf_mdi_pass->ExecuteFrame(
             frame_id, audit,
-            (want_active_static && render_targets.ready) ? &render_targets : nullptr);
+            (want_active_static && render_targets.ready) ? &render_targets : nullptr,
+            skin_prep.valid ? &skin_overlay : nullptr);
         static_rendered_active = static_executed && gbuf_mdi_pass->Stats().last_rendered_active;
     }
 
     bool skin_rendered_active = false;
-    if (want_active_skin) {
-        if (render_targets.ready) {
-            skin_rendered_active = gpu_skinning_pass->ExecuteGbufMdi(
-                skin_snap_seq, render_targets, /*already_cleared=*/static_rendered_active,
-                texture_cache);
+    if (skin_prep.valid) {
+        if (skin_overlay.executed) {
+            gpu_skinning_pass->FinalizePreparedGbufMdi(skin_prep, render_targets.motion_mrt);
+            skin_rendered_active = true;
         } else {
-            gpu_skinning_pass->NoteGbufTargetMiss();
+            skin_rendered_active = gpu_skinning_pass->ExecutePreparedGbufMdiStandalone(
+                skin_prep, render_targets, /*already_cleared=*/static_rendered_active);
         }
     }
 

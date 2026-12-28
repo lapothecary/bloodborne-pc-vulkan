@@ -68,42 +68,101 @@ static void TestGbufBucketMapping() {
     assert(ComputeGbufMdiBucket(false, 0u, false, false) == 0xFFu);
     assert(ComputeGbufMdiBucket(false, 5u, false, false) == 0xFFu);
 
-    // u16 buckets [0..7] + Near Early-Z [16]
-    assert(ComputeGbufMdiBucket(false, 1u, false, false) == 0u);  // u16 1L Back Far
-    assert(ComputeGbufMdiBucket(false, 1u, false, true) == 16u);  // u16 1L Back Near (< 16m Early-Z)
-    assert(ComputeGbufMdiBucket(false, 1u, true, true) == 1u);    // u16 1L None (never Near bucket 16)
-    assert(ComputeGbufMdiBucket(false, 2u, false, true) == 2u);   // u16 2LAlb Back
-    assert(ComputeGbufMdiBucket(false, 2u, true, false) == 3u);   // u16 2LAlb None
-    assert(ComputeGbufMdiBucket(false, 3u, false, true) == 4u);   // u16 2LFull Back
-    assert(ComputeGbufMdiBucket(false, 3u, true, false) == 5u);   // u16 2LFull None
-    assert(ComputeGbufMdiBucket(false, 4u, false, true) == 6u);   // u16 Cutout1L Back
-    assert(ComputeGbufMdiBucket(false, 4u, true, false) == 7u);   // u16 Cutout1L None
+    // u16 opaque buckets (Wave 5 6-Band Logarithmic Front-to-Back:
+    //   Band 0 [16..21], Band 1 [22..27], Band 2 [28..33], Band 3 [34..39], Band 4 [40..45], Band 5 Far [0..5])
+    assert(ComputeGbufMdiBucketBanded(false, 1u, false, 5u) == 0u);  // u16 1L Back Band 5 Far
+    assert(ComputeGbufMdiBucketBanded(false, 1u, false, 0u) == 16u); // u16 1L Back Band 0 (<10m)
+    assert(ComputeGbufMdiBucketBanded(false, 1u, false, 1u) == 22u); // u16 1L Back Band 1 (10..18m)
+    assert(ComputeGbufMdiBucketBanded(false, 1u, false, 2u) == 28u); // u16 1L Back Band 2 (18..30m)
+    assert(ComputeGbufMdiBucketBanded(false, 1u, false, 3u) == 34u); // u16 1L Back Band 3 (30..50m)
+    assert(ComputeGbufMdiBucketBanded(false, 1u, false, 4u) == 40u); // u16 1L Back Band 4 (50..90m)
+    assert(ComputeGbufMdiBucketBanded(false, 1u, true, 0u) == 17u);   // u16 1L None Band 0
+    assert(ComputeGbufMdiBucketBanded(false, 2u, false, 0u) == 18u); // u16 2LAlb Back Band 0
+    assert(ComputeGbufMdiBucketBanded(false, 2u, true, 1u) == 25u);  // u16 2LAlb None Band 1
+    assert(ComputeGbufMdiBucketBanded(false, 3u, false, 0u) == 20u); // u16 2LFull Back Band 0
+    assert(ComputeGbufMdiBucketBanded(false, 3u, true, 4u) == 45u);  // u16 2LFull None Band 4
+    assert(ComputeGbufMdiBucketBanded(false, 3u, true, 5u) == 5u);   // u16 2LFull None Band 5 Far
+    assert(ComputeGbufMdiBucketBanded(false, 4u, false, 0u) == 6u);  // u16 Cutout1L Back (never banded)
+    assert(ComputeGbufMdiBucketBanded(false, 4u, true, 1u) == 7u);   // u16 Cutout1L None
 
-    // u32 buckets [8..15] (never Near bucket 16)
-    assert(ComputeGbufMdiBucket(true, 1u, false, true) == 8u);
-    assert(ComputeGbufMdiBucket(true, 1u, true, false) == 9u);
-    assert(ComputeGbufMdiBucket(true, 2u, false, false) == 10u);
-    assert(ComputeGbufMdiBucket(true, 2u, true, false) == 11u);
-    assert(ComputeGbufMdiBucket(true, 3u, false, false) == 12u);
-    assert(ComputeGbufMdiBucket(true, 3u, true, false) == 13u);
-    assert(ComputeGbufMdiBucket(true, 4u, false, false) == 14u);
-    assert(ComputeGbufMdiBucket(true, 4u, true, false) == 15u);
+    // u32 buckets [8..15] (never banded)
+    assert(ComputeGbufMdiBucketBanded(true, 1u, false, 0u) == 8u);
+    assert(ComputeGbufMdiBucketBanded(true, 1u, true, 1u) == 9u);
+    assert(ComputeGbufMdiBucketBanded(true, 2u, false, 2u) == 10u);
+    assert(ComputeGbufMdiBucketBanded(true, 2u, true, 3u) == 11u);
+    assert(ComputeGbufMdiBucketBanded(true, 3u, false, 4u) == 12u);
+    assert(ComputeGbufMdiBucketBanded(true, 3u, true, 5u) == 13u);
+    assert(ComputeGbufMdiBucketBanded(true, 4u, false, 0u) == 14u);
+    assert(ComputeGbufMdiBucketBanded(true, 4u, true, 1u) == 15u);
 
-    // Every bucket 0..16 is reachable and < kNumGbufMdiBuckets
-    static_assert(kNumGbufMdiBuckets == 17u);
-    uint32_t seen = 0u;
+    // Every bucket 0..45 is reachable, < kNumGbufMdiBuckets, and classified cleanly
+    static_assert(kNumGbufMdiBuckets == 46u);
+    uint64_t seen = 0ull;
     for (int u32_i = 0; u32_i <= 1; ++u32_i) {
         for (uint8_t pso = 1u; pso <= 4u; ++pso) {
             for (int cn = 0; cn <= 1; ++cn) {
-                for (int near = 0; near <= 1; ++near) {
-                    const uint8_t b = ComputeGbufMdiBucket(u32_i != 0, pso, cn != 0, near != 0);
+                for (uint8_t band = 0u; band < kNumGbufMdiOpaqueBands; ++band) {
+                    const uint8_t b = ComputeGbufMdiBucketBanded(u32_i != 0, pso, cn != 0, band);
                     assert(b < kNumGbufMdiBuckets);
-                    seen |= (1u << b);
+                    assert(ClassifyGbufMdiBucketPso(b) == pso);
+                    assert(IsGbufMdiBucketU16(b) == (u32_i == 0));
+                    seen |= (1ull << b);
                 }
             }
         }
     }
-    assert(seen == ((1u << kNumGbufMdiBuckets) - 1u));
+    assert(seen == ((1ull << kNumGbufMdiBuckets) - 1ull));
+
+    // Wave 5: Verify exact LDS bitonic sort index mapping (`i`, `ixj`) & float-bit key monotonicity
+    // across edge sizes (0, 1, 2, 3, 5, 16, 33, 127, 256, 511, 512, 600).
+    const std::array<uint32_t, 12> sort_sizes = {0u, 1u, 2u, 3u, 5u, 16u, 33u, 127u, 256u, 511u, 512u, 600u};
+    for (uint32_t n : sort_sizes) {
+        std::vector<std::pair<uint32_t, uint32_t>> pairs(n);
+        uint32_t rng = 0x13579BDFu ^ (n * 2654435761u);
+        for (uint32_t idx = 0u; idx < n; ++idx) {
+            rng = rng * 1664525u + 1013904223u;
+            const float d2 = static_cast<float>(rng & 0xFFFFu) * 0.25f;
+            uint32_t bits = 0u;
+            std::memcpy(&bits, &d2, sizeof(bits));
+            pairs[idx] = {std::min<uint32_t>(bits, 0x7F7FFFFEu), idx};
+        }
+        const uint32_t sort_n = std::min<uint32_t>(n, 512u);
+        if (sort_n >= 2u) {
+            uint32_t pow2 = 2u;
+            while (pow2 < sort_n) {
+                pow2 <<= 1u;
+            }
+            std::vector<std::pair<uint32_t, uint32_t>> lds(pow2, {0xFFFFFFFFu, 0u});
+            for (uint32_t i = 0u; i < sort_n; ++i) {
+                lds[i] = pairs[i];
+            }
+            const uint32_t half_n = pow2 >> 1u;
+            for (uint32_t k = 2u; k <= pow2; k <<= 1u) {
+                for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
+                    for (uint32_t lid = 0u; lid < half_n; ++lid) {
+                        const uint32_t low = lid & (j - 1u);
+                        const uint32_t i = ((lid - low) << 1u) | low;
+                        const uint32_t ixj = i | j;
+                        const bool ascending = ((i & k) == 0u);
+                        if (ascending ? (lds[i].first > lds[ixj].first)
+                                      : (lds[i].first < lds[ixj].first)) {
+                            std::swap(lds[i], lds[ixj]);
+                        }
+                    }
+                }
+            }
+            // Sorted prefix [0..sort_n) must be strictly non-decreasing and contain no sentinels.
+            for (uint32_t i = 0u; i < sort_n; ++i) {
+                assert(lds[i].first != 0xFFFFFFFFu);
+                if (i > 0u) {
+                    assert(lds[i - 1u].first <= lds[i].first);
+                }
+            }
+            for (uint32_t i = sort_n; i < pow2; ++i) {
+                assert(lds[i].first == 0xFFFFFFFFu);
+            }
+        }
+    }
 }
 
 static void TestSealedStructContracts() {
@@ -120,8 +179,8 @@ static void TestSealedStructContracts() {
     static_assert(sizeof(gx_csm::GxGbufMdiFrameSubmit) == sizeof(GbufMdiFrameSubmit));
     static_assert(sizeof(GpuStaticEntityLodDesc) == 48u);
     static_assert(sizeof(gx_csm::GxStaticEntityRegHeader) == sizeof(StaticEntityRegHeader));
-    static_assert(sizeof(GpuGbufFrameUbo) == 192u);
-    static_assert(kGbufMdiDrawCountWords == 80u);
+    static_assert(sizeof(GpuGbufFrameUbo) == 128u);
+    static_assert(kGbufMdiDrawCountWords == 256u);
     static_assert(kGbufMdiCullViewSlotStride == 512u);
 
     GpuStaticEntityGbufCold ec{};
@@ -192,12 +251,12 @@ static void TestReverseZCameraRelativeFrustumExtraction() {
 }
 
 static void TestStep32SkipMaskAndPacking() {
-    // 1. GpuGbufFrameUbo sealed contract (192 B = 12 x vec4, std140)
-    static_assert(sizeof(GpuGbufFrameUbo) == 192u);
-    static_assert(offsetof(GpuGbufFrameUbo, inv_proj_row0) == 0x40u);
-    static_assert(offsetof(GpuGbufFrameUbo, eye_xyz_pad) == 0x80u);
-    static_assert(offsetof(GpuGbufFrameUbo, gparam_lm) == 0x90u);
-    static_assert(offsetof(GpuGbufFrameUbo, default_lm_tint_spec) == 0xA0u);
+    // 1. GpuGbufFrameUbo sealed contract (128 B = 8 x vec4, std140)
+    static_assert(sizeof(GpuGbufFrameUbo) == 128u);
+    static_assert(offsetof(GpuGbufFrameUbo, eye_xyz_pad) == 0x40u);
+    static_assert(offsetof(GpuGbufFrameUbo, gparam_lm) == 0x50u);
+    static_assert(offsetof(GpuGbufFrameUbo, default_lm_tint_spec) == 0x60u);
+    static_assert(offsetof(GpuGbufFrameUbo, screen_size_pad) == 0x70u);
 
     // 2. Step 3.2 active bucket mask covers strictly {Opaque1Layer (1), Opaque2LayerAlb (2)};
     //    NEVER skips Opaque2LayerFull (3), AlphaCutout1L (4), or Fallback (0).
@@ -1222,12 +1281,18 @@ static void TestStep41HiZPyramidAndOcclusionMath() {
     assert(ParseGbufHiZEnv("0") == false);
     assert(ParseGbufHiZEnv("01") == true);
 
-    // 2. Conservative non-PoT Hi-Z Mip 0 sizing + mip count (`prev_pow2` clamped to [64..1024] x [64..512]).
+    // 2. Conservative non-PoT Hi-Z Mip 0 sizing + mip count (`prev_pow2` clamped to [64..2048] x [64..1024]
+    //    normal, or [64..1024] x [64..512] on tight_vram GPUs <= 6.5 GiB).
     {
+        constexpr auto d4k = ComputeHiZMip0Size(3840u, 2160u);
+        static_assert(d4k.mip0_w == 2048u && d4k.mip0_h == 1024u && d4k.mip_count == 12u);
         constexpr auto d1440 = ComputeHiZMip0Size(2560u, 1440u);
-        static_assert(d1440.mip0_w == 1024u && d1440.mip0_h == 512u && d1440.mip_count == 11u);
+        static_assert(d1440.mip0_w == 2048u && d1440.mip0_h == 1024u && d1440.mip_count == 12u);
+        constexpr auto d1440_tight = ComputeHiZMip0Size(2560u, 1440u, true);
+        static_assert(d1440_tight.mip0_w == 1024u && d1440_tight.mip0_h == 512u &&
+                      d1440_tight.mip_count == 11u);
         constexpr auto d1080 = ComputeHiZMip0Size(1920u, 1080u);
-        static_assert(d1080.mip0_w == 1024u && d1080.mip0_h == 512u && d1080.mip_count == 11u);
+        static_assert(d1080.mip0_w == 1024u && d1080.mip0_h == 1024u && d1080.mip_count == 11u);
         constexpr auto d960 = ComputeHiZMip0Size(1707u, 960u);
         static_assert(d960.mip0_w == 1024u && d960.mip0_h == 512u && d960.mip_count == 11u);
         constexpr auto d480 = ComputeHiZMip0Size(854u, 480u);
@@ -1514,7 +1579,8 @@ static void TestStep41cHiZTextureGatherAndLocklessDispX() {
 
     // Exact PoT / small targets (`src <= dst0`, where a single texel has span 1) MUST route to
     // the exact scalar `texelFetch` fallback.
-    const std::array<std::pair<uint32_t, uint32_t>, 4> fetch_fallback_cases = {{
+    const std::array<std::pair<uint32_t, uint32_t>, 5> fetch_fallback_cases = {{
+        {2048u, 1024u},
         {1024u, 512u},
         {512u, 256u},
         {64u, 64u},
@@ -1875,15 +1941,22 @@ static void TestStep32dSkinVelMdiParityAndSkip() {
 }
 
 static void TestGbufDepthPrepassContracts() {
-    // 1. Env override `BB_GBUF_DEPTH_PREPASS` (default ON; explicit 0/off/false disables).
-    assert(ParseGbufDepthPrepassEnv(nullptr) == true);
-    assert(ParseGbufDepthPrepassEnv("") == true);
+    // 1. Env override `BB_GBUF_DEPTH_PREPASS` (default OFF after Wave 2 4x4 Hi-Z + 3-Band F2B;
+    //    explicit 1/on/true enables at startup; explicit 0/off/false locks OFF).
+    assert(ParseGbufDepthPrepassEnv(nullptr) == false);
+    assert(ParseGbufDepthPrepassEnv("") == false);
     assert(ParseGbufDepthPrepassEnv("1") == true);
+    assert(ParseGbufDepthPrepassEnv("on") == true);
     assert(ParseGbufDepthPrepassEnv("true") == true);
     assert(ParseGbufDepthPrepassEnv("0") == false);
     assert(ParseGbufDepthPrepassEnv("off") == false);
     assert(ParseGbufDepthPrepassEnv("OFF") == false);
     assert(ParseGbufDepthPrepassEnv("false") == false);
+    assert(ParseGbufDepthPrepassLockedOffEnv(nullptr) == false);
+    assert(ParseGbufDepthPrepassLockedOffEnv("1") == false);
+    assert(ParseGbufDepthPrepassLockedOffEnv("0") == true);
+    assert(ParseGbufDepthPrepassLockedOffEnv("off") == true);
+    assert(ParseGbufDepthPrepassLockedOffEnv("false") == true);
 
     // 1b. Live A/B DepthPrePass toggle respects startup `BB_GBUF_DEPTH_PREPASS=0`.
     assert(IsGbufDepthPrepassEffective(true, false) == true);

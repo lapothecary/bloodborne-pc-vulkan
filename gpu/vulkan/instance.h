@@ -281,7 +281,9 @@ public:
         return bool(features.multiDrawIndirect) && bool(features.shaderInt64) &&
                bool(vk12_features.drawIndirectCount) && bool(vk12_features.bufferDeviceAddress) &&
                bool(vk12_features.scalarBlockLayout) && shader_draw_parameters &&
+               bool(vk13_features.shaderDemoteToHelperInvocation) &&
                bool(vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eQuad) &&
+               bool(vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eVote) &&
                bool(vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eFragment);
     }
     u32 MaxBindlessSampledImages() const noexcept {

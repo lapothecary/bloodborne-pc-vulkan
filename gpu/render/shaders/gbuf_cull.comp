@@ -183,6 +183,10 @@ layout(set = 0, binding = 12, scalar) readonly buffer BisectPinsBuf {
     uvec2 bisect_pin_keys[]; // x = inst_id, y = mesh_id (up to 64 active developer pins)
 };
 
+layout(set = 0, binding = 13, scalar) writeonly buffer SortPairsBuf {
+    uvec2 sort_pairs[]; // Wave 5 Phase 1: x = monotonic floatBitsToUint(dist^2), y = packed_vis
+};
+
 const uint kInstFlagActive        = 1u << 0;
 const uint kMeshFlagIndexU32      = 1u << 0;
 const uint kMeshFlagCullNone      = 1u << 1;
@@ -192,27 +196,34 @@ const uint kMeshFlagAlive         = 1u << 7;
 const uint kGbufCullFlagHasDrawGroup = 1u << 0;
 const uint kGbufCullFlagNearEarlyZ   = 1u << 1;
 const uint kGbufCullFlagGpuLod       = 1u << 3;
+const uint kGbufCullFlagWriteStats   = 1u << 4;
+const uint kGbufCullFlagSkipPhase2   = 1u << 5;
 
 const uint kEntityLodFlagValid       = 1u << 8;
 const uint kEntityLodFlagHasParam    = 1u << 9;
 const uint kEntityLodFlagHasMaxDist  = 1u << 10;
 const uint kGpuLodDistCulled         = 0xFFFFFFFFu;
 
-const uint kNumGbufBuckets   = 17u;
+const uint kNumGbufBuckets   = 46u;
 const uint kOffP1Draws       = 0u;
-const uint kOffP1Indices     = 17u;
-const uint kOffP2Draws       = 34u;
-const uint kOffP2Indices     = 51u;
-const uint kOffP1OccDraws    = 68u;
-const uint kOffP1OccIndices  = 69u;
-const uint kOffP2RescDraws   = 70u;
-const uint kOffP2RescIndices = 71u;
-const uint kOffP2DispX       = 72u;
-const uint kOffP2DispY       = 73u;
-const uint kOffP2DispZ       = 74u;
-const uint kOffP2CandCount   = 75u;
-const uint kOffLod0Draws     = 76u;
-const uint kOffDistCulled    = 79u;
+const uint kOffP1Indices     = 46u;
+const uint kOffP2Draws       = 92u;
+const uint kOffP2Indices     = 138u;
+const uint kOffP1OccDraws    = 184u;
+const uint kOffP1OccIndices  = 185u;
+const uint kOffP2RescDraws   = 186u;
+const uint kOffP2RescIndices = 187u;
+const uint kOffP2DispX       = 188u;
+const uint kOffP2DispY       = 189u;
+const uint kOffP2DispZ       = 190u;
+const uint kOffP2CandCount   = 191u;
+const uint kOffLod0Draws     = 192u;
+const uint kOffDistCulled    = 195u;
+const float kBand0MaxDistSq  = 100.0;  // 10.0 m squared
+const float kBand1MaxDistSq  = 324.0;  // 18.0 m squared
+const float kBand2MaxDistSq  = 900.0;  // 30.0 m squared
+const float kBand3MaxDistSq  = 2500.0; // 50.0 m squared
+const float kBand4MaxDistSq  = 8100.0; // 90.0 m squared
 
 // Exact 1:1 GPU port of Bloodborne `LodEntry::UpdateLod` (0x1d42ef0..0x1d4300d) +
 // `DispEntity`/`MapClusterB` global LOD bias (0x5587d20) + `sub_21cfb30` (0x21d3c0b) lodBitmask fallback.
@@ -276,19 +287,35 @@ uint EvaluateEntityGpuLod(uint entity_slot, uint estate) {
     return 0u;
 }
 
-uint ComputeGbufBucket(uint mflags, uint pso_bkt, vec3 bmin, vec3 bmax) {
+float ComputeClosestAabbDistSq(vec3 bmin, vec3 bmax) {
+    const vec3 closest = clamp(view.eye_xyz_near_sq.xyz, bmin, bmax);
+    const vec3 cd = closest - view.eye_xyz_near_sq.xyz;
+    return dot(cd, cd);
+}
+
+uint ComputeGbufBucket(uint mflags, uint pso_bkt, float d2) {
     const bool is_u32 = (mflags & kMeshFlagIndexU32) != 0u;
     const bool is_cull_none = (mflags & kMeshFlagCullNone) != 0u;
-    uint bucket = (is_u32 ? 8u : 0u) + (pso_bkt - 1u) * 2u + (is_cull_none ? 1u : 0u);
-    if (!is_u32 && pso_bkt == 1u && !is_cull_none &&
+    const uint sub = (pso_bkt - 1u) * 2u + (is_cull_none ? 1u : 0u);
+    if (!is_u32 && pso_bkt <= 3u &&
         (view.view_flags & kGbufCullFlagNearEarlyZ) != 0u && view.eye_xyz_near_sq.w > 0.0) {
-        const vec3 closest = clamp(view.eye_xyz_near_sq.xyz, bmin, bmax);
-        const vec3 cd = closest - view.eye_xyz_near_sq.xyz;
-        if (dot(cd, cd) < view.eye_xyz_near_sq.w) {
-            bucket = 16u;
+        if (d2 < kBand0MaxDistSq) {
+            return 16u + sub; // Band 0: < 10 m
+        }
+        if (d2 < kBand1MaxDistSq) {
+            return 22u + sub; // Band 1: 10..18 m
+        }
+        if (d2 < kBand2MaxDistSq) {
+            return 28u + sub; // Band 2: 18..30 m
+        }
+        if (d2 < kBand3MaxDistSq) {
+            return 34u + sub; // Band 3: 30..50 m
+        }
+        if (d2 < kBand4MaxDistSq) {
+            return 40u + sub; // Band 4: 50..90 m
         }
     }
-    return bucket;
+    return (is_u32 ? 8u : 0u) + sub; // Band 5 Far (>= 90 m), Cutout1L (6..7), or u32 (8..15)
 }
 
 bool IsAabbOccludedByHiZ(vec3 bmin, vec3 bmax) {
@@ -350,12 +377,14 @@ bool IsAabbOccludedByHiZ(vec3 bmin, vec3 bmax) {
     const ivec2 p0_min = clamp(ivec2(floor(fmin - 0.5)), ivec2(0), mip0_sz - ivec2(1));
     const ivec2 p0_max = clamp(ivec2(floor(fmax + 0.5)), ivec2(0), mip0_sz - ivec2(1));
 
-    // Exact smallest PoT mip where 2x2 fetch covers 100% of [p0_min..p0_max] (at most +1 bump).
+    // B2-1: Tight conservative 4x4 texel footprint at `max(findMSB(span) - 1, 0)` (at most +1 bump)
+    // slashes coarse mip sky-pixel bleed by 4x linearly / 16x in area vs 2x2, closing the Hi-Z
+    // occlusion gap against Legacy `SceneOcclusionCuller` while staying 100% conservative.
     const int span = max(p0_max.x - p0_min.x, p0_max.y - p0_min.y);
-    int mip = clamp((span > 0) ? findMSB(span) : 0, 0, max_mip);
+    int mip = clamp((span > 1) ? (findMSB(span) - 1) : 0, 0, max_mip);
     if (mip < max_mip &&
-        (((p0_max.x >> mip) - (p0_min.x >> mip)) > 1 ||
-         ((p0_max.y >> mip) - (p0_min.y >> mip)) > 1)) {
+        (((p0_max.x >> mip) - (p0_min.x >> mip)) > 3 ||
+         ((p0_max.y >> mip) - (p0_min.y >> mip)) > 3)) {
         mip += 1;
     }
 
@@ -363,37 +392,61 @@ bool IsAabbOccludedByHiZ(vec3 bmin, vec3 bmax) {
     const ivec2 tmin = clamp(p0_min >> mip, ivec2(0), mip_max);
     const ivec2 tmax = clamp(p0_max >> mip, ivec2(0), mip_max);
 
-    const float d00 = texelFetch(hiz_tex, ivec2(tmin.x, tmin.y), mip).r;
-    const float d10 = texelFetch(hiz_tex, ivec2(tmax.x, tmin.y), mip).r;
-    const float d01 = texelFetch(hiz_tex, ivec2(tmin.x, tmax.y), mip).r;
-    const float d11 = texelFetch(hiz_tex, ivec2(tmax.x, tmax.y), mip).r;
-    const float hiz_max = max(max(d00, d10), max(d01, d11));
-
-    // Forward-Z (`eLessOrEqual`, 0 = near, 1 = far/sky): occluded iff closest AABB depth is
-    // strictly behind the farthest occluder pixel in the covered Max-Z footprint.
-    return (box_min_z > hiz_max + 1e-6);
+    // Forward-Z (`eLessOrEqual`, 0 = near, 1 = far/sky): occluded iff EVERY Hi-Z texel covering
+    // the AABB is strictly closer than `box_min_z - 1e-6`. Early-exit on first visible texel!
+    const float test_z = box_min_z - 1e-6;
+    for (int ty = tmin.y; ty <= tmax.y; ++ty) {
+        for (int tx = tmin.x; tx <= tmax.x; ++tx) {
+            if (texelFetch(hiz_tex, ivec2(tx, ty), mip).r >= test_z) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
-void EmitDraw(uint bucket, uint count_base, uint idx_base, GpuStaticMeshHot mesh, uint packed_vis,
-              uint lod_level) {
+void EmitPhase1SortPair(uint bucket, float d2, uint packed_vis, uint index_count, uint lod_level,
+                        bool write_stats) {
+    const uint draw_idx = atomicAdd(draw_counts[kOffP1Draws + bucket], 1u);
+    if (draw_idx >= view.max_draws_per_bucket) {
+        return;
+    }
+    const uint out_slot = bucket * pc.max_draws_per_bucket + draw_idx;
+    const float d2_safe = max(d2, 0.0);
+    // Non-negative finite IEEE-754 float bits are strictly monotonic as u32 and < 0xFFFFFFFFu
+    // (the bitonic sort padding sentinel in `gbuf_sort.comp`).
+    const uint dist_key = isnan(d2_safe) ? 0x7F7FFFFEu : min(floatBitsToUint(d2_safe), 0x7F7FFFFEu);
+    sort_pairs[out_slot] = uvec2(dist_key, packed_vis);
+    if (write_stats) {
+        atomicAdd(draw_counts[kOffP1Indices + bucket], index_count);
+        atomicAdd(draw_counts[kOffLod0Draws + min(lod_level, 2u)], 1u);
+    }
+}
+
+void EmitDraw(uint bucket, uint count_base, uint idx_base, uint index_count, uint first_index,
+              int vertex_offset, uint packed_vis, uint lod_level, bool write_stats) {
     const uint draw_idx = atomicAdd(draw_counts[count_base + bucket], 1u);
     if (draw_idx >= view.max_draws_per_bucket) {
         return;
     }
     const uint out_slot = bucket * pc.max_draws_per_bucket + draw_idx;
     GpuIndirectDrawCmd cmd;
-    cmd.index_count = mesh.index_count;
+    cmd.index_count = index_count;
     cmd.instance_count = 1u;
-    cmd.first_index = mesh.mega_ib_first_idx;
-    cmd.vertex_offset = mesh.vertex_offset;
+    cmd.first_index = first_index;
+    cmd.vertex_offset = vertex_offset;
     cmd.first_instance = out_slot;
     indirect_cmds[out_slot] = cmd;
     visible_inst_ids[out_slot] = packed_vis;
-    atomicAdd(draw_counts[idx_base + bucket], mesh.index_count);
-    atomicAdd(draw_counts[kOffLod0Draws + min(lod_level, 2u)], 1u);
+    if (write_stats) {
+        atomicAdd(draw_counts[idx_base + bucket], index_count);
+        atomicAdd(draw_counts[kOffLod0Draws + min(lod_level, 2u)], 1u);
+    }
 }
 
 void main() {
+    const bool write_stats = (view.view_flags & kGbufCullFlagWriteStats) != 0u;
+
     // Mode 1: Phase 2 disocclusion re-test of Phase-1 Hi-Z-rejected candidates against cur_hiz.
     if (pc.phase == 1u) {
         const uint cid = gl_GlobalInvocationID.x;
@@ -403,21 +456,32 @@ void main() {
         }
         const uint packed_vis = phase2_candidates[cid];
         const uint inst_id = packed_vis & 0x00FFFFFFu;
-        const GpuStaticInstance inst = instances[inst_id];
-        if (IsAabbOccludedByHiZ(inst.aabb_min, inst.aabb_max)) {
+        const vec3 bmin = instances[inst_id].aabb_min;
+        const vec3 bmax = instances[inst_id].aabb_max;
+        if (IsAabbOccludedByHiZ(bmin, bmax)) {
             return;
         }
-        const GpuStaticMeshHot mesh = meshes_hot[inst.mesh_id];
-        const GpuStaticMeshCold cold = meshes_cold[inst.mesh_id];
-        const uint mflags = mesh.flags_lod_bucket & 0xFFFFu;
-        const uint bucket = ComputeGbufBucket(mflags, cold.pso_bucket_id, inst.aabb_min, inst.aabb_max);
-        EmitDraw(bucket, kOffP2Draws, kOffP2Indices, mesh, packed_vis, inst.lod_level);
-        atomicAdd(draw_counts[kOffP2RescDraws], 1u);
-        atomicAdd(draw_counts[kOffP2RescIndices], mesh.index_count);
+        const uint mesh_id = instances[inst_id].mesh_id;
+        const uint lod_level = instances[inst_id].lod_level;
+        const uint mflags = meshes_hot[mesh_id].flags_lod_bucket & 0xFFFFu;
+        const uint index_count = meshes_hot[mesh_id].index_count;
+        const uint first_index = meshes_hot[mesh_id].mega_ib_first_idx;
+        const int vertex_offset = meshes_hot[mesh_id].vertex_offset;
+        const uint pso_bkt = meshes_cold[mesh_id].pso_bucket_id;
+        const float d2 = ComputeClosestAabbDistSq(bmin, bmax);
+        const uint bucket = ComputeGbufBucket(mflags, pso_bkt, d2);
+        EmitDraw(bucket, kOffP2Draws, kOffP2Indices, index_count, first_index, vertex_offset,
+                 packed_vis, lod_level, write_stats);
+        if (write_stats) {
+            atomicAdd(draw_counts[kOffP2RescDraws], 1u);
+            atomicAdd(draw_counts[kOffP2RescIndices], index_count);
+        }
         return;
     }
 
     // Mode 0: Phase 1 full frustum/LOD/DrawGroup/PSO cull + prev_hiz occlusion test.
+    // Field-only lazy reads reject inactive/wrong-LOD/visMask/DrawGroup/frustum instances before
+    // touching `aabb`, `meshes_hot`, or `meshes_cold`.
     const uint inst_id = gl_GlobalInvocationID.x;
     if (inst_id >= pc.instance_count) {
         return;
@@ -427,14 +491,15 @@ void main() {
         return;
     }
 
-    const GpuStaticInstance inst = instances[inst_id];
-    if ((inst.flags & kInstFlagActive) == 0u || inst.mesh_id == 0xFFFFFFFFu) {
+    const uint inst_flags = instances[inst_id].flags;
+    const uint mesh_id = instances[inst_id].mesh_id;
+    if ((inst_flags & kInstFlagActive) == 0u || mesh_id == 0xFFFFFFFFu) {
         return;
     }
     if (pc.bisect_pin_count != 0u) {
         for (uint p = 0u; p < pc.bisect_pin_count; ++p) {
             const uvec2 pk = bisect_pin_keys[p];
-            if (pk.x == inst_id && pk.y == inst.mesh_id) {
+            if (pk.x == inst_id && pk.y == mesh_id) {
                 return;
             }
         }
@@ -442,45 +507,51 @@ void main() {
 
     // Strict 0-frame disable + single-LOD exclusivity (GPU LOD Selection & Distance Culling
     // matching Bloodborne 0x1d42ef0 + 0x21d3c0b, or CPU `estate & 3u` when live A/B toggle OFF).
-    const uint estate = entity_states[inst.entity_slot];
-    if ((estate >> 8u) != inst.entity_gen || (estate & 4u) == 0u) {
+    const uint entity_slot = instances[inst_id].entity_slot;
+    const uint entity_gen = instances[inst_id].entity_gen;
+    const uint lod_level = instances[inst_id].lod_level;
+    const uint estate = entity_states[entity_slot];
+    if ((estate >> 8u) != entity_gen || (estate & 4u) == 0u) {
         return;
     }
     uint chosen_lod = estate & 3u;
     if ((view.view_flags & kGbufCullFlagGpuLod) != 0u) {
-        chosen_lod = EvaluateEntityGpuLod(inst.entity_slot, estate);
+        chosen_lod = EvaluateEntityGpuLod(entity_slot, estate);
         if (chosen_lod == kGpuLodDistCulled) {
-            if (inst.lod_level == (estate & 3u)) {
+            if (write_stats && lod_level == (estate & 3u)) {
                 atomicAdd(draw_counts[kOffDistCulled], 1u);
             }
             return;
         }
     }
-    if (chosen_lod != inst.lod_level) {
+    if (chosen_lod != lod_level) {
         return;
     }
 
     // Bloodborne dual-32-bit pass visMask64 filter.
-    const uint64_t masked = inst.draw_mask64 & view.vis_mask64;
+    const uint64_t masked = instances[inst_id].draw_mask64 & view.vis_mask64;
     if (uint(masked) == 0u || uint(masked >> 32u) == 0u) {
         return;
     }
 
     // 256-bit Map DrawGroup room/area visibility mask.
-    if ((view.view_flags & kGbufCullFlagHasDrawGroup) != 0u && inst.draw_group_slot != 0u) {
-        const GpuDrawGroupEntry dg = draw_groups[inst.draw_group_slot];
-        uint any_bit = 0u;
-        for (int w = 0; w < 8; ++w) {
-            any_bit |= (dg.words[w] & view.active_draw_group[w]);
-        }
-        if (any_bit == 0u) {
-            return;
+    if ((view.view_flags & kGbufCullFlagHasDrawGroup) != 0u) {
+        const uint draw_group_slot = instances[inst_id].draw_group_slot;
+        if (draw_group_slot != 0u) {
+            const GpuDrawGroupEntry dg = draw_groups[draw_group_slot];
+            uint any_bit = 0u;
+            for (int w = 0; w < 8; ++w) {
+                any_bit |= (dg.words[w] & view.active_draw_group[w]);
+            }
+            if (any_bit == 0u) {
+                return;
+            }
         }
     }
 
     // Exact 6-plane world-space AABB frustum test (inward-pointing normals).
-    const vec3 bmin = inst.aabb_min;
-    const vec3 bmax = inst.aabb_max;
+    const vec3 bmin = instances[inst_id].aabb_min;
+    const vec3 bmax = instances[inst_id].aabb_max;
     for (int p = 0; p < 6; ++p) {
         const vec4 pl = view.frustum_planes[p];
         const vec3 vp = mix(bmin, bmax, greaterThanEqual(pl.xyz, vec3(0.0)));
@@ -490,18 +561,18 @@ void main() {
     }
 
     // Validate Hot + Cold mesh descriptors, chunk_gen, PSO bucket, and Bindless material ID.
-    const GpuStaticMeshHot mesh = meshes_hot[inst.mesh_id];
-    const uint mflags = mesh.flags_lod_bucket & 0xFFFFu;
+    const uint inst_chunk_gen = instances[inst_id].chunk_gen;
+    const uint mflags = meshes_hot[mesh_id].flags_lod_bucket & 0xFFFFu;
+    const uint index_count = meshes_hot[mesh_id].index_count;
     const uint kReqFlags = kMeshFlagAlive | kMeshFlagGBufEligible;
-    if ((mflags & kReqFlags) != kReqFlags || mesh.chunk_gen != inst.chunk_gen ||
-        mesh.index_count < 3u) {
+    if ((mflags & kReqFlags) != kReqFlags || meshes_hot[mesh_id].chunk_gen != inst_chunk_gen ||
+        index_count < 3u) {
         return;
     }
 
-    const GpuStaticMeshCold cold = meshes_cold[inst.mesh_id];
-    const uint pso_bkt = cold.pso_bucket_id;
-    if (pso_bkt < 1u || pso_bkt > 4u || cold.material_id == 0u ||
-        cold.chunk_gen != inst.chunk_gen) {
+    const uint pso_bkt = meshes_cold[mesh_id].pso_bucket_id;
+    if (pso_bkt < 1u || pso_bkt > 4u || meshes_cold[mesh_id].material_id == 0u ||
+        meshes_cold[mesh_id].chunk_gen != inst_chunk_gen) {
         return;
     }
     if (((view.bucket_enable_mask >> pso_bkt) & 1u) == 0u) {
@@ -510,25 +581,35 @@ void main() {
 
     // Tail of `entity_states` starting at index 16384 stores 4 packed per-entity live LightEnvTable
     // `mat_id` bytes (`0..223`, `0xFF` = static EnvProbeMap fallback).
-    const uint packed_mid = entity_states[16384u + (inst.entity_slot >> 2u)];
-    const uint live_mid = (packed_mid >> ((inst.entity_slot & 3u) * 8u)) & 0xFFu;
+    const uint packed_mid = entity_states[16384u + (entity_slot >> 2u)];
+    const uint live_mid = (packed_mid >> ((entity_slot & 3u) * 8u)) & 0xFFu;
     const uint packed_vis = (inst_id & 0x00FFFFFFu) | (live_mid << 24u);
 
     // Phase 1 Hi-Z occlusion test against previous frame's Max-Z pyramid.
     if (IsAabbOccludedByHiZ(bmin, bmax)) {
+        if ((view.view_flags & kGbufCullFlagSkipPhase2) != 0u) {
+            if (write_stats) {
+                atomicAdd(draw_counts[kOffP1OccDraws], 1u);
+                atomicAdd(draw_counts[kOffP1OccIndices], index_count);
+            }
+            return;
+        }
         const uint cand_idx = atomicAdd(draw_counts[kOffP2CandCount], 1u);
         if (cand_idx < pc.max_candidates) {
             phase2_candidates[cand_idx] = packed_vis;
             if ((cand_idx & 63u) == 0u) {
                 atomicAdd(draw_counts[kOffP2DispX], 1u);
             }
-            atomicAdd(draw_counts[kOffP1OccDraws], 1u);
-            atomicAdd(draw_counts[kOffP1OccIndices], mesh.index_count);
+            if (write_stats) {
+                atomicAdd(draw_counts[kOffP1OccDraws], 1u);
+                atomicAdd(draw_counts[kOffP1OccIndices], index_count);
+            }
             return;
         }
         // Candidate buffer overflow safety fallback: emit directly into Phase 1 so geometry is never dropped.
     }
 
-    const uint bucket = ComputeGbufBucket(mflags, pso_bkt, bmin, bmax);
-    EmitDraw(bucket, kOffP1Draws, kOffP1Indices, mesh, packed_vis, inst.lod_level);
+    const float d2 = ComputeClosestAabbDistSq(bmin, bmax);
+    const uint bucket = ComputeGbufBucket(mflags, pso_bkt, d2);
+    EmitPhase1SortPair(bucket, d2, packed_vis, index_count, lod_level, write_stats);
 }

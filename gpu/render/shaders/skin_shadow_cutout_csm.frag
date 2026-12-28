@@ -4,6 +4,7 @@
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_demote_to_helper_invocation : require
+#extension GL_KHR_shader_subgroup_vote : require
 
 precision highp float;
 precision highp int;
@@ -35,38 +36,30 @@ layout(location = 0) in vec2 in_uv0;
 layout(location = 1) in float in_linear_depth;
 layout(location = 2) flat in uint in_mat_id;
 
-uint mat_tex_slot(const GpuMaterialEntry m, uint idx) {
-    return (m.tex_slots_p[idx >> 1u] >> ((idx & 1u) * 16u)) & 0xFFFFu;
-}
-
-uint mat_sampler_slot(const GpuMaterialEntry m, uint idx) {
-    return (m.sampler_slots_p[idx >> 1u] >> ((idx & 1u) * 16u)) & 0xFFFFu;
-}
-
-vec4 sample_bindless_grad(uint tex_slot, uint samp_idx, vec2 uv, vec2 ddx, vec2 ddy) {
-    if (samp_idx == 0u) {
-        return textureGrad(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[0]), uv, ddx, ddy);
-    } else if (samp_idx == 1u) {
-        return textureGrad(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[1]), uv, ddx, ddy);
-    } else if (samp_idx == 2u) {
-        return textureGrad(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[2]), uv, ddx, ddy);
-    } else {
-        return textureGrad(sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[3]), uv, ddx, ddy);
+vec4 sample_mat(uint tex_slot, uint samp_idx, vec2 uv) {
+    if (subgroupAll(samp_idx == 0u)) {
+        return texture(
+            sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[0]),
+            uv);
     }
+    return texture(
+        sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
+        uv);
 }
 
 void main() {
-    const GpuMaterialEntry mat = materials[in_mat_id];
-    const uint diff0_slot = mat_tex_slot(mat, 0u);
-    const uint samp_base = mat_sampler_slot(mat, 0u);
+    const uint mat_idx = in_mat_id;
+    const uint diff0_slot = materials[mat_idx].tex_slots_p[0] & 0xFFFFu;
+    const uint samp_base = materials[mat_idx].sampler_slots_p[0] & 0xFFFFu;
+    const vec2 uv_s = materials[mat_idx].uv_scale01.xy;
 
-    const vec2 uv = fma(in_uv0, mat.uv_scale01.xy, (vec2(1.0) - mat.uv_scale01.xy) * 0.5);
-    const vec2 ddx = dFdx(uv);
-    const vec2 ddy = dFdy(uv);
-    const float alpha = sample_bindless_grad(diff0_slot, samp_base, uv, ddx, ddy).w;
+    // 100% uniform control flow strictly BEFORE `demote; return;`: full-rate implicit `texture()`.
+    const vec2 uv = fma(in_uv0, uv_s, (vec2(1.0) - uv_s) * 0.5);
+    const float alpha = sample_mat(diff0_slot, samp_base, uv).w;
 
-    const float thresh = mat.alpha_cutoff;
-    const float bias = mat.extra_params.w;
+    const float thresh = materials[mat_idx].alpha_cutoff;
+    const float bias = materials[mat_idx].extra_params.w;
     if (thresh > fma(bias, -0.5, alpha) || alpha == 0.0) {
         demote;
         return;

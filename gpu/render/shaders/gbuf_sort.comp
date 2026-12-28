@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// GPU-Driven Tier 2 (Wave 5): Single-Wave Per-Bucket LDS Front-to-Back Bitonic Sort + MDI Emit.
+//
+// Dispatched with `(kNumGbufMdiBuckets, 1, 1)` immediately after Phase 1 `gbuf_cull.comp`.
+// Each 256-thread workgroup owns one G-Buffer indirect bucket:
+//   - Empty buckets (`n == 0`) early-return in 1 cycle.
+//   - Single-draw buckets (`n == 1`) emit directly with 0 LDS / 0 barriers.
+//   - General buckets (`2 <= n <= 512`) run an in-LDS ascending power-of-2 bitonic sort on
+//     `uvec2(dist_key_u32, packed_vis)` (closest AABB distance squared -> strictly Front-to-Back),
+//     then emit sorted `VkDrawIndexedIndirectCommand` + `visible_inst_ids[]` in lockstep.
+//   - Lossless overflow tail (`n > 512`) emits `[512 .. n)` straight through so 0 draws are ever
+//     dropped even on extreme scenes.
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuStaticMeshHot {
+    uint64_t vb_bda;
+    uint mega_ib_first_idx;
+    uint index_count;
+    int vertex_offset;
+    uint vb_stride_pos_offset;
+    uint flags_lod_bucket;
+    uint chunk_gen;
+    vec4 local_sphere;
+    uint submesh_idx;
+    uint model_uid;
+    uint reserved0;
+    uint reserved1;
+};
+
+struct GpuStaticInstance {
+    vec4 world_row0;
+    vec4 world_row1;
+    vec4 world_row2;
+    vec4 sphere_xyz_r;
+    vec3 aabb_min;
+    uint mesh_id;
+    vec3 aabb_max;
+    uint flags;
+    uint64_t draw_mask64;
+    uint draw_group_slot;
+    uint entity_slot;
+    uint chunk_gen;
+    uint lod_level;
+    uint bucket_id;
+    uint entity_gen;
+};
+
+struct GpuIndirectDrawCmd {
+    uint index_count;
+    uint instance_count;
+    uint first_index;
+    int vertex_offset;
+    uint first_instance;
+};
+
+layout(push_constant) uniform GbufSortPush {
+    uint max_draws_per_bucket;
+    uint num_buckets;
+} pc;
+
+layout(set = 0, binding = 0, scalar) readonly buffer MeshesHotBuf {
+    GpuStaticMeshHot meshes_hot[];
+};
+
+layout(set = 0, binding = 1, scalar) readonly buffer InstancesBuf {
+    GpuStaticInstance instances[];
+};
+
+layout(set = 0, binding = 2, scalar) readonly buffer DrawCountsBuf {
+    uint draw_counts[];
+};
+
+layout(set = 0, binding = 3, scalar) readonly buffer SortPairsBuf {
+    uvec2 sort_pairs[];
+};
+
+layout(set = 0, binding = 4, scalar) writeonly buffer IndirectCmdsBuf {
+    GpuIndirectDrawCmd indirect_cmds[];
+};
+
+layout(set = 0, binding = 5, scalar) writeonly buffer VisibleInstIdsBuf {
+    uint visible_inst_ids[];
+};
+
+shared uvec2 s_pairs[512];
+
+void EmitSortedDraw(uint out_slot, uint packed_vis) {
+    const uint inst_id = packed_vis & 0x00FFFFFFu;
+    const uint mesh_id = instances[inst_id].mesh_id;
+    GpuIndirectDrawCmd cmd;
+    cmd.index_count = meshes_hot[mesh_id].index_count;
+    cmd.instance_count = 1u;
+    cmd.first_index = meshes_hot[mesh_id].mega_ib_first_idx;
+    cmd.vertex_offset = meshes_hot[mesh_id].vertex_offset;
+    cmd.first_instance = out_slot;
+    indirect_cmds[out_slot] = cmd;
+    visible_inst_ids[out_slot] = packed_vis;
+}
+
+void main() {
+    const uint bucket = gl_WorkGroupID.x;
+    if (bucket >= pc.num_buckets) {
+        return;
+    }
+
+    const uint n = min(draw_counts[bucket], pc.max_draws_per_bucket);
+    if (n == 0u) {
+        return;
+    }
+
+    const uint lid = gl_LocalInvocationID.x;
+    const uint base = bucket * pc.max_draws_per_bucket;
+
+    if (n == 1u) {
+        if (lid == 0u) {
+            EmitSortedDraw(base, sort_pairs[base].y);
+        }
+        return;
+    }
+
+    const uint sort_n = min(n, 512u);
+    uint pow2 = 2u;
+    while (pow2 < sort_n) {
+        pow2 <<= 1u;
+    }
+
+    if (lid < pow2) {
+        s_pairs[lid] = (lid < sort_n) ? sort_pairs[base + lid] : uvec2(0xFFFFFFFFu, 0u);
+    }
+    const uint lid2 = lid + 256u;
+    if (lid2 < pow2) {
+        s_pairs[lid2] = (lid2 < sort_n) ? sort_pairs[base + lid2] : uvec2(0xFFFFFFFFu, 0u);
+    }
+    barrier();
+
+    // Standard iterative power-of-2 bitonic sort (ascending by `.x` = closest-AABB dist^2).
+    // All loop bounds (`pow2`, `k`, `j`, `half_n`) are workgroup-uniform so `barrier()` stays
+    // strictly in uniform control flow across all 256 threads.
+    const uint half_n = pow2 >> 1u;
+    for (uint k = 2u; k <= pow2; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            if (lid < half_n) {
+                const uint low = lid & (j - 1u);
+                const uint i = ((lid - low) << 1u) | low;
+                const uint ixj = i | j;
+                const bool ascending = ((i & k) == 0u);
+                const uvec2 a = s_pairs[i];
+                const uvec2 b = s_pairs[ixj];
+                if (ascending ? (a.x > b.x) : (a.x < b.x)) {
+                    s_pairs[i] = b;
+                    s_pairs[ixj] = a;
+                }
+            }
+            barrier();
+        }
+    }
+
+    if (lid < sort_n) {
+        EmitSortedDraw(base + lid, s_pairs[lid].y);
+    }
+    if (lid2 < sort_n) {
+        EmitSortedDraw(base + lid2, s_pairs[lid2].y);
+    }
+    for (uint idx = 512u + lid; idx < n; idx += 256u) {
+        EmitSortedDraw(base + idx, sort_pairs[base + idx].y);
+    }
+}

@@ -2616,7 +2616,14 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
                         nullptr, 0, 0, 0, 0);
             emitCsmSetupPacket(passCtx, pArmDepthTarget, packedClearDynMasks);
             const uint32_t mdiMode = (viewIdx == 0u) ? gx_direct_vk::GpuShadowMdiMode() : 0u;
+            // B5-1: Skip ShadowMDI GPU cull for tiny live near cascades Q0/Q1 (0..8 m around the
+            // Hunter, avg ~0.5 static draws): scanning all ~2.9k static instances in
+            // `shadow_cull.comp` + extra pass breaks costs +0.022 ms GPU/frame for 0-2 draws that
+            // fit cheaply inside the already-open live Q0/Q1 pass. Keep ShadowMDI 100% active on
+            // wide far cascades Q2/Q3 (`cascadeIdx >= 2`) and all `kCsmFilterStaticOnly` rebuilds
+            // (as well as DryRunAudit `mdiMode == 2u`).
             const bool csmMdiPass = (mdiMode != 0u) && !redirectToDynAtlas &&
+                                    (cascadeIdx >= 2u || mdiMode == 2u) &&
                                     (filterMode == gx_csm::kCsmFilterFull ||
                                      filterMode == gx_csm::kCsmFilterStaticOnly);
             const bool wantSkinCsm =

@@ -356,11 +356,38 @@ struct alignas(16) GpuSkinPushConstants {
     u32 max_output_verts{0u}; ///< +0x08 (4 B)
     u32 max_bones{0u};        ///< +0x0c (4 B)
     u32 flags{0u};            ///< +0x10 (4 B): bit 0 = collect GPU stats
-    u32 pad0{0u};             ///< +0x14 (4 B)
+    u32 total_workgroups{0u}; ///< +0x14 (4 B): valid entries in `wg_map[]` (`binding 4`)
     u32 pad1{0u};             ///< +0x18 (4 B)
     u32 pad2{0u};             ///< +0x1c (4 B)
 };
 static_assert(sizeof(GpuSkinPushConstants) == 32u);
+
+/// Packs `(task_idx, chunk_idx)` into a single `u32` entry for `wg_map[]` (`binding 4`).
+/// Guarantees each 64-vertex workgroup processes strictly one task (0 binary search, 0 warp divergence).
+[[nodiscard]] constexpr u32 PackGpuSkinWgMap(u32 task_idx, u32 chunk_idx) noexcept {
+    return (task_idx & 0xFFFFu) | ((chunk_idx & 0xFFFFu) << 16u);
+}
+
+/// Combines finalized bone-palette hash with immutable source-VB BDA and vertex-layout metadata
+/// for double-bank stationary compute skip (`stationary_frames >= 2`). Returns 0 when `bone_hash == 0`
+/// so unhashed/fallback palettes are always re-skinned.
+[[nodiscard]] constexpr u64 ComputeGpuSkinStateHash(u64 bone_hash, u64 vb0_bda, u64 vb1_bda,
+                                                    u32 strides_packed, u32 attr_pack0,
+                                                    u32 attr_pack1, u32 bone_count) noexcept {
+    if (bone_hash == 0ULL) {
+        return 0ULL;
+    }
+    auto mix = [](u64 h, u64 v) noexcept -> u64 {
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u);
+        return h;
+    };
+    u64 h = bone_hash;
+    h = mix(h, vb0_bda);
+    h = mix(h, vb1_bda);
+    h = mix(h, (static_cast<u64>(strides_packed) << 32u) | static_cast<u64>(attr_pack0));
+    h = mix(h, (static_cast<u64>(attr_pack1) << 32u) | static_cast<u64>(bone_count));
+    return (h == 0ULL) ? 1ULL : h;
+}
 
 /// 32-byte DeviceLocal compute stats buffer (`binding = 3`).
 struct alignas(16) GpuSkinStatsGpu {
@@ -393,9 +420,15 @@ struct GpuSkinningPoolProfile {
         return static_cast<u64>(max_vertices) * sizeof(GpuSkinnedVertex) * 2ULL;
     }
 
+    [[nodiscard]] constexpr u32 MaxWgMapEntries() const noexcept {
+        return max_tasks +
+               ((max_vertices + kGpuSkinningWorkgroupSize - 1u) / kGpuSkinningWorkgroupSize);
+    }
+
     [[nodiscard]] constexpr u64 StreamRingBytes() const noexcept {
         const u64 per_slot = static_cast<u64>(max_tasks) * sizeof(GpuSkinDispatchTask) +
-                             static_cast<u64>(max_bones) * sizeof(GpuSkinBone3x4);
+                             static_cast<u64>(max_bones) * sizeof(GpuSkinBone3x4) +
+                             static_cast<u64>(MaxWgMapEntries()) * sizeof(u32);
         return per_slot * static_cast<u64>(frames_in_flight);
     }
 
@@ -1391,7 +1424,7 @@ struct alignas(16) GpuSkinGbufEntityCb {
     u32 mat_id_u8{0u};                 ///< +0x50 (4 B): Live `LightEnvTable` `lset` (`RT3.w`)
     u32 stencil_ref{0x09u};            ///< +0x54 (4 B): Sealed G-Buffer stencil reference (`0x09` default)
     u32 flags{0u};                     ///< +0x58 (4 B): b0=prev_valid b1=blood_nz b2=tex_ovr b3=param_ovr b4=mod_lst
-    u32 reserved{0u};                  ///< +0x5c (4 B)
+    u32 env_dims_packed{0x00010001u};  ///< +0x5c (4 B): low16 = env0_dim, high16 = env1_dim (eliminates per-pixel TXQ textureSize)
 };
 static_assert(sizeof(GpuSkinGbufEntityCb) == 96u);
 static_assert(alignof(GpuSkinGbufEntityCb) == 16u);
@@ -1548,6 +1581,7 @@ public:
         bool prev_valid{false};
         u32 slot_id{0u};
         u32 vtx_offset{0u};
+        u32 stationary_frames{0u}; ///< Consecutive frames with bit-identical `bone_hash` (0 = moving/new)
     };
 
     explicit GpuSkinSlotAllocator(u32 capacity_vertices = 0u,
@@ -1569,7 +1603,8 @@ public:
         }
     }
 
-    [[nodiscard]] AcquireResult Acquire(const GpuSkinEntityKey& key, u64 frame_idx) {
+    [[nodiscard]] AcquireResult Acquire(const GpuSkinEntityKey& key, u64 frame_idx,
+                                        u64 bone_hash = 0u) {
         AcquireResult res{};
         if (key.vertex_count == 0u || capacity_ == 0u) {
             return res;
@@ -1581,8 +1616,15 @@ public:
             // `prev_valid` holds iff the previous frame (`frame_idx - 1`) also wrote this exact slot
             // into the opposite ping-pong bank (handles first frame, respawn, and teleport cleanly).
             res.prev_valid = (frame_idx > 0u && e.last_frame + 1ULL == frame_idx);
+            if (res.prev_valid && bone_hash != 0u && bone_hash == e.last_bone_hash) {
+                e.stationary_frames = std::min<u32>(e.stationary_frames + 1u, 1024u);
+            } else {
+                e.stationary_frames = 0u;
+                e.last_bone_hash = bone_hash;
+            }
             res.slot_id = e.slot_id;
             res.vtx_offset = e.vtx_offset;
+            res.stationary_frames = e.stationary_frames;
             e.last_frame = frame_idx;
             return res;
         }
@@ -1602,13 +1644,15 @@ public:
                     if (next_slot_id_ == 0u) {
                         next_slot_id_ = 1u;
                     }
-                    slots_.emplace(key, SlotEntry{sid, off, key.vertex_count, frame_idx});
+                    slots_.emplace(key,
+                                   SlotEntry{sid, off, key.vertex_count, frame_idx, bone_hash, 0u});
                     used_vertices_ += key.vertex_count;
                     ++total_allocs_;
                     r.ok = true;
                     r.prev_valid = false;
                     r.slot_id = sid;
                     r.vtx_offset = off;
+                    r.stationary_frames = 0u;
                     return r;
                 }
             }
@@ -1685,6 +1729,8 @@ private:
         u32 vtx_offset{0u};
         u32 vtx_count{0u};
         u64 last_frame{0u};
+        u64 last_bone_hash{0u};
+        u32 stationary_frames{0u};
     };
 
     struct FreeRange {

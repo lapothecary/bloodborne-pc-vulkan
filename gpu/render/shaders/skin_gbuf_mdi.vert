@@ -16,9 +16,15 @@
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_ARB_shader_draw_parameters : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer UintPtr {
     uint v;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Uvec2Ptr {
+    uvec2 v;
 };
 
 struct GpuSkinnedVertex {
@@ -102,11 +108,14 @@ vec4 project_rel(vec3 rel, vec4 r0, vec4 r1, vec4 r2, vec4 r3) {
 }
 
 void main() {
-    const uint draw_idx = uint(gl_BaseInstanceARB);
-    const GpuSkinGbufDrawDesc dd = draw_descs[draw_idx];
+    const uint raw_di = uint(gl_BaseInstanceARB);
+    const uint draw_idx = subgroupAllEqual(raw_di) ? subgroupBroadcastFirst(raw_di) : raw_di;
+    const uint skinned_vtx_off = draw_descs[draw_idx].skinned_vtx_off;
+    const uint vb_strides_packed = draw_descs[draw_idx].vb_strides_packed;
+    const uint vfmt_meta = draw_descs[draw_idx].vfmt_meta;
 
     const uint local_vtx = uint(gl_VertexIndex);
-    const uint skinned_idx = dd.skinned_vtx_off + local_vtx;
+    const uint skinned_idx = skinned_vtx_off + local_vtx;
     const GpuSkinnedVertex cv = curr_verts[skinned_idx];
 
     const vec3 cur_world = vec3(cv.pos_x, cv.pos_y, cv.pos_z);
@@ -122,11 +131,11 @@ void main() {
     const vec4 t_world = ((cv.meta & 1u) != 0u) ? vec4(nztx.y, tyz.x, tyz.y, t_sign)
                                                 : vec4(1.0, 0.0, 0.0, 1.0);
 
-    const uint stride0 = dd.vb_strides_packed & 0xFFFFu;
-    const uint stride1 = dd.vb_strides_packed >> 16u;
-    const uint uv_off = dd.vfmt_meta & 0xFFu;
-    const uint col_off = (dd.vfmt_meta >> 8u) & 0xFFu;
-    const uint vflags = (dd.vfmt_meta >> 16u) & 0xFFu;
+    const uint stride0 = vb_strides_packed & 0xFFFFu;
+    const uint stride1 = vb_strides_packed >> 16u;
+    const uint uv_off = vfmt_meta & 0xFFu;
+    const uint col_off = (vfmt_meta >> 8u) & 0xFFu;
+    const uint vflags = (vfmt_meta >> 16u) & 0xFFu;
     const bool has_uv = (vflags & 1u) != 0u;
     const bool uv_is_pair = (vflags & 2u) != 0u;
     const bool uv_stream1 = (vflags & 4u) != 0u;
@@ -136,21 +145,26 @@ void main() {
     vec2 uv0 = vec2(0.0);
     vec2 uv1 = vec2(0.0);
     if (has_uv) {
-        const uint64_t uv_base = uv_stream1 ? dd.src_vb1_bda : dd.src_vb0_bda;
+        const uint64_t uv_base =
+            uv_stream1 ? draw_descs[draw_idx].src_vb1_bda : draw_descs[draw_idx].src_vb0_bda;
         const uint uv_stride = uv_stream1 ? stride1 : stride0;
         if (uv_base != 0ul) {
             const uint64_t uv_addr =
                 uv_base + uint64_t(local_vtx) * uint64_t(uv_stride) + uint64_t(uv_off);
-            uv0 = unpack_s16x2_uv(UintPtr(uv_addr).v);
             if (uv_is_pair) {
-                uv1 = unpack_s16x2_uv(UintPtr(uv_addr + 4ul).v);
+                const uvec2 uvp = Uvec2Ptr(uv_addr).v;
+                uv0 = unpack_s16x2_uv(uvp.x);
+                uv1 = unpack_s16x2_uv(uvp.y);
+            } else {
+                uv0 = unpack_s16x2_uv(UintPtr(uv_addr).v);
             }
         }
     }
 
     vec4 vert_col = vec4(1.0);
     if (has_color && col_off != 0xFFu) {
-        const uint64_t col_base = color_stream1 ? dd.src_vb1_bda : dd.src_vb0_bda;
+        const uint64_t col_base =
+            color_stream1 ? draw_descs[draw_idx].src_vb1_bda : draw_descs[draw_idx].src_vb0_bda;
         const uint col_stride = color_stream1 ? stride1 : stride0;
         if (col_base != 0ul) {
             const uint64_t col_addr =
@@ -168,7 +182,7 @@ void main() {
 
 #if defined(WRITE_OBJ_MOTION) && (WRITE_OBJ_MOTION != 0)
     out_cur_clip = cur_clip;
-    if ((dd.draw_flags & 1u) != 0u && frame_ubo.prev_eye_valid.w > 0.5) {
+    if ((draw_descs[draw_idx].draw_flags & 1u) != 0u && frame_ubo.prev_eye_valid.w > 0.5) {
         const GpuSkinnedVertex pv = prev_verts[skinned_idx];
         const vec3 prev_world = vec3(pv.pos_x, pv.pos_y, pv.pos_z);
         const vec3 prev_rel = prev_world - frame_ubo.prev_eye_valid.xyz;

@@ -800,7 +800,7 @@ void VkClusteredLightPass::DrainCompletedReadbacks(bool force_all) {
                          slot.target_h, st.non_empty_clusters, kTotalClusters,
                          100.0 * static_cast<double>(st.non_empty_clusters) /
                              static_cast<double>(kTotalClusters),
-                         st.total_indices_written, pool_.max_cluster_indices, avg_non_empty,
+                         st.total_indices_written, pool_.max_cluster_indices * 2u, avg_non_empty,
                          st.max_lights_per_cluster, st.overflow_count, st.per_cluster_clamped,
                          near_slices, mid_slices, far_slices);
         }
@@ -814,27 +814,28 @@ bool VkClusteredLightPass::ExecuteCull(u32 target_w, u32 target_h) {
     dispatched_this_frame_ = true;
     DrainCompletedReadbacks(false);
 
-    ClusteredLightCpuSnapshot snap{};
+    // B6-2: Fetch directly into `last_snapshot_` on fresh frames (zero per-frame vector deep copy!).
     bool fresh_snap = false;
     const u64 target_seq = pending_snap_seq_;
     pending_snap_seq_ = 0u;
     u64 ring_overwrites = 0u;
     using RingFetch = ClusteredLightSeqRing<ClusteredLightCpuSnapshot, 16u>::FetchResult;
-    const RingFetch fetch_res = FetchClusteredLightSnapshot(target_seq, snap, ring_overwrites);
+    ClusteredLightCpuSnapshot fetched{};
+    const RingFetch fetch_res = FetchClusteredLightSnapshot(target_seq, fetched, ring_overwrites);
     stats_.snap_overwrites = ring_overwrites;
     if (fetch_res == RingFetch::ExactSeq) {
         ++stats_.seq_sync_hits;
-        last_snapshot_ = snap;
+        last_snapshot_ = std::move(fetched);
         has_last_snapshot_ = true;
         fresh_snap = true;
     } else if (fetch_res == RingFetch::MissFallbackLatest) {
         ++stats_.seq_sync_misses;
-        last_snapshot_ = snap;
+        last_snapshot_ = std::move(fetched);
         has_last_snapshot_ = true;
         fresh_snap = true;
     } else if (fetch_res == RingFetch::LatestUnbound) {
         ++stats_.seq_fallback_latest;
-        last_snapshot_ = snap;
+        last_snapshot_ = std::move(fetched);
         has_last_snapshot_ = true;
         fresh_snap = true;
     } else {
@@ -843,11 +844,11 @@ bool VkClusteredLightPass::ExecuteCull(u32 target_w, u32 target_h) {
             active_snap_valid_ = false;
             return false;
         }
-        snap = last_snapshot_;
         // Stale snapshot: never claim CPU 1 compacted this frame and do not shade from stale data
         // so legacy draws render seamlessly without missing/stale lights.
-        snap.cpu1_compacted = false;
+        last_snapshot_.cpu1_compacted = false;
     }
+    const ClusteredLightCpuSnapshot& snap = last_snapshot_;
 
     // Live A/B Force Legacy zero-overhead cull skip: in Active mode (NOT Audit), once CPU 1 has
     // stopped compacting unshadowed lights (`!snap.cpu1_compacted`), skip light upload and
@@ -957,18 +958,19 @@ bool VkClusteredLightPass::ExecuteCull(u32 target_w, u32 target_h) {
     pc.log_far_over_near = dp.log_far_over_near;
 
     // Decide whether to copy the 128-byte DeviceLocal stats buffer to HostCached readback:
-    // always in Audit, during [AB-SNAPSHOT], on one-shot audit, at most every 100 ms during
-    // overflow recovery (preventing 170+ PCIe readbacks/s if a mod exceeds 128 lights/cluster),
+    // always in Audit or on one-shot audit, at most every 100 ms during [AB-SNAPSHOT] (DC-5) or
+    // overflow recovery (preventing 120-260 PCIe readbacks/s from distorting A/B telemetry),
     // or every ~1.5 s in Active mode for periodic health & stats (0 PCIe copies on 99% of frames!).
     const u64 now_ns = SteadyNowNs();
     const bool ab_snap_active =
         BbSettings::Get().dbg_ab_snapshot_active.load(std::memory_order_relaxed);
     const bool need_rb_copy =
-        (mode_ == ClusteredLightsMode::Audit) || ab_snap_active || one_shot_rb_audit_pending_ ||
-        (recent_overflow_ && (now_ns - last_rb_copy_ns_ >= 100'000'000ULL)) ||
+        (mode_ == ClusteredLightsMode::Audit) || one_shot_rb_audit_pending_ ||
+        ((ab_snap_active || recent_overflow_) && (now_ns - last_rb_copy_ns_ >= 100'000'000ULL)) ||
         (last_rb_copy_ns_ == 0u) || (now_ns - last_rb_copy_ns_ >= 1'500'000'000ULL);
     if (need_rb_copy) {
         last_rb_copy_ns_ = now_ns;
+        pc.flags |= kClusterCullFlagWriteStats;
     }
 
     // Close any open graphics render pass cleanly before dispatching compute.
@@ -1029,18 +1031,25 @@ bool VkClusteredLightPass::ExecuteCull(u32 target_w, u32 target_h) {
                 .pImageMemoryBarriers = &to_ro,
             });
         }
-        cmdbuf.fillBuffer(stats_dev_h, 0u, sizeof(GpuClusterCullStats), 0u);
-        const vk::MemoryBarrier2 pre_barrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
-            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
-                             vk::AccessFlagBits2::eShaderStorageWrite,
-        };
-        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-            .memoryBarrierCount = 1u,
-            .pMemoryBarriers = &pre_barrier,
-        });
+        if (need_rb_copy) {
+            cmdbuf.fillBuffer(stats_dev_h, 0u, sizeof(GpuClusterCullStats), 0u);
+            const vk::BufferMemoryBarrier2 pre_stats{
+                .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
+                                 vk::AccessFlagBits2::eShaderStorageWrite,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = stats_dev_h,
+                .offset = 0u,
+                .size = sizeof(GpuClusterCullStats),
+            };
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .bufferMemoryBarrierCount = 1u,
+                .pBufferMemoryBarriers = &pre_stats,
+            });
+        }
 
         const std::array<vk::DescriptorBufferInfo, 4> buf_infos{{
             {lights_h, 0u, VK_WHOLE_SIZE},
@@ -1063,21 +1072,52 @@ bool VkClusteredLightPass::ExecuteCull(u32 target_w, u32 target_h) {
         cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(pc), &pc);
         cmdbuf.dispatch(kGroupsX, 1u, 1u);
 
+        // Targeted post-cull buffer barriers on `grid_h`, `indices_h` (and `stats_dev_h` on readback).
+        std::array<vk::BufferMemoryBarrier2, 3> post_bufs{};
+        post_bufs[0] = {
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader |
+                            vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = grid_h,
+            .offset = 0u,
+            .size = VK_WHOLE_SIZE,
+        };
+        post_bufs[1] = {
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader |
+                            vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = indices_h,
+            .offset = 0u,
+            .size = VK_WHOLE_SIZE,
+        };
+        u32 post_buf_count = 2u;
         if (need_rb_copy) {
-            const vk::MemoryBarrier2 post_cull{
+            post_bufs[post_buf_count++] = {
                 .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                 .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader |
-                                vk::PipelineStageFlagBits2::eComputeShader |
-                                vk::PipelineStageFlagBits2::eTransfer,
-                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
-                                 vk::AccessFlagBits2::eTransferRead,
+                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = stats_dev_h,
+                .offset = 0u,
+                .size = sizeof(GpuClusterCullStats),
             };
-            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-                .memoryBarrierCount = 1u,
-                .pMemoryBarriers = &post_cull,
-            });
+        }
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .bufferMemoryBarrierCount = post_buf_count,
+            .pBufferMemoryBarriers = post_bufs.data(),
+        });
 
+        if (need_rb_copy) {
             const vk::BufferCopy rb_copy{
                 .srcOffset = 0u,
                 .dstOffset = 0u,
@@ -1085,27 +1125,20 @@ bool VkClusteredLightPass::ExecuteCull(u32 target_w, u32 target_h) {
             };
             cmdbuf.copyBuffer(stats_dev_h, stats_rb_h, 1u, &rb_copy);
 
-            const vk::MemoryBarrier2 post_copy{
+            const vk::BufferMemoryBarrier2 post_copy{
                 .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
                 .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
                 .dstStageMask = vk::PipelineStageFlagBits2::eHost,
                 .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = stats_rb_h,
+                .offset = 0u,
+                .size = sizeof(GpuClusterCullStats),
             };
             cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-                .memoryBarrierCount = 1u,
-                .pMemoryBarriers = &post_copy,
-            });
-        } else {
-            const vk::MemoryBarrier2 post_cull{
-                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader |
-                                vk::PipelineStageFlagBits2::eComputeShader,
-                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
-            };
-            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-                .memoryBarrierCount = 1u,
-                .pMemoryBarriers = &post_cull,
+                .bufferMemoryBarrierCount = 1u,
+                .pBufferMemoryBarriers = &post_copy,
             });
         }
     });
@@ -1500,7 +1533,7 @@ void VkClusteredLightPass::LogSummary(const char* reason) {
                  static_cast<unsigned long long>(periodic_.truncated),
                  static_cast<unsigned long long>(periodic_.spot_truncated),
                  static_cast<unsigned long long>(periodic_.readbacks), avg_non_empty_clusters,
-                 kTotalClusters, avg_indices, pool_.max_cluster_indices, avg_per_non_empty,
+                 kTotalClusters, avg_indices, pool_.max_cluster_indices * 2u, avg_per_non_empty,
                  periodic_.peak_max_per_cluster,
                  static_cast<unsigned long long>(periodic_.overflow_count),
                  static_cast<unsigned long long>(periodic_.clamped_clusters),

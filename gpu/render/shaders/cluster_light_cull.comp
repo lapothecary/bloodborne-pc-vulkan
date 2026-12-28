@@ -3,14 +3,15 @@
 //
 // Dispatches 54 workgroups x 64 threads = 3,456 clusters (16 x 9 x 24 logarithmic Z-slices).
 // Strictly Vulkan 1.2/1.3 cross-vendor GLSL (NVIDIA / AMD / Intel, 0 vendor extensions,
-// ~2.6 KiB shared memory <= 16 KiB limit):
+// ~2.4 KiB shared memory <= 16 KiB limit):
 //   - Set 0 push descriptors only (never touches Set 1 Character MV or Set 2 Bindless).
 //   - Cooperative 64-light LDS batching (64x fewer global reads from LightsBuffer).
 //   - View-space exact AABB-vs-Sphere (with `SpotLegacy` `r / max(cos_outer, 0.25)` far-rim
 //     expansion) + conservative Spot-Cone culling (axial `range = radius`).
-//   - Workgroup-level prefix sum in shared memory -> 1 global VRAM atomicAdd per workgroup
-//     (54 total instead of ~2,887) + workgroup reductions for all diagnostic counters.
-//   - Strict `max_indices` & `max_per_cluster` guards (zero OOB writes on overflow).
+//   - Direct fixed-stride packed 2x u16 writes (`cluster_base = cluster_idx * (cap / 2)`):
+//     zero per-thread local array register spill, zero 12-barrier WG prefix sum, zero global
+//     bump atomicAdd, and 2x denser index cache lines in `clustered_lights_shade.frag`.
+//   - Diagnostic stats reductions & atomics run ONLY when `kCullFlagWriteStats` is set (~1% frames).
 #version 460
 precision highp float;
 precision highp int;
@@ -18,7 +19,6 @@ precision highp int;
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 const uint kMaxLocalLights = 128u;
-const uint kMaxLocalPackedWords = kMaxLocalLights / 2u;
 const uint kLightTypeMask = 0xFu;
 const uint kLightTypeSpotPhysical = 2u;
 const uint kLightTypeSpotLegacy = 3u;
@@ -28,6 +28,7 @@ const uint kLightFlagMuted = 1u << 5u;
 const uint kCullFlagYTopPosNdc = 1u << 0u;
 const uint kCullFlagZNegForward = 1u << 1u;
 const uint kCullFlagSkipShadowed = 1u << 2u;
+const uint kCullFlagWriteStats = 1u << 3u;
 
 struct GpuClusteredLight {
     vec4 pos_view_radius;      // .xyz = View-space pos, .w = radius
@@ -81,12 +82,10 @@ layout(push_constant) uniform CullPushConstants {
     float pad1;
 } pc;
 
-// Cooperative LDS batching (2.25 KiB) + workgroup prefix-sum & reduction scratch (~0.4 KiB).
+// Cooperative LDS batching (2.25 KiB) + optional readback reduction scratch (116 B).
 shared vec4 sh_pos_r[64];
 shared vec4 sh_spot_dc[64];
 shared uint sh_meta0[64];
-shared uint sh_cnt[64];
-shared uint sh_wg_base;
 shared uint sh_wg_non_empty;
 shared uint sh_wg_written;
 shared uint sh_wg_max;
@@ -178,12 +177,21 @@ void main() {
     }
 
     uint cap = min(pc.max_per_cluster, kMaxLocalLights);
+    uint words_per_cluster = (cap + 1u) >> 1u;
+    uint cluster_base = cluster_idx * words_per_cluster;
+    uint max_words_for_cluster =
+        (is_active && cluster_base < pc.max_indices)
+            ? min(words_per_cluster, pc.max_indices - cluster_base)
+            : 0u;
+    uint max_lights_writable = min(cap, max_words_for_cluster * 2u);
+
     bool z_neg_fwd = (pc.flags & kCullFlagZNegForward) != 0u;
     bool skip_shadowed = (pc.flags & kCullFlagSkipShadowed) != 0u;
+    bool write_stats = (pc.flags & kCullFlagWriteStats) != 0u;
 
-    // Pack two 16-bit light indices per uint (max_lights <= 1024 << 65536) to support 128
-    // lights/cluster within the exact same 256 B per-thread register budget.
-    uint local_ids_packed[kMaxLocalPackedWords];
+    // Direct fixed-stride packed 2x u16 streaming: only 1 VGPR (`pending_lo`) per thread,
+    // zero local-memory array spills, zero prefix-sum barriers, zero global atomic contention!
+    uint pending_lo = 0u;
     uint local_cnt = 0u;
     uint local_overflow = 0u;
 
@@ -251,12 +259,14 @@ void main() {
                     }
                 }
 
-                if (local_cnt < cap) {
+                if (local_cnt < max_lights_writable) {
                     uint idx = batch + j;
-                    uint word_i = local_cnt >> 1u;
-                    local_ids_packed[word_i] = ((local_cnt & 1u) == 0u)
-                                                   ? idx
-                                                   : (local_ids_packed[word_i] | (idx << 16u));
+                    if ((local_cnt & 1u) == 0u) {
+                        pending_lo = idx;
+                    } else {
+                        indices_buf.cluster_light_indices[cluster_base + (local_cnt >> 1u)] =
+                            pending_lo | (idx << 16u);
+                    }
                     local_cnt += 1u;
                 } else {
                     local_overflow += 1u;
@@ -266,7 +276,20 @@ void main() {
         barrier();
     }
 
-    // Initialize workgroup reduction accumulators and run inclusive prefix sum over `local_cnt`.
+    if (is_active) {
+        if ((local_cnt & 1u) != 0u) {
+            indices_buf.cluster_light_indices[cluster_base + (local_cnt >> 1u)] =
+                pending_lo | (0xFFFFu << 16u);
+        }
+        grid_buf.cluster_grid[cluster_idx] =
+            (local_cnt > 0u) ? uvec2(cluster_base, local_cnt) : uvec2(0u, 0u);
+    }
+
+    // Fast exit on 99% of frames: skip stats shared reductions, barriers, and global atomics!
+    if (!write_stats) {
+        return;
+    }
+
     if (lid == 0u) {
         sh_wg_non_empty = 0u;
         sh_wg_written = 0u;
@@ -277,57 +300,19 @@ void main() {
     if (lid < 24u) {
         sh_slice_non_empty[lid] = 0u;
     }
-    uint val = is_active ? local_cnt : 0u;
-    sh_cnt[lid] = val;
     barrier();
-
-    for (uint offset = 1u; offset < 64u; offset <<= 1u) {
-        uint addend = (lid >= offset) ? sh_cnt[lid - offset] : 0u;
-        barrier();
-        sh_cnt[lid] += addend;
-        barrier();
-    }
-
-    uint incl_sum = sh_cnt[lid];
-    uint excl_off = incl_sum - val;
-    if (lid == 63u) {
-        uint wg_total = incl_sum;
-        sh_wg_base = (wg_total > 0u)
-                         ? atomicAdd(stats_buf.total_indices_allocated, wg_total)
-                         : 0u;
-    }
-    barrier();
-
-    uint base = sh_wg_base + excl_off;
-    uint write_cnt = 0u;
-    uint drop_ovf = is_active ? local_overflow : 0u;
 
     if (is_active) {
-        if (local_cnt == 0u) {
-            grid_buf.cluster_grid[cluster_idx] = uvec2(0u, 0u);
-        } else if (base >= pc.max_indices) {
-            drop_ovf += local_cnt;
-            grid_buf.cluster_grid[cluster_idx] = uvec2(0u, 0u);
-        } else {
-            write_cnt = min(local_cnt, pc.max_indices - base);
-            drop_ovf += (local_cnt - write_cnt);
-            for (uint k = 0u; k < write_cnt; ++k) {
-                indices_buf.cluster_light_indices[base + k] =
-                    (local_ids_packed[k >> 1u] >> ((k & 1u) * 16u)) & 0xFFFFu;
-            }
-            grid_buf.cluster_grid[cluster_idx] = uvec2(base, write_cnt);
-        }
-
-        if (drop_ovf > 0u) {
-            atomicAdd(sh_wg_ovf, drop_ovf);
-        }
         if (local_overflow > 0u) {
-            atomicAdd(sh_wg_clamped, 1u);
+            atomicAdd(sh_wg_ovf, local_overflow);
+            if (local_cnt >= cap) {
+                atomicAdd(sh_wg_clamped, 1u);
+            }
         }
-        if (write_cnt > 0u) {
+        if (local_cnt > 0u) {
             atomicAdd(sh_wg_non_empty, 1u);
-            atomicAdd(sh_wg_written, write_cnt);
-            atomicMax(sh_wg_max, write_cnt);
+            atomicAdd(sh_wg_written, local_cnt);
+            atomicMax(sh_wg_max, local_cnt);
             if (tz < 24u) {
                 atomicAdd(sh_slice_non_empty[tz], 1u);
             }
@@ -341,6 +326,10 @@ void main() {
         }
         if (sh_wg_written > 0u) {
             atomicAdd(stats_buf.total_indices_written, sh_wg_written);
+        }
+        uint wg_demanded = sh_wg_written + sh_wg_ovf;
+        if (wg_demanded > 0u) {
+            atomicAdd(stats_buf.total_indices_allocated, wg_demanded);
         }
         if (sh_wg_max > 0u) {
             atomicMax(stats_buf.max_lights_per_cluster, sh_wg_max);

@@ -10,6 +10,8 @@
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_ARB_shader_draw_parameters : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Vec3Ptr {
     vec3 v;
@@ -65,10 +67,6 @@ layout(set = 0, binding = 5, std140) uniform GbufMdiFrameUbo {
     vec4 vp_row1;
     vec4 vp_row2;
     vec4 vp_row3;
-    vec4 inv_proj_row0;
-    vec4 inv_proj_row1;
-    vec4 inv_proj_row2;
-    vec4 inv_proj_row3;
     vec4 eye_xyz_pad;
     vec4 gparam_lm;
     vec4 default_lm_tint_spec;
@@ -78,22 +76,25 @@ layout(set = 0, binding = 5, std140) uniform GbufMdiFrameUbo {
 invariant gl_Position;
 
 void main() {
-    const uint vis_word = visible_inst_ids[uint(gl_BaseInstanceARB)];
+    const uint raw_bi = uint(gl_BaseInstanceARB);
+    const uint bi = subgroupAllEqual(raw_bi) ? subgroupBroadcastFirst(raw_bi) : raw_bi;
+    const uint vis_word = visible_inst_ids[bi];
     const uint inst_id = vis_word & 0x00FFFFFFu;
-    const GpuStaticInstance inst = instances[inst_id];
-    const GpuStaticMeshHot mh = meshes_hot[inst.mesh_id];
+    const uint mesh_id = instances[inst_id].mesh_id;
+    const uint64_t vb_bda = meshes_hot[mesh_id].vb_bda;
+    const uint vb_stride_pos_offset = meshes_hot[mesh_id].vb_stride_pos_offset;
 
-    const uint vb_stride = mh.vb_stride_pos_offset & 0xFFFFu;
-    const uint pos_off = mh.vb_stride_pos_offset >> 16u;
-    const uint64_t vbase = mh.vb_bda + uint64_t(uint(gl_VertexIndex)) * uint64_t(vb_stride);
+    const uint vb_stride = vb_stride_pos_offset & 0xFFFFu;
+    const uint pos_off = vb_stride_pos_offset >> 16u;
+    const uint64_t vbase = vb_bda + uint64_t(uint(gl_VertexIndex)) * uint64_t(vb_stride);
 
     // 1. Position (DXGI_FORMAT_R32G32B32_FLOAT = 6)
     const vec3 pos_in = Vec3Ptr(vbase + uint64_t(pos_off)).v;
 
     // 2. World transform (bit-exact fma order matching gbuf_mdi.vert)
-    const vec4 m0 = inst.world_row0;
-    const vec4 m1 = inst.world_row1;
-    const vec4 m2 = inst.world_row2;
+    const vec4 m0 = instances[inst_id].world_row0;
+    const vec4 m1 = instances[inst_id].world_row1;
+    const vec4 m2 = instances[inst_id].world_row2;
 
     const float wx = fma(pos_in.x, m0.x, fma(pos_in.y, m0.y, fma(pos_in.z, m0.z, m0.w)));
     const float wy = fma(pos_in.x, m1.x, fma(pos_in.y, m1.y, fma(pos_in.z, m1.z, m1.w)));

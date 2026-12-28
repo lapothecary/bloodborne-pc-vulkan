@@ -582,7 +582,7 @@ struct Values {
     std::atomic<bool> dbg_gbuf_mdi_force_legacy{false};
     std::atomic<bool> dbg_gbuf_mdi_hiz_enable{true};
     std::atomic<bool> dbg_gbuf_mdi_gpu_lod_enable{true};
-    std::atomic<bool> dbg_gbuf_mdi_depth_prepass_force_off{false};
+    std::atomic<bool> dbg_gbuf_mdi_depth_prepass_force_off{true};
     std::atomic<bool> dbg_clustered_lights_force_legacy{false};
     std::atomic<bool> dbg_gpu_skinning_force_legacy{false};
     std::atomic<bool> dbg_skin_gbuf_force_legacy{false};

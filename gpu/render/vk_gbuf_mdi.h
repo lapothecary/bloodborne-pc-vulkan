@@ -109,6 +109,14 @@ struct GbufMdiGlobalTelemetry {
     u64 dup_entities_evicted{0};
 };
 
+/// Zero-allocation callback allowing `VkGpuSkinningPass` to record Skinned G-Buffer MDI draws
+/// inline inside `VkGbufMdiPass`'s already-open Dynamic Rendering pass (B6-3).
+struct GbufMdiInlineOverlay {
+    void* ctx{nullptr};
+    void (*record_fn)(void* ctx){nullptr};
+    bool executed{false};
+};
+
 class VkGbufMdiPass {
 public:
     VkGbufMdiPass(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
@@ -126,7 +134,8 @@ public:
     /// `BB_GPU_GBUF_MDI == 1`, `frame.flags` enables ActiveRender, and `render_targets` is ready,
     /// executes Phase B 6-MRT G-Buffer MDI (`1L` + `2LAlb` + Near Early-Z `< 16 m`).
     [[nodiscard]] bool ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_audit,
-                                    const GbufMdiRenderTargets* render_targets = nullptr);
+                                    const GbufMdiRenderTargets* render_targets = nullptr,
+                                    GbufMdiInlineOverlay* inline_overlay = nullptr);
 
     [[nodiscard]] bool IsEnabled() const noexcept {
         return mode_ != GbufMdiMode::Off && registry.IsGbufAvailable();
@@ -150,7 +159,8 @@ private:
     void DestroyPointLightHiZResourcesImmediate();
     void PollPointLightHiZReadbacks();
     void RecordPointLightHiZCull(const GbufMdiFrameSubmit& frame,
-                                 const std::array<float, 3>& cur_eye);
+                                 const std::array<float, 3>& cur_eye,
+                                 bool hiz_rebuilt_this_frame);
     void RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sampled_view,
                         vk::ImageLayout depth_layout, vk::ImageAspectFlags depth_aspect_mask,
                         u32 depth_base_layer, u32 src_w, u32 src_h, u64 prof_key,
@@ -175,7 +185,8 @@ private:
     PipelineCache* pipeline_cache_{nullptr};
 
     GbufMdiMode mode_{GbufMdiMode::Off};
-    bool depth_prepass_env_enabled_{true};
+    bool depth_prepass_env_enabled_{false};
+    bool depth_prepass_locked_off_{false};
     bool pipelines_ready_{false};
     bool cb_audit_logged_{false};
     bool cb_audit_post_resync_logged_{false};
@@ -187,10 +198,15 @@ private:
     std::unique_ptr<u32[]> scratch_entity_states_; // Lazy 64 KiB scratch (0 B when GbufMdi Off)
     GbufLiveMatIdAudit last_lset_audit_{};
 
-    // Compute culling pipeline (Set 0 push descriptors: 10 SSBOs + 1 sampled Hi-Z image + 24 B PC).
+    // Compute culling pipeline (Set 0 push descriptors: 11 SSBOs + 1 sampled Hi-Z image + 28 B PC).
     vk::UniqueDescriptorSetLayout cull_dsl_;
     vk::UniquePipelineLayout cull_pipe_layout_;
     vk::UniquePipeline cull_pipeline_;
+
+    // Wave 5: Single-wave per-bucket LDS Front-to-Back bitonic sort + MDI emit (`gbuf_sort.comp`).
+    vk::UniqueDescriptorSetLayout sort_dsl_;
+    vk::UniquePipelineLayout sort_pipe_layout_;
+    vk::UniquePipeline sort_pipeline_;
 
     // Wave 2 Step 4.1 / 4.1c: Autonomous Forward-Z Max-Z Hi-Z pyramid builder (`gbuf_hiz_build.comp`).
     vk::UniqueSampler hiz_nearest_sampler_;
@@ -215,6 +231,16 @@ private:
     u32 prev_hiz_src_w_{0};
     u32 prev_hiz_src_h_{0};
     bool prev_hiz_proxy_active_{false};
+    u32 prev_hiz_inst_count_{0};
+    u64 prev_hiz_state_hash_{0};
+    u32 prev_hiz_stationary_streak_{0};
+    u64 hiz_build_gen_{0};
+    u64 hiz_skip_hits_{0};
+    u64 hiz_skip_fail_vp_{0};
+    u64 hiz_skip_fail_eye_{0};
+    u64 hiz_skip_fail_inst_{0};
+    u64 hiz_skip_fail_state_{0};
+    u64 hiz_skip_fail_streak_{0};
 
     // Enhanced Dynamic Shadows Phase 2: GPU Hi-Z Point-Light Sphere Occlusion Culling
     // (lazy 16 KiB 8-slot host-visible coherent ring; 0 B VRAM / 0 GPU work when unused).
@@ -223,8 +249,18 @@ private:
         bool in_flight{false};
         u64 submit_tick{0};
         u64 query_gen{0};
+        u64 hiz_build_gen{0};
         u32 count{0};
         std::array<u16, 64> slot_ids{};
+        std::array<std::array<float, 4>, 64> spheres{};
+    };
+    struct PointLightHiZCache {
+        bool valid{false};
+        u64 hiz_build_gen{0};
+        u32 count{0};
+        u64 vis_mask{~0ull};
+        std::array<u16, 64> slot_ids{};
+        std::array<std::array<float, 4>, 64> spheres{};
     };
     vk::UniqueDescriptorSetLayout pl_hiz_dsl_;
     vk::UniquePipelineLayout pl_hiz_pipe_layout_;
@@ -233,6 +269,8 @@ private:
     VmaAllocation pl_hiz_ring_alloc_{nullptr};
     u8* pl_hiz_ring_mapped_{nullptr};
     std::array<PointLightHiZRingSlot, kPointLightHiZRingSlots> pl_hiz_slots_{};
+    PointLightHiZCache pl_hiz_cache_{};
+    u64 pl_hiz_cache_hits_{0};
     u32 pl_hiz_next_slot_{0};
     u64 pl_hiz_last_published_gen_{0};
     bool pl_hiz_ready_{false};
@@ -271,6 +309,7 @@ private:
 
     GbufMdiPassStats stats_{};
     u64 last_log_ns_{0};
+    u64 last_rb_copy_ns_{0};
 
     // Live God Menu MDI Draw Bisector state (0.000 ms when OFF).
     vk::Buffer bisect_pins_buf_{};

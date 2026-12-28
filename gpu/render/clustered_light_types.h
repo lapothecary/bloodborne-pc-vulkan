@@ -98,6 +98,7 @@ inline constexpr uint32_t kClusterLightFlagMuted = 1u << 5u;
 inline constexpr uint32_t kClusterCullFlagYTopPosNdc = 1u << 0u; ///< Bloodborne D3D: `ty=0` -> `ndc.y=+1`
 inline constexpr uint32_t kClusterCullFlagZNegForward = 1u << 1u; ///< `0` for Bloodborne `+Z` forward
 inline constexpr uint32_t kClusterCullFlagSkipShadowed = 1u << 2u; ///< Skip `kClusterLightFlagShadowed`
+inline constexpr uint32_t kClusterCullFlagWriteStats = 1u << 3u;   ///< Reduce & write `stats_buf` (readback frames only)
 
 /// Push-constant flags (`GpuClusterShadePushConstants::flags`).
 inline constexpr uint32_t kClusterShadeFlagYFlip = 1u << 0u;       ///< Active Vulkan viewport has `height < 0`
@@ -269,8 +270,11 @@ static_assert(sizeof(GpuClusterShadePushConstants) == 48u);
     p.tight_vram = tight_vram;
     p.max_lights = tight_vram ? 512u : 1024u;
     p.max_spots = kClusterMaxSpotLights;
-    p.max_lights_per_cluster = kClusterMaxLightsPerCluster;
-    p.max_cluster_indices = tight_vram ? 32768u : 65536u;
+    // B4-1 Direct Fixed-Stride Packed u16 layout: each cluster owns `(max_lights_per_cluster / 2)`
+    // u32 words (2x u16 light indices/word), eliminating per-thread local array spills, 12-barrier
+    // WG prefix sum, global atomicAdd contention, and global buffer overflow completely.
+    p.max_lights_per_cluster = tight_vram ? 64u : kClusterMaxLightsPerCluster;
+    p.max_cluster_indices = kTotalClusters * (p.max_lights_per_cluster >> 1u);
     p.ring_slots = kClusteredLightFramesInFlight;
     const uint64_t per_slot =
         static_cast<uint64_t>(p.max_lights) * sizeof(GpuClusteredLight) +

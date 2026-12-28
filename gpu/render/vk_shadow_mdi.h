@@ -152,6 +152,7 @@ private:
 
     ShadowMdiPassStats stats_{};
     u64 last_log_ns_{0};
+    u64 last_rb_copy_ns_{0};
 };
 
 } // namespace Vulkan

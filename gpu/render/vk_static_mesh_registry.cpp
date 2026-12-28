@@ -42,6 +42,7 @@ struct GlobalRegistryBridge {
     std::mutex reg_mutex;
     std::vector<std::pair<StaticEntityRegHeader, std::vector<StaticSubmeshRegDesc>>> pending_regs;
     std::vector<PendingEntityRelease> pending_entity_releases;
+    std::atomic<bool> has_pending_regs_or_releases{false};
 
     std::mutex retire_mutex;
     struct RetireEntry {
@@ -50,6 +51,8 @@ struct GlobalRegistryBridge {
         u64 tick{0};
     };
     std::vector<RetireEntry> pending_retires;
+    std::atomic<bool> has_pending_retires{false};
+    std::atomic<u32> maint_audit_poll{0u};
 
     std::mutex slot_mutex;
     std::vector<u32> free_entity_slots;
@@ -239,6 +242,7 @@ void StaticMeshRegistry::ReleaseEntitySlotGlobal(u32 entity_slot, u32 expected_g
         std::scoped_lock lk{b.reg_mutex};
         b.pending_entity_releases.push_back(
             PendingEntityRelease{entity_slot, expected_gen, release_after_fid});
+        b.has_pending_regs_or_releases.store(true, std::memory_order_release);
     }
 }
 
@@ -308,6 +312,7 @@ void StaticMeshRegistry::EnqueueEntityRegistrationGlobal(const StaticEntityRegHe
     {
         std::scoped_lock lk{b.reg_mutex};
         b.pending_regs.emplace_back(hdr, std::move(copy));
+        b.has_pending_regs_or_releases.store(true, std::memory_order_release);
     }
 }
 
@@ -509,6 +514,7 @@ void StaticMeshRegistry::NoteBufferRangeRetiredGlobal(VAddr addr, u64 size,
     }
     std::scoped_lock lk{b.retire_mutex};
     b.pending_retires.push_back({addr, size, retire_tick});
+    b.has_pending_retires.store(true, std::memory_order_release);
 }
 
 bool StaticMeshRegistry::EnqueueCullViewGlobal(u32 frame_id, const ShadowMdiViewSubmit& view,
@@ -889,10 +895,10 @@ bool StaticMeshRegistry::EnsureGpuResources() {
         for (u32 i = 0; i < active_cull_ring_slots_; ++i) {
             auto& r = ring_[i];
             r.entity_state_buf = std::make_unique<VideoCore::Buffer>(
-                instance, 0, state_bytes, VideoCore::MemoryType::HostUncached,
+                instance, 0, state_bytes, VideoCore::MemoryType::Stream,
                 "ShadowMdiEntityState");
             r.cull_view_buf = std::make_unique<VideoCore::Buffer>(
-                instance, 0, views_bytes, VideoCore::MemoryType::HostUncached,
+                instance, 0, views_bytes, VideoCore::MemoryType::Stream,
                 "ShadowMdiCullViews");
             r.indirect_cmd_buf = std::make_unique<VideoCore::Buffer>(
                 instance, 0, indirect_bytes, VideoCore::MemoryType::DeviceLocal,
@@ -981,13 +987,15 @@ bool StaticMeshRegistry::EnsureGbufGpuResources() {
         static_cast<u64>(kNumGbufMdiBuckets) * gbuf_max_draws_per_bucket_ * sizeof(GpuIndirectDrawCmd);
     const u64 visible_bytes =
         static_cast<u64>(kNumGbufMdiBuckets) * gbuf_max_draws_per_bucket_ * sizeof(u32);
+    const u64 sort_pairs_bytes =
+        static_cast<u64>(kNumGbufMdiBuckets) * gbuf_max_draws_per_bucket_ * (2u * sizeof(u32));
     const u64 count_bytes = static_cast<u64>(kGbufMdiDrawCountWords) * sizeof(u32);
     const u64 p2_cand_bytes = static_cast<u64>(kMaxStaticInstances) * sizeof(u32);
 
     for (u32 i = 0; i < kGbufMdiCullRingSlots; ++i) {
         auto& r = gbuf_ring_[i];
         r.entity_state_buf = std::make_unique<VideoCore::Buffer>(
-            instance, 0, state_bytes, VideoCore::MemoryType::HostUncached, "GbufMdiEntityState");
+            instance, 0, state_bytes, VideoCore::MemoryType::Stream, "GbufMdiEntityState");
         if (!r.entity_state_buf->mapped_data.empty()) {
             std::memset(r.entity_state_buf->mapped_data.data(), 0x00,
                         static_cast<size_t>(kMaxStaticMeshEntities) * sizeof(u32));
@@ -997,14 +1005,16 @@ bool StaticMeshRegistry::EnsureGbufGpuResources() {
             r.entity_state_buf->Flush(0u, state_bytes);
         }
         r.cull_view_buf = std::make_unique<VideoCore::Buffer>(
-            instance, 0, view_bytes, VideoCore::MemoryType::HostUncached, "GbufMdiCullView");
+            instance, 0, view_bytes, VideoCore::MemoryType::Stream, "GbufMdiCullView");
         r.frame_ubo_buf = std::make_unique<VideoCore::Buffer>(
-            instance, 0, sizeof(GpuGbufFrameUbo), VideoCore::MemoryType::HostUncached,
+            instance, 0, sizeof(GpuGbufFrameUbo), VideoCore::MemoryType::Stream,
             "GbufMdiFrameUbo");
         r.indirect_cmd_buf = std::make_unique<VideoCore::Buffer>(
             instance, 0, indirect_bytes, VideoCore::MemoryType::DeviceLocal, "GbufMdiIndirectCmds");
         r.visible_inst_buf = std::make_unique<VideoCore::Buffer>(
             instance, 0, visible_bytes, VideoCore::MemoryType::DeviceLocal, "GbufMdiVisibleInsts");
+        r.sort_pairs_buf = std::make_unique<VideoCore::Buffer>(
+            instance, 0, sort_pairs_bytes, VideoCore::MemoryType::DeviceLocal, "GbufMdiSortPairs");
         r.draw_count_buf = std::make_unique<VideoCore::Buffer>(
             instance, 0, count_bytes, VideoCore::MemoryType::DeviceLocal, "GbufMdiDrawCounts");
         r.phase2_candidates_buf = std::make_unique<VideoCore::Buffer>(
@@ -1608,9 +1618,9 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
         }
     }
 
-    // 1. Drain VA retirements from DirectBuffers::RetireOverlapping.
+    // 1. Drain VA retirements from DirectBuffers::RetireOverlapping (B6-1: 0 mutex when empty).
     std::vector<PendingRetireItem> retires;
-    {
+    if (b.has_pending_retires.load(std::memory_order_acquire)) {
         std::scoped_lock lk{b.retire_mutex};
         if (!b.pending_retires.empty()) {
             retires.reserve(b.pending_retires.size());
@@ -1619,15 +1629,17 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
             }
             b.pending_retires.clear();
         }
+        b.has_pending_retires.store(false, std::memory_order_release);
     }
 
-    // 2. Drain CPU 1 entity releases & new registrations.
+    // 2. Drain CPU 1 entity releases & new registrations (B6-1: 0 mutex when empty).
     std::vector<PendingEntityRelease> releases;
     std::vector<std::pair<StaticEntityRegHeader, std::vector<StaticSubmeshRegDesc>>> incoming;
-    {
+    if (b.has_pending_regs_or_releases.load(std::memory_order_acquire)) {
         std::scoped_lock lk{b.reg_mutex};
         releases.swap(b.pending_entity_releases);
         incoming.swap(b.pending_regs);
+        b.has_pending_regs_or_releases.store(false, std::memory_order_release);
     }
     if (!releases.empty()) {
         deferred_entity_releases_.insert(deferred_entity_releases_.end(), releases.begin(),
@@ -1696,13 +1708,20 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
     for (auto& [hdr, subs] : incoming) {
         deferred_regs_.push_back(PendingRegItem{hdr, std::move(subs), 0u});
     }
-    SyncEntityDolSlots(bindless, /*flush_dirty_ssbo=*/false);
+    if (bindless_on &&
+        (bindless->HasPendingTexSlotEvents() || bindless->HasRetiredMatIds() ||
+         bindless->HasRetiredExtTexKeys() ||
+         b.force_resync_all_entities.load(std::memory_order_relaxed))) {
+        SyncEntityDolSlots(bindless, /*flush_dirty_ssbo=*/false);
+    }
 
     if (deferred_regs_.empty() && pending_ready_entities_.empty() && !has_dirty_ssbo &&
         !dirty_mesh_pages_.HasAny() && !dirty_inst_pages_.HasAny() && !dirty_dg_pages_.HasAny() &&
         (!entity_lod_ssbo_ || !dirty_entity_lod_pages_.HasAny()) &&
         (!gbuf_resources_initialized_ || !dirty_entity_gbuf_pages_.HasAny())) {
-        MaybeLogPeriodicAudit();
+        if ((b.maint_audit_poll.fetch_add(1u, std::memory_order_relaxed) & 63u) == 0u) {
+            MaybeLogPeriodicAudit();
+        }
         return;
     }
 
@@ -2409,6 +2428,7 @@ bool StaticMeshRegistry::AcquireCullRingSlot(ShadowMdiRingSlot& out_slot, u32& o
     out_slot.cull_view_buf = slot.cull_view_buf->Handle();
     out_slot.indirect_cmd_buf = slot.indirect_cmd_buf->Handle();
     out_slot.visible_inst_buf = slot.visible_inst_buf->Handle();
+    out_slot.sort_pairs_buf = slot.sort_pairs_buf ? slot.sort_pairs_buf->Handle() : vk::Buffer{};
     out_slot.draw_count_buf = slot.draw_count_buf->Handle();
     out_slot.draw_count_readback_buf =
         draw_count_readback_buf_ ? draw_count_readback_buf_->Handle() : vk::Buffer{};
@@ -2430,11 +2450,12 @@ void StaticMeshRegistry::MarkCullRingSlotUsed(u32 ring_idx, u64 submit_tick) noe
     }
 }
 
-void StaticMeshRegistry::MarkCullRingBatchMeta(u32 ring_idx, u32 view_count, bool is_csm) noexcept {
+void StaticMeshRegistry::MarkCullRingBatchMeta(u32 ring_idx, u32 view_count, bool is_csm,
+                                               bool has_readback) noexcept {
     if (ring_idx < active_cull_ring_slots_) {
         ring_[ring_idx].last_view_count = view_count;
         ring_[ring_idx].last_is_csm = is_csm;
-        ring_[ring_idx].has_pending_readback = (view_count > 0u);
+        ring_[ring_idx].has_pending_readback = has_readback && (view_count > 0u);
     }
 }
 
@@ -2465,13 +2486,16 @@ void StaticMeshRegistry::ConsumeGbufRingReadbackLocked(u32 ring_idx) noexcept {
     u64 frame_p1_draws = 0u;
     u64 frame_p2_draws = 0u;
     for (u32 b = 0; b < kNumGbufMdiBuckets; ++b) {
-        const u32 c1 = ClampBucketDrawCount(counts[b], gbuf_max_draws_per_bucket_,
+        const u32 c1 = ClampBucketDrawCount(counts[kGbufMdiOffP1Draws + b],
+                                            gbuf_max_draws_per_bucket_,
                                             gbuf_readback_stats_.bucket_overflows);
-        const u32 c2 = ClampBucketDrawCount(counts[34u + b], gbuf_max_draws_per_bucket_,
+        const u32 c2 = ClampBucketDrawCount(counts[kGbufMdiOffP2Draws + b],
+                                            gbuf_max_draws_per_bucket_,
                                             gbuf_readback_stats_.bucket_overflows);
         gbuf_readback_stats_.bucket_draws_sum[b] += static_cast<u64>(c1) + static_cast<u64>(c2);
         gbuf_readback_stats_.bucket_indices_sum[b] +=
-            static_cast<u64>(counts[17u + b]) + static_cast<u64>(counts[51u + b]);
+            static_cast<u64>(counts[kGbufMdiOffP1Indices + b]) +
+            static_cast<u64>(counts[kGbufMdiOffP2Indices + b]);
         frame_p1_draws += c1;
         frame_p2_draws += c2;
         const u32 bmax = std::max(c1, c2);
@@ -2483,15 +2507,15 @@ void StaticMeshRegistry::ConsumeGbufRingReadbackLocked(u32 ring_idx) noexcept {
         ++gbuf_readback_stats_.hiz_frames_readback;
         gbuf_readback_stats_.p1_draws_sum += frame_p1_draws;
         gbuf_readback_stats_.p2_draws_sum += frame_p2_draws;
-        gbuf_readback_stats_.p1_occluded_draws_sum += counts[68u];
-        gbuf_readback_stats_.p1_occluded_indices_sum += counts[69u];
-        gbuf_readback_stats_.p2_rescued_draws_sum += counts[70u];
-        gbuf_readback_stats_.p2_rescued_indices_sum += counts[71u];
+        gbuf_readback_stats_.p1_occluded_draws_sum += counts[kGbufMdiOffP1OccDraws];
+        gbuf_readback_stats_.p1_occluded_indices_sum += counts[kGbufMdiOffP1OccIndices];
+        gbuf_readback_stats_.p2_rescued_draws_sum += counts[kGbufMdiOffP2RescDraws];
+        gbuf_readback_stats_.p2_rescued_indices_sum += counts[kGbufMdiOffP2RescIndices];
     }
-    gbuf_readback_stats_.lod_draws_sum[0] += counts[76u];
-    gbuf_readback_stats_.lod_draws_sum[1] += counts[77u];
-    gbuf_readback_stats_.lod_draws_sum[2] += counts[78u];
-    gbuf_readback_stats_.dist_culled_draws_sum += counts[79u];
+    gbuf_readback_stats_.lod_draws_sum[0] += counts[kGbufMdiOffLod0Draws + 0u];
+    gbuf_readback_stats_.lod_draws_sum[1] += counts[kGbufMdiOffLod0Draws + 1u];
+    gbuf_readback_stats_.lod_draws_sum[2] += counts[kGbufMdiOffLod0Draws + 2u];
+    gbuf_readback_stats_.dist_culled_draws_sum += counts[kGbufMdiOffDistCulled];
     ++gbuf_readback_stats_.frames_readback;
     slot.has_pending_readback = false;
     slot.last_hiz_active = false;
@@ -2608,6 +2632,7 @@ bool StaticMeshRegistry::AcquireGbufCullRingSlot(GbufMdiRingSlot& out_slot,
     out_slot.frame_ubo_buf = slot.frame_ubo_buf ? slot.frame_ubo_buf->Handle() : vk::Buffer{};
     out_slot.indirect_cmd_buf = slot.indirect_cmd_buf->Handle();
     out_slot.visible_inst_buf = slot.visible_inst_buf->Handle();
+    out_slot.sort_pairs_buf = slot.sort_pairs_buf ? slot.sort_pairs_buf->Handle() : vk::Buffer{};
     out_slot.draw_count_buf = slot.draw_count_buf->Handle();
     out_slot.phase2_candidates_buf =
         slot.phase2_candidates_buf ? slot.phase2_candidates_buf->Handle() : vk::Buffer{};
@@ -2658,10 +2683,10 @@ void StaticMeshRegistry::FlushGbufFrameUboBuffer(u32 ring_idx) noexcept {
 }
 
 void StaticMeshRegistry::MarkGbufCullRingSlotUsed(u32 ring_idx, u64 submit_tick,
-                                                  bool hiz_active) noexcept {
+                                                  bool hiz_active, bool has_readback) noexcept {
     if (ring_idx < kGbufMdiCullRingSlots) {
         gbuf_ring_[ring_idx].last_used_tick = submit_tick;
-        gbuf_ring_[ring_idx].has_pending_readback = true;
+        gbuf_ring_[ring_idx].has_pending_readback = has_readback;
         gbuf_ring_[ring_idx].last_hiz_active = hiz_active;
     }
 }

@@ -15,12 +15,15 @@
 #include "bbport_settings.h"
 #include "bbgpu/shaders/gbuf_cull_comp.h"
 #include "bbgpu/shaders/gbuf_hiz_build_comp.h"
+#include "bbgpu/shaders/gbuf_sort_comp.h"
 #include "bbgpu/shaders/gbuf_mdi_1l_frag.h"
+#include "bbgpu/shaders/gbuf_mdi_1l_vert.h"
 #include "bbgpu/shaders/gbuf_mdi_2l_alb_frag.h"
+#include "bbgpu/shaders/gbuf_mdi_2l_alb_vert.h"
 #include "bbgpu/shaders/gbuf_mdi_2l_full_frag.h"
+#include "bbgpu/shaders/gbuf_mdi_2l_full_vert.h"
 #include "bbgpu/shaders/gbuf_mdi_cutout_1l_frag.h"
 #include "bbgpu/shaders/gbuf_mdi_depth_vert.h"
-#include "bbgpu/shaders/gbuf_mdi_vert.h"
 #include "bbgpu/shaders/point_light_hiz_cull_comp.h"
 #include "render/pipeline_cache.h"
 #include "render/runtime.h"
@@ -45,6 +48,12 @@ struct GbufCullPushConstants {
     u32 bisect_pin_count; // 0 = no pinned (inst_id, mesh_id) skips
 };
 static_assert(sizeof(GbufCullPushConstants) == 28u);
+
+struct GbufSortPushConstants {
+    u32 max_draws_per_bucket;
+    u32 num_buckets;
+};
+static_assert(sizeof(GbufSortPushConstants) == 8u);
 
 constexpr u64 kBisectPinsSlotBytes = static_cast<u64>(kMaxGbufMdiPinnedDraws) * 2u * sizeof(u32);
 static_assert(kBisectPinsSlotBytes == 512u);
@@ -94,7 +103,12 @@ VkGbufMdiPass::VkGbufMdiPass(const Instance& instance_, Scheduler& scheduler_, R
                              PipelineCache* pipeline_cache)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, registry{registry_},
       bindless{bindless_}, pipeline_cache_{pipeline_cache}, mode_{GetGbufMdiMode()},
-      depth_prepass_env_enabled_{GetGbufDepthPrepassEnvEnabled()} {
+      depth_prepass_env_enabled_{GetGbufDepthPrepassEnvEnabled()},
+      depth_prepass_locked_off_{GetGbufDepthPrepassEnvLockedOff()} {
+    if (depth_prepass_env_enabled_) {
+        BbSettings::Get().dbg_gbuf_mdi_depth_prepass_force_off.store(false,
+                                                                     std::memory_order_relaxed);
+    }
     std::scoped_lock lk{g_gbuf_mdi_inst_mutex};
     g_gbuf_mdi_active = this;
 }
@@ -310,17 +324,27 @@ void VkGbufMdiPass::PollPointLightHiZReadbacks() {
     }
     if (best_idx >= 0 && best_gen > pl_hiz_last_published_gen_) {
         pl_hiz_last_published_gen_ = best_gen;
+        const auto& best_slot = pl_hiz_slots_[static_cast<size_t>(best_idx)];
         BbGuestHooks::DynShadowHizResult res{};
         res.query_gen = best_gen;
         res.vis_mask = best_vis_mask;
         res.count = best_count;
-        res.slot_ids = pl_hiz_slots_[static_cast<size_t>(best_idx)].slot_ids;
+        res.slot_ids = best_slot.slot_ids;
         BbGuestHooks::PublishDynShadowHizResult(res);
+
+        // Cache completed GPU result for zero-dispatch reuse on stationary Hi-Z frames.
+        pl_hiz_cache_.valid = true;
+        pl_hiz_cache_.hiz_build_gen = best_slot.hiz_build_gen;
+        pl_hiz_cache_.count = best_count;
+        pl_hiz_cache_.vis_mask = best_vis_mask;
+        pl_hiz_cache_.slot_ids = best_slot.slot_ids;
+        pl_hiz_cache_.spheres = best_slot.spheres;
     }
 }
 
 void VkGbufMdiPass::RecordPointLightHiZCull(const GbufMdiFrameSubmit& frame,
-                                            const std::array<float, 3>& cur_eye) {
+                                            const std::array<float, 3>& cur_eye,
+                                            bool hiz_rebuilt_this_frame) {
     PollPointLightHiZReadbacks();
     if (!hiz_pyramid_in_read_layout_ || !hiz_full_view_ || hiz_dims_.mip0_w == 0u ||
         hiz_dims_.mip0_h == 0u || hiz_dims_.mip_count == 0u) {
@@ -330,6 +354,42 @@ void VkGbufMdiPass::RecordPointLightHiZCull(const GbufMdiFrameSubmit& frame,
     if (!BbGuestHooks::ConsumeDynShadowHizQuery(query) || query.count == 0u) {
         return;
     }
+    const u32 count = std::min<u32>(query.count, 64u);
+
+    // W4-3 Stationary Point-Light Hi-Z Cache: when the camera & static Hi-Z pyramid did not change
+    // AND every queried light `{slot_id, sphere_xyz_r}` matches within 1 mm, re-publish the exact
+    // cached GPU visibility mask on CPU 3 (0 compute dispatch, 0 mid-GBuf eHost/eCompute barriers!).
+    if (!hiz_rebuilt_this_frame && pl_hiz_cache_.valid &&
+        pl_hiz_cache_.hiz_build_gen == hiz_build_gen_ && pl_hiz_cache_.count == count) {
+        bool same_lights = true;
+        for (u32 i = 0u; i < count; ++i) {
+            if (query.slot_ids[i] != pl_hiz_cache_.slot_ids[i]) {
+                same_lights = false;
+                break;
+            }
+            const float* a = query.spheres.data() + static_cast<size_t>(i) * 4u;
+            const auto& b = pl_hiz_cache_.spheres[i];
+            if (std::fabs(a[0] - b[0]) > 1.0e-3f || std::fabs(a[1] - b[1]) > 1.0e-3f ||
+                std::fabs(a[2] - b[2]) > 1.0e-3f || std::fabs(a[3] - b[3]) > 1.0e-3f) {
+                same_lights = false;
+                break;
+            }
+        }
+        if (same_lights) {
+            ++pl_hiz_cache_hits_;
+            if (query.query_gen > pl_hiz_last_published_gen_) {
+                pl_hiz_last_published_gen_ = query.query_gen;
+                BbGuestHooks::DynShadowHizResult res{};
+                res.query_gen = query.query_gen;
+                res.vis_mask = pl_hiz_cache_.vis_mask;
+                res.count = count;
+                res.slot_ids = query.slot_ids;
+                BbGuestHooks::PublishDynShadowHizResult(res);
+            }
+            return;
+        }
+    }
+
     if (!EnsurePointLightHiZResources()) {
         return;
     }
@@ -345,7 +405,6 @@ void VkGbufMdiPass::RecordPointLightHiZCull(const GbufMdiFrameSubmit& frame,
         return; // All 8 ring slots still in-flight -> skip cleanly without ever stalling CPU 3.
     }
 
-    const u32 count = std::min<u32>(query.count, 64u);
     const vk::DeviceSize slot_offset =
         static_cast<vk::DeviceSize>(chosen) * sizeof(PointLightHiZSlotGpu);
     auto* gpu_slot = reinterpret_cast<PointLightHiZSlotGpu*>(pl_hiz_ring_mapped_ + slot_offset);
@@ -445,8 +504,10 @@ void VkGbufMdiPass::RecordPointLightHiZCull(const GbufMdiFrameSubmit& frame,
     slot.in_flight = true;
     slot.submit_tick = scheduler.CurrentTick();
     slot.query_gen = query.query_gen;
+    slot.hiz_build_gen = hiz_build_gen_;
     slot.count = count;
     slot.slot_ids = query.slot_ids;
+    std::memcpy(slot.spheres.data(), query.spheres.data(), static_cast<size_t>(count) * 16u);
     pl_hiz_next_slot_ = (chosen + 1u) % kPointLightHiZRingSlots;
 }
 
@@ -512,8 +573,8 @@ bool VkGbufMdiPass::EnsurePipelines() {
     const vk::Device dev = instance.GetDevice();
 
     // 1. Compute culling pipeline (`gbuf_cull.comp`): Set 0 push descriptors
-    //    (10 SSBOs [0..9] + 1 sampled Hi-Z texture [10] + EntityLod SSBO [11] + BisectPins SSBO [12] + 28 B push constants).
-    std::array<vk::DescriptorSetLayoutBinding, 13> cull_bindings{};
+    //    (10 SSBOs [0..9] + 1 sampled Hi-Z texture [10] + EntityLod [11] + BisectPins [12] + SortPairs [13] + 28 B PC).
+    std::array<vk::DescriptorSetLayoutBinding, 14> cull_bindings{};
     for (u32 i = 0; i < 10u; ++i) {
         cull_bindings[i] = {
             .binding = i,
@@ -536,6 +597,12 @@ bool VkGbufMdiPass::EnsurePipelines() {
     };
     cull_bindings[12] = {
         .binding = 12u,
+        .descriptorType = vk::DescriptorType::eStorageBuffer,
+        .descriptorCount = 1u,
+        .stageFlags = vk::ShaderStageFlagBits::eCompute,
+    };
+    cull_bindings[13] = {
+        .binding = 13u,
         .descriptorType = vk::DescriptorType::eStorageBuffer,
         .descriptorCount = 1u,
         .stageFlags = vk::ShaderStageFlagBits::eCompute,
@@ -620,6 +687,71 @@ bool VkGbufMdiPass::EnsurePipelines() {
             pipeline_cache_->NoteExternalPipelineCompiled();
         }
         Vulkan::SetObjectName(dev, *cull_pipeline_, "GbufMdiCullPipeline");
+    }
+
+    // 1a-ii. Wave 5 Front-to-Back LDS Bitonic Sort + MDI Emit pipeline (`gbuf_sort.comp`).
+    {
+        std::array<vk::DescriptorSetLayoutBinding, 6> sort_bindings{};
+        for (u32 i = 0u; i < 6u; ++i) {
+            sort_bindings[i] = {
+                .binding = i,
+                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .descriptorCount = 1u,
+                .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            };
+        }
+        auto [rdsl, sdsl] = dev.createDescriptorSetLayoutUnique(vk::DescriptorSetLayoutCreateInfo{
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = static_cast<u32>(sort_bindings.size()),
+            .pBindings = sort_bindings.data(),
+        });
+        if (rdsl != vk::Result::eSuccess) {
+            return false;
+        }
+        sort_dsl_ = std::move(sdsl);
+
+        const vk::PushConstantRange spc_range{
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            .offset = 0u,
+            .size = sizeof(GbufSortPushConstants),
+        };
+        const vk::DescriptorSetLayout sset0 = *sort_dsl_;
+        auto [rpl, spl] = dev.createPipelineLayoutUnique(vk::PipelineLayoutCreateInfo{
+            .setLayoutCount = 1u,
+            .pSetLayouts = &sset0,
+            .pushConstantRangeCount = 1u,
+            .pPushConstantRanges = &spc_range,
+        });
+        if (rpl != vk::Result::eSuccess) {
+            return false;
+        }
+        sort_pipe_layout_ = std::move(spl);
+
+        const vk::ShaderModule smod = CompileSPV(GBUF_SORT_COMP, dev);
+        if (!smod) {
+            return false;
+        }
+        const vk::PipelineCache vk_cache =
+            pipeline_cache_ ? pipeline_cache_->GetVkPipelineCache() : vk::PipelineCache{};
+        auto [rpipe, spipe] = dev.createComputePipelineUnique(
+            vk_cache, vk::ComputePipelineCreateInfo{
+                          .stage =
+                              {
+                                  .stage = vk::ShaderStageFlagBits::eCompute,
+                                  .module = smod,
+                                  .pName = "main",
+                              },
+                          .layout = *sort_pipe_layout_,
+                      });
+        dev.destroyShaderModule(smod);
+        if (rpipe != vk::Result::eSuccess) {
+            return false;
+        }
+        sort_pipeline_ = std::move(spipe);
+        if (pipeline_cache_) {
+            pipeline_cache_->NoteExternalPipelineCompiled();
+        }
+        Vulkan::SetObjectName(dev, *sort_pipeline_, "GbufMdiSortPipeline");
     }
 
     // 1b. Autonomous Forward-Z Max-Z Hi-Z pyramid builder (`gbuf_hiz_build.comp`) + 1x1 dummy
@@ -845,7 +977,7 @@ bool VkGbufMdiPass::EnsureHiZPyramid(u32 src_w, u32 src_h) {
     if (!hiz_r32f_storage_supported_ || !hiz_build_pipeline_ || src_w == 0u || src_h == 0u) {
         return false;
     }
-    const HiZPyramidDims want = ComputeHiZMip0Size(src_w, src_h);
+    const HiZPyramidDims want = ComputeHiZMip0Size(src_w, src_h, instance.IsTightVramDevice());
     if (want.mip_count == 0u || want.mip_count > hiz_mip_views_.size()) {
         return false;
     }
@@ -1009,8 +1141,9 @@ void VkGbufMdiPass::RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sa
 
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, build_pipe);
 
-        // 2. Pass A (`mode = 0`): Conservative non-PoT box-max (`textureGather` 2x2) into Mip 0 + LDS SPD Mips 1..4.
-        const u32 pass_a_mips = std::min<u32>(5u, dims.mip_count);
+        // 2. Pass A (`mode = 0`): Conservative non-PoT box-max (`textureGather` 2x2) into Mip 0 +
+        //    LDS SPD Mips 1..5 (`6` mips in 1 dispatch: `2048x1024 -> 64x32` with `64x32` WGs).
+        const u32 pass_a_mips = std::min<u32>(6u, dims.mip_count);
         const std::array<vk::DescriptorImageInfo, 7> img_a{{
             {hiz_sampler, depth_sampled_view, vk::ImageLayout::eShaderReadOnlyOptimal},
             {VK_NULL_HANDLE, mip_views[0], vk::ImageLayout::eGeneral},
@@ -1018,7 +1151,7 @@ void VkGbufMdiPass::RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sa
             {VK_NULL_HANDLE, mip_views[std::min<u32>(2u, max_mip)], vk::ImageLayout::eGeneral},
             {VK_NULL_HANDLE, mip_views[std::min<u32>(3u, max_mip)], vk::ImageLayout::eGeneral},
             {VK_NULL_HANDLE, mip_views[std::min<u32>(4u, max_mip)], vk::ImageLayout::eGeneral},
-            {VK_NULL_HANDLE, mip_views[std::min<u32>(4u, max_mip)], vk::ImageLayout::eGeneral},
+            {VK_NULL_HANDLE, mip_views[std::min<u32>(5u, max_mip)], vk::ImageLayout::eGeneral},
         }};
         std::array<vk::WriteDescriptorSet, 7> writes_a{};
         for (u32 i = 0u; i < 7u; ++i) {
@@ -1045,9 +1178,9 @@ void VkGbufMdiPass::RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sa
                              &pc_a);
         cmdbuf.dispatch((dims.mip0_w + 31u) / 32u, (dims.mip0_h + 31u) / 32u, 1u);
 
-        // 3. Pass B (`mode = 1`): Single 1x1x1 workgroup reducing Mip 4 (<=64x32) down to 1x1.
-        if (dims.mip_count > 5u) {
-            const vk::ImageMemoryBarrier2 mip4_barrier{
+        // 3. Pass B (`mode = 1`): Single 1x1x1 workgroup reducing Mip 5 (<=64x32) through Mips 6..11 down to 1x1.
+        if (dims.mip_count > 6u) {
+            const vk::ImageMemoryBarrier2 mip5_barrier{
                 .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                 .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
                 .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
@@ -1055,22 +1188,22 @@ void VkGbufMdiPass::RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sa
                 .oldLayout = vk::ImageLayout::eGeneral,
                 .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
                 .image = hiz_img,
-                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 4u, 1u, 0u, 1u},
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 5u, 1u, 0u, 1u},
             };
             cmdbuf.pipelineBarrier2(vk::DependencyInfo{
                 .imageMemoryBarrierCount = 1u,
-                .pImageMemoryBarriers = &mip4_barrier,
+                .pImageMemoryBarriers = &mip5_barrier,
             });
 
-            const u32 pass_b_mips = dims.mip_count - 5u;
+            const u32 pass_b_mips = dims.mip_count - 6u;
             const std::array<vk::DescriptorImageInfo, 7> img_b{{
-                {hiz_sampler, mip_views[4], vk::ImageLayout::eShaderReadOnlyOptimal},
-                {VK_NULL_HANDLE, mip_views[std::min<u32>(5u, max_mip)], vk::ImageLayout::eGeneral},
+                {hiz_sampler, mip_views[5], vk::ImageLayout::eShaderReadOnlyOptimal},
                 {VK_NULL_HANDLE, mip_views[std::min<u32>(6u, max_mip)], vk::ImageLayout::eGeneral},
                 {VK_NULL_HANDLE, mip_views[std::min<u32>(7u, max_mip)], vk::ImageLayout::eGeneral},
                 {VK_NULL_HANDLE, mip_views[std::min<u32>(8u, max_mip)], vk::ImageLayout::eGeneral},
                 {VK_NULL_HANDLE, mip_views[std::min<u32>(9u, max_mip)], vk::ImageLayout::eGeneral},
                 {VK_NULL_HANDLE, mip_views[std::min<u32>(10u, max_mip)], vk::ImageLayout::eGeneral},
+                {VK_NULL_HANDLE, mip_views[std::min<u32>(11u, max_mip)], vk::ImageLayout::eGeneral},
             }};
             std::array<vk::WriteDescriptorSet, 7> writes_b{};
             for (u32 i = 0u; i < 7u; ++i) {
@@ -1083,10 +1216,10 @@ void VkGbufMdiPass::RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sa
                 };
             }
             const GbufHiZBuildPushConstants pc_b{
-                .src_w = std::max<u32>(1u, dims.mip0_w >> 4u),
-                .src_h = std::max<u32>(1u, dims.mip0_h >> 4u),
-                .dst0_w = std::max<u32>(1u, dims.mip0_w >> 5u),
-                .dst0_h = std::max<u32>(1u, dims.mip0_h >> 5u),
+                .src_w = std::max<u32>(1u, dims.mip0_w >> 5u),
+                .src_h = std::max<u32>(1u, dims.mip0_h >> 5u),
+                .dst0_w = std::max<u32>(1u, dims.mip0_w >> 6u),
+                .dst0_h = std::max<u32>(1u, dims.mip0_h >> 6u),
                 .gen_mips = pass_b_mips,
                 .mode = 1u,
                 .pad0 = 0u,
@@ -1097,7 +1230,7 @@ void VkGbufMdiPass::RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sa
                                  &pc_b);
             cmdbuf.dispatch(1u, 1u, 1u);
 
-            // Transition remaining Hi-Z mips (0..3 and 5..max_mip; mip 4 already ReadOnly) + restore depth!
+            // Transition remaining Hi-Z mips (0..4 and 6..max_mip; mip 5 already ReadOnly) + restore depth!
             const std::array<vk::ImageMemoryBarrier2, 3> post_barriers{{
                 {
                     .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
@@ -1107,7 +1240,7 @@ void VkGbufMdiPass::RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sa
                     .oldLayout = vk::ImageLayout::eGeneral,
                     .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
                     .image = hiz_img,
-                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, 4u, 0u, 1u},
+                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, 5u, 0u, 1u},
                 },
                 {
                     .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
@@ -1117,7 +1250,7 @@ void VkGbufMdiPass::RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sa
                     .oldLayout = vk::ImageLayout::eGeneral,
                     .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
                     .image = hiz_img,
-                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 5u, pass_b_mips, 0u, 1u},
+                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 6u, pass_b_mips, 0u, 1u},
                 },
                 {
                     .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
@@ -1194,15 +1327,19 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
     const vk::Device dev = instance.GetDevice();
     const vk::ShaderModule vs_depth_mod =
         use_depth_prepass ? CompileSPV(GBUF_MDI_DEPTH_VERT, dev) : vk::ShaderModule{};
-    const vk::ShaderModule vs_mod = CompileSPV(GBUF_MDI_VERT, dev);
+    const vk::ShaderModule vs_1l_mod = CompileSPV(GBUF_MDI_1L_VERT, dev);
+    const vk::ShaderModule vs_2l_alb_mod = CompileSPV(GBUF_MDI_2L_ALB_VERT, dev);
+    const vk::ShaderModule vs_2l_full_mod = CompileSPV(GBUF_MDI_2L_FULL_VERT, dev);
     const vk::ShaderModule fs_1l_mod = CompileSPV(GBUF_MDI_1L_FRAG, dev);
     const vk::ShaderModule fs_2l_alb_mod = CompileSPV(GBUF_MDI_2L_ALB_FRAG, dev);
     const vk::ShaderModule fs_2l_full_mod = CompileSPV(GBUF_MDI_2L_FULL_FRAG, dev);
     const vk::ShaderModule fs_cutout_1l_mod = CompileSPV(GBUF_MDI_CUTOUT_1L_FRAG, dev);
-    if ((use_depth_prepass && !vs_depth_mod) || !vs_mod || !fs_1l_mod || !fs_2l_alb_mod ||
-        !fs_2l_full_mod || !fs_cutout_1l_mod) {
+    if ((use_depth_prepass && !vs_depth_mod) || !vs_1l_mod || !vs_2l_alb_mod || !vs_2l_full_mod ||
+        !fs_1l_mod || !fs_2l_alb_mod || !fs_2l_full_mod || !fs_cutout_1l_mod) {
         if (vs_depth_mod) dev.destroyShaderModule(vs_depth_mod);
-        if (vs_mod) dev.destroyShaderModule(vs_mod);
+        if (vs_1l_mod) dev.destroyShaderModule(vs_1l_mod);
+        if (vs_2l_alb_mod) dev.destroyShaderModule(vs_2l_alb_mod);
+        if (vs_2l_full_mod) dev.destroyShaderModule(vs_2l_full_mod);
         if (fs_1l_mod) dev.destroyShaderModule(fs_1l_mod);
         if (fs_2l_alb_mod) dev.destroyShaderModule(fs_2l_alb_mod);
         if (fs_2l_full_mod) dev.destroyShaderModule(fs_2l_full_mod);
@@ -1305,26 +1442,14 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
         .pDynamicStates = dyn_states.data(),
     };
 
-    auto build_one = [&](u32 vertex_mode, vk::ShaderModule fs_mod, bool cull_none,
+    auto build_one = [&](vk::ShaderModule vs_mod_variant, vk::ShaderModule fs_mod, bool cull_none,
                          const vk::PipelineDepthStencilStateCreateInfo& ds_state,
                          const char* dbg_name) -> vk::UniquePipeline {
-        const vk::SpecializationMapEntry spec_entry{
-            .constantID = 0u,
-            .offset = 0u,
-            .size = sizeof(u32),
-        };
-        const vk::SpecializationInfo spec_info{
-            .mapEntryCount = 1u,
-            .pMapEntries = &spec_entry,
-            .dataSize = sizeof(u32),
-            .pData = &vertex_mode,
-        };
         const std::array<vk::PipelineShaderStageCreateInfo, 2> stages{{
             {
                 .stage = vk::ShaderStageFlagBits::eVertex,
-                .module = vs_mod,
+                .module = vs_mod_variant,
                 .pName = "main",
-                .pSpecializationInfo = &spec_info,
             },
             {
                 .stage = vk::ShaderStageFlagBits::eFragment,
@@ -1434,17 +1559,19 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
 
     auto pdb = build_depth_only(false, "GbufMdiPipe_DepthPrePass_CullBack");
     auto pdn = build_depth_only(true, "GbufMdiPipe_DepthPrePass_CullNone");
-    auto p1b = build_one(0u, fs_1l_mod, false, ds_opaque, "GbufMdiPipe_1L_CullBack");
-    auto p1n = build_one(0u, fs_1l_mod, true, ds_opaque, "GbufMdiPipe_1L_CullNone");
-    auto p2ab = build_one(1u, fs_2l_alb_mod, false, ds_opaque, "GbufMdiPipe_2LAlb_CullBack");
-    auto p2an = build_one(1u, fs_2l_alb_mod, true, ds_opaque, "GbufMdiPipe_2LAlb_CullNone");
-    auto p2fb = build_one(2u, fs_2l_full_mod, false, ds_opaque, "GbufMdiPipe_2LFull_CullBack");
-    auto p2fn = build_one(2u, fs_2l_full_mod, true, ds_opaque, "GbufMdiPipe_2LFull_CullNone");
-    auto pcb = build_one(0u, fs_cutout_1l_mod, false, ds_cutout, "GbufMdiPipe_Cutout1L_CullBack");
-    auto pcn = build_one(0u, fs_cutout_1l_mod, true, ds_cutout, "GbufMdiPipe_Cutout1L_CullNone");
+    auto p1b = build_one(vs_1l_mod, fs_1l_mod, false, ds_opaque, "GbufMdiPipe_1L_CullBack");
+    auto p1n = build_one(vs_1l_mod, fs_1l_mod, true, ds_opaque, "GbufMdiPipe_1L_CullNone");
+    auto p2ab = build_one(vs_2l_alb_mod, fs_2l_alb_mod, false, ds_opaque, "GbufMdiPipe_2LAlb_CullBack");
+    auto p2an = build_one(vs_2l_alb_mod, fs_2l_alb_mod, true, ds_opaque, "GbufMdiPipe_2LAlb_CullNone");
+    auto p2fb = build_one(vs_2l_full_mod, fs_2l_full_mod, false, ds_opaque, "GbufMdiPipe_2LFull_CullBack");
+    auto p2fn = build_one(vs_2l_full_mod, fs_2l_full_mod, true, ds_opaque, "GbufMdiPipe_2LFull_CullNone");
+    auto pcb = build_one(vs_1l_mod, fs_cutout_1l_mod, false, ds_cutout, "GbufMdiPipe_Cutout1L_CullBack");
+    auto pcn = build_one(vs_1l_mod, fs_cutout_1l_mod, true, ds_cutout, "GbufMdiPipe_Cutout1L_CullNone");
 
     if (vs_depth_mod) dev.destroyShaderModule(vs_depth_mod);
-    dev.destroyShaderModule(vs_mod);
+    dev.destroyShaderModule(vs_1l_mod);
+    dev.destroyShaderModule(vs_2l_alb_mod);
+    dev.destroyShaderModule(vs_2l_full_mod);
     dev.destroyShaderModule(fs_1l_mod);
     dev.destroyShaderModule(fs_2l_alb_mod);
     dev.destroyShaderModule(fs_2l_full_mod);
@@ -1519,7 +1646,8 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
 }
 
 bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_audit,
-                                 const GbufMdiRenderTargets* render_targets) {
+                                 const GbufMdiRenderTargets* render_targets,
+                                 GbufMdiInlineOverlay* inline_overlay) {
     PollPointLightHiZReadbacks();
     if (!IsEnabled()) {
         return false;
@@ -1603,13 +1731,20 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         target_ok_now;
 
     const bool want_depth_prepass = IsGbufDepthPrepassEffective(
-        depth_prepass_env_enabled_,
+        !depth_prepass_locked_off_,
         BbSettings::Get().dbg_gbuf_mdi_depth_prepass_force_off.load(std::memory_order_relaxed));
     bool can_render_active = false;
     if (want_render_active) {
         can_render_active = EnsureGraphicsPipelines(render_targets->color_formats,
                                                     render_targets->depth_format,
                                                     render_targets->motion_mrt, want_depth_prepass);
+        if (can_render_active && want_depth_prepass) {
+            // Also warm up standard `eLessOrEqual` + `depthWrite=true` PSOs so Phase-2
+            // disoccluded draws render in 1 single pass without `GbufMdi:DepthPrePassP2` (DC-6).
+            (void)EnsureGraphicsPipelines(render_targets->color_formats,
+                                          render_targets->depth_format,
+                                          render_targets->motion_mrt, /*use_depth_prepass=*/false);
+        }
     }
     stats_.last_rendered_active = can_render_active;
     stats_.last_depth_prepass_active = can_render_active && want_depth_prepass;
@@ -1689,6 +1824,96 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         hiz_active && prev_hiz_valid_ && hiz_pyramid_in_read_layout_ &&
         static_cast<bool>(hiz_full_view_) && ring.cull_view_p2_mapped != nullptr;
 
+    // B2-4 + W4-3: Stationary-camera Hi-Z & Phase-2 skip (jitter-invariant + translation-safe).
+    // Compare both camera position `eye_xyz` AND un-jittered ViewProj (orthogonalizing `vp_row0/1`
+    // against `cam_fwd = normalize(vp_row3.xyz)` strips subpixel projection jitter cleanly, which
+    // `gbuf_cull.comp`'s ±0.5 mip0-texel margin already absorbs conservatively) plus static entity
+    // active/resolved-LOD/gen bits (ignoring `raw_lod` hysteresis bits 3..5). Refresh every 32
+    // stationary frames (~10x/s at 300 FPS) to guarantee zero stale occluders.
+    bool eye_same = false;
+    bool vp_same = false;
+    if (use_prev_hiz) {
+        eye_same = std::fabs(cur_eye[0] - prev_eye_xyz_[0]) <= 1.0e-4f &&
+                   std::fabs(cur_eye[1] - prev_eye_xyz_[1]) <= 1.0e-4f &&
+                   std::fabs(cur_eye[2] - prev_eye_xyz_[2]) <= 1.0e-4f;
+        auto rows_eq = [](const float a[4], const std::array<float, 4>& b, float eps) noexcept {
+            return std::fabs(a[0] - b[0]) <= eps && std::fabs(a[1] - b[1]) <= eps &&
+                   std::fabs(a[2] - b[2]) <= eps && std::fabs(a[3] - b[3]) <= eps;
+        };
+        if (rows_eq(frame.vp_row2, prev_vp_row2_, 1.0e-5f) &&
+            rows_eq(frame.vp_row3, prev_vp_row3_, 1.0e-5f)) {
+            const float fx = frame.vp_row3[0];
+            const float fy = frame.vp_row3[1];
+            const float fz = frame.vp_row3[2];
+            const float flen_sq = fx * fx + fy * fy + fz * fz;
+            if (flen_sq > 1.0e-8f) {
+                const float inv_f2 = 1.0f / flen_sq;
+                auto orth_eq = [&](const float a[4], const std::array<float, 4>& b) noexcept {
+                    const float ja = (a[0] * fx + a[1] * fy + a[2] * fz) * inv_f2;
+                    const float jb = (b[0] * fx + b[1] * fy + b[2] * fz) * inv_f2;
+                    const float ax = a[0] - ja * fx, ay = a[1] - ja * fy, az = a[2] - ja * fz;
+                    const float bx = b[0] - jb * fx, by = b[1] - jb * fy, bz = b[2] - jb * fz;
+                    return std::fabs(ax - bx) <= 1.0e-5f && std::fabs(ay - by) <= 1.0e-5f &&
+                           std::fabs(az - bz) <= 1.0e-5f && std::fabs(a[3] - b[3]) <= 1.0e-5f;
+                };
+                vp_same = orth_eq(frame.vp_row0, prev_vp_row0_) &&
+                          orth_eq(frame.vp_row1, prev_vp_row1_);
+            } else {
+                vp_same = rows_eq(frame.vp_row0, prev_vp_row0_, 1.0e-5f) &&
+                          rows_eq(frame.vp_row1, prev_vp_row1_, 1.0e-5f);
+            }
+        }
+    }
+    u64 cur_state_hash = static_cast<u64>(inst_count) * 0x9e3779b97f4a7c15ULL;
+    if (entity_states_valid && scratch_entity_states_ && entity_states_hw > 0u) {
+        const u32* es = scratch_entity_states_.get();
+        for (u32 ei = 0u; ei < entity_states_hw; ++ei) {
+            const u32 masked_es = es[ei] & ~0x38u; // Mask out raw_lod hysteresis bits [3..5]
+            cur_state_hash ^= static_cast<u64>(masked_es) + 0x9e3779b97f4a7c15ULL +
+                              (cur_state_hash << 6u) + (cur_state_hash >> 2u);
+        }
+    }
+    const bool inst_same = (inst_count == prev_hiz_inst_count_);
+    const bool state_same = (cur_state_hash == prev_hiz_state_hash_);
+    const bool streak_ok = (prev_hiz_stationary_streak_ < 31u);
+    const bool skip_stationary_hiz_and_p2 =
+        use_prev_hiz && eye_same && vp_same && inst_same && state_same && streak_ok;
+    if (use_prev_hiz) {
+        if (skip_stationary_hiz_and_p2) {
+            ++hiz_skip_hits_;
+        } else if (!eye_same) {
+            ++hiz_skip_fail_eye_;
+        } else if (!vp_same) {
+            ++hiz_skip_fail_vp_;
+        } else if (!inst_same) {
+            ++hiz_skip_fail_inst_;
+        } else if (!state_same) {
+            ++hiz_skip_fail_state_;
+        } else {
+            ++hiz_skip_fail_streak_;
+        }
+    }
+    const bool run_phase2_hiz = use_prev_hiz && !skip_stationary_hiz_and_p2;
+
+    // Throttle GPU->Host stats readback copies (DC-4) AND gate telemetry-only atomics in
+    // `gbuf_cull.comp` (`kGbufCullFlagWriteStats`): always in DryRunAudit, on first frame,
+    // every 100 ms during `[AB-SNAPSHOT]`, or every 500 ms in Active mode (0 PCIe copies and
+    // 0 telemetry L2 atomic contention on >98% of steady frames!).
+    const u64 rb_now_ns = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    const bool ab_snap_active =
+        settings.dbg_ab_snapshot_active.load(std::memory_order_relaxed);
+    const bool need_rb_copy =
+        static_cast<bool>(ring.draw_count_readback_buf) &&
+        ((mode_ == GbufMdiMode::DryRunAudit) || (last_rb_copy_ns_ == 0u) ||
+         (ab_snap_active && (rb_now_ns - last_rb_copy_ns_ >= 100'000'000ULL)) ||
+         (rb_now_ns - last_rb_copy_ns_ >= 500'000'000ULL));
+    if (need_rb_copy) {
+        last_rb_copy_ns_ = rb_now_ns;
+    }
+
     const bool gpu_lod_active =
         GetGbufLodEnvEnabled() &&
         settings.dbg_gbuf_mdi_gpu_lod_enable.load(std::memory_order_relaxed) &&
@@ -1698,6 +1923,16 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
     GpuGbufCullView cv = frame.cull;
     if (!gpu_lod_active) {
         cv.view_flags &= ~kGbufCullFlagGpuLod;
+    }
+    if (need_rb_copy) {
+        cv.view_flags |= kGbufCullFlagWriteStats;
+    } else {
+        cv.view_flags &= ~kGbufCullFlagWriteStats;
+    }
+    if (skip_stationary_hiz_and_p2) {
+        cv.view_flags |= kGbufCullFlagSkipPhase2;
+    } else {
+        cv.view_flags &= ~kGbufCullFlagSkipPhase2;
     }
     cv.max_draws_per_bucket = ring.max_draws_per_bucket;
     // Wave 1 Step 3.3a: all 4 static G-Buffer MDI buckets `{1L, 2LAlb, 2LFull, Cutout1L}` active.
@@ -1722,11 +1957,17 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
     }
     *ring.cull_view_mapped = cv;
 
-    if (use_prev_hiz && ring.cull_view_p2_mapped) {
+    if (run_phase2_hiz && ring.cull_view_p2_mapped) {
         GpuGbufCullView cv_p2 = frame.cull;
         if (!gpu_lod_active) {
             cv_p2.view_flags &= ~kGbufCullFlagGpuLod;
         }
+        if (need_rb_copy) {
+            cv_p2.view_flags |= kGbufCullFlagWriteStats;
+        } else {
+            cv_p2.view_flags &= ~kGbufCullFlagWriteStats;
+        }
+        cv_p2.view_flags &= ~kGbufCullFlagSkipPhase2;
         cv_p2.max_draws_per_bucket = ring.max_draws_per_bucket;
         cv_p2.bucket_enable_mask = kGbufMdiActiveBucketMask;
         std::memcpy(cv_p2.hiz_vp_row0, frame.vp_row0, 16u);
@@ -1751,23 +1992,20 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         std::memcpy(ubo.vp_row1, frame.vp_row1, 16u);
         std::memcpy(ubo.vp_row2, frame.vp_row2, 16u);
         std::memcpy(ubo.vp_row3, frame.vp_row3, 16u);
-        std::memcpy(ubo.inv_proj_row0, frame.inv_proj_row0, 16u);
-        std::memcpy(ubo.inv_proj_row1, frame.inv_proj_row1, 16u);
-        std::memcpy(ubo.inv_proj_row2, frame.inv_proj_row2, 16u);
-        std::memcpy(ubo.inv_proj_row3, frame.inv_proj_row3, 16u);
         ubo.eye_xyz_pad[0] = frame.cull.eye_xyz_near_sq[0];
         ubo.eye_xyz_pad[1] = frame.cull.eye_xyz_near_sq[1];
         ubo.eye_xyz_pad[2] = frame.cull.eye_xyz_near_sq[2];
         ubo.eye_xyz_pad[3] = 0.0f;
         std::memcpy(ubo.gparam_lm, frame.gparam_lm, 16u);
         std::memcpy(ubo.default_lm_tint_spec, frame.default_lm_tint_spec, 16u);
+        // Raw `mip_lod_bias` (`0.0f` at native, negative when DLSS/FSR/XeSS is active) for
+        // full-rate implicit `texture(..., uv, bias)` (B2-2).
         const float mip_bias = render_targets ? render_targets->mip_lod_bias : 0.0f;
-        const float lod_grad_scale = (mip_bias != 0.0f) ? std::exp2(mip_bias) : 1.0f;
         ubo.screen_size_pad[0] =
             render_targets ? static_cast<float>(render_targets->width) : frame.screen_size[0];
         ubo.screen_size_pad[1] =
             render_targets ? static_cast<float>(render_targets->height) : frame.screen_size[1];
-        ubo.screen_size_pad[2] = lod_grad_scale;
+        ubo.screen_size_pad[2] = mip_bias;
         ubo.screen_size_pad[3] = 0.0f;
         *ring.frame_ubo_mapped = ubo;
         registry.FlushGbufFrameUboBuffer(ring.ring_idx);
@@ -1958,20 +2196,27 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
 
     const vk::Pipeline cull_pipe = *cull_pipeline_;
     const vk::PipelineLayout cull_layout = *cull_pipe_layout_;
+    const vk::Pipeline sort_pipe = *sort_pipeline_;
+    const vk::PipelineLayout sort_layout = *sort_pipe_layout_;
     const vk::ImageView p1_hiz_view = use_prev_hiz ? hiz_full_view_ : *hiz_dummy_view_;
 
     const vk::Buffer bisect_pins_buf = bisect_pins_buf_;
+    const bool p1_needs_transfer = need_rb_copy && (!run_phase2_hiz || !can_render_active);
 
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
-        // Step 4.1c: Disjoint zero-init of `draw_counts[0..71]` + direct Phase 2 indirect dispatch
-        // init `{DispX=0, DispY=1, DispZ=1, CandCount=0, 0..}` at `[72..79]` (eliminates setup
-        // compute pass and setup_to_p2 barrier; `eDrawIndirect` ensures `{0,1,1}` visibility
-        // even when `cand_count == 0`).
-        cmdbuf.fillBuffer(ring.draw_count_buf, 0u, 72u * sizeof(u32), 0u);
-        const std::array<u32, 8> p2_init = {0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u};
-        cmdbuf.updateBuffer(ring.draw_count_buf, 72u * sizeof(u32), sizeof(p2_init),
-                            p2_init.data());
-        const vk::MemoryBarrier2 fill_to_comp{
+        // Step 4.1c + B2-3 + W4-3: On stationary no-readback frames only zero Phase-1 draw counts
+        // `[0..45]` (184 B, skipping `updateBuffer`); otherwise zero full draw_counts + Phase-2 init.
+        if (skip_stationary_hiz_and_p2 && !need_rb_copy) {
+            cmdbuf.fillBuffer(ring.draw_count_buf, 0u, kNumGbufMdiBuckets * sizeof(u32), 0u);
+        } else {
+            cmdbuf.fillBuffer(ring.draw_count_buf, 0u, kGbufMdiOffP2DispX * sizeof(u32), 0u);
+            std::array<u32, kGbufMdiDrawCountWords - kGbufMdiOffP2DispX> p2_init{};
+            p2_init[1] = 1u;
+            p2_init[2] = 1u;
+            cmdbuf.updateBuffer(ring.draw_count_buf, kGbufMdiOffP2DispX * sizeof(u32),
+                                sizeof(p2_init), p2_init.data());
+        }
+        const vk::BufferMemoryBarrier2 fill_to_comp{
             .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
             .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
             .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
@@ -1979,13 +2224,18 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
                              vk::AccessFlagBits2::eShaderStorageWrite |
                              vk::AccessFlagBits2::eIndirectCommandRead,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = ring.draw_count_buf,
+            .offset = 0u,
+            .size = VK_WHOLE_SIZE,
         };
         cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-            .memoryBarrierCount = 1u,
-            .pMemoryBarriers = &fill_to_comp,
+            .bufferMemoryBarrierCount = 1u,
+            .pBufferMemoryBarriers = &fill_to_comp,
         });
 
-        const std::array<vk::DescriptorBufferInfo, 12> buf_infos{{
+        const std::array<vk::DescriptorBufferInfo, 13> buf_infos{{
             {mesh_hot_buf, 0u, VK_WHOLE_SIZE},
             {mesh_cold_buf, 0u, VK_WHOLE_SIZE},
             {inst_buf, 0u, VK_WHOLE_SIZE},
@@ -1998,10 +2248,11 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             {ring.phase2_candidates_buf, 0u, VK_WHOLE_SIZE},
             {entity_lod_buf, 0u, VK_WHOLE_SIZE},
             {bisect_pins_buf, bisect_pins_slot_off, kBisectPinsSlotBytes},
+            {ring.sort_pairs_buf, 0u, VK_WHOLE_SIZE},
         }};
         const vk::DescriptorImageInfo hiz_info{
             VK_NULL_HANDLE, p1_hiz_view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        std::array<vk::WriteDescriptorSet, 13> writes{};
+        std::array<vk::WriteDescriptorSet, 14> writes{};
         for (u32 i = 0; i < 10u; ++i) {
             writes[i] = {
                 .dstBinding = i,
@@ -2028,6 +2279,12 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             .descriptorType = vk::DescriptorType::eStorageBuffer,
             .pBufferInfo = &buf_infos[11],
         };
+        writes[13] = {
+            .dstBinding = 13u,
+            .descriptorCount = 1u,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .pBufferInfo = &buf_infos[12],
+        };
 
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, cull_pipe);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, cull_layout, 0u, writes);
@@ -2035,22 +2292,59 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                              &pc_p1);
         cmdbuf.dispatch(groups_x, 1u, 1u);
 
-        const vk::MemoryBarrier2 comp_to_next{
-            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
-                            vk::PipelineStageFlagBits2::eVertexShader |
-                            vk::PipelineStageFlagBits2::eFragmentShader |
-                            vk::PipelineStageFlagBits2::eTransfer,
-            .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
-                             vk::AccessFlagBits2::eShaderStorageRead |
-                             vk::AccessFlagBits2::eTransferRead,
-        };
-        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-            .memoryBarrierCount = 1u,
-            .pMemoryBarriers = &comp_to_next,
-        });
-        if (!use_prev_hiz && ring.draw_count_readback_buf) {
+        if (can_render_active) {
+            // Wave 5: Make Phase-1 `sort_pairs` and `draw_counts` visible to `GbufMdi:Sort`
+            // (and make `draw_counts` visible to DrawIndirect / optional readback copy).
+            const std::array<vk::BufferMemoryBarrier2, 2> cull_to_sort{{
+                {
+                    .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                    .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                    .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .buffer = ring.sort_pairs_buf,
+                    .offset = 0u,
+                    .size = VK_WHOLE_SIZE,
+                },
+                {
+                    .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                    .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                    vk::PipelineStageFlagBits2::eDrawIndirect |
+                                    (p1_needs_transfer ? vk::PipelineStageFlagBits2::eTransfer
+                                                       : vk::PipelineStageFlagBits2{}),
+                    .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
+                                     vk::AccessFlagBits2::eIndirectCommandRead |
+                                     (p1_needs_transfer ? vk::AccessFlagBits2::eTransferRead
+                                                        : vk::AccessFlagBits2{}),
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .buffer = ring.draw_count_buf,
+                    .offset = 0u,
+                    .size = VK_WHOLE_SIZE,
+                },
+            }};
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .bufferMemoryBarrierCount = static_cast<u32>(cull_to_sort.size()),
+                .pBufferMemoryBarriers = cull_to_sort.data(),
+            });
+        } else if (p1_needs_transfer) {
+            const vk::BufferMemoryBarrier2 cull_to_rb{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = ring.draw_count_buf,
+                .offset = 0u,
+                .size = VK_WHOLE_SIZE,
+            };
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .bufferMemoryBarrierCount = 1u,
+                .pBufferMemoryBarriers = &cull_to_rb,
+            });
             const vk::BufferCopy rb_copy{
                 .srcOffset = 0u,
                 .dstOffset = ring.draw_count_readback_offset,
@@ -2059,6 +2353,79 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             cmdbuf.copyBuffer(ring.draw_count_buf, ring.draw_count_readback_buf, 1u, &rb_copy);
         }
     });
+
+    if (can_render_active) {
+        GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_GBuf_WorldAndChr);
+        if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
+            prof->Mark(0x9A720B09ULL, [] { return std::string{"GbufMdi:Sort [VULKAN-NATIVE]"}; });
+        }
+        const GbufSortPushConstants pc_sort{
+            .max_draws_per_bucket = ring.max_draws_per_bucket,
+            .num_buckets = kNumGbufMdiBuckets,
+        };
+        scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+            const std::array<vk::DescriptorBufferInfo, 6> sort_bufs{{
+                {mesh_hot_buf, 0u, VK_WHOLE_SIZE},
+                {inst_buf, 0u, VK_WHOLE_SIZE},
+                {ring.draw_count_buf, 0u, VK_WHOLE_SIZE},
+                {ring.sort_pairs_buf, 0u, VK_WHOLE_SIZE},
+                {ring.indirect_cmd_buf, 0u, VK_WHOLE_SIZE},
+                {ring.visible_inst_buf, 0u, VK_WHOLE_SIZE},
+            }};
+            std::array<vk::WriteDescriptorSet, 6> sort_writes{};
+            for (u32 i = 0u; i < 6u; ++i) {
+                sort_writes[i] = {
+                    .dstBinding = i,
+                    .descriptorCount = 1u,
+                    .descriptorType = vk::DescriptorType::eStorageBuffer,
+                    .pBufferInfo = &sort_bufs[i],
+                };
+            }
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, sort_pipe);
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, sort_layout, 0u,
+                                        sort_writes);
+            cmdbuf.pushConstants(sort_layout, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(pc_sort),
+                                 &pc_sort);
+            cmdbuf.dispatch(kNumGbufMdiBuckets, 1u, 1u);
+
+            const std::array<vk::BufferMemoryBarrier2, 2> sort_to_draw{{
+                {
+                    .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                    .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect,
+                    .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .buffer = ring.indirect_cmd_buf,
+                    .offset = 0u,
+                    .size = VK_WHOLE_SIZE,
+                },
+                {
+                    .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                    .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eVertexShader,
+                    .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .buffer = ring.visible_inst_buf,
+                    .offset = 0u,
+                    .size = VK_WHOLE_SIZE,
+                },
+            }};
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .bufferMemoryBarrierCount = static_cast<u32>(sort_to_draw.size()),
+                .pBufferMemoryBarriers = sort_to_draw.data(),
+            });
+            if (!run_phase2_hiz && need_rb_copy) {
+                const vk::BufferCopy rb_copy{
+                    .srcOffset = 0u,
+                    .dstOffset = ring.draw_count_readback_offset,
+                    .size = count_bytes,
+                };
+                cmdbuf.copyBuffer(ring.draw_count_buf, ring.draw_count_readback_buf, 1u, &rb_copy);
+            }
+        });
+    }
 
     // Phase B: Active 6-MRT / 7-MRT G-Buffer MDI Rendering (`1L` + `2LAlb` + `2LFull` + `Cutout1L`
     // + Near < 16 m) with optional Two-Phase Forward-Z Max-Z Hi-Z Occlusion Culling.
@@ -2072,19 +2439,17 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         const vk::DescriptorSet gfx_set1_empty_set = gfx_set1_empty_set_;
         const vk::DescriptorSet bindless_set2 = bindless.DescriptorSet();
         const GfxPipeSet& gset = gfx_pipe_sets_[want_depth_prepass ? 1u : 0u];
+        const GfxPipeSet& gset_direct = gfx_pipe_sets_[0u];
         const vk::Pipeline p_depth_back = gset.depth_back ? *gset.depth_back : vk::Pipeline{};
         const vk::Pipeline p_depth_none = gset.depth_none ? *gset.depth_none : vk::Pipeline{};
         const bool use_depth_prepass =
             want_depth_prepass && static_cast<bool>(p_depth_back) &&
             static_cast<bool>(p_depth_none);
-        const vk::Pipeline p_1l_back = *gset.p1l_back;
-        const vk::Pipeline p_1l_none = *gset.p1l_none;
-        const vk::Pipeline p_2l_alb_back = *gset.p2l_alb_back;
-        const vk::Pipeline p_2l_alb_none = *gset.p2l_alb_none;
-        const vk::Pipeline p_2l_full_back = *gset.p2l_full_back;
-        const vk::Pipeline p_2l_full_none = *gset.p2l_full_none;
-        const vk::Pipeline p_cutout_1l_back = *gset.cutout_1l_back;
-        const vk::Pipeline p_cutout_1l_none = *gset.cutout_1l_none;
+        const bool p2_direct_ready =
+            gset_direct.ready && gset_direct.p1l_back && gset_direct.p1l_none &&
+            gset_direct.p2l_alb_back && gset_direct.p2l_alb_none &&
+            gset_direct.p2l_full_back && gset_direct.p2l_full_none &&
+            gset_direct.cutout_1l_back && gset_direct.cutout_1l_none;
         const vk::Image depth_img = render_targets->depth_image;
         const vk::ImageLayout depth_layout = render_targets->depth_layout;
         const vk::ImageAspectFlags depth_aspect_mask = render_targets->depth_aspect_mask;
@@ -2144,28 +2509,34 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                 };
 
                 // Opaque buckets ONLY (Cutout1L alpha-test runs in the color pass with eLessOrEqual).
-                // Issue Near <16 m bucket 16 first to prime hardware ZCULL/Hi-Z before far draws.
+                // Wave 5: Issue all 6 logarithmic Front-to-Back bands (<10, 10..18, 18..30, 30..50,
+                // 50..90, >=90 m), each internally sorted Front-to-Back by `gbuf_sort.comp`.
+                constexpr std::array<u32, 6> kOpaqueBandBases = {16u, 22u, 28u, 34u, 40u, 0u};
                 if (!has_u32) {
                     if (mega_u16) {
                         cmdbuf.bindIndexBuffer(mega_u16, 0u, vk::IndexType::eUint16);
                         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_depth_back);
-                        issue_bucket(16u);
-                        issue_bucket(0u);
-                        issue_bucket(2u);
-                        issue_bucket(4u);
+                        for (u32 base : kOpaqueBandBases) {
+                            issue_bucket(base + 0u);
+                            issue_bucket(base + 2u);
+                            issue_bucket(base + 4u);
+                        }
                         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_depth_none);
-                        issue_bucket(1u);
-                        issue_bucket(3u);
-                        issue_bucket(5u);
+                        for (u32 base : kOpaqueBandBases) {
+                            issue_bucket(base + 1u);
+                            issue_bucket(base + 3u);
+                            issue_bucket(base + 5u);
+                        }
                     }
                 } else {
                     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_depth_back);
                     if (mega_u16) {
                         cmdbuf.bindIndexBuffer(mega_u16, 0u, vk::IndexType::eUint16);
-                        issue_bucket(16u);
-                        issue_bucket(0u);
-                        issue_bucket(2u);
-                        issue_bucket(4u);
+                        for (u32 base : kOpaqueBandBases) {
+                            issue_bucket(base + 0u);
+                            issue_bucket(base + 2u);
+                            issue_bucket(base + 4u);
+                        }
                     }
                     cmdbuf.bindIndexBuffer(mega_u32, 0u, vk::IndexType::eUint32);
                     issue_bucket(8u);
@@ -2175,9 +2546,11 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_depth_none);
                     if (mega_u16) {
                         cmdbuf.bindIndexBuffer(mega_u16, 0u, vk::IndexType::eUint16);
-                        issue_bucket(1u);
-                        issue_bucket(3u);
-                        issue_bucket(5u);
+                        for (u32 base : kOpaqueBandBases) {
+                            issue_bucket(base + 1u);
+                            issue_bucket(base + 3u);
+                            issue_bucket(base + 5u);
+                        }
                     }
                     cmdbuf.bindIndexBuffer(mega_u32, 0u, vk::IndexType::eUint32);
                     issue_bucket(9u);
@@ -2228,7 +2601,17 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         };
 
         auto emit_gbuf_draw_pass = [&](const RenderState& rs, u64 count_base_bytes, u64 prof_key,
-                                       const char* prof_label) {
+                                       const char* prof_label, const GfxPipeSet& draw_gset,
+                                       GbufMdiInlineOverlay* overlay) {
+            const vk::Pipeline p_1l_back = *draw_gset.p1l_back;
+            const vk::Pipeline p_1l_none = *draw_gset.p1l_none;
+            const vk::Pipeline p_2l_alb_back = *draw_gset.p2l_alb_back;
+            const vk::Pipeline p_2l_alb_none = *draw_gset.p2l_alb_none;
+            const vk::Pipeline p_2l_full_back = *draw_gset.p2l_full_back;
+            const vk::Pipeline p_2l_full_none = *draw_gset.p2l_full_none;
+            const vk::Pipeline p_cutout_1l_back = *draw_gset.cutout_1l_back;
+            const vk::Pipeline p_cutout_1l_none = *draw_gset.cutout_1l_none;
+
             GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_GBuf_WorldAndChr);
             if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
                 prof->Mark(prof_key, [prof_label] { return std::string{prof_label}; });
@@ -2283,56 +2666,66 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                                                     sizeof(GpuIndirectDrawCmd));
                 };
 
-                // Group draws by PSO in strict Early-Z order:
-                //   1L Back (Near <16m first) -> 1L None -> 2LAlb Back/None -> 2LFull Back/None ->
-                //   Cutout1L Back/None STRICTLY LAST (opaque walls reject occluded cutout pixels via Early-Z).
-                if (!has_u32) {
-                    if (mega_u16) {
-                        cmdbuf.bindIndexBuffer(mega_u16, 0u, vk::IndexType::eUint16);
-                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_1l_back);
-                        issue_bucket(16u); // Near < 16 m Early-Z occluders first!
-                        issue_bucket(0u);  // Far u16 1L CullBack
-                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_1l_none);
-                        issue_bucket(1u);  // u16 1L CullNone
-                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_alb_back);
-                        issue_bucket(2u);  // u16 2LAlb CullBack
-                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_alb_none);
-                        issue_bucket(3u);  // u16 2LAlb CullNone
-                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_full_back);
-                        issue_bucket(4u);  // u16 2LFull CullBack
-                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_full_none);
-                        issue_bucket(5u);  // u16 2LFull CullNone
-                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_cutout_1l_back);
-                        issue_bucket(6u);  // u16 Cutout1L CullBack (LAST for Early-Z)
-                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_cutout_1l_none);
-                        issue_bucket(7u);  // u16 Cutout1L CullNone (LAST for Early-Z)
-                    }
-                } else {
-                    auto draw_pso_pair = [&](vk::Pipeline pipe, bool has_near, u32 b_u16,
-                                             u32 b_u32) {
-                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe);
-                        if (mega_u16) {
-                            cmdbuf.bindIndexBuffer(mega_u16, 0u, vk::IndexType::eUint16);
-                            if (has_near) {
-                                issue_bucket(16u);
-                            }
-                            issue_bucket(b_u16);
-                        }
-                        cmdbuf.bindIndexBuffer(mega_u32, 0u, vk::IndexType::eUint32);
-                        issue_bucket(b_u32);
-                    };
-                    draw_pso_pair(p_1l_back, /*has_near=*/true, 0u, 8u);
-                    draw_pso_pair(p_1l_none, /*has_near=*/false, 1u, 9u);
-                    draw_pso_pair(p_2l_alb_back, /*has_near=*/false, 2u, 10u);
-                    draw_pso_pair(p_2l_alb_none, /*has_near=*/false, 3u, 11u);
-                    draw_pso_pair(p_2l_full_back, /*has_near=*/false, 4u, 12u);
-                    draw_pso_pair(p_2l_full_none, /*has_near=*/false, 5u, 13u);
-                    draw_pso_pair(p_cutout_1l_back, /*has_near=*/false, 6u, 14u);
-                    draw_pso_pair(p_cutout_1l_none, /*has_near=*/false, 7u, 15u);
+                // Wave 5: Global 6-Band Logarithmic Front-to-Back Early-Z across ALL opaque PSOs
+                // (<10m, 10..18m, 18..30m, 30..50m, 50..90m, >=90m), with every bucket internally
+                // sorted Front-to-Back in LDS by `gbuf_sort.comp` -> Cutout1L STRICTLY LAST!
+                auto emit_u16_opaque_band = [&](u32 base) {
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_1l_back);
+                    issue_bucket(base + 0u);
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_1l_none);
+                    issue_bucket(base + 1u);
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_alb_back);
+                    issue_bucket(base + 2u);
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_alb_none);
+                    issue_bucket(base + 3u);
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_full_back);
+                    issue_bucket(base + 4u);
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_full_none);
+                    issue_bucket(base + 5u);
+                };
+
+                if (mega_u16) {
+                    cmdbuf.bindIndexBuffer(mega_u16, 0u, vk::IndexType::eUint16);
+                    emit_u16_opaque_band(16u); // Band 0: < 10 m
+                    emit_u16_opaque_band(22u); // Band 1: 10..18 m
+                    emit_u16_opaque_band(28u); // Band 2: 18..30 m
+                    emit_u16_opaque_band(34u); // Band 3: 30..50 m
+                    emit_u16_opaque_band(40u); // Band 4: 50..90 m
+                    emit_u16_opaque_band(0u);  // Band 5: >= 90 m
+                }
+                if (has_u32) {
+                    cmdbuf.bindIndexBuffer(mega_u32, 0u, vk::IndexType::eUint32);
+                    emit_u16_opaque_band(8u);  // u32 opaque (typically ~8 draws/f)
+                }
+                // Cutout1L strictly LAST so all opaque bands reject occluded foliage/grate pixels.
+                if (mega_u16) {
+                    cmdbuf.bindIndexBuffer(mega_u16, 0u, vk::IndexType::eUint16);
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_cutout_1l_back);
+                    issue_bucket(6u);
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_cutout_1l_none);
+                    issue_bucket(7u);
+                }
+                if (has_u32) {
+                    cmdbuf.bindIndexBuffer(mega_u32, 0u, vk::IndexType::eUint32);
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_cutout_1l_back);
+                    issue_bucket(14u);
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_cutout_1l_none);
+                    issue_bucket(15u);
                 }
             });
+            // B6-3: Record Skinned G-Buffer MDI inline inside the SAME open Dynamic Rendering
+            // pass (zero EndRendering/BeginRendering break, zero ROP flush)!
+            if (overlay && overlay->record_fn) {
+                overlay->record_fn(overlay->ctx);
+                overlay->executed = true;
+            }
             scheduler.EndRendering();
         };
+
+        // Only attach `inline_overlay` directly onto Phase 1 when `RecordHiZBuild` will NOT run
+        // right after Phase 1 (so moving skinned characters never pollute the static Hi-Z pyramid).
+        GbufMdiInlineOverlay* p1_overlay =
+            (!hiz_active || skip_stationary_hiz_and_p2) ? inline_overlay : nullptr;
 
         // 1. Phase 1 Draw (all frustum-visible geometry not occluded by prev-frame Hi-Z).
         if (use_depth_prepass) {
@@ -2343,177 +2736,195 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             emit_gbuf_depth_prepass(p1_depth_rs, 0u, 0x9A720B07ULL,
                                     "GbufMdi:DepthPrePass [VULKAN-NATIVE]");
             emit_gbuf_draw_pass(p1_color_rs, 0u, 0x9A720B02ULL,
-                                "GbufMdi:Draw (1L+2LAlb+2LFull+Cutout) [VULKAN-NATIVE]");
+                                "GbufMdi:Draw (1L+2LAlb+2LFull+Cutout) [VULKAN-NATIVE]", gset,
+                                p1_overlay);
         } else {
             emit_gbuf_draw_pass(render_targets->render_state, 0u, 0x9A720B02ULL,
-                                "GbufMdi:Draw (1L+2LAlb+2LFull+Cutout) [VULKAN-NATIVE]");
+                                "GbufMdi:Draw (1L+2LAlb+2LFull+Cutout) [VULKAN-NATIVE]", gset,
+                                p1_overlay);
         }
         did_render_active = true;
 
-        // 2. Two-Phase Hi-Z: Build cur_hiz from Phase 1 depth, rescue disoccluded Phase 2
-        //    candidates via lockless `vkCmdDispatchIndirect` (0 CPU stalls, 0 setup pass), and
-        //    draw rescued geometry with 0 clears (`loadOp = LOAD`).
-        //    Step 4.1c: No 2nd `HiZRefresh` needed! Forward-Z (`eLessOrEqual`) guarantees
-        //    `Z(P1+P2) <= Z(P1)` => `MaxZ(P1) >= MaxZ(P1+P2)` everywhere, so keeping `HiZBuild`
-        //    for frame N+1 is 100% conservative (0 false occlusions; any rescued mesh passes
-        //    Phase 1 on frame N+1 and enters frame N+1 `HiZBuild` automatically), saving ~0.12 ms
-        //    + 2 full-res D32S8 transitions every frame!
+        // 2. Two-Phase Hi-Z: on stationary camera frames (`skip_stationary_hiz_and_p2`), reuse
+        //    existing `hiz_pyramid_` directly (0 mid-GBuf D32S8 transition, 0 HiZBuild, 0 CullP2,
+        //    0 empty DrawP2!) while still running `RecordPointLightHiZCull` on the valid pyramid.
         if (hiz_active) {
-            RecordHiZBuild(render_targets->depth_image, render_targets->depth_sampled_view,
-                           render_targets->depth_layout, render_targets->depth_aspect_mask,
-                           render_targets->depth_base_layer, w, h, 0x9A720B03ULL,
-                           "GbufMdi:HiZBuild [VULKAN-NATIVE]");
-            RecordPointLightHiZCull(frame, cur_eye);
+            if (skip_stationary_hiz_and_p2) {
+                RecordPointLightHiZCull(frame, cur_eye, /*hiz_rebuilt_this_frame=*/false);
+                ++prev_hiz_stationary_streak_;
+            } else {
+                ++hiz_build_gen_;
+                RecordHiZBuild(render_targets->depth_image, render_targets->depth_sampled_view,
+                               render_targets->depth_layout, render_targets->depth_aspect_mask,
+                               render_targets->depth_base_layer, w, h, 0x9A720B03ULL,
+                               "GbufMdi:HiZBuild [VULKAN-NATIVE]");
+                RecordPointLightHiZCull(frame, cur_eye, /*hiz_rebuilt_this_frame=*/true);
 
-            if (use_prev_hiz) {
-                GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_GBuf_WorldAndChr);
-                if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-                    prof->Mark(0x9A720B04ULL,
-                               [] { return std::string{"GbufMdi:CullP2 [VULKAN-NATIVE]"}; });
-                }
+                if (use_prev_hiz) {
+                    GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_GBuf_WorldAndChr);
+                    if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
+                        prof->Mark(0x9A720B04ULL,
+                                   [] { return std::string{"GbufMdi:CullP2 [VULKAN-NATIVE]"}; });
+                    }
 
-                const vk::ImageView p2_hiz_view = hiz_full_view_;
-                const GbufCullPushConstants pc_p2{
-                    .instance_count = inst_count,
-                    .max_draws_per_bucket = ring.max_draws_per_bucket,
-                    .bisect_min_inst = bisect_min_inst,
-                    .bisect_max_inst = bisect_max_inst,
-                    .phase = 1u,
-                    .max_candidates = ring.max_phase2_candidates,
-                    .bisect_pin_count = 0u,
-                };
+                    const vk::ImageView p2_hiz_view = hiz_full_view_;
+                    const GbufCullPushConstants pc_p2{
+                        .instance_count = inst_count,
+                        .max_draws_per_bucket = ring.max_draws_per_bucket,
+                        .bisect_min_inst = bisect_min_inst,
+                        .bisect_max_inst = bisect_max_inst,
+                        .phase = 1u,
+                        .max_candidates = ring.max_phase2_candidates,
+                        .bisect_pin_count = 0u,
+                    };
 
-                scheduler.Record([=](vk::CommandBuffer cmdbuf) {
-                    // Step 4.1b + 4.1c: Split into 2 strict Sync2 barriers (0 stage/access mismatch):
-                    //   1. WAR execution dependency (Phase 1 Draw reads of `indirect_cmd_buf` &
-                    //      `visible_inst_buf` -> Phase 2 Compute storage writes, saving 13.4 MiB).
-                    //   2. RAW memory dependency (Phase 1 Compute writes of `phase2_candidates` &
-                    //      lockless `draw_counts[72..75]` -> Phase 2 `dispatchIndirect` + Compute).
-                    const std::array<vk::MemoryBarrier2, 2> pre_p2_barriers{{
-                        {
-                            .srcStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
-                                            vk::PipelineStageFlagBits2::eVertexShader,
-                            .srcAccessMask = {},
-                            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-                        },
-                        {
+                    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+                        const std::array<vk::MemoryBarrier2, 2> pre_p2_barriers{{
+                            {
+                                .srcStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
+                                                vk::PipelineStageFlagBits2::eVertexShader,
+                                .srcAccessMask = {},
+                                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                            },
+                            {
+                                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                                .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
+                                                vk::PipelineStageFlagBits2::eComputeShader,
+                                .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
+                                                 vk::AccessFlagBits2::eShaderStorageRead |
+                                                 vk::AccessFlagBits2::eShaderStorageWrite,
+                            },
+                        }};
+                        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                            .memoryBarrierCount = static_cast<u32>(pre_p2_barriers.size()),
+                            .pMemoryBarriers = pre_p2_barriers.data(),
+                        });
+
+                        const std::array<vk::DescriptorBufferInfo, 13> p2_bufs{{
+                            {mesh_hot_buf, 0u, VK_WHOLE_SIZE},
+                            {mesh_cold_buf, 0u, VK_WHOLE_SIZE},
+                            {inst_buf, 0u, VK_WHOLE_SIZE},
+                            {dg_buf, 0u, VK_WHOLE_SIZE},
+                            {ring.entity_state_buf, 0u, VK_WHOLE_SIZE},
+                            {ring.cull_view_buf, ring.cull_view_p2_offset, sizeof(GpuGbufCullView)},
+                            {ring.indirect_cmd_buf, 0u, VK_WHOLE_SIZE},
+                            {ring.visible_inst_buf, 0u, VK_WHOLE_SIZE},
+                            {ring.draw_count_buf, 0u, VK_WHOLE_SIZE},
+                            {ring.phase2_candidates_buf, 0u, VK_WHOLE_SIZE},
+                            {entity_lod_buf, 0u, VK_WHOLE_SIZE},
+                            {bisect_pins_buf, bisect_pins_slot_off, kBisectPinsSlotBytes},
+                            {ring.sort_pairs_buf, 0u, VK_WHOLE_SIZE},
+                        }};
+                        const vk::DescriptorImageInfo p2_hiz_info{
+                            VK_NULL_HANDLE, p2_hiz_view, vk::ImageLayout::eShaderReadOnlyOptimal};
+                        std::array<vk::WriteDescriptorSet, 14> p2_writes{};
+                        for (u32 i = 0; i < 10u; ++i) {
+                            p2_writes[i] = {
+                                .dstBinding = i,
+                                .descriptorCount = 1u,
+                                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                                .pBufferInfo = &p2_bufs[i],
+                            };
+                        }
+                        p2_writes[10] = {
+                            .dstBinding = 10u,
+                            .descriptorCount = 1u,
+                            .descriptorType = vk::DescriptorType::eSampledImage,
+                            .pImageInfo = &p2_hiz_info,
+                        };
+                        p2_writes[11] = {
+                            .dstBinding = 11u,
+                            .descriptorCount = 1u,
+                            .descriptorType = vk::DescriptorType::eStorageBuffer,
+                            .pBufferInfo = &p2_bufs[10],
+                        };
+                        p2_writes[12] = {
+                            .dstBinding = 12u,
+                            .descriptorCount = 1u,
+                            .descriptorType = vk::DescriptorType::eStorageBuffer,
+                            .pBufferInfo = &p2_bufs[11],
+                        };
+                        p2_writes[13] = {
+                            .dstBinding = 13u,
+                            .descriptorCount = 1u,
+                            .descriptorType = vk::DescriptorType::eStorageBuffer,
+                            .pBufferInfo = &p2_bufs[12],
+                        };
+
+                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, cull_pipe);
+                        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, cull_layout, 0u,
+                                                    p2_writes);
+                        cmdbuf.pushConstants(cull_layout, vk::ShaderStageFlagBits::eCompute, 0u,
+                                             sizeof(pc_p2), &pc_p2);
+                        cmdbuf.dispatchIndirect(ring.draw_count_buf,
+                                                kGbufMdiOffP2DispX * sizeof(u32));
+
+                        const vk::MemoryBarrier2 p2_to_draw{
                             .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                             .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
                             .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
-                                            vk::PipelineStageFlagBits2::eComputeShader,
+                                            vk::PipelineStageFlagBits2::eVertexShader |
+                                            vk::PipelineStageFlagBits2::eFragmentShader |
+                                            (need_rb_copy ? vk::PipelineStageFlagBits2::eTransfer
+                                                          : vk::PipelineStageFlagBits2{}),
                             .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
                                              vk::AccessFlagBits2::eShaderStorageRead |
-                                             vk::AccessFlagBits2::eShaderStorageWrite,
-                        },
-                    }};
-                    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-                        .memoryBarrierCount = static_cast<u32>(pre_p2_barriers.size()),
-                        .pMemoryBarriers = pre_p2_barriers.data(),
+                                             (need_rb_copy ? vk::AccessFlagBits2::eTransferRead
+                                                           : vk::AccessFlagBits2{}),
+                        };
+                        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                            .memoryBarrierCount = 1u,
+                            .pMemoryBarriers = &p2_to_draw,
+                        });
+
+                        if (need_rb_copy) {
+                            const vk::BufferCopy rb_copy{
+                                .srcOffset = 0u,
+                                .dstOffset = ring.draw_count_readback_offset,
+                                .size = count_bytes,
+                            };
+                            cmdbuf.copyBuffer(ring.draw_count_buf, ring.draw_count_readback_buf, 1u,
+                                              &rb_copy);
+                        }
                     });
 
-                    const std::array<vk::DescriptorBufferInfo, 12> p2_bufs{{
-                        {mesh_hot_buf, 0u, VK_WHOLE_SIZE},
-                        {mesh_cold_buf, 0u, VK_WHOLE_SIZE},
-                        {inst_buf, 0u, VK_WHOLE_SIZE},
-                        {dg_buf, 0u, VK_WHOLE_SIZE},
-                        {ring.entity_state_buf, 0u, VK_WHOLE_SIZE},
-                        {ring.cull_view_buf, ring.cull_view_p2_offset, sizeof(GpuGbufCullView)},
-                        {ring.indirect_cmd_buf, 0u, VK_WHOLE_SIZE},
-                        {ring.visible_inst_buf, 0u, VK_WHOLE_SIZE},
-                        {ring.draw_count_buf, 0u, VK_WHOLE_SIZE},
-                        {ring.phase2_candidates_buf, 0u, VK_WHOLE_SIZE},
-                        {entity_lod_buf, 0u, VK_WHOLE_SIZE},
-                        {bisect_pins_buf, bisect_pins_slot_off, kBisectPinsSlotBytes},
-                    }};
-                    const vk::DescriptorImageInfo p2_hiz_info{
-                        VK_NULL_HANDLE, p2_hiz_view, vk::ImageLayout::eShaderReadOnlyOptimal};
-                    std::array<vk::WriteDescriptorSet, 13> p2_writes{};
-                    for (u32 i = 0; i < 10u; ++i) {
-                        p2_writes[i] = {
-                            .dstBinding = i,
-                            .descriptorCount = 1u,
-                            .descriptorType = vk::DescriptorType::eStorageBuffer,
-                            .pBufferInfo = &p2_bufs[i],
-                        };
+                    // B6-3: Merge Phase 2 disoccluded static draws + Skinned G-Buffer MDI into ONE
+                    // single Dynamic Rendering pass even while actively turning the camera!
+                    const RenderState phase2_rs =
+                        MakeGbufMdiPhase2RenderState(render_targets->render_state);
+                    constexpr u64 kP2CountBaseBytes = kGbufMdiOffP2Draws * sizeof(u32);
+                    if (use_depth_prepass && !p2_direct_ready) {
+                        const RenderState p2_depth_rs =
+                            MakeGbufMdiDepthPrepassRenderState(phase2_rs);
+                        const RenderState p2_color_rs =
+                            MakeGbufMdiColorAfterDepthPrepassRenderState(phase2_rs);
+                        emit_gbuf_depth_prepass(p2_depth_rs, kP2CountBaseBytes, 0x9A720B08ULL,
+                                                "GbufMdi:DepthPrePassP2 [VULKAN-NATIVE]");
+                        emit_gbuf_draw_pass(p2_color_rs, kP2CountBaseBytes, 0x9A720B05ULL,
+                                            "GbufMdi:DrawP2 (Disoccluded) [VULKAN-NATIVE]", gset,
+                                            inline_overlay);
+                    } else {
+                        emit_gbuf_draw_pass(phase2_rs, kP2CountBaseBytes, 0x9A720B05ULL,
+                                            "GbufMdi:DrawP2 (Disoccluded) [VULKAN-NATIVE]",
+                                            p2_direct_ready ? gset_direct : gset, inline_overlay);
                     }
-                    p2_writes[10] = {
-                        .dstBinding = 10u,
-                        .descriptorCount = 1u,
-                        .descriptorType = vk::DescriptorType::eSampledImage,
-                        .pImageInfo = &p2_hiz_info,
-                    };
-                    p2_writes[11] = {
-                        .dstBinding = 11u,
-                        .descriptorCount = 1u,
-                        .descriptorType = vk::DescriptorType::eStorageBuffer,
-                        .pBufferInfo = &p2_bufs[10],
-                    };
-                    p2_writes[12] = {
-                        .dstBinding = 12u,
-                        .descriptorCount = 1u,
-                        .descriptorType = vk::DescriptorType::eStorageBuffer,
-                        .pBufferInfo = &p2_bufs[11],
-                    };
-
-                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, cull_pipe);
-                    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, cull_layout, 0u,
-                                                p2_writes);
-                    cmdbuf.pushConstants(cull_layout, vk::ShaderStageFlagBits::eCompute, 0u,
-                                         sizeof(pc_p2), &pc_p2);
-                    cmdbuf.dispatchIndirect(ring.draw_count_buf, 72u * sizeof(u32));
-
-                    const vk::MemoryBarrier2 p2_to_draw{
-                        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                        .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-                        .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
-                                        vk::PipelineStageFlagBits2::eVertexShader |
-                                        vk::PipelineStageFlagBits2::eFragmentShader |
-                                        vk::PipelineStageFlagBits2::eTransfer,
-                        .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
-                                         vk::AccessFlagBits2::eShaderStorageRead |
-                                         vk::AccessFlagBits2::eTransferRead,
-                    };
-                    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-                        .memoryBarrierCount = 1u,
-                        .pMemoryBarriers = &p2_to_draw,
-                    });
-
-                    if (ring.draw_count_readback_buf) {
-                        const vk::BufferCopy rb_copy{
-                            .srcOffset = 0u,
-                            .dstOffset = ring.draw_count_readback_offset,
-                            .size = count_bytes,
-                        };
-                        cmdbuf.copyBuffer(ring.draw_count_buf, ring.draw_count_readback_buf, 1u,
-                                          &rb_copy);
-                    }
-                });
-
-                const RenderState phase2_rs = MakeGbufMdiPhase2RenderState(render_targets->render_state);
-                if (use_depth_prepass) {
-                    const RenderState p2_depth_rs = MakeGbufMdiDepthPrepassRenderState(phase2_rs);
-                    const RenderState p2_color_rs =
-                        MakeGbufMdiColorAfterDepthPrepassRenderState(phase2_rs);
-                    emit_gbuf_depth_prepass(p2_depth_rs, 34u * sizeof(u32), 0x9A720B08ULL,
-                                            "GbufMdi:DepthPrePassP2 [VULKAN-NATIVE]");
-                    emit_gbuf_draw_pass(p2_color_rs, 34u * sizeof(u32), 0x9A720B05ULL,
-                                        "GbufMdi:DrawP2 (Disoccluded) [VULKAN-NATIVE]");
-                } else {
-                    emit_gbuf_draw_pass(phase2_rs, 34u * sizeof(u32), 0x9A720B05ULL,
-                                        "GbufMdi:DrawP2 (Disoccluded) [VULKAN-NATIVE]");
                 }
-            }
 
-            std::memcpy(prev_vp_row0_.data(), frame.vp_row0, 16u);
-            std::memcpy(prev_vp_row1_.data(), frame.vp_row1, 16u);
-            std::memcpy(prev_vp_row2_.data(), frame.vp_row2, 16u);
-            std::memcpy(prev_vp_row3_.data(), frame.vp_row3, 16u);
-            prev_eye_xyz_ = cur_eye;
-            prev_hiz_src_w_ = w;
-            prev_hiz_src_h_ = h;
-            prev_hiz_proxy_active_ = target_audit.proxy_active;
-            prev_hiz_valid_ = true;
+                std::memcpy(prev_vp_row0_.data(), frame.vp_row0, 16u);
+                std::memcpy(prev_vp_row1_.data(), frame.vp_row1, 16u);
+                std::memcpy(prev_vp_row2_.data(), frame.vp_row2, 16u);
+                std::memcpy(prev_vp_row3_.data(), frame.vp_row3, 16u);
+                prev_eye_xyz_ = cur_eye;
+                prev_hiz_src_w_ = w;
+                prev_hiz_src_h_ = h;
+                prev_hiz_proxy_active_ = target_audit.proxy_active;
+                prev_hiz_inst_count_ = inst_count;
+                prev_hiz_state_hash_ = cur_state_hash;
+                prev_hiz_stationary_streak_ = 0u;
+                prev_hiz_valid_ = true;
+            }
         }
 
         ++stats_.frames_rendered;
@@ -2522,7 +2933,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
     if (!did_render_active) {
         prev_hiz_valid_ = false;
         stats_.last_hiz_active = false;
-        if (use_prev_hiz && ring.draw_count_readback_buf) {
+        if (use_prev_hiz && need_rb_copy) {
             scheduler.Record([=](vk::CommandBuffer cmdbuf) {
                 const vk::BufferCopy rb_copy{
                     .srcOffset = 0u,
@@ -2535,7 +2946,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
     }
 
     registry.MarkGbufCullRingSlotUsed(ring.ring_idx, scheduler.CurrentTick(),
-                                      did_render_active && use_prev_hiz);
+                                      did_render_active && use_prev_hiz, need_rb_copy);
     ++stats_.frames_culled;
 
     MaybeLogCbAuditOnce(frame, target_audit);
@@ -2769,28 +3180,25 @@ void VkGbufMdiPass::LogSummary(const char* reason) {
     u64 b2f_draws = 0u, b2f_idx = 0u;
     u64 bcut_draws = 0u, bcut_idx = 0u;
     u64 u16_draws = 0u, u32_draws = 0u;
-    const u64 near_draws = rb.bucket_draws_sum[16];
-    const u64 near_idx = rb.bucket_indices_sum[16];
+    u64 near_draws = 0u, near_idx = 0u;
 
     for (u32 b = 0; b < kNumGbufMdiBuckets; ++b) {
         const u64 d = rb.bucket_draws_sum[b];
         const u64 idx = rb.bucket_indices_sum[b];
         tot_draws += d;
         tot_idx += idx;
-        if (b == 16u || b == 0u || b == 1u || b == 8u || b == 9u) {
-            b1l_draws += d;
-            b1l_idx += idx;
-        } else if (b == 2u || b == 3u || b == 10u || b == 11u) {
-            b2a_draws += d;
-            b2a_idx += idx;
-        } else if (b == 4u || b == 5u || b == 12u || b == 13u) {
-            b2f_draws += d;
-            b2f_idx += idx;
-        } else if (b == 6u || b == 7u || b == 14u || b == 15u) {
-            bcut_draws += d;
-            bcut_idx += idx;
+        if (IsGbufMdiBucketNear(b)) {
+            near_draws += d;
+            near_idx += idx;
         }
-        if (b < 8u || b == 16u) {
+        switch (ClassifyGbufMdiBucketPso(b)) {
+        case 1u: b1l_draws += d; b1l_idx += idx; break;
+        case 2u: b2a_draws += d; b2a_idx += idx; break;
+        case 3u: b2f_draws += d; b2f_idx += idx; break;
+        case 4u: bcut_draws += d; bcut_idx += idx; break;
+        default: break;
+        }
+        if (IsGbufMdiBucketU16(b)) {
             u16_draws += d;
         } else {
             u32_draws += d;
@@ -2827,7 +3235,8 @@ void VkGbufMdiPass::LogSummary(const char* reason) {
         "fetch_miss=%llu trig_st_bad=%llu(ps=0x%08x) | proxy=%ux%u(on=%u) mrt=0x%x(mv=%u) | "
         "culled/f=%.1fd (%.1fkIdx) rendered_draws/f=%.1f skip_cpu1/f=%.1f skip_rt/f=%.1f "
         "(skip_tot=%.1f) [1L=%.1f(near=%.1f/%.0fkIdx) 2LAlb=%.1f 2LFull=%.1f Cutout=%.1f | "
-        "u16=%.1f u32=%.1f] | hiz(on=%u %ux%u p1=%.1fd p2=%.1fd occ=%.1fd/%.1f%% saved=%.1fkIdx) | "
+        "u16=%.1f u32=%.1f] | hiz(on=%u %ux%u p1=%.1fd p2=%.1fd occ=%.1fd/%.1f%% saved=%.1fkIdx "
+        "skip=%llu[eye=%llu vp=%llu inst=%llu st=%llu strk=%llu] pl_cache=%llu) | "
         "lod(on=%u 0=%.1f 1=%.1f 2=%.1f dist_cull=%.1f) | "
         "lset(res=%u ex=%u k0=%u miss=%u ucnt=%u) | "
         "rt_diag(hit=%llu miss=%llu pois=%llu nrdy=%llu stl=%llu pm=%llu "
@@ -2852,7 +3261,13 @@ void VkGbufMdiPass::LogSummary(const char* reason) {
         static_cast<double>(bcut_draws) / f, static_cast<double>(u16_draws) / f,
         static_cast<double>(u32_draws) / f, stats_.last_hiz_active ? 1u : 0u,
         stats_.last_hiz_mip0_w, stats_.last_hiz_mip0_h, hiz_p1_f, hiz_p2_f, hiz_occ_f, hiz_occ_pct,
-        hiz_saved_kidx, stats_.last_gpu_lod_active ? 1u : 0u,
+        hiz_saved_kidx, static_cast<unsigned long long>(hiz_skip_hits_),
+        static_cast<unsigned long long>(hiz_skip_fail_eye_),
+        static_cast<unsigned long long>(hiz_skip_fail_vp_),
+        static_cast<unsigned long long>(hiz_skip_fail_inst_),
+        static_cast<unsigned long long>(hiz_skip_fail_state_),
+        static_cast<unsigned long long>(hiz_skip_fail_streak_),
+        static_cast<unsigned long long>(pl_hiz_cache_hits_), stats_.last_gpu_lod_active ? 1u : 0u,
         static_cast<double>(rb.lod_draws_sum[0]) / f, static_cast<double>(rb.lod_draws_sum[1]) / f,
         static_cast<double>(rb.lod_draws_sum[2]) / f,
         static_cast<double>(rb.dist_culled_draws_sum) / f, last_lset_audit_.resolved, last_lset_audit_.fb_exact,

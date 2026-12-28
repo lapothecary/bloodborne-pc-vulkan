@@ -5297,9 +5297,8 @@ void DrawSettingsTabBody(bool& keep_open) {
                     (force_legacy_shadow ? 1 : 0) + (force_legacy_gbuf ? 1 : 0) +
                     (force_legacy_cl ? 1 : 0) + (force_legacy_skin ? 1 : 0) +
                     (force_legacy_skin_gbuf ? 1 : 0) + (force_legacy_skin_vel ? 1 : 0) +
-                    (force_legacy_hiz ? 1 : 0) + (force_legacy_lod ? 1 : 0) +
-                    (force_off_depth_prepass ? 1 : 0);
-                bool all_legacy = (initial_legacy_cnt == 9);
+                    (force_legacy_hiz ? 1 : 0) + (force_legacy_lod ? 1 : 0);
+                bool all_legacy = (initial_legacy_cnt == 8);
                 if (ImGui::Checkbox(BbSettings::MenuText("ALL GPU-Driven: Force Legacy (A/B)",
                                                          "ВСЕ GPU-Driven: Принуд. Legacy (A/B)"),
                                     &all_legacy)) {
@@ -5312,8 +5311,6 @@ void DrawSettingsTabBody(bool& keep_open) {
                     s.dbg_skin_vel_force_legacy.store(all_legacy, std::memory_order_relaxed);
                     s.dbg_gbuf_mdi_hiz_enable.store(!all_legacy, std::memory_order_relaxed);
                     s.dbg_gbuf_mdi_gpu_lod_enable.store(!all_legacy, std::memory_order_relaxed);
-                    s.dbg_gbuf_mdi_depth_prepass_force_off.store(all_legacy,
-                                                                 std::memory_order_relaxed);
                     Vulkan::Runtime::BumpLocalShadowStaticEpoch();
                     force_legacy_shadow = all_legacy;
                     force_legacy_gbuf = all_legacy;
@@ -5323,16 +5320,14 @@ void DrawSettingsTabBody(bool& keep_open) {
                     force_legacy_skin_vel = all_legacy;
                     force_legacy_hiz = all_legacy;
                     force_legacy_lod = all_legacy;
-                    force_off_depth_prepass = all_legacy;
                 }
                 const int shown_legacy_cnt =
                     (force_legacy_shadow ? 1 : 0) + (force_legacy_gbuf ? 1 : 0) +
                     (force_legacy_cl ? 1 : 0) + (force_legacy_skin ? 1 : 0) +
                     (force_legacy_skin_gbuf ? 1 : 0) + (force_legacy_skin_vel ? 1 : 0) +
-                    (force_legacy_hiz ? 1 : 0) + (force_legacy_lod ? 1 : 0) +
-                    (force_off_depth_prepass ? 1 : 0);
+                    (force_legacy_hiz ? 1 : 0) + (force_legacy_lod ? 1 : 0);
                 ImGui::SameLine();
-                ImGui::TextDisabled("(%d/9 Legacy)", shown_legacy_cnt);
+                ImGui::TextDisabled("(%d/8 Legacy)", shown_legacy_cnt);
             }
 
             const auto shadow_mdi_mode = Vulkan::GetShadowMdiMode();
@@ -5535,17 +5530,19 @@ void DrawSettingsTabBody(bool& keep_open) {
                                                                "(BB_GPU_GBUF_LOD=0 при старте)"));
             }
 
-            const bool gbuf_dp_env_on = Vulkan::GetGbufDepthPrepassEnvEnabled();
-            ImGui::BeginDisabled(!gbuf_mdi_active_env || !gbuf_dp_env_on || force_legacy_gbuf);
+            const bool gbuf_dp_locked_off = Vulkan::GetGbufDepthPrepassEnvLockedOff();
+            bool enable_depth_prepass = !gbuf_dp_locked_off && !force_off_depth_prepass;
+            ImGui::BeginDisabled(!gbuf_mdi_active_env || gbuf_dp_locked_off || force_legacy_gbuf);
             if (ImGui::Checkbox(
-                    BbSettings::MenuText("G-Buffer Depth Pre-Pass: Force Off (A/B)",
-                                         "G-Buffer Depth Pre-Pass: Принуд. Выкл (A/B)"),
-                    &force_off_depth_prepass)) {
+                    BbSettings::MenuText("G-Buffer Depth Pre-Pass (A/B, Default Off)",
+                                         "G-Buffer Depth Pre-Pass (A/B, Выкл. по умолч.)"),
+                    &enable_depth_prepass)) {
+                force_off_depth_prepass = !enable_depth_prepass;
                 s.dbg_gbuf_mdi_depth_prepass_force_off.store(force_off_depth_prepass,
                                                              std::memory_order_relaxed);
             }
             ImGui::EndDisabled();
-            if (!gbuf_dp_env_on) {
+            if (gbuf_dp_locked_off) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("%s", BbSettings::MenuText("(BB_GBUF_DEPTH_PREPASS=0 at startup)",
                                                                "(BB_GBUF_DEPTH_PREPASS=0 при старте)"));
@@ -11684,7 +11681,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
     const bool gb_hiz_cfg = cfg.dbg_gbuf_mdi_hiz_enable.load(std::memory_order_relaxed);
     const bool gb_lod_env = Vulkan::GetGbufLodEnvEnabled();
     const bool gb_lod_cfg = cfg.dbg_gbuf_mdi_gpu_lod_enable.load(std::memory_order_relaxed);
-    const bool gb_dp_env = Vulkan::GetGbufDepthPrepassEnvEnabled();
+    const bool gb_dp_locked_off = Vulkan::GetGbufDepthPrepassEnvLockedOff();
     const bool gb_dp_force_off =
         cfg.dbg_gbuf_mdi_depth_prepass_force_off.load(std::memory_order_relaxed);
     const char* gb_str =
@@ -11704,9 +11701,9 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         : !gb_lod_cfg ? "OFF(ForceLegacy)"
                       : "ON";
     const char* dp_str =
-        !gb_dp_env ? "OFF(env=0)"
+        gb_dp_locked_off ? "OFF(env=0)"
         : gb_force ? "OFF(GbufLegacy)"
-        : gb_dp_force_off ? "OFF(ForceOff)"
+        : gb_dp_force_off ? "OFF(Default)"
                           : "ON";
     const char* bl_str =
         !b.bindless.available ? "OFF"
@@ -11748,7 +11745,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
     const int legacy_toggle_cnt =
         (sh_force ? 1 : 0) + (gb_force ? 1 : 0) + (cl_force ? 1 : 0) + (skin_force ? 1 : 0) +
         (skin_gb_force ? 1 : 0) + (skin_vel_force ? 1 : 0) + (!gb_hiz_cfg ? 1 : 0) +
-        (!gb_lod_cfg ? 1 : 0) + (gb_dp_force_off ? 1 : 0);
+        (!gb_lod_cfg ? 1 : 0);
     const char* freeze_str = BbCheats::IsWorldFreezeAbLive() ? "ON" : "OFF";
     static constexpr const char* kSqNames[5] = {"Off", "Low", "Default", "High", "Ultra"};
     const int sq_idx = std::clamp(cfg.shadow_quality.load(std::memory_order_relaxed), 0, 4);
@@ -11871,7 +11868,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
     AppendLogFmt(
         out,
         "\n=== [AB-SNAPSHOT #%u BEGIN] (%s) ===\n"
-        "Mode (%d/9 Legacy): ShadowMDI=%s | GbufMDI=%s | GbufHiZ=%s | GbufLOD=%s | DepthPrePass=%s | "
+        "Mode (%d/8 Legacy): ShadowMDI=%s | GbufMDI=%s | GbufHiZ=%s | GbufLOD=%s | DepthPrePass=%s | "
         "Bindless=%s | ClusteredLights=%s | GpuSkinning=%s | SkinGbuf=%s | SkinVel=%s | WorldFreeze=%s\n"
         "Scene: ShadowQuality=%s/%s | Res=%dx%d->%dx%d | Cap=%d | Up=%s (%s)%s%s | Loc=%s%s\n"
         "Perf (%lluf / %.2fs): FPS=%.1f (%.2f ms/f, 1%%Low=%.1f, Jit=%.2f ms, "
@@ -12050,17 +12047,14 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             const std::uint64_t ik = d64(gb.rb.bucket_indices_sum[k], ga.rb.bucket_indices_sum[k]);
             tot_d += dk;
             tot_i += ik;
-            if (k == 16u) {
-                d_1l += dk;
+            if (Vulkan::IsGbufMdiBucketNear(static_cast<std::uint32_t>(k))) {
                 d_near += dk;
-            } else if (k == 0u || k == 1u || k == 8u || k == 9u) {
-                d_1l += dk;
-            } else if (k == 2u || k == 3u || k == 10u || k == 11u) {
-                d_2la += dk;
-            } else if (k == 4u || k == 5u || k == 12u || k == 13u) {
-                d_2lf += dk;
-            } else {
-                d_cut += dk;
+            }
+            switch (Vulkan::ClassifyGbufMdiBucketPso(static_cast<std::uint32_t>(k))) {
+            case 1u: d_1l += dk; break;
+            case 2u: d_2la += dk; break;
+            case 3u: d_2lf += dk; break;
+            default: d_cut += dk; break;
             }
         }
         const std::uint64_t d_sk1 = d64(gb.skip.cpu1_skipped, ga.skip.cpu1_skipped);

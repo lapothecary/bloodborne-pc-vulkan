@@ -89,6 +89,7 @@ struct ShadowMdiRingSlot {
     vk::Buffer cull_view_buf{};
     vk::Buffer indirect_cmd_buf{};
     vk::Buffer visible_inst_buf{};
+    vk::Buffer sort_pairs_buf{};
     vk::Buffer draw_count_buf{};
     vk::Buffer draw_count_readback_buf{};
     u64 draw_count_readback_offset{0};
@@ -104,6 +105,7 @@ struct GbufMdiRingSlot {
     vk::Buffer frame_ubo_buf{};
     vk::Buffer indirect_cmd_buf{};
     vk::Buffer visible_inst_buf{};
+    vk::Buffer sort_pairs_buf{};
     vk::Buffer draw_count_buf{};
     vk::Buffer phase2_candidates_buf{};
     vk::Buffer draw_count_readback_buf{};
@@ -377,7 +379,8 @@ public:
     void NoteGbufFrameExecuted(u32 frame_id) noexcept;
     void FlushGbufCullViewBuffer(u32 ring_idx) noexcept;
     void FlushGbufFrameUboBuffer(u32 ring_idx) noexcept;
-    void MarkGbufCullRingSlotUsed(u32 ring_idx, u64 submit_tick, bool hiz_active = false) noexcept;
+    void MarkGbufCullRingSlotUsed(u32 ring_idx, u64 submit_tick, bool hiz_active = false,
+                                  bool has_readback = true) noexcept;
     /// Drains any evicted/rebound texture slot events from `BindlessRegistry` and updates
     /// `cpu_entity_gbuf_cold_[eslot].dol{1,2}_slot` (resetting evicted slots to `0xFFFFu` so an
     /// entity never samples a reclaimed slot of another texture). Optionally flushes dirty SSBO
@@ -447,7 +450,8 @@ public:
     void MarkCullRingSlotUsed(u32 ring_idx, u64 submit_tick) noexcept;
 
     /// Records batch view metadata for zero-stall host readback once the ring slot completes.
-    void MarkCullRingBatchMeta(u32 ring_idx, u32 view_count, bool is_csm) noexcept;
+    void MarkCullRingBatchMeta(u32 ring_idx, u32 view_count, bool is_csm,
+                               bool has_readback = true) noexcept;
 
     /// Non-blocking drain of any completed ring slots' draw_counts into cumulative readback stats.
     [[nodiscard]] ShadowMdiCullReadbackStats SnapshotCullReadbackStats() noexcept;
@@ -566,6 +570,7 @@ private:
         std::unique_ptr<VideoCore::Buffer> cull_view_buf;
         std::unique_ptr<VideoCore::Buffer> indirect_cmd_buf;
         std::unique_ptr<VideoCore::Buffer> visible_inst_buf;
+        std::unique_ptr<VideoCore::Buffer> sort_pairs_buf;
         std::unique_ptr<VideoCore::Buffer> draw_count_buf;
         u64 last_used_tick{0};
         u32 last_view_count{0};
@@ -581,6 +586,7 @@ private:
         std::unique_ptr<VideoCore::Buffer> frame_ubo_buf;
         std::unique_ptr<VideoCore::Buffer> indirect_cmd_buf;
         std::unique_ptr<VideoCore::Buffer> visible_inst_buf;
+        std::unique_ptr<VideoCore::Buffer> sort_pairs_buf;
         std::unique_ptr<VideoCore::Buffer> draw_count_buf;
         std::unique_ptr<VideoCore::Buffer> phase2_candidates_buf;
         u64 last_used_tick{0};

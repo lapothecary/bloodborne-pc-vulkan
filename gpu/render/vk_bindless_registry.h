@@ -388,6 +388,9 @@ private:
     mutable std::atomic<bool> sem_miss_logged_{false};
 
     std::chrono::steady_clock::time_point last_log_tp_{};
+    std::atomic<bool> has_dirty_materials_{true};
+    std::atomic<bool> has_quarantined_slots_{false};
+    u32 maint_log_poll_{0u};
 
     static inline std::atomic<BindlessRegistry*> s_active_instance_{nullptr};
 };

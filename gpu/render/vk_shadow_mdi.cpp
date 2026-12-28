@@ -515,6 +515,23 @@ bool VkShadowMdiPass::EnsureBatchCulled(u32 batch_id) {
                                is_csm_batch ? "CSM" : "Local");
         });
     }
+    // Throttle GPU->Host stats readback copies (DC-4): always in DryRunAudit, on first batch,
+    // every 100 ms during `[AB-SNAPSHOT]`, or every 500 ms in Active mode.
+    const u64 rb_now_ns = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    const bool ab_snap_active =
+        BbSettings::Get().dbg_ab_snapshot_active.load(std::memory_order_relaxed);
+    const bool need_rb_copy =
+        static_cast<bool>(active_ring_.draw_count_readback_buf) &&
+        ((GetShadowMdiMode() == ShadowMdiMode::DryRunAudit) || (last_rb_copy_ns_ == 0u) ||
+         (ab_snap_active && (rb_now_ns - last_rb_copy_ns_ >= 100'000'000ULL)) ||
+         (rb_now_ns - last_rb_copy_ns_ >= 500'000'000ULL));
+    if (need_rb_copy) {
+        last_rb_copy_ns_ = rb_now_ns;
+    }
+
     const vk::Pipeline cull_pipe = *cull_pipeline_;
     const vk::PipelineLayout cull_layout = *cull_pipe_layout_;
     const ShadowMdiRingSlot ring = active_ring_;
@@ -564,16 +581,18 @@ bool VkShadowMdiPass::EnsureBatchCulled(u32 batch_id) {
             .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
             .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
                             vk::PipelineStageFlagBits2::eVertexShader |
-                            vk::PipelineStageFlagBits2::eTransfer,
+                            (need_rb_copy ? vk::PipelineStageFlagBits2::eTransfer
+                                          : vk::PipelineStageFlagBits2{}),
             .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
                              vk::AccessFlagBits2::eShaderStorageRead |
-                             vk::AccessFlagBits2::eTransferRead,
+                             (need_rb_copy ? vk::AccessFlagBits2::eTransferRead
+                                           : vk::AccessFlagBits2{}),
         };
         cmdbuf.pipelineBarrier2(vk::DependencyInfo{
             .memoryBarrierCount = 1u,
             .pMemoryBarriers = &comp_to_draw,
         });
-        if (ring.draw_count_readback_buf) {
+        if (need_rb_copy) {
             const vk::BufferCopy rb_copy{
                 .srcOffset = 0u,
                 .dstOffset = ring.draw_count_readback_offset,
@@ -584,7 +603,7 @@ bool VkShadowMdiPass::EnsureBatchCulled(u32 batch_id) {
     });
 
     active_batch_id_ = batch_id;
-    registry.MarkCullRingBatchMeta(active_ring_.ring_idx, view_count, is_csm_batch);
+    registry.MarkCullRingBatchMeta(active_ring_.ring_idx, view_count, is_csm_batch, need_rb_copy);
     registry.MarkCullRingSlotUsed(active_ring_.ring_idx, scheduler.CurrentTick());
     ++stats_.batches_culled;
     stats_.views_culled += view_count;

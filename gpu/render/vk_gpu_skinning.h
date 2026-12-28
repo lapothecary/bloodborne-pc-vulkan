@@ -66,6 +66,7 @@ struct GpuSkinningCpuTask {
     u32 attr_pack1{0u};
     u32 entity_hash_lo{0u};
     u32 gbuf_vfmt_meta{0u}; ///< Packed `GpuSkinGbufVfmt` (UV0/UV1 + Color BDA pulling metadata)
+    u64 bone_palette_hash{0u}; ///< Non-zero XXH3_64bits of finalized world-space `shadow_buf_bones` (B3-1)
 };
 
 /// CPU-1 captured eligible Skinned G-Buffer candidate for Step 3.2B-1 Dry-Run Audit (zero legacy skip).
@@ -462,9 +463,62 @@ public:
                           VideoCore::Image* local_depth_img, u32 local_depth_layer,
                           bool is_pcss_mode);
 
-    /// Step 3.2B-2: Draws all covered Skinned G-Buffer (`OpaqueIbl` + `CutoutIbl`) submeshes for
-    /// `snap_seq` straight out of `curr_skinned_vb` (+ `prev_skinned_vb` for deterministic RT7
-    /// Character Motion Vectors when `render_targets.motion_mrt == true`).
+    struct ResolvedGbufDraw {
+        vk::Buffer ib_handle{VK_NULL_HANDLE};
+        u64 ib_offset{0u};
+        u8 is_u32{0u};
+        u8 bucket{0u};
+        u8 cull_none{0u};
+        u8 stencil_ref{0x09u};
+        u8 paint_slot_idx{0u};
+        u8 bisect_skip{0u};
+        GpuSkinGbufBisectKey bisect_key{};
+        GpuSkinGbufDrawDesc gpu_desc{};
+    };
+
+    /// B6-3: Pre-built Skinned G-Buffer MDI draw packet prepared strictly OUTSIDE Dynamic
+    /// Rendering so `VkGbufMdiPass` can record Static + Skinned G-Buffer MDI in ONE RenderPass!
+    struct PreparedGbufMdi {
+        bool valid{false};
+        u32 slot_idx{0u};
+        u32 draw_count{0u};
+        u64 frame_indices{0u};
+        u32 width{0u};
+        u32 height{0u};
+        float jitter_x{0.0f};
+        float jitter_y{0.0f};
+        u32 stencil_compare_mask{0xFFu};
+        u32 stencil_write_mask{0xFFu};
+        vk::PipelineLayout layout{VK_NULL_HANDLE};
+        std::array<vk::DescriptorSet, 3> sets012{};
+        vk::Pipeline p_op_back{VK_NULL_HANDLE};
+        vk::Pipeline p_op_none{VK_NULL_HANDLE};
+        vk::Pipeline p_cut_back{VK_NULL_HANDLE};
+        vk::Pipeline p_cut_none{VK_NULL_HANDLE};
+        GpuSkinGbufFrameSubmit fsub{};
+        std::vector<ResolvedGbufDraw> draws;
+    };
+
+    /// B6-3 Phase 1: Resolves EnvMap/PaintTex + flushes image layout transitions + uploads UBO/
+    /// SSBOs + updates Set 0 strictly OUTSIDE RenderPass.
+    [[nodiscard]] PreparedGbufMdi PrepareGbufMdi(u64 snap_seq,
+                                                 const GbufMdiRenderTargets& render_targets,
+                                                 VideoCore::TextureCache& texture_cache);
+
+    /// B6-3 Phase 2a: Records Skinned G-Buffer MDI draws INLINE inside an ALREADY-OPEN G-Buffer
+    /// Dynamic Rendering pass (0 RenderPass breaks, 0 ROP flush).
+    void RecordPreparedGbufMdiInline(PreparedGbufMdi& prep);
+
+    /// B6-3 Phase 2b: Standalone fallback when Static G-Buffer MDI did not render or could not
+    /// host inline draws (opens/closes its own Dynamic Rendering pass cleanly).
+    bool ExecutePreparedGbufMdiStandalone(PreparedGbufMdi& prep,
+                                          const GbufMdiRenderTargets& render_targets,
+                                          bool already_cleared);
+
+    /// B6-3 Phase 3: Stamps ring fence tick, saves `prev_gbuf_*` camera state, updates telemetry.
+    void FinalizePreparedGbufMdi(const PreparedGbufMdi& prep, bool motion_mrt);
+
+    /// Step 3.2B-2: Convenience standalone entry point (`PrepareGbufMdi` + `Standalone`).
     bool ExecuteGbufMdi(u64 snap_seq, const GbufMdiRenderTargets& render_targets,
                         bool already_cleared, VideoCore::TextureCache& texture_cache);
 
@@ -530,6 +584,7 @@ private:
     struct FrameRingSlot {
         std::unique_ptr<VideoCore::Buffer> tasks_buf;     ///< Stream: `GpuSkinDispatchTask[max_tasks]`
         std::unique_ptr<VideoCore::Buffer> bones_buf;     ///< Stream: `GpuSkinBone3x4[max_bones]`
+        std::unique_ptr<VideoCore::Buffer> wg_map_buf;    ///< Stream: `u32[MaxWgMapEntries]`
         std::unique_ptr<VideoCore::Buffer> stats_dev_buf; ///< DeviceLocal: `GpuSkinStatsGpu` (32 B)
         std::unique_ptr<VideoCore::Buffer> stats_rb_buf;  ///< HostCached: throttled stats readback
         u64 last_used_tick{0u};
@@ -603,6 +658,9 @@ private:
         std::unique_ptr<VideoCore::Buffer> ubo_buf;      ///< Stream: `GpuSkinGbufFrameUbo` (176 B)
         vk::DescriptorSet set0{VK_NULL_HANDLE};
         u64 last_used_tick{0u};
+        bool fallbacks_written{false};
+        u32 prev_env_count{0u};
+        u32 prev_paint_count{0u};
     };
 
     struct GbufPipeKey {
@@ -631,19 +689,6 @@ private:
         vk::UniquePipeline opaque_none;
         vk::UniquePipeline cutout_back;
         vk::UniquePipeline cutout_none;
-    };
-
-    struct ResolvedGbufDraw {
-        vk::Buffer ib_handle{VK_NULL_HANDLE};
-        u64 ib_offset{0u};
-        u8 is_u32{0u};
-        u8 bucket{0u};
-        u8 cull_none{0u};
-        u8 stencil_ref{0x09u};
-        u8 paint_slot_idx{0u};
-        u8 bisect_skip{0u};
-        GpuSkinGbufBisectKey bisect_key{};
-        GpuSkinGbufDrawDesc gpu_desc{};
     };
 
     // Step 3.2D: 720p Skinned Velocity MDI ring, pipeline cache, and resolved draw structs.

@@ -10,6 +10,8 @@
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_demote_to_helper_invocation : require
 #extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
 
 precision highp float;
 precision highp int;
@@ -42,7 +44,7 @@ struct GpuSkinGbufEntityCb {
     uint mat_id_u8;             // live LightEnvTable compacted index [0..255]
     uint stencil_ref;
     uint flags;
-    uint reserved;
+    uint env_dims_packed;       // low16=env0_dim, high16=env1_dim (eliminates per-pixel TXQ textureSize)
 };
 
 struct GpuMaterialEntry {
@@ -78,7 +80,7 @@ layout(set = 0, binding = 4, std140) uniform SkinGbufFrameUbo {
     vec4 prev_vp_row3;
     vec4 cur_eye_spec;     // xyz = cur_eye, w = global_spec_scale (PS CB9 dw 12)
     vec4 prev_eye_valid;   // xyz = prev_eye, w = prev_cam_valid (1.0 / 0.0)
-    vec4 screen_lod_mv;    // x = xscale (+w*0.5), y = yscale (-h*0.5), z = exp2(SceneMipBias), w = 0
+    vec4 screen_lod_mv;    // x = xscale (+w*0.5), y = yscale (-h*0.5), z = SceneMipBias, w = 0
 } frame_ubo;
 
 layout(set = 0, binding = 5) uniform sampler env_paint_samp;
@@ -114,12 +116,12 @@ layout(location = 5) out mediump vec4 frag_color5;
 layout(location = 7) out uvec2 frag_motion;
 #endif
 
-uint mat_tex_slot(const GpuMaterialEntry m, uint idx) {
-    return (m.tex_slots_p[idx >> 1u] >> ((idx & 1u) * 16u)) & 0xFFFFu;
+uint mat_tex_slot(uint mat_idx, uint idx) {
+    return (materials[mat_idx].tex_slots_p[idx >> 1u] >> ((idx & 1u) * 16u)) & 0xFFFFu;
 }
 
-uint mat_sampler_slot(const GpuMaterialEntry m, uint idx) {
-    return (m.sampler_slots_p[idx >> 1u] >> ((idx & 1u) * 16u)) & 0xFFFFu;
+uint mat_sampler_slot(uint mat_idx, uint idx) {
+    return (materials[mat_idx].sampler_slots_p[idx >> 1u] >> ((idx & 1u) * 16u)) & 0xFFFFu;
 }
 
 float safe_rsq(float x) {
@@ -153,49 +155,84 @@ vec3 cube_uv(vec3 r) {
     return vec3(u_num * inv_2a + 0.5, v_num * inv_2a + 0.5, fma(floor(face * 0.125), -2.0, face));
 }
 
-vec4 sample_bindless_grad(uint tex_slot, uint samp_idx, vec2 uv, vec2 ddx, vec2 ddy) {
-    return textureGrad(
+vec4 sample_mat(uint tex_slot, uint samp_idx, vec2 uv, float bias, bool u_group) {
+    if (u_group) {
+        const uint ut = subgroupBroadcastFirst(tex_slot);
+        const uint us = subgroupBroadcastFirst(samp_idx) & 3u;
+        if (us == 0u) {
+            return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[0]), uv, bias);
+        }
+        if (us == 1u) {
+            return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[1]), uv, bias);
+        }
+        if (us == 2u) {
+            return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[2]), uv, bias);
+        }
+        return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[3]), uv, bias);
+    }
+    if (subgroupAll(samp_idx == 0u)) {
+        return texture(
+            sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[0]),
+            uv, bias);
+    }
+    return texture(
         sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)],
                   g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
-        uv, ddx, ddy);
+        uv, bias);
 }
 
-vec4 sample_paint_grad(uint tex_slot, uint samp_idx, vec2 uv, vec2 ddx, vec2 ddy) {
-    return textureGrad(
+vec4 sample_paint(uint tex_slot, uint samp_idx, vec2 uv, float bias, bool u_group) {
+    if (u_group) {
+        const uint ut = subgroupBroadcastFirst(tex_slot);
+        const uint us = subgroupBroadcastFirst(samp_idx) & 3u;
+        if (us == 0u) {
+            return texture(sampler2D(paint_texs[ut], g_bindless_samplers[0]), uv, bias);
+        }
+        if (us == 1u) {
+            return texture(sampler2D(paint_texs[ut], g_bindless_samplers[1]), uv, bias);
+        }
+        if (us == 2u) {
+            return texture(sampler2D(paint_texs[ut], g_bindless_samplers[2]), uv, bias);
+        }
+        return texture(sampler2D(paint_texs[ut], g_bindless_samplers[3]), uv, bias);
+    }
+    if (subgroupAll(samp_idx == 0u)) {
+        return texture(
+            sampler2D(paint_texs[nonuniformEXT(tex_slot)], g_bindless_samplers[0]),
+            uv, bias);
+    }
+    return texture(
         sampler2D(paint_texs[nonuniformEXT(tex_slot)],
                   g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
-        uv, ddx, ddy);
+        uv, bias);
 }
 
 void main() {
-    const GpuSkinGbufDrawDesc dd = draw_descs[in_draw_idx];
-    const GpuSkinGbufEntityCb ec = entity_cbs[dd.entity_cb_idx];
-    const GpuMaterialEntry mat = materials[dd.bindless_mat_id];
+    // Evaluate subgroup uniformity BEFORE `demote` / dead-quad early return so any surviving
+    // subset of lanes still shares one identical draw descriptor (`subgroupBroadcastFirst` safe).
+    const bool u_draw = subgroupAllEqual(in_draw_idx);
+    const uint draw_idx = u_draw ? subgroupBroadcastFirst(in_draw_idx) : in_draw_idx;
+    const uint ent_cb_idx = draw_descs[draw_idx].entity_cb_idx;
+    const uint mat_idx = draw_descs[draw_idx].bindless_mat_id;
+    const uint env_cube_pair = draw_descs[draw_idx].env_cube_pair;
+    const uint paint_tex_pair = draw_descs[draw_idx].paint_tex_pair;
+    const mediump float det_w = draw_descs[draw_idx].blood_amount;
+    const GpuSkinGbufEntityCb ec = entity_cbs[ent_cb_idx];
 
     const vec2 uv0 = in_uv0_uv1.xy;
     const vec2 uv1 = in_uv0_uv1.zw;
+    const float mip_bias = frame_ubo.screen_lod_mv.z;
+    const vec2 uv_diff0 = xform_uv(materials[mat_idx].uv_scale01.xy, uv0);
 
-    // Precompute ALL UV derivatives strictly in uniform control flow BEFORE alpha-test demote.
-    const float lod_scale = (frame_ubo.screen_lod_mv.z > 0.0) ? frame_ubo.screen_lod_mv.z : 1.0;
-    const vec2 ddx_uv0 = dFdx(uv0) * lod_scale;
-    const vec2 ddy_uv0 = dFdy(uv0) * lod_scale;
-    const vec2 ddx_uv1 = dFdx(uv1) * lod_scale;
-    const vec2 ddy_uv1 = dFdy(uv1) * lod_scale;
-
-    const vec2 uv_diff0 = xform_uv(mat.uv_scale01.xy, uv0);
-    const vec2 ddx_diff0 = ddx_uv0 * mat.uv_scale01.xy;
-    const vec2 ddy_diff0 = ddy_uv0 * mat.uv_scale01.xy;
-
-    const uint diff0_slot = mat_tex_slot(mat, 0u);
-    const uint samp_base = mat_sampler_slot(mat, 0u);
+    const uint diff0_slot = mat_tex_slot(mat_idx, 0u);
+    const uint samp_base = mat_sampler_slot(mat_idx, 0u);
 
     // Stage 0: Early Alpha-Cutout + PS4 4x4 Bayer Dither + 2x2 quad-helper guard (1:1 ps_70bb42af.frag)
-    const mediump vec4 base_tex =
-        sample_bindless_grad(diff0_slot, samp_base, uv_diff0, ddx_diff0, ddy_diff0);
+    const mediump vec4 base_tex = sample_mat(diff0_slot, samp_base, uv_diff0, mip_bias, u_draw);
     const float alpha_raw = float(base_tex.w) * in_color.w;
     const float out_alpha = alpha_raw * ec.blood_alpha_rt1z_dith.y;
-    const float alpha_ref = mat.alpha_cutoff;
-    const float dither_scale = mat.extra_params.w;
+    const float alpha_ref = materials[mat_idx].alpha_cutoff;
+    const float dither_scale = materials[mat_idx].extra_params.w;
     float alpha_cmp = alpha_raw;
     if (dither_scale != 0.0) {
         const float kBayer4x4[16] = float[16](
@@ -216,33 +253,34 @@ void main() {
     if ((row_alive + abs(dFdyFine(row_alive))) == 0.0) {
         return;
     }
+
+    const uint norm0_slot = mat_tex_slot(mat_idx, 1u);
+    const uint spec0_slot = mat_tex_slot(mat_idx, 2u);
+    const uint shin0_slot = mat_tex_slot(mat_idx, 3u);
+
+    // Stage 1: Issue ALL remaining implicit `texture()` fetches while 2x2 quad helpers are intact
+    // (keeping `paint_texs` inside subgroup-uniform `subgroupAny(has_paint)` control flow).
+    const uint paint_alb_slot = min(paint_tex_pair & 0xFFFFu, 63u);
+    const uint paint_spec_slot = min(paint_tex_pair >> 16u, 63u);
+    const bool has_paint = (det_w != 0.0) && (paint_alb_slot != 0u || paint_spec_slot != 1u);
+    mediump vec4 det_alb = vec4(0.0, 0.0, 0.0, 1.0);
+    mediump vec2 det_gs = vec2(0.0);
+    if (subgroupAny(has_paint)) {
+        const mediump vec4 raw_alb = sample_paint(paint_alb_slot, samp_base, uv1, mip_bias, u_draw);
+        const mediump vec2 raw_gs = sample_paint(paint_spec_slot, samp_base, uv1, mip_bias, u_draw).xy;
+        det_alb = has_paint ? raw_alb : vec4(0.0, 0.0, 0.0, 1.0);
+        det_gs = has_paint ? raw_gs : vec2(0.0);
+    }
+
+    const vec2 uv_norm0 = xform_uv(materials[mat_idx].uv_scale23.xy, uv0);
+    const vec4 nrm_tex = sample_mat(norm0_slot, samp_base, uv_norm0, mip_bias, u_draw);
+    const mediump float shin_x = sample_mat(shin0_slot, samp_base, uv_diff0, mip_bias, u_draw).x;
+    const mediump vec3 spec_raw = sample_mat(spec0_slot, samp_base, uv_diff0, mip_bias, u_draw).rgb;
+
+    // All implicit derivatives complete — demoted lanes in edge quads exit before TBN/SH/EnvMap ALU.
     if (keep == 0.0) {
         return;
     }
-
-    const uint norm0_slot = mat_tex_slot(mat, 1u);
-    const uint spec0_slot = mat_tex_slot(mat, 2u);
-    const uint shin0_slot = mat_tex_slot(mat, 3u);
-
-    // Stage 1: Dynamic PaintTex (blood/mud) + Normal + Shininess + Specular
-    const mediump float det_w = dd.blood_amount;
-    const uint paint_alb_slot = min(dd.paint_tex_pair & 0xFFFFu, 63u);
-    const uint paint_spec_slot = min(dd.paint_tex_pair >> 16u, 63u);
-    mediump vec4 det_alb = vec4(0.0, 0.0, 0.0, 1.0);
-    mediump vec2 det_gs = vec2(0.0);
-    if (det_w != 0.0 && (paint_alb_slot != 0u || paint_spec_slot != 1u)) {
-        det_alb = sample_paint_grad(paint_alb_slot, samp_base, uv1, ddx_uv1, ddy_uv1);
-        det_gs = sample_paint_grad(paint_spec_slot, samp_base, uv1, ddx_uv1, ddy_uv1).xy;
-    }
-
-    const vec2 uv_norm0 = xform_uv(mat.uv_scale23.xy, uv0);
-    const vec4 nrm_tex = sample_bindless_grad(norm0_slot, samp_base, uv_norm0,
-                                              ddx_uv0 * mat.uv_scale23.xy,
-                                              ddy_uv0 * mat.uv_scale23.xy);
-    const mediump float shin_x =
-        sample_bindless_grad(shin0_slot, samp_base, uv_diff0, ddx_diff0, ddy_diff0).x;
-    const mediump vec3 spec_raw =
-        sample_bindless_grad(spec0_slot, samp_base, uv_diff0, ddx_diff0, ddy_diff0).rgb;
 
     const vec3 n_unit = safe_norm(in_normal);
     const vec3 N_vert = gl_FrontFacing ? n_unit : -n_unit;
@@ -258,7 +296,8 @@ void main() {
     const mediump vec3 V = safe_norm(-in_cam_rel);
     const mediump float NdotV = dot(N, V);
     const mediump vec3 R = -V + N * (2.0 * NdotV);
-    const mediump float gloss_scale = mat.spec_rough_params.w;
+    const vec4 spec_rough = materials[mat_idx].spec_rough_params;
+    const mediump float gloss_scale = spec_rough.w;
     const mediump float gloss =
         ((det_w != 0.0) ? (det_w * ((det_alb.w * shin_x + det_gs.x) - shin_x) + shin_x) : shin_x) *
         gloss_scale;
@@ -277,22 +316,31 @@ void main() {
     mediump vec3 env_blend = vec3(0.0);
     if (r_occ > 0.0 && (c_env0 != 0.0 || c_env1 != 0.0)) {
         const mediump float mip_lod = min(6.0, 6.5 - gloss * 6.5);
+        const float mip_scale = exp2(-ceil(clamp(float(mip_lod), 0.0, 10.0)));
         const vec3 c_uv = cube_uv(R);
-        const uint env0_idx = min(dd.env_cube_pair & 0xFFFFu, 31u);
-        const uint env1_idx = min(dd.env_cube_pair >> 16u, 31u);
+        const uint env0_idx = min(env_cube_pair & 0xFFFFu, 31u);
+        const uint env1_idx = min(env_cube_pair >> 16u, 31u);
         mediump vec3 env0 = vec3(0.0);
         if (c_env0 != 0.0) {
-            const vec2 sz0 = vec2(textureSize(sampler2DArray(env_cubes[nonuniformEXT(env0_idx)], env_paint_samp), 0).xy);
-            const vec2 ht0 = 0.5 / max(sz0 * exp2(-ceil(clamp(float(mip_lod), 0.0, 10.0))), vec2(1.0));
-            env0 = textureLod(sampler2DArray(env_cubes[nonuniformEXT(env0_idx)], env_paint_samp),
-                              vec3(clamp(c_uv.xy, ht0, vec2(1.0) - ht0), c_uv.z), mip_lod).rgb;
+            const float sz0 = max(float(ec.env_dims_packed & 0xFFFFu), 1.0);
+            const float ht0 = 0.5 / max(sz0 * mip_scale, 1.0);
+            const vec3 uvw0 = vec3(clamp(c_uv.xy, vec2(ht0), vec2(1.0 - ht0)), c_uv.z);
+            env0 = u_draw
+                       ? textureLod(sampler2DArray(env_cubes[subgroupBroadcastFirst(env0_idx)], env_paint_samp),
+                                    uvw0, mip_lod).rgb
+                       : textureLod(sampler2DArray(env_cubes[nonuniformEXT(env0_idx)], env_paint_samp),
+                                    uvw0, mip_lod).rgb;
         }
         mediump vec3 env1 = vec3(0.0);
         if (c_env1 != 0.0) {
-            const vec2 sz1 = vec2(textureSize(sampler2DArray(env_cubes[nonuniformEXT(env1_idx)], env_paint_samp), 0).xy);
-            const vec2 ht1 = 0.5 / max(sz1 * exp2(-ceil(clamp(float(mip_lod), 0.0, 10.0))), vec2(1.0));
-            env1 = textureLod(sampler2DArray(env_cubes[nonuniformEXT(env1_idx)], env_paint_samp),
-                              vec3(clamp(c_uv.xy, ht1, vec2(1.0) - ht1), c_uv.z), mip_lod).rgb;
+            const float sz1 = max(float(ec.env_dims_packed >> 16u), 1.0);
+            const float ht1 = 0.5 / max(sz1 * mip_scale, 1.0);
+            const vec3 uvw1 = vec3(clamp(c_uv.xy, vec2(ht1), vec2(1.0 - ht1)), c_uv.z);
+            env1 = u_draw
+                       ? textureLod(sampler2DArray(env_cubes[subgroupBroadcastFirst(env1_idx)], env_paint_samp),
+                                    uvw1, mip_lod).rgb
+                       : textureLod(sampler2DArray(env_cubes[nonuniformEXT(env1_idx)], env_paint_samp),
+                                    uvw1, mip_lod).rgb;
         }
         env_blend = fma(vec3(c_env0), env0, c_env1 * env1) * (r_occ * r_occ);
     }
@@ -305,24 +353,25 @@ void main() {
     const mediump float fres =
         clamp((1.0 + NdotV) * (1.0 + NdotV), 0.0, 1.0) * schlick5(1.0 - clamp(NdotV, 0.0, 1.0));
     const mediump vec3 spec_fres = (fres - fres * F0) * (gloss * gloss) + F0;
-    const mediump vec3 env_tint = mat.spec_rough_params.xyz * frame_ubo.cur_eye_spec.w;
+    const mediump vec3 env_tint = spec_rough.xyz * frame_ubo.cur_eye_spec.w;
 
+    const vec4 alb_scale = materials[mat_idx].albedo_scale;
     const mediump vec3 alb_mix =
         (det_w != 0.0) ? (det_w * ((det_alb.w * base_tex.rgb + det_alb.rgb) - base_tex.rgb) + base_tex.rgb)
                        : base_tex.rgb;
-    const bool blend_alpha = (mat.albedo_scale.w != 0.0);
+    const bool blend_alpha = (alb_scale.w != 0.0);
     const mediump float a01 = blend_alpha ? out_alpha : 0.0;
     const mediump float mat_id_f = 0.00392156886 * float(ec.mat_id_u8 & 0xFFu);
 
     frag_color0 = vec4(fma(vec3(0.5), N, vec3(0.500488758)), a01);
     frag_color1 = vec4(gloss_scale * gloss, 0.0, ec.blood_alpha_rt1z_dith.z, a01);
-    frag_color2 = vec4(mat.albedo_scale.xyz * alb_mix, out_alpha);
+    frag_color2 = vec4(alb_scale.xyz * alb_mix, out_alpha);
     frag_color3 = vec4(sqrt(max(F0, vec3(0.0))), blend_alpha ? out_alpha : mat_id_f);
     frag_color4 = vec4(-F0 * sh_rgb + sh_rgb, blend_alpha ? out_alpha : 1.0);
     frag_color5 = vec4((spec_fres * env_blend) * env_tint, blend_alpha ? out_alpha : ec.env_w.w);
 
 #if defined(WRITE_OBJ_MOTION) && (WRITE_OBJ_MOTION != 0)
-    const bool mv_valid = ((dd.draw_flags & 1u) != 0u) && (frame_ubo.prev_eye_valid.w > 0.5) &&
+    const bool mv_valid = ((draw_descs[draw_idx].draw_flags & 1u) != 0u) && (frame_ubo.prev_eye_valid.w > 0.5) &&
                           (in_cur_clip.w > 1e-5) && (in_prev_clip.w > 1e-5);
     if (mv_valid) {
         const vec2 ndc_c = in_cur_clip.xy / in_cur_clip.w;

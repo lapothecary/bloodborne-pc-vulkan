@@ -107,7 +107,8 @@ vec3 load_s1_v3(uint i) {
 
 void main() {
     vec2 uv = v_uv;
-    float depth = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).x;
+    ivec2 pix = ivec2(gl_FragCoord.xy);
+    float depth = texelFetch(sampler2D(tex_depth, samp_point), pix, 0).x;
     if (depth >= 0.999999) {
         discard;
     }
@@ -139,16 +140,16 @@ void main() {
         discard;
     }
 
-    // Unshadowed lights are deterministically ordered `[0 .. pc.unsh_light_count - 1]` and cluster
-    // index lists are strictly ascending: if the first light is already shadowed, skip G-Buffer reads!
-    uint first_lidx = indices_buf.cluster_light_indices[cluster.x];
-    if (first_lidx >= pc.unsh_light_count) {
+    // Packed 2x u16 per word in ascending order: inspect light 0 before reading G-Buffer textures.
+    uint first_word = indices_buf.cluster_light_indices[cluster.x];
+    if ((first_word & 0xFFFFu) >= pc.unsh_light_count) {
         discard;
     }
 
-    vec4 t_norm = textureLod(sampler2D(tex_normal, samp_point), uv, 0.0);
-    vec4 t_mat  = textureLod(sampler2D(tex_mat, samp_point), uv, 0.0);
-    vec4 t_spec = textureLod(sampler2D(tex_spec, samp_point), uv, 0.0);
+    vec4 t_norm = texelFetch(sampler2D(tex_normal, samp_point), pix, 0);
+    vec4 t_mat  = texelFetch(sampler2D(tex_mat, samp_point), pix, 0);
+    vec4 t_spec = texelFetch(sampler2D(tex_spec, samp_point), pix, 0);
+    // Keep `tex_ao` on bilinear `textureLod` because `ao_view` may be 1x1 white fallback or half-res SSAO.
     float ao    = textureLod(sampler2D(tex_ao, samp_linear), uv, 0.0).x;
 
     vec3 n_raw = fma(vec3(2.0), t_norm.xyz, vec3(-1.0));
@@ -173,20 +174,26 @@ void main() {
     vec3 acc_diff = vec3(0.0);
     vec3 acc_spec = vec3(0.0);
 
+    uint packed_word = first_word;
     for (uint k = 0u; k < cluster.y; ++k) {
-        uint lidx = indices_buf.cluster_light_indices[cluster.x + k];
+        if ((k & 1u) == 0u && k > 0u) {
+            packed_word = indices_buf.cluster_light_indices[cluster.x + (k >> 1u)];
+        }
+        uint lidx = ((k & 1u) == 0u) ? (packed_word & 0xFFFFu) : (packed_word >> 16u);
         if (lidx >= pc.unsh_light_count) {
             break;
         }
 
-        GpuClusteredLight L = lights_buf.lights[lidx];
-        uint m0 = L.meta.x;
+        // B4-2: Avoid copying the entire 96 B `GpuClusteredLight` before distance/cone rejection.
+        // Load only the 4 B header + 20 B sphere bounds up front; fetch colors/rim only on hit!
+        uint m0 = lights_buf.lights[lidx].meta.x;
         uint ltype = m0 & kLightTypeMask;
 
         if (ltype == kLightTypePointPhysical) {
-            vec3 L_vec = L.pos_view_radius.xyz - pos_v;
+            vec3 lpos = lights_buf.lights[lidx].pos_view_radius.xyz;
+            float inv_r2 = lights_buf.lights[lidx].pos_world_inv_r2.w;
+            vec3 L_vec = lpos - pos_v;
             float d2 = dot(L_vec, L_vec);
-            float inv_r2 = L.pos_world_inv_r2.w;
             if (d2 * inv_r2 >= 1.0) {
                 continue;
             }
@@ -200,13 +207,14 @@ void main() {
             float d2_eff = max(sqrt(d2 * d2 + r0_2 * r0_2), 1e-30);
             float atten_d = max(0.0, (1.0 / d2_eff) - inv_r2);
             float NdotL_c = clamp(NdotL, 0.0, 1.0);
-            vec3 d_col = L.diff_color_spec_exp.rgb;
+            vec4 diff_exp = lights_buf.lights[lidx].diff_color_spec_exp;
+            vec3 d_col = diff_exp.rgb;
 
             if (trans == 0.0) {
                 acc_diff += atten_d * (d_col * NdotL_c);
             } else {
-                float rim_scale = L.spec_color_rim_scale.w;
-                float rim_pow = uintBitsToFloat(L.meta.y);
+                float rim_scale = lights_buf.lights[lidx].spec_color_rim_scale.w;
+                float rim_pow = uintBitsToFloat(lights_buf.lights[lidx].meta.y);
                 float LdotNegV_c = clamp(dot(L_dir, neg_V), 0.0, 1.0);
                 float back_pow = (LdotNegV_c > 0.0) ? exp2((rim_pow * 32.0) * log2(LdotNegV_c)) : 0.0;
                 float wrap = atten_d * (max(0.0, trans + NdotL) / trans_denom) +
@@ -219,8 +227,8 @@ void main() {
                 vec3 H = H_raw * safe_rsq(dot(H_raw, H_raw));
                 float nh = clamp(dot(H, N), 0.0, 1.0);
                 if (nh > 0.0) {
-                    float l_exp = L.diff_color_spec_exp.w;
-                    vec3 s_col = L.spec_color_rim_scale.rgb;
+                    float l_exp = diff_exp.w;
+                    vec3 s_col = lights_buf.lights[lidx].spec_color_rim_scale.rgb;
                     float atten_s = 1.0 - clamp(inv_r2 * d2, 0.0, 1.0);
                     float spec_exp = max(1.0, (l_exp * exp_g) / (exp_g_scaled + l_exp));
                     float spec_pow = exp2(spec_exp * log2(nh));
@@ -230,9 +238,10 @@ void main() {
                 }
             }
         } else if (ltype == kLightTypePointLegacy) {
-            vec3 L_vec = L.pos_view_radius.xyz - pos_v;
+            vec3 lpos = lights_buf.lights[lidx].pos_view_radius.xyz;
+            float inv_r2 = lights_buf.lights[lidx].pos_world_inv_r2.w;
+            vec3 L_vec = lpos - pos_v;
             float d2 = dot(L_vec, L_vec);
-            float inv_r2 = L.pos_world_inv_r2.w;
             if (d2 * inv_r2 >= 1.0) {
                 continue;
             }
@@ -246,13 +255,14 @@ void main() {
             float falloff = 1.0 - sqrt(clamp(inv_r2 * d2, 0.0, 1.0));
             float atten = falloff * falloff;
             float NdotL_c = clamp(NdotL, 0.0, 1.0);
-            vec3 d_col = L.diff_color_spec_exp.rgb;
+            vec4 diff_exp = lights_buf.lights[lidx].diff_color_spec_exp;
+            vec3 d_col = diff_exp.rgb;
 
             if (trans == 0.0) {
                 acc_diff += d_col * (atten * NdotL_c);
             } else {
-                float rim_scale = L.spec_color_rim_scale.w;
-                float rim_pow = uintBitsToFloat(L.meta.y);
+                float rim_scale = lights_buf.lights[lidx].spec_color_rim_scale.w;
+                float rim_pow = uintBitsToFloat(lights_buf.lights[lidx].meta.y);
                 float LdotNegV_c = clamp(dot(L_dir, neg_V), 0.0, 1.0);
                 float back_pow = (LdotNegV_c > 0.0) ? exp2((rim_pow * 32.0) * log2(LdotNegV_c)) : 0.0;
                 float wrap = atten * (max(0.0, trans + NdotL) / trans_denom) +
@@ -261,13 +271,14 @@ void main() {
             }
 
             if (RdotL_c > 0.0) {
-                float l_exp = L.diff_color_spec_exp.w;
-                vec3 s_col = L.spec_color_rim_scale.rgb;
+                float l_exp = diff_exp.w;
+                vec3 s_col = lights_buf.lights[lidx].spec_color_rim_scale.rgb;
                 float spec_exp = max(1.0, (l_exp * exp_g) / (exp_g_scaled + l_exp));
                 float spec_pow = exp2((0.25 * spec_exp) * log2(RdotL_c)) * (0.125 * spec_exp + 0.25);
                 acc_spec += atten * (s_col * spec_pow);
             }
-        } else if (ltype == kLightTypeSpotPhysical || ltype == kLightTypeSpotLegacy) {
+        } else if (pc.spot_proj_count > 0u &&
+                   (ltype == kLightTypeSpotPhysical || ltype == kLightTypeSpotLegacy)) {
             uint sp_idx = (m0 >> 16u) & 0xFFu;
             if (sp_idx >= pc.spot_proj_count) {
                 continue;
@@ -284,7 +295,8 @@ void main() {
                 continue;
             }
 
-            vec3 L_vec = L.pos_view_radius.xyz - pos_v;
+            vec4 pos_r = lights_buf.lights[lidx].pos_view_radius;
+            vec3 L_vec = pos_r.xyz - pos_v;
             float d2 = dot(L_vec, L_vec);
             vec3 L_dir = L_vec * safe_rsq(d2);
             float NdotL = dot(L_dir, N);
@@ -295,11 +307,13 @@ void main() {
             float ny = py * inv_pw;
             float cone_c = clamp(1.0 - (ny * ny + nx * nx), 0.0, 1.0);
 
-            float r = L.pos_view_radius.w;
-            float inv_r2 = L.pos_world_inv_r2.w;
-            vec3 d_col = L.diff_color_spec_exp.rgb;
-            float l_exp = L.diff_color_spec_exp.w;
-            vec3 s_col = L.spec_color_rim_scale.rgb;
+            float r = pos_r.w;
+            float inv_r2 = lights_buf.lights[lidx].pos_world_inv_r2.w;
+            vec4 diff_exp = lights_buf.lights[lidx].diff_color_spec_exp;
+            vec4 spec_rim = lights_buf.lights[lidx].spec_color_rim_scale;
+            vec3 d_col = diff_exp.rgb;
+            float l_exp = diff_exp.w;
+            vec3 s_col = spec_rim.rgb;
             float spec_exp = max(1.0, (l_exp * exp_g) / (exp_g_scaled + l_exp));
             float spec_norm = 0.125 * spec_exp + 0.25;
 
@@ -334,8 +348,8 @@ void main() {
             if (trans == 0.0) {
                 acc_diff += atten_d * (d_col * NdotL_c);
             } else {
-                float rim_scale = L.spec_color_rim_scale.w;
-                float rim_pow = uintBitsToFloat(L.meta.y);
+                float rim_scale = spec_rim.w;
+                float rim_pow = uintBitsToFloat(lights_buf.lights[lidx].meta.y);
                 float LdotNegV_c = clamp(dot(L_dir, neg_V), 0.0, 1.0);
                 float back_pow = (LdotNegV_c > 0.0) ? exp2((rim_pow * 32.0) * log2(LdotNegV_c)) : 0.0;
                 float wrap = atten_d * (max(0.0, trans + NdotL) / trans_denom) +

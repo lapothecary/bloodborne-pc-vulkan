@@ -258,6 +258,26 @@ static void TestSlotAllocatorAndSeqRing() {
     const auto boss_acq = alloc.Acquire(boss, 11u);
     assert(boss_acq.ok && !boss_acq.prev_valid && boss_acq.vtx_offset == 0u);
 
+    // B3-1: Stationary bone-palette hash tracking across consecutive frames, pose changes & frame gaps.
+    {
+        GpuSkinSlotAllocator st_alloc(500u, /*retire_grace_frames=*/4u);
+        const auto s1 = st_alloc.Acquire(enemy_a, 1u, 0xAAA1ULL);
+        assert(s1.ok && !s1.prev_valid && s1.stationary_frames == 0u);
+        const auto s2 = st_alloc.Acquire(enemy_a, 2u, 0xAAA1ULL);
+        assert(s2.ok && s2.prev_valid && s2.stationary_frames == 1u);
+        const auto s3 = st_alloc.Acquire(enemy_a, 3u, 0xAAA1ULL);
+        assert(s3.ok && s3.prev_valid && s3.stationary_frames == 2u);
+        // Pose moved -> resets to 0!
+        const auto s4 = st_alloc.Acquire(enemy_a, 4u, 0xBBB2ULL);
+        assert(s4.ok && s4.prev_valid && s4.stationary_frames == 0u);
+        // Same new pose on next frame -> stationary again (1).
+        const auto s5 = st_alloc.Acquire(enemy_a, 5u, 0xBBB2ULL);
+        assert(s5.ok && s5.prev_valid && s5.stationary_frames == 1u);
+        // Frame gap (skipped frame 6) -> resets to 0 even with identical hash!
+        const auto s7 = st_alloc.Acquire(enemy_a, 7u, 0xBBB2ULL);
+        assert(s7.ok && !s7.prev_valid && s7.stationary_frames == 0u);
+    }
+
     // On-demand stale eviction (Step 3.2A): when pool is full of unseen grace-period slots,
     // acquiring a new slot on frame 20 evicts stale frame-11 `boss` without touching live slots!
     {
@@ -963,11 +983,12 @@ static void TestVulkanComputeSkinning() {
     TestMeshEntrySkinnedPredicateAndCollector(instance, scheduler, runtime);
     const vk::Device dev = instance.GetDevice();
 
-    const std::array<vk::DescriptorSetLayoutBinding, 4> bindings{{
+    const std::array<vk::DescriptorSetLayoutBinding, 5> bindings{{
         {0u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
         {1u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
         {2u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
         {3u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
+        {4u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
     }};
     auto dsl = Check(dev.createDescriptorSetLayoutUnique(
         {
@@ -1211,12 +1232,26 @@ static void TestVulkanComputeSkinning() {
     VideoCore::Buffer stats_rb_buf(instance, 0, sizeof(GpuSkinStatsGpu),
                                    VideoCore::MemoryType::HostCached, "TestSkinStatsRb");
 
+    std::vector<u32> wg_map;
+    for (u32 ti = 0u; ti < static_cast<u32>(tasks.size()); ++ti) {
+        const u32 wgs =
+            (tasks[ti].vertex_count + kGpuSkinningWorkgroupSize - 1u) / kGpuSkinningWorkgroupSize;
+        for (u32 c = 0u; c < wgs; ++c) {
+            wg_map.push_back(PackGpuSkinWgMap(ti, c));
+        }
+    }
+    VideoCore::Buffer wg_map_buf(instance, 0, wg_map.size() * sizeof(u32),
+                                 VideoCore::MemoryType::Stream, "TestSkinWgMap");
+    std::memcpy(wg_map_buf.mapped_data.data(), wg_map.data(), wg_map.size() * sizeof(u32));
+    wg_map_buf.Flush(0u, wg_map.size() * sizeof(u32));
+
     GpuSkinPushConstants pc{};
     pc.task_count = static_cast<u32>(tasks.size());
     pc.total_vertices = kTotalVerts;
     pc.max_output_verts = kTotalVerts; // Strict cap: canary zone [kTotalVerts..kDstAllocVerts) must stay 0xCAFEBABE!
     pc.max_bones = static_cast<u32>(bones.size());
     pc.flags = 1u;
+    pc.total_workgroups = static_cast<u32>(wg_map.size());
 
     const vk::Buffer th = tasks_buf.Handle();
     const vk::Buffer bh = bones_buf.Handle();
@@ -1224,9 +1259,10 @@ static void TestVulkanComputeSkinning() {
     const vk::Buffer drh = dst_rb_buf.Handle();
     const vk::Buffer sdh = stats_dev_buf.Handle();
     const vk::Buffer srh = stats_rb_buf.Handle();
+    const vk::Buffer wmh = wg_map_buf.Handle();
     const vk::Pipeline ph = *pipeline;
     const vk::PipelineLayout plh = *pipe_layout;
-    const u32 groups_x = (kTotalVerts + kGpuSkinningWorkgroupSize - 1u) / kGpuSkinningWorkgroupSize;
+    const u32 groups_x = static_cast<u32>(wg_map.size());
 
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         cmdbuf.fillBuffer(ddh, 0u, dst_bytes, 0xCAFEBABEu, d);
@@ -1240,14 +1276,15 @@ static void TestVulkanComputeSkinning() {
         };
         cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1u, .pMemoryBarriers = &pre}, d);
 
-        const std::array<vk::DescriptorBufferInfo, 4> infos{{
+        const std::array<vk::DescriptorBufferInfo, 5> infos{{
             {th, 0u, VK_WHOLE_SIZE},
             {bh, 0u, VK_WHOLE_SIZE},
             {ddh, 0u, VK_WHOLE_SIZE},
             {sdh, 0u, sizeof(GpuSkinStatsGpu)},
+            {wmh, 0u, VK_WHOLE_SIZE},
         }};
-        std::array<vk::WriteDescriptorSet, 4> writes{};
-        for (u32 b = 0u; b < 4u; ++b) {
+        std::array<vk::WriteDescriptorSet, 5> writes{};
+        for (u32 b = 0u; b < 5u; ++b) {
             writes[b] = {
                 .dstBinding = b,
                 .descriptorCount = 1u,
