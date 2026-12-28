@@ -959,8 +959,11 @@ struct Win32CpuSetsApi {
     }
 };
 
+std::atomic<bool> g_win32_cpu_sets_disabled_for_bake{false};
+
 void EnsureWin32ProcessDefaultCpuSets(const Win32TopologyMasks& topo) noexcept {
-    if (topo.game_main == 0) {
+    if (g_win32_cpu_sets_disabled_for_bake.load(std::memory_order_acquire) ||
+        topo.game_main == 0) {
         return;
     }
     auto& api = Win32CpuSetsApi::Get();
@@ -991,7 +994,7 @@ void EnsureWin32ProcessDefaultCpuSets(const Win32TopologyMasks& topo) noexcept {
 }
 
 void ApplyWin32ThreadPin(HANDLE thread_handle, DWORD_PTR mask) noexcept {
-    if (mask == 0) {
+    if (g_win32_cpu_sets_disabled_for_bake.load(std::memory_order_acquire) || mask == 0) {
         return;
     }
     auto& api = Win32CpuSetsApi::Get();
@@ -1388,10 +1391,25 @@ void bb_win32_pin_gpu_domain(void) {
 }
 
 void bb_win32_pin_helper_domain(void) {
+    if (g_win32_cpu_sets_disabled_for_bake.load(std::memory_order_acquire)) {
+        return;
+    }
     const auto& topo = GetWin32Topology();
     if (topo.helper != 0) {
         EnsureWin32ProcessDefaultCpuSets(topo);
         ApplyWin32ThreadPin(GetCurrentThread(), topo.helper);
+    }
+}
+
+void bb_win32_disable_cpu_sets_for_bake(void) {
+    g_win32_cpu_sets_disabled_for_bake.store(true, std::memory_order_release);
+    auto& api = Win32CpuSetsApi::Get();
+    if (api.set_proc) {
+        (void)api.set_proc(GetCurrentProcess(), nullptr, 0u);
+        api.process_default_set = false;
+    }
+    if (api.set_thr) {
+        (void)api.set_thr(GetCurrentThread(), nullptr, 0u);
     }
 }
 

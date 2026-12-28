@@ -501,12 +501,13 @@ public:
         for (auto& e : vec) {
             if (e.slot == slot) {
                 e.priority = std::max(e.priority, priority);
+                e.seq = next_seq_++;
                 SortDescending(vec);
                 out_active_slot = vec.front().slot;
                 return out_active_slot != prev_best;
             }
         }
-        vec.push_back(Entry{slot, priority});
+        vec.push_back(Entry{slot, priority, next_seq_++});
         SortDescending(vec);
         out_active_slot = vec.front().slot;
         return out_active_slot != prev_best;
@@ -553,25 +554,43 @@ public:
         return it->second.front().slot;
     }
 
+    [[nodiscard]] uint32_t KeyDepth(uint64_t guest_addr, bool is_srgb) const noexcept {
+        if (guest_addr == 0u) {
+            return 0u;
+        }
+        auto it = map_.find(BindlessTexLookupKey{guest_addr, is_srgb});
+        return (it != map_.end()) ? static_cast<uint32_t>(it->second.size()) : 0u;
+    }
+
     [[nodiscard]] size_t KeyCount() const noexcept { return map_.size(); }
 
 private:
     struct Entry {
         uint32_t slot{kInvalidBindlessSlot};
         uint8_t priority{0u};
+        uint64_t seq{0u};
     };
 
     static void SortDescending(std::vector<Entry>& vec) noexcept {
-        std::stable_sort(vec.begin(), vec.end(),
-                         [](const Entry& a, const Entry& b) { return a.priority > b.priority; });
+        // Higher priority wins (`2` full-mip > `1` mip-skipped > `0` alias); among equal-priority
+        // views at the same `(guest_addr, is_srgb)`, prefer the NEWEST registration (`seq` desc),
+        // matching `TextureCache::FindImage` (last match wins) & `direct_assets_by_addr` semantics.
+        std::sort(vec.begin(), vec.end(), [](const Entry& a, const Entry& b) {
+            if (a.priority != b.priority) {
+                return a.priority > b.priority;
+            }
+            return a.seq > b.seq;
+        });
     }
 
+    uint64_t next_seq_{1u};
     std::unordered_map<BindlessTexLookupKey, std::vector<Entry>, BindlessTexLookupKeyHash> map_;
 };
 
 /// Compact per-texture-slot diagnostic & RT-eligibility metadata indexed by Bindless slot.
 struct BindlessTexSlotMeta {
     uint64_t guest_addr{0u};
+    uint64_t vk_view_handle{0u};
     uint32_t width{0u};
     uint32_t height{0u};
     uint32_t vk_format{0u};
@@ -813,6 +832,9 @@ public:
     }
 
     [[nodiscard]] bool HasDirtySlots() const noexcept { return !dirty_queue_.empty(); }
+    [[nodiscard]] bool IsDirty(uint32_t mat_id) const noexcept {
+        return mat_id < slot_dirty_.size() && slot_dirty_[mat_id] != 0u;
+    }
 
     /// Pops up to `max_entries` dirty slot IDs (sorted ascending for contiguous copy coalescing).
     void PopDirtyBatch(uint32_t max_entries, std::vector<uint32_t>& out_ids) {

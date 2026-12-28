@@ -56,6 +56,7 @@ struct ImageView {
     void PromoteBindlessFromGpuRt(const Image& image) noexcept;
 
     [[nodiscard]] u32 BindlessTextureSlot() const noexcept { return bindless_tex_slot; }
+    [[nodiscard]] bool BindlessIsSrgb() const noexcept { return bindless_is_srgb; }
 
     ImageViewInfo info;
     vk::UniqueImageView image_view;

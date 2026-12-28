@@ -707,6 +707,11 @@ std::string ReadSerialFromSfo(const std::filesystem::path& game_dir) {
 } // namespace
 
 extern "C" int bbgpu_bake_shaders(const char* game_dir_cstr, const char* user_dir_cstr) {
+#ifdef _WIN32
+    // Clear any ProcessDefaultCpuSets inherited from a parent game process and disable hybrid
+    // E-core helper pinning so all baker + PSO compiler + driver threads use every P+E core.
+    bb_win32_disable_cpu_sets_for_bake();
+#endif
     BbCrashBlackBox::Initialize();
     BbCrashBlackBox::RecordEvent("BAKE", "Standalone --bake-shaders started");
     if (!game_dir_cstr || !*game_dir_cstr) {

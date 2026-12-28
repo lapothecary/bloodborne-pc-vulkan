@@ -74,10 +74,13 @@ struct BindlessMaterialCbAuditSample {
 
 struct BindlessMaterialInspectInfo {
     bool valid = false;
+    bool material_dirty_pending = false;
     u32 mat_id = 0u;
     GpuMaterialEntry entry{};
     BindlessMaterialKey key{};
     std::array<BindlessTexSlotMeta, kMatTexSlotCount> slot_meta{};
+    std::array<u32, kMatTexSlotCount> lookup_depth{};
+    std::array<u16, kMatTexSlotCount> lookup_active_slot{};
 };
 
 struct BindlessRegistrySnapshot {
@@ -183,6 +186,13 @@ public:
         return has_retired_mat_ids_.load(std::memory_order_acquire);
     }
     void DrainRetiredMatIds(std::vector<u32>& out_mat_ids) noexcept;
+
+    /// Dedicated consumer queue for `VkGpuSkinningPass` so `StaticMeshRegistry::DrainRetiredMatIds`
+    /// never starves skinned character material retirement when GARLIC texture ranges are freed.
+    [[nodiscard]] bool HasRetiredSkinMatIds() const noexcept {
+        return has_retired_skin_mat_ids_.load(std::memory_order_acquire);
+    }
+    void DrainRetiredSkinMatIds(std::vector<u32>& out_mat_ids) noexcept;
 
     /// Lock-free check + drain of external (per-entity DOL1/DOL2) texture keys whose VRAM range
     /// was retired via `RetireRange` or degraded without a cached T# (used by `StaticMeshRegistry`
@@ -344,6 +354,8 @@ private:
     std::atomic<bool> has_pending_tex_slot_events_{false};
     std::unordered_set<u32> retired_mat_ids_;
     std::atomic<bool> has_retired_mat_ids_{false};
+    std::unordered_set<u32> retired_skin_mat_ids_;
+    std::atomic<bool> has_retired_skin_mat_ids_{false};
     std::unordered_set<BindlessTexLookupKey, BindlessTexLookupKeyHash> retired_ext_tex_keys_;
     std::atomic<bool> has_retired_ext_tex_keys_{false};
 

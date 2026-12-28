@@ -384,6 +384,11 @@ struct SkinGbufBisectTexInfo {
     u8 is_srgb{0u};
     u8 is_gpu_rt{0u};
     u8 live{0u};
+    /// Live Set 2 vs Legacy TextureCache consistency diagnostic (populated strictly while bisecting):
+    u16 lookup_slot{0xFFFFu};
+    u16 lookup_depth{0u};
+    u16 cache_overlaps{0u};
+    u8 view_match{2u}; ///< 1 = Set 2 VkImageView matches direct_assets_by_addr, 0 = MISMATCH, 2 = n/a
 };
 
 struct SkinGbufBisectInfo {
@@ -408,6 +413,7 @@ struct SkinGbufBisectInfo {
     u8 stencil_ref{0x09u};
     u8 paint_slot_idx{0u};
     u8 paint_bypassed{0u};
+    u8 mat_dirty_pending{0u};
     /// [0]=Diff0, [1]=Norm0, [2]=Spec0, [3]=Shin0
     std::array<SkinGbufBisectTexInfo, 4> mat_tex{};
 };
@@ -836,7 +842,8 @@ private:
     [[nodiscard]] SkinGbufBisectInfo BuildSkinGbufBisectInfo(
         u32 selected_ordinal, u32 total_visible, const GpuSkinGbufBisectKey& key,
         const ResolvedGbufDraw* live_draw, u32 lset, u32 resolved_paint_pair,
-        float orig_blood_amount, bool paint_bypassed) const noexcept;
+        float orig_blood_amount, bool paint_bypassed,
+        VideoCore::TextureCache& texture_cache) const noexcept;
     void PublishTelemetry() const noexcept;
 
     const Instance& instance;
@@ -855,6 +862,7 @@ private:
         u64 retired_unlisted_frame{0u}; ///< Step 3.2E: non-zero during 4-frame Phase 1 tombstone
     };
     std::unordered_map<u64, CachedGbufMaterial> gbuf_mat_cache_;
+    std::vector<u32> scratch_retired_skin_mat_ids_;
     std::unordered_set<u64> gbuf_mat_logged_keys_;
     u32 gbuf_mat_logged_count_{0u};
     bool gbuf_mat_logged_blood_{false};

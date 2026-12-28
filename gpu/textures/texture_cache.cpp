@@ -1387,6 +1387,60 @@ bool TextureCache::TryResolveSceneSrvViewMt(
     return true;
 }
 
+TextureCache::DirectAssetDiag TextureCache::InspectDirectAssetForBindlessDiag(
+    VAddr guest_addr, bool is_srgb) noexcept {
+    DirectAssetDiag out{};
+    if (guest_addr == 0u) {
+        return out;
+    }
+    std::scoped_lock lock{mutex};
+    ForEachImageInRegion(guest_addr, 1u, [&](ImageId, Image& image) {
+        if (image.info.guest_address == guest_addr &&
+            True(image.flags & ImageFlagBits::Registered)) {
+            ++out.overlap_count;
+        }
+    });
+    const auto it = direct_assets_by_addr.find(guest_addr);
+    if (it == direct_assets_by_addr.end() || !it->second || !slot_images.is_allocated(it->second)) {
+        return out;
+    }
+    const Image& img = slot_images[it->second];
+    if (False(img.flags & ImageFlagBits::Registered)) {
+        return out;
+    }
+    out.found = true;
+    out.width = img.info.size.width;
+    out.height = img.info.size.height;
+    out.vk_format = static_cast<u32>(img.info.pixel_format);
+    out.flags = static_cast<u32>(img.flags);
+    if (img.backing) {
+        const u32 guest_levels = std::max(1u, img.info.resources.levels);
+        u8 best_prio = 0u;
+        for (const ImageViewId vid : img.backing->image_view_ids) {
+            if (!vid || !slot_image_views.is_allocated(vid)) {
+                continue;
+            }
+            const ImageView& v = slot_image_views[vid];
+            if (!v.image_view || v.info.type != Gcn::ImageType::Color2D || v.info.is_storage) {
+                continue;
+            }
+            const bool v_srgb = v.BindlessIsSrgb();
+            if (v_srgb != is_srgb) {
+                continue;
+            }
+            const bool is_full =
+                (v.info.range.base.level == 0u && v.info.range.extent.levels >= guest_levels);
+            const u8 prio = is_full ? u8{2u} : u8{1u};
+            if (prio >= best_prio) {
+                best_prio = prio;
+                out.vk_view_handle =
+                    reinterpret_cast<u64>(static_cast<VkImageView>(*v.image_view));
+            }
+        }
+    }
+    return out;
+}
+
 void TextureCache::MarkDirectImmutableAsset(ImageId image_id,
                                             const ImageViewInfo* ensure_sampled_view) {
     if (!image_id || !slot_images.is_allocated(image_id)) {
@@ -1796,7 +1850,8 @@ bool TextureCache::SyncTextureQualityLive(Core::MemoryManager* memory) {
             }
             const Image& img = slot_images[id];
             if (False(img.flags & ImageFlagBits::Registered) ||
-                True(img.flags & (ImageFlagBits::GpuModified | ImageFlagBits::GpuDirty)) ||
+                True(img.flags & (ImageFlagBits::GpuModified | ImageFlagBits::GpuDirty |
+                                  ImageFlagBits::NoGuestBacking)) ||
                 img.binding.is_bound || img.binding.is_target || !img.backing ||
                 img.backing_images.size() != 1u || img.info.guest_address == 0 ||
                 img.info.guest_size == 0) {
@@ -1816,7 +1871,8 @@ bool TextureCache::SyncTextureQualityLive(Core::MemoryManager* memory) {
             }
             Image& img = slot_images[id];
             if (False(img.flags & ImageFlagBits::Registered) ||
-                True(img.flags & (ImageFlagBits::GpuModified | ImageFlagBits::GpuDirty)) ||
+                True(img.flags & (ImageFlagBits::GpuModified | ImageFlagBits::GpuDirty |
+                                  ImageFlagBits::NoGuestBacking)) ||
                 img.binding.is_bound || img.binding.is_target || !img.backing ||
                 img.backing_images.size() != 1u) {
                 continue;

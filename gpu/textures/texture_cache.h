@@ -213,6 +213,20 @@ public:
     [[nodiscard]] u64 SamplerEvictGeneration() const noexcept {
         return sampler_evict_gen.load(std::memory_order_relaxed);
     }
+    struct DirectAssetDiag {
+        u64 vk_view_handle{0u};
+        u32 width{0u};
+        u32 height{0u};
+        u32 vk_format{0u};
+        u32 overlap_count{0u};
+        u32 flags{0u};
+        bool found{false};
+    };
+    /// Diagnostic-only (called strictly when `SkinGbufBisect` is active): inspects `direct_assets_by_addr`
+    /// and registered images starting at `guest_addr` to compare Legacy vs Bindless Set 2 views.
+    [[nodiscard]] DirectAssetDiag InspectDirectAssetForBindlessDiag(VAddr guest_addr,
+                                                                    bool is_srgb) noexcept;
+
     /// N2.1: Marks a GPU-DMA uploaded asset VkImage as DirectImmutable (disarming any page traps,
     /// registering direct_assets_by_addr, and enabling O(1) lock-free IsUpToDate).
     void MarkDirectImmutableAsset(ImageId image_id,

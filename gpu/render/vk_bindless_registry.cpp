@@ -649,11 +649,13 @@ void BindlessRegistry::RepatchMaterialsForTexKeyLocked(const BindlessTexLookupKe
             for (const auto& sub : it->second) {
                 if (material_table_.IsLive(sub.mat_id)) {
                     retired_mat_ids_.insert(sub.mat_id);
+                    retired_skin_mat_ids_.insert(sub.mat_id);
                     any_mat_marked = true;
                 }
             }
             if (any_mat_marked) {
                 has_retired_mat_ids_.store(true, std::memory_order_release);
+                has_retired_skin_mat_ids_.store(true, std::memory_order_release);
             }
         }
         if (!has_tsharp && has_ext_sub) {
@@ -771,6 +773,7 @@ void BindlessRegistry::NoteGuestTextureRangeRetired(VAddr addr, u64 size) noexce
             for (const auto& sub : subs) {
                 if (material_table_.IsLive(sub.mat_id)) {
                     retired_mat_ids_.insert(sub.mat_id);
+                    retired_skin_mat_ids_.insert(sub.mat_id);
                     any_mat_retired = true;
                 }
             }
@@ -778,6 +781,7 @@ void BindlessRegistry::NoteGuestTextureRangeRetired(VAddr addr, u64 size) noexce
     }
     if (any_mat_retired) {
         has_retired_mat_ids_.store(true, std::memory_order_release);
+        has_retired_skin_mat_ids_.store(true, std::memory_order_release);
     }
     bool any_ext_retired = false;
     for (const auto& [k, _] : external_tex_sub_refs_) {
@@ -809,6 +813,24 @@ void BindlessRegistry::DrainRetiredMatIds(std::vector<u32>& out_mat_ids) noexcep
     }
     retired_mat_ids_.clear();
     has_retired_mat_ids_.store(false, std::memory_order_release);
+}
+
+void BindlessRegistry::DrainRetiredSkinMatIds(std::vector<u32>& out_mat_ids) noexcept {
+    out_mat_ids.clear();
+    if (!has_retired_skin_mat_ids_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::scoped_lock lk{mutex_};
+    if (retired_skin_mat_ids_.empty()) {
+        has_retired_skin_mat_ids_.store(false, std::memory_order_release);
+        return;
+    }
+    out_mat_ids.reserve(retired_skin_mat_ids_.size());
+    for (u32 mid : retired_skin_mat_ids_) {
+        out_mat_ids.push_back(mid);
+    }
+    retired_skin_mat_ids_.clear();
+    has_retired_skin_mat_ids_.store(false, std::memory_order_release);
 }
 
 void BindlessRegistry::DrainRetiredExtTexKeys(std::vector<BindlessTexLookupKey>& out_keys) noexcept {
@@ -901,6 +923,7 @@ u32 BindlessRegistry::RegisterSampledImageView(vk::ImageView view, VAddr guest_a
     if (slot < tex_slot_meta_.size()) {
         tex_slot_meta_[slot] = BindlessTexSlotMeta{
             .guest_addr = guest_addr,
+            .vk_view_handle = reinterpret_cast<u64>(static_cast<VkImageView>(view)),
             .width = width,
             .height = height,
             .vk_format = vk_format,
@@ -943,7 +966,9 @@ void BindlessRegistry::UnregisterSampledImageView(u32 slot, VAddr guest_addr,
     if (!initialized_) {
         return;
     }
+    BindlessTexSlotMeta prev_meta{};
     if (slot < tex_slot_meta_.size() && !tex_alloc_.IsSlotReserved(slot)) {
+        prev_meta = tex_slot_meta_[slot];
         tex_slot_meta_[slot] = BindlessTexSlotMeta{};
     }
     if (guest_addr != 0u) {
@@ -951,6 +976,18 @@ void BindlessRegistry::UnregisterSampledImageView(u32 slot, VAddr guest_addr,
         if (tex_lookup_.Remove(guest_addr, is_srgb, slot, fallback_slot)) {
             RepatchMaterialsForTexKeyLocked(BindlessTexLookupKey{guest_addr, is_srgb},
                                             fallback_slot);
+        }
+    }
+    // Defense-in-depth: also purge via the primary `(guest_addr, is_srgb)` recorded in
+    // `tex_slot_meta_[slot]` so a reclaimed slot can NEVER remain indexed under a stale VA.
+    if (prev_meta.live != 0u && prev_meta.lookup_eligible != 0u && prev_meta.guest_addr != 0u) {
+        const bool prev_srgb = (prev_meta.is_srgb != 0u);
+        if (prev_meta.guest_addr != guest_addr || prev_srgb != is_srgb) {
+            u32 fallback_slot = kInvalidBindlessSlot;
+            if (tex_lookup_.Remove(prev_meta.guest_addr, prev_srgb, slot, fallback_slot)) {
+                RepatchMaterialsForTexKeyLocked(BindlessTexLookupKey{prev_meta.guest_addr, prev_srgb},
+                                                fallback_slot);
+            }
         }
     }
     if (auto ait = slot_alias_keys_.find(slot); ait != slot_alias_keys_.end()) {
@@ -1070,6 +1107,7 @@ BindlessMaterialInspectInfo BindlessRegistry::InspectMaterialSlots(u32 mat_id) c
         return out;
     }
     out.valid = true;
+    out.material_dirty_pending = material_table_.IsDirty(mat_id);
     out.entry = material_table_.EntryAt(mat_id);
     out.key = material_table_.KeyAt(mat_id);
     for (u32 i = 0; i < kMatTexSlotCount; ++i) {
@@ -1077,6 +1115,13 @@ BindlessMaterialInspectInfo BindlessRegistry::InspectMaterialSlots(u32 mat_id) c
         if (s < tex_slot_meta_.size()) {
             out.slot_meta[i] = tex_slot_meta_[s];
         }
+        const u64 kva = out.key.tex_guest_addrs[i];
+        const bool ksrgb = ((out.key.tex_srgb_mask >> i) & 1u) != 0u;
+        out.lookup_depth[i] = (kva != 0u) ? tex_lookup_.KeyDepth(kva, ksrgb) : 0u;
+        const u32 cur_lk = (kva != 0u) ? tex_lookup_.Lookup(kva, ksrgb) : kInvalidBindlessSlot;
+        out.lookup_active_slot[i] =
+            (cur_lk != kInvalidBindlessSlot && cur_lk <= 0xFFFFu) ? static_cast<u16>(cur_lk)
+                                                                  : static_cast<u16>(0xFFFFu);
     }
     return out;
 }
@@ -1319,6 +1364,7 @@ void BindlessRegistry::ReleaseMaterial(u32 mat_id, u64 retire_tick) noexcept {
     if (!material_table_.Release(mat_id, retire_tick)) {
         return; // Still referenced by other live meshes
     }
+    has_dirty_materials_.store(true, std::memory_order_release);
     has_quarantined_slots_.store(true, std::memory_order_release);
 
     for (u32 i = 0; i < kMatTexSlotCount; ++i) {

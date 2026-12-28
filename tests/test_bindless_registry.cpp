@@ -264,6 +264,19 @@ static void TestTextureLookupIndexSrgbAndPriority() {
     assert(fb == kInvalidBindlessSlot);
     assert(idx.Lookup(va, false) == kInvalidBindlessSlot);
     assert(idx.Lookup(va, true) == 20u);
+
+    // Equal-priority tie-break MUST prefer the NEWEST registration (1:1 parity with
+    // `TextureCache::FindImage` last-match and `direct_assets_by_addr` newest-wins semantics),
+    // and cleanly fall back to the older view if the newest is unregistered.
+    assert(idx.KeyDepth(va, true) == 1u);
+    assert(idx.Insert(va, true, 22u, /*priority=*/2u, active));
+    assert(active == 22u);
+    assert(idx.Lookup(va, true) == 22u);
+    assert(idx.KeyDepth(va, true) == 2u);
+    assert(idx.Remove(va, true, 22u, fb));
+    assert(fb == 20u);
+    assert(idx.Lookup(va, true) == 20u);
+    assert(idx.KeyDepth(va, true) == 1u);
 }
 
 static void TestStagingRingTracker() {

@@ -5883,20 +5883,7 @@ vk::Pipeline VkGpuSkinningPass::GetOrCreateShadowCutoutPipeline(vk::Format color
     }};
 
     // Zero vertex input bindings: VS pulls `pos` from `curr_skinned_vb` SSBO + `uv0` via BDA.
-    const std::array<vk::VertexInputBindingDescription, 2> vi_bindings{{
-        {0u, sizeof(GpuSkinnedVertex), vk::VertexInputRate::eVertex},
-        {1u, sizeof(GpuSkinnedVertex), vk::VertexInputRate::eVertex},
-    }};
-    const std::array<vk::VertexInputAttributeDescription, 2> vi_attrs{{
-        {0u, 0u, vk::Format::eR32G32B32Sfloat, 0u},
-        {1u, 1u, vk::Format::eR32G32B32Sfloat, 0u},
-    }};
-    const vk::PipelineVertexInputStateCreateInfo vi{
-        .vertexBindingDescriptionCount = static_cast<u32>(vi_bindings.size()),
-        .pVertexBindingDescriptions = vi_bindings.data(),
-        .vertexAttributeDescriptionCount = static_cast<u32>(vi_attrs.size()),
-        .pVertexAttributeDescriptions = vi_attrs.data(),
-    };
+    const vk::PipelineVertexInputStateCreateInfo vi{};
     const vk::PipelineInputAssemblyStateCreateInfo ia{
         .topology = vk::PrimitiveTopology::eTriangleList,
     };
@@ -6814,20 +6801,8 @@ const VkGpuSkinningPass::GbufPipeSet* VkGpuSkinningPass::GetOrCreateGbufPipeline
         .stencilAttachmentFormat = has_stencil ? depth_fmt : vk::Format::eUndefined,
     };
 
-    const std::array<vk::VertexInputBindingDescription, 2> vi_bindings{{
-        {0u, sizeof(GpuSkinnedVertex), vk::VertexInputRate::eVertex},
-        {1u, sizeof(GpuSkinnedVertex), vk::VertexInputRate::eVertex},
-    }};
-    const std::array<vk::VertexInputAttributeDescription, 2> vi_attrs{{
-        {0u, 0u, vk::Format::eR32G32B32Sfloat, 0u},
-        {1u, 1u, vk::Format::eR32G32B32Sfloat, 0u},
-    }};
-    const vk::PipelineVertexInputStateCreateInfo vi{
-        .vertexBindingDescriptionCount = static_cast<u32>(vi_bindings.size()),
-        .pVertexBindingDescriptions = vi_bindings.data(),
-        .vertexAttributeDescriptionCount = static_cast<u32>(vi_attrs.size()),
-        .pVertexAttributeDescriptions = vi_attrs.data(),
-    };
+    // Zero vertex input bindings: `skin_gbuf_mdi.vert` pulls skinned attributes from SSBO + BDA.
+    const vk::PipelineVertexInputStateCreateInfo vi{};
     const vk::PipelineInputAssemblyStateCreateInfo ia{
         .topology = vk::PrimitiveTopology::eTriangleList,
     };
@@ -7365,10 +7340,12 @@ VkGpuSkinningPass::PreparedGbufMdi VkGpuSkinningPass::PrepareGbufMdi(
                                      : 0u;
                 return BuildSkinGbufBisectInfo(ord, bisect_total_vis, key, &rd, lset,
                                                bisect_match_paint_pair[off],
-                                               bisect_match_blood[off], bypass_paint);
+                                               bisect_match_blood[off], bypass_paint,
+                                               texture_cache);
             }
             return BuildSkinGbufBisectInfo(ord, bisect_total_vis, key, nullptr, 0u,
-                                           kGpuSkinPaintNoopPair, 0.0f, bypass_paint);
+                                           kGpuSkinPaintNoopPair, 0.0f, bypass_paint,
+                                           texture_cache);
         };
         if (bisect_range_active) {
             if (bisect_lo == bisect_hi) {
@@ -7754,6 +7731,11 @@ bool VkGpuSkinningPass::ExecutePreparedGbufMdiStandalone(PreparedGbufMdi& prep,
                                                          bool already_cleared) {
     if (!prep.valid) {
         return false;
+    }
+    // Defense-in-depth: flush any pending Set 2 material patches even when Static G-Buffer MDI is
+    // disabled or skipped so `material_ssbo_` never lags behind `material_table_`.
+    if (bindless_ && bindless_->IsAvailable()) {
+        bindless_->FlushPendingMaterialPatches();
     }
     RenderState rs = render_targets.render_state;
     if (already_cleared) {
@@ -8475,7 +8457,8 @@ void VkGpuSkinningPass::ClearSkinGbufBisectState() noexcept {
 SkinGbufBisectInfo VkGpuSkinningPass::BuildSkinGbufBisectInfo(
     u32 selected_ordinal, u32 total_visible, const GpuSkinGbufBisectKey& key,
     const ResolvedGbufDraw* live_draw, u32 lset, u32 resolved_paint_pair,
-    float orig_blood_amount, bool paint_bypassed) const noexcept {
+    float orig_blood_amount, bool paint_bypassed,
+    VideoCore::TextureCache& texture_cache) const noexcept {
     SkinGbufBisectInfo info{};
     info.valid = true;
     info.in_current_frame = (live_draw != nullptr);
@@ -8511,6 +8494,7 @@ SkinGbufBisectInfo VkGpuSkinningPass::BuildSkinGbufBisectInfo(
     if (bindless_) {
         const auto minsp = bindless_->InspectMaterialSlots(info.mat_id);
         if (minsp.valid) {
+            info.mat_dirty_pending = minsp.material_dirty_pending ? 1u : 0u;
             info.alpha_cutoff = minsp.entry.alpha_cutoff;
             info.dither_scale = minsp.entry.extra_params[3];
             static constexpr std::array<u32, 4> kSkinTexMap = {
@@ -8528,6 +8512,19 @@ SkinGbufBisectInfo VkGpuSkinningPass::BuildSkinGbufBisectInfo(
                 t.is_srgb = m.is_srgb;
                 t.is_gpu_rt = m.is_gpu_rt;
                 t.live = m.live;
+                t.lookup_slot = minsp.lookup_active_slot[ti];
+                t.lookup_depth = static_cast<u16>(std::min<u32>(minsp.lookup_depth[ti], 65535u));
+                const bool ksrgb = ((minsp.key.tex_srgb_mask >> ti) & 1u) != 0u;
+                if (t.guest_va != 0u) {
+                    const auto diag =
+                        texture_cache.InspectDirectAssetForBindlessDiag(t.guest_va, ksrgb);
+                    t.cache_overlaps = static_cast<u16>(std::min<u32>(diag.overlap_count, 65535u));
+                    if (diag.found && diag.vk_view_handle != 0u && m.vk_view_handle != 0u) {
+                        t.view_match = (diag.vk_view_handle == m.vk_view_handle) ? 1u : 0u;
+                    } else {
+                        t.view_match = 2u;
+                    }
+                }
             }
         }
     }
@@ -8551,6 +8548,28 @@ void VkGpuSkinningPass::RetireStaleGbufMaterials(bool release_all) noexcept {
             gbuf_mat_cache_.clear();
         }
         return;
+    }
+    // Drain retired material IDs signalled by `BindlessRegistry::NoteGuestTextureRangeRetired` /
+    // `RepatchMaterialsForTexKeyLocked` so skinned materials whose GARLIC textures were freed
+    // enter Phase 1 tombstone immediately instead of waiting 600 frames.
+    if (!release_all && bindless_->HasRetiredSkinMatIds()) {
+        bindless_->DrainRetiredSkinMatIds(scratch_retired_skin_mat_ids_);
+        if (!scratch_retired_skin_mat_ids_.empty()) {
+            std::sort(scratch_retired_skin_mat_ids_.begin(), scratch_retired_skin_mat_ids_.end());
+            scratch_retired_skin_mat_ids_.erase(
+                std::unique(scratch_retired_skin_mat_ids_.begin(),
+                            scratch_retired_skin_mat_ids_.end()),
+                scratch_retired_skin_mat_ids_.end());
+            for (auto& [khash, entry] : gbuf_mat_cache_) {
+                if (entry.retired_unlisted_frame == 0ULL &&
+                    std::binary_search(scratch_retired_skin_mat_ids_.begin(),
+                                       scratch_retired_skin_mat_ids_.end(),
+                                       entry.bindless_mat_id)) {
+                    SetGbufMatReadyGlobal(khash, false);
+                    entry.retired_unlisted_frame = skin_frame_idx_;
+                }
+            }
+        }
     }
     const u64 tick = scheduler.CurrentTick();
     for (auto it = gbuf_mat_cache_.begin(); it != gbuf_mat_cache_.end();) {

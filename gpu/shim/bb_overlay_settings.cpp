@@ -3610,11 +3610,12 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                             std::snprintf(
                                 line, sizeof(line),
                                 "[SkinGbufBisect] #%u/%u model=0x%llx mesh=%u idx=%u first=%u "
-                                "mat=%u hash=0x%016llx %s %s st=0x%02x lset=%u "
+                                "mat=%u%s hash=0x%016llx %s %s st=0x%02x lset=%u "
                                 "paint(slot=%u alb=%u spec=%u blood=%.3f bypassed=%u)%s\n",
                                 sinfo.selected_ordinal, sinfo.total_visible,
                                 static_cast<unsigned long long>(sinfo.model_ins_ptr),
                                 sinfo.mesh_idx, sinfo.index_count, sinfo.first_index, sinfo.mat_id,
+                                sinfo.mat_dirty_pending ? "(DIRTY)" : "",
                                 static_cast<unsigned long long>(sinfo.mat_key_hash),
                                 sinfo.is_cutout ? "Cutout" : "Opaque",
                                 sinfo.cull_none ? "TwoSided" : "CullBack",
@@ -3633,14 +3634,21 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                             }
                             for (int ti = 0; ti < 4; ++ti) {
                                 const auto& t = sinfo.mat_tex[ti];
+                                const char* leg_str = (t.view_match == 1u)   ? "EQ"
+                                                      : (t.view_match == 0u) ? "MISMATCH"
+                                                                             : "na";
                                 std::snprintf(
                                     line, sizeof(line),
-                                    "  [SkinGbufBisect] %-5s slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u%s",
+                                    "  [SkinGbufBisect] %-5s slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u lk=%u(d=%u) tc_n=%u leg=%s%s",
                                     kSkinTexNames[ti], static_cast<unsigned>(t.slot),
                                     static_cast<unsigned long long>(t.guest_va), t.width, t.height,
                                     t.vk_format, static_cast<unsigned>(t.is_srgb),
                                     static_cast<unsigned>(t.is_gpu_rt),
-                                    static_cast<unsigned>(t.live), (ti < 3) ? "\n" : "");
+                                    static_cast<unsigned>(t.live),
+                                    static_cast<unsigned>(t.lookup_slot),
+                                    static_cast<unsigned>(t.lookup_depth),
+                                    static_cast<unsigned>(t.cache_overlaps), leg_str,
+                                    (ti < 3) ? "\n" : "");
                                 out += line;
                             }
                             return out;

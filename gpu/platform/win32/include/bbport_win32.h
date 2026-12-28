@@ -109,6 +109,9 @@ void bb_win32_pin_present_core(void);
 void bb_win32_pin_gpu_domain(void);
 void bb_win32_pin_helper_domain(void);
 void bb_win32_apply_thread_topology(void);
+/// Clears any inherited Win32 ProcessDefaultCpuSets and disables CPU-Set pinning for standalone
+/// `--bake-shaders` runs so shader baking uses all P+E cores instead of 4 shared helper E-cores.
+void bb_win32_disable_cpu_sets_for_bake(void);
 /// Kernel futex primitives backed by Win32 WaitOnAddress / WakeByAddress* (replaces MinGW
 /// libc++ std::atomic::wait polling loops) and OS thread yield (SwitchToThread).
 void bb_win32_wait_u32(const void* addr, uint32_t expected);

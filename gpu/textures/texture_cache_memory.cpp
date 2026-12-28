@@ -564,7 +564,7 @@ u64 TextureCache::PurgeIdleForAllocation(u64 desired_bytes) {
         const u64 cur_sched_tick = CurrentTick();
         const u64 second = SteadySeconds();
         const u64 orphan_thresh = gc_tick_at_second[(second - 5) % gc_tick_at_second.size()];
-        const auto run_purge_pass = [&](u64 min_gc_age, u64 min_sched_age) {
+        const auto run_purge_pass = [&](u64 min_gc_age, u64 min_sched_age, bool protect_bindless) {
             const u64 min_below = gc_tick > min_gc_age ? (gc_tick - min_gc_age) : 0ull;
             lru_cache.ForEachItemBelow(min_below, [&](ImageId image_id) {
                 if (reclaimed >= desired_bytes) {
@@ -574,6 +574,12 @@ u64 TextureCache::PurgeIdleForAllocation(u64 desired_bytes) {
                 if (image.binding.is_bound || image.binding.is_target ||
                     True(image.flags & ImageFlagBits::NoGuestBacking) ||
                     cur_sched_tick - image.LastAccessTick() <= min_sched_age) {
+                    return false;
+                }
+                if (protect_bindless &&
+                    (True(image.flags & ImageFlagBits::DirectImmutable) ||
+                     Vulkan::BindlessRegistry::IsGuestAddrSubscribedGlobal(
+                         image.info.guest_address))) {
                     return false;
                 }
                 const bool orphan_rt =
@@ -592,11 +598,11 @@ u64 TextureCache::PurgeIdleForAllocation(u64 desired_bytes) {
                 return false;
             });
         };
-        run_purge_pass(8u, 16u);
+        run_purge_pass(8u, 16u, /*protect_bindless=*/true);
         if (reclaimed < desired_bytes) {
             // Second pass for 30 FPS low-VRAM sessions where active BC world textures can be
             // re-uploaded cleanly from guest RAM to give FSR 3 / upscaler contexts headroom.
-            run_purge_pass(2u, 4u);
+            run_purge_pass(2u, 4u, /*protect_bindless=*/false);
         }
     }
     if (count > 0) {
