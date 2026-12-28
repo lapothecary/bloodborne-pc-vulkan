@@ -10,6 +10,9 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 #include <unistd.h>
 #include <vector>
 #include "dantelion_gx/include/gx_runtime_flags.h"
@@ -2091,6 +2094,52 @@ int main() {
         assert(!BbGuestMem::IsReadableRange(0u, 8u));
         assert(!BbGuestMem::IsReadableRange(static_cast<std::uintptr_t>(0x00007FFFDEAD0000ull), 16u));
         assert(BbGuestMem::IsReadableRange(reinterpret_cast<std::uintptr_t>(&pair), sizeof(pair)));
+
+        // SafeWrite / SafeWriteBytes / SafeWriteAt on valid writable memory & invalid addresses:
+        std::uint64_t write_target = 0x1111222233334444ull;
+        const std::uint64_t write_new = 0xAABBCCDDEEFF0011ull;
+        assert(BbGuestMem::SafeWrite(reinterpret_cast<std::uintptr_t>(&write_target), write_new));
+        assert(write_target == write_new);
+        assert(BbGuestMem::SafeWriteBytes(0u, nullptr, 0u)); // zero-length no-op
+        assert(!BbGuestMem::SafeWrite(0u, write_new));
+        assert(!BbGuestMem::SafeWrite(0x100u, write_new));
+        assert(!BbGuestMem::SafeWrite(static_cast<std::uintptr_t>(0xFFFF800000000000ull), write_new));
+        assert(!BbGuestMem::SafeWrite(static_cast<std::uintptr_t>(0x00007FFFDEAD0000ull), write_new));
+        const std::uint32_t new_b = 0x12345678u;
+        assert(BbGuestMem::SafeWriteAt(reinterpret_cast<std::uintptr_t>(&pair), offsetof(Pair, b),
+                                       new_b));
+        assert(pair.b == new_b);
+
+#ifndef _WIN32
+        // Write-fault safety on read-only protected page & middle-page hole detection in IsReadableRange:
+        const std::size_t page_sz = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+        void* ro_mem = ::mmap(nullptr, page_sz, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        assert(ro_mem != MAP_FAILED);
+        auto* ro_u64 = static_cast<std::uint64_t*>(ro_mem);
+        *ro_u64 = 0x5566778899AABBCCull;
+        assert(::mprotect(ro_mem, page_sz, PROT_READ) == 0);
+        std::uint64_t ro_read = 0u;
+        assert(BbGuestMem::SafeRead(reinterpret_cast<std::uintptr_t>(ro_u64), ro_read));
+        assert(ro_read == 0x5566778899AABBCCull);
+        const std::uint64_t ro_attempt = 0xDEADC0DEDEADC0DEull;
+        assert(!BbGuestMem::SafeWrite(reinterpret_cast<std::uintptr_t>(ro_u64), ro_attempt));
+        assert(*ro_u64 == 0x5566778899AABBCCull);
+        assert(::munmap(ro_mem, page_sz) == 0);
+
+        void* span_mem = ::mmap(nullptr, 3u * page_sz, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        assert(span_mem != MAP_FAILED);
+        const auto span_base = reinterpret_cast<std::uintptr_t>(span_mem);
+        assert(BbGuestMem::IsReadableRange(span_base, 3u * page_sz));
+        assert(::mprotect(static_cast<std::uint8_t*>(span_mem) + page_sz, page_sz, PROT_NONE) == 0);
+        assert(BbGuestMem::IsReadableRange(span_base, page_sz));
+        assert(BbGuestMem::IsReadableRange(span_base + 2u * page_sz, page_sz));
+        assert(!BbGuestMem::IsReadableRange(span_base, 3u * page_sz));
+        assert(!BbGuestMem::IsReadableRange(span_base + page_sz - 4u, 8u));
+        assert(!BbGuestMem::IsReadableRange(span_base + page_sz, page_sz));
+        assert(::munmap(span_mem, 3u * page_sz) == 0);
+#endif
     }
 
     unlink(path);

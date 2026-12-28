@@ -14,6 +14,7 @@
 #include "bbport_threads.h"
 #include "bbport_toggles.h"
 #include "render/gcn_to_vk.h"
+#include "render/scheduler.h"
 #include "sdl_window.h"
 #include "upscale/vk_dlss.h"
 #include "vulkan/low_latency.h"
@@ -120,7 +121,7 @@ Instance::~Instance() {
         stats_instance = nullptr;
     }
     if (device) {
-        (void)device->waitIdle();
+        (void)WaitDeviceIdle();
     }
     LowLatency::Shutdown();
     // Shut down NVIDIA NGX/DLSS while VkDevice is still valid and idle (prevents
@@ -136,6 +137,19 @@ Instance::~Instance() {
         }
     }
     vmaDestroyAllocator(allocator);
+}
+
+vk::Result Instance::WaitDeviceIdle(bool submit_mutex_held) const {
+    if (!device) {
+        return vk::Result::eSuccess;
+    }
+    // Fixed lock order across the entire engine: Scheduler::submit_mutex -> shared_compute_queue_mutex.
+    std::unique_lock<std::mutex> submit_lock;
+    if (!submit_mutex_held) {
+        submit_lock = std::unique_lock<std::mutex>{Scheduler::submit_mutex};
+    }
+    std::scoped_lock compute_lock{shared_compute_queue_mutex};
+    return device->waitIdle();
 }
 
 void Instance::PickPhysicalDevice(s32 device_index) {

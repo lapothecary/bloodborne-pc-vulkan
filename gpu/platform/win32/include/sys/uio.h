@@ -17,6 +17,8 @@ struct iovec {
 };
 ssize_t process_vm_readv(int pid, const struct iovec* local, unsigned long local_count,
                          const struct iovec* remote, unsigned long remote_count, unsigned long flags);
+ssize_t process_vm_writev(int pid, const struct iovec* local, unsigned long local_count,
+                          const struct iovec* remote, unsigned long remote_count, unsigned long flags);
 
 #ifdef __cplusplus
 }

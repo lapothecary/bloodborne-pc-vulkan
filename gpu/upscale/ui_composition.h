@@ -129,6 +129,16 @@ constexpr bool ShouldReleaseLowVramUi(bool active_upscaler, bool fg_wanted, bool
            has_any_ui_image && is_low_vram;
 }
 
+// Direct zero-copy FXAA/SMAA -> RCAS into `ui_image` inside RunUiOnly (skips both the 1:1
+// fullscreen blit and ExtraSharpen's scratch copy across every native output resolution).
+constexpr bool CanDirectLdrRcasToUi(bool has_smoothed, bool sharpen_active, bool proxy_scene,
+                                    bool screen_only, uint32_t color_w, uint32_t color_h,
+                                    uint32_t ui_w, uint32_t ui_h,
+                                    bool has_smaa_output_view) noexcept {
+    return has_smoothed && sharpen_active && !proxy_scene && !screen_only && color_w > 0u &&
+           color_h > 0u && color_w == ui_w && color_h == ui_h && has_smaa_output_view;
+}
+
 // Retail Bloodborne menu/fe.gfx (1920x1080 stage) initial anchor coordinates:
 //   PlayerHUD:      stage (185.2, 149.4)
 //   PlayerHUD.HP:   local (-73.0, -79.0)  -> stage (112.2, 70.4)

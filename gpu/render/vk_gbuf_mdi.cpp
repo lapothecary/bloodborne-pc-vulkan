@@ -2351,6 +2351,21 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                 .size = count_bytes,
             };
             cmdbuf.copyBuffer(ring.draw_count_buf, ring.draw_count_readback_buf, 1u, &rb_copy);
+            const vk::BufferMemoryBarrier2 rb_to_host{
+                .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+                .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = ring.draw_count_readback_buf,
+                .offset = ring.draw_count_readback_offset,
+                .size = count_bytes,
+            };
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .bufferMemoryBarrierCount = 1u,
+                .pBufferMemoryBarriers = &rb_to_host,
+            });
         }
     });
 
@@ -2423,6 +2438,21 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                     .size = count_bytes,
                 };
                 cmdbuf.copyBuffer(ring.draw_count_buf, ring.draw_count_readback_buf, 1u, &rb_copy);
+                const vk::BufferMemoryBarrier2 rb_to_host{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                    .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+                    .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .buffer = ring.draw_count_readback_buf,
+                    .offset = ring.draw_count_readback_offset,
+                    .size = count_bytes,
+                };
+                cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                    .bufferMemoryBarrierCount = 1u,
+                    .pBufferMemoryBarriers = &rb_to_host,
+                });
             }
         });
     }
@@ -2887,6 +2917,21 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                             };
                             cmdbuf.copyBuffer(ring.draw_count_buf, ring.draw_count_readback_buf, 1u,
                                               &rb_copy);
+                            const vk::BufferMemoryBarrier2 rb_to_host{
+                                .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+                                .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+                                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .buffer = ring.draw_count_readback_buf,
+                                .offset = ring.draw_count_readback_offset,
+                                .size = count_bytes,
+                            };
+                            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                                .bufferMemoryBarrierCount = 1u,
+                                .pBufferMemoryBarriers = &rb_to_host,
+                            });
                         }
                     });
 
@@ -2941,6 +2986,21 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                     .size = count_bytes,
                 };
                 cmdbuf.copyBuffer(ring.draw_count_buf, ring.draw_count_readback_buf, 1u, &rb_copy);
+                const vk::BufferMemoryBarrier2 rb_to_host{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                    .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+                    .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .buffer = ring.draw_count_readback_buf,
+                    .offset = ring.draw_count_readback_offset,
+                    .size = count_bytes,
+                };
+                cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                    .bufferMemoryBarrierCount = 1u,
+                    .pBufferMemoryBarriers = &rb_to_host,
+                });
             });
         }
     }

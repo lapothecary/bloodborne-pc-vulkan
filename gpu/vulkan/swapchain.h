@@ -154,9 +154,9 @@ private:
     /// Extent, image count, transform and alpha mode from the surface's capabilities.
     void QuerySurface();
     bool SurfaceSizeChanged() const;
-    void Create(u32 width, u32 height);
+    void Create(u32 width, u32 height, bool submit_mutex_held = false);
     /// The views and semaphores (and the swapchain unless it is being retired).
-    void DestroyResources();
+    void DestroyResources(bool submit_mutex_held = false);
 
     const Instance& instance;
     vk::SurfaceKHR surface;

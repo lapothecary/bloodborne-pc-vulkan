@@ -134,16 +134,35 @@ inline bool SafeReadAt(std::uintptr_t base, std::uintptr_t offset, T& out,
     return SafeRead(base + offset, out, image_base, image_size);
 }
 
+/// Write-fault-safe byte write using `process_vm_writev` (Linux) / `VirtualQuery` +
+/// `WriteProcessMemory` (Windows). Fails cleanly without faulting on unmapped, read-only,
+/// or concurrently unmapped pages (never assumes `in_image` / `mapped_probe` implies writable).
+inline bool SafeWriteBytesSyscallOnly(std::uintptr_t addr, const void* src, std::size_t len,
+                                      std::uintptr_t min_addr = kMinUserAddr) noexcept {
+    if (len == 0u) {
+        return true;
+    }
+    if (!src || !IsCanonicalUserRange(addr, len, min_addr)) {
+        return false;
+    }
+    struct iovec local_iov{const_cast<void*>(src), len};
+    struct iovec remote_iov{reinterpret_cast<void*>(addr), len};
+    const ssize_t n = ::process_vm_writev(::getpid(), &local_iov, 1, &remote_iov, 1, 0);
+    return n == static_cast<ssize_t>(len);
+}
+
+inline bool SafeWriteBytes(std::uintptr_t addr, const void* src, std::size_t len,
+                           std::uintptr_t image_base = 0u, std::size_t image_size = 0u) noexcept {
+    (void)image_base;
+    (void)image_size;
+    return SafeWriteBytesSyscallOnly(addr, src, len);
+}
+
 template <typename T>
 inline bool SafeWrite(std::uintptr_t addr, const T& val, std::uintptr_t image_base = 0u,
                       std::size_t image_size = 0u) noexcept {
     static_assert(std::is_trivially_copyable_v<T>);
-    T probe{};
-    if (!SafeRead(addr, probe, image_base, image_size)) {
-        return false;
-    }
-    std::memcpy(reinterpret_cast<void*>(addr), &val, sizeof(T));
-    return true;
+    return SafeWriteBytes(addr, &val, sizeof(T), image_base, image_size);
 }
 
 template <typename T>
@@ -156,7 +175,8 @@ inline bool SafeWriteAt(std::uintptr_t base, std::uintptr_t offset, const T& val
 }
 
 /// Fast readability probe for an address range [addr, addr + len).
-/// Checks ELF image range & DMEM table first, falling back to first/last-byte syscall probe.
+/// Checks ELF image range & DMEM table first, falling back to a per-page syscall probe so
+/// unmapped/PROT_NONE holes inside multi-page ranges are caught reliably.
 inline bool IsReadableRange(std::uintptr_t addr, std::size_t len, std::uintptr_t image_base = 0u,
                             std::size_t image_size = 0u) noexcept {
     if (len == 0u || !IsCanonicalUserRange(addr, len)) {
@@ -174,15 +194,19 @@ inline bool IsReadableRange(std::uintptr_t addr, std::size_t len, std::uintptr_t
         probe && probe(addr, static_cast<std::uint64_t>(len)) != 0) {
         return true;
     }
-    std::uint8_t byte_lo = 0u;
-    if (!SafeReadBytesSyscallOnly(addr, &byte_lo, 1u)) {
-        return false;
-    }
-    if (len > 1u) {
-        std::uint8_t byte_hi = 0u;
-        if (!SafeReadBytesSyscallOnly(addr + len - 1u, &byte_hi, 1u)) {
+    constexpr std::size_t kPageSize = 4096u;
+    std::uintptr_t cur = addr;
+    const std::uintptr_t end = addr + len;
+    while (cur < end) {
+        std::uint8_t byte_probe = 0u;
+        if (!SafeReadBytesSyscallOnly(cur, &byte_probe, 1u)) {
             return false;
         }
+        const std::uintptr_t next_page = (cur & ~std::uintptr_t(kPageSize - 1u)) + kPageSize;
+        if (next_page <= cur) {
+            break;
+        }
+        cur = next_page;
     }
     return true;
 }

@@ -254,6 +254,60 @@ ssize_t process_vm_readv(int pid, const struct iovec* local, unsigned long local
     return ssize_t(done);
 }
 
+ssize_t process_vm_writev(int pid, const struct iovec* local, unsigned long local_count,
+                          const struct iovec* remote, unsigned long remote_count,
+                          unsigned long flags) {
+    (void)pid;
+    (void)flags;
+    if (local_count != 1 || remote_count != 1) {
+        errno = EINVAL;
+        return -1;
+    }
+    const size_t total = std::min(local->iov_len, remote->iov_len);
+    if (total == 0) {
+        return 0;
+    }
+    // Match Linux process_vm_writev (FOLL_WRITE without FOLL_FORCE): reject read-only, guard,
+    // or uncommitted pages instead of letting WriteProcessMemory alter PAGE_READONLY protection.
+    const uintptr_t start = reinterpret_cast<uintptr_t>(remote->iov_base);
+    const uintptr_t end = start + total;
+    if (end < start) {
+        errno = EFAULT;
+        return -1;
+    }
+    uintptr_t cur = start;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0 ||
+            mbi.State != MEM_COMMIT) {
+            errno = EFAULT;
+            return -1;
+        }
+        const DWORD prot = mbi.Protect;
+        const bool writable =
+            (prot & (PAGE_GUARD | PAGE_NOACCESS)) == 0 &&
+            (prot & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE |
+                     PAGE_EXECUTE_WRITECOPY)) != 0;
+        if (!writable) {
+            errno = EFAULT;
+            return -1;
+        }
+        const uintptr_t region_end =
+            reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (region_end <= cur) {
+            errno = EFAULT;
+            return -1;
+        }
+        cur = region_end;
+    }
+    SIZE_T done = 0;
+    if (!WriteProcessMemory(GetCurrentProcess(), remote->iov_base, local->iov_base, total, &done)) {
+        errno = EFAULT;
+        return done ? ssize_t(done) : -1;
+    }
+    return ssize_t(done);
+}
+
 long syscall(long number, ...) {
     if (number == 186) { // SYS_gettid
         return long(GetCurrentThreadId());

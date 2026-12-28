@@ -248,9 +248,7 @@ public:
     explicit FastReadback(const Vulkan::Instance& instance)
         : device{instance.GetDevice()}, queue{instance.GetReadbackQueue()},
           allocator{instance.GetAllocator()},
-          shared_queue_mutex{instance.IsReadbackQueueShared()
-                                 ? &instance.GetSharedComputeQueueMutex()
-                                 : nullptr} {
+          queue_mutex{&instance.GetSharedComputeQueueMutex()} {
         if (!queue) {
             return;
         }
@@ -306,10 +304,10 @@ public:
             .pCommandBufferInfos = &command,
         };
         vk::Result submit_res = vk::Result::eSuccess;
-        if (shared_queue_mutex) {
-            std::scoped_lock lk{*shared_queue_mutex};
-            submit_res = queue.submit2(submit, *fence);
-        } else {
+        {
+            // Always synchronize readback queue submits with Instance::WaitDeviceIdle() and any
+            // shared compute/present users (fixed lock order: submit_mutex -> shared_compute_queue_mutex).
+            std::scoped_lock lk{*queue_mutex};
             submit_res = queue.submit2(submit, *fence);
         }
         if (submit_res != vk::Result::eSuccess) {
@@ -360,7 +358,7 @@ private:
     vk::Device device;
     vk::Queue queue;
     VmaAllocator allocator;
-    std::mutex* shared_queue_mutex = nullptr;
+    std::mutex* queue_mutex = nullptr;
     vk::UniqueCommandPool pool;
     vk::CommandBuffer cmdbuf;
     vk::UniqueFence fence;

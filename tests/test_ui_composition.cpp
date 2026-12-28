@@ -67,5 +67,19 @@ int main() {
     assert(!SkipEdgeStretchForTexture(256, 1));
     assert(!SkipEdgeStretchForTexture(0, 0));
 
-    std::puts("UI composition: PASS (menu without camera, HUD, FSR off, viewport scaling, ultrawide fe.gfx probe, video edge stretch)");
+    // Direct zero-copy FXAA/SMAA -> RCAS into ui_image at all native output resolutions (1440p,
+    // 4K, ultrawide, 1280x800 Deck), rejecting proxy/letterbox/size-mismatch/missing-view cases.
+    assert(CanDirectLdrRcasToUi(true, true, false, false, 2560, 1440, 2560, 1440, true));
+    assert(CanDirectLdrRcasToUi(true, true, false, false, 3840, 2160, 3840, 2160, true));
+    assert(CanDirectLdrRcasToUi(true, true, false, false, 3440, 1440, 3440, 1440, true));
+    assert(CanDirectLdrRcasToUi(true, true, false, false, 1280, 800, 1280, 800, true));
+    assert(!CanDirectLdrRcasToUi(false, true, false, false, 2560, 1440, 2560, 1440, true));
+    assert(!CanDirectLdrRcasToUi(true, false, false, false, 2560, 1440, 2560, 1440, true));
+    assert(!CanDirectLdrRcasToUi(true, true, true, false, 2560, 1440, 2560, 1440, true));
+    assert(!CanDirectLdrRcasToUi(true, true, false, true, 2560, 1440, 2560, 1440, true));
+    assert(!CanDirectLdrRcasToUi(true, true, false, false, 1920, 1080, 2560, 1440, true));
+    assert(!CanDirectLdrRcasToUi(true, true, false, false, 2560, 1440, 2560, 1440, false));
+    assert(!CanDirectLdrRcasToUi(true, true, false, false, 0, 1440, 0, 1440, true));
+
+    std::puts("UI composition: PASS (menu without camera, HUD, FSR off, viewport scaling, ultrawide fe.gfx probe, video edge stretch, direct RCAS)");
 }

@@ -65,12 +65,12 @@ Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& windo
     ChooseFormat();
     use_hdr = supports_hdr && BbSettings::Get().hdr_output.load(std::memory_order_relaxed);
     ChoosePresentMode();
-    Create(u32(window.GetWidth()), u32(window.GetHeight()));
+    Create(u32(window.GetWidth()), u32(window.GetHeight()), /*submit_mutex_held=*/false);
 }
 
 Swapchain::~Swapchain() {
     LowLatency::DetachSwapchain();
-    DestroyResources();
+    DestroyResources(/*submit_mutex_held=*/false);
     if (swapchain) {
         instance.GetDevice().destroySwapchainKHR(swapchain);
     }
@@ -183,7 +183,7 @@ void Swapchain::QuerySurface() {
                           : vk::CompositeAlphaFlagBitsKHR::eInherit;
 }
 
-void Swapchain::Create(u32 width_, u32 height_) {
+void Swapchain::Create(u32 width_, u32 height_, bool submit_mutex_held) {
     width = width_;
     height = height_;
     needs_recreation = false;
@@ -201,7 +201,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
     // WSI keeps a tearing controller per swapchain and rejected a fresh one on the same surface
     // ("Surface already has a tearing controller", SurfaceLost).
     LowLatency::DetachSwapchain();
-    DestroyResources();
+    DestroyResources(submit_mutex_held);
     const vk::Device device = instance.GetDevice();
     active_present_queue = instance.GetGraphicsQueue();
     active_present_family = instance.GetGraphicsQueueFamilyIndex();
@@ -475,10 +475,12 @@ void Swapchain::Create(u32 width_, u32 height_) {
     frame_index = 0;
 }
 
-void Swapchain::DestroyResources() {
+void Swapchain::DestroyResources(bool submit_mutex_held) {
     const vk::Device device = instance.GetDevice();
-    // The semaphores and views may still be in use by the last presents.
-    if (const auto result = device.waitIdle(); result != vk::Result::eSuccess) {
+    // The semaphores and views may still be in use by the last presents. Synchronize all device
+    // queues (graphics + async compute + readback) around vkDeviceWaitIdle.
+    if (const auto result = instance.WaitDeviceIdle(submit_mutex_held);
+        result != vk::Result::eSuccess) {
         LOG_WARNING(Render_Vulkan, "Device idle wait before swapchain changes: {}",
                     vk::to_string(result));
     }
@@ -506,7 +508,8 @@ void Swapchain::Recreate(u32 width_, u32 height_) {
     ChoosePresentMode();
     LOG_DEBUG(Render_Vulkan, "Recreating the swapchain: {}x{}, HDR {}, present {}", width_,
               height_, use_hdr, vk::to_string(present_mode));
-    Create(width_, height_);
+    // All Presenter::Recreate / SetHDR callers hold Scheduler::submit_mutex.
+    Create(width_, height_, /*submit_mutex_held=*/true);
 }
 
 void Swapchain::SetHDR(bool hdr) {

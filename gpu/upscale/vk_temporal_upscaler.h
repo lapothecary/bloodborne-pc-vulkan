@@ -329,7 +329,13 @@ private:
     /// 8-bit `RGBA8` `eGeneral` source view (zero `RGBA32F` copy / `blitImage`). When `dst_view` is
     /// non-null, writes directly into `dst_view` (eliminating the final `copyImage` too) and
     /// returns null; otherwise writes into `extra_sharpen_ldr_image` and returns it for copy-back.
-    vk::Image RunLdrRcasDirect(vk::ImageView src_view, vk::ImageView dst_view, u32 w, u32 h);
+    /// When `amount_override >= 0.0f`, uses that exact strength without re-reading settings.
+    vk::Image RunLdrRcasDirect(vk::ImageView src_view, vk::ImageView dst_view, u32 w, u32 h,
+                               float amount_override = -1.0f);
+    /// Lazily creates the `eR8G8B8A8Unorm` compute storage view of `ui_image`.
+    vk::ImageView EnsureUiStorageView();
+    /// Lazily creates/resizes the `eR8G8B8A8Unorm` RCAS scratch image (`extra_sharpen_ldr_image`).
+    void EnsureExtraSharpenLdrScratch(u32 w, u32 h);
     /// Legacy fallback for non-`eStorage` LDR images.
     vk::Image RunLdrRcas(vk::Image src_img, vk::ImageLayout src_layout, u32 w, u32 h);
     /// Runs SMAA 1x / SMAA T2x / native FXAA 3.11 on `color` (or its `scene_targets` proxy) and

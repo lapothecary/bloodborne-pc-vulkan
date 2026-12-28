@@ -188,7 +188,9 @@ bool EnsureTargets(std::uint32_t w, std::uint32_t h) {
     if (w <= target_width && h <= target_height && color.image != VK_NULL_HANDLE) {
         return true;
     }
-    {
+    if (instance) {
+        (void)instance->WaitDeviceIdle();
+    } else {
         std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
         (void)device.waitIdle();
     }
@@ -441,7 +443,9 @@ void Clear() {
     if (meshes.empty()) {
         return;
     }
-    {
+    if (instance) {
+        (void)instance->WaitDeviceIdle();
+    } else {
         std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
         (void)device.waitIdle();
     }

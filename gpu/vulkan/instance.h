@@ -132,6 +132,11 @@ public:
     std::mutex& GetSharedComputeQueueMutex() const noexcept {
         return shared_compute_queue_mutex;
     }
+    /// Externally synchronizes all device queues (`Scheduler::submit_mutex` ->
+    /// `shared_compute_queue_mutex`) around `vkDeviceWaitIdle` so graphics, async-compute,
+    /// readback, and compute-present queues never race with device-idle waits (Vulkan spec).
+    /// Pass `submit_mutex_held = true` ONLY when the caller already holds `Scheduler::submit_mutex`.
+    vk::Result WaitDeviceIdle(bool submit_mutex_held = false) const;
 
     // Identity.
     u32 GetVendorID() const {

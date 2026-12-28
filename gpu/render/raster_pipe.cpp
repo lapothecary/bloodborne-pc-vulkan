@@ -2988,6 +2988,18 @@ void Rasterizer::RetireSubmission() {
     }
 }
 
+namespace {
+bool IsPassPreservingTask(Rasterizer::OrderedTask task) noexcept {
+    return task == &BbCp::Tasks::DirectVkCopyBatchTask ||
+           task == &BbCp::Tasks::DirectVkReleaseLabelsBatchTask ||
+           task == &BbCp::Tasks::DirectVkReleaseU32LabelsBatchTask ||
+           task == &BbCp::Tasks::DirectVkTimestampQueryTask ||
+           task == &BbCp::Tasks::EventWriteEopTask ||
+           task == &BbCp::Tasks::WriteDataTask ||
+           task == &BbCp::Tasks::DirectVkClusteredLightBindTask;
+}
+} // namespace
+
 bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 toggle,
                             bool reads_guest_memory) {
     if (!UseDrawPipe() || BbToggle::Disabled(toggle)) {
@@ -3036,14 +3048,7 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
                     FlushVsmBlurCopyBacks();
                 }
             }
-            const bool is_pass_preserving_task =
-                task == &BbCp::Tasks::DirectVkCopyBatchTask ||
-                task == &BbCp::Tasks::DirectVkReleaseLabelsBatchTask ||
-                task == &BbCp::Tasks::DirectVkReleaseU32LabelsBatchTask ||
-                task == &BbCp::Tasks::DirectVkTimestampQueryTask ||
-                task == &BbCp::Tasks::EventWriteEopTask ||
-                task == &BbCp::Tasks::WriteDataTask ||
-                task == &BbCp::Tasks::DirectVkClusteredLightBindTask;
+            const bool is_pass_preserving_task = IsPassPreservingTask(task);
             const bool was_rendering = scheduler.IsRendering();
             const u64 pre_desc_epoch = scheduler.DescriptorStateEpoch();
             {
@@ -3108,13 +3113,7 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
     if (reads_guest_memory) {
         untracked_reads_packet = draw_pipe->NextPacket();
     }
-    const bool is_pass_preserving_task =
-        task == &BbCp::Tasks::DirectVkCopyBatchTask ||
-        task == &BbCp::Tasks::DirectVkReleaseLabelsBatchTask ||
-        task == &BbCp::Tasks::DirectVkReleaseU32LabelsBatchTask ||
-        task == &BbCp::Tasks::DirectVkTimestampQueryTask ||
-        task == &BbCp::Tasks::EventWriteEopTask ||
-        task == &BbCp::Tasks::WriteDataTask;
+    const bool is_pass_preserving_task = IsPassPreservingTask(task);
     const u32 total = sizeof(TaskPacket) + AlignPacket(size);
     u8* out = draw_pipe->Begin(total);
     *reinterpret_cast<TaskPacket*>(out) = {PacketKind::Task, is_pass_preserving_task ? u8(1) : u8(0),
@@ -3133,9 +3132,11 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
 
 namespace {
 // BB_SECTIONS: ordered tasks by function (cycles, count), stage B only.
-constexpr std::size_t TaskKinds = 16;
+constexpr std::size_t TaskKinds = 64;
 std::array<void*, TaskKinds> task_kinds{};
 std::array<u64, TaskKinds> task_cycles{}, task_counts{};
+u64 task_overflow_cycles = 0;
+u64 task_overflow_counts = 0;
 } // namespace
 
 bool Rasterizer::NextPipePacketIsBufferCopyBatch() const noexcept {
@@ -3251,14 +3252,21 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
             const u64 t0 = __rdtsc();
             task.task(self, data + sizeof(TaskPacket));
             flush_ring_stamps();
+            const u64 dt = __rdtsc() - t0;
             void* fn = reinterpret_cast<void*>(task.task);
+            bool recorded = false;
             for (std::size_t k = 0; k < TaskKinds; ++k) {
                 if (task_kinds[k] == fn || !task_kinds[k]) {
                     task_kinds[k] = fn;
-                    task_cycles[k] += __rdtsc() - t0;
+                    task_cycles[k] += dt;
                     ++task_counts[k];
+                    recorded = true;
                     break;
                 }
+            }
+            if (!recorded) {
+                task_overflow_cycles += dt;
+                ++task_overflow_counts;
             }
             return;
         }
@@ -3977,6 +3985,16 @@ void Rasterizer::PrintPipeStats() {
                         double(n - last_task_counts[k]) / seconds);
             last_task_cycles[k] = c;
             last_task_counts[k] = n;
+        }
+        static u64 last_overflow_cycles = 0, last_overflow_counts = 0;
+        const u64 oc = task_overflow_counts;
+        if (oc > last_overflow_counts) {
+            const u64 ocyc = task_overflow_cycles;
+            std::printf(" [OVERFLOW %.0f us/s %.0f/s]",
+                        1e6 * double(ocyc - last_overflow_cycles) / tsc_hz / seconds,
+                        double(oc - last_overflow_counts) / seconds);
+            last_overflow_cycles = ocyc;
+            last_overflow_counts = oc;
         }
     }
     std::printf("\n  stage A waits over 0.5%%:");
