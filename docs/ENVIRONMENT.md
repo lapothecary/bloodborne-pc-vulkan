@@ -718,19 +718,16 @@ Passed between the launchers, run.py / run.sh and the game. Not meant to be set 
 | `BB_USER_DIR` | the user folder (saves, settings; set by run.py) |
 | `BB_VBLANK_HZ` | =N (default 60, 0: 480): the guest vblank rate (1000 for uncapped; set by run.py) |
 
-## Build (12)
+## Build (9)
 
 Read by the build and packaging scripts only.
 
 | Variable | What it does |
 |---|---|
-| `BB_FSR4CAP_CHECKED` | internal to tools/fsr4cap: the tools were checked |
 | `BB_FSR4CAP_FP8` | =1: also the FP8 FSR 4.1.1 variant through Proton's emulation; 0: never |
 | `BB_FSR4CAP_ON_HOST` | set: the FSR 4.1.1 capture runs without systemd-run |
 | `BB_FSR4CAP_RUNNER` | =steam: the FSR 4.1.1 capture uses Steam's runtime |
-| `BB_FSR4CAP_SHELL` | internal to tools/fsr4cap: already inside the nix shell with the tools |
 | `BB_FSR4CAP_SPOOF` | =0: the FSR 4.1.1 capture does not present an RDNA4 GPU to AMD's DLL |
-| `BB_FSR4CAP_UMU_SHELL` | internal to tools/fsr4cap: already inside the umu nix shell |
 | `BB_FSR4_TIERS` | FSR 4 v07 asset tiers to download (tools/fetch_fsr4_assets.sh) |
 | `BB_IN_NIX_SHELL` | internal to run.sh: already inside the nix shell |
 | `BB_LTO` | =1: link-time optimization (packaging) |

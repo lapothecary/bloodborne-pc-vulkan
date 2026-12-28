@@ -701,13 +701,10 @@ BB_ENV(BB_USER_DIR, INTERNAL, "the user folder (saves, settings; set by run.py)"
 BB_ENV(BB_VBLANK_HZ, INTERNAL, "=N (default 60, 0: 480): the guest vblank rate (1000 for uncapped; set by run.py)")
 
 // Build and packaging scripts (the game never reads these).
-BB_ENV(BB_FSR4CAP_CHECKED, BUILD, "internal to tools/fsr4cap: the tools were checked")
 BB_ENV(BB_FSR4CAP_FP8, BUILD, "=1: also the FP8 FSR 4.1.1 variant through Proton's emulation; 0: never")
 BB_ENV(BB_FSR4CAP_ON_HOST, BUILD, "set: the FSR 4.1.1 capture runs without systemd-run")
 BB_ENV(BB_FSR4CAP_RUNNER, BUILD, "=steam: the FSR 4.1.1 capture uses Steam's runtime")
-BB_ENV(BB_FSR4CAP_SHELL, BUILD, "internal to tools/fsr4cap: already inside the nix shell with the tools")
 BB_ENV(BB_FSR4CAP_SPOOF, BUILD, "=0: the FSR 4.1.1 capture does not present an RDNA4 GPU to AMD's DLL")
-BB_ENV(BB_FSR4CAP_UMU_SHELL, BUILD, "internal to tools/fsr4cap: already inside the umu nix shell")
 BB_ENV(BB_FSR4_TIERS, BUILD, "FSR 4 v07 asset tiers to download (tools/fetch_fsr4_assets.sh)")
 BB_ENV(BB_IN_NIX_SHELL, BUILD, "internal to run.sh: already inside the nix shell")
 BB_ENV(BB_LTO, BUILD, "=1: link-time optimization (packaging)")
