@@ -375,16 +375,18 @@ bool Smaa::Record(vk::ImageView color_view, vk::ImageLayout color_layout, u32 wi
                 cmdbuf.dispatch((u32(metrics[2]) + 7) / 8, (u32(metrics[3]) + 7) / 8, 1);
             };
             constexpr auto compute = vk::PipelineStageFlagBits2::eComputeShader;
-            constexpr auto all = vk::PipelineStageFlagBits2::eAllCommands;
-            constexpr auto any =
-                vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+            constexpr auto comp_xfer =
+                vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer;
+            constexpr auto none = vk::AccessFlagBits2::eNone;
+            constexpr auto out_read =
+                vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead;
             constexpr auto write = vk::AccessFlagBits2::eShaderStorageWrite;
             constexpr auto read = vk::AccessFlagBits2::eShaderSampledRead;
             constexpr std::array<float, 4> zero_sub{0.0f, 0.0f, 0.0f, 0.0f};
             // Every pass rewrites its whole image: the old contents go.
-            for (const vk::Image image : {edges, weights, output}) {
-                Barrier(cmdbuf, image, vk::ImageLayout::eUndefined, all, any, compute, write);
-            }
+            Barrier(cmdbuf, edges, vk::ImageLayout::eUndefined, compute, none, compute, write);
+            Barrier(cmdbuf, weights, vk::ImageLayout::eUndefined, compute, none, compute, write);
+            Barrier(cmdbuf, output, vk::ImageLayout::eUndefined, comp_xfer, none, compute, write);
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, edges_pipeline);
             push(color_view, color_layout, edges_view, {}, vk::ImageLayout::eGeneral, {},
                  vk::ImageLayout::eShaderReadOnlyOptimal, zero_sub);
@@ -398,21 +400,24 @@ bool Smaa::Record(vk::ImageView color_view, vk::ImageLayout color_layout, u32 wi
             push(color_view, color_layout, output_view, weights_view, vk::ImageLayout::eGeneral,
                  {}, vk::ImageLayout::eShaderReadOnlyOptimal, zero_sub);
             if (!temporal) {
-                Barrier(cmdbuf, output, vk::ImageLayout::eGeneral, compute, write, all, any);
+                Barrier(cmdbuf, output, vk::ImageLayout::eGeneral, compute, write, comp_xfer,
+                        out_read);
                 return;
             }
             Barrier(cmdbuf, output, vk::ImageLayout::eGeneral, compute, write, compute, read);
             Barrier(cmdbuf, motion_img, vk::ImageLayout::eGeneral, compute,
                     vk::AccessFlagBits2::eShaderWrite, compute, read);
-            Barrier(cmdbuf, hist_cur_img, vk::ImageLayout::eUndefined, all, any, compute, write);
+            Barrier(cmdbuf, hist_cur_img, vk::ImageLayout::eUndefined, comp_xfer, none, compute,
+                    write);
             Barrier(cmdbuf, hist_prev_img,
-                    do_reset ? vk::ImageLayout::eUndefined : vk::ImageLayout::eGeneral, all, any,
-                    compute, read);
+                    do_reset ? vk::ImageLayout::eUndefined : vk::ImageLayout::eGeneral, comp_xfer,
+                    none, compute, read);
             const std::array<float, 4> resolve_sub{do_reset ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, resolve_pipeline);
             push(output_view, vk::ImageLayout::eGeneral, hist_cur_view, hist_prev_view,
                  vk::ImageLayout::eGeneral, motion_v, vk::ImageLayout::eGeneral, resolve_sub);
-            Barrier(cmdbuf, hist_cur_img, vk::ImageLayout::eGeneral, compute, write, all, any);
+            Barrier(cmdbuf, hist_cur_img, vk::ImageLayout::eGeneral, compute, write, comp_xfer,
+                    out_read);
         });
     scheduler.BumpDescriptorStateEpoch();
     return true;
@@ -442,12 +447,14 @@ bool Smaa::RecordFxaa(vk::ImageView color_view, vk::ImageLayout color_layout, u3
          output_view = *output_view, pipeline = *fxaa_pipeline,
          layout = *pipeline_layout](vk::CommandBuffer cmdbuf) {
             constexpr auto compute = vk::PipelineStageFlagBits2::eComputeShader;
-            constexpr auto all = vk::PipelineStageFlagBits2::eAllCommands;
-            constexpr auto any =
-                vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+            constexpr auto comp_xfer =
+                vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer;
+            constexpr auto none = vk::AccessFlagBits2::eNone;
+            constexpr auto out_read =
+                vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead;
             constexpr auto write = vk::AccessFlagBits2::eShaderStorageWrite;
 
-            Barrier(cmdbuf, output, vk::ImageLayout::eUndefined, all, any, compute, write);
+            Barrier(cmdbuf, output, vk::ImageLayout::eUndefined, comp_xfer, none, compute, write);
             const std::array<vk::DescriptorImageInfo, 2> infos{{
                 {.imageView = color_view, .imageLayout = color_layout},
                 {.imageView = output_view, .imageLayout = vk::ImageLayout::eGeneral},
@@ -468,7 +475,8 @@ bool Smaa::RecordFxaa(vk::ImageView color_view, vk::ImageLayout color_layout, u3
             cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(constants),
                                  &constants);
             cmdbuf.dispatch((u32(metrics[2]) + 7) / 8, (u32(metrics[3]) + 7) / 8, 1);
-            Barrier(cmdbuf, output, vk::ImageLayout::eGeneral, compute, write, all, any);
+            Barrier(cmdbuf, output, vk::ImageLayout::eGeneral, compute, write, comp_xfer,
+                    out_read);
         });
     scheduler.BumpDescriptorStateEpoch();
     return true;
