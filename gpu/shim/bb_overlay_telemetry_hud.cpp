@@ -105,6 +105,7 @@ struct HudSampleSlot {
     double c1_gfx_loc_ms = 0.0;
     double c1_havok_ms = 0.0;
     double c1_misc_ms = 0.0;
+    double c1_other_ms = 0.0;
     double fps_cap_sleep_ms = 0.0;
     double ll_sleep_ms = 0.0;
     double main_sync_wait_ms = 0.0;
@@ -185,6 +186,7 @@ struct HudSlidingWindow {
             sum.c1_gfx_loc_ms += s.c1_gfx_loc_ms;
             sum.c1_havok_ms += s.c1_havok_ms;
             sum.c1_misc_ms += s.c1_misc_ms;
+            sum.c1_other_ms += s.c1_other_ms;
             sum.fps_cap_sleep_ms += s.fps_cap_sleep_ms;
             sum.ll_sleep_ms += s.ll_sleep_ms;
             sum.main_sync_wait_ms += s.main_sync_wait_ms;
@@ -281,6 +283,7 @@ struct HudBreakdown {
     float c1_gfx_loc_ms = 0.0f, avg_c1_gfx_loc_ms = 0.0f;
     float c1_havok_ms = 0.0f, avg_c1_havok_ms = 0.0f;
     float c1_misc_ms = 0.0f, avg_c1_misc_ms = 0.0f;
+    float c1_other_ms = 0.0f, avg_c1_other_ms = 0.0f;
     float fps_cap_sleep_ms = 0.0f, avg_fps_cap_sleep_ms = 0.0f;
     float ll_sleep_ms = 0.0f, avg_ll_sleep_ms = 0.0f;
     float main_sync_wait_ms = 0.0f, avg_main_sync_wait_ms = 0.0f;
@@ -1556,6 +1559,9 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             h.c1_gfx_loc_ms = cyc_to_ms(b_cyc[2]);
             h.c1_havok_ms = cyc_to_ms(b_cyc[3]);
             h.c1_misc_ms = cyc_to_ms(b_cyc[4]);
+            const float c1_tasks_sum = h.c1_adhoc_ms + h.c1_movemap_ms + h.c1_gfx_loc_ms +
+                                       h.c1_havok_ms + h.c1_misc_ms;
+            h.c1_other_ms = std::max(0.0f, h.game_cpu_work_ms - c1_tasks_sum);
         }
         hud_mx_seeded = true;
     }
@@ -1670,6 +1676,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
         s.c1_gfx_loc_ms = double(h.c1_gfx_loc_ms) * f_weight;
         s.c1_havok_ms = double(h.c1_havok_ms) * f_weight;
         s.c1_misc_ms = double(h.c1_misc_ms) * f_weight;
+        s.c1_other_ms = double(h.c1_other_ms) * f_weight;
         s.fps_cap_sleep_ms = double(h.fps_cap_sleep_ms) * f_weight;
         s.ll_sleep_ms = double(h.ll_sleep_ms) * f_weight;
         s.main_sync_wait_ms = double(h.main_sync_wait_ms) * f_weight;
@@ -1754,6 +1761,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
         h.avg_c1_gfx_loc_ms = float(win.sum.c1_gfx_loc_ms * inv_af);
         h.avg_c1_havok_ms = float(win.sum.c1_havok_ms * inv_af);
         h.avg_c1_misc_ms = float(win.sum.c1_misc_ms * inv_af);
+        h.avg_c1_other_ms = float(win.sum.c1_other_ms * inv_af);
         h.avg_fps_cap_sleep_ms = float(win.sum.fps_cap_sleep_ms * inv_af);
         h.avg_ll_sleep_ms = float(win.sum.ll_sleep_ms * inv_af);
         h.avg_main_sync_wait_ms = float(win.sum.main_sync_wait_ms * inv_af);
@@ -1813,6 +1821,12 @@ void UpdateHudBreakdown(HudBreakdown& h) {
         h.avg_idle_a_ms = h.idle_a_ms;
         h.avg_gnm_wait_ms = h.gnm_wait_ms;
         h.avg_game_cpu_work_ms = h.game_cpu_work_ms;
+        h.avg_c1_adhoc_ms = h.c1_adhoc_ms;
+        h.avg_c1_movemap_ms = h.c1_movemap_ms;
+        h.avg_c1_gfx_loc_ms = h.c1_gfx_loc_ms;
+        h.avg_c1_havok_ms = h.c1_havok_ms;
+        h.avg_c1_misc_ms = h.c1_misc_ms;
+        h.avg_c1_other_ms = h.c1_other_ms;
         h.avg_fps_cap_sleep_ms = h.fps_cap_sleep_ms;
         h.avg_ll_sleep_ms = h.ll_sleep_ms;
         h.avg_main_sync_wait_ms = h.main_sync_wait_ms;
@@ -3760,6 +3774,10 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
     const double c1_gfxloc = b.main_xray_ok ? cyc_to_ms(d64(b.main_xray_buckets[2], a.main_xray_buckets[2])) : 0.0;
     const double c1_havok = b.main_xray_ok ? cyc_to_ms(d64(b.main_xray_buckets[3], a.main_xray_buckets[3])) : 0.0;
     const double c1_misc = b.main_xray_ok ? cyc_to_ms(d64(b.main_xray_buckets[4], a.main_xray_buckets[4])) : 0.0;
+    const double c1_other =
+        b.main_xray_ok
+            ? std::max(0.0, c1_work_ms - (c1_adhoc + c1_movemap + c1_gfxloc + c1_havok + c1_misc))
+            : 0.0;
 
     // CPU 2 & CPU 3 + PipeXRay (exact parity with UpdateHudBreakdown)
     const double gpu_present_ms = ns_to_ms(d64(b.present_ns, a.present_ns));
@@ -4111,7 +4129,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         "RHI Health (120f): Faults=%.1f/s | EoP=%.1f/f | PipeDrains=%.1f/f | B-Busy=%.0f%% | "
         "NatBuf=%.1f%% | NatTex=%.1f%% | NatStrm=%.1f%% | DescSaved=%.1f%% | DontCare=%llu/%llu | "
         "AsyncComp=%.2f ms (Sub=%.1f/f, VSM=+%llu, Bloom=+%llu)\n"
-        "CPU 1 Game Engine: Work %.2f ms (AdhocDraw %.2f | MoveMap %.2f | GfxLoc %.2f | Havok %.2f | Misc %.2f) | "
+        "CPU 1 Game Engine: Work %.2f ms (AdhocDraw %.2f | MoveMap %.2f | GfxLoc %.2f | Havok %.2f | Misc %.2f | Other %.2f) | "
         "ThreadSync %.2f | FpsCapSleep %.2f | LLSleep %.2f | GnmWait %.2f ms\n"
         "%s: Total %.2f ms -> [%s %.2f | %s %.2f | %s %.2f | %s %.2f | %s %.2f]\n"
         "%s: Total %.2f ms -> [3a.Buffers %.2f | 3b.Tex+Desc %.2f | 3c.Pass+Draw+Disp %.2f | 3d.Tasks %.2f | %s %.2f]\n"
@@ -4137,7 +4155,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         desc_saved_pct, static_cast<unsigned long long>(d_dc),
         static_cast<unsigned long long>(d_rp), ac_busy_ms, ac_sub_pf,
         static_cast<unsigned long long>(d_ac_vsm), static_cast<unsigned long long>(d_ac_bloom),
-        c1_work_ms, c1_adhoc, c1_movemap, c1_gfxloc, c1_havok, c1_misc,
+        c1_work_ms, c1_adhoc, c1_movemap, c1_gfxloc, c1_havok, c1_misc, c1_other,
         c1_sync_ms, c1_cap_ms, c1_ll_ms, c1_gnm_ms,
         a_pipelined ? (ns_on ? "CPU 2 Native Stream" : "CPU 2 Stage A")
                     : (ns_on ? "CPU 2 Native Vulkan (Unified)" : "CPU 2 DirectVk (Unified)"),
@@ -5135,6 +5153,7 @@ void FpsCounter() {
             row_cpu_sub("  1c. Graphics & Loc (Gfx+Loc)", h.c1_gfx_loc_ms, h.avg_c1_gfx_loc_ms);
             row_cpu_sub("  1d. Physics & Cloth (Havok)", h.c1_havok_ms, h.avg_c1_havok_ms);
             row_cpu_sub("  1e. UI, Draw & Misc Tasks", h.c1_misc_ms, h.avg_c1_misc_ms);
+            row_cpu_sub("  1f. Main Loop & Hooks (Other)", h.c1_other_ms, h.avg_c1_other_ms);
         }
         const bool cap_sleeping =
             h.fps_cap_active > 0 && (h.fps_cap_sleep_ms >= 0.05f || h.avg_fps_cap_sleep_ms >= 0.05f);

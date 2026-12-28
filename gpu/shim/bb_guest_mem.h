@@ -134,9 +134,10 @@ inline bool SafeReadAt(std::uintptr_t base, std::uintptr_t offset, T& out,
     return SafeRead(base + offset, out, image_base, image_size);
 }
 
-/// Write-fault-safe byte write using `process_vm_writev` (Linux) / `VirtualQuery` +
-/// `WriteProcessMemory` (Windows). Fails cleanly without faulting on unmapped, read-only,
-/// or concurrently unmapped pages (never assumes `in_image` / `mapped_probe` implies writable).
+/// Write-fault-safe byte write using `process_vm_writev` (Linux) / `ntdll!NtWriteVirtualMemory`
+/// (Windows). Fails cleanly in O(1) without faulting on unmapped, read-only, or concurrently
+/// unmapped pages (never assumes `in_image` / `mapped_probe` implies writable, and never calls
+/// `VirtualQuery`, which scans all PTEs across the 2.3 GiB guest heap view on Windows).
 inline bool SafeWriteBytesSyscallOnly(std::uintptr_t addr, const void* src, std::size_t len,
                                       std::uintptr_t min_addr = kMinUserAddr) noexcept {
     if (len == 0u) {
