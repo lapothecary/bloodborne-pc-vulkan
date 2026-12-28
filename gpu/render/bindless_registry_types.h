@@ -279,10 +279,11 @@ struct BindlessMaterialKey {
     std::array<uint64_t, kMatTexSlotCount> tex_guest_addrs{};
     uint16_t tex_srgb_mask{0u};
     uint16_t tex_present_mask{0u};
-    uint32_t pad{0u};
+    uint32_t pad[3]{0u, 0u, 0u}; // Explicit 12-byte tail pad so sizeof == 240 with 0 implicit padding
 
     [[nodiscard]] bool operator==(const BindlessMaterialKey& rhs) const noexcept {
-        return std::memcmp(this, &rhs, sizeof(BindlessMaterialKey)) == 0;
+        return base_entry == rhs.base_entry && tex_guest_addrs == rhs.tex_guest_addrs &&
+               tex_srgb_mask == rhs.tex_srgb_mask && tex_present_mask == rhs.tex_present_mask;
     }
 
     [[nodiscard]] uint64_t Hash() const noexcept {
@@ -297,6 +298,11 @@ struct BindlessMaterialKey {
         return h;
     }
 };
+static_assert(sizeof(BindlessMaterialKey) == 240u,
+              "BindlessMaterialKey must remain 240 B (16-byte aligned, zero implicit tail padding)");
+static_assert(offsetof(BindlessMaterialKey, pad) + sizeof(BindlessMaterialKey::pad) ==
+                  sizeof(BindlessMaterialKey),
+              "BindlessMaterialKey must have zero unnamed tail padding bytes");
 
 // ============================================================================
 // Pure CPU Slot Allocator with Immutable Reserved Slots & gpu_timeline Quarantine
@@ -771,9 +777,13 @@ public:
         auto it = dedup_.find(key);
         if (it != dedup_.end()) {
             const uint32_t id = it->second;
-            ++ref_counts_[id];
-            ++dedup_hits_;
-            return id;
+            if (alloc_.IsSlotLive(id) && ref_counts_[id] > 0u) {
+                ++ref_counts_[id];
+                ++dedup_hits_;
+                return id;
+            }
+            // Defense-in-depth: never resurrect a quarantined/free slot from a stale dedup node.
+            dedup_.erase(it);
         }
         const uint32_t id = alloc_.Allocate();
         if (id == kInvalidBindlessSlot) {
@@ -782,7 +792,7 @@ public:
         entries_[id] = key.base_entry;
         ref_counts_[id] = 1u;
         slot_keys_[id] = key;
-        dedup_.emplace(key, id);
+        dedup_.insert_or_assign(key, id);
         MarkDirty(id);
         out_newly_allocated = true;
         return id;
@@ -803,7 +813,16 @@ public:
             return false;
         }
         ref_counts_[mat_id] = 0u;
-        dedup_.erase(slot_keys_[mat_id]);
+        if (dedup_.erase(slot_keys_[mat_id]) == 0u) {
+            // Defense-in-depth: guarantee zero zombie dedup entries pointing at a freed slot.
+            for (auto dit = dedup_.begin(); dit != dedup_.end();) {
+                if (dit->second == mat_id) {
+                    dit = dedup_.erase(dit);
+                } else {
+                    ++dit;
+                }
+            }
+        }
         slot_keys_[mat_id] = {};
         entries_[mat_id] = MakeDefaultGpuMaterialEntry();
         MarkDirty(mat_id);

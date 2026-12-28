@@ -226,6 +226,32 @@ static void TestMaterialTableRefcountRetireAndPatch() {
     for (size_t i = 1u; i < dirty.size(); ++i) {
         assert(dirty[i - 1u] < dirty[i]);
     }
+
+    // Regression guard: differing pad/tail bytes MUST NEVER break BindlessMaterialKey equality
+    // or cause `Release()` to leave zombie dedup entries pointing at freed/reused slots
+    // (Clang64/LLVM SROA left 8 unnamed tail-padding bytes uncopied under memcmp).
+    BindlessMaterialKey kp1 = k4;
+    BindlessMaterialKey kp2 = k4;
+    kp1.pad[0] = 0xDEADBEEFu;
+    kp1.pad[1] = 0x11223344u;
+    kp1.pad[2] = 0x55667788u;
+    kp2.pad[0] = 0xCAFEBABEu;
+    kp2.pad[1] = 0x99AABBCCu;
+    kp2.pad[2] = 0xDDEEFF00u;
+    assert(kp1 == kp2);
+    assert(kp1.Hash() == kp2.Hash());
+    // Acquire with kp1 hits existing id4 (refcount 1 -> 2), release twice frees cleanly with zero zombies!
+    assert(mats.Acquire(kp1, newly) == id4 && !newly);
+    assert(mats.RefCountAt(id4) == 2u);
+    assert(!mats.Release(id4, 20u));
+    assert(mats.Release(id4, 20u));
+    assert(!mats.IsLive(id4) && mats.SlotStateAt(id4) == 2u);
+    assert(mats.ReclaimCompleted(20u) == 1u);
+    assert(mats.SlotStateAt(id4) == 0u);
+    // Re-acquiring with kp2 MUST allocate cleanly (`newly == true`, `SlotState == 1`, `RefCount == 1`)!
+    const uint32_t id4_re = mats.Acquire(kp2, newly);
+    assert(id4_re == id4 && newly);
+    assert(mats.IsLive(id4_re) && mats.SlotStateAt(id4_re) == 1u && mats.RefCountAt(id4_re) == 1u);
 }
 
 static void TestTextureLookupIndexSrgbAndPriority() {
