@@ -423,6 +423,16 @@
                   <div id="sys-update-sub" class="row-sub" data-i18n="updates_idle">Check for new releases without losing saves or mods</div>
                 </div>
                 <div class="btn-group">
+                  <div id="dd-update-channel" class="bb-dropdown compact">
+                    <button type="button" class="bb-dd-trigger" id="dd-update-channel-trigger">
+                      <span id="dd-update-channel-label">Stable</span>
+                      <span class="bb-dd-caret">▾</span>
+                    </button>
+                    <div class="bb-dd-menu" id="dd-update-channel-menu">
+                      <button type="button" class="bb-dd-item" data-val="stable" data-i18n="upd_chan_stable">Stable</button>
+                      <button type="button" class="bb-dd-item" data-val="beta" data-i18n="upd_chan_beta">Beta (Pre-release)</button>
+                    </div>
+                  </div>
                   <button id="btn-check-update" class="bb-btn-secondary" data-i18n="btn_check_update">Check Updates</button>
                   <button id="btn-sys-apply-update" class="bb-btn-secondary accent hidden" data-i18n="btn_update_now">Update</button>
                 </div>

@@ -1281,6 +1281,17 @@ std::string LauncherBridge::ReadVersionTag() const {
     return tag.empty() ? "v1.2.8" : tag;
 }
 
+std::string LauncherBridge::ResolveUpdateChannel() const {
+    std::string ch = ToLowerAscii(Trim(ReadIniValue("update_channel", "")));
+    if (ch == "stable" || ch == "beta") return ch;
+    const std::string tag = ToLowerAscii(ReadVersionTag());
+    if (tag.find("-beta") != std::string::npos || tag.find("-rc") != std::string::npos ||
+        tag.find("-alpha") != std::string::npos) {
+        return "beta";
+    }
+    return "stable";
+}
+
 std::string LauncherBridge::BuildModsJson() const {
     bool is_custom = false;
     const fs::path mods_dir = ResolveModsDir(&is_custom, nullptr);
@@ -1637,10 +1648,12 @@ void LauncherBridge::StartUpdateCheck() {
         upd_.error.clear();
         return;
     }
+    const std::string channel = ResolveUpdateChannel();
     {
         std::lock_guard<std::mutex> lk(upd_mu_);
         if (upd_.checking || upd_.applying) return;
         upd_.checking = true;
+        upd_.channel = channel;
         upd_.error.clear();
     }
     if (upd_thread_.joinable()) upd_thread_.join();
@@ -1648,7 +1661,7 @@ void LauncherBridge::StartUpdateCheck() {
     const fs::path pkg_dir = ctx_.package_dir;
     const fs::path script = pkg_dir / "launcher" / "bbport_updater.py";
 
-    upd_thread_ = std::thread([this, pkg_dir, script]() {
+    upd_thread_ = std::thread([this, pkg_dir, script, channel]() {
         auto to_utf8 = [](const fs::path& p) -> std::string {
             auto u8 = p.u8string();
             return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
@@ -1659,12 +1672,14 @@ void LauncherBridge::StartUpdateCheck() {
         fs::path runner = pkg_dir / "bin" / "bb-helper.exe";
         if (!fs::is_regular_file(runner, ec)) runner = pkg_dir / "Bloodborne.exe";
         if (fs::is_regular_file(runner, ec)) {
-            cmd = {to_utf8(runner), "--run-script", to_utf8(script), "--check-json", to_utf8(pkg_dir)};
+            cmd = {to_utf8(runner), "--run-script", to_utf8(script), "--channel", channel,
+                   "--check-json", to_utf8(pkg_dir)};
         } else {
-            cmd = {"python", to_utf8(script), "--check-json", to_utf8(pkg_dir)};
+            cmd = {"python", to_utf8(script), "--channel", channel, "--check-json",
+                   to_utf8(pkg_dir)};
         }
 #else
-        cmd = {"python3", to_utf8(script), "--check-json", to_utf8(pkg_dir)};
+        cmd = {"python3", to_utf8(script), "--channel", channel, "--check-json", to_utf8(pkg_dir)};
 #endif
         std::string last_json;
         const int rc = RunProcessStreaming(
@@ -1681,6 +1696,8 @@ void LauncherBridge::StartUpdateCheck() {
             if (upd_.remote_tag.empty()) upd_.remote_tag = ExtractJsonField(last_json, "remote_tag");
             upd_.local_tag = ExtractJsonField(last_json, "local_tag");
             if (upd_.local_tag.empty()) upd_.local_tag = ReadVersionTag();
+            const std::string res_ch = ExtractJsonField(last_json, "channel");
+            if (!res_ch.empty()) upd_.channel = res_ch;
             upd_.error = ExtractJsonField(last_json, "error");
         } else {
             upd_.ok = false;
@@ -1701,10 +1718,12 @@ void LauncherBridge::StartUpdateApply() {
         upd_.error.clear();
         return;
     }
+    const std::string channel = ResolveUpdateChannel();
     {
         std::lock_guard<std::mutex> lk(upd_mu_);
         if (upd_.applying || upd_.checking) return;
         upd_.applying = true;
+        upd_.channel = channel;
         upd_.pct = 0;
         upd_.stage = "download";
         upd_.detail = "Starting update...";
@@ -1715,7 +1734,7 @@ void LauncherBridge::StartUpdateApply() {
     const fs::path pkg_dir = ctx_.package_dir;
     const fs::path script = pkg_dir / "launcher" / "bbport_updater.py";
 
-    upd_thread_ = std::thread([this, pkg_dir, script]() {
+    upd_thread_ = std::thread([this, pkg_dir, script, channel]() {
         auto to_utf8 = [](const fs::path& p) -> std::string {
             auto u8 = p.u8string();
             return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
@@ -1726,12 +1745,14 @@ void LauncherBridge::StartUpdateApply() {
         fs::path runner = pkg_dir / "bin" / "bb-helper.exe";
         if (!fs::is_regular_file(runner, ec)) runner = pkg_dir / "Bloodborne.exe";
         if (fs::is_regular_file(runner, ec)) {
-            cmd = {to_utf8(runner), "--run-script", to_utf8(script), "--apply-json", to_utf8(pkg_dir)};
+            cmd = {to_utf8(runner), "--run-script", to_utf8(script), "--channel", channel,
+                   "--apply-json", to_utf8(pkg_dir)};
         } else {
-            cmd = {"python", to_utf8(script), "--apply-json", to_utf8(pkg_dir)};
+            cmd = {"python", to_utf8(script), "--channel", channel, "--apply-json",
+                   to_utf8(pkg_dir)};
         }
 #else
-        cmd = {"python3", to_utf8(script), "--apply-json", to_utf8(pkg_dir)};
+        cmd = {"python3", to_utf8(script), "--channel", channel, "--apply-json", to_utf8(pkg_dir)};
 #endif
         std::string result_json;
         const int rc = RunProcessStreaming(
@@ -1783,6 +1804,7 @@ std::string LauncherBridge::BuildBakeJson() const {
 std::string LauncherBridge::BuildUpdateJson() const {
     std::lock_guard<std::mutex> lk(upd_mu_);
     std::ostringstream os;
+    const std::string eff_ch = upd_.channel.empty() ? ResolveUpdateChannel() : upd_.channel;
     os << "{\"checking\":" << (upd_.checking ? "true" : "false")
        << ",\"applying\":" << (upd_.applying ? "true" : "false")
        << ",\"checked\":" << (upd_.checked ? "true" : "false")
@@ -1791,6 +1813,7 @@ std::string LauncherBridge::BuildUpdateJson() const {
        << ",\"managedByRecompLauncher\":" << (IsManagedByRecompLauncher() ? "true" : "false")
        << ",\"restartNeeded\":" << (upd_.restart_needed ? "true" : "false")
        << ",\"pct\":" << upd_.pct
+       << ",\"channel\":\"" << JsonEscape(eff_ch) << "\""
        << ",\"remoteTag\":\"" << JsonEscape(upd_.remote_tag) << "\""
        << ",\"localTag\":\"" << JsonEscape(upd_.local_tag) << "\""
        << ",\"stage\":\"" << JsonEscape(upd_.stage) << "\""
@@ -2413,6 +2436,7 @@ std::string LauncherBridge::BuildStateJson() const {
        << "\"modsDirCustom\":" << (mods_dir_custom ? "true" : "false") << ","
        << "\"modsDirMissing\":" << (mods_dir_missing ? "true" : "false") << ","
        << "\"version\":\"" << JsonEscape(ReadVersionTag()) << "\","
+       << "\"updateChannel\":\"" << JsonEscape(ResolveUpdateChannel()) << "\","
        << "\"managedByRecompLauncher\":" << (IsManagedByRecompLauncher() ? "true" : "false") << ","
        << "\"lang\":\"" << JsonEscape(lang) << "\","
        << "\"sfxEnabled\":" << (sfx_on ? "true" : "false") << ","
@@ -2517,6 +2541,10 @@ std::string LauncherBridge::HandleCommand(const std::string& action, const std::
         const std::string bgm_track = ExtractJsonField(payload, "bgmTrack");
         if (bgm_track == "hunters_dream" || bgm_track == "omen") {
             WriteIniValue("launcher_bgm_track", bgm_track);
+        }
+        const std::string upd_ch = ExtractJsonField(payload, "updateChannel");
+        if (upd_ch == "stable" || upd_ch == "beta") {
+            WriteIniValue("update_channel", upd_ch);
         }
         return BuildStateJson();
     }

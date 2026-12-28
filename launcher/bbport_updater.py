@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -24,7 +25,9 @@ import sys
 import tarfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 
 GITHUB_REPO = "lapothecary/bloodborne-pc-vulkan"
@@ -42,6 +45,7 @@ LINUX_CORE_FILES = (
     "out/gpu/libbbnet20.so",
     "out/bb-vulkan",
     "out/bb-launcher",
+    "launcher/bbport_updater.py",
     "launcher/ui/app.js",
     "data/shader_recipes.bbrc",
 )
@@ -51,6 +55,7 @@ WINDOWS_CORE_FILES = (
     "online/bbcoop.dll",
     "online/bbnet20.dll",
     "Launcher.exe",
+    "launcher/bbport_updater.py",
     "launcher/ui/app.js",
     "data/shader_recipes.bbrc",
 )
@@ -163,13 +168,130 @@ def is_managed_by_recomplauncher() -> bool:
     return os.environ.get("RECOMPLAUNCHER", "").strip() == "1"
 
 
-def check_for_update(port_dir: Path, is_windows: bool | None = None) -> dict:
-    """Checks GitHub Releases (`latest`) and compares SHA-256 hashes against `port_dir`.
+def is_prerelease_tag(tag: str) -> bool:
+    t = (tag or "").strip().lower()
+    return ("-beta" in t) or ("-rc" in t) or ("-alpha" in t)
+
+
+def _read_ini_update_channel(port_dir: Path) -> str:
+    ini_path = Path(port_dir) / "bbport.ini"
+    try:
+        if not ini_path.is_file():
+            return ""
+        for raw_line in ini_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith(";") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip().lower() == "update_channel":
+                val = v.strip().lower()
+                if val in ("stable", "beta"):
+                    return val
+    except OSError:
+        pass
+    return ""
+
+
+def resolve_update_channel(port_dir: Path, explicit_channel: str | None = None) -> str:
+    """Resolves active update channel ('stable' or 'beta').
+
+    Priority: explicit CLI/arg override -> `update_channel` in `bbport.ini` -> auto-detect from
+    `.bbport-version.json` (`-beta`/`-rc`/`-alpha` installs track Beta automatically; stable
+    installs stay on Stable unless opted in).
+    """
+    ch = (explicit_channel or "").strip().lower()
+    if ch in ("stable", "beta"):
+        return ch
+    ini_ch = _read_ini_update_channel(port_dir)
+    if ini_ch in ("stable", "beta"):
+        return ini_ch
+    local_tag = str(read_local_state(port_dir).get("tag") or "").strip()
+    return "beta" if is_prerelease_tag(local_tag) else "stable"
+
+
+_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$", re.IGNORECASE)
+
+
+def _release_sort_key(tag: str, is_prerelease: bool, published_at: str) -> tuple:
+    """Semver-aware ordering so v1.3.8-beta > v1.3.7, v1.3.8 > v1.3.8-beta, v1.3.9-beta > v1.3.8."""
+    m = _SEMVER_RE.match((tag or "").strip())
+    if m:
+        ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    else:
+        ver = (0, 0, 0)
+    stability = 0 if (is_prerelease or is_prerelease_tag(tag)) else 1
+    return (ver[0], ver[1], ver[2], stability, published_at or "")
+
+
+def _discover_beta_tags_from_atom(bust: str = "") -> list[str]:
+    """Discovers non-draft release tags (including pre-releases) via GitHub's Atom feed.
+
+    Uses github.com/releases.atom instead of api.github.com so Beta checks never hit
+    unauthenticated GitHub REST API rate limits (60 req/hr per IP).
+    Returns tags sorted newest-first by `_release_sort_key`.
+    """
+    raw = _http_get_bytes(
+        f"https://github.com/{GITHUB_REPO}/releases.atom{bust}",
+        timeout=10.0,
+        accept="application/atom+xml, application/xml, text/xml, */*",
+    )
+    root = ET.fromstring(raw)
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    seen: set[str] = set()
+    candidates: list[tuple[tuple, str]] = []
+    for entry in root.findall("a:entry", ns):
+        href = ""
+        link = entry.find("a:link", ns)
+        if link is not None:
+            href = str(link.attrib.get("href") or "")
+        if "/releases/tag/" not in href:
+            continue
+        raw_tag = href.rsplit("/releases/tag/", 1)[-1].split("?", 1)[0].split("#", 1)[0]
+        rtag = urllib.parse.unquote(raw_tag).strip()
+        if not rtag or rtag in ("latest", "main", "master", "beta") or rtag in seen:
+            continue
+        seen.add(rtag)
+        updated = (entry.findtext("a:updated", "", ns) or "").strip()
+        candidates.append((_release_sort_key(rtag, is_prerelease_tag(rtag), updated), rtag))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return [tag for _, tag in candidates]
+
+
+def _select_beta_release(releases: list, archive_name: str, manifest_name: str) -> dict | None:
+    """Selects the newest valid non-draft release (pre-release or newer stable) with platform assets."""
+    candidates: list[tuple[tuple, dict]] = []
+    for rel in releases:
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        rtag = str(rel.get("tag_name") or "").strip()
+        if not rtag or rtag in ("latest", "main", "master", "beta"):
+            continue
+        assets = rel.get("assets") or []
+        asset_names = {str(a.get("name") or "") for a in assets if isinstance(a, dict)}
+        if manifest_name not in asset_names and archive_name not in asset_names:
+            continue
+        key = _release_sort_key(rtag, bool(rel.get("prerelease")), str(rel.get("published_at") or ""))
+        candidates.append((key, rel))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def check_for_update(
+    port_dir: Path,
+    is_windows: bool | None = None,
+    channel: str | None = None,
+) -> dict:
+    """Checks GitHub Releases (`stable` or `beta`) and compares SHA-256 hashes against `port_dir`.
 
     Returns dict with keys:
       ok: bool
       up_to_date: bool
+      channel: str ("stable" | "beta")
+      prerelease: bool
       tag: str
+      local_tag: str
       commit: str
       archive_name: str
       archive_url: str
@@ -183,16 +305,21 @@ def check_for_update(port_dir: Path, is_windows: bool | None = None) -> dict:
     if is_windows is None:
         is_windows = sys.platform == "win32"
     port_dir = Path(port_dir)
+    eff_channel = resolve_update_channel(port_dir, channel)
+    local_state = read_local_state(port_dir)
+    local_fp = local_core_fingerprint(port_dir, is_windows)
+    local_tag = str(local_state.get("tag") or "").strip()
+
     if is_managed_by_recomplauncher():
-        local_state = read_local_state(port_dir)
-        local_fp = local_core_fingerprint(port_dir, is_windows)
-        local_tag = str(local_state.get("tag") or "latest")
+        eff_local_tag = local_tag or "latest"
         return {
             "ok": True,
             "up_to_date": True,
             "managed_by_recomplauncher": True,
-            "tag": local_tag,
-            "local_tag": local_tag,
+            "channel": eff_channel,
+            "prerelease": is_prerelease_tag(eff_local_tag),
+            "tag": eff_local_tag,
+            "local_tag": eff_local_tag,
             "commit": str(local_state.get("commit") or "")[:7],
             "archive_name": WINDOWS_ARCHIVE if is_windows else LINUX_ARCHIVE,
             "archive_url": "",
@@ -209,19 +336,66 @@ def check_for_update(port_dir: Path, is_windows: bool | None = None) -> dict:
     base_dl = f"https://github.com/{GITHUB_REPO}/releases/latest/download"
     bust = f"?_={int(time.time())}"
 
-    local_state = read_local_state(port_dir)
-    local_fp = local_core_fingerprint(port_dir, is_windows)
-
     manifest = {}
-    try:
-        raw_m = _http_get_bytes(f"{base_dl}/{manifest_name}{bust}", timeout=10.0)
-        parsed = json.loads(raw_m.decode("utf-8", errors="replace"))
-        if isinstance(parsed, dict):
-            manifest = parsed
-    except Exception:
-        manifest = {}
+    beta_rel: dict | None = None
+    beta_tag = ""
 
-    tag = str(manifest.get("tag") or "").strip()
+    if eff_channel == "beta":
+        # Primary (zero API rate limit): discover release/pre-release tags via GitHub Atom feed
+        # sorted by semver (`v1.3.9-beta > v1.3.8 > v1.3.8-beta > v1.3.7`) and fetch the live
+        # platform manifest directly from GitHub CDN.
+        candidate_tags: list[str] = []
+        try:
+            candidate_tags = _discover_beta_tags_from_atom(bust)[:6]
+        except Exception:
+            candidate_tags = []
+
+        # Secondary fallback: GitHub REST API (used only if Atom feed failed).
+        if not candidate_tags:
+            try:
+                api_raw = _http_get_bytes(
+                    f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=15",
+                    timeout=10.0,
+                    accept="application/vnd.github+json",
+                )
+                parsed_rels = json.loads(api_raw.decode("utf-8", errors="replace"))
+                if isinstance(parsed_rels, list):
+                    beta_rel = _select_beta_release(parsed_rels, archive_name, manifest_name)
+                    if beta_rel:
+                        api_beta_tag = str(beta_rel.get("tag_name") or "").strip()
+                        if api_beta_tag:
+                            candidate_tags.append(api_beta_tag)
+            except Exception:
+                beta_rel = None
+
+        # Tertiary CDN fallback: probe currently installed prerelease tag, then /releases/latest.
+        if is_prerelease_tag(local_tag) and local_tag not in candidate_tags:
+            candidate_tags.append(local_tag)
+
+        dl_bases: list[tuple[str, str]] = [
+            (t, f"https://github.com/{GITHUB_REPO}/releases/download/{t}") for t in candidate_tags
+        ]
+        dl_bases.append(("", base_dl))
+        for cand_tag, cand_dl in dl_bases:
+            try:
+                raw_m = _http_get_bytes(f"{cand_dl}/{manifest_name}{bust}", timeout=10.0)
+                parsed = json.loads(raw_m.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict) and parsed:
+                    manifest = parsed
+                    beta_tag = str(parsed.get("tag") or cand_tag or "").strip()
+                    break
+            except Exception:
+                continue
+    else:
+        try:
+            raw_m = _http_get_bytes(f"{base_dl}/{manifest_name}{bust}", timeout=10.0)
+            parsed = json.loads(raw_m.decode("utf-8", errors="replace"))
+            if isinstance(parsed, dict):
+                manifest = parsed
+        except Exception:
+            manifest = {}
+
+    tag = str(manifest.get("tag") or beta_tag or "").strip()
     commit = str(manifest.get("commit") or "")
     archive_sha256 = str(manifest.get("archive_sha256") or "").lower()
     archive_size = int(manifest.get("archive_size") or 0)
@@ -240,11 +414,22 @@ def check_for_update(port_dir: Path, is_windows: bool | None = None) -> dict:
     if isinstance(manifest.get("core_files"), dict):
         remote_core = {str(k): str(v).lower() for k, v in manifest["core_files"].items() if v}
 
+    # Enrich from already-fetched beta release metadata if manifest lacked size/sha/published_at.
+    if beta_rel and (not archive_sha256 or archive_size <= 0 or not published_at):
+        published_at = published_at or str(beta_rel.get("published_at") or "")
+        for asset in beta_rel.get("assets") or []:
+            if asset.get("name") == archive_name:
+                archive_url = str(asset.get("browser_download_url") or archive_url)
+                archive_size = archive_size or int(asset.get("size") or 0)
+                digest = str(asset.get("digest") or "")
+                if not archive_sha256 and digest.startswith("sha256:"):
+                    archive_sha256 = digest.split(":", 1)[1].strip().lower()
+
     # Fallback / enrichment via .sha256 sidecar or GitHub REST API if manifest was absent.
     if not archive_sha256:
         try:
             sha_url = f"{tag_dl}/{archive_name}.sha256"
-            if tag_dl == base_dl:
+            if tag_dl == base_dl or eff_channel == "beta":
                 sha_url += bust
             sha_txt = _http_get_bytes(sha_url, timeout=10.0).decode(
                 "utf-8", errors="replace"
@@ -253,7 +438,7 @@ def check_for_update(port_dir: Path, is_windows: bool | None = None) -> dict:
         except Exception:
             pass
 
-    if not tag or not archive_sha256 or archive_size <= 0:
+    if (not tag or not archive_sha256 or archive_size <= 0) and eff_channel != "beta":
         try:
             api_raw = _http_get_bytes(
                 f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
@@ -284,6 +469,8 @@ def check_for_update(port_dir: Path, is_windows: bool | None = None) -> dict:
                         return {
                             "ok": False,
                             "up_to_date": False,
+                            "channel": eff_channel,
+                            "local_tag": local_tag,
                             "local_short_hash": local_fp,
                             "error": f"{plat} release build is still uploading on GitHub — retry in a few minutes.",
                         }
@@ -292,6 +479,8 @@ def check_for_update(port_dir: Path, is_windows: bool | None = None) -> dict:
                 return {
                     "ok": False,
                     "up_to_date": False,
+                    "channel": eff_channel,
+                    "local_tag": local_tag,
                     "local_short_hash": local_fp,
                     "error": f"Network error: {exc.reason if hasattr(exc, 'reason') else exc}",
                 }
@@ -300,6 +489,8 @@ def check_for_update(port_dir: Path, is_windows: bool | None = None) -> dict:
                 return {
                     "ok": False,
                     "up_to_date": False,
+                    "channel": eff_channel,
+                    "local_tag": local_tag,
                     "local_short_hash": local_fp,
                     "error": str(exc),
                 }
@@ -308,6 +499,8 @@ def check_for_update(port_dir: Path, is_windows: bool | None = None) -> dict:
         return {
             "ok": False,
             "up_to_date": False,
+            "channel": eff_channel,
+            "local_tag": local_tag,
             "local_short_hash": local_fp,
             "error": f"Release asset {archive_name} (or its SHA-256) was not found on GitHub.",
         }
@@ -331,11 +524,15 @@ def check_for_update(port_dir: Path, is_windows: bool | None = None) -> dict:
 
     primary_key = "bin/Bloodborne.exe" if is_windows else "out/gpu/libbbgpu.so"
     remote_fp = (remote_core.get(primary_key) or remote_core.get("bin/bb-probe.exe") or archive_sha256)[:12]
+    eff_tag = tag or "latest"
 
     return {
         "ok": True,
         "up_to_date": up_to_date,
-        "tag": tag or "latest",
+        "channel": eff_channel,
+        "prerelease": bool(beta_rel.get("prerelease")) if beta_rel else is_prerelease_tag(eff_tag),
+        "tag": eff_tag,
+        "local_tag": local_tag or eff_tag,
         "commit": commit[:7] if commit else "",
         "archive_name": archive_name,
         "archive_url": archive_url,
@@ -564,6 +761,7 @@ def download_and_apply_update(
     info: dict,
     progress_cb=None,
     is_windows: bool | None = None,
+    channel: str | None = None,
 ) -> dict:
     """Downloads the release archive, verifies SHA-256, and applies the update safely.
 
@@ -586,13 +784,15 @@ def download_and_apply_update(
     expected_sha = str(info["archive_sha256"]).lower()
     expected_size = int(info.get("archive_size") or 0)
 
+    eff_channel = resolve_update_channel(port_dir, channel or str(info.get("channel") or ""))
+
     def report(frac: float, msg: str) -> None:
         if progress_cb:
             progress_cb(max(0.0, min(1.0, frac)), msg)
 
     try:
         report(0.01, "Checking latest GitHub release manifest...")
-        fresh = check_for_update(port_dir, is_windows=is_windows)
+        fresh = check_for_update(port_dir, is_windows=is_windows, channel=eff_channel)
         if fresh.get("ok") and fresh.get("archive_sha256"):
             info = fresh
             archive_name = str(info["archive_name"])
@@ -651,7 +851,7 @@ def download_and_apply_update(
             # A hotfix or new release may have finished publishing mid-download; re-fetch
             # the manifest once over HTTPS and accept only if the fresh SHA-256 matches 1:1.
             report(0.84, "Re-checking release manifest...")
-            recheck = check_for_update(port_dir, is_windows=is_windows)
+            recheck = check_for_update(port_dir, is_windows=is_windows, channel=eff_channel)
             if recheck.get("ok") and str(recheck.get("archive_sha256") or "").lower() == actual_sha:
                 info = recheck
                 expected_sha = actual_sha
@@ -891,22 +1091,29 @@ if __name__ == "__main__":
     parser.add_argument("--windows", action="store_true", help="Use Windows core file list")
     parser.add_argument("--check-json", metavar="PORT_DIR", help="Check GitHub release manifest and print JSON")
     parser.add_argument("--apply-json", metavar="PORT_DIR", help="Download, verify SHA-256, and apply update; print progress lines")
+    parser.add_argument(
+        "--channel",
+        choices=("auto", "stable", "beta"),
+        default="auto",
+        help="Update channel: auto (tracks Beta on -beta installs, Stable otherwise), stable, or beta",
+    )
     args = parser.parse_args()
+    cli_channel = None if args.channel == "auto" else args.channel
 
     if args.check_json:
-        res = check_for_update(Path(args.check_json).resolve())
+        res = check_for_update(Path(args.check_json).resolve(), channel=cli_channel)
         print(json.dumps(res, ensure_ascii=False), flush=True)
         sys.exit(0)
     if args.apply_json:
         port_p = Path(args.apply_json).resolve()
-        info = check_for_update(port_p)
+        info = check_for_update(port_p, channel=cli_channel)
         if not info.get("ok"):
             print(json.dumps({"ok": False, "error": info.get("error", "check failed")}, ensure_ascii=False), flush=True)
             sys.exit(1)
         def _cb(frac, detail):
             pct = max(0, min(100, int(round(float(frac) * 100.0))))
             print(f"[UPD] {pct}|update|{detail}", flush=True)
-        res = download_and_apply_update(port_p, info, progress_cb=_cb)
+        res = download_and_apply_update(port_p, info, progress_cb=_cb, channel=cli_channel)
         print("[UPD-RESULT] " + json.dumps(res, ensure_ascii=False), flush=True)
         sys.exit(0 if res.get("ok") else 1)
 

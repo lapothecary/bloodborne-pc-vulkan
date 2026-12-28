@@ -87,6 +87,9 @@
       upd_tip_failed: "Update check failed · Retry",
       btn_check_update: "Check Updates",
       btn_update_now: "Update",
+      upd_chan_stable: "Stable",
+      upd_chan_beta: "Beta (Pre-release)",
+      upd_chan_badge_beta: "Beta",
       safe_reset_title: "Safe-Mode Graphics Reset",
       safe_reset_sub: "Reset resolution, upscaler & remaster shaders if the game fails to start (saves stay untouched)",
       btn_safe_reset: "Reset",
@@ -230,6 +233,9 @@
       upd_tip_failed: "Ошибка проверки · Повторить",
       btn_check_update: "Проверить",
       btn_update_now: "Обновить",
+      upd_chan_stable: "Стабильная",
+      upd_chan_beta: "Бета (Тест)",
+      upd_chan_badge_beta: "Бета",
       safe_reset_title: "Безопасный сброс графики",
       safe_reset_sub: "Сбросить разрешение, апскейлер и ремастер-эффекты, если игра не запускается (сейвы не трогает)",
       btn_safe_reset: "Сбросить",
@@ -1090,6 +1096,18 @@
     document.querySelectorAll("#dd-bgm-menu .bb-dd-item").forEach((item) => {
       item.classList.toggle("selected", item.dataset.val === bgmTrack);
     });
+    const updChan = state.updateChannel === "beta" ? "beta" : "stable";
+    const ddUpdLbl = document.getElementById("dd-update-channel-label");
+    if (ddUpdLbl) {
+      ddUpdLbl.textContent = updChan === "beta" ? tr("upd_chan_beta") : tr("upd_chan_stable");
+    }
+    document.querySelectorAll("#dd-update-channel-menu .bb-dd-item").forEach((item) => {
+      item.classList.toggle("selected", item.dataset.val === updChan);
+    });
+    const ddUpdEl = document.getElementById("dd-update-channel");
+    if (ddUpdEl) {
+      ddUpdEl.classList.toggle("hidden", !!state.managedByRecompLauncher);
+    }
     updateBgmRailVisual();
     renderModsSection();
   }
@@ -1201,14 +1219,18 @@
     const sysSub = document.getElementById("sys-update-sub");
     const sysCheckBtn = document.getElementById("btn-check-update");
     const sysApplyBtn = document.getElementById("btn-sys-apply-update");
+    const sysChanDd = document.getElementById("dd-update-channel");
     const sysProgWrap = document.getElementById("sys-update-progress-wrap");
     const sysBar = document.getElementById("sys-update-bar");
     const sysLbl = document.getElementById("sys-update-progress-label");
+    const effChan = (u.channel || (state && state.updateChannel) || "stable") === "beta" ? "beta" : "stable";
+    const chanSuffix = effChan === "beta" ? ` [${tr("upd_chan_badge_beta")}]` : "";
 
     if (u.managedByRecompLauncher || (state && state.managedByRecompLauncher)) {
       if (updPollTimer) { clearInterval(updPollTimer); updPollTimer = null; }
       if (updSettleTimer) { clearTimeout(updSettleTimer); updSettleTimer = null; }
       sysProgWrap.classList.add("hidden");
+      if (sysChanDd) sysChanDd.classList.add("hidden");
       if (sysCheckBtn) sysCheckBtn.classList.add("hidden");
       if (sysApplyBtn) sysApplyBtn.classList.add("hidden");
       setRailUpdateState("up-to-date", tr("updates_managed_rl"));
@@ -1219,8 +1241,8 @@
     if (u.checking) {
       if (updSettleTimer) { clearTimeout(updSettleTimer); updSettleTimer = null; }
       if (!updCheckStartedAt) updCheckStartedAt = performance.now();
-      setRailUpdateState("checking", tr("upd_tip_checking"));
-      sysSub.textContent = tr("updates_checking");
+      setRailUpdateState("checking", `${tr("upd_tip_checking")}${chanSuffix}`);
+      sysSub.textContent = `${tr("updates_checking")}${chanSuffix}`;
       return;
     }
     if (u.applying) {
@@ -1263,12 +1285,12 @@
           sysSub.textContent = u.error || "Check failed";
         } else if (u.upToDate) {
           const ver = u.localTag || state.version;
-          setRailUpdateState("up-to-date", `${tr("upd_tip_uptodate")} · ${ver}`);
+          setRailUpdateState("up-to-date", `${tr("upd_tip_uptodate")} · ${ver}${chanSuffix}`);
           sysApplyBtn.classList.add("hidden");
-          sysSub.textContent = `${tr("updates_up_to_date")} (${ver})`;
+          sysSub.textContent = `${tr("updates_up_to_date")} (${ver})${chanSuffix}`;
         } else {
-          setRailUpdateState("available", `${tr("updates_avail")} ${u.remoteTag} · ${tr("upd_tip_click")}`);
-          sysSub.textContent = `${tr("updates_avail")} ${u.remoteTag} (current: ${u.localTag || state.version})`;
+          setRailUpdateState("available", `${tr("updates_avail")} ${u.remoteTag}${chanSuffix} · ${tr("upd_tip_click")}`);
+          sysSub.textContent = `${tr("updates_avail")} ${u.remoteTag}${chanSuffix} (current: ${u.localTag || state.version})`;
           sysApplyBtn.classList.remove("hidden");
         }
       };
@@ -1871,6 +1893,24 @@
     };
     document.getElementById("btn-check-update").addEventListener("click", () => triggerCheck(false));
     document.getElementById("btn-sys-apply-update").addEventListener("click", triggerApply);
+    const ddUpdChan = document.getElementById("dd-update-channel");
+    const ddUpdChanTrig = document.getElementById("dd-update-channel-trigger");
+    if (ddUpdChan && ddUpdChanTrig) {
+      ddUpdChanTrig.addEventListener("click", (e) => {
+        e.stopPropagation();
+        playSfx("click");
+        toggleDropdown(ddUpdChan);
+      });
+      document.querySelectorAll("#dd-update-channel-menu .bb-dd-item").forEach((item) => {
+        item.addEventListener("click", async () => {
+          closeAllDropdowns();
+          playSfx("select");
+          state = await window.bbInvoke("setUiPref", { updateChannel: item.dataset.val });
+          renderState();
+          triggerCheck(true);
+        });
+      });
+    }
     document.getElementById("btn-rail-update").addEventListener("click", () => {
       if (railUpdateMode === "available") {
         triggerApply();

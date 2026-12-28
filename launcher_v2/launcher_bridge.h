@@ -51,6 +51,7 @@ struct UpdateProgress {
     int pct = 0;
     std::string remote_tag;
     std::string local_tag;
+    std::string channel;
     std::string stage;
     std::string detail;
     std::string error;
@@ -105,6 +106,7 @@ private:
                                 const std::filesystem::path& user_dir,
                                 const std::filesystem::path& candidate_dir) const;
     std::string ReadVersionTag() const;
+    std::string ResolveUpdateChannel() const;
     std::string BuildStateJson() const;
     std::string BuildSfxJson() const;
     std::string BuildHeroArtJson() const;
