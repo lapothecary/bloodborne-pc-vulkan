@@ -5,12 +5,14 @@
 // Default = Off (0.00 ms overhead, 0 B VRAM allocated). All 3D froxel volumes and pipelines
 // allocate lazily on first activation and release immediately when switched back to Off.
 //
-// 3-Pass Pipeline (executes directly after GXLightComposite ps_32e47788 + NativeSsr, before VFX &
+// 4-Pass Pipeline (executes directly after GXLightComposite ps_32e47788 + NativeSsr, before VFX &
 // NativePostFx Bloom/Tonemap/3D LUT/Upscaler):
-//   1. `volumetric_fog_inject.comp`    : GPARAM fog color/height/distance + 4-cascade CSM shadowed
-//                                        Moon/Sun + Clustered Point/Spot lights + 3D temporal blend
+//   0. `volumetric_fog_resolve.comp`   : Single-workgroup `(1,1,1)` dominant scene LightSet resolve
+//                                        (rejects sky/alpha-pass slots + temporal zone smoothing)
+//   1. `volumetric_fog_inject.comp`    : Unified GPARAM fog + 3D world-space low mist + 3D jittered
+//                                        4-cascade CSM Moon/Sun + Clustered local halos + temporal blend
 //   2. `volumetric_fog_integrate.comp` : Front-to-back analytic exponential transmittance raymarch
-//   3. `volumetric_fog_apply.frag`     : Resolution-independent trilinear 3D froxel HDR composite
+//   3. `volumetric_fog_apply.frag`     : Resolution-independent continuous 3D froxel HDR composite
 #pragma once
 
 #include <array>
@@ -92,14 +94,35 @@ public:
     VkVolumetricFog(const VkVolumetricFog&) = delete;
     VkVolumetricFog& operator=(const VkVolumetricFog&) = delete;
 
-    /// Executes the 3-pass Volumetric Froxel Fog pipeline onto `hdr_image` (or its active reduced
-    /// proxy under DLSS/FSR/XeSS) right after `ps_32e47788` + `NativeSsr` and before VFX/PostFX.
+    /// Executes Pass 0..2 (`Resolve` + `Inject` + `Integrate`), and either runs Pass 3 (`Apply`)
+    /// immediately (legacy Yebis2 fallback) or defers Pass 3 (`defer_apply = true`) until after
+    /// Bloodborne draws the Skybox, Moon, Water & forward passes right at `NativePostFx::Execute`.
     /// Returns `true` iff Vulkan commands were recorded (caller must invalidate bound graphics state).
     [[nodiscard]] bool Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
                                const VolFogFrameInputs& in, int mode,
                                const CameraMotion::SsrCameraSnapshot& cam,
                                vk::Image proxy_img = VK_NULL_HANDLE, u32 proxy_w = 0u,
-                               u32 proxy_h = 0u);
+                               u32 proxy_h = 0u, bool defer_apply = false);
+
+    /// True when Pass 0..2 completed for this frame and Pass 3 (`Apply`) is waiting for
+    /// `NativePostFx::Execute` (post-Skybox, pre-Upscaler/Bloom/Tonemap).
+    [[nodiscard]] bool HasPendingApply() const noexcept {
+        return pending_apply_ && targets_allocated_ && bool(integrated_view_);
+    }
+
+    void ClearPendingApply() noexcept {
+        pending_apply_ = false;
+    }
+
+    /// Executes the deferred Pass 3 (`volumetric_fog_apply.frag`) HDR composite after Skybox/Water/VFX
+    /// and immediately before `TemporalUpscaler::RunPrePostHdr` & PostFX.
+    /// - When `proxy_img != VK_NULL_HANDLE`: wraps rendering with `proxy_restore_layout -> ColorAttachment
+    ///   -> proxy_restore_layout` barriers so `SceneTargets` layout tracking stays exact.
+    /// - When `proxy_img == VK_NULL_HANDLE`: caller transitions full-res `hdr_image` via `Runtime::Transit`.
+    [[nodiscard]] bool ApplyDeferred(vk::Format hdr_format, vk::ImageView hdr_rt_view,
+                                     vk::Image proxy_img, vk::ImageLayout proxy_restore_layout,
+                                     u32 w, u32 h, vk::ImageView depth_view,
+                                     vk::ImageLayout depth_layout);
 
     /// Immediately reclaims all 3D froxel VRAM targets & scratch buffers when turned Off.
     void ReleaseDisabledTargets();
@@ -146,6 +169,10 @@ private:
     vk::UniqueSampler point_clamp_sampler_;
     vk::UniqueSampler shadow_cmp_sampler_;
 
+    vk::UniqueDescriptorSetLayout resolve_ds_layout_;
+    vk::UniquePipelineLayout resolve_pipe_layout_;
+    vk::UniquePipeline resolve_pipeline_;
+
     vk::UniqueDescriptorSetLayout inject_ds_layout_;
     vk::UniquePipelineLayout inject_pipe_layout_;
     vk::UniquePipeline inject_pipeline_;
@@ -172,16 +199,25 @@ private:
     VideoCore::HostImage dummy_depth_img_{};
     vk::UniqueImageView dummy_depth_view_{};
 
-    // Device-local UBO (256 B) and zeroed dummy SSBO (256 B) for disabled optional buffer slots.
+    // Device-local UBO (256 B), dummy SSBO (256 B), and persistent scene atmosphere state (96 B).
     VkBuffer ubo_buf_{VK_NULL_HANDLE};
     VmaAllocation ubo_alloc_{VK_NULL_HANDLE};
     VkBuffer dummy_ssbo_buf_{VK_NULL_HANDLE};
     VmaAllocation dummy_ssbo_alloc_{VK_NULL_HANDLE};
+    VkBuffer scene_state_buf_{VK_NULL_HANDLE};
+    VmaAllocation scene_state_alloc_{VK_NULL_HANDLE};
 
-    // Temporal state.
+    // Deferred post-Skybox Pass 3 (`Apply`) state.
+    bool pending_apply_{false};
+    int pending_mode_{0};
+    VolFogApplyPushConstants pending_apply_pc_{};
+
+    // Temporal & world-space drift state.
     u32 frame_counter_{0u};
     u32 ping_pong_{0u};
     int last_mode_{0};
+    u64 wind_start_ns_{0u};
+    u64 wind_freeze_start_ns_{0u};
     CameraMotion::SsrCameraSnapshot prev_cam_{};
     bool has_prev_frame_{false};
 };

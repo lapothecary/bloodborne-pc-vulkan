@@ -34,6 +34,7 @@
 #include "bbgpu/shaders/volumetric_fog_apply_frag.h"
 #include "bbgpu/shaders/volumetric_fog_inject_comp.h"
 #include "bbgpu/shaders/volumetric_fog_integrate_comp.h"
+#include "bbgpu/shaders/volumetric_fog_resolve_comp.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_volumetric_fog.h"
@@ -53,6 +54,8 @@ static void TestGridProfileAbiAndArtTuning() {
     assert(tight.total_vram_bytes < full.total_vram_bytes);
     assert(tight.total_vram_bytes < 16ull * 1024ull * 1024ull);
 
+    static_assert(sizeof(VolFogSceneState) == 96u);
+    static_assert(alignof(VolFogSceneState) == 16u);
     static_assert(sizeof(VolFogUbo) == 256u);
     static_assert(alignof(VolFogUbo) == 16u);
     static_assert(sizeof(VolFogApplyPushConstants) == 32u);
@@ -63,9 +66,22 @@ static void TestGridProfileAbiAndArtTuning() {
 
     const auto subtle = ComputeVolFogArtTuning(1, 1.0f);
     const auto atmos = ComputeVolFogArtTuning(2, 1.0f);
+    const auto atmos_200 = ComputeVolFogArtTuning(2, 2.0f);
+    const auto atmos_300 = ComputeVolFogArtTuning(2, 3.0f);
+    const auto atmos_0 = ComputeVolFogArtTuning(2, 0.0f);
     assert(subtle.sigma_base > 0.0f && atmos.sigma_base > subtle.sigma_base);
     assert(subtle.dir_gain > 0.0f && atmos.dir_gain > subtle.dir_gain);
     assert(subtle.local_gain > 0.0f && atmos.local_gain > subtle.local_gain);
+    // Linear density scaling contract (0..300%): 0% -> 0 sigma, 200%/300% scale sigma_base linearly
+    // without quadratically blowing up scattering albedo gains.
+    assert(atmos_0.sigma_base == 0.0f);
+    assert(std::fabs(atmos_200.sigma_base - 2.0f * atmos.sigma_base) < 1e-6f);
+    assert(std::fabs(atmos_300.sigma_base - 3.0f * atmos.sigma_base) < 1e-6f);
+    assert(std::fabs(atmos_200.dir_gain - atmos.dir_gain) < 1e-6f);
+    assert(std::fabs(atmos_300.dir_gain - atmos.dir_gain) < 1e-6f);
+    assert(std::fabs(atmos_200.local_gain - atmos.local_gain) < 1e-6f);
+    assert(std::fabs(atmos_300.local_gain - atmos.local_gain) < 1e-6f);
+    assert(subtle.ambient_gain >= 0.45f && atmos.ambient_gain >= subtle.ambient_gain);
     assert(subtle.mie_g >= 0.55f && subtle.mie_g <= 0.65f);
     assert(atmos.mie_g >= 0.55f && atmos.mie_g <= 0.65f);
     assert(subtle.temporal_blend >= 0.85f && subtle.temporal_blend <= 0.94f);
@@ -200,6 +216,8 @@ static void TestSpirvValidationAndProxyGuard() {
         }
     }
     if (!validator.empty()) {
+        ValidateOneSpv(validator, "volumetric_fog_resolve_comp", VOLUMETRIC_FOG_RESOLVE_COMP,
+                       sizeof(VOLUMETRIC_FOG_RESOLVE_COMP));
         ValidateOneSpv(validator, "volumetric_fog_inject_comp", VOLUMETRIC_FOG_INJECT_COMP,
                        sizeof(VOLUMETRIC_FOG_INJECT_COMP));
         ValidateOneSpv(validator, "volumetric_fog_integrate_comp", VOLUMETRIC_FOG_INTEGRATE_COMP,
@@ -210,12 +228,11 @@ static void TestSpirvValidationAndProxyGuard() {
         std::printf("[volumetric-fog-test] Note: spirv-val not found; skipping external validator\n");
     }
 
-    // Strict DLSS/FSR/XeSS proxy-resolution safety guard on `volumetric_fog_apply.frag`:
-    // MUST sample depth & 3D integrated fog via normalized UV (`OpImageSampleExplicitLod` = 88)
+    // Strict DLSS/FSR/XeSS proxy-resolution safety guard on BOTH screen-sampling passes
+    // (`volumetric_fog_apply.frag` AND `volumetric_fog_resolve.comp`):
+    // MUST sample depth/G0/3D fog via normalized UV (`OpImageSampleExplicitLod` = 88)
     // and NEVER via raw integer `OpImageFetch` (`texelFetch`, opcode 95).
-    {
-        const u32* words = VOLUMETRIC_FOG_APPLY_FRAG;
-        const size_t nwords = sizeof(VOLUMETRIC_FOG_APPLY_FRAG) / sizeof(u32);
+    auto check_proxy_safe = [](const u32* words, size_t nwords) {
         assert(nwords >= 5u && words[0] == 0x07230203u);
         u32 op_image_fetch = 0u;
         u32 op_sample_explicit_lod = 0u;
@@ -232,10 +249,12 @@ static void TestSpirvValidationAndProxyGuard() {
         }
         assert(op_image_fetch == 0u);
         assert(op_sample_explicit_lod >= 2u);
-    }
+    };
+    check_proxy_safe(VOLUMETRIC_FOG_APPLY_FRAG, sizeof(VOLUMETRIC_FOG_APPLY_FRAG) / sizeof(u32));
+    check_proxy_safe(VOLUMETRIC_FOG_RESOLVE_COMP, sizeof(VOLUMETRIC_FOG_RESOLVE_COMP) / sizeof(u32));
 
     std::printf(
-        "[volumetric-fog-test] spirv-val --target-env vulkan1.3 (inject + integrate + apply + 0 OpImageFetch proxy guard) PASS\n");
+        "[volumetric-fog-test] spirv-val --target-env vulkan1.3 (resolve + inject + integrate + apply + 0 OpImageFetch proxy guard) PASS\n");
 }
 
 static VolFogUbo MakeTestUbo(int mode, float sigma_override = -1.0f) {

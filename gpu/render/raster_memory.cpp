@@ -2613,7 +2613,7 @@ void Rasterizer::DirectNativePostProcess(const BbCp::DirectVk::NativePostProcess
         FlushPendingHleCopies(*this);
     }
     if (native_postfx->Execute(args, upscaler.get(), last_scene_depth_id, last_scene_depth_uid,
-                               camera_motion.get(), FrameMbFpsQ4())) {
+                               camera_motion.get(), FrameMbFpsQ4(), volumetric_fog.get())) {
         InvalidateBoundGraphicsState();
     }
 }

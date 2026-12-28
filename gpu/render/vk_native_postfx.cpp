@@ -45,6 +45,7 @@
 #include "render/vk_async_compute.h"
 #include "render/vk_fire_heat_haze.h"
 #include "render/vk_gpu_profiler.h"
+#include "render/vk_volumetric_fog.h"
 #include "shader/info.h"
 #include "shim/bbport_frame_rate.h"
 #include "shim/bbport_settings.h"
@@ -2879,7 +2880,7 @@ vk::Pipeline NativePostFx::GetOrCreateTonemapFusedHdrPipeline(vk::Format color_f
 bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                            TemporalUpscaler* upscaler, VideoCore::ImageId live_scene_depth_id,
                            u64 live_scene_depth_uid, const CameraMotion* camera_motion,
-                           u8 pass2e_fps_q4) {
+                           u8 pass2e_fps_q4, VkVolumetricFog* volumetric_fog) {
     if (!EnsureInit()) {
         return false;
     }
@@ -3011,10 +3012,11 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         ((dbg_npfx_mask & (1u << 1)) == 0u) &&
         ((args.flags & BbCp::DirectVk::kNativePostFlagDof) != 0u) && !mb_debug_vis;
 
+    const bool volfog_apply_pending = volumetric_fog && volumetric_fog->HasPendingApply();
     bool has_depth = false;
     VideoCore::ImageId depth_id{};
     vk::ImageView depth_view = *dummy_black_2d_view;
-    if ((mb_wanted || dof_wanted) &&
+    if ((mb_wanted || dof_wanted || volfog_apply_pending) &&
         (args.flags & BbCp::DirectVk::kNativePostFlagHasDepth) != 0u) {
         Gcn::Image depth_sharp{};
         std::memcpy(&depth_sharp, args.in_depth_tsharp, sizeof(depth_sharp));
@@ -3211,6 +3213,50 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
             vel_transited_early = true;
             upscaler->SetNativeObjectVelocity(vel_view, vk::ImageLayout::eShaderReadOnlyOptimal,
                                               u32(fps_q4_int_now));
+        }
+    }
+
+    // Stage 1.5 (v1.3.9-beta): Post-Skybox / Pre-Upscaler Deferred Volumetric Fog HDR composite.
+    // Runs AFTER Bloodborne's Skybox (`depth == 1.0`, blend OFF), Moon, Water & forward passes so
+    // sky pixels and distant cathedral spires receive 100% continuous volumetric fog/god rays, and
+    // BEFORE DLSS/FSR/XeSS, FireHeatHaze, DoF, Bloom, and Tonemap + 3D LUT.
+    if (volfog_apply_pending) {
+        if (has_depth && depth_view) {
+            if (reduced_proxy) {
+                (void)volumetric_fog->ApplyDeferred(hdr_image.info.pixel_format, src_hdr_view,
+                                                    src_hdr_img, src_hdr_layout,
+                                                    render_extent.width, render_extent.height,
+                                                    depth_view, depth_read_layout);
+            } else {
+                if (depth_id) {
+                    auto& depth_image = texture_cache.GetImage(depth_id);
+                    runtime.Transit(&depth_image, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                    vk::PipelineStageFlagBits2::eFragmentShader,
+                                    vk::AccessFlagBits2::eShaderSampledRead);
+                }
+                runtime.Transit(&hdr_image, vk::ImageLayout::eColorAttachmentOptimal,
+                                vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                vk::AccessFlagBits2::eColorAttachmentRead |
+                                    vk::AccessFlagBits2::eColorAttachmentWrite);
+                runtime.FlushBarriers();
+
+                VideoCore::TextureCache::ImageDesc rt_desc = hdr_desc;
+                rt_desc.view_info.mapping = vk::ComponentMapping{};
+                const vk::ImageView hdr_rt_view = *texture_cache.FindTexture(hdr_id, rt_desc).image_view;
+                (void)volumetric_fog->ApplyDeferred(
+                    hdr_image.info.pixel_format, hdr_rt_view, VK_NULL_HANDLE,
+                    vk::ImageLayout::eColorAttachmentOptimal, render_extent.width,
+                    render_extent.height, depth_view, vk::ImageLayout::eShaderReadOnlyOptimal);
+
+                runtime.Transit(&hdr_image, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                vk::PipelineStageFlagBits2::eComputeShader |
+                                    vk::PipelineStageFlagBits2::eFragmentShader,
+                                vk::AccessFlagBits2::eShaderRead);
+                runtime.FlushBarriers();
+                src_hdr_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            }
+        } else {
+            volumetric_fog->ClearPendingApply();
         }
     }
 

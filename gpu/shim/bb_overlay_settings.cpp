@@ -1211,10 +1211,13 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
         }
         if (cur_vf > 0) {
             int vf_pct = BbSettings::EffectiveVolumetricFogIntensityPercent();
+            const char* vf_fmt = (vf_pct == 0)
+                                     ? BbSettings::MenuText("%d%% (Off)", "%d%% (Выкл)")
+                                     : "%d%%";
             if (ImGui::SliderInt(
                     BbSettings::MenuText("Volumetric fog intensity", "Интенсивность объёмного тумана"),
                     &vf_pct, BbSettings::VolFogIntensityPercentMin,
-                    BbSettings::VolFogIntensityPercentMax, "%d%%")) {
+                    BbSettings::VolFogIntensityPercentMax, vf_fmt)) {
                 const int snapped = std::clamp(
                     ((vf_pct + BbSettings::VolFogIntensityPercentStep / 2) /
                      BbSettings::VolFogIntensityPercentStep) *

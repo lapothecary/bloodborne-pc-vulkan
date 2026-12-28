@@ -796,7 +796,7 @@ void Set(Values& v, const std::string& key, const std::string& value) {
             v.volumetric_fog = BbSettings::ClampVolumetricFogMode(i);
         }
     } else if (key == "volumetric_fog_intensity") {
-        v.volumetric_fog_intensity = std::clamp(f, 0.20f, 2.00f);
+        v.volumetric_fog_intensity = std::clamp(f, 0.00f, 3.00f);
     } else if (key == "native_postfx") {
         v.native_postfx = (value != "0" && value != "false" && value != "off");
     } else if (key == "fire_heat_haze") {
@@ -2027,7 +2027,7 @@ void Save() {
     {
         char vf_buf[16];
         std::snprintf(vf_buf, sizeof(vf_buf), "%.2f",
-                      double(std::clamp(v.volumetric_fog_intensity.load(), 0.20f, 2.00f)));
+                      double(std::clamp(v.volumetric_fog_intensity.load(), 0.00f, 3.00f)));
         put("volumetric_fog_intensity", vf_buf);
     }
     put("fire_heat_haze", flag(v.fire_heat_haze.load()));

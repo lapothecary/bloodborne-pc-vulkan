@@ -247,6 +247,7 @@ add_own_shader(render/shaders/native_ssr_trace.comp native_ssr_trace_half_comp T
 add_own_shader(render/shaders/native_ssr_resolve.comp native_ssr_resolve_full_comp RESOLVE_FULL_RES=1)
 add_own_shader(render/shaders/native_ssr_resolve.comp native_ssr_resolve_half_comp RESOLVE_FULL_RES=0)
 add_own_shader(render/shaders/native_ssr_composite.frag native_ssr_composite_frag)
+add_own_shader(render/shaders/volumetric_fog_resolve.comp volumetric_fog_resolve_comp)
 add_own_shader(render/shaders/volumetric_fog_inject.comp volumetric_fog_inject_comp)
 add_own_shader(render/shaders/volumetric_fog_integrate.comp volumetric_fog_integrate_comp)
 add_own_shader(render/shaders/volumetric_fog_apply.frag volumetric_fog_apply_frag)

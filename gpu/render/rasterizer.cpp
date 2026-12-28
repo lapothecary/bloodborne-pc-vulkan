@@ -3737,6 +3737,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         native_ssr_inputs.valid = false;
         volfog_csm_capture_.valid = false;
         volfog_dir_capture_.valid = false;
+        if (volumetric_fog) {
+            volumetric_fog->ClearPendingApply();
+        }
         {
             std::scoped_lock lock{fused_gamma_mutex};
             fused_gamma_display = {};
@@ -6362,9 +6365,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     }
                     const auto vf_cam = camera_motion ? camera_motion->SnapshotForSsr()
                                                       : CameraMotion::SsrCameraSnapshot{};
+                    // Defer Pass 3 (`Apply`) to `NativePostFx::Execute` (after Skybox, Moon, Water
+                    // and forward alpha/VFX, before Upscaler/Bloom/Tonemap) so Bloodborne's Skybox
+                    // draw (`depth == 1.0`, blend OFF) never overwrites volumetric fog on sky pixels.
+                    const bool defer_apply = BbSettings::NativePostFxActive();
                     if (volumetric_fog->Execute(cb0_img, state.color_attachments[0].image_view,
                                                 vf_in, vol_fog_mode, vf_cam, proxy_img, proxy_w,
-                                                proxy_h)) {
+                                                proxy_h, defer_apply)) {
                         InvalidateBoundGraphicsState();
                         last_begin_memo_hit = false;
                         begin_memo.valid = false;

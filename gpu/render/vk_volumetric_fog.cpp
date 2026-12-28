@@ -3,6 +3,7 @@
 #include "render/vk_volumetric_fog.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -12,10 +13,12 @@
 #include "bbgpu/shaders/volumetric_fog_apply_frag.h"
 #include "bbgpu/shaders/volumetric_fog_inject_comp.h"
 #include "bbgpu/shaders/volumetric_fog_integrate_comp.h"
+#include "bbgpu/shaders/volumetric_fog_resolve_comp.h"
 #include "render/pipeline_cache.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_gpu_profiler.h"
+#include "shim/bbport_cheats.h"
 #include "shim/bbport_settings.h"
 #include "shim/bbport_toggles.h"
 #include "vulkan/instance.h"
@@ -104,11 +107,17 @@ void VkVolumetricFog::DestroyBuffers() {
         dummy_ssbo_buf_ = VK_NULL_HANDLE;
         dummy_ssbo_alloc_ = VK_NULL_HANDLE;
     }
+    if (scene_state_buf_ != VK_NULL_HANDLE) {
+        vmaDestroyBuffer(allocator, scene_state_buf_, scene_state_alloc_);
+        scene_state_buf_ = VK_NULL_HANDLE;
+        scene_state_alloc_ = VK_NULL_HANDLE;
+    }
 }
 
 void VkVolumetricFog::ReleaseTargets(bool finish_scheduler) {
     if (!targets_allocated_ && ubo_buf_ == VK_NULL_HANDLE && dummy_ssbo_buf_ == VK_NULL_HANDLE &&
-        !integrated_view_ && !scatter_view_[0] && !dummy_2d_view_ && !dummy_depth_view_) {
+        scene_state_buf_ == VK_NULL_HANDLE && !integrated_view_ && !scatter_view_[0] &&
+        !dummy_2d_view_ && !dummy_depth_view_) {
         return;
     }
     if (finish_scheduler) {
@@ -128,6 +137,7 @@ void VkVolumetricFog::ReleaseTargets(bool finish_scheduler) {
     targets_allocated_ = false;
     targets_primed_ = false;
     has_prev_frame_ = false;
+    pending_apply_ = false;
     ping_pong_ = 0u;
     last_mode_ = 0;
 }
@@ -185,15 +195,47 @@ bool VkVolumetricFog::EnsureInit() {
         .maxLod = 0.0f,
     }));
 
+    // Pass 0: Scene Atmosphere LightSet Resolve (`volumetric_fog_resolve.comp`)
+    {
+        const std::array<vk::DescriptorSetLayoutBinding, 7> bindings{{
+            {.binding = 0, .descriptorType = vk::DescriptorType::eUniformBuffer, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+            {.binding = 1, .descriptorType = vk::DescriptorType::eSampledImage,  .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+            {.binding = 2, .descriptorType = vk::DescriptorType::eSampledImage,  .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+            {.binding = 3, .descriptorType = vk::DescriptorType::eSampler,       .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+            {.binding = 4, .descriptorType = vk::DescriptorType::eStorageBuffer, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+            {.binding = 5, .descriptorType = vk::DescriptorType::eStorageBuffer, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+            {.binding = 6, .descriptorType = vk::DescriptorType::eStorageBuffer, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        }};
+        resolve_ds_layout_ = Check<"create volfog resolve ds layout">(device.createDescriptorSetLayoutUnique({
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = u32(bindings.size()),
+            .pBindings = bindings.data(),
+        }));
+        const vk::DescriptorSetLayout dsl = *resolve_ds_layout_;
+        resolve_pipe_layout_ = Check<"create volfog resolve pipe layout">(device.createPipelineLayoutUnique({
+            .setLayoutCount = 1,
+            .pSetLayouts = &dsl,
+        }));
+        const vk::ShaderModule mod = CompileSPV(VOLUMETRIC_FOG_RESOLVE_COMP, device);
+        resolve_pipeline_ = Check<"create volfog resolve pipeline">(device.createComputePipelineUnique(
+            vk_cache, vk::ComputePipelineCreateInfo{
+                          .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
+                                    .module = mod,
+                                    .pName = "main"},
+                          .layout = *resolve_pipe_layout_,
+                      }));
+        device.destroyShaderModule(mod);
+    }
+
     // Pass 1: Media Injection & Temporal Reprojection (`volumetric_fog_inject.comp`)
     {
-        const std::array<vk::DescriptorSetLayoutBinding, 16> bindings{{
+        const std::array<vk::DescriptorSetLayoutBinding, 14> bindings{{
             {.binding = 0,  .descriptorType = vk::DescriptorType::eUniformBuffer, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
             {.binding = 1,  .descriptorType = vk::DescriptorType::eSampledImage,  .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
             {.binding = 2,  .descriptorType = vk::DescriptorType::eStorageImage,  .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
             {.binding = 3,  .descriptorType = vk::DescriptorType::eSampledImage,  .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
             {.binding = 4,  .descriptorType = vk::DescriptorType::eSampledImage,  .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-            {.binding = 5,  .descriptorType = vk::DescriptorType::eSampledImage,  .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+            {.binding = 5,  .descriptorType = vk::DescriptorType::eStorageBuffer, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
             {.binding = 6,  .descriptorType = vk::DescriptorType::eSampler,       .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
             {.binding = 7,  .descriptorType = vk::DescriptorType::eSampler,       .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
             {.binding = 8,  .descriptorType = vk::DescriptorType::eStorageBuffer, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
@@ -202,8 +244,6 @@ bool VkVolumetricFog::EnsureInit() {
             {.binding = 11, .descriptorType = vk::DescriptorType::eStorageBuffer, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
             {.binding = 12, .descriptorType = vk::DescriptorType::eStorageBuffer, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
             {.binding = 13, .descriptorType = vk::DescriptorType::eStorageBuffer, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-            {.binding = 14, .descriptorType = vk::DescriptorType::eStorageBuffer, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-            {.binding = 15, .descriptorType = vk::DescriptorType::eStorageBuffer, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
         }};
         inject_ds_layout_ = Check<"create volfog inject ds layout">(device.createDescriptorSetLayoutUnique({
             .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
@@ -290,7 +330,7 @@ bool VkVolumetricFog::EnsureInit() {
 bool VkVolumetricFog::EnsureTargets() {
     if (targets_allocated_ && integrated_view_ && scatter_view_[0] && scatter_view_[1] &&
         dummy_2d_view_ && dummy_depth_view_ && ubo_buf_ != VK_NULL_HANDLE &&
-        dummy_ssbo_buf_ != VK_NULL_HANDLE) {
+        dummy_ssbo_buf_ != VK_NULL_HANDLE && scene_state_buf_ != VK_NULL_HANDLE) {
         return true;
     }
 
@@ -368,7 +408,10 @@ bool VkVolumetricFog::EnsureTargets() {
                             ubo_buf_, ubo_alloc_) ||
         !CreateDeviceBuffer(allocator, 256u,
                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                            dummy_ssbo_buf_, dummy_ssbo_alloc_)) {
+                            dummy_ssbo_buf_, dummy_ssbo_alloc_) ||
+        !CreateDeviceBuffer(allocator, sizeof(VolFogSceneState),
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            scene_state_buf_, scene_state_alloc_)) {
         ReleaseTargets(false);
         return false;
     }
@@ -457,8 +500,10 @@ vk::Pipeline VkVolumetricFog::GetOrCreateApplyPipeline(vk::Format color_format) 
 bool VkVolumetricFog::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
                               const VolFogFrameInputs& in, int mode,
                               const CameraMotion::SsrCameraSnapshot& cam, vk::Image proxy_img,
-                              u32 proxy_w, u32 proxy_h) {
-    if (mode <= 0 || !cam.valid) {
+                              u32 proxy_w, u32 proxy_h, bool defer_apply) {
+    pending_apply_ = false;
+    const float intensity_scale = BbSettings::EffectiveVolumetricFogIntensity();
+    if (mode <= 0 || !cam.valid || intensity_scale <= 0.0f) {
         return false;
     }
     if (BbSettings::Get().dbg_bisect_skip_volumetric_fog.load(std::memory_order_relaxed)) [[unlikely]] {
@@ -487,7 +532,6 @@ bool VkVolumetricFog::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vie
     last_mode_ = mode;
 
     const VolumetricFogDepthParams dp = ComputeVolFogDepthParams();
-    const float intensity_scale = BbSettings::EffectiveVolumetricFogIntensity();
     const VolFogArtTuning art = ComputeVolFogArtTuning(mode, intensity_scale);
 
     VolFogUbo ubo{};
@@ -577,10 +621,36 @@ bool VkVolumetricFog::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vie
     ubo.flags[0] = flags_bits;
     ubo.flags[1] = static_cast<u32>(mode);
 
+    // Subtle 3D world-space low-mist drift clock (frozen cleanly during World Freeze A/B).
+    const u64 now_ns = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    if (wind_start_ns_ == 0u) {
+        wind_start_ns_ = now_ns;
+    }
+    u64 effective_ns = now_ns;
+    if (BbCheats::IsWorldFreezeAbLive()) [[unlikely]] {
+        if (wind_freeze_start_ns_ == 0u) {
+            wind_freeze_start_ns_ = now_ns;
+        }
+        effective_ns = wind_freeze_start_ns_;
+    } else if (wind_freeze_start_ns_ != 0u) {
+        if (now_ns > wind_freeze_start_ns_) {
+            wind_start_ns_ += (now_ns - wind_freeze_start_ns_);
+        }
+        wind_freeze_start_ns_ = 0u;
+    }
+    const float wind_sec = static_cast<float>(
+        std::fmod(static_cast<double>(effective_ns > wind_start_ns_ ? (effective_ns - wind_start_ns_) : 0u) *
+                      1e-9,
+                  10000.0));
+    std::memcpy(&ubo.flags[2], &wind_sec, sizeof(float));
+
     scheduler_.EndRendering();
 
-    // Ensure non-proxy HDR image is tracked in ColorAttachmentOptimal for Pass 3 blend.
-    if (!use_proxy) {
+    // Ensure non-proxy HDR image is tracked in ColorAttachmentOptimal only when Pass 3 runs inline.
+    if (!defer_apply && !use_proxy) {
         runtime_.Transit(&hdr_image, vk::ImageLayout::eColorAttachmentOptimal,
                          vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                          vk::AccessFlagBits2::eColorAttachmentRead |
@@ -610,6 +680,7 @@ bool VkVolumetricFog::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vie
 
     const vk::Buffer ubo_b = ubo_buf_;
     const vk::Buffer dummy_sb = dummy_ssbo_buf_;
+    const vk::Buffer scene_state_b = scene_state_buf_;
 
     const vk::DescriptorImageInfo csm_img_info =
         has_csm ? vk::DescriptorImageInfo{VK_NULL_HANDLE, in.csm.csm_atlas_view,
@@ -625,8 +696,10 @@ bool VkVolumetricFog::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vie
         has_g0 ? vk::DescriptorImageInfo{VK_NULL_HANDLE, in.g0_view, in.g0_layout}
                : vk::DescriptorImageInfo{VK_NULL_HANDLE, d2d_v,
                                          vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo depth_img_info{VK_NULL_HANDLE, in.depth_view, in.depth_layout};
 
     const vk::DescriptorBufferInfo dummy_buf_info{dummy_sb, 0u, 256u};
+    const vk::DescriptorBufferInfo scene_state_info{scene_state_b, 0u, sizeof(VolFogSceneState)};
     const vk::DescriptorBufferInfo csm_s1_info = has_csm ? in.csm.ssbo1_info : dummy_buf_info;
     const vk::DescriptorBufferInfo csm_s2_info = has_csm ? in.csm.ssbo2_info : dummy_buf_info;
     const vk::DescriptorBufferInfo dir_s1_info = has_dir ? in.dir.ssbo1_info : dummy_buf_info;
@@ -651,26 +724,29 @@ bool VkVolumetricFog::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vie
     const u32 gx = (gw + 7u) / 8u;
     const u32 gy = (gh + 7u) / 8u;
 
+    const vk::Pipeline res_p = *resolve_pipeline_;
+    const vk::PipelineLayout res_l = *resolve_pipe_layout_;
     const vk::Pipeline inj_p = *inject_pipeline_;
     const vk::PipelineLayout inj_l = *inject_pipe_layout_;
     const vk::Pipeline int_p = *integrate_pipeline_;
     const vk::PipelineLayout int_l = *integrate_pipe_layout_;
     const vk::PipelineLayout app_l = *apply_pipe_layout_;
 
+    // Continuous across distant geometry <-> sky (1.0/1.0): zero pillar/spire cutout seam.
     const VolFogApplyPushConstants apply_pc{
         .proj_z_scale = cam.proj[2],
         .proj_z_offset = cam.proj[3],
         .near_z = dp.near_z,
         .far_z = dp.far_z,
         .inv_log_ratio = dp.inv_log_ratio,
-        .sky_inscatter_scale = (mode >= 2) ? 0.68f : 0.58f,
-        .sky_transmittance_weight = (mode >= 2) ? 0.35f : 0.25f,
+        .sky_inscatter_scale = 1.0f,
+        .sky_transmittance_weight = 1.0f,
         .flags = static_cast<u32>(mode),
     };
 
     GpuProfiler::HudMarkPass(&scheduler_, BbStats::GpuSub_Def_VolFog);
 
-    // Pass 1: VolumetricFog:Inject
+    // Pass 0 + Pass 1: VolumetricFog:Resolve + VolumetricFog:Inject
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler_)) {
         prof->Mark(MakeGpuProfilerResKey(0x9A73F001ULL, gw, gh, gd), [gw, gh, gd] {
             return fmt::format("VolumetricFog:Inject {}x{}x{} [VULKAN-NATIVE]", gw, gh, gd);
@@ -682,7 +758,7 @@ bool VkVolumetricFog::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vie
 
         cmdbuf.updateBuffer(ubo_b, 0u, sizeof(ubo), &ubo);
 
-        std::array<vk::BufferMemoryBarrier2, 2> buf_pre{};
+        std::array<vk::BufferMemoryBarrier2, 3> buf_pre{};
         u32 buf_pre_n = 0u;
         buf_pre[buf_pre_n++] = {
             .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
@@ -698,6 +774,7 @@ bool VkVolumetricFog::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vie
 
         if (need_prime) {
             cmdbuf.fillBuffer(dummy_sb, 0u, 256u, 0u);
+            cmdbuf.fillBuffer(scene_state_b, 0u, sizeof(VolFogSceneState), 0u);
             buf_pre[buf_pre_n++] = {
                 .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
                 .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -708,6 +785,18 @@ bool VkVolumetricFog::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vie
                 .buffer = dummy_sb,
                 .offset = 0u,
                 .size = 256u,
+            };
+            buf_pre[buf_pre_n++] = {
+                .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
+                                 vk::AccessFlagBits2::eShaderStorageWrite,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = scene_state_b,
+                .offset = 0u,
+                .size = sizeof(VolFogSceneState),
             };
 
             const std::array<vk::ImageMemoryBarrier2, 3> prime_dst{{
@@ -749,6 +838,21 @@ bool VkVolumetricFog::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vie
                                           1u, &depth_rng);
             cmdbuf.clearColorImage(sc_prv_img, vk::ImageLayout::eTransferDstOptimal, &zero_col, 1u,
                                    &color_rng);
+        } else {
+            // Serialize previous frame's Inject read against current frame's Resolve read-modify-write.
+            buf_pre[buf_pre_n++] = {
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
+                                 vk::AccessFlagBits2::eShaderStorageWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
+                                 vk::AccessFlagBits2::eShaderStorageWrite,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = scene_state_b,
+                .offset = 0u,
+                .size = sizeof(VolFogSceneState),
+            };
         }
 
         std::array<vk::ImageMemoryBarrier2, 4> pre_imgs{};
@@ -818,25 +922,55 @@ bool VkVolumetricFog::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vie
                                                 vk::ImageLayout::eShaderReadOnlyOptimal};
         const vk::DescriptorImageInfo dst_info{VK_NULL_HANDLE, sc_cur_v, vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo lin_info{lin_samp, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
+        const vk::DescriptorImageInfo pt_info{pt_samp, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
         const vk::DescriptorImageInfo sh_info{sh_samp, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
 
-        const std::array<vk::WriteDescriptorSet, 16> writes{{
+        // Pass 0: Resolve single coherent scene atmospheric LightSet (1 workgroup = 256 threads).
+        const std::array<vk::WriteDescriptorSet, 7> res_writes{{
+            {.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &ubo_info},
+            {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,  .pImageInfo = &g0_img_info},
+            {.dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,  .pImageInfo = &depth_img_info},
+            {.dstBinding = 3, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler,       .pImageInfo = &pt_info},
+            {.dstBinding = 4, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &dir_s1_info},
+            {.dstBinding = 5, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &fog_s1_info},
+            {.dstBinding = 6, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &scene_state_info},
+        }};
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, res_p);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, res_l, 0u, res_writes);
+        cmdbuf.dispatch(1u, 1u, 1u);
+
+        const vk::BufferMemoryBarrier2 post_resolve{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = scene_state_b,
+            .offset = 0u,
+            .size = sizeof(VolFogSceneState),
+        };
+        cmdbuf.pipelineBarrier2({
+            .bufferMemoryBarrierCount = 1u,
+            .pBufferMemoryBarriers = &post_resolve,
+        });
+
+        // Pass 1: 3D froxel media injection + CSM shafts + clustered halos + temporal reprojection.
+        const std::array<vk::WriteDescriptorSet, 14> writes{{
             {.dstBinding = 0,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &ubo_info},
             {.dstBinding = 1,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,  .pImageInfo = &prev_info},
             {.dstBinding = 2,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage,  .pImageInfo = &dst_info},
             {.dstBinding = 3,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,  .pImageInfo = &csm_img_info},
             {.dstBinding = 4,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,  .pImageInfo = &csm_dyn_info},
-            {.dstBinding = 5,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,  .pImageInfo = &g0_img_info},
+            {.dstBinding = 5,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &scene_state_info},
             {.dstBinding = 6,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler,       .pImageInfo = &lin_info},
             {.dstBinding = 7,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler,       .pImageInfo = &sh_info},
             {.dstBinding = 8,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &csm_s1_info},
             {.dstBinding = 9,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &csm_s2_info},
-            {.dstBinding = 10, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &dir_s1_info},
-            {.dstBinding = 11, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &fog_s1_info},
-            {.dstBinding = 12, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &cl_lights_info},
-            {.dstBinding = 13, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &cl_grid_info},
-            {.dstBinding = 14, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &cl_indices_info},
-            {.dstBinding = 15, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &cl_spots_info},
+            {.dstBinding = 10, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &cl_lights_info},
+            {.dstBinding = 11, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &cl_grid_info},
+            {.dstBinding = 12, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &cl_indices_info},
+            {.dstBinding = 13, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &cl_spots_info},
         }};
 
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, inj_p);
@@ -889,34 +1023,49 @@ bool VkVolumetricFog::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vie
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, int_l, 0u, writes);
         cmdbuf.dispatch(gx, gy, 1u);
 
-        const std::array<vk::ImageMemoryBarrier2, 2> post_integrate{{
-            {.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-             .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-             .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
-             .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
-             .oldLayout = vk::ImageLayout::eGeneral,
-             .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-             .image = int_img,
-             .subresourceRange = color_rng},
+        std::array<vk::ImageMemoryBarrier2, 2> post_integrate{};
+        u32 post_n = 0u;
+        post_integrate[post_n++] = {
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            .image = int_img,
+            .subresourceRange = color_rng,
+        };
+        if (!defer_apply) {
             // Explicit ColorAttachmentOutput serialization after `ps_32e47788` / `NativeSsr`
             // (0 SYNC-HAZARD under Vulkan Synchronization Validation).
-            {.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-             .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-             .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-             .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
-                              vk::AccessFlagBits2::eColorAttachmentWrite,
-             .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
-             .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
-             .image = hdr_img_h,
-             .subresourceRange = color_rng},
-        }};
+            post_integrate[post_n++] = {
+                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
+                                 vk::AccessFlagBits2::eColorAttachmentWrite,
+                .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .image = hdr_img_h,
+                .subresourceRange = color_rng,
+            };
+        }
         cmdbuf.pipelineBarrier2({
-            .imageMemoryBarrierCount = u32(post_integrate.size()),
+            .imageMemoryBarrierCount = post_n,
             .pImageMemoryBarriers = post_integrate.data(),
         });
     });
 
-    // Pass 3: VolumetricFog:Apply (Resolution-Independent Trilinear HDR Composite)
+    if (defer_apply) {
+        pending_apply_ = true;
+        pending_mode_ = mode;
+        pending_apply_pc_ = apply_pc;
+        scheduler_.BumpDescriptorStateEpoch();
+        scheduler_.BumpPushConstantsEpoch();
+        return true;
+    }
+
+    // Pass 3: VolumetricFog:Apply (Immediate fallback when NativePostFX is disabled / Yebis2 mode)
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler_)) {
         prof->Mark(MakeGpuProfilerResKey(0x9A73F003ULL, w, h, static_cast<u32>(mode)), [w, h, mode] {
             return fmt::format("VolumetricFog:Apply {}x{} ({}) [VULKAN-NATIVE]", w, h,
@@ -964,6 +1113,119 @@ bool VkVolumetricFog::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vie
     scheduler_.BumpDescriptorStateEpoch();
     scheduler_.BumpPushConstantsEpoch();
     // Vulkan 1.3 Section 10.1: binding `apply_pipe` disturbs dynamic graphics states.
+    scheduler_.GetDynamicState().Invalidate();
+    return true;
+}
+
+bool VkVolumetricFog::ApplyDeferred(vk::Format hdr_format, vk::ImageView hdr_rt_view,
+                                    vk::Image proxy_img, vk::ImageLayout proxy_restore_layout,
+                                    u32 w, u32 h, vk::ImageView depth_view,
+                                    vk::ImageLayout depth_layout) {
+    const bool armed = pending_apply_;
+    pending_apply_ = false;
+    if (!armed || !targets_allocated_ || !integrated_view_ || !hdr_rt_view || !depth_view ||
+        w < 64u || h < 64u) {
+        return false;
+    }
+    const vk::Pipeline apply_pipe = GetOrCreateApplyPipeline(hdr_format);
+    if (!apply_pipe) {
+        return false;
+    }
+
+    const vk::ImageView int_v = *integrated_view_;
+    const vk::Sampler lin_samp = *linear_clamp_sampler_;
+    const vk::Sampler pt_samp = *point_clamp_sampler_;
+    const vk::PipelineLayout app_l = *apply_pipe_layout_;
+    const VolFogApplyPushConstants apply_pc = pending_apply_pc_;
+    const int mode = pending_mode_;
+
+    GpuProfiler::HudMarkPass(&scheduler_, BbStats::GpuSub_Def_VolFog);
+    if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler_)) {
+        prof->Mark(MakeGpuProfilerResKey(0x9A73F003ULL, w, h, static_cast<u32>(mode)), [w, h, mode] {
+            return fmt::format("VolumetricFog:Apply {}x{} ({}) [VULKAN-NATIVE]", w, h,
+                               mode >= 2 ? "Atmospheric" : "Subtle");
+        });
+    }
+    scheduler_.Record([=](vk::CommandBuffer cmdbuf) {
+        const vk::ImageSubresourceRange color_rng{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
+        if (proxy_img != VK_NULL_HANDLE) {
+            const vk::ImageMemoryBarrier2 pre_proxy{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                vk::PipelineStageFlagBits2::eFragmentShader |
+                                vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderRead |
+                                 vk::AccessFlagBits2::eColorAttachmentWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
+                                 vk::AccessFlagBits2::eColorAttachmentWrite,
+                .oldLayout = proxy_restore_layout,
+                .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .image = proxy_img,
+                .subresourceRange = color_rng,
+            };
+            cmdbuf.pipelineBarrier2({
+                .imageMemoryBarrierCount = 1u,
+                .pImageMemoryBarriers = &pre_proxy,
+            });
+        }
+
+        const vk::RenderingAttachmentInfo color_att{
+            .imageView = hdr_rt_view,
+            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eLoad,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+        };
+        const vk::RenderingInfo ri{
+            .renderArea = {{0, 0}, {w, h}},
+            .layerCount = 1u,
+            .colorAttachmentCount = 1u,
+            .pColorAttachments = &color_att,
+        };
+        cmdbuf.beginRendering(ri);
+        cmdbuf.setViewport(0, vk::Viewport{0.0f, 0.0f, float(w), float(h), 0.0f, 1.0f});
+        cmdbuf.setScissor(0, vk::Rect2D{{0, 0}, {w, h}});
+
+        const vk::DescriptorImageInfo vol_info{VK_NULL_HANDLE, int_v,
+                                               vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo dep_info{VK_NULL_HANDLE, depth_view, depth_layout};
+        const vk::DescriptorImageInfo lin_info{lin_samp, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
+        const vk::DescriptorImageInfo pt_info{pt_samp, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
+
+        const std::array<vk::WriteDescriptorSet, 4> writes{{
+            {.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &vol_info},
+            {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &dep_info},
+            {.dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler,      .pImageInfo = &lin_info},
+            {.dstBinding = 3, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler,      .pImageInfo = &pt_info},
+        }};
+
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, apply_pipe);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, app_l, 0u, writes);
+        cmdbuf.pushConstants(app_l, vk::ShaderStageFlagBits::eFragment, 0u, sizeof(apply_pc),
+                             &apply_pc);
+        cmdbuf.draw(3u, 1u, 0u, 0u);
+        cmdbuf.endRendering();
+
+        if (proxy_img != VK_NULL_HANDLE) {
+            const vk::ImageMemoryBarrier2 post_proxy{
+                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                vk::PipelineStageFlagBits2::eFragmentShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .newLayout = proxy_restore_layout,
+                .image = proxy_img,
+                .subresourceRange = color_rng,
+            };
+            cmdbuf.pipelineBarrier2({
+                .imageMemoryBarrierCount = 1u,
+                .pImageMemoryBarriers = &post_proxy,
+            });
+        }
+    });
+
+    scheduler_.BumpDescriptorStateEpoch();
+    scheduler_.BumpPushConstantsEpoch();
     scheduler_.GetDynamicState().Invalidate();
     return true;
 }
@@ -1028,9 +1290,13 @@ bool VkVolumetricFog::RunComputeValidationReadback(
     const vk::ImageView d2d_v = *dummy_2d_view_;
     const vk::ImageView ddp_v = *dummy_depth_view_;
     const vk::Sampler lin_samp = *linear_clamp_sampler_;
+    const vk::Sampler pt_samp = *point_clamp_sampler_;
     const vk::Sampler sh_samp = *shadow_cmp_sampler_;
     const vk::Buffer ubo_b = ubo_buf_;
     const vk::Buffer dummy_sb = dummy_ssbo_buf_;
+    const vk::Buffer scene_state_b = scene_state_buf_;
+    const vk::Pipeline res_p = *resolve_pipeline_;
+    const vk::PipelineLayout res_l = *resolve_pipe_layout_;
     const vk::Pipeline inj_p = *inject_pipeline_;
     const vk::PipelineLayout inj_l = *inject_pipe_layout_;
     const vk::Pipeline int_p = *integrate_pipeline_;
@@ -1042,6 +1308,7 @@ bool VkVolumetricFog::RunComputeValidationReadback(
 
         cmdbuf.updateBuffer(ubo_b, 0u, sizeof(ubo), &ubo);
         cmdbuf.fillBuffer(dummy_sb, 0u, 256u, 0u);
+        cmdbuf.fillBuffer(scene_state_b, 0u, sizeof(VolFogSceneState), 0u);
 
         if (need_prime) {
             const std::array<vk::ImageMemoryBarrier2, 3> prime_dst{{
@@ -1081,7 +1348,7 @@ bool VkVolumetricFog::RunComputeValidationReadback(
                                    &color_rng);
         }
 
-        const std::array<vk::BufferMemoryBarrier2, 2> buf_pre{{
+        const std::array<vk::BufferMemoryBarrier2, 3> buf_pre{{
             {.srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
              .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
              .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
@@ -1096,6 +1363,14 @@ bool VkVolumetricFog::RunComputeValidationReadback(
              .buffer = dummy_sb,
              .offset = 0u,
              .size = 256u},
+            {.srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+             .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+             .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+             .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
+                              vk::AccessFlagBits2::eShaderStorageWrite,
+             .buffer = scene_state_b,
+             .offset = 0u,
+             .size = sizeof(VolFogSceneState)},
         }};
 
         std::array<vk::ImageMemoryBarrier2, 4> pre_imgs{};
@@ -1150,6 +1425,7 @@ bool VkVolumetricFog::RunComputeValidationReadback(
 
         const vk::DescriptorBufferInfo ubo_info{ubo_b, 0u, sizeof(VolFogUbo)};
         const vk::DescriptorBufferInfo dummy_b{dummy_sb, 0u, 256u};
+        const vk::DescriptorBufferInfo scene_state_b_info{scene_state_b, 0u, sizeof(VolFogSceneState)};
         const vk::DescriptorImageInfo prev_info{VK_NULL_HANDLE, sc_prv_v,
                                                 vk::ImageLayout::eShaderReadOnlyOptimal};
         const vk::DescriptorImageInfo dst_info{VK_NULL_HANDLE, sc_cur_v, vk::ImageLayout::eGeneral};
@@ -1158,15 +1434,43 @@ bool VkVolumetricFog::RunComputeValidationReadback(
         const vk::DescriptorImageInfo d2d_info{VK_NULL_HANDLE, d2d_v,
                                                vk::ImageLayout::eShaderReadOnlyOptimal};
         const vk::DescriptorImageInfo lin_info{lin_samp, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
+        const vk::DescriptorImageInfo pt_info{pt_samp, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
         const vk::DescriptorImageInfo sh_info{sh_samp, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
 
-        const std::array<vk::WriteDescriptorSet, 16> inj_writes{{
+        const std::array<vk::WriteDescriptorSet, 7> res_writes{{
+            {.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &ubo_info},
+            {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,  .pImageInfo = &d2d_info},
+            {.dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,  .pImageInfo = &ddp_info},
+            {.dstBinding = 3, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler,       .pImageInfo = &pt_info},
+            {.dstBinding = 4, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &dummy_b},
+            {.dstBinding = 5, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &dummy_b},
+            {.dstBinding = 6, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &scene_state_b_info},
+        }};
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, res_p);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, res_l, 0u, res_writes);
+        cmdbuf.dispatch(1u, 1u, 1u);
+
+        const vk::BufferMemoryBarrier2 post_res{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
+            .buffer = scene_state_b,
+            .offset = 0u,
+            .size = sizeof(VolFogSceneState),
+        };
+        cmdbuf.pipelineBarrier2({
+            .bufferMemoryBarrierCount = 1u,
+            .pBufferMemoryBarriers = &post_res,
+        });
+
+        const std::array<vk::WriteDescriptorSet, 14> inj_writes{{
             {.dstBinding = 0,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &ubo_info},
             {.dstBinding = 1,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,  .pImageInfo = &prev_info},
             {.dstBinding = 2,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage,  .pImageInfo = &dst_info},
             {.dstBinding = 3,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,  .pImageInfo = &ddp_info},
             {.dstBinding = 4,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,  .pImageInfo = &ddp_info},
-            {.dstBinding = 5,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,  .pImageInfo = &d2d_info},
+            {.dstBinding = 5,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &scene_state_b_info},
             {.dstBinding = 6,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler,       .pImageInfo = &lin_info},
             {.dstBinding = 7,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler,       .pImageInfo = &sh_info},
             {.dstBinding = 8,  .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &dummy_b},
@@ -1175,8 +1479,6 @@ bool VkVolumetricFog::RunComputeValidationReadback(
             {.dstBinding = 11, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &dummy_b},
             {.dstBinding = 12, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &dummy_b},
             {.dstBinding = 13, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &dummy_b},
-            {.dstBinding = 14, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &dummy_b},
-            {.dstBinding = 15, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &dummy_b},
         }};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, inj_p);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, inj_l, 0u, inj_writes);

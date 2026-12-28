@@ -167,30 +167,47 @@ struct VolFogArtTuning {
     if (mode <= 0) {
         return t;
     }
-    const float scale = std::clamp(intensity_scale, 0.0f, 2.0f);
+    // Intensity linearly scales physical medium density (`sigma_base`) only — scattering gains
+    // (`dir_gain`, `local_gain`, `ambient_gain`) are physical albedos/cross-sections and MUST NOT
+    // multiply by `scale` a second time (which caused quadratic `scale^2 = 4x` blowout at 200%).
+    const float scale = std::clamp(intensity_scale, 0.0f, 3.0f);
     if (mode == 1) {
-        // Subtle: crisp moonlight shafts & delicate bonfire/lantern halos; zero distant spire haze.
-        t.sigma_base = 0.0020f * scale;
-        t.dir_gain = 2.60f * scale;
-        t.local_gain = 1.25f * scale;
-        t.mie_g = 0.60f;
-        t.ambient_gain = 0.10f;
-        t.height_strength = 0.55f;
+        // Subtle: crisp moonlight shafts, deep Gothic shadow contrast & focused fire/lantern halos.
+        t.sigma_base = 0.0014f * scale;
+        t.dir_gain = 1.60f;
+        t.local_gain = 11.5f;
+        t.mie_g = 0.58f;
+        t.ambient_gain = 0.50f;
+        t.height_strength = 0.65f;
         t.temporal_blend = 0.90f;
     } else {
-        // Atmospheric: richer cathedral god rays & ground mist while staying GPARAM-locked & crisp.
-        t.sigma_base = 0.0038f * scale;
-        t.dir_gain = 3.85f * scale;
-        t.local_gain = 1.85f * scale;
-        t.mie_g = 0.62f;
-        t.ambient_gain = 0.14f;
-        t.height_strength = 0.80f;
+        // Atmospheric: richer cathedral god rays, drifting low mist & warm focused fire halos;
+        // keeps stone arches & upper Moon sky crisp and high-contrast even at 200-300%.
+        t.sigma_base = 0.0022f * scale;
+        t.dir_gain = 2.05f;
+        t.local_gain = 16.0f;
+        t.mie_g = 0.60f;
+        t.ambient_gain = 0.58f;
+        t.height_strength = 0.90f;
         t.temporal_blend = 0.90f;
     }
     return t;
 }
 
-/// 256-byte std140 Uniform Buffer mirrored 1:1 in `volumetric_fog_{inject,integrate}.comp`.
+/// 96-byte std430 persistent scene-atmosphere state written by `volumetric_fog_resolve.comp`
+/// and read uniformly by all `160x90x64` froxels in `volumetric_fog_inject.comp`.
+struct alignas(16) VolFogSceneState {
+    float fcol1_f188[4]{};   // .rgb = GPARAM radial fog color, .w = f188
+    float fcol2_f210[4]{};   // .rgb = GPARAM height fog color, .w = f210
+    float fog_rad_h[4]{};    // .x = f191, .y = f194, .z = f213, .w = f216
+    float dir_L0_shw[4]{};   // .xyz = normalized world L0_dir, .w = sh_w.x
+    float dir_D0_f219[4]{};  // .rgb = clamped D0, .w = live f219 (cam Y height offset)
+    uint32_t meta[4]{};      // .x = valid, .y = resolved_lset, .z = has_dir, .w = has_fog
+};
+static_assert(sizeof(VolFogSceneState) == 96u);
+static_assert(alignof(VolFogSceneState) == 16u);
+
+/// 256-byte std140 Uniform Buffer mirrored 1:1 in `volumetric_fog_{resolve,inject,integrate}.comp`.
 struct alignas(16) VolFogUbo {
     float inv_view[12]{};      // 3x4 rows: View -> World (col 3 = camera eye world position)
     float reproject[12]{};     // 3x4 rows: prev_view * cur_inv_view
@@ -203,7 +220,7 @@ struct alignas(16) VolFogUbo {
     uint32_t grid_dims[4]{};   // x=grid_w, y=grid_h, z=slices_z, w=frame_idx
     uint32_t offsets0[4]{};    // x=csm_b0_dw, y=csm_b1_dw, z=dir_d0_dw, w=fog_d0_dw
     uint32_t cluster_ctrl[4]{};// x=cl_light_count, y=cl_spot_count, z=cl_slices_z, w=csm_dyn_mask
-    uint32_t flags[4]{};       // x=flags_bits, y=mode(1/2), z=pad0, w=pad1
+    uint32_t flags[4]{};       // x=flags_bits, y=mode(1/2), z=wind_time_bits, w=pad1
 };
 static_assert(sizeof(VolFogUbo) == 256u);
 static_assert(alignof(VolFogUbo) == 16u);

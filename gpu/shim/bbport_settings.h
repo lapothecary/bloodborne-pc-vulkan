@@ -933,8 +933,8 @@ inline void SetCaFalloffPercent(int pct) noexcept {
 /// Native Vulkan 1.3 Compute Froxel Volumetric Fog helpers:
 ///   0 = Off (default, 0.00 ms / 0 B VRAM), 1 = Subtle, 2 = Atmospheric.
 /// Dev kill-switch `BB_VOLUMETRIC_FOG=0` hard-disables Volumetric Fog regardless of bbport.ini.
-inline constexpr int VolFogIntensityPercentMin = 20;
-inline constexpr int VolFogIntensityPercentMax = 200;
+inline constexpr int VolFogIntensityPercentMin = 0;
+inline constexpr int VolFogIntensityPercentMax = 300;
 inline constexpr int VolFogIntensityPercentDefault = 100;
 inline constexpr int VolFogIntensityPercentStep = 10;
 inline int ClampVolumetricFogMode(int mode) noexcept {
@@ -963,8 +963,8 @@ inline void SetVolumetricFogMode(int mode) noexcept {
 }
 inline float EffectiveVolumetricFogIntensity() noexcept {
     const float f = Get().volumetric_fog_intensity.load(std::memory_order_relaxed);
-    if (!(f >= 0.20f)) return 0.20f;
-    return (f > 2.00f) ? 2.00f : f;
+    if (!(f >= 0.00f)) return 0.00f;
+    return (f > 3.00f) ? 3.00f : f;
 }
 inline int EffectiveVolumetricFogIntensityPercent() noexcept {
     const int pct = static_cast<int>(EffectiveVolumetricFogIntensity() * 100.0f + 0.5f);

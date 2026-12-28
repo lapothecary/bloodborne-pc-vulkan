@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage 1.5 (v1.3.9-beta): Native Volumetric Froxel Fog — Pass 0 (Scene Atmosphere LightSet Resolve).
+//
+// Dispatches `(1, 1, 1)` (`16x16 = 256` threads) to resolve ONE coherent, flicker-free scene
+// atmospheric LightSet (`lset_idx`) from live `g0_lset_tex` + `depth_tex` + `fog_ssbo1` + `dir_ssbo1`.
+//
+// Eliminates per-froxel GBuffer0.w point-sampling artifacts:
+//   - Rejects sky pixels (`depth >= 0.999999`) so sky `lset=0` never punches 16x16 holes around
+//     swaying foliage, iron fences, tree branches, or gravestones.
+//   - Rejects alpha-pass / empty LightSet slots where both GPARAM FogBank & DirLight are empty.
+//   - Retains the previous frame's resolved LightSet when looking straight up at 100% open sky.
+//   - Temporally smooths atmospheric colors/densities across indoor<->outdoor LightSet transitions
+//     while keeping camera-height offset (`f219`) exact on the current frame.
+//   - Strictly normalized UV `textureLod(..., point_samp)` sampling (0 `OpImageFetch`; proxy-safe).
+#version 460
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+const uint kFlagHistValid   = 1u << 0u;
+const uint kFlagHasDirLight = 1u << 2u;
+const uint kFlagHasFogCb    = 1u << 3u;
+const uint kFlagHasG0Lset   = 1u << 6u;
+
+layout(set = 0, binding = 0, std140) uniform VolFogUbo {
+    vec4 inv_view[3];
+    vec4 reproject[3];
+    vec4 cur_proj;
+    vec4 prev_proj;
+    vec4 grid_depth;
+    vec4 cluster_depth;
+    vec4 art_params;
+    vec4 art_params2;
+    uvec4 grid_dims;
+    uvec4 offsets0;       // x=csm_b0_dw, y=csm_b1_dw, z=dir_d0_dw, w=fog_d0_dw
+    uvec4 cluster_ctrl;
+    uvec4 flags;          // x=flags_bits, y=mode(1/2), z=wind_time_bits, w=pad
+} u;
+
+layout(set = 0, binding = 1) uniform texture2D g0_lset_tex;
+layout(set = 0, binding = 2) uniform texture2D depth_tex;
+layout(set = 0, binding = 3) uniform sampler point_samp;
+
+layout(set = 0, binding = 4, std430) readonly buffer DirSsbo1Buf {
+    float data[];
+} dir_ssbo1;
+
+layout(set = 0, binding = 5, std430) readonly buffer FogSsbo1Buf {
+    float data[];
+} fog_ssbo1;
+
+layout(set = 0, binding = 6, std430) buffer SceneStateBuf {
+    vec4 fcol1_f188;      // .rgb = GPARAM radial fog color, .w = f188
+    vec4 fcol2_f210;      // .rgb = GPARAM height fog color, .w = f210
+    vec4 fog_rad_h;       // .x = f191 (rad start), .y = f194 (rad rate), .z = f213, .w = f216
+    vec4 dir_L0_shw;      // .xyz = normalized world L0_dir, .w = sh_w.x
+    vec4 dir_D0_f219;     // .rgb = clamped D0, .w = live f219 (cam Y height offset)
+    uvec4 meta;           // .x = valid, .y = resolved_lset, .z = has_dir_light, .w = has_fog_params
+} scene_state;
+
+shared uint sh_hist[224];
+
+vec4 load_dir_v4(uint idx) {
+    return vec4(dir_ssbo1.data[idx], dir_ssbo1.data[idx + 1u],
+                dir_ssbo1.data[idx + 2u], dir_ssbo1.data[idx + 3u]);
+}
+
+void main() {
+    const uint li = gl_LocalInvocationIndex;
+    if (li < 224u) {
+        sh_hist[li] = 0u;
+    }
+    barrier();
+
+    const uint flg = u.flags.x;
+    const bool has_g0 = (flg & kFlagHasG0Lset) != 0u;
+    const bool has_fog_cb = (flg & kFlagHasFogCb) != 0u;
+    const bool has_dir = (flg & kFlagHasDirLight) != 0u;
+    const uint dir_d0 = u.offsets0.z;
+    const uint fog_d0 = u.offsets0.w;
+
+    if (has_g0 && (has_fog_cb || has_dir)) {
+        const uvec2 lxy = gl_LocalInvocationID.xy;
+        const vec2 uv = (vec2(lxy) + 0.5) * (1.0 / 16.0);
+        const float depth = textureLod(sampler2D(depth_tex, point_samp), uv, 0.0).r;
+        // Reject sky pixels so empty sky LightSet slots never bias or flicker the atmosphere.
+        if (depth < 0.999999) {
+            const float s0_a = clamp(textureLod(sampler2D(g0_lset_tex, point_samp), uv, 0.0).w,
+                                     0.0, 1.0);
+            const uint lset = min(uint(s0_a * 255.0 + 0.5), 223u);
+            // Bloodborne LightEnvTable zone IDs live in low slots (`< 64`), whereas alpha-blended
+            // foliage/decals write `alpha_val` (`~0.5..1.0 -> 128..255`) into `GBuffer0.w`.
+            // Allow genuine dark indoor LightSets (even when `f188 == 0 && D0 == 0`) to win votes
+            // so pitch-black unlit rooms never inherit outdoor fog/moonlight.
+            if (lset < 64u) {
+                const bool center_zone =
+                    (lxy.x >= 3u && lxy.x <= 12u && lxy.y >= 5u && lxy.y <= 14u);
+                const uint w = center_zone ? 3u : 1u;
+                atomicAdd(sh_hist[lset], w);
+            }
+        }
+    }
+    barrier();
+
+    if (li != 0u) {
+        return;
+    }
+
+    uint best_lset = 0u;
+    uint best_w = 0u;
+    for (uint i = 0u; i < 224u; ++i) {
+        const uint w = sh_hist[i];
+        if (w > best_w) {
+            best_w = w;
+            best_lset = i;
+        }
+    }
+
+    const bool had_state = (scene_state.meta.x != 0u);
+    const bool hist_valid = (flg & kFlagHistValid) != 0u;
+    if (best_w == 0u) {
+        // Looking straight up at 100% open sky: preserve the previous valid zone LightSet.
+        best_lset = had_state ? min(scene_state.meta.y, 223u) : 0u;
+    }
+
+    // Read target GPARAM FogBank entry for `best_lset` (fallback to slot 0 only if empty).
+    vec3 tgt_fcol1 = vec3(0.032, 0.040, 0.056);
+    vec3 tgt_fcol2 = vec3(0.032, 0.040, 0.056);
+    float tgt_f188 = 0.0;
+    float tgt_f191 = 0.0;
+    float tgt_f194 = 0.0;
+    float tgt_f210 = 0.0;
+    float tgt_f213 = 0.0;
+    float tgt_f216 = 0.0;
+    float tgt_f219 = 0.0;
+    uint tgt_has_fog = 0u;
+
+    if (has_fog_cb) {
+        uint f_lset = best_lset;
+        uint idx6 = f_lset * 6u;
+        uint o2 = (idx6 + 2u) * 4u + fog_d0;
+        uint o3 = (idx6 + 3u) * 4u + fog_d0;
+        float f188 = fog_ssbo1.data[o2 + 0u];
+        float f210 = fog_ssbo1.data[o3 + 0u];
+        // Only fall back to slot 0 if NO geometry voted (e.g. startup/pure sky) — if real indoor
+        // geometry voted for `best_lset` with `f188 == 0 && f210 == 0`, respect its zero fog!
+        if (best_w == 0u && f188 <= 0.0 && f210 <= 0.0 && f_lset != 0u) {
+            f_lset = 0u;
+            idx6 = 0u;
+            o2 = 2u * 4u + fog_d0;
+            o3 = 3u * 4u + fog_d0;
+            f188 = fog_ssbo1.data[o2 + 0u];
+            f210 = fog_ssbo1.data[o3 + 0u];
+        }
+        const uint o1 = (idx6 + 1u) * 4u + fog_d0;
+        const uint o4 = (idx6 + 4u) * 4u + fog_d0;
+        tgt_fcol1 = max(vec3(fog_ssbo1.data[o1 + 0u], fog_ssbo1.data[o1 + 1u], fog_ssbo1.data[o1 + 2u]),
+                        vec3(0.0));
+        tgt_fcol2 = max(vec3(fog_ssbo1.data[o4 + 0u], fog_ssbo1.data[o4 + 1u], fog_ssbo1.data[o4 + 2u]),
+                        vec3(0.0));
+        tgt_f188 = max(f188, 0.0);
+        tgt_f191 = fog_ssbo1.data[o2 + 1u];
+        tgt_f194 = max(fog_ssbo1.data[o2 + 2u], 0.0);
+        tgt_f210 = max(f210, 0.0);
+        tgt_f213 = fog_ssbo1.data[o3 + 1u];
+        tgt_f216 = fog_ssbo1.data[o3 + 2u];
+        tgt_f219 = fog_ssbo1.data[o3 + 3u];
+        tgt_has_fog = 1u;
+    }
+
+    // Read target Directional Moon/Sun light for `best_lset`.
+    vec3 tgt_L0 = vec3(0.0, 1.0, 0.0);
+    vec3 tgt_D0 = vec3(0.0);
+    float tgt_shw = 1.0;
+    uint tgt_has_dir = 0u;
+
+    if (has_dir) {
+        const uint lbase = best_lset * 18u;
+        const vec4 L0 = load_dir_v4((lbase + 0u) * 4u + dir_d0);
+        const vec3 D0 = max(load_dir_v4((lbase + 4u) * 4u + dir_d0).rgb, vec3(0.0));
+        const vec4 sh_w = load_dir_v4((lbase + 17u) * 4u + dir_d0);
+        const float l0_len2 = dot(L0.xyz, L0.xyz);
+        if (l0_len2 > 1e-4 && dot(D0, D0) > 1e-6) {
+            tgt_L0 = L0.xyz * inversesqrt(l0_len2);
+            tgt_D0 = min(D0, vec3(6.0));
+            tgt_shw = clamp(sh_w.x, 0.0, 1.0);
+            tgt_has_dir = 1u;
+        }
+    }
+
+    // Smooth indoor<->outdoor LightSet transitions over ~15 frames; snap immediately on cuts/first frame.
+    const bool smooth_blend = had_state && hist_valid && (scene_state.meta.w == tgt_has_fog);
+    const float alpha = smooth_blend ? 0.12 : 1.0;
+
+    uint out_has_dir = tgt_has_dir;
+    if (alpha >= 0.999) {
+        scene_state.fcol1_f188 = vec4(tgt_fcol1, tgt_f188);
+        scene_state.fcol2_f210 = vec4(tgt_fcol2, tgt_f210);
+        scene_state.fog_rad_h = vec4(tgt_f191, tgt_f194, tgt_f213, tgt_f216);
+        scene_state.dir_L0_shw = vec4(tgt_L0, tgt_shw);
+        scene_state.dir_D0_f219 = vec4(tgt_D0, tgt_f219);
+    } else {
+        scene_state.fcol1_f188 = mix(scene_state.fcol1_f188, vec4(tgt_fcol1, tgt_f188), alpha);
+        scene_state.fcol2_f210 = mix(scene_state.fcol2_f210, vec4(tgt_fcol2, tgt_f210), alpha);
+        scene_state.fog_rad_h = mix(scene_state.fog_rad_h,
+                                    vec4(tgt_f191, tgt_f194, tgt_f213, tgt_f216), alpha);
+
+        const vec3 prev_L0 = scene_state.dir_L0_shw.xyz;
+        vec3 next_L0 = (tgt_has_dir != 0u) ? tgt_L0 : prev_L0;
+        if (tgt_has_dir != 0u && scene_state.meta.z != 0u &&
+            dot(prev_L0, prev_L0) > 0.25 && dot(prev_L0, tgt_L0) > 0.20) {
+            const vec3 mix_l = mix(prev_L0, tgt_L0, alpha);
+            const float ml2 = dot(mix_l, mix_l);
+            next_L0 = (ml2 > 1e-4) ? (mix_l * inversesqrt(ml2)) : tgt_L0;
+        }
+        const float next_shw = mix(scene_state.dir_L0_shw.w, tgt_shw, alpha);
+        const vec3 next_D0 = mix(scene_state.dir_D0_f219.rgb, tgt_D0, alpha);
+        scene_state.dir_L0_shw = vec4(next_L0, next_shw);
+        // Always keep `f219` (live camera Y height offset) unlagged on the current frame.
+        scene_state.dir_D0_f219 = vec4(next_D0, tgt_f219);
+        out_has_dir = (dot(next_D0, next_D0) > 1e-6) ? 1u : 0u;
+    }
+
+    scene_state.meta = uvec4(1u, best_lset, out_has_dir, tgt_has_fog);
+}
