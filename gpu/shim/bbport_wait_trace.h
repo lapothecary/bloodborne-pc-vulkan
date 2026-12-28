@@ -7,7 +7,12 @@
 #include <chrono>
 #include <cstdint>
 
+#ifndef BB_DIAG_TRACERS
+#define BB_DIAG_TRACERS 0
+#endif
+
 namespace BbWaitTrace {
+#if BB_DIAG_TRACERS
 bool Enabled();
 
 /// Measures one wait and attributes it to the calling stack (when enabled).
@@ -24,4 +29,15 @@ private:
 
 /// Prints the stacks that waited longest since the last report, as a share of `window_s`.
 void Report(double window_s);
+#else
+inline constexpr bool Enabled() noexcept { return false; }
+
+class Scope {
+public:
+    Scope() noexcept = default;
+    ~Scope() noexcept = default;
+};
+
+inline void Report(double) noexcept {}
+#endif
 } // namespace BbWaitTrace

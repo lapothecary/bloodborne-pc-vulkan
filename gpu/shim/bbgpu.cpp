@@ -524,6 +524,10 @@ extern "C" int bbgpu_handle_fault(void* ucontext, void* address) {
     return BbFreeCheck::OnStaleTrapFault(reinterpret_cast<std::uint64_t>(address)) ? 1 : 0;
 }
 
+#if !BB_DIAG_TRACERS
+extern "C" void bbgpu_dump_guest_writes(void*) {}
+#endif
+
 extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
     BbCrashBlackBox::SetGuestImage(image, size);
     BbGnmHooks::PatchImage(image, size);

@@ -6,9 +6,14 @@
 
 #include <cstdint>
 
+#ifndef BB_DIAG_TRACERS
+#define BB_DIAG_TRACERS 0
+#endif
+
 namespace BbWriteLog {
 enum Source : std::uint32_t { Backing, WriteData, Fence, FenceIntent, WriteDataIntent, EosIntent, Dma,
                             MirrorCopyIntent };
+#if BB_DIAG_TRACERS
 bool Enabled();
 /// BB_WRITE_LOG=1: at the write itself (changes the timing of those writes).
 void Note(std::uint64_t address, const void* data, std::uint64_t size, Source source);
@@ -19,6 +24,13 @@ void NoteIntent(std::uint64_t address, const void* data, std::uint64_t size, Sou
 void NoteMirrorCopy(std::uint64_t address, std::uint64_t size);
 /// Logged writes into [address, address + size), newest first (BB_WRITE_LOG=1 or 2).
 void DumpRange(std::uint64_t address, std::uint64_t size);
+#else
+inline constexpr bool Enabled() noexcept { return false; }
+inline void Note(std::uint64_t, const void*, std::uint64_t, Source) noexcept {}
+inline void NoteIntent(std::uint64_t, const void*, std::uint64_t, Source) noexcept {}
+inline void NoteMirrorCopy(std::uint64_t, std::uint64_t) noexcept {}
+inline void DumpRange(std::uint64_t, std::uint64_t) noexcept {}
+#endif
 }
 
 extern "C" void bbgpu_dump_guest_writes(void* ucontext);

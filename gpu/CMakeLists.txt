@@ -463,6 +463,10 @@ if (NOT WIN32)
 endif()
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
 file(GLOB SHIM_SOURCES CONFIGURE_DEPENDS shim/*.cpp shim/*/*.cpp)
+option(BB_DIAG_TRACERS "Compile legacy memory/write/wait bring-up tracers" OFF)
+if (NOT BB_DIAG_TRACERS)
+    list(FILTER SHIM_SOURCES EXCLUDE REGEX "shim/bbport_(free_check|write_log|wait_trace|heap_sites)\\.cpp$")
+endif()
 file(GLOB CLOTH_EXP_SOURCES CONFIGURE_DEPENDS cloth_exp/*.cpp)
 file(GLOB GAME_ENGINE_SOURCES CONFIGURE_DEPENDS game_engine/*.cpp)
 # The layer's own modules (independent of the shadPS4 code): layer/.
@@ -501,6 +505,7 @@ set_source_files_properties(third_party/imgui/imgui.cpp third_party/imgui/imgui_
     COMPILE_OPTIONS "-fvisibility=hidden;-fvisibility-inlines-hidden")
 target_compile_definitions(bbgpu PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES
     BBCOOP_IN_GPU=1
+    BB_DIAG_TRACERS=$<BOOL:${BB_DIAG_TRACERS}>
     BB_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/DejaVuSans.ttf"
     BB_PARTY_ICONS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/art/party_icons.bin"
     BB_COOP_ART_PATH="${CMAKE_CURRENT_SOURCE_DIR}/art/coop_art.bin")

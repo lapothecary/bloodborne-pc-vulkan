@@ -16,6 +16,10 @@
 
 #include <cstdint>
 
+#ifndef BB_DIAG_TRACERS
+#define BB_DIAG_TRACERS 0
+#endif
+
 namespace BbFreeCheck {
 enum Source : std::uint32_t {
     Eop,
@@ -30,6 +34,7 @@ enum Source : std::uint32_t {
     BufferDownload,
     ImageDownload,
 };
+#if BB_DIAG_TRACERS
 bool Enabled();
 /// Before a write of `size` bytes at `address`; `data` (may be null) is what will be written.
 /// `seq`: the fence's place in the graphics command stream (NextFenceSeq), 0 for none: a
@@ -58,4 +63,17 @@ bool OnStaleTrapFault(std::uint64_t address);
 void NoteSubmit(std::uint64_t submit, const void* buffer, std::uint64_t size);
 /// At a guest fault: the free check's view of the page the guest was in (`rax`, `r14`).
 void DumpAtFault(std::uint64_t rax, std::uint64_t r14);
+#else
+inline constexpr bool Enabled() noexcept { return false; }
+inline void Check(std::uint64_t, std::uint64_t, const void*, Source, std::uint64_t = 0) noexcept {}
+inline constexpr std::uint64_t NextFenceSeq() noexcept { return 0; }
+inline void NoteFenceDecoded(std::uint64_t, std::uint64_t, const void*, const void*,
+                             std::uint64_t) noexcept {}
+inline void NoteFenceWriting(std::uint64_t) noexcept {}
+inline void NoteFenceWritten(std::uint64_t, std::uint64_t = 0) noexcept {}
+inline constexpr bool OnTrapFault(void*, std::uint64_t) noexcept { return false; }
+inline constexpr bool OnStaleTrapFault(std::uint64_t) noexcept { return false; }
+inline void NoteSubmit(std::uint64_t, const void*, std::uint64_t) noexcept {}
+inline void DumpAtFault(std::uint64_t, std::uint64_t) noexcept {}
+#endif
 } // namespace BbFreeCheck
