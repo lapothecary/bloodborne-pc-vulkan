@@ -162,6 +162,18 @@ void FireHeatHazeTracker::Clear() noexcept {
         last_frame_ns_ = 0u;
         scan_this_frame_.store(true, std::memory_order_relaxed);
     }
+    {
+        std::scoped_lock lk{lights_mu_};
+        warm_lights_.clear();
+        has_warm_lights_snapshot_ = false;
+    }
+}
+
+void FireHeatHazeTracker::UpdateWarmFireLights(std::span<const WarmFireLight> lights) noexcept {
+    std::scoped_lock lk{lights_mu_};
+    const size_t n = std::min<size_t>(lights.size(), 256u);
+    warm_lights_.assign(lights.begin(), lights.begin() + n);
+    has_warm_lights_snapshot_ = true;
 }
 
 void FireHeatHazeTracker::InspectDraw(
@@ -361,6 +373,7 @@ void FireHeatHazeTracker::InspectDraw(
         }
 
         float energy = 1.0f;
+        bool strongly_warm = false;
         if (a_col) {
             float col[4];
             if (read_attr(a_col, vi, col)) {
@@ -375,6 +388,10 @@ void FireHeatHazeTracker::InspectDraw(
                 if (col[2] > col[0] * 1.08f || col[1] > col[0] * 1.15f) {
                     continue;
                 }
+                // Distinguish genuinely orange-red flame vertex colors from neutral/white wisps
+                // (e.g. corpse item loot drops, soul wisps, lamp mist), which require nearby warm
+                // fire PointLight corroboration in BuildRenderPlumes().
+                strongly_warm = IsStronglyWarmFlameColor(col[0], col[1], col[2]);
                 energy = std::clamp(max_c * col[3], 0.05f, 4.0f);
             }
         }
@@ -382,7 +399,8 @@ void FireHeatHazeTracker::InspectDraw(
         const float half_w = std::clamp(sx * 0.5f, 0.04f, 2.4f);
         const float half_h = std::clamp(sy * 0.5f, 0.04f, 3.4f);
         const bool is_large_core = (std::max(sx, sy) >= 0.48f);
-        local.push_back(RawParticle{wx, wy, wz, half_w, half_h, energy, is_large_core});
+        local.push_back(
+            RawParticle{wx, wy, wz, half_w, half_h, energy, is_large_core, strongly_warm});
     }
 
     if (local.empty()) {
@@ -403,10 +421,19 @@ u32 FireHeatHazeTracker::BuildRenderPlumes(
     const bool did_scan = scan_this_frame_.load(std::memory_order_relaxed);
     std::vector<RawParticle> raw;
     std::vector<VanillaHazeCenter> vanilla;
+    std::vector<WarmFireLight> warm_lights;
+    bool has_warm_lights = false;
     if (did_scan) {
-        std::scoped_lock lk{stage_mu_};
-        raw.swap(stage_particles_);
-        vanilla.swap(stage_vanilla_);
+        {
+            std::scoped_lock lk{stage_mu_};
+            raw.swap(stage_particles_);
+            vanilla.swap(stage_vanilla_);
+        }
+        {
+            std::scoped_lock lk{lights_mu_};
+            warm_lights = warm_lights_;
+            has_warm_lights = has_warm_lights_snapshot_;
+        }
     }
 
     std::scoped_lock tlk{track_mu_};
@@ -435,6 +462,7 @@ u32 FireHeatHazeTracker::BuildRenderPlumes(
                 float max_size = 0.0f;
                 u32 count = 0u;
                 bool is_large_core = false;
+                bool strongly_warm = false;
             };
             std::vector<Cluster> clusters;
             clusters.reserve(32u);
@@ -475,6 +503,7 @@ u32 FireHeatHazeTracker::BuildRenderPlumes(
                 c.max_z = std::max(c.max_z, p.z + p.half_w);
                 c.max_size = std::max(c.max_size, 2.0f * std::max(p.half_w, p.half_h));
                 c.is_large_core = c.is_large_core || p.is_large_core;
+                c.strongly_warm = c.strongly_warm || p.strongly_warm;
                 ++c.count;
             }
 
@@ -498,6 +527,31 @@ u32 FireHeatHazeTracker::BuildRenderPlumes(
                 const float base_y = c.min_y + 0.22f * raw_h;
                 const float rad_xz =
                     std::max(0.5f * std::max(c.max_x - c.min_x, c.max_z - c.min_z), 0.18f);
+
+                // Reject desaturated/white non-fire wisps (item loot drops on corpses, lamp mist,
+                // soul wisps) unless physically corroborated by an active warm orange-red fire
+                // PointLight at the exact same world location (keeping pre-colored orange bonfire
+                // flipbooks with white vertex colors 100% active!).
+                if (!c.strongly_warm && has_warm_lights) {
+                    const float cy = c.min_y + 0.5f * raw_h;
+                    const float lim_xz_cap = c.is_large_core ? 2.60f : 1.45f;
+                    const float lim_y_cap = c.is_large_core ? 3.40f : 2.10f;
+                    bool near_warm_light = false;
+                    for (const auto& wl : warm_lights) {
+                        const float dx = cx - wl.x;
+                        const float dy = cy - wl.y;
+                        const float dz = cz - wl.z;
+                        const float max_xz = std::clamp(wl.radius * 0.45f, 1.10f, lim_xz_cap);
+                        const float max_y = std::clamp(wl.radius * 0.55f, 1.40f, lim_y_cap);
+                        if (dx * dx + dz * dz <= max_xz * max_xz && std::abs(dy) <= max_y) {
+                            near_warm_light = true;
+                            break;
+                        }
+                    }
+                    if (!near_warm_light) {
+                        continue;
+                    }
+                }
 
                 int best_t = -1;
                 float best_d2 = 1.25f * 1.25f;

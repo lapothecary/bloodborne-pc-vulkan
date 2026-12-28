@@ -28,6 +28,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,7 @@
 #include "render/clustered_light_types.h"
 #include "render/scheduler.h"
 #include "render/vk_clustered_lights.h"
+#include "render/vk_fire_heat_haze.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
 #include "vulkan/shader_module.h"
@@ -819,10 +821,45 @@ void TestSeqRingSyncAndNoDoublePush() {
     std::printf("[clustered-lights-test] seq-ring sync & no-double-push guard PASS\n");
 }
 
+static void TestFireHeatHazeWarmLightFilter() {
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+    // Strongly warm orange-amber flame vertex colors pass without needing a PointLight.
+    assert(FireHeatHazeTracker::IsStronglyWarmFlameColor(1.0f, 0.45f, 0.10f));
+    assert(FireHeatHazeTracker::IsStronglyWarmFlameColor(1.0f, 0.72f, 0.25f));
+    assert(FireHeatHazeTracker::IsStronglyWarmFlameColor(0.85f, 0.30f, 0.04f));
+    // White / pale ivory item-loot wisps and cool tints must NOT be treated as strongly warm.
+    assert(!FireHeatHazeTracker::IsStronglyWarmFlameColor(1.0f, 1.0f, 1.0f));
+    assert(!FireHeatHazeTracker::IsStronglyWarmFlameColor(1.0f, 0.94f, 0.72f));
+    assert(!FireHeatHazeTracker::IsStronglyWarmFlameColor(1.0f, 0.90f, 0.62f));
+    assert(!FireHeatHazeTracker::IsStronglyWarmFlameColor(0.55f, 0.80f, 1.0f));
+    assert(!FireHeatHazeTracker::IsStronglyWarmFlameColor(0.05f, 0.01f, 0.00f));
+    assert(!FireHeatHazeTracker::IsStronglyWarmFlameColor(qnan, 0.2f, 0.1f));
+
+    // Active warm fire PointLights (linear HDR bonfires, braziers, torches, sconces) pass.
+    assert(FireHeatHazeTracker::IsWarmFirePointLight(2.50f, 0.85f, 0.12f, 8.0f));
+    assert(FireHeatHazeTracker::IsWarmFirePointLight(0.80f, 0.45f, 0.12f, 3.0f));
+    assert(FireHeatHazeTracker::IsWarmFirePointLight(1.00f, 0.69f, 0.31f, 4.5f));
+    // Pale ivory/white item-loot glow, cool moonlight, tiny/dim/NaN lights are rejected.
+    assert(!FireHeatHazeTracker::IsWarmFirePointLight(1.00f, 1.00f, 1.00f, 4.0f));
+    assert(!FireHeatHazeTracker::IsWarmFirePointLight(1.00f, 0.91f, 0.67f, 2.0f));
+    assert(!FireHeatHazeTracker::IsWarmFirePointLight(0.30f, 0.50f, 0.90f, 10.0f));
+    assert(!FireHeatHazeTracker::IsWarmFirePointLight(2.00f, 0.50f, 0.08f, 0.25f));
+    assert(!FireHeatHazeTracker::IsWarmFirePointLight(0.03f, 0.01f, 0.001f, 4.0f));
+    assert(!FireHeatHazeTracker::IsWarmFirePointLight(1.00f, qnan, 0.10f, 4.0f));
+
+    // Snapshot update / Clear linkage sanity check.
+    const std::array<WarmFireLight, 1> sample{WarmFireLight{1.0f, 2.0f, 3.0f, 6.0f}};
+    FireHeatHazeTracker::Get().UpdateWarmFireLights(sample);
+    FireHeatHazeTracker::Get().Clear();
+    std::printf("[clustered-lights-test] FireHeatHaze warm-light filter PASS\n");
+}
+
 int main() {
     TestEnvVramAndAbi();
     TestLiveShadeGating();
     TestSeqRingSyncAndNoDoublePush();
+    TestFireHeatHazeWarmLightFilter();
     TestLogarithmicZSlicing();
     TestGeometryAndSpotExtraction();
     TestSpirvValidation();

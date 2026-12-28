@@ -22,6 +22,7 @@
 #include "upscale/ui_composition.h"
 #include "render/runtime.h"
 #include "render/vk_clustered_lights.h"
+#include "render/vk_fire_heat_haze.h"
 #include "render/vk_static_mesh_registry.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
@@ -5187,7 +5188,9 @@ thread_local u64 g_clustered_captured_rbp{0ull};
 thread_local u64 g_clustered_last_snap_seq{0ull};
 
 void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool expect_empty) {
-    if (!Vulkan::ClusteredLightsEnabledGlobal()) {
+    const bool clustered_on = Vulkan::ClusteredLightsEnabledGlobal();
+    const bool fire_haze_on = Vulkan::FireHeatHazeTracker::Active();
+    if (!clustered_on && !fire_haze_on) {
         return;
     }
     if (!r || r->rbp < 0x10d00ull) {
@@ -5225,9 +5228,77 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
         }
     }
 
+    // Lightweight path when Clustered Lights are disabled (`BB_GPU_CLUSTERED_LIGHTS=0`) but
+    // Fire Heat Haze is active: collect only active warm fire PointLights without touching
+    // ClusteredLightCpuSnapshot or CPU-1 light compaction.
+    if (!clustered_on) {
+        if (!expect_empty) {
+            g_clustered_captured_rbp = r->rbp;
+        }
+        std::vector<Vulkan::WarmFireLight> warm_fire_lights;
+        if (count > 0u) {
+            const u64 ptrs_addr = *reinterpret_cast<const u64*>(r->rbp - 0xc08ull);
+            if (ptrs_addr >= 0x10000ull) {
+                constexpr u64 kPointLightAllocFn = ImageBase + 0xea0a20ull;
+                warm_fire_lights.reserve(std::min<u32>(count, 64u));
+                for (u32 i = 0u; i < count; ++i) {
+                    const u64 packed_addr = *reinterpret_cast<const u64*>(ptrs_addr + u64(i) * 8ull);
+                    if (packed_addr < 0x10000ull) {
+                        continue;
+                    }
+                    const u8* p = reinterpret_cast<const u8*>(packed_addr);
+                    const u64 vtbl = *reinterpret_cast<const u64*>(p);
+                    if (vtbl < 0x10000ull) {
+                        continue;
+                    }
+                    const u64 alloc_fn = *reinterpret_cast<const u64*>(vtbl + 0x18ull);
+                    const u32 bucket = *reinterpret_cast<const u32*>(p + 0x14u);
+                    const bool is_point = (alloc_fn == kPointLightAllocFn) || bucket == 0x65u ||
+                                          bucket == 0x66u || bucket == 0x6au || bucket == 0x6bu;
+                    if (!is_point) {
+                        continue;
+                    }
+                    float pos_v_invr2[4]{};
+                    float diff_exp[4]{};
+                    float spec_luma[4]{};
+                    float pos_w[4]{};
+                    float radius = 0.0f;
+                    std::memcpy(pos_v_invr2, p + 0x20u, sizeof(pos_v_invr2));
+                    std::memcpy(diff_exp, p + 0x30u, sizeof(diff_exp));
+                    std::memcpy(spec_luma, p + 0x40u, sizeof(spec_luma));
+                    std::memcpy(&radius, p + 0x7cu, sizeof(float));
+                    std::memcpy(pos_w, p + 0x80u, sizeof(pos_w));
+                    const float inv_r2 = pos_v_invr2[3];
+                    if (!(radius > 1e-4f) || !std::isfinite(radius)) {
+                        if (std::isfinite(inv_r2) && inv_r2 > 1e-8f) {
+                            radius = 1.0f / std::sqrt(inv_r2);
+                        }
+                    }
+                    if (!std::isfinite(pos_w[0]) || !std::isfinite(pos_w[1]) ||
+                        !std::isfinite(pos_w[2])) {
+                        continue;
+                    }
+                    const float lr = std::max(diff_exp[0], spec_luma[0]);
+                    const float lg = std::max(diff_exp[1], spec_luma[1]);
+                    const float lb = std::max(diff_exp[2], spec_luma[2]);
+                    if (Vulkan::FireHeatHazeTracker::IsWarmFirePointLight(lr, lg, lb, radius)) {
+                        warm_fire_lights.push_back(
+                            Vulkan::WarmFireLight{pos_w[0], pos_w[1], pos_w[2], radius});
+                    }
+                }
+            }
+        }
+        Vulkan::FireHeatHazeTracker::Get().UpdateWarmFireLights(warm_fire_lights);
+        return;
+    }
+
+    std::vector<Vulkan::WarmFireLight> warm_fire_lights;
     auto publish_and_track = [&](Vulkan::ClusteredLightCpuSnapshot&& s) {
         if (!expect_empty) {
             g_clustered_captured_rbp = r->rbp;
+        }
+        if (fire_haze_on) {
+            Vulkan::FireHeatHazeTracker::Get().UpdateWarmFireLights(warm_fire_lights);
         }
         g_clustered_last_snap_seq = Vulkan::PublishClusteredLightSnapshotGlobal(std::move(s));
     };
@@ -5348,6 +5419,15 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
                 const bool muted = !(energy > 1e-6f);
                 if (muted) {
                     ++snap.count_muted;
+                } else if (fire_haze_on && std::isfinite(pos_w[0]) && std::isfinite(pos_w[1]) &&
+                           std::isfinite(pos_w[2])) {
+                    const float lr = std::max(diff_exp[0], spec_luma[0]);
+                    const float lg = std::max(diff_exp[1], spec_luma[1]);
+                    const float lb = std::max(diff_exp[2], spec_luma[2]);
+                    if (Vulkan::FireHeatHazeTracker::IsWarmFirePointLight(lr, lg, lb, radius)) {
+                        warm_fire_lights.push_back(
+                            Vulkan::WarmFireLight{pos_w[0], pos_w[1], pos_w[2], radius});
+                    }
                 }
                 if (shadowed) {
                     if (is_legacy) ++snap.count_sh_pt_leg;

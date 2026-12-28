@@ -11,6 +11,7 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <mutex>
 #include <span>
@@ -33,6 +34,13 @@ struct alignas(16) GpuFireHeatPlume {
     float height_params[4];  // x = plume height (meters), y = strength [0..1.5], z = speed_mult, w = seed
 };
 static_assert(sizeof(GpuFireHeatPlume) == 32);
+
+struct WarmFireLight {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float radius = 0.0f;
+};
 
 class FireHeatHazeTracker {
 public:
@@ -59,6 +67,42 @@ public:
     [[nodiscard]] static constexpr bool IsTrackedDraw(u64 vs_hash, u64 ps_hash) noexcept {
         return IsFireFlameDraw(vs_hash, ps_hash) || IsVanillaDistortDraw(vs_hash, ps_hash);
     }
+
+    /// True for genuinely warm orange-amber linear HDR fire PointLights (bonfires, braziers,
+    /// torches, fireplaces, sconces), rejecting pale ivory/white item-loot glows and cool lights.
+    [[nodiscard]] static inline bool IsWarmFirePointLight(float r, float g, float b,
+                                                          float radius) noexcept {
+        if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) ||
+            !std::isfinite(radius)) {
+            return false;
+        }
+        if (!(radius > 0.35f) || !(r > 0.05f)) {
+            return false;
+        }
+        const float g_pos = g > 0.0f ? g : 0.0f;
+        const float b_pos = b > 0.0f ? b : 0.0f;
+        return (r > b_pos * 1.75f) && (r > g_pos * 1.15f);
+    }
+
+    /// True for flame particles tinted strongly orange-amber in vertex color (e.g. grayscale fire
+    /// flipbooks, Molotovs, Fire Paper), distinguishing them from neutral/ivory non-fire wisps
+    /// (such as corpse item loot drops) that require warm PointLight corroboration.
+    [[nodiscard]] static inline bool IsStronglyWarmFlameColor(float r, float g, float b) noexcept {
+        if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
+            return false;
+        }
+        if (!(r > 0.08f)) {
+            return false;
+        }
+        const float g_pos = g > 0.0f ? g : 0.0f;
+        const float b_pos = b > 0.0f ? b : 0.0f;
+        return (r > b_pos * 1.65f) && (r > g_pos * 1.15f);
+    }
+
+    /// Updates the current frame's active warm fire PointLights captured on CPU 1 so pre-colored
+    /// orange bonfire flipbooks with white vertex colors stay active while unlit white/ivory
+    /// wisps (e.g. corpse item loot drops) never spawn false thermal heat haze.
+    void UpdateWarmFireLights(std::span<const WarmFireLight> lights) noexcept;
 
     /// True when bonfire 3D heat haze tracking should inspect fire draws (NativePostFX + Fire Heat Haze).
     [[nodiscard]] static bool Active() noexcept;
@@ -95,6 +139,7 @@ private:
         float half_w, half_h;
         float energy;
         bool is_large_core;
+        bool strongly_warm;
     };
 
     struct VanillaHazeCenter {
@@ -118,6 +163,10 @@ private:
     std::mutex stage_mu_;
     std::vector<RawParticle> stage_particles_;
     std::vector<VanillaHazeCenter> stage_vanilla_;
+
+    std::mutex lights_mu_;
+    std::vector<WarmFireLight> warm_lights_;
+    bool has_warm_lights_snapshot_ = false;
 
     std::mutex track_mu_;
     std::vector<TrackedPlume> tracked_;
