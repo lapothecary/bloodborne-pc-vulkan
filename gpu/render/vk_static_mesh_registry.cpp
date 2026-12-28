@@ -14,6 +14,7 @@
 #include "render/vk_bindless_registry.h"
 #include "render/vk_frame_capture.h"
 #include "shim/bb_golden_engine.h"
+#include "textures/texture_cache.h"
 #include "vulkan/instance.h"
 
 namespace Vulkan {
@@ -3083,7 +3084,7 @@ void StaticMeshRegistry::SnapshotVisibleGbufInstances(
 GbufMdiBisectInfo StaticMeshRegistry::BuildGbufMdiBisectInfo(
     u32 selected_ordinal, u32 inst_id, u32 total_visible, const u32* entity_states,
     const u8* live_mat_srcs, u32 live_mat_count, u32 lset_ucnt,
-    const BindlessRegistry& bindless) const noexcept {
+    const BindlessRegistry& bindless, VideoCore::TextureCache* texture_cache) const noexcept {
     GbufMdiBisectInfo info{};
     info.total_visible = total_visible;
     info.selected_ordinal = selected_ordinal;
@@ -3104,6 +3105,24 @@ GbufMdiBisectInfo StaticMeshRegistry::BuildGbufMdiBisectInfo(
     info.pso_bucket = cold.pso_bucket_id;
     info.index_count = mesh.index_count;
     info.mat_id = cold.material_id;
+    info.flver_mat_flags = cold.flver_mat_flags;
+    info.mesh_chunk_gen = mesh.chunk_gen;
+    info.inst_chunk_gen = inst.chunk_gen;
+    info.inst_flags = inst.flags;
+    info.inst_lod = static_cast<u8>(inst.lod_level & 0xFFu);
+    info.first_index = cold.ib_first_idx_orig;
+    info.vertex_offset = mesh.vertex_offset;
+    info.vb_stride = static_cast<u16>(mesh.vb_stride & 0xFFFFu);
+    if (inst.mesh_id < mesh_meta_.size()) {
+        const auto& mm = mesh_meta_[inst.mesh_id];
+        info.mesh_alive = mm.alive;
+        info.mesh_ref_count = mm.ref_count;
+        info.mesh_meta_mat_id = mm.material_id;
+        info.vb_va = mm.key.vb_va;
+        info.ib_va = mm.key.ib_va;
+        info.mat_key_hash = mm.key.mat_key_hash;
+        info.is_u32_index = mm.is_u32;
+    }
     if (entity_states && inst.entity_slot < kMaxStaticMeshEntities) {
         const u32 packed_mid = entity_states[kMaxStaticMeshEntities + (inst.entity_slot >> 2u)];
         info.live_mat_id_u8 = (packed_mid >> ((inst.entity_slot & 3u) * 8u)) & 0xFFu;
@@ -3120,8 +3139,8 @@ GbufMdiBisectInfo StaticMeshRegistry::BuildGbufMdiBisectInfo(
         info.dol2_slot = ecold.dol2_slot;
     }
 
-    const auto fill_tex = [](u16 slot, const BindlessTexSlotMeta& m,
-                             u64 key_va) noexcept -> GbufMdiBisectTexInfo {
+    const auto fill_tex = [&](u16 slot, const BindlessTexSlotMeta& m, u64 key_va, bool ksrgb,
+                              u16 lk_slot, u32 lk_depth) noexcept -> GbufMdiBisectTexInfo {
         GbufMdiBisectTexInfo t{};
         t.slot = slot;
         t.guest_va = (m.guest_addr != 0u) ? m.guest_addr : key_va;
@@ -3131,13 +3150,33 @@ GbufMdiBisectInfo StaticMeshRegistry::BuildGbufMdiBisectInfo(
         t.is_srgb = m.is_srgb;
         t.is_gpu_rt = m.is_gpu_rt;
         t.live = m.live;
+        t.lookup_slot = lk_slot;
+        t.lookup_depth = static_cast<u16>(std::min<u32>(lk_depth, 65535u));
+        if (texture_cache && t.guest_va != 0u) {
+            const bool eff_srgb = (m.guest_addr != 0u) ? (m.is_srgb != 0u) : ksrgb;
+            const auto diag =
+                texture_cache->InspectDirectAssetForBindlessDiag(t.guest_va, eff_srgb);
+            t.cache_overlaps = static_cast<u16>(std::min<u32>(diag.overlap_count, 65535u));
+            if (diag.found && diag.vk_view_handle != 0u && m.vk_view_handle != 0u) {
+                t.view_match = (diag.vk_view_handle == m.vk_view_handle) ? 1u : 0u;
+            } else {
+                t.view_match = 2u;
+            }
+        }
         return t;
     };
 
     const auto minsp = bindless.InspectMaterialSlots(cold.material_id);
+    info.mat_live = minsp.valid;
+    info.mat_dirty = minsp.material_dirty_pending;
+    info.mat_slot_state = minsp.slot_state;
+    info.mat_ref_count = minsp.ref_count;
     if (minsp.valid) {
         info.alpha_cutoff = minsp.entry.alpha_cutoff;
         info.dither_scale = minsp.entry.extra_params[3];
+        std::memcpy(info.albedo_scale, minsp.entry.albedo_scale, 16u);
+        std::memcpy(info.spec_rough, minsp.entry.spec_rough_params, 16u);
+        std::memcpy(info.uv_scale01, minsp.entry.uv_scale01, 16u);
         static constexpr std::array<u32, 9> kMap = {
             kMatTexDiffuse0, kMatTexNormal0, kMatTexSpec0,
             kMatTexShininess0, kMatTexDiffuse1, kMatTexNormal1,
@@ -3145,8 +3184,10 @@ GbufMdiBisectInfo StaticMeshRegistry::BuildGbufMdiBisectInfo(
         };
         for (u32 i = 0u; i < 9u; ++i) {
             const u32 ti = kMap[i];
-            info.mat_tex[i] =
-                fill_tex(minsp.entry.tex_slots[ti], minsp.slot_meta[ti], minsp.key.tex_guest_addrs[ti]);
+            const bool ksrgb = ((minsp.key.tex_srgb_mask >> ti) & 1u) != 0u;
+            info.mat_tex[i] = fill_tex(minsp.entry.tex_slots[ti], minsp.slot_meta[ti],
+                                       minsp.key.tex_guest_addrs[ti], ksrgb,
+                                       minsp.lookup_active_slot[ti], minsp.lookup_depth[ti]);
         }
         const u16 eff_dol1 = (info.dol1_slot != 0xFFFFu)
                                  ? info.dol1_slot
@@ -3154,16 +3195,33 @@ GbufMdiBisectInfo StaticMeshRegistry::BuildGbufMdiBisectInfo(
         const u16 eff_dol2 = (info.dol2_slot != 0xFFFFu)
                                  ? info.dol2_slot
                                  : minsp.entry.tex_slots[kMatTexLightmapDol2];
-        info.dol1_tex = fill_tex(eff_dol1, bindless.InspectTextureSlot(eff_dol1),
-                                 minsp.key.tex_guest_addrs[kMatTexLightmapDol1]);
-        info.dol2_tex = fill_tex(eff_dol2, bindless.InspectTextureSlot(eff_dol2),
-                                 minsp.key.tex_guest_addrs[kMatTexLightmapDol2]);
+        const auto m_dol1 = bindless.InspectTextureSlot(eff_dol1);
+        const auto m_dol2 = bindless.InspectTextureSlot(eff_dol2);
+        const u64 d1_va = (m_dol1.guest_addr != 0u) ? m_dol1.guest_addr
+                                                    : minsp.key.tex_guest_addrs[kMatTexLightmapDol1];
+        const u64 d2_va = (m_dol2.guest_addr != 0u) ? m_dol2.guest_addr
+                                                    : minsp.key.tex_guest_addrs[kMatTexLightmapDol2];
+        const auto lk1 = bindless.InspectTextureLookup(d1_va, m_dol1.is_srgb != 0u);
+        const auto lk2 = bindless.InspectTextureLookup(d2_va, m_dol2.is_srgb != 0u);
+        info.dol1_tex = fill_tex(eff_dol1, m_dol1, d1_va, m_dol1.is_srgb != 0u, lk1.active_slot,
+                                 lk1.lookup_depth);
+        info.dol2_tex = fill_tex(eff_dol2, m_dol2, d2_va, m_dol2.is_srgb != 0u, lk2.active_slot,
+                                 lk2.lookup_depth);
     } else {
+        std::memcpy(info.albedo_scale, minsp.entry.albedo_scale, 16u);
+        std::memcpy(info.spec_rough, minsp.entry.spec_rough_params, 16u);
+        std::memcpy(info.uv_scale01, minsp.entry.uv_scale01, 16u);
         if (info.dol1_slot != 0xFFFFu) {
-            info.dol1_tex = fill_tex(info.dol1_slot, bindless.InspectTextureSlot(info.dol1_slot), 0u);
+            const auto m1 = bindless.InspectTextureSlot(info.dol1_slot);
+            const auto lk1 = bindless.InspectTextureLookup(m1.guest_addr, m1.is_srgb != 0u);
+            info.dol1_tex = fill_tex(info.dol1_slot, m1, 0u, m1.is_srgb != 0u, lk1.active_slot,
+                                     lk1.lookup_depth);
         }
         if (info.dol2_slot != 0xFFFFu) {
-            info.dol2_tex = fill_tex(info.dol2_slot, bindless.InspectTextureSlot(info.dol2_slot), 0u);
+            const auto m2 = bindless.InspectTextureSlot(info.dol2_slot);
+            const auto lk2 = bindless.InspectTextureLookup(m2.guest_addr, m2.is_srgb != 0u);
+            info.dol2_tex = fill_tex(info.dol2_slot, m2, 0u, m2.is_srgb != 0u, lk2.active_slot,
+                                     lk2.lookup_depth);
         }
     }
     return info;

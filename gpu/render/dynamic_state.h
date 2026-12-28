@@ -443,6 +443,13 @@ public:
     const Viewports& CurrentViewports() const {
         return viewports;
     }
+    bool CurrentDepthTest() const noexcept { return depth_test; }
+    bool CurrentDepthWrite() const noexcept { return depth_write; }
+    vk::CompareOp CurrentDepthCompare() const noexcept { return depth_compare; }
+    bool CurrentStencilTest() const noexcept { return stencil_test; }
+    u32 CurrentStencilRefFront() const noexcept { return stencil_reference[0]; }
+    u32 CurrentStencilWriteMaskFront() const noexcept { return stencil_write_mask[0]; }
+    u32 CurrentStencilCompareMaskFront() const noexcept { return stencil_compare_mask[0]; }
 
 private:
     u32 dirty = 0;

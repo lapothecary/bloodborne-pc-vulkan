@@ -76,11 +76,19 @@ struct BindlessMaterialInspectInfo {
     bool valid = false;
     bool material_dirty_pending = false;
     u32 mat_id = 0u;
+    u32 ref_count = 0u;
+    u8 slot_state = 0u; // 0=free, 1=live, 2=quarantined, 3=reserved
     GpuMaterialEntry entry{};
     BindlessMaterialKey key{};
     std::array<BindlessTexSlotMeta, kMatTexSlotCount> slot_meta{};
     std::array<u32, kMatTexSlotCount> lookup_depth{};
     std::array<u16, kMatTexSlotCount> lookup_active_slot{};
+};
+
+struct BindlessTexLookupDiag {
+    u16 active_slot = 0xFFFFu;
+    u32 lookup_depth = 0u;
+    BindlessTexSlotMeta meta{};
 };
 
 struct BindlessRegistrySnapshot {
@@ -262,6 +270,8 @@ public:
     [[nodiscard]] BindlessMaterialCbAuditSample SnapshotMaterialCbAudit() const noexcept;
     [[nodiscard]] BindlessMaterialInspectInfo InspectMaterialSlots(u32 mat_id) const noexcept;
     [[nodiscard]] BindlessTexSlotMeta InspectTextureSlot(u32 tex_slot) const noexcept;
+    [[nodiscard]] BindlessTexLookupDiag InspectTextureLookup(VAddr guest_addr,
+                                                             bool is_srgb) const noexcept;
     void InspectTextureSlotsBatch(const u16* tex_slots, BindlessTexSlotMeta* out_meta,
                                   size_t count) const noexcept;
     void LogAuditSummary(const char* reason = "periodic") const;

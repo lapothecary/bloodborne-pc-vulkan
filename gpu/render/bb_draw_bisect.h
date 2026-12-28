@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <vector>
@@ -14,6 +15,95 @@ extern std::atomic<bool> g_force_twosided_shadow;
 extern std::atomic<bool> g_last_draw_twosided;
 
 inline constexpr std::size_t kMaxPinnedDraws = 64u;
+inline constexpr std::size_t kMaxLegacyDrawTextures = 16u;
+
+struct LegacyDrawTexCapture {
+    u64 guest_va{0u};
+    u64 vk_view_handle{0u};
+    u32 width{0u};
+    u32 height{0u};
+    u8 slot_idx{0u};
+    u8 data_fmt{0u};
+    u8 num_fmt{0u};
+    u8 img_type{0u};
+    u8 mip_count{0u};
+    u8 is_srgb{0u};
+    u8 is_depth{0u};
+    u8 is_written{0u};
+};
+
+struct LegacyDrawTexInfo {
+    u64 guest_va{0u};
+    u64 bound_view_handle{0u};
+    u32 width{0u};
+    u32 height{0u};
+    u32 tc_vk_format{0u};
+    u16 bl_slot{0xFFFFu};
+    u16 bl_depth{0u};
+    u16 tc_overlaps{0u};
+    u8 slot_idx{0u};
+    u8 data_fmt{0u};
+    u8 num_fmt{0u};
+    u8 img_type{0u};
+    u8 mip_count{0u};
+    u8 is_srgb{0u};
+    u8 is_depth{0u};
+    u8 is_written{0u};
+    u8 bl_live{0u};
+    u8 bl_rt{0u};
+    u8 bl_view_match{2u}; // 0=MISMATCH, 1=EQ, 2=NA
+    u8 tc_found{0u};
+};
+
+struct LegacyDrawDetail {
+    bool valid{false};
+    u32 ordinal{0u};
+    u32 idx_cnt{0u};
+    u32 inst_cnt{1u};
+    u16 w{0u};
+    u16 h{0u};
+    u8 mrt{0u};
+    u8 cull{0u};
+    bool has_depth{false};
+    bool has_stencil{false};
+    bool proxy_active{false};
+
+    u64 vs{0u};
+    u64 ps{0u};
+    u64 hs{0u};
+    u64 ds{0u};
+    u64 gs{0u};
+
+    bool depth_test{false};
+    bool depth_write{false};
+    u8 depth_cmp{0u};
+    bool stencil_test{false};
+    u8 stencil_ref{0u};
+    u8 stencil_wmask{0u};
+    u8 stencil_cmask{0u};
+    bool blend0_enable{false};
+    u8 prim_type{0u};
+
+    bool is_indexed{false};
+    bool ib_u32{false};
+    u64 ib_va{0u};
+    u32 vertex_offset{0u};
+    u32 vb_count{0u};
+    std::array<u64, 4> vb_va{};
+    std::array<u32, 4> vb_stride{};
+
+    std::array<u64, 8> rt_va{};
+    std::array<u32, 8> rt_fmt{};
+    u64 db_va{0u};
+    u32 db_fmt{0u};
+
+    u32 tex_count{0u};
+    std::array<LegacyDrawTexInfo, kMaxLegacyDrawTextures> tex{};
+};
+
+void PublishLegacyDrawDetail(const LegacyDrawDetail& detail) noexcept;
+[[nodiscard]] LegacyDrawDetail SnapshotLegacyDrawDetail() noexcept;
+void ClearLegacyDrawDetail() noexcept;
 
 struct PinnedDrawKey {
     u64 vs{0u};

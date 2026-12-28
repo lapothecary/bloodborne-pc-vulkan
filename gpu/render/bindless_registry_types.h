@@ -427,6 +427,9 @@ public:
     [[nodiscard]] bool IsSlotLive(uint32_t slot) const noexcept {
         return slot < capacity_ && slot_state_[slot] == 1u;
     }
+    [[nodiscard]] uint8_t SlotState(uint32_t slot) const noexcept {
+        return slot < capacity_ ? slot_state_[slot] : 0u;
+    }
     [[nodiscard]] bool IsSlotReserved(uint32_t slot) const noexcept {
         return slot < reserved_slots_;
     }
@@ -878,6 +881,12 @@ public:
     }
     [[nodiscard]] bool IsLive(uint32_t mat_id) const noexcept {
         return mat_id < ref_counts_.size() && ref_counts_[mat_id] > 0u;
+    }
+    [[nodiscard]] uint32_t RefCountAt(uint32_t mat_id) const noexcept {
+        return mat_id < ref_counts_.size() ? ref_counts_[mat_id] : 0u;
+    }
+    [[nodiscard]] uint8_t SlotStateAt(uint32_t mat_id) const noexcept {
+        return alloc_.SlotState(mat_id);
     }
     [[nodiscard]] uint32_t LiveCount() const noexcept {
         return alloc_.LiveCount() + 1u; // +1 for immutable slot 0 default material

@@ -1103,12 +1103,14 @@ BindlessMaterialInspectInfo BindlessRegistry::InspectMaterialSlots(u32 mat_id) c
     if (!initialized_ || mat_id >= material_table_.Capacity()) {
         return out;
     }
+    out.ref_count = material_table_.RefCountAt(mat_id);
+    out.slot_state = material_table_.SlotStateAt(mat_id);
+    out.material_dirty_pending = material_table_.IsDirty(mat_id);
+    out.entry = material_table_.EntryAt(mat_id);
     if (mat_id != kBindlessDefaultMaterialSlot && !material_table_.IsLive(mat_id)) {
         return out;
     }
     out.valid = true;
-    out.material_dirty_pending = material_table_.IsDirty(mat_id);
-    out.entry = material_table_.EntryAt(mat_id);
     out.key = material_table_.KeyAt(mat_id);
     for (u32 i = 0; i < kMatTexSlotCount; ++i) {
         const u16 s = out.entry.tex_slots[i];
@@ -1132,6 +1134,27 @@ BindlessTexSlotMeta BindlessRegistry::InspectTextureSlot(u32 tex_slot) const noe
         return BindlessTexSlotMeta{};
     }
     return tex_slot_meta_[tex_slot];
+}
+
+BindlessTexLookupDiag BindlessRegistry::InspectTextureLookup(VAddr guest_addr,
+                                                             bool is_srgb) const noexcept {
+    BindlessTexLookupDiag out{};
+    if (guest_addr == 0u) {
+        return out;
+    }
+    std::scoped_lock lk{mutex_};
+    if (!initialized_) {
+        return out;
+    }
+    out.lookup_depth = tex_lookup_.KeyDepth(guest_addr, is_srgb);
+    const u32 slot = tex_lookup_.Lookup(guest_addr, is_srgb);
+    if (slot != kInvalidBindlessSlot && slot <= 0xFFFFu) {
+        out.active_slot = static_cast<u16>(slot);
+        if (slot < tex_slot_meta_.size()) {
+            out.meta = tex_slot_meta_[slot];
+        }
+    }
+    return out;
 }
 
 void BindlessRegistry::InspectTextureSlotsBatch(const u16* tex_slots, BindlessTexSlotMeta* out_meta,

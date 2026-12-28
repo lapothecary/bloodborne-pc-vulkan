@@ -30,6 +30,7 @@
 
 namespace VideoCore {
 struct Buffer;
+class TextureCache;
 namespace DirectBuffers {
 class Manager;
 } // namespace DirectBuffers
@@ -181,6 +182,10 @@ struct GbufMdiBisectTexInfo {
     u8 is_srgb{0};
     u8 is_gpu_rt{0};
     u8 live{0};
+    u16 lookup_slot{0xFFFFu};
+    u16 lookup_depth{0};
+    u16 cache_overlaps{0};
+    u8 view_match{2u}; // 0=MISMATCH, 1=EQ, 2=NA
 };
 
 struct GbufMdiBisectInfo {
@@ -193,6 +198,28 @@ struct GbufMdiBisectInfo {
     u32 pso_bucket{0};
     u32 index_count{0};
     u32 mat_id{0};
+    bool mat_live{false};
+    bool mat_dirty{false};
+    u8 mat_slot_state{0u}; // 0=free, 1=live, 2=quarantined, 3=reserved
+    u32 mat_ref_count{0u};
+    u32 mat_key_hash{0u};
+    u32 flver_mat_flags{0u};
+    bool mesh_alive{false};
+    u32 mesh_ref_count{0u};
+    u32 mesh_meta_mat_id{0u};
+    u32 mesh_chunk_gen{0u};
+    u32 inst_chunk_gen{0u};
+    u32 inst_flags{0u};
+    u8 inst_lod{0u};
+    u64 vb_va{0u};
+    u64 ib_va{0u};
+    u32 first_index{0u};
+    s32 vertex_offset{0};
+    u16 vb_stride{0u};
+    bool is_u32_index{false};
+    float albedo_scale[4]{1.0f, 1.0f, 1.0f, 0.0f};
+    float spec_rough[4]{1.0f, 1.0f, 1.0f, 0.0f};
+    float uv_scale01[4]{1.0f, 1.0f, 1.0f, 1.0f};
     u32 live_mat_id_u8{0xFFu};
     u32 static_mat_id_u8{0u};
     u8 lset_src{3u}; // 0=dir, 1=ex, 2=k0, 3=miss
@@ -398,7 +425,8 @@ public:
     [[nodiscard]] GbufMdiBisectInfo BuildGbufMdiBisectInfo(
         u32 selected_ordinal, u32 inst_id, u32 total_visible, const u32* entity_states,
         const u8* live_mat_srcs, u32 live_mat_count, u32 lset_ucnt,
-        const BindlessRegistry& bindless) const noexcept;
+        const BindlessRegistry& bindless,
+        VideoCore::TextureCache* texture_cache = nullptr) const noexcept;
     static void PublishGbufMdiBisectInfoGlobal(const GbufMdiBisectInfo& info) noexcept;
     [[nodiscard]] static GbufMdiBisectInfo SnapshotGbufMdiBisectInfoGlobal() noexcept;
     static void PublishGbufMdiBisectRangeGlobal(GbufMdiBisectRangeSnapshot range) noexcept;

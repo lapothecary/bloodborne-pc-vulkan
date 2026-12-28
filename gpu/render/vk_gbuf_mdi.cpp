@@ -100,9 +100,11 @@ VkGbufMdiPass* g_gbuf_mdi_active = nullptr;
 
 VkGbufMdiPass::VkGbufMdiPass(const Instance& instance_, Scheduler& scheduler_, Runtime& runtime_,
                              StaticMeshRegistry& registry_, BindlessRegistry& bindless_,
-                             PipelineCache* pipeline_cache)
+                             PipelineCache* pipeline_cache,
+                             VideoCore::TextureCache* texture_cache)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, registry{registry_},
-      bindless{bindless_}, pipeline_cache_{pipeline_cache}, mode_{GetGbufMdiMode()},
+      bindless{bindless_}, pipeline_cache_{pipeline_cache}, texture_cache_{texture_cache},
+      mode_{GetGbufMdiMode()},
       depth_prepass_env_enabled_{GetGbufDepthPrepassEnvEnabled()},
       depth_prepass_locked_off_{GetGbufDepthPrepassEnvLockedOff()} {
     if (depth_prepass_env_enabled_) {
@@ -2057,7 +2059,8 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             if (lo == hi) {
                 const auto info = registry.BuildGbufMdiBisectInfo(
                     lo, bisect_snapshot_insts_[lo - 1u], total_vis, ring.entity_state_mapped,
-                    scratch_live_mat_srcs_.get(), live_mat_count, lset_audit.unique_cnt, bindless);
+                    scratch_live_mat_srcs_.get(), live_mat_count, lset_audit.unique_cnt, bindless,
+                    texture_cache_);
                 StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(info);
                 GbufMdiBisectRangeSnapshot rng{};
                 rng.total_visible = total_vis;
@@ -2094,7 +2097,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                         rng.draws.push_back(registry.BuildGbufMdiBisectInfo(
                             ord, bisect_snapshot_insts_[ord - 1u], total_vis,
                             ring.entity_state_mapped, scratch_live_mat_srcs_.get(), live_mat_count,
-                            lset_audit.unique_cnt, bindless));
+                            lset_audit.unique_cnt, bindless, texture_cache_));
                     }
                     StaticMeshRegistry::PublishGbufMdiBisectRangeGlobal(std::move(rng));
                 }

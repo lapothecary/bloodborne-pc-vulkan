@@ -153,7 +153,8 @@ bool Rasterizer::TryBindTexturesFastOnHelper(const Shader::Info& stage,
     if (stage_img_cnt == 0u && stage_smp_cnt == 0u) {
         return true;
     }
-    if (ui_pass_started || !native_srv_fast_cache || !native_sampler_cache) {
+    if (ui_pass_started || !native_srv_fast_cache || !native_sampler_cache ||
+        BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed)) {
         return false;
     }
     if (image_infos.size() + stage_img_cnt + stage_smp_cnt > image_infos.capacity()) [[unlikely]] {
@@ -266,6 +267,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                               bool& barrier, bool on_helper, const Gcn::Image* override_sharps,
                               bool bind_samplers) {
     pending_portrait_sampler = VK_NULL_HANDLE;
+    const bool bisect_cap_ps =
+        (!on_helper && stage.sw_stage == Shader::SwStage::Fragment &&
+         BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed));
+    if (bisect_cap_ps) [[unlikely]] {
+        dbg_bisect_ps_tex_count = 0u;
+    }
     if (stage.images.empty()) {
         if (bind_samplers && !stage.samplers.empty()) {
             BB_SECTION(BindTextures);
@@ -275,6 +282,53 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     }
     BB_SECTION(BindTextures);
     const u32 first_image_idx = image_infos.size();
+    struct BisectPsTexScopeGuard {
+        Rasterizer* self;
+        const Shader::Info* st;
+        const PreparedStage* prep;
+        const Gcn::Image* ovr;
+        u32 base_info_idx;
+        ~BisectPsTexScopeGuard() noexcept {
+            if (!self) {
+                return;
+            }
+            const u32 n = static_cast<u32>(st->images.size());
+            const u32 cap = std::min<u32>(n, BbDrawBisect::kMaxLegacyDrawTextures);
+            u32 out_n = 0u;
+            for (u32 i = 0u; i < cap; ++i) {
+                const auto& res = st->images[i];
+                Gcn::Image ts = ovr ? ovr[i] : (prep ? prep->image_sharps[i] : res.GetSharp(*st));
+                u8 dummy_gen = 0u;
+                (void)VideoCore::DirectTextures::UnpackAndCleanSrv(ts, dummy_gen);
+                const u64 va = ts.Address();
+                if (va == 0u || !ts.Valid()) {
+                    continue;
+                }
+                BbDrawBisect::LegacyDrawTexCapture c{};
+                c.slot_idx = static_cast<u8>(i);
+                c.guest_va = va;
+                c.width = u32(ts.width) + 1u;
+                c.height = u32(ts.height) + 1u;
+                c.data_fmt = static_cast<u8>(ts.data_format);
+                c.num_fmt = static_cast<u8>(ts.num_format);
+                c.img_type = static_cast<u8>(ts.type);
+                c.mip_count = static_cast<u8>((ts.last_level >= ts.base_level)
+                                                  ? (ts.last_level - ts.base_level + 1u)
+                                                  : 1u);
+                c.is_srgb = (Gcn::NumberFormat(ts.num_format) == Gcn::NumberFormat::Srgb) ? 1u : 0u;
+                c.is_depth = res.is_depth ? 1u : 0u;
+                c.is_written = res.is_written ? 1u : 0u;
+                if (base_info_idx + i < self->image_infos.size()) {
+                    c.vk_view_handle = reinterpret_cast<u64>(
+                        static_cast<VkImageView>(self->image_infos[base_info_idx + i].imageView));
+                }
+                self->dbg_bisect_ps_tex[out_n++] = c;
+            }
+            self->dbg_bisect_ps_tex_count = out_n;
+        }
+    };
+    BisectPsTexScopeGuard bisect_ps_guard{
+        bisect_cap_ps ? this : nullptr, &stage, prepared, override_sharps, first_image_idx};
     TextureSet* set_slot = nullptr;
     u64 set_key = 0;
     std::array<Gcn::Image, TextureSet::MaxImages> local_image_sharps;
@@ -1535,6 +1589,44 @@ void Rasterizer::BindNativeTextures(
                                      vk::ImageLayout::eShaderReadOnlyOptimal);
         }
         if (fast_ok) {
+            if (stage.sw_stage == Shader::SwStage::Fragment &&
+                BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed)) [[unlikely]] {
+                const u32 cap =
+                    std::min<u32>(stage_img_cnt, BbDrawBisect::kMaxLegacyDrawTextures);
+                u32 out_n = 0u;
+                for (u32 i = 0u; i < cap; ++i) {
+                    const auto& sb = srvs[i];
+                    const u32 dw7 = sb.dw7_tag;
+                    const u16 uid = static_cast<u16>(dw7 & 0xFFFFu);
+                    const u8 gen8 = static_cast<u8>((dw7 >> 16) & 0xFFu);
+                    Gcn::Image ts{};
+                    if ((dw7 >> 24) == VideoCore::DirectTextures::kSrvTagMagic && uid != 0u &&
+                        VideoCore::DirectTextures::ReadNativeSrvByUid(uid, gen8, ts) &&
+                        ts.Address() != 0u && ts.Valid()) {
+                        BbDrawBisect::LegacyDrawTexCapture c{};
+                        c.slot_idx = static_cast<u8>(i);
+                        c.guest_va = ts.Address();
+                        c.width = u32(ts.width) + 1u;
+                        c.height = u32(ts.height) + 1u;
+                        c.data_fmt = static_cast<u8>(ts.data_format);
+                        c.num_fmt = static_cast<u8>(ts.num_format);
+                        c.img_type = static_cast<u8>(ts.type);
+                        c.mip_count = static_cast<u8>((ts.last_level >= ts.base_level)
+                                                          ? (ts.last_level - ts.base_level + 1u)
+                                                          : 1u);
+                        c.is_srgb =
+                            (Gcn::NumberFormat(ts.num_format) == Gcn::NumberFormat::Srgb) ? 1u : 0u;
+                        c.is_depth = stage.images[i].is_depth ? 1u : 0u;
+                        c.is_written = stage.images[i].is_written ? 1u : 0u;
+                        if (first_image_idx + i < image_infos.size()) {
+                            c.vk_view_handle = reinterpret_cast<u64>(static_cast<VkImageView>(
+                                image_infos[first_image_idx + i].imageView));
+                        }
+                        dbg_bisect_ps_tex[out_n++] = c;
+                    }
+                }
+                dbg_bisect_ps_tex_count = out_n;
+            }
             ++texture_set_hits;
             out_srv_fast += stage_img_cnt;
             BbStats::native_tex_hits.fetch_add(stage_img_cnt, std::memory_order_relaxed);

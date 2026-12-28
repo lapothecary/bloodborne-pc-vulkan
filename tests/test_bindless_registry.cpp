@@ -194,14 +194,17 @@ static void TestMaterialTableRefcountRetireAndPatch() {
     assert(mats.Acquire(k4, newly) == kBindlessDefaultMaterialSlot && !newly);
 
     // Release id1 twice (refcount 3 -> 2 -> 1): stays live and NOT quarantined.
+    assert(mats.RefCountAt(id1) == 3u && mats.SlotStateAt(id1) == 1u);
     assert(!mats.Release(id1, 10u));
     assert(!mats.Release(id1, 10u));
     assert(mats.IsLive(id1));
+    assert(mats.RefCountAt(id1) == 1u && mats.SlotStateAt(id1) == 1u);
     assert(mats.QuarantinedCount() == 0u);
 
     // Final release (1 -> 0): enters quarantine at tick 10, resets entry to default.
     assert(mats.Release(id1, 10u));
     assert(!mats.IsLive(id1));
+    assert(mats.RefCountAt(id1) == 0u && mats.SlotStateAt(id1) == 2u);
     assert(mats.QuarantinedCount() == 1u);
     assert(mats.EntryAt(id1).tex_slots[kMatTexDiffuse0] == kBindlessTexFallbackWhite);
 
@@ -211,9 +214,11 @@ static void TestMaterialTableRefcountRetireAndPatch() {
 
     // At tick 10, id1 is reclaimed and reused for k4!
     assert(mats.ReclaimCompleted(10u) == 1u);
+    assert(mats.SlotStateAt(id1) == 0u);
     assert(mats.TotalReclaimed() == 1u);
     const uint32_t id4 = mats.Acquire(k4, newly);
     assert(id4 == id1 && newly);
+    assert(mats.RefCountAt(id4) == 1u && mats.SlotStateAt(id4) == 1u);
 
     // Dirty batch pops in ascending sorted order for contiguous vkCmdCopyBuffer coalescing.
     mats.PopDirtyBatch(16u, dirty);

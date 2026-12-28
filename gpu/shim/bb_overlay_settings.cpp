@@ -3315,6 +3315,9 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                 ? "pure+rt"
                                 : (binfo.is_pure_gbuf ? "pure"
                                                       : (binfo.in_rt_gbuf_tbl ? "rt" : "none"));
+                        static constexpr const char* kMatStateNames[4] = {"free", "live", "quar", "rsv"};
+                        static constexpr const char* kViewMatchNames[3] = {"MISMATCH", "EQ", "NA"};
+                        const char* mstate_str = kMatStateNames[binfo.mat_slot_state & 3u];
                         ImGui::Text("MDI #%u/%u: inst=%u eslot=%u mesh=%u bkt=%u idx=%u mat=%u "
                                     "lset=%u(st=%u src=%s ucnt=%u) skip=%s dol=(%u,%u)%s",
                                     binfo.selected_ordinal, binfo.total_visible, binfo.inst_id,
@@ -3324,6 +3327,25 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                     static_cast<unsigned>(binfo.dol1_slot),
                                     static_cast<unsigned>(binfo.dol2_slot),
                                     (binfo.pso_bucket == 4u) ? " [Cutout1L]" : "");
+                        ImGui::TextColored(
+                            binfo.mat_live ? ImVec4(0.65f, 0.90f, 0.72f, 1.0f)
+                                           : ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
+                            "  State: mat(live=%u st=%s ref=%u dirty=%u hash=0x%08x flver=0x%x) "
+                            "mesh(alive=%u ref=%u m_mat=%u cgen=%u/%u lod=%u)",
+                            binfo.mat_live ? 1u : 0u, mstate_str, binfo.mat_ref_count,
+                            binfo.mat_dirty ? 1u : 0u, binfo.mat_key_hash, binfo.flver_mat_flags,
+                            binfo.mesh_alive ? 1u : 0u, binfo.mesh_ref_count, binfo.mesh_meta_mat_id,
+                            binfo.mesh_chunk_gen, binfo.inst_chunk_gen,
+                            static_cast<unsigned>(binfo.inst_lod));
+                        ImGui::TextDisabled(
+                            "  Geo  : vb=0x%llx(str=%u) ib=0x%llx(%s first=%u voff=%d) "
+                            "alb=(%.2f,%.2f,%.2f,%.2f)",
+                            static_cast<unsigned long long>(binfo.vb_va),
+                            static_cast<unsigned>(binfo.vb_stride),
+                            static_cast<unsigned long long>(binfo.ib_va),
+                            binfo.is_u32_index ? "u32" : "u16", binfo.first_index,
+                            binfo.vertex_offset, binfo.albedo_scale[0], binfo.albedo_scale[1],
+                            binfo.albedo_scale[2], binfo.albedo_scale[3]);
                         if (binfo.pso_bucket == 4u) {
                             ImGui::TextDisabled("  Cutout: aref=%.3f dth=%.3f", binfo.alpha_cutoff,
                                                 binfo.dither_scale);
@@ -3343,33 +3365,56 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                 continue;
                             }
                             const auto& t = binfo.mat_tex[ti];
-                            ImGui::TextDisabled("  %-5s: slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
-                                                kTexNames[ti], static_cast<unsigned>(t.slot),
-                                                static_cast<unsigned long long>(t.guest_va), t.width,
-                                                t.height, t.vk_format, static_cast<unsigned>(t.is_srgb),
-                                                static_cast<unsigned>(t.is_gpu_rt),
-                                                static_cast<unsigned>(t.live));
+                            const bool bad = (t.view_match == 0u ||
+                                              (t.lookup_slot != 0xFFFFu && t.lookup_slot != t.slot));
+                            ImGui::TextColored(
+                                bad ? ImVec4(1.0f, 0.45f, 0.35f, 1.0f)
+                                    : ImVec4(0.62f, 0.66f, 0.72f, 1.0f),
+                                "  %-5s: slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u "
+                                "lk=%u(d=%u) tc_n=%u leg=%s",
+                                kTexNames[ti], static_cast<unsigned>(t.slot),
+                                static_cast<unsigned long long>(t.guest_va), t.width, t.height,
+                                t.vk_format, static_cast<unsigned>(t.is_srgb),
+                                static_cast<unsigned>(t.is_gpu_rt), static_cast<unsigned>(t.live),
+                                static_cast<unsigned>(t.lookup_slot),
+                                static_cast<unsigned>(t.lookup_depth),
+                                static_cast<unsigned>(t.cache_overlaps),
+                                kViewMatchNames[t.view_match < 3u ? t.view_match : 2u]);
                         }
-                        ImGui::TextDisabled("  DOL1 : slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
-                                            static_cast<unsigned>(binfo.dol1_tex.slot),
-                                            static_cast<unsigned long long>(binfo.dol1_tex.guest_va),
-                                            binfo.dol1_tex.width, binfo.dol1_tex.height,
-                                            binfo.dol1_tex.vk_format,
-                                            static_cast<unsigned>(binfo.dol1_tex.is_srgb),
-                                            static_cast<unsigned>(binfo.dol1_tex.is_gpu_rt),
-                                            static_cast<unsigned>(binfo.dol1_tex.live));
-                        ImGui::TextDisabled("  DOL2 : slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
-                                            static_cast<unsigned>(binfo.dol2_tex.slot),
-                                            static_cast<unsigned long long>(binfo.dol2_tex.guest_va),
-                                            binfo.dol2_tex.width, binfo.dol2_tex.height,
-                                            binfo.dol2_tex.vk_format,
-                                            static_cast<unsigned>(binfo.dol2_tex.is_srgb),
-                                            static_cast<unsigned>(binfo.dol2_tex.is_gpu_rt),
-                                            static_cast<unsigned>(binfo.dol2_tex.live));
+                        ImGui::TextDisabled(
+                            "  DOL1 : slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u "
+                            "lk=%u(d=%u) tc_n=%u leg=%s",
+                            static_cast<unsigned>(binfo.dol1_tex.slot),
+                            static_cast<unsigned long long>(binfo.dol1_tex.guest_va),
+                            binfo.dol1_tex.width, binfo.dol1_tex.height, binfo.dol1_tex.vk_format,
+                            static_cast<unsigned>(binfo.dol1_tex.is_srgb),
+                            static_cast<unsigned>(binfo.dol1_tex.is_gpu_rt),
+                            static_cast<unsigned>(binfo.dol1_tex.live),
+                            static_cast<unsigned>(binfo.dol1_tex.lookup_slot),
+                            static_cast<unsigned>(binfo.dol1_tex.lookup_depth),
+                            static_cast<unsigned>(binfo.dol1_tex.cache_overlaps),
+                            kViewMatchNames[binfo.dol1_tex.view_match < 3u
+                                                ? binfo.dol1_tex.view_match
+                                                : 2u]);
+                        ImGui::TextDisabled(
+                            "  DOL2 : slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u "
+                            "lk=%u(d=%u) tc_n=%u leg=%s",
+                            static_cast<unsigned>(binfo.dol2_tex.slot),
+                            static_cast<unsigned long long>(binfo.dol2_tex.guest_va),
+                            binfo.dol2_tex.width, binfo.dol2_tex.height, binfo.dol2_tex.vk_format,
+                            static_cast<unsigned>(binfo.dol2_tex.is_srgb),
+                            static_cast<unsigned>(binfo.dol2_tex.is_gpu_rt),
+                            static_cast<unsigned>(binfo.dol2_tex.live),
+                            static_cast<unsigned>(binfo.dol2_tex.lookup_slot),
+                            static_cast<unsigned>(binfo.dol2_tex.lookup_depth),
+                            static_cast<unsigned>(binfo.dol2_tex.cache_overlaps),
+                            kViewMatchNames[binfo.dol2_tex.view_match < 3u
+                                                ? binfo.dol2_tex.view_match
+                                                : 2u]);
                         auto format_mdi_bisect_report = [&]() {
                             std::string out;
-                            out.reserve(1024u);
-                            char line[320];
+                            out.reserve(1536u);
+                            char line[384];
                             std::snprintf(
                                 line, sizeof(line),
                                 "[GbufMdiBisect] #%u/%u inst=%u eslot=%u mesh=%u bkt=%u idx=%u mat=%u "
@@ -3381,6 +3426,31 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                 binfo.in_rt_gbuf_tbl ? 1u : 0u,
                                 static_cast<unsigned>(binfo.dol1_slot),
                                 static_cast<unsigned>(binfo.dol2_slot));
+                            out += line;
+                            std::snprintf(
+                                line, sizeof(line),
+                                "  [GbufMdiBisect] State mat(live=%u st=%s ref=%u dirty=%u hash=0x%08x "
+                                "flver=0x%x) mesh(alive=%u ref=%u m_mat=%u cgen=%u/%u lod=%u fl=0x%x)\n",
+                                binfo.mat_live ? 1u : 0u, mstate_str, binfo.mat_ref_count,
+                                binfo.mat_dirty ? 1u : 0u, binfo.mat_key_hash, binfo.flver_mat_flags,
+                                binfo.mesh_alive ? 1u : 0u, binfo.mesh_ref_count,
+                                binfo.mesh_meta_mat_id, binfo.mesh_chunk_gen, binfo.inst_chunk_gen,
+                                static_cast<unsigned>(binfo.inst_lod), binfo.inst_flags);
+                            out += line;
+                            std::snprintf(
+                                line, sizeof(line),
+                                "  [GbufMdiBisect] Geo vb=0x%llx(str=%u) ib=0x%llx(%s first=%u voff=%d) "
+                                "alb=(%.3f,%.3f,%.3f,%.3f) spec=(%.3f,%.3f,%.3f,%.3f) "
+                                "uv01=(%.2f,%.2f,%.2f,%.2f)\n",
+                                static_cast<unsigned long long>(binfo.vb_va),
+                                static_cast<unsigned>(binfo.vb_stride),
+                                static_cast<unsigned long long>(binfo.ib_va),
+                                binfo.is_u32_index ? "u32" : "u16", binfo.first_index,
+                                binfo.vertex_offset, binfo.albedo_scale[0], binfo.albedo_scale[1],
+                                binfo.albedo_scale[2], binfo.albedo_scale[3], binfo.spec_rough[0],
+                                binfo.spec_rough[1], binfo.spec_rough[2], binfo.spec_rough[3],
+                                binfo.uv_scale01[0], binfo.uv_scale01[1], binfo.uv_scale01[2],
+                                binfo.uv_scale01[3]);
                             out += line;
                             if (binfo.pso_bucket == 4u) {
                                 std::snprintf(line, sizeof(line),
@@ -3395,29 +3465,49 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                 const auto& t = binfo.mat_tex[ti];
                                 std::snprintf(
                                     line, sizeof(line),
-                                    "  [GbufMdiBisect] %-5s slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u\n",
+                                    "  [GbufMdiBisect] %-5s slot=%u va=0x%llx %ux%u fmt=%u srgb=%u "
+                                    "rt=%u live=%u lk=%u(d=%u) tc_n=%u leg=%s\n",
                                     kTexNames[ti], static_cast<unsigned>(t.slot),
                                     static_cast<unsigned long long>(t.guest_va), t.width, t.height,
                                     t.vk_format, static_cast<unsigned>(t.is_srgb),
-                                    static_cast<unsigned>(t.is_gpu_rt), static_cast<unsigned>(t.live));
+                                    static_cast<unsigned>(t.is_gpu_rt),
+                                    static_cast<unsigned>(t.live),
+                                    static_cast<unsigned>(t.lookup_slot),
+                                    static_cast<unsigned>(t.lookup_depth),
+                                    static_cast<unsigned>(t.cache_overlaps),
+                                    kViewMatchNames[t.view_match < 3u ? t.view_match : 2u]);
                                 out += line;
                             }
                             std::snprintf(
                                 line, sizeof(line),
-                                "  [GbufMdiBisect] DOL1  slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u\n"
-                                "  [GbufMdiBisect] DOL2  slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
+                                "  [GbufMdiBisect] DOL1  slot=%u va=0x%llx %ux%u fmt=%u srgb=%u "
+                                "rt=%u live=%u lk=%u(d=%u) tc_n=%u leg=%s\n"
+                                "  [GbufMdiBisect] DOL2  slot=%u va=0x%llx %ux%u fmt=%u srgb=%u "
+                                "rt=%u live=%u lk=%u(d=%u) tc_n=%u leg=%s",
                                 static_cast<unsigned>(binfo.dol1_tex.slot),
                                 static_cast<unsigned long long>(binfo.dol1_tex.guest_va),
                                 binfo.dol1_tex.width, binfo.dol1_tex.height, binfo.dol1_tex.vk_format,
                                 static_cast<unsigned>(binfo.dol1_tex.is_srgb),
                                 static_cast<unsigned>(binfo.dol1_tex.is_gpu_rt),
                                 static_cast<unsigned>(binfo.dol1_tex.live),
+                                static_cast<unsigned>(binfo.dol1_tex.lookup_slot),
+                                static_cast<unsigned>(binfo.dol1_tex.lookup_depth),
+                                static_cast<unsigned>(binfo.dol1_tex.cache_overlaps),
+                                kViewMatchNames[binfo.dol1_tex.view_match < 3u
+                                                    ? binfo.dol1_tex.view_match
+                                                    : 2u],
                                 static_cast<unsigned>(binfo.dol2_tex.slot),
                                 static_cast<unsigned long long>(binfo.dol2_tex.guest_va),
                                 binfo.dol2_tex.width, binfo.dol2_tex.height, binfo.dol2_tex.vk_format,
                                 static_cast<unsigned>(binfo.dol2_tex.is_srgb),
                                 static_cast<unsigned>(binfo.dol2_tex.is_gpu_rt),
-                                static_cast<unsigned>(binfo.dol2_tex.live));
+                                static_cast<unsigned>(binfo.dol2_tex.live),
+                                static_cast<unsigned>(binfo.dol2_tex.lookup_slot),
+                                static_cast<unsigned>(binfo.dol2_tex.lookup_depth),
+                                static_cast<unsigned>(binfo.dol2_tex.cache_overlaps),
+                                kViewMatchNames[binfo.dol2_tex.view_match < 3u
+                                                    ? binfo.dol2_tex.view_match
+                                                    : 2u]);
                             out += line;
                             return out;
                         };
@@ -3788,6 +3878,9 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     const u32 sel_idx = s.dbg_sel_idx_cnt.load(std::memory_order_relaxed);
                     if (dmin >= 1 && sel_idx > 0u) {
                         static constexpr const char* kCullNames[4] = {"None", "Front", "Back", "Front+Back"};
+                        static constexpr const char* kEqNames[3] = {"MISMATCH", "EQ", "NA"};
+                        static constexpr const char* kCmpNames[8] = {
+                            "Never", "Less", "Eq", "LEq", "Greater", "NEq", "GEq", "Always"};
                         const u64 sel_vs = s.dbg_sel_vs.load(std::memory_order_relaxed);
                         const u64 sel_ps = s.dbg_sel_ps.load(std::memory_order_relaxed);
                         const u32 sel_inst = s.dbg_sel_inst_cnt.load(std::memory_order_relaxed);
@@ -3800,36 +3893,175 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                         const u16 loc_r = s.dbg_sel_local_max_res.load(std::memory_order_relaxed);
                         const u8 csm_c = s.dbg_sel_csm_cull.load(std::memory_order_relaxed);
                         const u8 loc_c = s.dbg_sel_local_cull.load(std::memory_order_relaxed);
+                        const auto ldet = Vulkan::BbDrawBisect::SnapshotLegacyDrawDetail();
+                        const bool has_det = ldet.valid && ldet.idx_cnt == sel_idx &&
+                                             ldet.vs == sel_vs && ldet.ps == sel_ps;
                         ImGui::TextColored(
                             ImVec4(0.85f, 0.92f, 1.0f, 1.0f),
-                            "Draw #%d: idx=%u (inst=%u) | %ux%u [%u MRT] | cull=%s",
+                            "Draw #%d: idx=%u (inst=%u) | %ux%u [%u MRT%s] | cull=%s",
                             dmin, sel_idx, sel_inst, unsigned(sel_w), unsigned(sel_h),
-                            unsigned(sel_mrt), kCullNames[sel_cull & 3u]);
-                        ImGui::TextDisabled("VS=%016llx  PS=%016llx",
-                                            static_cast<unsigned long long>(sel_vs),
-                                            static_cast<unsigned long long>(sel_ps));
+                            unsigned(sel_mrt),
+                            (has_det && ldet.proxy_active) ? " proxy" : "",
+                            kCullNames[sel_cull & 3u]);
+                        if (has_det && (ldet.hs != 0u || ldet.ds != 0u || ldet.gs != 0u)) {
+                            ImGui::TextColored(
+                                ImVec4(1.0f, 0.80f, 0.40f, 1.0f),
+                                "VS=%016llx PS=%016llx HS=%016llx DS=%016llx GS=%016llx",
+                                static_cast<unsigned long long>(sel_vs),
+                                static_cast<unsigned long long>(sel_ps),
+                                static_cast<unsigned long long>(ldet.hs),
+                                static_cast<unsigned long long>(ldet.ds),
+                                static_cast<unsigned long long>(ldet.gs));
+                        } else {
+                            ImGui::TextDisabled("VS=%016llx  PS=%016llx",
+                                                static_cast<unsigned long long>(sel_vs),
+                                                static_cast<unsigned long long>(sel_ps));
+                        }
+                        if (has_det) {
+                            ImGui::TextDisabled(
+                                "State: depth(en=%u wr=%u %s) st(en=%u ref=0x%02x wm=0x%02x cm=0x%02x) "
+                                "blend0=%u prim=%u",
+                                ldet.depth_test ? 1u : 0u, ldet.depth_write ? 1u : 0u,
+                                kCmpNames[ldet.depth_cmp & 7u], ldet.stencil_test ? 1u : 0u,
+                                unsigned(ldet.stencil_ref), unsigned(ldet.stencil_wmask),
+                                unsigned(ldet.stencil_cmask), ldet.blend0_enable ? 1u : 0u,
+                                unsigned(ldet.prim_type));
+                            if (ldet.vb_count > 0u || ldet.is_indexed) {
+                                ImGui::TextDisabled(
+                                    "Geo  : ib=0x%llx(%s voff=%u) VB0=0x%llx(str=%u)%s",
+                                    static_cast<unsigned long long>(ldet.ib_va),
+                                    ldet.is_indexed ? (ldet.ib_u32 ? "u32" : "u16") : "non-idx",
+                                    ldet.vertex_offset,
+                                    static_cast<unsigned long long>(ldet.vb_va[0]),
+                                    ldet.vb_stride[0],
+                                    (ldet.vb_count > 1u) ? " (+more VBs in Copy)" : "");
+                            }
+                            for (u32 ti = 0u; ti < ldet.tex_count; ++ti) {
+                                const auto& t = ldet.tex[ti];
+                                const bool bad = (t.bl_view_match == 0u);
+                                ImGui::TextColored(
+                                    bad ? ImVec4(1.0f, 0.45f, 0.35f, 1.0f)
+                                        : ImVec4(0.62f, 0.66f, 0.72f, 1.0f),
+                                    "  t#%-2u: va=0x%012llx %ux%u df=%u nf=%u srgb=%u m=%u | "
+                                    "bl=%u(d=%u live=%u rt=%u) tc_n=%u eq=%s",
+                                    unsigned(t.slot_idx),
+                                    static_cast<unsigned long long>(t.guest_va), t.width, t.height,
+                                    unsigned(t.data_fmt), unsigned(t.num_fmt),
+                                    unsigned(t.is_srgb), unsigned(t.mip_count),
+                                    unsigned(t.bl_slot), unsigned(t.bl_depth),
+                                    unsigned(t.bl_live), unsigned(t.bl_rt),
+                                    unsigned(t.tc_overlaps),
+                                    kEqNames[t.bl_view_match < 3u ? t.bl_view_match : 2u]);
+                            }
+                        }
                         ImGui::TextColored(
                             (csm_h > 0u || loc_h > 0u) ? ImVec4(0.45f, 0.95f, 0.55f, 1.0f)
                                                        : ImVec4(1.0f, 0.55f, 0.35f, 1.0f),
                             "Shadow check (same idx=%u): CSM=%u (%s) | LocalShadow=%u (max %upx, %s)",
                             sel_idx, unsigned(csm_h), (csm_c < 4u) ? kCullNames[csm_c] : "-",
                             unsigned(loc_h), unsigned(loc_r), (loc_c < 4u) ? kCullNames[loc_c] : "-");
+                        auto format_legacy_bisect_report = [&]() {
+                            std::string out;
+                            out.reserve(2048u);
+                            char line[512];
+                            std::snprintf(
+                                line, sizeof(line),
+                                "[LegacyDrawBisect] #%d idx=%u inst=%u | %ux%u [%u MRT D=%u S=%u proxy=%u] | cull=%s\n"
+                                "  [LegacyDrawBisect] Shaders VS=%016llx PS=%016llx HS=%016llx DS=%016llx GS=%016llx\n",
+                                dmin, sel_idx, sel_inst, unsigned(sel_w), unsigned(sel_h),
+                                unsigned(sel_mrt),
+                                has_det ? (ldet.has_depth ? 1u : 0u) : 0u,
+                                has_det ? (ldet.has_stencil ? 1u : 0u) : 0u,
+                                has_det ? (ldet.proxy_active ? 1u : 0u) : 0u,
+                                kCullNames[sel_cull & 3u],
+                                static_cast<unsigned long long>(sel_vs),
+                                static_cast<unsigned long long>(sel_ps),
+                                static_cast<unsigned long long>(has_det ? ldet.hs : 0u),
+                                static_cast<unsigned long long>(has_det ? ldet.ds : 0u),
+                                static_cast<unsigned long long>(has_det ? ldet.gs : 0u));
+                            out += line;
+                            if (has_det) {
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "  [LegacyDrawBisect] State depth(en=%u wr=%u cmp=%s) "
+                                    "stencil(en=%u ref=0x%02x wm=0x%02x cm=0x%02x) blend0=%u prim=%u\n",
+                                    ldet.depth_test ? 1u : 0u, ldet.depth_write ? 1u : 0u,
+                                    kCmpNames[ldet.depth_cmp & 7u], ldet.stencil_test ? 1u : 0u,
+                                    unsigned(ldet.stencil_ref), unsigned(ldet.stencil_wmask),
+                                    unsigned(ldet.stencil_cmask), ldet.blend0_enable ? 1u : 0u,
+                                    unsigned(ldet.prim_type));
+                                out += line;
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "  [LegacyDrawBisect] Geo idx=%s ib=0x%llx(%s) voff=%u",
+                                    ldet.is_indexed ? "1" : "0",
+                                    static_cast<unsigned long long>(ldet.ib_va),
+                                    ldet.ib_u32 ? "u32" : "u16", ldet.vertex_offset);
+                                out += line;
+                                for (u32 vi = 0u; vi < ldet.vb_count && vi < 4u; ++vi) {
+                                    std::snprintf(line, sizeof(line), " VB%u=0x%llx(str=%u)", vi,
+                                                  static_cast<unsigned long long>(ldet.vb_va[vi]),
+                                                  ldet.vb_stride[vi]);
+                                    out += line;
+                                }
+                                out += "\n";
+                                out += "  [LegacyDrawBisect] Targets";
+                                for (u32 ci = 0u; ci < 8u; ++ci) {
+                                    if (ldet.rt_va[ci] != 0u || ldet.rt_fmt[ci] != 0u) {
+                                        std::snprintf(
+                                            line, sizeof(line), " RT%u(va=0x%llx fmt=%u)", ci,
+                                            static_cast<unsigned long long>(ldet.rt_va[ci]),
+                                            ldet.rt_fmt[ci]);
+                                        out += line;
+                                    }
+                                }
+                                if (ldet.db_va != 0u || ldet.db_fmt != 0u) {
+                                    std::snprintf(line, sizeof(line), " DB(va=0x%llx fmt=%u)",
+                                                  static_cast<unsigned long long>(ldet.db_va),
+                                                  ldet.db_fmt);
+                                    out += line;
+                                }
+                                out += "\n";
+                                for (u32 ti = 0u; ti < ldet.tex_count; ++ti) {
+                                    const auto& t = ldet.tex[ti];
+                                    std::snprintf(
+                                        line, sizeof(line),
+                                        "  [LegacyDrawBisect] t#%-2u va=0x%llx %ux%u df=%u nf=%u "
+                                        "srgb=%u type=%u mips=%u wr=%u dep=%u | bl=%u(d=%u live=%u "
+                                        "rt=%u) tc_n=%u tc_fmt=%u eq=%s\n",
+                                        unsigned(t.slot_idx),
+                                        static_cast<unsigned long long>(t.guest_va), t.width,
+                                        t.height, unsigned(t.data_fmt), unsigned(t.num_fmt),
+                                        unsigned(t.is_srgb), unsigned(t.img_type),
+                                        unsigned(t.mip_count), unsigned(t.is_written),
+                                        unsigned(t.is_depth), unsigned(t.bl_slot),
+                                        unsigned(t.bl_depth), unsigned(t.bl_live),
+                                        unsigned(t.bl_rt), unsigned(t.tc_overlaps), t.tc_vk_format,
+                                        kEqNames[t.bl_view_match < 3u ? t.bl_view_match : 2u]);
+                                    out += line;
+                                }
+                            }
+                            std::snprintf(
+                                line, sizeof(line),
+                                "  [LegacyDrawBisect] Shadow(idx=%u): CSM=%u (%s) | LocalShadow=%u (max %upx, %s)",
+                                sel_idx, unsigned(csm_h), (csm_c < 4u) ? kCullNames[csm_c] : "-",
+                                unsigned(loc_h), unsigned(loc_r),
+                                (loc_c < 4u) ? kCullNames[loc_c] : "-");
+                            out += line;
+                            return out;
+                        };
+                        if (ImGui::Button(BbSettings::MenuText("Log to stderr##legacy_bisect",
+                                                               "Записать в stderr##legacy_bisect"))) {
+                            const std::string report = format_legacy_bisect_report();
+                            std::fprintf(stderr, "%s\n", report.c_str());
+                            std::fflush(stderr);
+                        }
+                        ImGui::SameLine();
                         static double copied_until = 0.0;
                         if (ImGui::Button(BbSettings::MenuText("Copy Selected##legacy_bisect",
                                                                "Копировать выбранный##legacy_bisect"))) {
-                            char clip[512];
-                            std::snprintf(
-                                clip, sizeof(clip),
-                                "Draw #%d: idx=%u (inst=%u) | %ux%u [%u MRT] | cull=%s\n"
-                                "VS=%016llx PS=%016llx\n"
-                                "Shadow check (idx=%u): CSM=%u (%s) | LocalShadow=%u (max %upx, %s)",
-                                dmin, sel_idx, sel_inst, unsigned(sel_w), unsigned(sel_h),
-                                unsigned(sel_mrt), kCullNames[sel_cull & 3u],
-                                static_cast<unsigned long long>(sel_vs),
-                                static_cast<unsigned long long>(sel_ps), sel_idx, unsigned(csm_h),
-                                (csm_c < 4u) ? kCullNames[csm_c] : "-", unsigned(loc_h),
-                                unsigned(loc_r), (loc_c < 4u) ? kCullNames[loc_c] : "-");
-                            ImGui::SetClipboardText(clip);
+                            const std::string report = format_legacy_bisect_report();
+                            ImGui::SetClipboardText(report.c_str());
                             copied_until = ImGui::GetTime() + 1.5;
                         }
                         if (ImGui::GetTime() < copied_until) {

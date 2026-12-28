@@ -1092,7 +1092,9 @@ private:
     void MarkPassDirect(const GraphicsPipeline* pipeline, const RenderState& state,
                         bool will_begin, u32 num_indices, u32 num_instances);
     bool CheckDebugDrawBisect(const GraphicsPipeline* pipeline, const RenderState* state,
-                              u32 num_indices, u32 num_instances) noexcept;
+                              u32 num_indices, u32 num_instances, bool is_indexed = false,
+                              VAddr ib_va = 0u, bool ib_u32 = false,
+                              u32 first_vertex = 0u) noexcept;
     void FinalizeDebugDrawBisectFrame() noexcept;
     void BindVertexBuffers(const GraphicsPipeline* pipeline,
                            const PreparedDraw* prepared = nullptr);
@@ -1974,6 +1976,10 @@ private:
     bool dbg_bisect_log_frame = false;
     u64 dbg_bisect_pin_epoch = 0;
     u32 dbg_bisect_pin_count = 0;
+    bool dbg_bisect_detail_captured = false;
+    u32 dbg_bisect_ps_tex_count = 0;
+    std::array<BbDrawBisect::LegacyDrawTexCapture, BbDrawBisect::kMaxLegacyDrawTextures>
+        dbg_bisect_ps_tex{};
     std::array<BbDrawBisect::PinnedDrawKey, BbDrawBisect::kMaxPinnedDraws> dbg_bisect_pinned{};
     std::array<DbgBisectMeshKey, kMaxDbgBisectKeys> dbg_bisect_table{};
     std::array<DbgBisectMeshKey, kMaxDbgBisectKeys> dbg_bisect_live{};

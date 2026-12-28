@@ -52,7 +52,24 @@ std::vector<PinnedDrawKey> g_pinned_draws;
 std::atomic<u32> g_pinned_draw_count{0u};
 std::atomic<u64> g_pinned_draw_epoch{0u};
 std::atomic<u64> g_pending_pin_range{0u}; // packed (hi1 << 32) | lo1
+std::mutex g_legacy_detail_mutex;
+LegacyDrawDetail g_legacy_detail{};
 } // namespace
+
+void PublishLegacyDrawDetail(const LegacyDrawDetail& detail) noexcept {
+    std::scoped_lock lk{g_legacy_detail_mutex};
+    g_legacy_detail = detail;
+}
+
+LegacyDrawDetail SnapshotLegacyDrawDetail() noexcept {
+    std::scoped_lock lk{g_legacy_detail_mutex};
+    return g_legacy_detail;
+}
+
+void ClearLegacyDrawDetail() noexcept {
+    std::scoped_lock lk{g_legacy_detail_mutex};
+    g_legacy_detail = {};
+}
 
 bool PinDrawKey(const PinnedDrawKey& key) noexcept {
     std::scoped_lock lk{g_pin_mutex};
@@ -1500,7 +1517,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                                                         *static_mesh_registry, &pipeline_cache);
     gbuf_mdi_pass = std::make_unique<VkGbufMdiPass>(instance, scheduler, runtime,
                                                     *static_mesh_registry, *bindless_registry,
-                                                    &pipeline_cache);
+                                                    &pipeline_cache, &texture_cache);
     clustered_light_pass =
         std::make_unique<VkClusteredLightPass>(instance, scheduler, &pipeline_cache);
     clustered_light_pass_enabled_ = clustered_light_pass && clustered_light_pass->IsEnabled();
@@ -5801,8 +5818,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         const u32 first_vertex = vertex_offset;
         const u32 first_instance = instance_offset;
+        const bool dbg_ib_u32 =
+            is_indexed && (regs.index_buffer_type.index_type != Gcn::IndexType::Index16);
+        const VAddr dbg_ib_va =
+            is_indexed ? (regs.index_base_address.Address<VAddr>() +
+                          u64(index_offset) * (dbg_ib_u32 ? 4u : 2u))
+                       : 0u;
         if (ShouldSkipClusteredLegacyLightAccDraw(pipeline, &state) ||
-            CheckDebugDrawBisect(pipeline, &state, num_indices, num_instances)) [[unlikely]] {
+            CheckDebugDrawBisect(pipeline, &state, num_indices, num_instances, is_indexed,
+                                 dbg_ib_va, dbg_ib_u32, first_vertex)) [[unlikely]] {
             // Skipped by Clustered Lights (warm-up/toggle transition) or Draw Call Bisector.
         } else if (!Breadcrumbs::Enabled() && !DynCheck::Enabled()) [[likely]] {
             const u64 cur_epoch = scheduler.DescriptorStateEpoch();
@@ -8154,7 +8178,8 @@ void Rasterizer::MarkPassDirect(const GraphicsPipeline* pipeline, const RenderSt
 }
 
 bool Rasterizer::CheckDebugDrawBisect(const GraphicsPipeline* pipeline, const RenderState* state,
-                                      u32 num_indices, u32 num_instances) noexcept {
+                                      u32 num_indices, u32 num_instances, bool is_indexed,
+                                      VAddr ib_va, bool ib_u32, u32 first_vertex) noexcept {
     BbDrawBisect::g_last_draw_twosided.store(false, std::memory_order_relaxed);
     const auto& s = BbSettings::Get();
     if (pipeline) [[likely]] {
@@ -8315,6 +8340,142 @@ bool Rasterizer::CheckDebugDrawBisect(const GraphicsPipeline* pipeline, const Re
         }
     }
     if (hit) {
+        if (!dbg_bisect_detail_captured && skip_min >= 1 &&
+            (hit_ord == static_cast<u32>(skip_min) ||
+             (hit_ord == 0u && skip_min == 1 &&
+              static_cast<u32>(skip_max) >= dbg_bisect_table_count &&
+              dbg_bisect_table_count > 0u && dbg_bisect_table[0].idx_cnt == num_indices &&
+              dbg_bisect_table[0].vs == vs_hash && dbg_bisect_table[0].ps == ps_hash))) {
+            dbg_bisect_detail_captured = true;
+            BbDrawBisect::LegacyDrawDetail det{};
+            det.valid = true;
+            det.ordinal = static_cast<u32>(skip_min);
+            det.idx_cnt = num_indices;
+            det.inst_cnt = std::max<u32>(1u, num_instances);
+            det.w = static_cast<u16>(std::min<u32>(w, 65535u));
+            det.h = static_cast<u16>(std::min<u32>(h, 65535u));
+            det.mrt = static_cast<u8>(std::min<u32>(mrt, 255u));
+            det.cull = cull_bits;
+            det.has_depth = has_depth;
+            det.has_stencil = state->depth_stencil_attachment.has_stencil;
+            const auto base_sz =
+                scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
+            det.proxy_active = (scene_targets && scene_targets->Reduced() && base_sz.width > 0u &&
+                                (w != base_sz.width || h != base_sz.height));
+
+            const auto& stages = pipeline->GetStages();
+            det.vs = vs_hash;
+            det.ps = ps_hash;
+            if (const auto* hs_s = stages[u32(Shader::SwStage::TessellationControl)]) {
+                det.hs = hs_s->pgm_hash;
+            }
+            if (const auto* ds_s = stages[u32(Shader::SwStage::TessellationEval)]) {
+                det.ds = ds_s->pgm_hash;
+            }
+            if (const auto* gs_s = stages[u32(Shader::SwStage::Geometry)]) {
+                det.gs = gs_s->pgm_hash;
+            }
+
+            const auto& dyn = scheduler.GetDynamicState();
+            det.depth_test = dyn.CurrentDepthTest();
+            det.depth_write = dyn.CurrentDepthWrite();
+            det.depth_cmp = static_cast<u8>(dyn.CurrentDepthCompare());
+            det.stencil_test = dyn.CurrentStencilTest();
+            det.stencil_ref = static_cast<u8>(dyn.CurrentStencilRefFront() & 0xFFu);
+            det.stencil_wmask = static_cast<u8>(dyn.CurrentStencilWriteMaskFront() & 0xFFu);
+            det.stencil_cmask = static_cast<u8>(dyn.CurrentStencilCompareMaskFront() & 0xFFu);
+            const auto& gkey = pipeline->GetGraphicsKey();
+            det.blend0_enable = gkey.blend_controls[0].enable != 0u;
+            det.prim_type = static_cast<u8>(gkey.prim_type);
+
+            det.is_indexed = is_indexed;
+            det.ib_u32 = ib_u32;
+            det.ib_va = ib_va;
+            det.vertex_offset = first_vertex;
+            const auto& fetch = pipeline->GetFetchShader();
+            u32 vb_n = 0u;
+            if (fetch && !fetch->attributes.empty()) {
+                for (u32 ai = 0u; ai < fetch->attributes.size() && vb_n < 4u; ++ai) {
+                    const Gcn::Buffer vsh =
+                        (ai < stage_b_last_vsharps.size() && stage_b_last_vsharps[ai].Valid() &&
+                         stage_b_last_vsharps[ai].base_address != 0u)
+                            ? stage_b_last_vsharps[ai]
+                            : fetch->attributes[ai].GetSharp(vs);
+                    const u64 vba = vsh.base_address;
+                    if (vba == 0u) {
+                        continue;
+                    }
+                    bool dup = false;
+                    for (u32 k = 0u; k < vb_n; ++k) {
+                        if (det.vb_va[k] == vba) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        det.vb_va[vb_n] = vba;
+                        det.vb_stride[vb_n] = vsh.GetStride();
+                        ++vb_n;
+                    }
+                }
+            }
+            det.vb_count = vb_n;
+
+            for (u32 c = 0u; c < Gcn::NUM_COLOR_BUFFERS; ++c) {
+                if (const auto cid = cb_descs[c].first; cid && texture_cache.IsImageLive(cid)) {
+                    const auto& cimg = texture_cache.GetImageUntouched(cid);
+                    det.rt_va[c] = cimg.info.guest_address;
+                    det.rt_fmt[c] = static_cast<u32>(cimg.info.pixel_format);
+                }
+            }
+            if (db_desc.first && texture_cache.IsImageLive(db_desc.first)) {
+                const auto& dimg = texture_cache.GetImageUntouched(db_desc.first);
+                det.db_va = dimg.info.guest_address;
+                det.db_fmt = static_cast<u32>(dimg.info.pixel_format);
+            }
+
+            const u32 tcnt = std::min<u32>(dbg_bisect_ps_tex_count,
+                                           BbDrawBisect::kMaxLegacyDrawTextures);
+            det.tex_count = tcnt;
+            for (u32 i = 0u; i < tcnt; ++i) {
+                const auto& src = dbg_bisect_ps_tex[i];
+                auto& dst = det.tex[i];
+                dst.guest_va = src.guest_va;
+                dst.bound_view_handle = src.vk_view_handle;
+                dst.width = src.width;
+                dst.height = src.height;
+                dst.slot_idx = src.slot_idx;
+                dst.data_fmt = src.data_fmt;
+                dst.num_fmt = src.num_fmt;
+                dst.img_type = src.img_type;
+                dst.mip_count = src.mip_count;
+                dst.is_srgb = src.is_srgb;
+                dst.is_depth = src.is_depth;
+                dst.is_written = src.is_written;
+                if (src.guest_va != 0u) {
+                    const auto diag = texture_cache.InspectDirectAssetForBindlessDiag(
+                        src.guest_va, src.is_srgb != 0u);
+                    dst.tc_found = diag.found ? 1u : 0u;
+                    dst.tc_vk_format = diag.vk_format;
+                    dst.tc_overlaps = static_cast<u16>(std::min<u32>(diag.overlap_count, 65535u));
+                    if (bindless_registry && bindless_registry->IsAvailable()) {
+                        const auto lk = bindless_registry->InspectTextureLookup(
+                            src.guest_va, src.is_srgb != 0u);
+                        dst.bl_slot = lk.active_slot;
+                        dst.bl_depth = static_cast<u16>(std::min<u32>(lk.lookup_depth, 65535u));
+                        dst.bl_live = lk.meta.live;
+                        dst.bl_rt = lk.meta.is_gpu_rt;
+                        if (src.vk_view_handle != 0u && lk.meta.vk_view_handle != 0u) {
+                            dst.bl_view_match =
+                                (src.vk_view_handle == lk.meta.vk_view_handle) ? 1u : 0u;
+                        } else {
+                            dst.bl_view_match = 2u;
+                        }
+                    }
+                }
+            }
+            BbDrawBisect::PublishLegacyDrawDetail(det);
+        }
         if (dbg_bisect_log_frame && dbg_bisect_logged_count < 32u) {
             ++dbg_bisect_logged_count;
             static constexpr const char* kCullNames[4] = {"None", "Front", "Back", "Front+Back"};
@@ -8341,6 +8502,9 @@ void Rasterizer::FinalizeDebugDrawBisectFrame() noexcept {
             dbg_bisect_last_filter = -1;
             dbg_bisect_log_frame = false;
             dbg_bisect_pin_count = 0u;
+            dbg_bisect_detail_captured = false;
+            dbg_bisect_ps_tex_count = 0u;
+            BbDrawBisect::ClearLegacyDrawDetail();
             BbDrawBisect::ClearPinnedDraws();
             dbg_bisect_pin_epoch = BbDrawBisect::PinnedDrawsEpoch();
         }
@@ -8476,11 +8640,14 @@ void Rasterizer::FinalizeDebugDrawBisectFrame() noexcept {
         s.dbg_sel_csm_hits.store(0u, std::memory_order_relaxed);
         s.dbg_sel_local_hits.store(0u, std::memory_order_relaxed);
         s.dbg_sel_local_max_res.store(0u, std::memory_order_relaxed);
+        BbDrawBisect::ClearLegacyDrawDetail();
     }
 
     dbg_bisect_live_count = 0u;
     dbg_bisect_shadow_count = 0u;
     dbg_bisect_logged_count = 0u;
+    dbg_bisect_detail_captured = false;
+    dbg_bisect_ps_tex_count = 0u;
     dbg_bisect_log_frame = s.dbg_draw_log_once.exchange(false, std::memory_order_relaxed);
 }
 

@@ -121,7 +121,8 @@ class VkGbufMdiPass {
 public:
     VkGbufMdiPass(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
                   StaticMeshRegistry& registry, BindlessRegistry& bindless,
-                  PipelineCache* pipeline_cache = nullptr);
+                  PipelineCache* pipeline_cache = nullptr,
+                  VideoCore::TextureCache* texture_cache = nullptr);
     ~VkGbufMdiPass();
 
     VkGbufMdiPass(const VkGbufMdiPass&) = delete;
@@ -183,6 +184,7 @@ private:
     StaticMeshRegistry& registry;
     BindlessRegistry& bindless;
     PipelineCache* pipeline_cache_{nullptr};
+    VideoCore::TextureCache* texture_cache_{nullptr};
 
     GbufMdiMode mode_{GbufMdiMode::Off};
     bool depth_prepass_env_enabled_{false};
