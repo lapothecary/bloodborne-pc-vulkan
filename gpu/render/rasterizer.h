@@ -1095,6 +1095,10 @@ private:
                               u32 num_indices, u32 num_instances, bool is_indexed = false,
                               VAddr ib_va = 0u, bool ib_u32 = false,
                               u32 first_vertex = 0u) noexcept;
+    BbDrawBisect::LegacyDrawDetail BuildLegacyDrawDetail(
+        const GraphicsPipeline* pipeline, const RenderState* state, u32 ordinal, u32 num_indices,
+        u32 num_instances, u8 cull_bits, bool is_indexed, VAddr ib_va, bool ib_u32,
+        u32 first_vertex) noexcept;
     void FinalizeDebugDrawBisectFrame() noexcept;
     void BindVertexBuffers(const GraphicsPipeline* pipeline,
                            const PreparedDraw* prepared = nullptr);

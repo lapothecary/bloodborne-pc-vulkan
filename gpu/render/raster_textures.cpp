@@ -154,7 +154,8 @@ bool Rasterizer::TryBindTexturesFastOnHelper(const Shader::Info& stage,
         return true;
     }
     if (ui_pass_started || !native_srv_fast_cache || !native_sampler_cache ||
-        BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed)) {
+        BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed) ||
+        BbDrawBisect::g_pair_capture_active.load(std::memory_order_relaxed)) {
         return false;
     }
     if (image_infos.size() + stage_img_cnt + stage_smp_cnt > image_infos.capacity()) [[unlikely]] {
@@ -269,7 +270,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     pending_portrait_sampler = VK_NULL_HANDLE;
     const bool bisect_cap_ps =
         (!on_helper && stage.sw_stage == Shader::SwStage::Fragment &&
-         BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed));
+         (BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed) ||
+          BbDrawBisect::g_pair_capture_active.load(std::memory_order_relaxed)));
     if (bisect_cap_ps) [[unlikely]] {
         dbg_bisect_ps_tex_count = 0u;
     }
@@ -1590,7 +1592,9 @@ void Rasterizer::BindNativeTextures(
         }
         if (fast_ok) {
             if (stage.sw_stage == Shader::SwStage::Fragment &&
-                BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed)) [[unlikely]] {
+                (BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed) ||
+                 BbDrawBisect::g_pair_capture_active.load(std::memory_order_relaxed)))
+                [[unlikely]] {
                 const u32 cap =
                     std::min<u32>(stage_img_cnt, BbDrawBisect::kMaxLegacyDrawTextures);
                 u32 out_n = 0u;

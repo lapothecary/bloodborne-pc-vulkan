@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <string>
 #include <vector>
 
 #include "common/types.h"
@@ -13,6 +14,7 @@ namespace Vulkan::BbDrawBisect {
 extern std::atomic<bool> g_hide_selected;
 extern std::atomic<bool> g_force_twosided_shadow;
 extern std::atomic<bool> g_last_draw_twosided;
+extern std::atomic<bool> g_pair_capture_active;
 
 inline constexpr std::size_t kMaxPinnedDraws = 64u;
 inline constexpr std::size_t kMaxLegacyDrawTextures = 16u;
@@ -104,6 +106,34 @@ struct LegacyDrawDetail {
 void PublishLegacyDrawDetail(const LegacyDrawDetail& detail) noexcept;
 [[nodiscard]] LegacyDrawDetail SnapshotLegacyDrawDetail() noexcept;
 void ClearLegacyDrawDetail() noexcept;
+
+enum class PairTargetKind : u8 {
+    None = 0u,
+    StaticGbufMdi = 1u,
+    SkinnedGbufMdi = 2u,
+};
+
+struct PairCaptureResult {
+    bool matched{false};
+    u8 match_score{0u}; // 3=exact (idx+VB0 or idx+Diff0), 2=strong (idx+Diff0), 1=idx-only
+    PairTargetKind kind{PairTargetKind::None};
+    u32 target_idx_cnt{0u};
+    u16 csm_hits{0u};
+    u16 local_hits{0u};
+    u16 local_max_res{0u};
+    u8 csm_cull{0xFFu};
+    u8 local_cull{0xFFu};
+    std::string mdi_report;
+    LegacyDrawDetail legacy_detail{};
+};
+
+void StartPairCapture(PairTargetKind kind, u32 idx_cnt, u64 vb0_va, u64 ib_va, u64 match_tex0_va,
+                      std::string mdi_report) noexcept;
+[[nodiscard]] bool ConsumePairCaptureResult(PairCaptureResult& out) noexcept;
+[[nodiscard]] std::string FormatLegacyDrawReport(const LegacyDrawDetail& det, int ordinal,
+                                                 u16 csm_hits, u8 csm_cull, u16 local_hits,
+                                                 u16 local_max_res, u8 local_cull,
+                                                 const char* match_tag = nullptr);
 
 struct PinnedDrawKey {
     u64 vs{0u};

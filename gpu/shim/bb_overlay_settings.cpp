@@ -3305,6 +3305,37 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                 }
 
                 // ---- Mode-specific inspector + Copy Selected / Copy Range -----------------------
+                static double pair_copied_until = 0.0;
+                static bool pair_copied_matched = false;
+                static u8 pair_copied_score = 0u;
+                {
+                    Vulkan::BbDrawBisect::PairCaptureResult pres{};
+                    if (Vulkan::BbDrawBisect::ConsumePairCaptureResult(pres)) {
+                        static constexpr const char* kMatchTags[4] = {
+                            "", " [match=idx]", " [match=idx+tex]", " [match=exact]"};
+                        std::string combined = pres.mdi_report;
+                        combined += "\n\n";
+                        if (pres.matched) {
+                            combined += Vulkan::BbDrawBisect::FormatLegacyDrawReport(
+                                pres.legacy_detail, 0, pres.csm_hits, pres.csm_cull, pres.local_hits,
+                                pres.local_max_res, pres.local_cull,
+                                kMatchTags[pres.match_score < 4u ? pres.match_score : 0u]);
+                        } else {
+                            char miss_buf[192];
+                            std::snprintf(
+                                miss_buf, sizeof(miss_buf),
+                                "[LegacyDrawBisect] NOT FOUND (idx=%u did not emit in Legacy within 10 frames)",
+                                pres.target_idx_cnt);
+                            combined += miss_buf;
+                        }
+                        ImGui::SetClipboardText(combined.c_str());
+                        pair_copied_until = ImGui::GetTime() + 2.5;
+                        pair_copied_matched = pres.matched;
+                        pair_copied_score = pres.match_score;
+                    }
+                }
+                const bool pair_busy =
+                    Vulkan::BbDrawBisect::g_pair_capture_active.load(std::memory_order_relaxed);
                 if (is_static_mdi) {
                     const auto& binfo = static_binfo;
                     if (dmin >= 1 && dmin == dmax && binfo.valid) {
@@ -3529,6 +3560,38 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                             ImGui::SameLine();
                             ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
                                                BbSettings::MenuText("Copied!", "Скопировано!"));
+                        }
+                        ImGui::SameLine();
+                        ImGui::BeginDisabled(pair_busy);
+                        if (ImGui::Button(BbSettings::MenuText(
+                                "Copy Pair (MDI + Legacy)##gbuf_mdi_pair",
+                                "Копировать пару (MDI + Legacy)##gbuf_mdi_pair"))) {
+                            Vulkan::BbDrawBisect::StartPairCapture(
+                                Vulkan::BbDrawBisect::PairTargetKind::StaticGbufMdi,
+                                binfo.index_count, binfo.vb_va, binfo.ib_va,
+                                binfo.mat_tex[0].guest_va, format_mdi_bisect_report());
+                        }
+                        ImGui::EndDisabled();
+                        if (pair_busy) {
+                            ImGui::SameLine();
+                            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.35f, 1.0f), "%s",
+                                               BbSettings::MenuText("Capturing Legacy...",
+                                                                    "Снимаю Legacy..."));
+                        } else if (ImGui::GetTime() < pair_copied_until) {
+                            ImGui::SameLine();
+                            if (pair_copied_matched) {
+                                ImGui::TextColored(
+                                    ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s (%s)",
+                                    BbSettings::MenuText("Pair Copied!", "Пара скопирована!"),
+                                    pair_copied_score >= 3u
+                                        ? "exact"
+                                        : (pair_copied_score == 2u ? "idx+tex" : "idx"));
+                            } else {
+                                ImGui::TextColored(
+                                    ImVec4(1.0f, 0.55f, 0.35f, 1.0f), "%s",
+                                    BbSettings::MenuText("Pair Copied (Legacy miss)",
+                                                         "Пара скопирована (Legacy не найден)"));
+                            }
                         }
                     } else if (dmin >= 1 && dmax > dmin) {
                         const auto brange =
@@ -3761,6 +3824,38 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                             ImGui::SameLine();
                             ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
                                                BbSettings::MenuText("Copied!", "Скопировано!"));
+                        }
+                        ImGui::SameLine();
+                        ImGui::BeginDisabled(pair_busy);
+                        if (ImGui::Button(BbSettings::MenuText(
+                                "Copy Pair (MDI + Legacy)##skin_mdi_pair",
+                                "Копировать пару (MDI + Legacy)##skin_mdi_pair"))) {
+                            Vulkan::BbDrawBisect::StartPairCapture(
+                                Vulkan::BbDrawBisect::PairTargetKind::SkinnedGbufMdi,
+                                sinfo.index_count, 0u, 0u, sinfo.mat_tex[0].guest_va,
+                                format_skin_bisect_report());
+                        }
+                        ImGui::EndDisabled();
+                        if (pair_busy) {
+                            ImGui::SameLine();
+                            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.35f, 1.0f), "%s",
+                                               BbSettings::MenuText("Capturing Legacy...",
+                                                                    "Снимаю Legacy..."));
+                        } else if (ImGui::GetTime() < pair_copied_until) {
+                            ImGui::SameLine();
+                            if (pair_copied_matched) {
+                                ImGui::TextColored(
+                                    ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s (%s)",
+                                    BbSettings::MenuText("Pair Copied!", "Пара скопирована!"),
+                                    pair_copied_score >= 3u
+                                        ? "exact"
+                                        : (pair_copied_score == 2u ? "idx+tex" : "idx"));
+                            } else {
+                                ImGui::TextColored(
+                                    ImVec4(1.0f, 0.55f, 0.35f, 1.0f), "%s",
+                                    BbSettings::MenuText("Pair Copied (Legacy miss)",
+                                                         "Пара скопирована (Legacy не найден)"));
+                            }
                         }
                     } else if (dmin >= 1 && dmax > dmin) {
                         const auto srange =
