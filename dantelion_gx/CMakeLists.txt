@@ -64,7 +64,7 @@ else()
 endif()
 
 # ----------------------------------------------------------------------------
-# All 48 Decompiled Source Files (Modules 01 .. 08, 101,852+ lines of C++20)
+# All 47 Decompiled Source Files (Modules 01 .. 08, 101,852+ lines of C++20)
 # ----------------------------------------------------------------------------
 set(BB_GX_ENGINE_SOURCES
     # Module 01: CoreGraphics2_GNM (492 functions)

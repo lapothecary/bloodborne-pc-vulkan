@@ -16,7 +16,7 @@ Why this two-stage Clang pipeline exists:
    wrappers in `gpu/shim/bb_golden_engine.cpp`, and assembles each file into a native Windows
    `coff-x86-64` `.obj` via `clang++ -target x86_64-w64-mingw32 -c`.
 4. Finally, it generates `gx_win32_external_trampolines.obj` for all external `eboot.bin` guest
-   imports not defined in the 48 engine translation units and packs `libbb_gx_engine_native.a`.
+   imports not defined in the 47 engine translation units and packs `libbb_gx_engine_native.a`.
 """
 
 import concurrent.futures
@@ -296,8 +296,8 @@ def parse_external_imports_header() -> tuple[dict[str, int], dict[str, int]]:
 def main() -> int:
     OBJ_DIR.mkdir(parents=True, exist_ok=True)
     sources = sorted(Path(p) for p in glob.glob(str(GX_DIR / "src/**/*.cpp"), recursive=True))
-    if len(sources) != 48:
-        print(f"ERROR: expected 48 source files, found {len(sources)}", file=sys.stderr)
+    if len(sources) != 47:
+        print(f"ERROR: expected 47 source files, found {len(sources)}", file=sys.stderr)
         return 1
 
     print(f"[build_gx_win32_coff] Compiling {len(sources)} C++20 engine files to Windows COFF64...")
@@ -308,7 +308,7 @@ def main() -> int:
             obj_files.append(fut.result())
     obj_files.sort()
 
-    # Check defined and undefined symbols across all 48 COFF .obj files
+    # Check defined and undefined symbols across all 47 COFF .obj files
     defined: set[str] = set()
     undefined: set[str] = set()
     defined_owner: dict[str, str] = {}
