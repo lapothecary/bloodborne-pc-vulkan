@@ -234,6 +234,16 @@ public:
     [[nodiscard]] u32 ActiveUnshLightCount() const noexcept {
         return active_unsh_light_count_;
     }
+    [[nodiscard]] u32 ActiveSpotProjCount() const noexcept {
+        return active_spot_proj_count_;
+    }
+    [[nodiscard]] bool ActiveZNegForward() const noexcept {
+        return active_z_neg_forward_;
+    }
+    [[nodiscard]] bool ActiveDataValidForVolFog() const noexcept {
+        return gpu_ready_ && dispatched_this_frame_ && active_snap_valid_ &&
+               ActiveLightsBuffer() && ActiveGridBuffer() && ActiveIndicesBuffer();
+    }
     [[nodiscard]] ClusterDepthParams ActiveDepthParams() const noexcept {
         return active_depth_params_;
     }

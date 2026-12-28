@@ -784,6 +784,19 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.ssgi_enabled = (value != "0" && value != "false" && value != "off");
     } else if (key == "ssgi_intensity") {
         v.ssgi_intensity = std::clamp(f, 0.0f, 2.0f);
+    } else if (key == "volumetric_fog") {
+        if (value == "0" || value == "off" || value == "false") {
+            v.volumetric_fog = 0;
+        } else if (value == "2" || value == "atmospheric" || value == "high") {
+            v.volumetric_fog = 2;
+        } else if (value == "1" || value == "subtle" || value == "on" || value == "true" ||
+                   value == "low") {
+            v.volumetric_fog = 1;
+        } else {
+            v.volumetric_fog = BbSettings::ClampVolumetricFogMode(i);
+        }
+    } else if (key == "volumetric_fog_intensity") {
+        v.volumetric_fog_intensity = std::clamp(f, 0.20f, 2.00f);
     } else if (key == "native_postfx") {
         v.native_postfx = (value != "0" && value != "false" && value != "off");
     } else if (key == "fire_heat_haze") {
@@ -1465,7 +1478,8 @@ void Load() {
         {"BB_HDR_COLOR_PRESERVE", "hdr_color_preserve"},
         {"BB_HDR_DEBUG", "hdr_debug"},
         {"BB_PCSS_SHADOWS", "pcss_shadows"},
-        {"BB_SSGI", "ssgi_enabled"},                {"BB_NATIVE_POSTFX", "native_postfx"},
+        {"BB_SSGI", "ssgi_enabled"},                {"BB_VOLUMETRIC_FOG", "volumetric_fog"},
+        {"BB_NATIVE_POSTFX", "native_postfx"},
         {"BB_FIRE_HEAT_HAZE", "fire_heat_haze"},
         {"BB_REALISTIC_FIRE_FLICKER", "realistic_fire_flicker"},
         {"BB_PLAYER_LIGHT_INTENSITY", "player_light_intensity"},
@@ -2007,6 +2021,14 @@ void Save() {
         std::snprintf(ssgi_buf, sizeof(ssgi_buf), "%.2f",
                       double(std::clamp(v.ssgi_intensity.load(), 0.0f, 2.0f)));
         put("ssgi_intensity", ssgi_buf);
+    }
+    put("volumetric_fog",
+        std::to_string(BbSettings::ClampVolumetricFogMode(v.volumetric_fog.load())));
+    {
+        char vf_buf[16];
+        std::snprintf(vf_buf, sizeof(vf_buf), "%.2f",
+                      double(std::clamp(v.volumetric_fog_intensity.load(), 0.20f, 2.00f)));
+        put("volumetric_fog_intensity", vf_buf);
     }
     put("fire_heat_haze", flag(v.fire_heat_haze.load()));
     put("realistic_fire_flicker", flag(v.realistic_fire_flicker.load()));

@@ -2320,6 +2320,33 @@ int main() {
         assert(Read(path).find("distant_characters_smooth=1\n") != std::string::npos);
     }
 
+    // Stage 1 (v1.3.9-beta): Native Volumetric Froxel Fog settings persistence & Bisector reset.
+    assert(s.volumetric_fog.load() == 0);
+    assert(BbSettings::EffectiveVolumetricFogMode() == 0);
+    assert(BbSettings::EffectiveVolumetricFogIntensityPercent() == 100);
+    BbSettings::SetVolumetricFogMode(2);
+    BbSettings::SetVolumetricFogIntensityPercent(130);
+    BbSettings::Save();
+    assert(Read(path).find("volumetric_fog=2\n") != std::string::npos);
+    assert(Read(path).find("volumetric_fog_intensity=1.30\n") != std::string::npos);
+    s.volumetric_fog = 0;
+    s.volumetric_fog_intensity = 1.00f;
+    BbSettings::Load();
+    assert(s.volumetric_fog.load() == 2);
+    assert(BbSettings::EffectiveVolumetricFogMode() == 2);
+    assert(BbSettings::EffectiveVolumetricFogIntensityPercent() == 130);
+    setenv("BB_VOLUMETRIC_FOG", "subtle", 1);
+    BbSettings::Load();
+    assert(s.volumetric_fog.load() == 1);
+    unsetenv("BB_VOLUMETRIC_FOG");
+    BbSettings::SetVolumetricFogMode(0);
+    BbSettings::SetVolumetricFogIntensityPercent(100);
+    BbSettings::Save();
+    assert(Read(path).find("volumetric_fog=0\n") != std::string::npos);
+    s.dbg_bisect_skip_volumetric_fog = true;
+    BbUnifiedBisect::ResetAllDrawsTempToggles(s);
+    assert(!s.dbg_bisect_skip_volumetric_fog.load());
+
     unlink(path);
     std::puts("PASS: settings save keeps other keys, menu position, menu language, controls, HDR10, camera FOV/distance, and native CSOptionsData");
 }

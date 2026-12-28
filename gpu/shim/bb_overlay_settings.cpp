@@ -1189,6 +1189,49 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
             "тёплый свет костров, фонарей и неба мягко отражается на камнях, стенах и плаще."));
     }
     {
+        const char* vf_labels[3] = {
+            BbSettings::MenuText("Off", "Выкл"),
+            BbSettings::MenuText("Subtle", "Лёгкий"),
+            BbSettings::MenuText("Atmospheric", "Атмосферный"),
+        };
+        const bool vf_killed = BbSettings::VolumetricFogKillSwitchActive();
+        const int cur_vf = BbSettings::EffectiveVolumetricFogMode();
+        ImGui::BeginDisabled(vf_killed);
+        if (ImGui::BeginCombo(
+                BbSettings::MenuText("Volumetric fog", "Объёмный туман"),
+                vf_labels[cur_vf])) {
+            for (int k = 0; k < 3; ++k) {
+                if (ImGui::Selectable(vf_labels[k], cur_vf == k)) {
+                    BbSettings::SetVolumetricFogMode(k);
+                    BbSettings::Save();
+                    BbSysInfo::LogSettingsIfChanged();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        if (cur_vf > 0) {
+            int vf_pct = BbSettings::EffectiveVolumetricFogIntensityPercent();
+            if (ImGui::SliderInt(
+                    BbSettings::MenuText("Volumetric fog intensity", "Интенсивность объёмного тумана"),
+                    &vf_pct, BbSettings::VolFogIntensityPercentMin,
+                    BbSettings::VolFogIntensityPercentMax, "%d%%")) {
+                const int snapped = std::clamp(
+                    ((vf_pct + BbSettings::VolFogIntensityPercentStep / 2) /
+                     BbSettings::VolFogIntensityPercentStep) *
+                        BbSettings::VolFogIntensityPercentStep,
+                    BbSettings::VolFogIntensityPercentMin, BbSettings::VolFogIntensityPercentMax);
+                BbSettings::SetVolumetricFogIntensityPercent(snapped);
+                MarkDirty();
+            }
+        }
+        ImGui::EndDisabled();
+        Hint(BbSettings::MenuText(
+            "Native Vulkan 1.3 froxel volumetric fog driven by live moonlight shadows, local bonfires/lanterns, "
+            "and each area's atmospheric fog palette (0.00 ms and 0 VRAM when Off).",
+            "Нативный объёмный туман Vulkan 1.3 на основе теней от луны, света костров и фонарей и палитры локации "
+            "(0.00 мс и 0 видеопамяти в положении Выкл)."));
+    }
+    {
         int bloom_pct = BbSettings::EffectiveBloomPercent();
         const char* fmt = (bloom_pct == 0)
                               ? BbSettings::MenuText("%d%% (Off)", "%d%% (Выкл)")
@@ -2974,6 +3017,13 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     if (ImGui::Checkbox(BbSettings::MenuText("Skip Native SSR", "Скрыть Native SSR"),
                                         &skip_ssr)) {
                         s.dbg_bisect_skip_native_ssr.store(skip_ssr, std::memory_order_relaxed);
+                    }
+                    ImGui::SameLine();
+                    bool skip_vf = s.dbg_bisect_skip_volumetric_fog.load(std::memory_order_relaxed);
+                    if (ImGui::Checkbox(BbSettings::MenuText("Skip Volumetric Fog",
+                                                             "Скрыть Volumetric Fog"),
+                                        &skip_vf)) {
+                        s.dbg_bisect_skip_volumetric_fog.store(skip_vf, std::memory_order_relaxed);
                     }
                     ImGui::SameLine();
                     bool skip_svel = s.dbg_bisect_skip_skin_vel.load(std::memory_order_relaxed);

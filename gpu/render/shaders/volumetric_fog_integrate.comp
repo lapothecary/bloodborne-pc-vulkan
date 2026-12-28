@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage 1 (v1.3.9-beta): Native Volumetric Froxel Fog — Pass 2 (Front-to-Back Exponential Integration).
+//
+// Dispatches `(ceil(W/8), ceil(H/8), 1)` (1 thread per screen-space ray column, marching `D = 64`
+// logarithmic slices front-to-back in registers).
+// Energy-conserving analytic scattering step (`T = exp(-sigma_t * ds)`, `S * (1 - T) / sigma_t`),
+// storing `(inscatter.rgb, transmittance)` at exact slice midpoint `z_mid(iz)` aligned 1:1 with
+// 3D texture coordinate `w = (iz + 0.5) / D` (zero half-slice depth bias on trilinear lookup).
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform VolFogUbo {
+    vec4 inv_view[3];
+    vec4 reproject[3];
+    vec4 cur_proj;
+    vec4 prev_proj;
+    vec4 grid_depth;       // x=near_z, y=far_z, z=log_ratio, w=inv_log_ratio
+    vec4 cluster_depth;
+    vec4 art_params;
+    vec4 art_params2;
+    uvec4 grid_dims;       // x=grid_w, y=grid_h, z=slices_z, w=frame_idx
+    uvec4 offsets0;
+    uvec4 cluster_ctrl;
+    uvec4 flags;
+} u;
+
+layout(set = 0, binding = 1) uniform texture3D src_scatter_vol;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image3D dst_integrated_vol;
+
+void main() {
+    const uvec2 xy = gl_GlobalInvocationID.xy;
+    if (xy.x >= u.grid_dims.x || xy.y >= u.grid_dims.y) {
+        return;
+    }
+
+    const uint slices_z = u.grid_dims.z;
+    const float inv_d = 1.0 / float(max(slices_z, 1u));
+    const float near_z = u.grid_depth.x;
+    const float log_ratio = u.grid_depth.z;
+
+    vec3 acc_inscatter = vec3(0.0);
+    float acc_T = 1.0;
+    float z_prev = near_z;
+
+    for (uint iz = 0u; iz < slices_z; ++iz) {
+        const float z_mid  = near_z * exp(log_ratio * ((float(iz) + 0.5) * inv_d));
+        const float z_next = near_z * exp(log_ratio * (float(iz + 1u) * inv_d));
+        const float ds_half = max(z_mid - z_prev, 1e-5);
+        const float ds_full = max(z_next - z_prev, 1e-5);
+
+        const vec4 s_ext = max(texelFetch(src_scatter_vol, ivec3(int(xy.x), int(xy.y), int(iz)), 0),
+                               vec4(0.0));
+        const vec3 S = s_ext.rgb;
+        const float sigma_t = s_ext.a;
+
+        // Exact midpoint evaluation aligned with 3D texture coordinate `w = (iz + 0.5) / slices_z`:
+        const float T_half = exp(-sigma_t * ds_half);
+        const float f_half = (sigma_t > 1e-5) ? ((1.0 - T_half) / sigma_t) : ds_half;
+        const vec3 out_inscatter = acc_inscatter + acc_T * (S * f_half);
+        const float out_T = clamp(acc_T * T_half, 0.0, 1.0);
+        imageStore(dst_integrated_vol, ivec3(int(xy.x), int(xy.y), int(iz)),
+                   vec4(out_inscatter, out_T));
+
+        // Exact full-slice advance to `z_next`:
+        const float T_full = exp(-sigma_t * ds_full);
+        const float f_full = (sigma_t > 1e-5) ? ((1.0 - T_full) / sigma_t) : ds_full;
+        acc_inscatter += acc_T * (S * f_full);
+        acc_T = clamp(acc_T * T_full, 0.0, 1.0);
+        z_prev = z_next;
+    }
+}

@@ -264,7 +264,9 @@ enum HudGpuSubCat : std::uint8_t {
     GpuSub_Ui_RcasPresent = 20,     // 10b. RCAS Sharpen, Overlay & Flip
     // 4c. Half-Res SSGI Bounce (GpuCat_DeferredLight)
     GpuSub_Def_Ssgi = 21,           // 4c. Half-Res SSGI Bounce & Denoise
-    GpuSub_Count = 22,
+    // 4d. Volumetric Froxel Fog (GpuCat_DeferredLight)
+    GpuSub_Def_VolFog = 22,         // 4d. Native Volumetric Froxel Fog (Inject+Integrate+Apply)
+    GpuSub_Count = 23,
     GpuSub_Gap = 0xFF
 };
 constexpr std::uint8_t ParentGpuCat(std::uint8_t subcat) noexcept {
@@ -281,6 +283,7 @@ constexpr std::uint8_t ParentGpuCat(std::uint8_t subcat) noexcept {
     case GpuSub_Def_DirectLocalPbr:
     case GpuSub_Def_SkyFogShafts:
     case GpuSub_Def_Ssgi:
+    case GpuSub_Def_VolFog:
         return GpuCat_DeferredLight;
     case GpuSub_Ssr_Raymarch:
     case GpuSub_Ssr_HiZAndMips:

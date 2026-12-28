@@ -1581,6 +1581,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             csm_gbuf_normal_id = {};
             csm_gbuf_normal_uid = 0u;
         }
+        if (volfog_csm_capture_.csm_atlas_id == id ||
+            (volfog_csm_capture_.csm_atlas_uid != 0u &&
+             volfog_csm_capture_.csm_atlas_uid == uid)) {
+            volfog_csm_capture_ = {};
+        }
     });
     texture_cache.SetImageDeletedCallback([this](u64 uid) {
         if (vsm_blur_batcher && vsm_blur_batcher->HasInFlightAsync()) {
@@ -1596,6 +1601,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             portrait_studio->OnImageDeleted(uid);
         }
         native_ssr_inputs.valid = false;
+        volfog_csm_capture_.valid = false;
+        volfog_dir_capture_.valid = false;
         if (csm_gbuf_normal_uid != 0u && csm_gbuf_normal_uid == uid) {
             csm_gbuf_normal_view = vk::ImageView{};
             csm_gbuf_normal_id = {};
@@ -1609,6 +1616,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         upscaler->SetNativePostFx(native_postfx.get());
     }
     native_ssr = std::make_unique<NativeSsr>(instance, scheduler, runtime);
+    volumetric_fog =
+        std::make_unique<VkVolumetricFog>(instance, scheduler, runtime, &pipeline_cache);
     vsm_blur_batcher = std::make_unique<VsmBlurBatcher>(instance, scheduler, runtime,
                                                         texture_cache, async_compute.get());
     bilateral_blur = std::make_unique<BilateralBlurCompute>(instance, scheduler, runtime,
@@ -3713,6 +3722,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         if (native_ssr) {
             native_ssr->ReleaseDisabledTargets();
         }
+        if (volumetric_fog) {
+            volumetric_fog->ReleaseDisabledTargets();
+        }
         if (native_ao && BbSettings::EffectiveAoAlgorithm() <= 0) {
             native_ao_upscale_armed = false;
             native_ao->ReleaseDisabledTargets();
@@ -3723,6 +3735,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // target is that frame.
     if (regs.color_buffers[0] && FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
         native_ssr_inputs.valid = false;
+        volfog_csm_capture_.valid = false;
+        volfog_dir_capture_.valid = false;
         {
             std::scoped_lock lock{fused_gamma_mutex};
             fused_gamma_display = {};
@@ -6131,9 +6145,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (gbuf_reorder_bucket < Scheduler::kNumReorderBuckets) {
         scheduler.LeaveReorderBucket();
     }
-    if (!drew_csm_norm && ps_info_sort && ps_info_sort->pgm_hash == 0x00000000f55643deULL &&
-        runtime.CsmDynamicOverlayReady()) [[unlikely]] {
-        DrawCsmDynamicOverlay(pipeline, state);
+    if (ps_info_sort && ps_info_sort->pgm_hash == 0x00000000f55643deULL) [[unlikely]] {
+        if (!drew_csm_norm && runtime.CsmDynamicOverlayReady()) {
+            DrawCsmDynamicOverlay(pipeline, state);
+        }
+        MaybeCaptureVolFogCsmInputs(pipeline, state);
+    }
+    if (ps_info_sort && ps_info_sort->pgm_hash == 0x00000000d92266b9ULL) [[unlikely]] {
+        MaybeCaptureVolFogDirLightInputs(pipeline, state);
     }
     if (ps_info_sort && ps_info_sort->pgm_hash == 0x000000003fe9e964ULL) [[unlikely]] {
         MaybeCaptureNativeSsrInputs(pipeline, state);
@@ -6295,6 +6314,64 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     begin_memo.valid = false;
                 }
                 native_ssr_inputs.valid = false;
+            }
+            if (volumetric_fog && state.color_attachments[0].image_view) {
+                const int vol_fog_mode = BbSettings::EffectiveVolumetricFogMode();
+                if (vol_fog_mode > 0 && comp_img_count >= 2u && comp_ps_imgs[1]) {
+                    ensure_color_ro(comp_ps_imgs[0], comp_ps_layouts[0]);
+                    VolFogFrameInputs vf_in{};
+                    vf_in.depth_view = comp_ps_imgs[1];
+                    vf_in.depth_layout = comp_ps_layouts[1];
+                    vf_in.g0_view = comp_ps_imgs[0];
+                    vf_in.g0_layout = comp_ps_layouts[0];
+                    if (ps_info_sort->buffers.size() >= 1u && !buffer_infos.empty() &&
+                        buffer_infos[0].buffer) {
+                        vf_in.fog_ssbo1_info = buffer_infos[0];
+                        vf_in.fog_d0_dword_offset =
+                            static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
+                        vf_in.fog_cb_valid = true;
+                    }
+                    if (volfog_csm_capture_.valid && volfog_csm_capture_.csm_atlas_id) {
+                        if (auto* csm_img = texture_cache.TryGetImage(
+                                volfog_csm_capture_.csm_atlas_id,
+                                volfog_csm_capture_.csm_atlas_uid);
+                            csm_img && csm_img->backing) {
+                            const auto cur_layout = csm_img->backing->state.layout;
+                            if (cur_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+                                cur_layout == vk::ImageLayout::eShaderReadOnlyOptimal ||
+                                cur_layout == vk::ImageLayout::eDepthReadOnlyOptimal ||
+                                cur_layout == vk::ImageLayout::eGeneral) {
+                                vf_in.csm = volfog_csm_capture_;
+                                vf_in.csm.csm_atlas_layout = cur_layout;
+                            }
+                        }
+                    }
+                    if (volfog_dir_capture_.valid) {
+                        vf_in.dir = volfog_dir_capture_;
+                    }
+                    if (clustered_light_pass && clustered_light_pass->ActiveDataValidForVolFog()) {
+                        vf_in.cluster_lights_buf = clustered_light_pass->ActiveLightsBuffer();
+                        vf_in.cluster_spot_proj_buf = clustered_light_pass->ActiveSpotProjBuffer();
+                        vf_in.cluster_grid_buf = clustered_light_pass->ActiveGridBuffer();
+                        vf_in.cluster_indices_buf = clustered_light_pass->ActiveIndicesBuffer();
+                        vf_in.cluster_light_count = clustered_light_pass->ActiveLightCount();
+                        vf_in.cluster_spot_count = clustered_light_pass->ActiveSpotProjCount();
+                        vf_in.cluster_z_neg_fwd = clustered_light_pass->ActiveZNegForward();
+                        vf_in.cluster_depth = clustered_light_pass->ActiveDepthParams();
+                        vf_in.clustered_valid = true;
+                    }
+                    const auto vf_cam = camera_motion ? camera_motion->SnapshotForSsr()
+                                                      : CameraMotion::SsrCameraSnapshot{};
+                    if (volumetric_fog->Execute(cb0_img, state.color_attachments[0].image_view,
+                                                vf_in, vol_fog_mode, vf_cam, proxy_img, proxy_w,
+                                                proxy_h)) {
+                        InvalidateBoundGraphicsState();
+                        last_begin_memo_hit = false;
+                        begin_memo.valid = false;
+                    }
+                }
+                volfog_csm_capture_.valid = false;
+                volfog_dir_capture_.valid = false;
             }
         }
     }
@@ -7197,6 +7274,114 @@ void Rasterizer::MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline,
         }
         if (need_clustered) {
             TryExecuteClusteredLightShadeAfterIbl(ps_imgs, ps_img_layouts, state);
+        }
+    }
+}
+
+void Rasterizer::MaybeCaptureVolFogCsmInputs(const GraphicsPipeline* pipeline,
+                                             const RenderState& state) {
+    if (!volumetric_fog || BbSettings::EffectiveVolumetricFogMode() <= 0 || !pipeline ||
+        state.num_color_attachments == 0u || !cb_descs[0].first) {
+        return;
+    }
+    const auto* ps_info = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    if (!ps_info || ps_info->pgm_hash != 0x00000000f55643deULL) {
+        return;
+    }
+    const auto& cb0_img = texture_cache.GetImage(cb_descs[0].first);
+    const auto base_sz = scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
+    const bool is_main_scene =
+        (base_sz.width == 0u || base_sz.height == 0u) ||
+        SceneTargets::MatchesGnmSceneDim(cb0_img.info.size.width, cb0_img.info.size.height,
+                                         base_sz.width, base_sz.height);
+    if (!is_main_scene) {
+        return;
+    }
+    VolFogCsmCapture cap{};
+    u32 found_mask = 0u;
+    for (u32 wi = 0u; wi < set_write_index; ++wi) {
+        const auto& w = set_writes[wi];
+        if (w.dstBinding == 0u && w.descriptorType == vk::DescriptorType::eStorageBuffer &&
+            w.pBufferInfo) {
+            cap.ssbo1_info = *w.pBufferInfo;
+            found_mask |= 1u << 0u;
+        } else if (w.dstBinding == 1u && w.descriptorType == vk::DescriptorType::eStorageBuffer &&
+                   w.pBufferInfo) {
+            cap.ssbo2_info = *w.pBufferInfo;
+            found_mask |= 1u << 1u;
+        } else if (w.dstBinding == 3u && w.descriptorType == vk::DescriptorType::eSampledImage &&
+                   w.pImageInfo) {
+            cap.csm_atlas_view = w.pImageInfo->imageView;
+            cap.csm_atlas_layout = w.pImageInfo->imageLayout;
+            found_mask |= 1u << 2u;
+        }
+    }
+    if (found_mask != 0x07u || !cap.csm_atlas_view || !cap.ssbo1_info.buffer ||
+        !cap.ssbo2_info.buffer) {
+        return;
+    }
+    for (const auto bid : bound_images) {
+        if (!bid) {
+            continue;
+        }
+        const auto* img = texture_cache.TryGetImage(bid, 0u);
+        if (!img || !img->backing) {
+            continue;
+        }
+        bool owns = false;
+        for (const auto vid : img->backing->image_view_ids) {
+            if (*texture_cache.GetImageView(vid).image_view == cap.csm_atlas_view) {
+                owns = true;
+                break;
+            }
+        }
+        if (owns) {
+            cap.csm_atlas_id = bid;
+            cap.csm_atlas_uid = img->image_uid;
+            break;
+        }
+    }
+    if (!cap.csm_atlas_id) {
+        return;
+    }
+    cap.b0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
+    cap.b1_dword_offset = static_cast<u32>(push_data.buf_offsets[1]) >> 2u;
+    cap.csm_dyn_mask =
+        runtime.CsmDynamicOverlayReady() ? (runtime.CsmDynamicActiveQuadMask() & 0x0Cu) : 0u;
+    cap.csm_dyn_view = (cap.csm_dyn_mask != 0u) ? runtime.CsmDynamicAtlasView() : vk::ImageView{};
+    cap.valid = true;
+    volfog_csm_capture_ = cap;
+}
+
+void Rasterizer::MaybeCaptureVolFogDirLightInputs(const GraphicsPipeline* pipeline,
+                                                  const RenderState& state) {
+    if (!volumetric_fog || BbSettings::EffectiveVolumetricFogMode() <= 0 || !pipeline ||
+        state.num_color_attachments == 0u || !cb_descs[0].first) {
+        return;
+    }
+    const auto* ps_info = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    if (!ps_info || ps_info->pgm_hash != 0x00000000d92266b9ULL) {
+        return;
+    }
+    const auto& cb0_img = texture_cache.GetImage(cb_descs[0].first);
+    const auto base_sz = scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
+    const bool is_main_scene =
+        (base_sz.width == 0u || base_sz.height == 0u) ||
+        SceneTargets::MatchesGnmSceneDim(cb0_img.info.size.width, cb0_img.info.size.height,
+                                         base_sz.width, base_sz.height);
+    if (!is_main_scene) {
+        return;
+    }
+    for (u32 wi = 0u; wi < set_write_index; ++wi) {
+        const auto& w = set_writes[wi];
+        if (w.dstBinding == 0u && w.descriptorType == vk::DescriptorType::eStorageBuffer &&
+            w.pBufferInfo && w.pBufferInfo->buffer) {
+            VolFogDirLightCapture cap{};
+            cap.ssbo1_info = *w.pBufferInfo;
+            cap.d0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
+            cap.valid = true;
+            volfog_dir_capture_ = cap;
+            return;
         }
     }
 }

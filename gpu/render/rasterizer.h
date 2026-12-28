@@ -37,6 +37,7 @@ class CommandProcessor;
 #include "render/native_stream_consumer.h"
 #include "render/scheduler.h"
 #include "render/vk_native_ssr.h"
+#include "render/vk_volumetric_fog.h"
 #include "textures/texture_cache.h"
 
 
@@ -1951,6 +1952,12 @@ private:
     std::unique_ptr<NativeSsr> native_ssr; ///< Native Vulkan 1.3 Compute Hi-Z SSR (pre-VFX current-frame)
     NativeSsrInputs native_ssr_inputs{};   ///< G-Buffer/IBL views & cbSceneParam captured on ps_3fe9e964
     void MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline, const RenderState& state);
+    std::unique_ptr<VkVolumetricFog> volumetric_fog; ///< Stage 1 (v1.3.9): Native Volumetric Froxel Fog
+    VolFogCsmCapture volfog_csm_capture_{};          ///< Live 4-cascade CSM atlas & matrices from ps_f55643de
+    VolFogDirLightCapture volfog_dir_capture_{};     ///< Live directional Moon/Sun CB from ps_d92266b9
+    void MaybeCaptureVolFogCsmInputs(const GraphicsPipeline* pipeline, const RenderState& state);
+    void MaybeCaptureVolFogDirLightInputs(const GraphicsPipeline* pipeline,
+                                          const RenderState& state);
     struct DbgBisectMeshKey {
         u64 vs = 0;
         u64 ps = 0;

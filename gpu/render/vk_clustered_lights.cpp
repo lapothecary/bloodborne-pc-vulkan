@@ -944,10 +944,13 @@ bool VkClusteredLightPass::ExecuteCull(u32 target_w, u32 target_h) {
     if (z_neg_fwd) {
         pc.flags |= kClusterCullFlagZNegForward;
     }
-    if (mode_ == ClusteredLightsMode::Active) {
+    if (mode_ == ClusteredLightsMode::Active &&
+        BbSettings::EffectiveVolumetricFogMode() <= 0) {
         // Phase B shades only unshadowed local lights (`lidx < unsh_light_count`), so skip
-        // shadowed lights in cluster culling to preserve cluster slots for dense distant streets.
-        // Remove this flag in v1.3.9 once VolFog / RT consumers read shadowed lights from the grid.
+        // shadowed lights in cluster culling when Volumetric Fog is Off to preserve cluster slots
+        // for dense distant streets. When Volumetric Fog is active, include shadowed lights
+        // (bonfires/torches/lanterns) in the grid while `clustered_lights_shade.frag` still breaks
+        // early at `lidx >= pc.unsh_light_count`.
         pc.flags |= kClusterCullFlagSkipShadowed;
     }
     pc.z_near = dp.z_near;

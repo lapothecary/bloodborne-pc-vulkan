@@ -539,6 +539,10 @@ struct Values {
     std::atomic<bool> ssgi_enabled{false};
     /// SSGI v3.5 indirect bounce intensity multiplier (0.00..2.00, 1.00 = 100% default when enabled).
     std::atomic<float> ssgi_intensity{1.00f};
+    /// Native Volumetric Froxel Fog mode: 0 = Off [default], 1 = Subtle, 2 = Atmospheric.
+    std::atomic<int> volumetric_fog{0};
+    /// Native Volumetric Froxel Fog intensity multiplier (0.20..2.00, 1.00 = 100% default).
+    std::atomic<float> volumetric_fog_intensity{1.00f};
     /// Native Vulkan 1.3 Post-Process pipeline (default base renderer; legacy Yebis2 kept as hidden A/B debug).
     std::atomic<bool> native_postfx{true};
     /// Runtime availability of the NativePostFX dispatch hook (0x21d5f80 in 04_SceneRenderer);
@@ -620,6 +624,7 @@ struct Values {
     std::atomic<bool> dbg_bisect_skip_shadow_mdi{false};
     std::atomic<bool> dbg_bisect_skip_native_ao{false};
     std::atomic<bool> dbg_bisect_skip_native_ssr{false};
+    std::atomic<bool> dbg_bisect_skip_volumetric_fog{false};
     std::atomic<bool> dbg_bisect_skip_skin_vel{false};
     // Live Point-Light Inspector (Insert -> Developer Debug only; 0 overhead when OFF).
     std::atomic<bool> dbg_light_inspect{false};
@@ -925,6 +930,55 @@ inline void SetCaFalloffPercent(int pct) noexcept {
     s.native_ca_falloff.store(static_cast<float>(clamped) * 0.01f, std::memory_order_relaxed);
     s.native_postfx_tuning_chosen.store(true, std::memory_order_relaxed);
 }
+/// Native Vulkan 1.3 Compute Froxel Volumetric Fog helpers:
+///   0 = Off (default, 0.00 ms / 0 B VRAM), 1 = Subtle, 2 = Atmospheric.
+/// Dev kill-switch `BB_VOLUMETRIC_FOG=0` hard-disables Volumetric Fog regardless of bbport.ini.
+inline constexpr int VolFogIntensityPercentMin = 20;
+inline constexpr int VolFogIntensityPercentMax = 200;
+inline constexpr int VolFogIntensityPercentDefault = 100;
+inline constexpr int VolFogIntensityPercentStep = 10;
+inline int ClampVolumetricFogMode(int mode) noexcept {
+    return (mode <= 0) ? 0 : (mode >= 2 ? 2 : 1);
+}
+inline bool VolumetricFogKillSwitchActive() noexcept {
+    static const bool killed = [] {
+        const char* env = std::getenv("BB_VOLUMETRIC_FOG");
+        if (!env || env[0] == '\0') {
+            return false;
+        }
+        return (env[0] == '0' && env[1] == '\0') ||
+               (env[0] == 'o' && env[1] == 'f' && env[2] == 'f' && env[3] == '\0') ||
+               (env[0] == 'O' && env[1] == 'F' && env[2] == 'F' && env[3] == '\0');
+    }();
+    return killed;
+}
+inline int EffectiveVolumetricFogMode() noexcept {
+    if (VolumetricFogKillSwitchActive()) {
+        return 0;
+    }
+    return ClampVolumetricFogMode(Get().volumetric_fog.load(std::memory_order_relaxed));
+}
+inline void SetVolumetricFogMode(int mode) noexcept {
+    Get().volumetric_fog.store(ClampVolumetricFogMode(mode), std::memory_order_relaxed);
+}
+inline float EffectiveVolumetricFogIntensity() noexcept {
+    const float f = Get().volumetric_fog_intensity.load(std::memory_order_relaxed);
+    if (!(f >= 0.20f)) return 0.20f;
+    return (f > 2.00f) ? 2.00f : f;
+}
+inline int EffectiveVolumetricFogIntensityPercent() noexcept {
+    const int pct = static_cast<int>(EffectiveVolumetricFogIntensity() * 100.0f + 0.5f);
+    return (pct < VolFogIntensityPercentMin)
+               ? VolFogIntensityPercentMin
+               : (pct > VolFogIntensityPercentMax ? VolFogIntensityPercentMax : pct);
+}
+inline void SetVolumetricFogIntensityPercent(int pct) noexcept {
+    const int clamped = (pct < VolFogIntensityPercentMin)
+                            ? VolFogIntensityPercentMin
+                            : (pct > VolFogIntensityPercentMax ? VolFogIntensityPercentMax : pct);
+    Get().volumetric_fog_intensity.store(static_cast<float>(clamped) * 0.01f,
+                                         std::memory_order_relaxed);
+}
 /// SSGI v3.5 intensity slider helpers (0% = Off, 10%..200%, default 100% when enabled, step 10%).
 inline constexpr int SsgiPercentMin = 0;
 inline constexpr int SsgiPercentMax = 200;
@@ -1140,6 +1194,7 @@ inline void ResetAllDrawsTempToggles(BbSettings::Values& s) noexcept {
     s.dbg_bisect_skip_shadow_mdi.store(false, std::memory_order_relaxed);
     s.dbg_bisect_skip_native_ao.store(false, std::memory_order_relaxed);
     s.dbg_bisect_skip_native_ssr.store(false, std::memory_order_relaxed);
+    s.dbg_bisect_skip_volumetric_fog.store(false, std::memory_order_relaxed);
     s.dbg_bisect_skip_skin_vel.store(false, std::memory_order_relaxed);
 }
 

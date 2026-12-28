@@ -546,7 +546,8 @@ enum EffectsItemId : int {
     FxHandLantern = 16,   ///< Hand Lantern light intensity & reach (FXR 21052, 0..400%)
     FxTorchLight = 17,    ///< Torch & Hunter's Torch light intensity & reach (FXR 21051, 0..400%)
     FxFireFlicker = 18,   ///< Organic multi-octave fire flicker replacing robotic triangle pulse
-    TotalEffectsItems = 19,
+    FxVolumetricFog = 19, ///< Native Vulkan 1.3 Compute Froxel Volumetric Fog (Off/Subtle/Atmospheric)
+    TotalEffectsItems = 20,
 };
 inline bool IsEffectsLightSlider(int item_idx) noexcept {
     return item_idx >= FxPlayerLight && item_idx <= FxTorchLight;
@@ -560,6 +561,7 @@ inline int BuildVisibleEffectsList(int (&out)[TotalEffectsItems]) {
     out[n++] = FxContactShadows;
     out[n++] = FxSsr;
     out[n++] = FxSsgi;
+    out[n++] = FxVolumetricFog;
     // 2) PostFX & Fire
     out[n++] = FxBloom;
     out[n++] = FxDof;
@@ -4449,6 +4451,10 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
     {"Organic Fire Flicker", "Живое мерцание огня",
      "Natural multi-layer flame flicker on bonfires, torches, and lamps instead of rhythmic pulsing",
      "Естественное живое мерцание костров, факелов и ламп вместо равномерной пульсации", true},
+    {"Volumetric Fog", "Объёмный туман",
+     "Vulkan 1.3 froxel moonlight shafts and fire/lantern halos (Off / Subtle / Atmospheric)",
+     "Нативный объёмный туман Vulkan 1.3: лунные лучи и мягкое свечение костров и фонарей (Выкл / Лёгкий / Атмосферный)",
+     false},
 };
 
 inline int GetEffectsLightPercent(int item_idx) noexcept {
@@ -4506,6 +4512,7 @@ bool GetEffectsItemActive(int item_idx) {
     case 9: return s.contact_shadows.load();
     case 10: return s.pcss_shadows.load();
     case 11: return BbSettings::EffectiveSsgiPercent() > 0;
+    case FxVolumetricFog: return BbSettings::EffectiveVolumetricFogMode() > 0;
     case FxHeatHaze: return s.fire_heat_haze.load();
     case FxFireFlicker: return s.realistic_fire_flicker.load();
     case FxCaStyle: return s.native_ca_mode.load() != 0;
@@ -4606,6 +4613,9 @@ void SetEffectsItemActive(int item_idx, bool active, bool commit = true) {
         case 11:
             BbSettings::SetSsgiPercent(active ? BbSettings::SsgiPercentDefault : 0);
             break;
+        case FxVolumetricFog:
+            BbSettings::SetVolumetricFogMode(active ? 1 : 0);
+            break;
         case FxHeatHaze: s.fire_heat_haze = active; break;
         case FxFireFlicker: s.realistic_fire_flicker = active; break;
         case FxCaStyle: s.native_ca_mode = active ? 1 : 0; break;
@@ -4699,6 +4709,16 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         out_selected_idx = BbSettings::EffectiveSsrMode();
         return;
     }
+    if (item_idx == FxVolumetricFog) {
+        SetDynamic(base_id + 0, "Off", "Выкл");
+        SetDynamic(base_id + 1, "Subtle", "Лёгкий");
+        SetDynamic(base_id + 2, "Atmospheric", "Атмосферный");
+        out_choices.push_back(base_id + 0);
+        out_choices.push_back(base_id + 1);
+        out_choices.push_back(base_id + 2);
+        out_selected_idx = BbSettings::EffectiveVolumetricFogMode();
+        return;
+    }
     if (item_idx == FxCa || item_idx == FxBloom || item_idx == FxSsgi ||
         IsEffectsLightSlider(item_idx)) {
         // Rendered via native Scaleform `Widgets/Slider`.
@@ -4762,6 +4782,13 @@ void RefreshEffectsSlotTexts(int slot) {
         const int idx = std::clamp(BbSettings::EffectiveSsrMode(), 0, 2);
         static constexpr const char* kEn[3] = {"Off", "Standard", "Ultra"};
         static constexpr const char* kRu[3] = {"Выкл", "Стандарт", "Ультра"};
+        SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
+        return;
+    }
+    if (item_idx == FxVolumetricFog) {
+        const int idx = std::clamp(BbSettings::EffectiveVolumetricFogMode(), 0, 2);
+        static constexpr const char* kEn[3] = {"Off", "Subtle", "Atmospheric"};
+        static constexpr const char* kRu[3] = {"Выкл", "Лёгкий", "Атмосферный"};
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
@@ -4996,6 +5023,17 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         UpdateEffectsSlotRowDisplay(row, slot);
         return;
     }
+    if (item_idx == FxVolumetricFog) {
+        const int clamped = std::clamp(choice_idx, 0, 2);
+        if (clamped != BbSettings::EffectiveVolumetricFogMode()) {
+            BbSettings::SetVolumetricFogMode(clamped);
+            BbSettings::Save();
+            BbSysInfo::LogSettingsIfChanged();
+        }
+        RefreshEffectsSlotTexts(slot);
+        UpdateEffectsSlotRowDisplay(row, slot);
+        return;
+    }
     if (item_idx == FxCa) {
         const int prev_pct = BbSettings::EffectiveCaPercent();
         const int target_pct =
@@ -5139,6 +5177,13 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
     }
     if (item_idx == 6) {
         const int cur = BbSettings::EffectiveSsrMode();
+        const int next = (cur + (delta > 0 ? 1 : 2)) % 3;
+        PlayMenuStepSound();
+        ApplyEffectsSlotChoiceIndex(row, slot, next);
+        return;
+    }
+    if (item_idx == FxVolumetricFog) {
+        const int cur = BbSettings::EffectiveVolumetricFogMode();
         const int next = (cur + (delta > 0 ? 1 : 2)) % 3;
         PlayMenuStepSound();
         ApplyEffectsSlotChoiceIndex(row, slot, next);
@@ -5829,6 +5874,8 @@ void ResetEffectsPageToDefaults() {
     s.native_ca_falloff = 0.55f;
     s.native_ca_mode = 0;
     s.ssgi_intensity = 1.00f;
+    s.volumetric_fog.store(0, std::memory_order_relaxed);
+    s.volumetric_fog_intensity.store(1.00f, std::memory_order_relaxed);
     s.player_light_intensity = 1.00f;
     s.coop_light_intensity = 1.00f;
     s.hand_lantern_intensity = 1.00f;

@@ -7,7 +7,7 @@ at its start (`Environment:` in the log) and warns about `BB_*` names it does no
 `=1: ...` / `=0: ...` / `=N: ...` say what that value does; `set: ...` means any value
 turns it on (even `0`).
 
-## Settings (110)
+## Settings (111)
 
 What players and the launchers set. The menu, bbport.ini and the launcher write most of them; set one by hand to override them.
 
@@ -122,6 +122,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_URN_INCENSE_FIX` | =0 / 1: Incense Urns Fix — replaces floating bare-lid urn candle flames with rising incense smoke & smooth fade-out on break (default 0) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
+| `BB_VOLUMETRIC_FOG` | =0 / off / subtle / atmospheric (or 0..2): Native Vulkan 1.3 Volumetric Froxel Fog (default 0; =0 acts as hard kill-switch) |
 | `BB_WINDOW_MODE` | =fullscreen / borderless / windowed: startup window mode |
 
 ## Tuning (288)

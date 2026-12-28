@@ -247,6 +247,9 @@ add_own_shader(render/shaders/native_ssr_trace.comp native_ssr_trace_half_comp T
 add_own_shader(render/shaders/native_ssr_resolve.comp native_ssr_resolve_full_comp RESOLVE_FULL_RES=1)
 add_own_shader(render/shaders/native_ssr_resolve.comp native_ssr_resolve_half_comp RESOLVE_FULL_RES=0)
 add_own_shader(render/shaders/native_ssr_composite.frag native_ssr_composite_frag)
+add_own_shader(render/shaders/volumetric_fog_inject.comp volumetric_fog_inject_comp)
+add_own_shader(render/shaders/volumetric_fog_integrate.comp volumetric_fog_integrate_comp)
+add_own_shader(render/shaders/volumetric_fog_apply.frag volumetric_fog_apply_frag)
 add_own_shader(render/shaders/portrait_studio_aa.comp portrait_studio_aa_comp)
 add_own_shader(render/shaders/portrait_studio_mip.comp portrait_studio_mip_comp)
 add_own_shader(render/shaders/portrait_studio_taa.comp portrait_studio_taa_comp)
@@ -835,6 +838,13 @@ target_include_directories(clustered-lights-test PRIVATE . shim ${SHADER_INCLUDE
 target_compile_options(clustered-lights-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
 target_link_libraries(clustered-lights-test PRIVATE bbgpu)
 add_dependencies(clustered-lights-test host_shaders)
+
+add_executable(volumetric-fog-test EXCLUDE_FROM_ALL ../tests/test_volumetric_fog.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(volumetric-fog-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_compile_options(volumetric-fog-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
+target_link_libraries(volumetric-fog-test PRIVATE bbgpu)
+add_dependencies(volumetric-fog-test host_shaders)
 
 add_executable(gpu-skinning-test EXCLUDE_FROM_ALL ../tests/test_gpu_skinning.cpp
     ../tests/test_gpu_runtime_stubs.cpp)

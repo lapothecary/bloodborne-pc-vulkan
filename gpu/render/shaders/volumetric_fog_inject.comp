@@ -1,0 +1,551 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage 1 (v1.3.9-beta): Native Volumetric Froxel Fog — Pass 1 (Media Injection & Temporal Reprojection).
+//
+// Dispatches `(ceil(W/8), ceil(H/8), D)` over `160x90x64` (`128x72x64` on tight-VRAM GPUs) 3D RGBA16F.
+// Strictly Vulkan 1.2/1.3 cross-vendor GLSL 460 (`Set 0` push descriptors only; zero RT extensions):
+//   - Driven directly by Bloodborne's live GPARAM FogBank (`ps_32e47788` ssbo_1), live directional
+//     Moon/Sun light (`ps_d92266b9` ssbo_1), live 4-cascade CSM depth atlas (+ CsmDynamicAtlas Q2/Q3),
+//     and live Clustered Point/Spot Lights (`VkClusteredLightPass`).
+//   - Conservative Henyey-Greenstein Mie phase (`g ~ 0.60`), distance/height falloff, soft bonfire
+//     luminance compression, and unjittered 3D temporal reprojection with cut/teleport reset.
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint kFlagHistValid      = 1u << 0u;
+const uint kFlagHasCsm         = 1u << 1u;
+const uint kFlagHasDirLight    = 1u << 2u;
+const uint kFlagHasFogCb       = 1u << 3u;
+const uint kFlagHasClustered   = 1u << 4u;
+const uint kFlagClusterZNegFwd = 1u << 5u;
+const uint kFlagHasG0Lset      = 1u << 6u;
+const uint kFlagDisableJitter  = 1u << 7u;
+
+const uint kLightTypeMask          = 0xFu;
+const uint kLightTypePointPhysical = 0u;
+const uint kLightTypePointLegacy   = 1u;
+const uint kLightTypeSpotPhysical  = 2u;
+const uint kLightTypeSpotLegacy    = 3u;
+const uint kLightFlagMuted         = 1u << 5u;
+
+const uint kMaxFroxelLocalLights = 32u;
+const float kInvFourPi = 0.07957747154594767;
+
+struct GpuClusteredLight {
+    vec4 pos_view_radius;      // .xyz = View-space pos, .w = radius
+    vec4 pos_world_inv_r2;     // .xyz = World-space pos, .w = 1 / r^2
+    vec4 diff_color_spec_exp;  // .rgb = diffuse, .w = spec_power
+    vec4 spec_color_rim_scale; // .rgb = specular, .w = rim_scale
+    vec4 spot_dir_cos;         // .xyz = spot axis (View), .w = cos(outer_half)
+    uvec4 meta;                // .x = type|flags|bucket|spotIdx|shSlot
+};
+
+struct GpuClusteredSpotProj {
+    vec4 row0;
+    vec4 row1;
+    vec4 row2;
+    vec4 row3;
+};
+
+layout(set = 0, binding = 0, std140) uniform VolFogUbo {
+    vec4 inv_view[3];      // View -> World (3x4 rows)
+    vec4 reproject[3];     // prev_view * cur_inv_view (3x4 rows)
+    vec4 cur_proj;         // x_scale, y_scale (+Y down), z_scale, z_offset
+    vec4 prev_proj;        // previous frame projection
+    vec4 grid_depth;       // x=near_z, y=far_z, z=log_ratio, w=inv_log_ratio
+    vec4 cluster_depth;    // x=cl_z_near, y=cl_inv_log_far_over_near, z=cl_tiles_x, w=cl_tiles_y
+    vec4 art_params;       // x=sigma_base, y=dir_gain, z=local_gain, w=mie_g
+    vec4 art_params2;      // x=ambient_gain, y=height_strength, z=temporal_blend, w=cam_speed
+    uvec4 grid_dims;       // x=grid_w, y=grid_h, z=slices_z, w=frame_idx
+    uvec4 offsets0;        // x=csm_b0_dw, y=csm_b1_dw, z=dir_d0_dw, w=fog_d0_dw
+    uvec4 cluster_ctrl;    // x=cl_light_count, y=cl_spot_count, z=cl_slices_z, w=csm_dyn_mask
+    uvec4 flags;           // x=flags_bits, y=mode(1/2), z=pad, w=pad
+} u;
+
+layout(set = 0, binding = 1) uniform texture3D prev_scatter_vol;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image3D dst_scatter_vol;
+layout(set = 0, binding = 3) uniform texture2D csm_atlas_tex;
+layout(set = 0, binding = 4) uniform texture2D csm_dyn_tex;
+layout(set = 0, binding = 5) uniform texture2D g0_lset_tex;
+layout(set = 0, binding = 6) uniform sampler linear_clamp_samp;
+layout(set = 0, binding = 7) uniform samplerShadow shadow_cmp_samp;
+
+layout(set = 0, binding = 8, std430) readonly buffer CsmSsbo1Buf {
+    uint data[];
+} csm_ssbo1;
+
+layout(set = 0, binding = 9, std430) readonly buffer CsmSsbo2Buf {
+    uint data[];
+} csm_ssbo2;
+
+layout(set = 0, binding = 10, std430) readonly buffer DirSsbo1Buf {
+    float data[];
+} dir_ssbo1;
+
+layout(set = 0, binding = 11, std430) readonly buffer FogSsbo1Buf {
+    float data[];
+} fog_ssbo1;
+
+layout(set = 0, binding = 12, std430) readonly buffer LightsBuffer {
+    GpuClusteredLight lights[];
+} lights_buf;
+
+layout(set = 0, binding = 13, std430) readonly buffer ClusterGridBuffer {
+    uvec2 cluster_grid[];
+} grid_buf;
+
+layout(set = 0, binding = 14, std430) readonly buffer ClusterLightIndicesBuffer {
+    uint cluster_light_indices[];
+} indices_buf;
+
+layout(set = 0, binding = 15, std430) readonly buffer SpotProjBuffer {
+    GpuClusteredSpotProj spot_projs[];
+} spot_proj_buf;
+
+// Workgroup-uniform CSM matrices & splits cached ONCE in LDS (~360 B, 64x fewer global reads).
+shared vec4 sh_proj[4];
+shared vec4 sh_csm[16]; // 4 cascades x 4 rows (Clip -> 2x2 CSM Atlas UV+Z)
+shared vec4 sh_csm_splits_fade; // x=split0, y=split1, z=split2, w=fade_end
+shared float sh_csm_fade_scale;
+shared float sh_csm_texel;
+
+float c1f(uint idx) { return uintBitsToFloat(csm_ssbo1.data[idx]); }
+float c2f(uint idx) { return uintBitsToFloat(csm_ssbo2.data[idx]); }
+
+vec4 load_c1_v4(uint idx) {
+    return vec4(c1f(idx), c1f(idx + 1u), c1f(idx + 2u), c1f(idx + 3u));
+}
+
+vec4 load_c2_v4(uint idx) {
+    return vec4(c2f(idx), c2f(idx + 1u), c2f(idx + 2u), c2f(idx + 3u));
+}
+
+vec4 load_dir_v4(uint idx) {
+    return vec4(dir_ssbo1.data[idx], dir_ssbo1.data[idx + 1u],
+                dir_ssbo1.data[idx + 2u], dir_ssbo1.data[idx + 3u]);
+}
+
+float HenyeyGreenstein(float cos_theta, float g) {
+    const float g2 = g * g;
+    const float denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4);
+    return kInvFourPi * (1.0 - g2) * inversesqrt(denom) / denom;
+}
+
+float SampleCsmVisibility(vec3 pos_v) {
+    // Project View -> Clip via exact FC_MatrixProj rows (`csm_normal_shadow.frag` parity).
+    const vec4 p4 = vec4(pos_v, 1.0);
+    const vec4 clip_h = vec4(
+        dot(sh_proj[0], p4),
+        dot(sh_proj[1], p4),
+        dot(sh_proj[2], p4),
+        dot(sh_proj[3], p4)
+    );
+    if (clip_h.w <= 1e-4) {
+        return 1.0;
+    }
+    const float inv_cw = 1.0 / clip_h.w;
+    const vec4 clip_p = vec4(clip_h.xyz * inv_cw, 1.0);
+
+    const float vz = pos_v.z;
+    uint cascade = (sh_csm_splits_fade.x < vz ? 1u : 0u) +
+                   (vz > sh_csm_splits_fade.y ? 1u : 0u) +
+                   (vz > sh_csm_splits_fade.z ? 1u : 0u);
+
+    const float pad = 1.5 * sh_csm_texel;
+    vec2 uv_c = vec2(0.0);
+    float dref = 0.0;
+    bool outside = false;
+
+    for (int step = 0; step < 4; ++step) {
+        const uint cb = cascade * 4u;
+        const float sx = dot(sh_csm[cb + 0u], clip_p);
+        const float sy = dot(sh_csm[cb + 1u], clip_p);
+        const float sz = dot(sh_csm[cb + 2u], clip_p);
+        const float sw = dot(sh_csm[cb + 3u], clip_p);
+        const float inv_sw = (abs(sw) > 1e-7) ? (1.0 / sw) : 0.0;
+        uv_c = vec2(sx, sy) * inv_sw;
+        dref = sz * inv_sw;
+
+        const vec2 q_base = vec2(float(cascade & 1u) * 0.5, float(cascade >> 1u) * 0.5);
+        const bool out_q =
+            (uv_c.x < (q_base.x + pad) || uv_c.x > (q_base.x + 0.5 - pad) ||
+             uv_c.y < (q_base.y + pad) || uv_c.y > (q_base.y + 0.5 - pad) ||
+             dref <= 0.0 || dref >= 1.0);
+        if (!out_q) {
+            break;
+        }
+        if (cascade >= 3u) {
+            outside = true;
+            break;
+        }
+        cascade += 1u;
+    }
+
+    if (outside) {
+        return 0.45;
+    }
+
+    const float bias = (cascade == 0u) ? 0.00035 : ((cascade == 1u) ? 0.00050 : 0.00070);
+    float vis = textureLod(sampler2DShadow(csm_atlas_tex, shadow_cmp_samp),
+                           vec3(uv_c, clamp(dref - bias, 0.0, 1.0)), 0.0);
+
+    // Merge dynamic Chr/Obj shadow casters in cached Q2/Q3 when active.
+    const uint dyn_mask = u.cluster_ctrl.w;
+    if ((dyn_mask & (1u << cascade)) != 0u && vis > 0.001) {
+        const vec2 dq_base = vec2(float(cascade & 1u) * 0.5, float(cascade >> 1u) * 0.5);
+        const float dpad = 1.5 / 2048.0;
+        if (uv_c.x >= dq_base.x + dpad && uv_c.x <= dq_base.x + 0.5 - dpad &&
+            uv_c.y >= dq_base.y + dpad && uv_c.y <= dq_base.y + 0.5 - dpad) {
+            const float dyn_vis = textureLod(sampler2DShadow(csm_dyn_tex, shadow_cmp_samp),
+                                             vec3(uv_c, clamp(dref - 0.00045, 0.0, 1.0)), 0.0);
+            vis = min(vis, dyn_vis);
+        }
+    }
+
+    const float dist = length(pos_v);
+    const float fade = clamp((sh_csm_splits_fade.w - dist) * sh_csm_fade_scale, 0.0, 1.0);
+    return mix(0.40, vis, fade);
+}
+
+void main() {
+    const uint flg = u.flags.x;
+    const bool has_csm = (flg & kFlagHasCsm) != 0u;
+
+    // Cooperative LDS load of CSM matrices once per workgroup.
+    if (has_csm && gl_LocalInvocationIndex < 20u) {
+        const uint b0 = u.offsets0.x;
+        const uint b1 = u.offsets0.y;
+        const uint li = gl_LocalInvocationIndex;
+        if (li < 4u) {
+            sh_proj[li] = load_c2_v4(b1 + 52u + li * 4u);
+        } else {
+            const uint ci = li - 4u;
+            const uint c = ci >> 2u;
+            const uint r = ci & 3u;
+            const uint c_base = b0 + ((c << 2u) + 4u) * 4u;
+            sh_csm[ci] = load_c1_v4(c_base + r * 4u);
+        }
+    }
+    if (has_csm && gl_LocalInvocationIndex == 0u) {
+        const uint b0 = u.offsets0.x;
+        const uint b1 = u.offsets0.y;
+        sh_csm_splits_fade = vec4(c1f(b0 + 80u), c1f(b0 + 81u), c1f(b0 + 82u), c2f(b1 + 72u));
+        sh_csm_fade_scale = c2f(b1 + 73u);
+        const vec2 csm_sz = max(vec2(textureSize(csm_atlas_tex, 0)), vec2(1.0));
+        sh_csm_texel = 1.0 / csm_sz.x;
+    }
+    barrier();
+
+    const uvec3 gid = gl_GlobalInvocationID;
+    if (gid.x >= u.grid_dims.x || gid.y >= u.grid_dims.y || gid.z >= u.grid_dims.z) {
+        return;
+    }
+
+    const float inv_w = 1.0 / float(u.grid_dims.x);
+    const float inv_h = 1.0 / float(u.grid_dims.y);
+    const float inv_d = 1.0 / float(u.grid_dims.z);
+    const vec2 uv = (vec2(gid.xy) + 0.5) * vec2(inv_w, inv_h);
+    const vec2 ndc_down = uv * 2.0 - 1.0;
+
+    const float near_z = u.grid_depth.x;
+    const float far_z = u.grid_depth.y;
+    const float log_ratio = u.grid_depth.z;
+    const float inv_log_ratio = u.grid_depth.w;
+
+    // Spatiotemporal IGN + golden-ratio Z-jitter eliminates froxel slicing during temporal accumulation.
+    float jz = 0.5;
+    if ((flg & kFlagDisableJitter) == 0u) {
+        const float ign = fract(52.9829189 * fract(dot(
+            vec2(gid.xy) + vec2(float(gid.z) * 17.0, float(gid.z) * 31.0),
+            vec2(0.06711056, 0.00583715))));
+        jz = clamp(fract(ign + float(u.grid_dims.w & 63u) * 0.61803398875), 0.08, 0.92);
+    }
+
+    const float z_sample = near_z * exp(log_ratio * ((float(gid.z) + jz) * inv_d));
+    const float z_center = near_z * exp(log_ratio * ((float(gid.z) + 0.5) * inv_d));
+
+    const float safe_px = (abs(u.cur_proj.x) > 1e-5) ? u.cur_proj.x : 1.0;
+    const float safe_py = (abs(u.cur_proj.y) > 1e-5) ? u.cur_proj.y : -1.0;
+    const vec3 pos_v = vec3(ndc_down.x * z_sample / safe_px,
+                            ndc_down.y * z_sample / safe_py,
+                            z_sample);
+    const vec3 pos_v_center = vec3(ndc_down.x * z_center / safe_px,
+                                   ndc_down.y * z_center / safe_py,
+                                   z_center);
+
+    const vec4 p4_v = vec4(pos_v, 1.0);
+    const vec3 pos_w = vec3(
+        dot(u.inv_view[0], p4_v),
+        dot(u.inv_view[1], p4_v),
+        dot(u.inv_view[2], p4_v)
+    );
+    const vec3 cam_eye_w = vec3(u.inv_view[0].w, u.inv_view[1].w, u.inv_view[2].w);
+    const vec3 rel_w = pos_w - cam_eye_w;
+    const float dist_v = max(length(pos_v), 1e-4);
+    const vec3 V_ray_v = pos_v / dist_v;
+    const float rel_len = max(length(rel_w), 1e-4);
+    const vec3 V_ray_w = rel_w / rel_len;
+
+    // Resolve live LightEnvTable index (`lset_idx` in 0..223) via exact nearest texelFetch on normalized UV.
+    uint lset_idx = 0u;
+    if ((flg & kFlagHasG0Lset) != 0u) {
+        const ivec2 g0_sz = max(textureSize(g0_lset_tex, 0), ivec2(1));
+        const ivec2 g0_px = clamp(ivec2(uv * vec2(g0_sz)), ivec2(0), g0_sz - ivec2(1));
+        const float s0_a = clamp(texelFetch(g0_lset_tex, g0_px, 0).w, 0.0, 1.0);
+        lset_idx = min(uint(s0_a * 255.0 + 0.5), 223u);
+    }
+
+    // 1. Live GPARAM FogBank media density, height falloff & palette-locked ambient tint.
+    float gparam_density_mul = 0.65;
+    float height_boost = 0.0;
+    vec3 gparam_fog_col = vec3(0.032, 0.040, 0.056);
+
+    if ((flg & kFlagHasFogCb) != 0u) {
+        const uint fog_d0 = u.offsets0.w;
+        uint f_lset = lset_idx;
+        uint idx6 = f_lset * 6u;
+        uint o2 = (idx6 + 2u) * 4u + fog_d0;
+        uint o3 = (idx6 + 3u) * 4u + fog_d0;
+        float f188 = fog_ssbo1.data[o2 + 0u];
+        float f210 = fog_ssbo1.data[o3 + 0u];
+        if (f188 <= 0.0 && f210 <= 0.0 && f_lset != 0u) {
+            f_lset = 0u;
+            idx6 = 0u;
+            o2 = 2u * 4u + fog_d0;
+            o3 = 3u * 4u + fog_d0;
+            f188 = fog_ssbo1.data[o2 + 0u];
+            f210 = fog_ssbo1.data[o3 + 0u];
+        }
+        const uint o1 = (idx6 + 1u) * 4u + fog_d0;
+        const uint o4 = (idx6 + 4u) * 4u + fog_d0;
+        const vec3 fcol1 = max(vec3(fog_ssbo1.data[o1 + 0u], fog_ssbo1.data[o1 + 1u], fog_ssbo1.data[o1 + 2u]), vec3(0.0));
+        const vec3 fcol2 = max(vec3(fog_ssbo1.data[o4 + 0u], fog_ssbo1.data[o4 + 1u], fog_ssbo1.data[o4 + 2u]), vec3(0.0));
+        const float f191 = fog_ssbo1.data[o2 + 1u]; // radial start distance
+        const float f194 = fog_ssbo1.data[o2 + 2u]; // radial exp2 decay rate
+        const float f213 = fog_ssbo1.data[o3 + 1u]; // height reference
+        const float f216 = fog_ssbo1.data[o3 + 2u]; // height slope
+        const float f219 = fog_ssbo1.data[o3 + 3u]; // height offset (cam Y)
+
+        float h_fac = 0.0;
+        if (f210 > 0.0) {
+            h_fac = clamp(f216 * ((rel_w.y + f219) - f213), 0.0, 1.0) * clamp(f210, 0.0, 1.0);
+        }
+        const float rad_curve = (f188 > 0.0)
+            ? clamp(f188 * (0.45 + 0.55 * clamp(f194 * 28.0, 0.0, 1.0)), 0.18, 1.0)
+            : 0.40;
+        // Respect GPARAM radial fog start gently without completely zeroing near-field shafts.
+        const float dist_xy = length(rel_w.xz);
+        const float start_env = (f191 > 1.0) ? mix(0.55, 1.0, smoothstep(0.0, min(f191, 20.0), dist_xy)) : 1.0;
+        gparam_density_mul = rad_curve * start_env;
+        height_boost = h_fac;
+
+        const vec3 blended_col = mix(fcol1, fcol2, clamp(h_fac, 0.0, 1.0));
+        const float col_luma = dot(blended_col, vec3(0.2989, 0.5866, 0.1145));
+        if (col_luma > 1e-4) {
+            // Softly cap extreme fog colors so bright sky-tinted GPARAM slots never wash out.
+            gparam_fog_col = blended_col / (1.0 + 0.35 * col_luma);
+        }
+    }
+
+    // Ground-hugging Gothic mist shaping + distance taper (preserves distant cathedral silhouettes).
+    const float low_mist = exp(-max(rel_w.y + 1.5, 0.0) * 0.075);
+    const float height_mul = mix(0.68, 1.38, clamp(height_boost + 0.45 * u.art_params2.y * low_mist, 0.0, 1.0));
+    const float near_fade = smoothstep(near_z, near_z + 1.15, z_sample);
+    const float far_fade = 1.0 - smoothstep(42.0, far_z * 0.98, z_sample) * 0.72;
+
+    const float sigma_t = max(u.art_params.x * gparam_density_mul * height_mul * far_fade *
+                              mix(0.35, 1.0, near_fade), 0.0);
+
+    vec3 inscatter = vec3(0.0);
+    if (sigma_t > 1e-6) {
+        // Restrained unshadowed ambient GPARAM mist (keeps dark shadowed alleys deep & moody).
+        inscatter += gparam_fog_col * (sigma_t * u.art_params2.x);
+
+        // 2. Shadowed Directional Moon/Sun Scattering (live ps_d92266b9 + 4-cascade CSM).
+        if ((flg & kFlagHasDirLight) != 0u) {
+            const uint dir_d0 = u.offsets0.z;
+            const uint lbase = lset_idx * 18u;
+            const vec4 L0 = load_dir_v4((lbase + 0u) * 4u + dir_d0);
+            const vec3 D0 = max(load_dir_v4((lbase + 4u) * 4u + dir_d0).rgb, vec3(0.0));
+            const vec4 sh_w = load_dir_v4((lbase + 17u) * 4u + dir_d0);
+            const float l0_len2 = dot(L0.xyz, L0.xyz);
+            if (l0_len2 > 1e-4 && dot(D0, D0) > 1e-6) {
+                const vec3 L0_dir = L0.xyz * inversesqrt(l0_len2);
+                const float cos_theta = dot(V_ray_w, L0_dir);
+                const float phase_hg = HenyeyGreenstein(cos_theta, u.art_params.w);
+                // Blend 15% isotropic floor so side-viewed cathedral beams stay crisp without glare.
+                const float phase_dir = mix(kInvFourPi, phase_hg, 0.85);
+
+                float vis = 1.0;
+                if (has_csm && sh_w.x > 0.001) {
+                    const float csm_raw = SampleCsmVisibility(pos_v);
+                    vis = mix(1.0, csm_raw, clamp(sh_w.x, 0.0, 1.0));
+                }
+                const vec3 D0_safe = min(D0, vec3(6.0));
+                inscatter += D0_safe * (vis * phase_dir * sigma_t * u.art_params.y);
+            }
+        }
+
+        // 3. Local Fire / Lantern / Torch Scattering (live VkClusteredLightPass grid).
+        const uint cl_light_count = u.cluster_ctrl.x;
+        if ((flg & kFlagHasClustered) != 0u && cl_light_count > 0u) {
+            const uint cl_tx = uint(u.cluster_depth.z);
+            const uint cl_ty = uint(u.cluster_depth.w);
+            const uint cl_sz = u.cluster_ctrl.z;
+            const float cl_z_near = u.cluster_depth.x;
+            const float cl_inv_log = u.cluster_depth.y;
+            const bool cl_z_neg = (flg & kFlagClusterZNegFwd) != 0u;
+            const float cl_vz = cl_z_neg ? -pos_v.z : pos_v.z;
+
+            const uint tx = min(uint(clamp(uv.x, 0.0, 0.999999) * float(cl_tx)), cl_tx - 1u);
+            const uint ty = min(uint(clamp(uv.y, 0.0, 0.999999) * float(cl_ty)), cl_ty - 1u);
+            uint tz = 0u;
+            if (cl_vz > cl_z_near && cl_inv_log > 0.0) {
+                const float t = log(cl_vz / cl_z_near) * cl_inv_log;
+                if (t > 0.0) {
+                    tz = min(uint(floor(t * float(cl_sz))), cl_sz - 1u);
+                }
+            }
+
+            const uint cidx = (tz * cl_ty + ty) * cl_tx + tx;
+            const uvec2 cluster = grid_buf.cluster_grid[cidx];
+            const uint count = min(cluster.y, kMaxFroxelLocalLights);
+            const uint cl_spot_count = u.cluster_ctrl.y;
+
+            if (count > 0u) {
+                vec3 local_acc = vec3(0.0);
+                const float sigma_local = sigma_t * u.art_params.z;
+                uint packed_word = 0u;
+
+                for (uint k = 0u; k < count; ++k) {
+                    if ((k & 1u) == 0u) {
+                        packed_word = indices_buf.cluster_light_indices[cluster.x + (k >> 1u)];
+                    }
+                    const uint lidx = ((k & 1u) == 0u) ? (packed_word & 0xFFFFu) : (packed_word >> 16u);
+                    if (lidx >= cl_light_count) {
+                        continue;
+                    }
+
+                    const uint m0 = lights_buf.lights[lidx].meta.x;
+                    if ((m0 & kLightFlagMuted) != 0u) {
+                        continue;
+                    }
+                    const uint ltype = m0 & kLightTypeMask;
+                    if (ltype > kLightTypeSpotLegacy) {
+                        continue;
+                    }
+
+                    const vec4 pos_r = lights_buf.lights[lidx].pos_view_radius;
+                    const float inv_r2 = lights_buf.lights[lidx].pos_world_inv_r2.w;
+                    const vec3 L_vec = pos_r.xyz - pos_v;
+                    const float d2 = dot(L_vec, L_vec);
+                    const float d2_norm = d2 * inv_r2;
+                    if (d2_norm >= 1.0 || inv_r2 <= 0.0) {
+                        continue;
+                    }
+
+                    float cone_atten = 1.0;
+                    if (ltype == kLightTypeSpotPhysical || ltype == kLightTypeSpotLegacy) {
+                        const uint sp_idx = (m0 >> 16u) & 0xFFu;
+                        if (sp_idx >= cl_spot_count) {
+                            continue;
+                        }
+                        const GpuClusteredSpotProj sp = spot_proj_buf.spot_projs[sp_idx];
+                        const float pz = dot(sp.row2, p4_v);
+                        if (pz <= 0.0) {
+                            continue;
+                        }
+                        const float px = dot(sp.row0, p4_v);
+                        const float py = dot(sp.row1, p4_v);
+                        const float pw = dot(sp.row3, p4_v);
+                        if ((px * px + py * py) >= (pw * pw) || abs(pw) < 1e-6) {
+                            continue;
+                        }
+                        const float inv_pw = 1.0 / pw;
+                        const float nx = px * inv_pw;
+                        const float ny = py * inv_pw;
+                        cone_atten = clamp(1.0 - (nx * nx + ny * ny), 0.0, 1.0);
+                        cone_atten *= cone_atten;
+                    }
+
+                    // Smooth r0 = 0.25m finite-radius clamp + soft outer-shell window (zero sphere edges).
+                    float atten = 0.0;
+                    if (ltype == kLightTypePointPhysical || ltype == kLightTypeSpotPhysical) {
+                        const float r0_2 = min(0.0625, 0.25 / max(inv_r2, 1e-6));
+                        const float d2_eff = max(sqrt(d2 * d2 + r0_2 * r0_2), 1e-6);
+                        atten = max(0.0, (1.0 / d2_eff) - inv_r2);
+                        // Compress extreme near-bulb intensity inside 0.75m so torches/bonfires
+                        // create warm soft halos instead of blinding white cores.
+                        atten = atten / (1.0 + 0.55 * atten);
+                    } else {
+                        const float falloff = 1.0 - sqrt(clamp(d2_norm, 0.0, 1.0));
+                        atten = falloff * falloff;
+                    }
+                    const float edge_win = 1.0 - smoothstep(0.60, 1.0, d2_norm);
+                    atten *= cone_atten * edge_win;
+                    if (atten <= 1e-5) {
+                        continue;
+                    }
+
+                    const vec3 L_dir_v = L_vec * inversesqrt(max(d2, 1e-6));
+                    const float cos_l = dot(V_ray_v, L_dir_v);
+                    const float phase_l = mix(kInvFourPi, HenyeyGreenstein(cos_l, 0.45), 0.65);
+
+                    const vec3 raw_col = max(lights_buf.lights[lidx].diff_color_spec_exp.rgb, vec3(0.0));
+                    const float col_luma = dot(raw_col, vec3(0.2989, 0.5866, 0.1145));
+                    // Anti-wildfire-smoke compression on stacked bright bonfires:
+                    const vec3 safe_col = raw_col / (1.0 + 0.35 * col_luma);
+                    local_acc += safe_col * (atten * phase_l);
+                }
+
+                // Softly cap accumulated local scatter per froxel when 5+ bonfire lights overlap.
+                const float local_luma = dot(local_acc, vec3(0.2989, 0.5866, 0.1145));
+                if (local_luma > 0.0) {
+                    local_acc = local_acc / (1.0 + 0.22 * local_luma);
+                    inscatter += local_acc * sigma_local;
+                }
+            }
+        }
+    }
+
+    vec4 curr_val = vec4(max(inscatter, vec3(0.0)), sigma_t);
+
+    // 4. Temporal 3D Froxel Reprojection (unjittered froxel center + camera-speed adaptive blend + cut reset).
+    if ((flg & kFlagHistValid) != 0u) {
+        const vec4 c4_v = vec4(pos_v_center, 1.0);
+        const vec3 prev_v = vec3(
+            dot(u.reproject[0], c4_v),
+            dot(u.reproject[1], c4_v),
+            dot(u.reproject[2], c4_v)
+        );
+        if (prev_v.z > near_z * 0.90 && prev_v.z < far_z * 1.02) {
+            const vec2 prev_ndc = vec2(prev_v.x * u.prev_proj.x,
+                                       prev_v.y * u.prev_proj.y) / prev_v.z;
+            const vec2 prev_uv = prev_ndc * 0.5 + 0.5;
+            const float prev_w = log(clamp(prev_v.z, near_z, far_z) / near_z) * inv_log_ratio;
+
+            if (prev_uv.x > 0.002 && prev_uv.x < 0.998 &&
+                prev_uv.y > 0.002 && prev_uv.y < 0.998 &&
+                prev_w >= 0.0 && prev_w <= 1.0) {
+                vec4 hist = textureLod(sampler3D(prev_scatter_vol, linear_clamp_samp),
+                                       vec3(prev_uv, prev_w), 0.0);
+                if (!any(isnan(hist)) && !any(isinf(hist))) {
+                    hist = max(hist, vec4(0.0));
+                    // Conservative energy clamp prevents ghost trails across doorway/torch motion.
+                    const vec4 clamp_hi = curr_val * 2.75 + vec4(0.012, 0.012, 0.012, 0.0015);
+                    const vec4 clamp_lo = curr_val * 0.20;
+                    hist = clamp(hist, clamp_lo, clamp_hi);
+
+                    const float cam_speed = clamp(u.art_params2.w, 0.0, 1.0);
+                    const float blend = clamp(mix(u.art_params2.z, 0.62, cam_speed), 0.0, 0.94);
+                    curr_val = mix(curr_val, hist, blend);
+                }
+            }
+        }
+    }
+
+    imageStore(dst_scatter_vol, ivec3(gid), max(curr_val, vec4(0.0)));
+}

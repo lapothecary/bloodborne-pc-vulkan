@@ -463,8 +463,10 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline, bool is_in
     const bool want_fire_haze_cam =
         BbSettings::NativePostFxActive() &&
         BbSettings::Get().fire_heat_haze.load(std::memory_order_relaxed);
+    const bool want_vol_fog_cam =
+        volumetric_fog && BbSettings::EffectiveVolumetricFogMode() > 0;
     camera_motion->SetSsrCameraTracking((native_ssr && BbSettings::EffectiveSsrMode() > 0) ||
-                                        want_fire_haze_cam);
+                                        want_fire_haze_cam || want_vol_fog_cam);
     gbuffer_draw = camera_motion->WantsPassCamera() && is_gbuf_depth;
     offscreen_gbuf_draw = false;
     if (gbuffer_draw) {
