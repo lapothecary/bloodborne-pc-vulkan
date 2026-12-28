@@ -47,6 +47,7 @@
 #endif
 
 #include "bb_env.h"
+#include "bb_guest_mem.h"
 #include "bbport_guest_code_hooks.h"
 #include "bbport_settings.h"
 
@@ -125,47 +126,11 @@ std::int64_t NowMs() noexcept {
 }
 
 bool Mapped(std::uintptr_t addr, u64 sz) noexcept {
-    if (addr < 0x10000u || (addr >> 48) != 0u || sz == 0u) {
-        return false;
-    }
     const u64 base = g_image_base.load(std::memory_order_acquire);
     const u64 size = g_image_size.load(std::memory_order_acquire);
-    if (base != 0u && size != 0u && addr >= base && (addr - base) + sz <= size) {
-        return true;
-    }
-    if (runtime_memory_is_mapped(addr, sz) != 0) {
-        return true;
-    }
-    // Fallback for allocations outside PS4 direct/flexible VMA table (e.g. guest dlmalloc / libc).
-    u8 probe_lo = 0;
-    u8 probe_hi = 0;
-#ifdef _WIN32
-    SIZE_T done_lo = 0, done_hi = 0;
-    const HANDLE proc = ::GetCurrentProcess();
-    const bool ok_lo =
-        ::ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(addr), &probe_lo, 1, &done_lo) &&
-        done_lo == 1;
-    const bool ok_hi =
-        sz <= 1u ||
-        (::ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(addr + sz - 1u), &probe_hi, 1,
-                             &done_hi) &&
-         done_hi == 1);
-    return ok_lo && ok_hi;
-#else
-    struct iovec local_lo{&probe_lo, 1};
-    struct iovec remote_lo{reinterpret_cast<void*>(addr), 1};
-    if (::process_vm_readv(::getpid(), &local_lo, 1, &remote_lo, 1, 0) != 1) {
-        return false;
-    }
-    if (sz > 1u) {
-        struct iovec local_hi{&probe_hi, 1};
-        struct iovec remote_hi{reinterpret_cast<void*>(addr + sz - 1u), 1};
-        if (::process_vm_readv(::getpid(), &local_hi, 1, &remote_hi, 1, 0) != 1) {
-            return false;
-        }
-    }
-    return true;
-#endif
+    return BbGuestMem::IsReadableRange(addr, static_cast<std::size_t>(sz),
+                                       static_cast<std::uintptr_t>(base),
+                                       static_cast<std::size_t>(size));
 }
 
 template <typename T>

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Native offline Cheats & Trainer module for Bloodborne 1.09 (CUSA03173).
 #include "bbport_cheats.h"
+#include "bb_guest_mem.h"
 
 #include <algorithm>
 #include <array>
@@ -324,48 +325,38 @@ bool IsOnlineBlocked() noexcept {
 
 template <typename T>
 bool SafeRead(u64 addr, T& out) noexcept {
-    if (addr < 0x10000ull || (addr >> 48) != 0ull) {
-        return false;
-    }
     const u64 base = g_image_base.load(std::memory_order_acquire);
     const u64 size = g_image_size.load(std::memory_order_acquire);
-    const bool in_image =
-        (base != 0 && size != 0 && addr >= base && (addr - base) + sizeof(T) <= size);
-    if (in_image || runtime_memory_is_mapped(static_cast<std::uintptr_t>(addr), sizeof(T)) != 0) {
-        std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
-        return true;
-    }
-#ifdef _WIN32
-    SIZE_T done = 0;
-    return ::ReadProcessMemory(::GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), &out,
-                               sizeof(T), &done) &&
-           done == sizeof(T);
-#else
-    struct iovec local_iov{&out, sizeof(T)};
-    struct iovec remote_iov{reinterpret_cast<void*>(addr), sizeof(T)};
-    return ::process_vm_readv(::getpid(), &local_iov, 1, &remote_iov, 1, 0) ==
-           static_cast<ssize_t>(sizeof(T));
-#endif
+    return BbGuestMem::SafeRead(static_cast<std::uintptr_t>(addr), out,
+                                static_cast<std::uintptr_t>(base), static_cast<std::size_t>(size));
 }
 
 template <typename T>
 bool SafeReadAt(u64 base, u64 offset, T& out) noexcept {
-    return base >= 0x10000ull && SafeRead(base + offset, out);
+    const u64 img_base = g_image_base.load(std::memory_order_acquire);
+    const u64 img_size = g_image_size.load(std::memory_order_acquire);
+    return BbGuestMem::SafeReadAt(static_cast<std::uintptr_t>(base),
+                                  static_cast<std::uintptr_t>(offset), out,
+                                  static_cast<std::uintptr_t>(img_base),
+                                  static_cast<std::size_t>(img_size));
 }
 
 template <typename T>
 bool SafeWrite(u64 addr, const T& val) noexcept {
-    T probe{};
-    if (!SafeRead(addr, probe)) {
-        return false;
-    }
-    std::memcpy(reinterpret_cast<void*>(addr), &val, sizeof(T));
-    return true;
+    const u64 base = g_image_base.load(std::memory_order_acquire);
+    const u64 size = g_image_size.load(std::memory_order_acquire);
+    return BbGuestMem::SafeWrite(static_cast<std::uintptr_t>(addr), val,
+                                 static_cast<std::uintptr_t>(base), static_cast<std::size_t>(size));
 }
 
 template <typename T>
 bool SafeWriteAt(u64 base, u64 offset, const T& val) noexcept {
-    return base >= 0x10000ull && SafeWrite(base + offset, val);
+    const u64 img_base = g_image_base.load(std::memory_order_acquire);
+    const u64 img_size = g_image_size.load(std::memory_order_acquire);
+    return BbGuestMem::SafeWriteAt(static_cast<std::uintptr_t>(base),
+                                   static_cast<std::uintptr_t>(offset), val,
+                                   static_cast<std::uintptr_t>(img_base),
+                                   static_cast<std::size_t>(img_size));
 }
 
 u32 ReadCurrentPackedMap(u64 base) noexcept {

@@ -15,6 +15,8 @@
 #include "dantelion_gx/include/gx_runtime_flags.h"
 #include "gpu/common/thread.h"
 #include "gpu/game_engine/game_engine_movemap.h"
+#include "gpu/shim/bb_guest_mem.h"
+#include "gpu/shim/bb_world_state.h"
 #include "gpu/shim/bbport_camera_follow.h"
 #include "gpu/shim/bbport_dyn_shadow_policy.h"
 #include "gpu/shim/bbport_lamp_bonfire.h"
@@ -2025,6 +2027,70 @@ int main() {
         BbUnifiedBisect::ApplyMode(bcfg, false, BbUnifiedBisect::kFilterAllEverything, true);
         assert(!BbUnifiedBisect::IsMasterEnabled(bcfg));
         assert(!BbUnifiedBisect::IsAllEverythingActive(bcfg));
+    }
+
+    // Unified guest memory & world-state primitives (Phase 3: bb_guest_mem.h + bb_world_state.h).
+    {
+        // Single-argument MenuMan + 0x804 loading state invariant: strictly 1 or 2 (NEVER 3!).
+        static_assert(!BbWorldState::IsLoadingScreenActive(0u));
+        static_assert(BbWorldState::IsLoadingScreenActive(1u));
+        static_assert(BbWorldState::IsLoadingScreenActive(2u));
+        static_assert(!BbWorldState::IsLoadingScreenActive(3u));
+        static_assert(!BbWorldState::IsLoadingScreenActive(4u));
+        // Combined NowLoadingOpenFlag + MenuMan + 0x804 checks:
+        static_assert(!BbWorldState::IsLoadingScreenActive(true, 0u, true, 0u));
+        static_assert(BbWorldState::IsLoadingScreenActive(true, 0u, true, 1u));
+        static_assert(BbWorldState::IsLoadingScreenActive(true, 0u, true, 2u));
+        static_assert(!BbWorldState::IsLoadingScreenActive(true, 1u, true, 3u)); // 3 = closed stays 3 in gameplay
+        static_assert(BbWorldState::IsLoadingScreenActive(true, 1u, true, 0u));
+        static_assert(BbWorldState::IsLoadingScreenActive(true, 1u, false, 0u));
+        static_assert(!BbWorldState::IsLoadingScreenActive(false, 1u, false, 0u));
+        static_assert(BbWorldState::Vma::kMenuManPtrVma == 0x05562878ull);
+        static_assert(BbWorldState::Vma::kMenuManLoadStateOff == 0x804ull);
+        static_assert(BbWorldState::Vma::kWorldChrManVma == 0x0553E878ull);
+        static_assert(BbWorldState::Vma::kFieldAreaVma == 0x0553B148ull);
+        static_assert(BbWorldState::Vma::kSoloParamRepoVma == 0x05540340ull);
+
+        // SafeRead / SafeReadBytes / SafeReadPtr / SafeReadAt / IsReadableRange on valid & invalid addrs:
+        std::uint64_t val_src = 0x1122334455667788ull;
+        std::uint64_t val_dst = 0u;
+        assert(BbGuestMem::SafeRead(reinterpret_cast<std::uintptr_t>(&val_src), val_dst));
+        assert(val_dst == val_src);
+
+        std::uint8_t raw_buf[8]{};
+        assert(BbGuestMem::SafeReadBytes(reinterpret_cast<std::uintptr_t>(&val_src), raw_buf,
+                                         sizeof(raw_buf)));
+        assert(std::memcmp(raw_buf, &val_src, sizeof(raw_buf)) == 0);
+        assert(BbGuestMem::SafeReadBytes(0u, nullptr, 0u)); // zero-length no-op
+
+        std::uintptr_t ptr_holder = reinterpret_cast<std::uintptr_t>(&val_src);
+        std::uintptr_t ptr_out = 0u;
+        assert(BbGuestMem::SafeReadPtr(reinterpret_cast<std::uintptr_t>(&ptr_holder), ptr_out));
+        assert(ptr_out == ptr_holder);
+
+        std::uintptr_t null_holder = 0u;
+        ptr_out = 0x12345u;
+        assert(!BbGuestMem::SafeReadPtr(reinterpret_cast<std::uintptr_t>(&null_holder), ptr_out));
+        assert(ptr_out == 0u);
+
+        struct Pair {
+            std::uint32_t a;
+            std::uint32_t b;
+        } pair{0xCAFEBABEu, 0xDEADBEEFu};
+        std::uint32_t out_b = 0u;
+        assert(BbGuestMem::SafeReadAt(reinterpret_cast<std::uintptr_t>(&pair), offsetof(Pair, b),
+                                      out_b));
+        assert(out_b == 0xDEADBEEFu);
+
+        // Null, low-page, non-canonical, and unmapped high addresses MUST fail cleanly without faulting:
+        std::uint64_t bad_out = 0xABCDu;
+        assert(!BbGuestMem::SafeRead(0u, bad_out));
+        assert(!BbGuestMem::SafeRead(0x100u, bad_out));
+        assert(!BbGuestMem::SafeRead(static_cast<std::uintptr_t>(0xFFFF800000000000ull), bad_out));
+        assert(!BbGuestMem::SafeRead(static_cast<std::uintptr_t>(0x00007FFFDEAD0000ull), bad_out));
+        assert(!BbGuestMem::IsReadableRange(0u, 8u));
+        assert(!BbGuestMem::IsReadableRange(static_cast<std::uintptr_t>(0x00007FFFDEAD0000ull), 16u));
+        assert(BbGuestMem::IsReadableRange(reinterpret_cast<std::uintptr_t>(&pair), sizeof(pair)));
     }
 
     unlink(path);

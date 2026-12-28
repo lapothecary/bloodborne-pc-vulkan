@@ -16,6 +16,8 @@
 //   All EMEVD quest scripts, NPCs, Amygdalas, bosses, Gehrman/endings, and saves read real flags.
 #pragma once
 
+#include "bb_world_state.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -122,11 +124,8 @@ constexpr int FlagBitsToVisualPhase(std::uint32_t bits) noexcept {
 // for the entire gameplay session until the next loading screen.
 constexpr bool IsLoadingScreenActive(bool have_now_loading, std::uint8_t now_loading,
                                      bool have_load_state, std::uint32_t load_state) noexcept {
-    if (have_load_state) {
-        return (load_state == 1u || load_state == 2u) ||
-               (have_now_loading && now_loading != 0u && load_state != 3u);
-    }
-    return have_now_loading && (now_loading != 0u);
+    return BbWorldState::IsLoadingScreenActive(have_now_loading, now_loading, have_load_state,
+                                               load_state);
 }
 
 // Computes the visual hook override phase (-1 = pass through to untouched story flags, 0..3 = force).

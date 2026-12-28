@@ -1,3 +1,4 @@
+#include "bb_guest_mem.h"
 #include "bbport_write_log.h"
 #include "bbport_crash_blackbox.h"
 #include "bbport_fast_load.h"
@@ -529,6 +530,8 @@ extern "C" void bbgpu_dump_guest_writes(void*) {}
 #endif
 
 extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
+    BbGuestMem::ConfigureFastPath(reinterpret_cast<std::uintptr_t>(image),
+                                  static_cast<std::size_t>(size), &runtime_memory_is_mapped);
     BbCrashBlackBox::SetGuestImage(image, size);
     BbGnmHooks::PatchImage(image, size);
     BbGameMenu::PatchImage(image, size);

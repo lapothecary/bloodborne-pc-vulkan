@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "common/types.h"
+#include "bb_guest_mem.h"
+#include "bb_world_state.h"
 #include "bbport_guest_hooks.h"
 #include "bb_golden_engine.h"
 #include "bbport_settings.h"
@@ -6124,31 +6126,14 @@ bool InstallVisualMoonPhaseHook() {
 
 template <typename T>
 bool SafeReadMoon(u64 addr, T& out) noexcept {
-    if (addr < 0x10000ull || (addr >> 48) != 0ull || addr + sizeof(T) < addr) {
-        return false;
-    }
-    const bool in_elf = (addr >= ImageBase && addr + sizeof(T) <= ImageBase + 0x5800000ull);
-    if (in_elf || runtime_memory_is_mapped(static_cast<std::uintptr_t>(addr), sizeof(T)) != 0) {
-        std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
-        return true;
-    }
-    // MAIN heap singletons (WorldChrMan, CurrentMapList, MenuMan, WorldMapPieceMan, WorldObjMan,
-    // WorldSfxMan) live outside DMEM tracked by runtime_memory_is_mapped(): probe fault-safely
-    // via process_vm_readv on Linux / ReadProcessMemory via posix_win32.cpp on Windows.
-    iovec local_iov{&out, sizeof(T)};
-    iovec remote_iov{reinterpret_cast<void*>(addr), sizeof(T)};
-    return ::process_vm_readv(::getpid(), &local_iov, 1, &remote_iov, 1, 0) ==
-           static_cast<ssize_t>(sizeof(T));
+    return BbGuestMem::SafeRead(static_cast<std::uintptr_t>(addr), out,
+                                static_cast<std::uintptr_t>(ImageBase), 0x5800000ull);
 }
 
 template <typename T>
 bool SafeWriteMoon(u64 addr, const T& val) noexcept {
-    T probe{};
-    if (!SafeReadMoon(addr, probe)) {
-        return false;
-    }
-    std::memcpy(reinterpret_cast<void*>(addr), &val, sizeof(T));
-    return true;
+    return BbGuestMem::SafeWrite(static_cast<std::uintptr_t>(addr), val,
+                                 static_cast<std::uintptr_t>(ImageBase), 0x5800000ull);
 }
 
 std::uint32_t QueryRealStoryFlagRange(std::uint32_t flag_base, std::uint32_t bit_count) noexcept {
@@ -8752,17 +8737,8 @@ void TickVisualMoonPhaseOnGameThread() noexcept {
     const int desired_fire = BbSettings::ClampDreamFireOverride(
         BbSettings::Get().dream_fire_override.load(std::memory_order_relaxed));
 
-    u8 now_loading = 0u;
-    const bool have_now_loading =
-        SafeReadMoon(ImageBase + BbMoonPhase::Vma::NowLoadingOpenFlag, now_loading);
-    u64 menu_man = 0;
-    std::uint32_t load_state = 0u;
-    const bool have_load_state =
-        SafeReadMoon(ImageBase + BbMoonPhase::Vma::MenuManPtr, menu_man) &&
-        menu_man >= 0x10000ull &&
-        SafeReadMoon(menu_man + BbMoonPhase::Vma::MenuManLoadingOff, load_state);
-    const bool loading = BbMoonPhase::IsLoadingScreenActive(have_now_loading, now_loading,
-                                                            have_load_state, load_state);
+    const bool loading = BbWorldState::IsLoadingScreenActiveNow(
+        static_cast<std::uintptr_t>(ImageBase), 0x5800000ull);
 
     u64 world_chr_man = 0;
     u64 local_player = 0;

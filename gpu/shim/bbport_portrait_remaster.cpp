@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Bloodborne (1.09) Portrait & Character Creation Remaster + FaceGen Synchronization Fix.
 #include "bbport_portrait_remaster.h"
+#include "bb_guest_mem.h"
 
 #include "bbport_effect_flags.h"
 #include "bbport_guest_code_hooks.h"
@@ -436,41 +437,28 @@ OffscreenRegistryEntry& GetOrCreateRegistryByNameLocked(const char* name) noexce
     return victim;
 }
 
-// Accepts BOTH loaded eboot.bin ELF segments (.text/.rodata/.data/.bss, where SYSTEX_Menu_* live)
-// AND PS4 direct/flexible guest memory tracked by runtime_memory_is_mapped().
 bool IsGuestReadable(u64 addr, std::size_t size) noexcept {
-    if (addr < 0x10000ull || (addr >> 48) != 0ull || size == 0 || addr + size < addr) {
-        return false;
-    }
-    const u64 base = g_image_base.load(std::memory_order_acquire);
-    if (base != 0ull && addr >= base && (addr - base) + size <= Vma::GuestImageSpanBytes) {
-        return true;
-    }
-    return runtime_memory_is_mapped(addr, size) != 0;
+    return BbGuestMem::IsReadableRange(static_cast<std::uintptr_t>(addr), size,
+                                       static_cast<std::uintptr_t>(g_image_base.load(std::memory_order_acquire)),
+                                       static_cast<std::size_t>(Vma::GuestImageSpanBytes));
 }
 
 bool SafeReadU64(u64 addr, u64& out) noexcept {
-    if (!IsGuestReadable(addr, sizeof(u64))) {
-        return false;
-    }
-    std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(u64));
-    return true;
+    return BbGuestMem::SafeRead(static_cast<std::uintptr_t>(addr), out,
+                                static_cast<std::uintptr_t>(g_image_base.load(std::memory_order_acquire)),
+                                static_cast<std::size_t>(Vma::GuestImageSpanBytes));
 }
 
 bool SafeReadS32(u64 addr, s32& out) noexcept {
-    if (!IsGuestReadable(addr, sizeof(s32))) {
-        return false;
-    }
-    std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(s32));
-    return true;
+    return BbGuestMem::SafeRead(static_cast<std::uintptr_t>(addr), out,
+                                static_cast<std::uintptr_t>(g_image_base.load(std::memory_order_acquire)),
+                                static_cast<std::size_t>(Vma::GuestImageSpanBytes));
 }
 
 bool SafeReadU8(u64 addr, u8& out) noexcept {
-    if (!IsGuestReadable(addr, sizeof(u8))) {
-        return false;
-    }
-    std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(u8));
-    return true;
+    return BbGuestMem::SafeRead(static_cast<std::uintptr_t>(addr), out,
+                                static_cast<std::uintptr_t>(g_image_base.load(std::memory_order_acquire)),
+                                static_cast<std::size_t>(Vma::GuestImageSpanBytes));
 }
 
 // Reads a guest UTF-16LE ASCII identifier (such as `SYSTEX_Menu_Profile00`) into `dst`.

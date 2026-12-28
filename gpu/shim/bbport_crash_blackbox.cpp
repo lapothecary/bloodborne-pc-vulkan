@@ -21,6 +21,7 @@
 
 #include "bb_env.h"
 #include "bb_golden_engine.h"
+#include "bb_guest_mem.h"
 #include "common/assert.h"
 
 #include <algorithm>
@@ -236,26 +237,7 @@ void CurrentThreadNameSafe(char* out, std::size_t out_size) noexcept {
 }
 
 bool SafeReadMem(std::uintptr_t remote_addr, void* dst, std::size_t len) noexcept {
-    if (len == 0) return true;
-    if (remote_addr < 0x1000u || !dst) return false;
-    // Reject non-canonical x86-64 user addresses before syscall
-    const std::uint64_t top16 = static_cast<std::uint64_t>(remote_addr) >> 48;
-    if (top16 != 0ULL) return false;
-
-#ifdef _WIN32
-    SIZE_T done = 0;
-    if (!::ReadProcessMemory(::GetCurrentProcess(), reinterpret_cast<LPCVOID>(remote_addr),
-                             dst, len, &done) ||
-        done != len) {
-        return false;
-    }
-    return true;
-#else
-    struct iovec local_iov{dst, len};
-    struct iovec remote_iov{reinterpret_cast<void*>(remote_addr), len};
-    const ssize_t n = ::process_vm_readv(::getpid(), &local_iov, 1, &remote_iov, 1, 0);
-    return n == static_cast<ssize_t>(len);
-#endif
+    return BbGuestMem::SafeReadBytesSyscallOnly(remote_addr, dst, len, 0x1000u);
 }
 
 template <typename T>

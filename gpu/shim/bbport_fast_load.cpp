@@ -6,6 +6,7 @@
 #include "bbport_fast_load.h"
 
 #include "bb_env.h"
+#include "bb_world_state.h"
 #include "bbport_crash_blackbox.h"
 #include "bbport_frame_rate.h"
 #include "bbport_guest_code_hooks.h"
@@ -651,18 +652,18 @@ bool UpdateFrameAndCheckBurst(std::uint64_t now_ns, std::uint64_t frame_draws) n
         const std::uint64_t menu_man =
             *reinterpret_cast<const std::uint64_t*>(base + Vma::MenuManPtr);
         if (menu_man >= 0x10000ull &&
-            runtime_memory_is_mapped(
-                static_cast<std::uintptr_t>(menu_man + Vma::MenuMan_LoadingStateOff),
-                sizeof(std::uint32_t))) {
+            BbGuestMem::SafeReadAt(static_cast<std::uintptr_t>(menu_man),
+                                   static_cast<std::uintptr_t>(Vma::MenuMan_LoadingStateOff),
+                                   observed_state, reinterpret_cast<std::uintptr_t>(base),
+                                   static_cast<std::size_t>(img_size))) {
             have_menu_man = true;
-            observed_state = *reinterpret_cast<const std::uint32_t*>(
-                menu_man + Vma::MenuMan_LoadingStateOff);
-            if (observed_state == 1u || observed_state == 2u ||
-                (open_flag != 0u && observed_state != 3u)) {
+            if (BbWorldState::IsLoadingScreenActive(true, open_flag, true, observed_state)) {
                 engine_now_loading = true;
                 const auto timer_addr =
                     static_cast<std::uintptr_t>(menu_man + Vma::MenuMan_MinTimerOff);
-                if (runtime_memory_is_mapped(timer_addr, sizeof(float))) {
+                if (BbGuestMem::IsReadableRange(timer_addr, sizeof(float),
+                                                reinterpret_cast<std::uintptr_t>(base),
+                                                static_cast<std::size_t>(img_size))) {
                     auto* min_timer = reinterpret_cast<float*>(timer_addr);
                     observed_timer_before = *min_timer;
                     if (!BbSettings::Get().loading_tips_timer.load(std::memory_order_relaxed) &&
