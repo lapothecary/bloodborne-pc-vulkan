@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Stage 3C + 3D (v1.3.9-beta): Variance-Guided 3x3 Edge-Stopping A-Trous Wavelet Denoiser
-// for Half-Res Hardware RT-GI (.rgb) & World-Space RTAO (.a).
+// Stage 3D (v1.3.9-beta): Variance-Guided 3x3 Edge-Stopping A-Trous Wavelet Denoiser
+// for Half-Res Pure Hardware RT-GI (`B10G11R11F` ping-pong, reading 16-bit `RGBA16F` history on pass 0).
 //
-// Reads compact L1-resident `R32Uint` packed G-Buffer (`z15 | oct_n12 | len5`) + `RG16F` moments.
 // Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & 16-bit HDR10 safe.
 #version 460
 precision highp float;
@@ -25,11 +24,11 @@ layout(set = 0, binding = 0, std140) uniform RtGiDenoiseUbo {
     vec4 inv_dims;      // x=1/half_w, y=1/half_h, z=1/full_w, w=1/full_h
 } u;
 
-layout(set = 0, binding = 1) uniform texture2D tex_src_gi;    // RGBA16F
+layout(set = 0, binding = 1) uniform texture2D tex_src_gi;    // RGBA16F (pass 0) or B10G11R11F (pass 1/2)
 layout(set = 0, binding = 2) uniform texture2D tex_mom;       // RG16F
 layout(set = 0, binding = 3) uniform utexture2D tex_gbuf_len; // R32Uint
 layout(set = 0, binding = 4) uniform sampler samp_point;
-layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D dst_gi;
+layout(set = 0, binding = 5, r11f_g11f_b10f) uniform writeonly image2D dst_gi;
 
 layout(push_constant) uniform RtGiAtrousPush {
     int step_size;
@@ -75,9 +74,9 @@ void main() {
     }
 
     const vec2 uv = (vec2(px) + 0.5) * u.inv_dims.xy;
-    const vec4 c_val = max(textureLod(sampler2D(tex_src_gi, samp_point), uv, 0.0), vec4(0.0));
+    const vec3 c_val = max(textureLod(sampler2D(tex_src_gi, samp_point), uv, 0.0).rgb, vec3(0.0));
     if ((u.ctrl.x & kFlagSkipAtrous) != 0u) {
-        imageStore(dst_gi, ivec2(px), c_val);
+        imageStore(dst_gi, ivec2(px), vec4(c_val, 1.0));
         return;
     }
 
@@ -91,16 +90,14 @@ void main() {
 
     const vec2 mom = max(textureLod(sampler2D(tex_mom, samp_point), uv, 0.0).rg, vec2(0.0));
     const float var_l = max(mom.y - mom.x * mom.x, 0.0);
-    // Boost spatial blur gracefully on freshly disoccluded pixels (`h_len <= 4`), then tighten!
     const float hist_boost = mix(2.2, 1.0, clamp((h_len - 1.0) * 0.25, 0.0, 1.0));
     const float sigma_l = max(u.atrous.x * sqrt(var_l + 1e-4) * hist_boost, 0.06);
     const float phi_n = u.atrous.y;
     const float inv_phi_z = 1.0 / max(u.atrous.z * float(pc.step_size), 1e-4);
-    const float c_lum = luma3(c_val.rgb);
+    const float c_lum = luma3(c_val);
 
-    // 3x3 Gaussian-B-spline kernel (`[1/4, 1/8, 1/16]`) at stride `pc.step_size` (`1, 2, 4`).
     const float kw[3] = float[3](0.25, 0.125, 0.0625);
-    vec4 acc = c_val * kw[0];
+    vec3 acc = c_val * kw[0];
     float w_sum = kw[0];
     const ivec2 max_p = ivec2(u.dims.xy) - ivec2(1);
 
@@ -122,8 +119,8 @@ void main() {
             if (rel_dz > 0.18 || nd < 0.45) {
                 continue;
             }
-            const vec4 sv = max(textureLod(sampler2D(tex_src_gi, samp_point), nuv, 0.0), vec4(0.0));
-            const float dl = abs(luma3(sv.rgb) - c_lum);
+            const vec3 sv = max(textureLod(sampler2D(tex_src_gi, samp_point), nuv, 0.0).rgb, vec3(0.0));
+            const float dl = abs(luma3(sv) - c_lum);
             const float w_z = exp(-rel_dz * inv_phi_z);
             const float w_n = pow(nd, phi_n);
             const float w_l = exp(-dl / sigma_l);
@@ -134,6 +131,5 @@ void main() {
         }
     }
 
-    const vec4 out_val = acc / max(w_sum, 1e-5);
-    imageStore(dst_gi, ivec2(px), vec4(max(out_val.rgb, vec3(0.0)), clamp(out_val.a, 0.0, 1.0)));
+    imageStore(dst_gi, ivec2(px), vec4(max(acc / max(w_sum, 1e-5), vec3(0.0)), 1.0));
 }

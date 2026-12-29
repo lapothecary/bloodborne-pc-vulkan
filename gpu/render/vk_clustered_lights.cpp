@@ -1269,7 +1269,9 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
     pc.d0_dword_offset = in.d0_dword_offset;
     pc.flags = (in.viewport_y_flip ? kClusterShadeFlagYFlip : 0u) |
                (active_z_neg_forward_ ? kClusterShadeFlagZNegForward : 0u) |
-               (use_rt_local ? kClusterShadeFlagUseRtLocalShadows : 0u);
+               (use_rt_local ? kClusterShadeFlagUseRtLocalShadows : 0u) |
+               ((use_rt_local && in.rt_local_split_right) ? kClusterShadeFlagRtLocalSplitRight
+                                                          : 0u);
     pc.spot_proj_count = active_spot_proj_count_;
     pc.z_near = active_depth_params_.z_near;
     pc.inv_log_far_over_near = (active_depth_params_.log_far_over_near > 1e-6f)

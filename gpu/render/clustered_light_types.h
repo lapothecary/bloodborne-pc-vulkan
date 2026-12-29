@@ -105,6 +105,7 @@ inline constexpr uint32_t kClusterCullFlagWriteStats = 1u << 3u;   ///< Reduce &
 inline constexpr uint32_t kClusterShadeFlagYFlip = 1u << 0u;              ///< Active Vulkan viewport has `height < 0`
 inline constexpr uint32_t kClusterShadeFlagZNegForward = 1u << 1u;        ///< `0` for Bloodborne `+Z` forward
 inline constexpr uint32_t kClusterShadeFlagUseRtLocalShadows = 1u << 2u;  ///< Stage 3A: Composite denoised RT local light diff/spec & skip `kClusterLightFlagRtShadow` lights in loop
+inline constexpr uint32_t kClusterShadeFlagRtLocalSplitRight = 1u << 3u;  ///< Stage 3A Split Debug: Left = unshadowed (`vis=1`), Right = RT local shadows
 
 [[nodiscard]] inline uint32_t PackClusterLightMeta0(
     ClusteredLightType type, bool shadowed, bool muted, uint8_t raw_bucket,

@@ -25,6 +25,7 @@ const uint kLightFlagRtShadow = 1u << 6u;
 const uint kShadeFlagYFlip = 1u << 0u;
 const uint kShadeFlagZNegForward = 1u << 1u;
 const uint kShadeFlagUseRtLocalShadows = 1u << 2u;
+const uint kShadeFlagRtLocalSplitRight = 1u << 3u;
 
 struct GpuClusteredLight {
     vec4 pos_view_radius;      // .xyz = View-space pos, .w = radius
@@ -381,8 +382,12 @@ void main() {
     }
 
     if (use_rt_local) {
+        const bool split_left =
+            ((pc.flags & kShadeFlagRtLocalSplitRight) != 0u) && (uv.x < 0.5);
         const float rt_vis =
-            clamp(textureLod(sampler2D(tex_rt_local_vis, samp_point), uv, 0.0).r, 0.0, 1.0);
+            split_left
+                ? 1.0
+                : clamp(textureLod(sampler2D(tex_rt_local_vis, samp_point), uv, 0.0).r, 0.0, 1.0);
         acc_diff += rt_diff * rt_vis;
         acc_spec += rt_spec * rt_vis;
     }

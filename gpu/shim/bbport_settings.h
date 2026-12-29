@@ -494,9 +494,10 @@ struct Values {
     std::atomic<bool> ui_interp{true};
     /// Enhanced Ambient Occlusion toggle (paired with `ao_algo` for full-res compute AO selection).
     std::atomic<bool> ssao_quality{false};
-    /// Active Native Vulkan 1.3 Compute AO algorithm when AO is Enhanced (ao_mode >= 2):
+    /// Active Native Vulkan 1.3 Compute / Hardware RT AO algorithm when AO is Enhanced (ao_mode >= 2):
     ///   1 = VBAO (32-bit Visibility Bitmask AO, default)
     ///   2 = XeGTAO (Full-Res Intel XeGTAO)
+    ///   3 = RTAO (Hardware Ray-Traced AO writing natively into Bloodborne's R8Unorm SSAO target)
     std::atomic<int> ao_algo{1};
     /// Enhanced Dynamic Light Shadows: camera-invariant 512px cubemap pool, hysteresis LOD, and
     /// flame-jitter damping (future Milestones 2-4: Depth-PCSS cubemaps, smart promotion, caching).
@@ -669,11 +670,19 @@ struct Values {
     //   1 = World Normals, 2 = Bindless Albedo, 3 = Alpha-Cutout & Masks,
     //   4 = 360 Rear Mirror, 5 = Smooth Normal / Terminator.
     std::atomic<int> rt_bvh_debug_mode{0};
-    // Stage 3A RT Shadows Debug View (Insert -> Developer Debug only; 0 = Final, 1 = Moon Vis, 2 = Local Vis).
+    // Stage 3A RT Shadows Debug View (Insert -> Developer Debug only):
+    //   0 = Off, 1 = Final (No DoF), 2 = Split (Left Vanilla | Right RT), 3 = Moon Vis, 4 = Local Vis.
     std::atomic<int> dbg_rt_shadows_debug_mode{0};
-    // Stage 3B RT Reflections Debug View (Insert -> Developer Debug only; 0 = Off, 1 = Final, 2 = Reflections Only, 3 = Hit Dist & Mask).
+    // Stage 3C Hardware RTAO Debug View (Insert -> Developer Debug only):
+    //   0 = Off, 1 = Final (No DoF), 2 = Split (Left Off | Right RTAO), 3 = Hardware RTAO Only.
+    std::atomic<int> dbg_rtao_debug_mode{0};
+    // Stage 3B RT Reflections Debug View (Insert -> Developer Debug only):
+    //   0 = Off, 1 = Final (No DoF), 2 = Split (Left Vanilla IBL | Right RT Refl),
+    //   3 = Reflections Only, 4 = Hit Dist & Source Mask.
     std::atomic<int> dbg_rt_reflections_debug_mode{0};
-    // Stage 3C+3D RT-GI & RTAO Debug View (Insert -> Developer Debug only; 0 = Off, 1 = Final, 2 = GI Irradiance, 3 = RTAO Only, 4 = Split AO|GI).
+    // Stage 3D RT-GI Debug View (Insert -> Developer Debug only):
+    //   0 = Off, 1 = Final (No DoF), 2 = Split (Left Direct | Right +RT-GI),
+    //   3 = RT-GI Irradiance Only, 4 = GI Hit Source Mask.
     std::atomic<int> dbg_rt_gi_debug_mode{0};
     // Bitmask bits: 0=Bloom, 1=DoF, 2=MotionBlur, 3=AutoExp, 4=Lut3D, 5=FusedPostFX,
     //               6=Vignette, 7=CA, 8=TrueBlack, 9=FireHeatHaze, 10=ForceSyncBloomRawHdr,
@@ -795,19 +804,43 @@ inline void SetAoMode(int mode) noexcept {
         s.ssao_quality.store(clamped >= 2, std::memory_order_relaxed);
     }
 }
-/// Active Native Vulkan 1.3 Compute AO algorithm (0=Off/Default, 1=VBAO, 2=XeGTAO).
+inline bool RtaoKillSwitchActive() noexcept {
+    static const bool killed = [] {
+        const char* env = std::getenv("BB_RTAO");
+        if (!env || env[0] == '\0') {
+            return false;
+        }
+        return (env[0] == '0' && env[1] == '\0') ||
+               ((env[0] == 'o' || env[0] == 'O') && (env[1] == 'f' || env[1] == 'F')) ||
+               (env[0] == 'f' || env[0] == 'F');
+    }();
+    return killed;
+}
+/// Active Native Vulkan 1.3 Compute / Hardware RT AO algorithm (0=Off/Default, 1=VBAO, 2=XeGTAO, 3=RTAO).
 inline int EffectiveAoAlgorithm() noexcept {
     if (EffectiveAoMode() < 2) {
         return 0;
     }
-    const int a = Get().ao_algo.load(std::memory_order_relaxed);
+    const auto& s = Get();
+    const int a = s.ao_algo.load(std::memory_order_relaxed);
+    if (a == 3) {
+        if (s.hw_rt_available.load(std::memory_order_acquire) && !RtaoKillSwitchActive()) {
+            return 3;
+        }
+        return 1; // Graceful fallback to VBAO on non-RT GPUs or BB_RTAO=0 / BB_HW_RT=0
+    }
     return (a == 2) ? 2 : 1;
+}
+[[nodiscard]] inline bool EffectiveRtaoEnabled() noexcept {
+    return EffectiveAoAlgorithm() == 3;
 }
 inline const char* EffectiveAoLogName() noexcept {
     const int m = EffectiveAoMode();
     if (m <= 0) return "Off";
     if (m == 1) return "Default";
-    return (EffectiveAoAlgorithm() == 2) ? "XeGTAO" : "VBAO";
+    const int a = EffectiveAoAlgorithm();
+    if (a == 3) return "RTAO";
+    return (a == 2) ? "XeGTAO" : "VBAO";
 }
 /// Dynamic Light Shadows mode:
 ///   0 = Off
@@ -1001,7 +1034,16 @@ inline void SetRtBvhDebugMode(int mode) noexcept {
     return mode <= 0 ? 0 : (mode >= 2 ? 2 : 1);
 }
 [[nodiscard]] constexpr int ClampRtShadowsDebugMode(int mode) noexcept {
-    return mode < 0 ? 0 : (mode > 2 ? 2 : mode);
+    return mode < 0 ? 0 : (mode > 4 ? 4 : mode);
+}
+[[nodiscard]] constexpr int ClampRtaoDebugMode(int mode) noexcept {
+    return mode < 0 ? 0 : (mode > 3 ? 3 : mode);
+}
+[[nodiscard]] inline int EffectiveRtaoDebugMode() noexcept {
+    return ClampRtaoDebugMode(Get().dbg_rtao_debug_mode.load(std::memory_order_relaxed));
+}
+inline void SetRtaoDebugMode(int mode) noexcept {
+    Get().dbg_rtao_debug_mode.store(ClampRtaoDebugMode(mode), std::memory_order_relaxed);
 }
 inline bool RtShadowsKillSwitchActive() noexcept {
     static const bool killed = [] {
@@ -1044,7 +1086,7 @@ inline void SetRtShadowsDebugMode(int mode) noexcept {
     return mode <= 0 ? 0 : (mode >= 2 ? 2 : 1);
 }
 [[nodiscard]] constexpr int ClampRtReflectionsDebugMode(int mode) noexcept {
-    return mode < 0 ? 0 : (mode > 3 ? 3 : mode);
+    return mode < 0 ? 0 : (mode > 4 ? 4 : mode);
 }
 inline bool RtReflectionsKillSwitchActive() noexcept {
     static const bool killed = [] {
@@ -1188,6 +1230,72 @@ inline void SetSsgiPercent(int pct) noexcept {
         s.ssgi_intensity.store(static_cast<float>(clamped) * 0.01f, std::memory_order_relaxed);
     } else if (!(s.ssgi_intensity.load(std::memory_order_relaxed) > 0.05f)) {
         s.ssgi_intensity.store(1.00f, std::memory_order_relaxed);
+    }
+}
+/// Unified Reflections UI index:
+///   0 = Off, 1 = SSR Standard, 2 = SSR Ultra, 3 = RT Medium, 4 = RT High.
+[[nodiscard]] inline int EffectiveReflectionsUiIndex() noexcept {
+    const int rt = EffectiveRtReflectionsMode();
+    if (rt > 0) {
+        return (rt >= 2) ? 4 : 3;
+    }
+    const int ssr = EffectiveSsrMode();
+    return (ssr <= 0) ? 0 : ((ssr >= 2) ? 2 : 1);
+}
+inline void SetReflectionsUiIndex(int ui_idx) noexcept {
+    const int c = (ui_idx < 0) ? 0 : (ui_idx > 4 ? 4 : ui_idx);
+    if (c == 0) {
+        SetRtReflectionsMode(0);
+        SetSsrMode(0);
+    } else if (c <= 2) {
+        SetRtReflectionsMode(0);
+        SetSsrMode(c);
+    } else {
+        SetSsrMode(0);
+        SetRtReflectionsMode(c - 2);
+    }
+}
+/// Unified Global Illumination UI index:
+///   0 = Off, 1 = SSGI, 2 = RT-GI Medium, 3 = RT-GI High.
+[[nodiscard]] inline int EffectiveGiUiIndex() noexcept {
+    const int rt = EffectiveRtGiMode();
+    if (rt > 0) {
+        return (rt >= 2) ? 3 : 2;
+    }
+    return (EffectiveSsgiPercent() > 0) ? 1 : 0;
+}
+inline void SetGiUiIndex(int ui_idx) noexcept {
+    const int c = (ui_idx < 0) ? 0 : (ui_idx > 3 ? 3 : ui_idx);
+    if (c == 0) {
+        SetRtGiMode(0);
+        SetSsgiPercent(0);
+    } else if (c == 1) {
+        SetRtGiMode(0);
+        if (EffectiveSsgiPercent() <= 0) {
+            const float prev = Get().ssgi_intensity.load(std::memory_order_relaxed);
+            const int pct = (prev >= 0.20f) ? static_cast<int>(prev * 100.0f + 0.5f) : 100;
+            SetSsgiPercent(pct);
+        }
+    } else {
+        SetSsgiPercent(0);
+        SetRtGiMode(c - 1);
+    }
+}
+[[nodiscard]] inline int EffectiveUnifiedGiIntensityPercent() noexcept {
+    if (EffectiveRtGiMode() > 0) {
+        return EffectiveRtGiIntensityPercent();
+    }
+    const int p = EffectiveSsgiPercent();
+    return (p < RtGiIntensityPercentMin) ? RtGiIntensityPercentMin : p;
+}
+inline void SetUnifiedGiIntensityPercent(int pct) noexcept {
+    const int clamped = (pct < RtGiIntensityPercentMin)
+                            ? RtGiIntensityPercentMin
+                            : (pct > RtGiIntensityPercentMax ? RtGiIntensityPercentMax : pct);
+    if (EffectiveRtGiMode() > 0) {
+        SetRtGiIntensityPercent(clamped);
+    } else if (EffectiveSsgiPercent() > 0) {
+        SetSsgiPercent(clamped);
     }
 }
 /// Player / Multiplayer / Hand Lantern / Torch light intensity slider helpers

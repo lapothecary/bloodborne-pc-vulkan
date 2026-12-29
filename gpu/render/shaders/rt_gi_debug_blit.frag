@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Stage 3C + 3D (v1.3.9-beta): Developer Debug Visualization Blit for Hardware RTAO + RT-GI.
-//   - debug_mode == 2: RT-GI Irradiance Only (pure denoised 360-deg diffuse indirect light)
-//   - debug_mode == 3: Hardware RTAO Only (world-space 3D ambient occlusion, 0 screen-edge fade)
-//   - debug_mode == 4: Split Screen (Left half = Hardware RTAO, Right half = RT-GI Irradiance)
+// Stage 3C + 3D (v1.3.9-beta): Standardized X-Ray Debug Blit for Hardware RTAO & RT-GI.
+//   - debug_mode == 3: RT-GI Irradiance Only (pure denoised 360-deg diffuse indirect light)
+//   - debug_mode == 4: GI Hit Source Mask (Green=Screen HDR, Blue=Off-Screen 360, Yellow=Sky Miss)
+//   - debug_mode == 5: Hardware RTAO Only (world-space 3D ambient occlusion, 0 screen-edge fade)
 //
 // Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & 16-bit HDR10 safe.
 #version 460
@@ -12,16 +12,18 @@ precision highp int;
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 out_color;
 
-layout(set = 0, binding = 0) uniform texture2D tex_gi_final; // Half-Res RGBA16F (rgb=GI, a=RTAO)
-layout(set = 0, binding = 1) uniform texture2D tex_depth;    // Full-Res depth
+layout(set = 0, binding = 0) uniform texture2D tex_gi_final;   // Half-Res B10G11R11F
+layout(set = 0, binding = 1) uniform texture2D tex_depth;      // Full-Res depth
 layout(set = 0, binding = 2) uniform sampler samp_point;
 layout(set = 0, binding = 3) uniform sampler samp_linear;
+layout(set = 0, binding = 4) uniform utexture2D tex_gi_src;    // Half-Res R8Uint hit source tag
+layout(set = 0, binding = 5) uniform texture2D tex_rtao_final; // Half-Res R16F denoised RTAO
 
 layout(push_constant) uniform RtGiDebugPush {
-    uint debug_mode; // 2 = GI Irradiance, 3 = RTAO Only, 4 = Split (Left RTAO | Right GI)
+    uint debug_mode; // 3 = GI Irradiance, 4 = GI Hit Source Mask, 5 = Hardware RTAO Only
     float intensity;
-    float pad0;
-    float pad1;
+    float inv_half_w;
+    float inv_half_h;
 } pc;
 
 void main() {
@@ -31,21 +33,38 @@ void main() {
         return;
     }
 
-    const vec4 gi_ao = max(textureLod(sampler2D(tex_gi_final, samp_linear), uv, 0.0), vec4(0.0));
-    const vec3 gi_vis = gi_ao.rgb * max(pc.intensity, 0.25);
-    // Modest linear scale (`0.42`) keeps RTAO white crevices crisp without blowing out auto-exposure.
-    const vec3 ao_vis = vec3(clamp(gi_ao.a, 0.0, 1.0) * 0.42);
-
-    if (pc.debug_mode == 2u) {
-        out_color = vec4(gi_vis, 1.0);
-    } else if (pc.debug_mode == 3u) {
-        out_color = vec4(ao_vis, 1.0);
-    } else {
-        // Mode 4: crisp 1-pixel divider at x = 0.5 (Left: RTAO | Right: RT-GI Irradiance).
-        if (abs(uv.x - 0.5) < 0.0008) {
-            out_color = vec4(0.6, 0.48, 0.12, 1.0);
-        } else {
-            out_color = vec4((uv.x < 0.5) ? ao_vis : gi_vis, 1.0);
-        }
+    if (pc.debug_mode == 5u) {
+        // Hardware RTAO Only: modest 0.42 linear scale keeps crevices crisp without bloom/exposure blowout.
+        const float rtao = clamp(textureLod(sampler2D(tex_rtao_final, samp_linear), uv, 0.0).r, 0.0, 1.0);
+        out_color = vec4(vec3(rtao * 0.42), 1.0);
+        return;
     }
+
+    if (pc.debug_mode == 3u) {
+        const vec3 gi = max(textureLod(sampler2D(tex_gi_final, samp_linear), uv, 0.0).rgb, vec3(0.0));
+        out_color = vec4(gi * max(pc.intensity, 0.25), 1.0);
+        return;
+    }
+
+    // Mode 4: GI Hit Source Mask (fill Medium checkerboard parity cleanly with 1-tap neighbor lookup).
+    uint tag = textureLod(usampler2D(tex_gi_src, samp_point), uv, 0.0).r;
+    if (tag == 0u) {
+        const uint tr = textureLod(usampler2D(tex_gi_src, samp_point),
+                                   uv + vec2(pc.inv_half_w, 0.0), 0.0).r;
+        const uint td = textureLod(usampler2D(tex_gi_src, samp_point),
+                                   uv + vec2(0.0, pc.inv_half_h), 0.0).r;
+        const uint tu = textureLod(usampler2D(tex_gi_src, samp_point),
+                                   uv - vec2(0.0, pc.inv_half_h), 0.0).r;
+        tag = (tr != 0u) ? tr : ((td != 0u) ? td : tu);
+    }
+
+    vec3 col = vec3(0.06, 0.06, 0.08);
+    if (tag == 1u) {
+        col = vec3(0.10, 0.88, 0.34); // Green: Screen-Space HDR Reuse
+    } else if (tag == 2u) {
+        col = vec3(0.16, 0.46, 0.96); // Blue: Off-Screen 360-deg Analytical
+    } else if (tag == 3u) {
+        col = vec3(0.95, 0.80, 0.14); // Yellow: Live GPARAM Sky Miss
+    }
+    out_color = vec4(col * 0.42, 1.0);
 }

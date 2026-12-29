@@ -2009,6 +2009,9 @@ private:
     std::unique_ptr<class BilateralBlurCompute> bilateral_blur; ///< Pack #3: Compute + LDS 12-tap bilateral shadow blur (ps_11ffdfb5)
     std::unique_ptr<class NativeAo> native_ao; ///< Full-Resolution Native Vulkan 1.3 Compute AO (VBAO / XeGTAO)
     bool native_ao_upscale_armed = false; ///< True once ps_c45c51cb has run for main scene (safe to skip half-res ps_cbbca5dc/83da8467)
+    VideoCore::ImageId rtao_nrm_id_{};    ///< G-Buffer normal captured from ps_cbbca5dc/83da8467 for Hardware RTAO
+    u64 rtao_nrm_uid_{0u};
+    vk::ImageView rtao_nrm_view_{};
     std::unique_ptr<class LightShaftCompute> light_shaft; ///< Pack #6: Half-res FP16 LightShaft Compute + Sparse Additive Composite (ps_e55e45eb)
     std::unique_ptr<class SsrSpdCompute> ssr_spd; ///< Phase 2 (v1.2.4): Compute SPD (LDS) for SSR glossy mips 1..5
     std::unique_ptr<class GpuTimestamps> timestamps;

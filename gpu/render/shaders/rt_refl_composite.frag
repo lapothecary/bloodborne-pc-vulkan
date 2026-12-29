@@ -53,6 +53,10 @@ float safe_rsq(float x) {
 }
 
 void main() {
+    if ((pc.flags & 2u) != 0u && uv.x < 0.5) {
+        discard;
+    }
+
     // 1. Tile-mask early discard skips 65-80% dry/sky tiles in 1 texture tap (0 OpImageFetch!).
     // Exact tile UV scaling handles non-multiple-of-16 DLSS/FSR/XeSS proxy resolutions cleanly.
     const vec2 tile_dims = max(vec2(pc.tile_dims_packed & 0xFFFFu, pc.tile_dims_packed >> 16u), vec2(1.0));

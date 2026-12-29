@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Stage 3C + 3D (v1.3.9-beta): Hardware RTAO + Art-Direction-Preserving Hardware RT-GI
-// (`VK_KHR_ray_query`).
+// Stage 3C + 3D (v1.3.9-beta): Standalone & Fused Hardware RTAO (`ps_c45c51cb` -> native
+// `R8Unorm [r13+0xc0]`) + Pure Additive Hardware RT-GI (`ps_32e47788`, `VK_KHR_ray_query`).
 #include "render/vk_rt_gi.h"
 
 #include <algorithm>
@@ -20,6 +20,10 @@
 #include "bbgpu/shaders/rt_gi_rad_spd_comp.h"
 #include "bbgpu/shaders/rt_gi_temporal_comp.h"
 #include "bbgpu/shaders/rt_gi_trace_comp.h"
+#include "bbgpu/shaders/rt_rtao_atrous_comp.h"
+#include "bbgpu/shaders/rt_rtao_temporal_comp.h"
+#include "bbgpu/shaders/rt_rtao_trace_comp.h"
+#include "bbgpu/shaders/rt_rtao_upsample_comp.h"
 #include "common/logging/log.h"
 #include "render/clustered_light_types.h"
 #include "render/pipeline_cache.h"
@@ -89,6 +93,7 @@ u32 FormatBpp(vk::Format fmt) noexcept {
     case vk::Format::eR32Sfloat:
     case vk::Format::eR8G8B8A8Unorm:
         return 4u;
+    case vk::Format::eR32G32Uint:
     case vk::Format::eR16G16B16A16Sfloat:
         return 8u;
     default:
@@ -107,6 +112,35 @@ void MulViewMat3x4(const float A[12], const float B[12], float out[12]) noexcept
         out[r * 4u + 2u] = a0 * B[2] + a1 * B[6] + a2 * B[10];
         out[r * 4u + 3u] = a0 * B[3] + a1 * B[7] + a2 * B[11] + a3;
     }
+}
+
+vk::ImageMemoryBarrier2 MakeImgBarrier(vk::Image img, vk::ImageSubresourceRange rng,
+                                       vk::ImageLayout old_l, vk::ImageLayout new_l,
+                                       vk::PipelineStageFlags2 dst_st,
+                                       vk::AccessFlags2 dst_ac) noexcept {
+    vk::PipelineStageFlags2 src_st = vk::PipelineStageFlagBits2::eTopOfPipe;
+    vk::AccessFlags2 src_ac = vk::AccessFlagBits2::eNone;
+    if (old_l == vk::ImageLayout::eGeneral) {
+        src_st = vk::PipelineStageFlagBits2::eComputeShader;
+        src_ac = vk::AccessFlagBits2::eShaderStorageWrite |
+                 vk::AccessFlagBits2::eShaderStorageRead;
+    } else if (old_l == vk::ImageLayout::eShaderReadOnlyOptimal) {
+        src_st = vk::PipelineStageFlagBits2::eComputeShader |
+                 vk::PipelineStageFlagBits2::eFragmentShader;
+        src_ac = vk::AccessFlagBits2::eShaderSampledRead;
+    }
+    return vk::ImageMemoryBarrier2{
+        .srcStageMask = src_st,
+        .srcAccessMask = src_ac,
+        .dstStageMask = dst_st,
+        .dstAccessMask = dst_ac,
+        .oldLayout = old_l,
+        .newLayout = new_l,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = img,
+        .subresourceRange = rng,
+    };
 }
 
 } // namespace
@@ -138,8 +172,29 @@ void VkRtGiPass::PublishStats() const noexcept {
 }
 
 void VkRtGiPass::OnFrameStart() noexcept {
+    if (cur_frame_cam_captured_) {
+        prev_cam_ = cur_frame_cam_;
+        has_prev_cam_ = true;
+        cur_frame_cam_captured_ = false;
+    }
     ran_this_frame_ = false;
+    rtao_ran_this_frame_ = false;
+    rtao_fused_this_frame_ = false;
+    rtao_fused_mode_ = 0;
+    frame_step_begun_ = false;
     last_depth_view_ = VK_NULL_HANDLE;
+    last_rtao_depth_view_ = VK_NULL_HANDLE;
+}
+
+void VkRtGiPass::BeginFrameStep(u32 width, u32 height) noexcept {
+    if (frame_step_begun_) {
+        return;
+    }
+    frame_step_begun_ = true;
+    ++frame_idx_;
+    gbuf_slot_ ^= 1u;
+    (void)width;
+    (void)height;
 }
 
 VkRtGiPass::OwnedBuffer VkRtGiPass::CreateOwnedBuffer(u64 size_bytes, vk::BufferUsageFlags usage,
@@ -242,11 +297,7 @@ VkRtGiPass::OwnedImage VkRtGiPass::CreateOwnedImage(u32 width, u32 height, u32 m
 void VkRtGiPass::DestroyOwnedBufferNow(OwnedBuffer& b) noexcept {
     if (b.handle && b.alloc) {
         vmaDestroyBuffer(instance_.GetAllocator(), b.handle, b.alloc);
-        if (total_vram_bytes_ >= b.size_bytes) {
-            total_vram_bytes_ -= b.size_bytes;
-        } else {
-            total_vram_bytes_ = 0u;
-        }
+        total_vram_bytes_ = (total_vram_bytes_ >= b.size_bytes) ? (total_vram_bytes_ - b.size_bytes) : 0u;
     }
     b = {};
 }
@@ -259,11 +310,7 @@ void VkRtGiPass::DestroyOwnedImageNow(OwnedImage& im) noexcept {
     if (im.img.image) {
         im.img.Destroy();
         im.img = VideoCore::HostImage{};
-        if (total_vram_bytes_ >= im.size_bytes) {
-            total_vram_bytes_ -= im.size_bytes;
-        } else {
-            total_vram_bytes_ = 0u;
-        }
+        total_vram_bytes_ = (total_vram_bytes_ >= im.size_bytes) ? (total_vram_bytes_ - im.size_bytes) : 0u;
     }
     im = {};
 }
@@ -302,11 +349,11 @@ void VkRtGiPass::DrainDeferredDeletions(bool force_all) {
     }
 }
 
-bool VkRtGiPass::EnsureFallbackSet2() {
-    const bool has_bindless =
-        bindless_ && bindless_->IsAvailable() && bindless_->SetLayout();
+bool VkRtGiPass::EnsureFallbackResources() {
+    const bool has_bindless = bindless_ && bindless_->IsAvailable() && bindless_->SetLayout();
     if (dummy_ssbo_.handle && dummy_meta_buf_.handle && fallback_tex_view_ &&
-        (has_bindless || fallback_set2_)) {
+        dummy_rg32ui_ro_.view && dummy_rg32ui_rw_.view && dummy_r8ui_ro_.view &&
+        dummy_r16f_ro_.view && (has_bindless || fallback_set2_)) {
         return true;
     }
     const vk::Device dev = instance_.GetDevice();
@@ -335,6 +382,65 @@ bool VkRtGiPass::EnsureFallbackSet2() {
                                dummy_meta_buf_.size_bytes);
         }
     }
+
+    auto init_1x1_owned = [&](OwnedImage& dst, vk::Format fmt, const char* name,
+                              vk::ImageLayout final_layout, vk::ClearColorValue clr) -> bool {
+        if (dst.view) {
+            return true;
+        }
+        dst = CreateOwnedImage(1u, 1u, 1u, fmt, name);
+        if (!dst.view) {
+            return false;
+        }
+        dst.layout = final_layout;
+        const vk::Image im = dst.img.image;
+        scheduler_.Record([im, final_layout, clr](vk::CommandBuffer cmd) {
+            const vk::ImageSubresourceRange rng{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
+            const vk::ImageMemoryBarrier2 b0{
+                .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
+                .srcAccessMask = vk::AccessFlagBits2::eNone,
+                .dstStageMask = vk::PipelineStageFlagBits2::eClear,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                .image = im,
+                .subresourceRange = rng,
+            };
+            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &b0});
+            cmd.clearColorImage(im, vk::ImageLayout::eTransferDstOptimal, clr, rng);
+            const vk::ImageMemoryBarrier2 b1{
+                .srcStageMask = vk::PipelineStageFlagBits2::eClear,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                vk::PipelineStageFlagBits2::eFragmentShader,
+                .dstAccessMask = (final_layout == vk::ImageLayout::eGeneral)
+                                     ? (vk::AccessFlagBits2::eShaderStorageWrite |
+                                        vk::AccessFlagBits2::eShaderStorageRead)
+                                     : vk::AccessFlagBits2::eShaderSampledRead,
+                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                .newLayout = final_layout,
+                .image = im,
+                .subresourceRange = rng,
+            };
+            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &b1});
+        });
+        return true;
+    };
+
+    vk::ClearColorValue clr_u0{};
+    clr_u0.uint32 = {{0u, 0u, 0u, 0u}};
+    const vk::ClearColorValue clr_f1{std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f}};
+    if (!init_1x1_owned(dummy_rg32ui_ro_, vk::Format::eR32G32Uint, "RTGI:DummyHitRo",
+                        vk::ImageLayout::eShaderReadOnlyOptimal, clr_u0) ||
+        !init_1x1_owned(dummy_rg32ui_rw_, vk::Format::eR32G32Uint, "RTGI:DummyHitRw",
+                        vk::ImageLayout::eGeneral, clr_u0) ||
+        !init_1x1_owned(dummy_r8ui_ro_, vk::Format::eR8Uint, "RTGI:DummySrcRo",
+                        vk::ImageLayout::eShaderReadOnlyOptimal, clr_u0) ||
+        !init_1x1_owned(dummy_r16f_ro_, vk::Format::eR16Sfloat, "RTGI:DummyAoRo",
+                        vk::ImageLayout::eShaderReadOnlyOptimal, clr_f1)) {
+        return false;
+    }
+
     if (!fallback_tex_img_.image) {
         const vk::ImageCreateInfo ci{
             .imageType = vk::ImageType::e2D,
@@ -362,6 +468,7 @@ bool VkRtGiPass::EnsureFallbackSet2() {
         }));
         const vk::Image fimg = fallback_tex_img_.image;
         scheduler_.Record([fimg](vk::CommandBuffer cmdbuf) {
+            const vk::ImageSubresourceRange rng{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
             const vk::ImageMemoryBarrier2 to_dst{
                 .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
                 .srcAccessMask = vk::AccessFlagBits2::eNone,
@@ -370,11 +477,10 @@ bool VkRtGiPass::EnsureFallbackSet2() {
                 .oldLayout = vk::ImageLayout::eUndefined,
                 .newLayout = vk::ImageLayout::eTransferDstOptimal,
                 .image = fimg,
-                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u},
+                .subresourceRange = rng,
             };
             cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &to_dst});
             const vk::ClearColorValue clr{std::array<float, 4>{0.25f, 0.25f, 0.25f, 1.0f}};
-            const vk::ImageSubresourceRange rng{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
             cmdbuf.clearColorImage(fimg, vk::ImageLayout::eTransferDstOptimal, clr, rng);
             const vk::ImageMemoryBarrier2 to_ro{
                 .srcStageMask = vk::PipelineStageFlagBits2::eClear,
@@ -385,13 +491,13 @@ bool VkRtGiPass::EnsureFallbackSet2() {
                 .oldLayout = vk::ImageLayout::eTransferDstOptimal,
                 .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
                 .image = fimg,
-                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u},
+                .subresourceRange = rng,
             };
             cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &to_ro});
         });
     }
 
-    if (bindless_ && bindless_->IsAvailable() && bindless_->SetLayout()) {
+    if (has_bindless) {
         return true;
     }
 
@@ -493,7 +599,7 @@ bool VkRtGiPass::EnsureInitialized() {
         }));
     }
 
-    if (!EnsureFallbackSet2()) {
+    if (!EnsureFallbackResources()) {
         init_failed_ = true;
         return false;
     }
@@ -502,17 +608,17 @@ bool VkRtGiPass::EnsureInitialized() {
         return false;
     }
 
-    // Descriptor pool sized generously for 4 in-flight frames x 8 sets/frame + empty Set 1.
+    // Descriptor pool sized generously for 4 in-flight frames x 13 sets/frame (8 GI + 5 RTAO) + Set 1.
     const std::array<vk::DescriptorPoolSize, 6> psizes{{
-        {vk::DescriptorType::eAccelerationStructureKHR, kFramesInFlight * 2u},
-        {vk::DescriptorType::eUniformBuffer, kFramesInFlight * 8u},
-        {vk::DescriptorType::eStorageBuffer, kFramesInFlight * 10u},
-        {vk::DescriptorType::eSampledImage, kFramesInFlight * 48u},
-        {vk::DescriptorType::eStorageImage, kFramesInFlight * 20u},
-        {vk::DescriptorType::eSampler, kFramesInFlight * 20u},
+        {vk::DescriptorType::eAccelerationStructureKHR, kFramesInFlight * 4u},
+        {vk::DescriptorType::eUniformBuffer, kFramesInFlight * 16u},
+        {vk::DescriptorType::eStorageBuffer, kFramesInFlight * 16u},
+        {vk::DescriptorType::eSampledImage, kFramesInFlight * 80u},
+        {vk::DescriptorType::eStorageImage, kFramesInFlight * 36u},
+        {vk::DescriptorType::eSampler, kFramesInFlight * 32u},
     }};
     desc_pool_ = Check<"create RT GI desc pool">(dev.createDescriptorPoolUnique({
-        .maxSets = kFramesInFlight * 10u + 4u,
+        .maxSets = kFramesInFlight * 14u + 4u,
         .poolSizeCount = u32(psizes.size()),
         .pPoolSizes = psizes.data(),
     }));
@@ -524,7 +630,7 @@ bool VkRtGiPass::EnsureInitialized() {
         .pSetLayouts = &empty_dsl,
     }))[0];
 
-    const std::array<vk::DescriptorSetLayout, 8> per_frame_dsls{{
+    const std::array<vk::DescriptorSetLayout, 13> per_frame_dsls{{
         *rad_set0_dsl_,
         *trace_set0_dsl_,
         *temporal_set0_dsl_,
@@ -533,7 +639,13 @@ bool VkRtGiPass::EnsureInitialized() {
         *atrous_set0_dsl_,
         *comp_set0_dsl_,
         *debug_set0_dsl_,
+        *rtao_trace_set0_dsl_,
+        *rtao_temporal_set0_dsl_,
+        *rtao_atrous_set0_dsl_,
+        *rtao_atrous_set0_dsl_,
+        *rtao_upsample_set0_dsl_,
     }};
+    const bool has_ts = instance_.GetPhysicalDevice().getProperties().limits.timestampPeriod > 0.0f;
     for (u32 i = 0u; i < kFramesInFlight; ++i) {
         auto& slot = ring_[i];
         slot.trace_ubo = CreateOwnedBuffer(sizeof(RtGiTraceUbo),
@@ -546,12 +658,25 @@ bool VkRtGiPass::EnsureInitialized() {
                                            vk::BufferUsageFlagBits::eStorageBuffer |
                                                vk::BufferUsageFlagBits::eTransferDst,
                                            "RTGI:StatsBuf");
-        if (!slot.trace_ubo.mapped || !slot.denoise_ubo.mapped || !slot.stats_buf.mapped) {
+        slot.rtao_trace_ubo = CreateOwnedBuffer(sizeof(RtRtaoTraceUbo),
+                                                vk::BufferUsageFlagBits::eUniformBuffer,
+                                                "RTAO:TraceUBO");
+        slot.rtao_denoise_ubo = CreateOwnedBuffer(sizeof(RtGiDenoiseUbo),
+                                                  vk::BufferUsageFlagBits::eUniformBuffer,
+                                                  "RTAO:DenoiseUBO");
+        slot.rtao_stats_buf = CreateOwnedBuffer(sizeof(RtRtaoGpuCounters),
+                                                vk::BufferUsageFlagBits::eStorageBuffer |
+                                                    vk::BufferUsageFlagBits::eTransferDst,
+                                                "RTAO:StatsBuf");
+        if (!slot.trace_ubo.mapped || !slot.denoise_ubo.mapped || !slot.stats_buf.mapped ||
+            !slot.rtao_trace_ubo.mapped || !slot.rtao_denoise_ubo.mapped ||
+            !slot.rtao_stats_buf.mapped) {
             init_failed_ = true;
             return false;
         }
         std::memset(slot.stats_buf.mapped, 0, sizeof(RtGiGpuCounters));
-        auto sets = Check<"alloc RT GI frame sets">(dev.allocateDescriptorSets({
+        std::memset(slot.rtao_stats_buf.mapped, 0, sizeof(RtRtaoGpuCounters));
+        auto sets = Check<"alloc RT GI+RTAO frame sets">(dev.allocateDescriptorSets({
             .descriptorPool = *desc_pool_,
             .descriptorSetCount = u32(per_frame_dsls.size()),
             .pSetLayouts = per_frame_dsls.data(),
@@ -564,11 +689,20 @@ bool VkRtGiPass::EnsureInitialized() {
         slot.atrous_set0[2] = sets[5];
         slot.comp_set0 = sets[6];
         slot.debug_set0 = sets[7];
+        slot.rtao_trace_set0 = sets[8];
+        slot.rtao_temporal_set0 = sets[9];
+        slot.rtao_atrous_set0[0] = sets[10];
+        slot.rtao_atrous_set0[1] = sets[11];
+        slot.rtao_upsample_set0 = sets[12];
 
-        if (instance_.GetPhysicalDevice().getProperties().limits.timestampPeriod > 0.0f) {
+        if (has_ts) {
             slot.timing_pool = Check<"create RT GI timing pool">(dev.createQueryPoolUnique({
                 .queryType = vk::QueryType::eTimestamp,
-                .queryCount = kQueriesPerFrame,
+                .queryCount = kGiQueriesPerFrame,
+            }));
+            slot.rtao_timing_pool = Check<"create RTAO timing pool">(dev.createQueryPoolUnique({
+                .queryType = vk::QueryType::eTimestamp,
+                .queryCount = kRtaoQueriesPerFrame,
             }));
         }
     }
@@ -603,8 +737,8 @@ bool VkRtGiPass::EnsurePipelines() {
         .pBindings = rad_b.data(),
     }));
 
-    // 2. RT-GI + RTAO Trace DSL (14 bindings)
-    const std::array<vk::DescriptorSetLayoutBinding, 14> trace_b{{
+    // 2. Pure RT-GI Trace DSL (16 bindings: adds binding 14 `tex_gi_hit_cache` + 15 `dst_gi_src`)
+    const std::array<vk::DescriptorSetLayoutBinding, 16> trace_b{{
         {0u, vk::DescriptorType::eAccelerationStructureKHR, 1u, vk::ShaderStageFlagBits::eCompute},
         {1u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
         {2u, vk::DescriptorType::eUniformBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
@@ -619,13 +753,15 @@ bool VkRtGiPass::EnsurePipelines() {
         {11u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
         {12u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
         {13u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
+        {14u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {15u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
     }};
     trace_set0_dsl_ = Check<"create RT GI trace DSL">(dev.createDescriptorSetLayoutUnique({
         .bindingCount = u32(trace_b.size()),
         .pBindings = trace_b.data(),
     }));
 
-    // 3. Temporal Accumulation + Moments DSL (11 bindings)
+    // 3. GI Temporal Accumulation + Moments DSL (11 bindings)
     const std::array<vk::DescriptorSetLayoutBinding, 11> temp_b{{
         {0u, vk::DescriptorType::eUniformBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
         {1u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
@@ -644,7 +780,7 @@ bool VkRtGiPass::EnsurePipelines() {
         .pBindings = temp_b.data(),
     }));
 
-    // 4. A-Trous Variance-Guided Denoiser DSL (6 bindings)
+    // 4. GI A-Trous Variance-Guided Denoiser DSL (6 bindings)
     const std::array<vk::DescriptorSetLayoutBinding, 6> at_b{{
         {0u, vk::DescriptorType::eUniformBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
         {1u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
@@ -658,36 +794,103 @@ bool VkRtGiPass::EnsurePipelines() {
         .pBindings = at_b.data(),
     }));
 
-    // 5. Full-Res Bilateral Upsample & Composite Fragment DSL (9 bindings)
-    const std::array<vk::DescriptorSetLayoutBinding, 9> comp_b{{
+    // 5. Full-Res Pure Additive GI Composite Fragment DSL (8 bindings — 0 AO reads!)
+    const std::array<vk::DescriptorSetLayoutBinding, 8> comp_b{{
         {0u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eFragment},
         {1u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eFragment},
         {2u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eFragment},
         {3u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eFragment},
         {4u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eFragment},
         {5u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eFragment},
-        {6u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eFragment},
+        {6u, vk::DescriptorType::eSampler, 1u, vk::ShaderStageFlagBits::eFragment},
         {7u, vk::DescriptorType::eSampler, 1u, vk::ShaderStageFlagBits::eFragment},
-        {8u, vk::DescriptorType::eSampler, 1u, vk::ShaderStageFlagBits::eFragment},
     }};
     comp_set0_dsl_ = Check<"create RT GI comp DSL">(dev.createDescriptorSetLayoutUnique({
         .bindingCount = u32(comp_b.size()),
         .pBindings = comp_b.data(),
     }));
 
-    // 6. Debug Blit Fragment DSL (4 bindings)
-    const std::array<vk::DescriptorSetLayoutBinding, 4> dbg_b{{
+    // 6. Standardized X-Ray Debug Blit Fragment DSL (6 bindings)
+    const std::array<vk::DescriptorSetLayoutBinding, 6> dbg_b{{
         {0u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eFragment},
         {1u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eFragment},
         {2u, vk::DescriptorType::eSampler, 1u, vk::ShaderStageFlagBits::eFragment},
         {3u, vk::DescriptorType::eSampler, 1u, vk::ShaderStageFlagBits::eFragment},
+        {4u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eFragment},
+        {5u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eFragment},
     }};
     debug_set0_dsl_ = Check<"create RT GI debug DSL">(dev.createDescriptorSetLayoutUnique({
         .bindingCount = u32(dbg_b.size()),
         .pBindings = dbg_b.data(),
     }));
 
-    // Pipeline layouts (strict Set 0 -> Set 1 -> Set 2 contract on Trace!)
+    // 7. RTAO Trace DSL (10 bindings, Set 0 -> Set 1 -> Set 2)
+    const std::array<vk::DescriptorSetLayoutBinding, 10> rtao_tr_b{{
+        {0u, vk::DescriptorType::eAccelerationStructureKHR, 1u, vk::ShaderStageFlagBits::eCompute},
+        {1u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
+        {2u, vk::DescriptorType::eUniformBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
+        {3u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {4u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {5u, vk::DescriptorType::eSampler, 1u, vk::ShaderStageFlagBits::eCompute},
+        {6u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {7u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {8u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {9u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
+    }};
+    rtao_trace_set0_dsl_ = Check<"create RTAO trace DSL">(dev.createDescriptorSetLayoutUnique({
+        .bindingCount = u32(rtao_tr_b.size()),
+        .pBindings = rtao_tr_b.data(),
+    }));
+
+    // 8. RTAO Temporal DSL (8 bindings)
+    const std::array<vk::DescriptorSetLayoutBinding, 8> rtao_tp_b{{
+        {0u, vk::DescriptorType::eUniformBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
+        {1u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {2u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {3u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {4u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {5u, vk::DescriptorType::eSampler, 1u, vk::ShaderStageFlagBits::eCompute},
+        {6u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {7u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
+    }};
+    rtao_temporal_set0_dsl_ = Check<"create RTAO temporal DSL">(dev.createDescriptorSetLayoutUnique({
+        .bindingCount = u32(rtao_tp_b.size()),
+        .pBindings = rtao_tp_b.data(),
+    }));
+
+    // 9. RTAO A-Trous DSL (5 bindings)
+    const std::array<vk::DescriptorSetLayoutBinding, 5> rtao_at_b{{
+        {0u, vk::DescriptorType::eUniformBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
+        {1u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {2u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {3u, vk::DescriptorType::eSampler, 1u, vk::ShaderStageFlagBits::eCompute},
+        {4u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
+    }};
+    rtao_atrous_set0_dsl_ = Check<"create RTAO atrous DSL">(dev.createDescriptorSetLayoutUnique({
+        .bindingCount = u32(rtao_at_b.size()),
+        .pBindings = rtao_at_b.data(),
+    }));
+
+    // 10. RTAO Full-Res Native R8Unorm Upsample DSL (6 bindings)
+    const std::array<vk::DescriptorSetLayoutBinding, 6> rtao_up_b{{
+        {0u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {1u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {2u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {3u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {4u, vk::DescriptorType::eSampler, 1u, vk::ShaderStageFlagBits::eCompute},
+        {5u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
+    }};
+    rtao_upsample_set0_dsl_ = Check<"create RTAO upsample DSL">(dev.createDescriptorSetLayoutUnique({
+        .bindingCount = u32(rtao_up_b.size()),
+        .pBindings = rtao_up_b.data(),
+    }));
+
+    // Pipeline layouts (strict Set 0 -> Set 1 -> Set 2 contract on BOTH RT-GI Trace & RTAO Trace!)
+    const vk::DescriptorSetLayout set2_dsl =
+        (bindless_ && bindless_->IsAvailable() && bindless_->SetLayout())
+            ? bindless_->SetLayout()
+            : *fallback_set2_dsl_;
+
     const vk::PushConstantRange pre_pcr{vk::ShaderStageFlagBits::eCompute, 0u,
                                         sizeof(RtGiPrePush)};
     const vk::DescriptorSetLayout rad_dsl = *rad_set0_dsl_;
@@ -698,10 +901,6 @@ bool VkRtGiPass::EnsurePipelines() {
         .pPushConstantRanges = &pre_pcr,
     }));
 
-    const vk::DescriptorSetLayout set2_dsl =
-        (bindless_ && bindless_->IsAvailable() && bindless_->SetLayout())
-            ? bindless_->SetLayout()
-            : *fallback_set2_dsl_;
     const std::array<vk::DescriptorSetLayout, 3> trace_dsls{
         *trace_set0_dsl_,
         *empty_set1_dsl_,
@@ -746,6 +945,40 @@ bool VkRtGiPass::EnsurePipelines() {
         .pSetLayouts = &dbg_dsl,
         .pushConstantRangeCount = 1u,
         .pPushConstantRanges = &dbg_pcr,
+    }));
+
+    const std::array<vk::DescriptorSetLayout, 3> rtao_trace_dsls{
+        *rtao_trace_set0_dsl_,
+        *empty_set1_dsl_,
+        set2_dsl,
+    };
+    rtao_trace_pipe_layout_ = Check<"create RTAO trace PL">(dev.createPipelineLayoutUnique({
+        .setLayoutCount = u32(rtao_trace_dsls.size()),
+        .pSetLayouts = rtao_trace_dsls.data(),
+    }));
+
+    const vk::DescriptorSetLayout rtao_tp_dsl = *rtao_temporal_set0_dsl_;
+    rtao_temporal_pipe_layout_ = Check<"create RTAO temporal PL">(dev.createPipelineLayoutUnique({
+        .setLayoutCount = 1u,
+        .pSetLayouts = &rtao_tp_dsl,
+    }));
+
+    const vk::DescriptorSetLayout rtao_at_dsl = *rtao_atrous_set0_dsl_;
+    rtao_atrous_pipe_layout_ = Check<"create RTAO atrous PL">(dev.createPipelineLayoutUnique({
+        .setLayoutCount = 1u,
+        .pSetLayouts = &rtao_at_dsl,
+        .pushConstantRangeCount = 1u,
+        .pPushConstantRanges = &at_pcr,
+    }));
+
+    const vk::PushConstantRange up_pcr{vk::ShaderStageFlagBits::eCompute, 0u,
+                                       sizeof(RtRtaoUpsamplePush)};
+    const vk::DescriptorSetLayout rtao_up_dsl = *rtao_upsample_set0_dsl_;
+    rtao_upsample_pipe_layout_ = Check<"create RTAO upsample PL">(dev.createPipelineLayoutUnique({
+        .setLayoutCount = 1u,
+        .pSetLayouts = &rtao_up_dsl,
+        .pushConstantRangeCount = 1u,
+        .pPushConstantRanges = &up_pcr,
     }));
 
     const vk::PipelineCache vk_pc =
@@ -832,7 +1065,16 @@ bool VkRtGiPass::EnsurePipelines() {
                              *temporal_pipe_layout_, "RTGI:Temporal");
     atrous_pipe_ = make_cs(RT_GI_ATROUS_COMP, sizeof(RT_GI_ATROUS_COMP), *atrous_pipe_layout_,
                            "RTGI:ATrous");
-    if (!rad_pipe_ || !trace_pipe_ || !temporal_pipe_ || !atrous_pipe_) {
+    rtao_trace_pipe_ = make_cs(RT_RTAO_TRACE_COMP, sizeof(RT_RTAO_TRACE_COMP),
+                               *rtao_trace_pipe_layout_, "RTAO:Trace");
+    rtao_temporal_pipe_ = make_cs(RT_RTAO_TEMPORAL_COMP, sizeof(RT_RTAO_TEMPORAL_COMP),
+                                  *rtao_temporal_pipe_layout_, "RTAO:Temporal");
+    rtao_atrous_pipe_ = make_cs(RT_RTAO_ATROUS_COMP, sizeof(RT_RTAO_ATROUS_COMP),
+                                *rtao_atrous_pipe_layout_, "RTAO:ATrous");
+    rtao_upsample_pipe_ = make_cs(RT_RTAO_UPSAMPLE_COMP, sizeof(RT_RTAO_UPSAMPLE_COMP),
+                                  *rtao_upsample_pipe_layout_, "RTAO:Upsample");
+    if (!rad_pipe_ || !trace_pipe_ || !temporal_pipe_ || !atrous_pipe_ || !rtao_trace_pipe_ ||
+        !rtao_temporal_pipe_ || !rtao_atrous_pipe_ || !rtao_upsample_pipe_) {
         return false;
     }
 
@@ -867,12 +1109,12 @@ vk::Pipeline VkRtGiPass::GetOrCreateCompositePipeline(vk::Format color_format) {
     const vk::PipelineMultisampleStateCreateInfo ms{
         .rasterizationSamples = vk::SampleCountFlagBits::e1,
     };
-    // Single-pass multiplicative RTAO + additive RT-GI blend:
-    //   dst_new.rgb = dst_old.rgb * src.a + src.rgb  (preserving dst_a untouched!)
+    // Pure additive diffuse bounce (`dst_new.rgb = dst_old.rgb + gi_bounce`, preserving `dst_a`!).
+    // Strictly ZERO post-lighting AO darkening -> guarantees 0 double AO with native RTAO/XeGTAO/VBAO!
     const vk::PipelineColorBlendAttachmentState cb_att{
         .blendEnable = VK_TRUE,
         .srcColorBlendFactor = vk::BlendFactor::eOne,
-        .dstColorBlendFactor = vk::BlendFactor::eSrcAlpha,
+        .dstColorBlendFactor = vk::BlendFactor::eOne,
         .colorBlendOp = vk::BlendOp::eAdd,
         .srcAlphaBlendFactor = vk::BlendFactor::eZero,
         .dstAlphaBlendFactor = vk::BlendFactor::eOne,
@@ -976,44 +1218,31 @@ vk::Pipeline VkRtGiPass::GetOrCreateDebugPipeline(vk::Format color_format) {
     return handle;
 }
 
-bool VkRtGiPass::EnsureTargets(u32 width, u32 height) {
+bool VkRtGiPass::EnsureSharedGbufTargets(u32 width, u32 height) {
     if (width < 16u || height < 16u) {
         return false;
     }
-    if (alloc_w_ == width && alloc_h_ == height && gi_ping_.view) {
+    if (alloc_w_ == width && alloc_h_ == height && gi_gbuf_raw_.view) {
         return true;
     }
     const u64 retire = scheduler_.CurrentTick();
-    RetireImageDeferred(retire, rad_pyramid_);
-    RetireImageDeferred(retire, gi_raw_);
+    // Resolution changed: retire ALL half-res targets cleanly so every active sub-pool reallocates in sync.
     RetireImageDeferred(retire, gi_gbuf_raw_);
-    RetireImageDeferred(retire, gi_ping_);
     for (u32 i = 0u; i < 2u; ++i) {
-        RetireImageDeferred(retire, gi_hist_[i]);
-        RetireImageDeferred(retire, gi_moments_[i]);
         RetireImageDeferred(retire, gi_gbuf_[i]);
     }
+    ReleaseRtaoOnlyTargets(retire);
+    ReleaseGiOnlyTargets(retire);
+    ReleaseFusedHitCacheTarget(retire);
 
     const u32 hw = std::max((width + 1u) >> 1u, 1u);
     const u32 hh = std::max((height + 1u) >> 1u, 1u);
-
-    rad_pyramid_ = CreateOwnedImage(hw, hh, kPyramidMips, vk::Format::eB10G11R11UfloatPack32,
-                                    "RTGI:RadPyramid");
-    gi_raw_ = CreateOwnedImage(hw, hh, 1u, vk::Format::eR16G16B16A16Sfloat, "RTGI:RawAndPing");
     gi_gbuf_raw_ = CreateOwnedImage(hw, hh, 1u, vk::Format::eR32Uint, "RTGI:HalfGbufRaw");
-    gi_ping_ = CreateOwnedImage(hw, hh, 1u, vk::Format::eR16G16B16A16Sfloat, "RTGI:FinalDenoised",
-                                vk::ImageUsageFlagBits::eTransferSrc);
     for (u32 i = 0u; i < 2u; ++i) {
-        gi_hist_[i] = CreateOwnedImage(hw, hh, 1u, vk::Format::eR16G16B16A16Sfloat,
-                                       i == 0u ? "RTGI:Hist0" : "RTGI:Hist1");
-        gi_moments_[i] = CreateOwnedImage(hw, hh, 1u, vk::Format::eR16G16Sfloat,
-                                          i == 0u ? "RTGI:Moments0" : "RTGI:Moments1");
         gi_gbuf_[i] = CreateOwnedImage(hw, hh, 1u, vk::Format::eR32Uint,
                                        i == 0u ? "RTGI:GbufLen0" : "RTGI:GbufLen1");
     }
-    if (!rad_pyramid_.view || !gi_raw_.view || !gi_gbuf_raw_.view || !gi_ping_.view ||
-        !gi_hist_[0].view || !gi_hist_[1].view || !gi_moments_[0].view || !gi_moments_[1].view ||
-        !gi_gbuf_[0].view || !gi_gbuf_[1].view) {
+    if (!gi_gbuf_raw_.view || !gi_gbuf_[0].view || !gi_gbuf_[1].view) {
         return false;
     }
 
@@ -1021,13 +1250,94 @@ bool VkRtGiPass::EnsureTargets(u32 width, u32 height) {
     alloc_h_ = height;
     half_w_ = hw;
     half_h_ = hh;
-    targets_primed_ = false;
+    gbuf_targets_primed_ = false;
     has_prev_cam_ = false;
-    hist_slot_ = 0u;
-    for (auto& s : ring_) {
-        s.static_desc_written = false;
-    }
+    gbuf_slot_ = 0u;
     return true;
+}
+
+bool VkRtGiPass::EnsureRtaoTargets(u32 width, u32 height) {
+    if (!EnsureSharedGbufTargets(width, height)) {
+        return false;
+    }
+    if (rtao_raw_.view && rtao_ping_.view && rtao_hist_[0].view && rtao_hist_[1].view) {
+        return true;
+    }
+    rtao_raw_ = CreateOwnedImage(half_w_, half_h_, 1u, vk::Format::eR16Sfloat, "RTAO:RawFinal",
+                                 vk::ImageUsageFlagBits::eTransferSrc);
+    rtao_ping_ = CreateOwnedImage(half_w_, half_h_, 1u, vk::Format::eR16Sfloat, "RTAO:Ping");
+    for (u32 i = 0u; i < 2u; ++i) {
+        rtao_hist_[i] = CreateOwnedImage(half_w_, half_h_, 1u, vk::Format::eR16G16Sfloat,
+                                         i == 0u ? "RTAO:Hist0" : "RTAO:Hist1");
+    }
+    rtao_targets_primed_ = false;
+    rtao_hist_slot_ = 0u;
+    return bool(rtao_raw_.view && rtao_ping_.view && rtao_hist_[0].view && rtao_hist_[1].view);
+}
+
+bool VkRtGiPass::EnsureGiTargets(u32 width, u32 height) {
+    if (!EnsureSharedGbufTargets(width, height)) {
+        return false;
+    }
+    if (rad_pyramid_.view && gi_raw_.view && gi_ping_.view && gi_src_mask_.view &&
+        gi_hist_[0].view && gi_hist_[1].view && gi_moments_[0].view && gi_moments_[1].view) {
+        return true;
+    }
+    rad_pyramid_ = CreateOwnedImage(half_w_, half_h_, kPyramidMips,
+                                    vk::Format::eB10G11R11UfloatPack32, "RTGI:RadPyramid");
+    gi_raw_ = CreateOwnedImage(half_w_, half_h_, 1u, vk::Format::eB10G11R11UfloatPack32,
+                               "RTGI:RawAndPing");
+    gi_ping_ = CreateOwnedImage(half_w_, half_h_, 1u, vk::Format::eB10G11R11UfloatPack32,
+                                "RTGI:FinalDenoised", vk::ImageUsageFlagBits::eTransferSrc);
+    gi_src_mask_ = CreateOwnedImage(half_w_, half_h_, 1u, vk::Format::eR8Uint, "RTGI:HitSourceMask");
+    for (u32 i = 0u; i < 2u; ++i) {
+        // Strictly 16-bit FP16 history (zero 8-bit/11-bit banding!).
+        gi_hist_[i] = CreateOwnedImage(half_w_, half_h_, 1u, vk::Format::eR16G16B16A16Sfloat,
+                                       i == 0u ? "RTGI:Hist0" : "RTGI:Hist1");
+        gi_moments_[i] = CreateOwnedImage(half_w_, half_h_, 1u, vk::Format::eR16G16Sfloat,
+                                          i == 0u ? "RTGI:Moments0" : "RTGI:Moments1");
+    }
+    gi_targets_primed_ = false;
+    gi_hist_slot_ = 0u;
+    return bool(rad_pyramid_.view && gi_raw_.view && gi_ping_.view && gi_src_mask_.view &&
+                gi_hist_[0].view && gi_hist_[1].view && gi_moments_[0].view && gi_moments_[1].view);
+}
+
+bool VkRtGiPass::EnsureFusedHitCacheTarget(u32 width, u32 height) {
+    if (!EnsureSharedGbufTargets(width, height)) {
+        return false;
+    }
+    if (gi_hit_cache_.view) {
+        return true;
+    }
+    gi_hit_cache_ =
+        CreateOwnedImage(half_w_, half_h_, 1u, vk::Format::eR32G32Uint, "RTAO:FusedGiHitCache");
+    return bool(gi_hit_cache_.view);
+}
+
+void VkRtGiPass::ReleaseRtaoOnlyTargets(u64 retire_tick) {
+    RetireImageDeferred(retire_tick, rtao_raw_);
+    RetireImageDeferred(retire_tick, rtao_ping_);
+    for (u32 i = 0u; i < 2u; ++i) {
+        RetireImageDeferred(retire_tick, rtao_hist_[i]);
+    }
+    rtao_targets_primed_ = false;
+}
+
+void VkRtGiPass::ReleaseGiOnlyTargets(u64 retire_tick) {
+    RetireImageDeferred(retire_tick, rad_pyramid_);
+    RetireImageDeferred(retire_tick, gi_raw_);
+    RetireImageDeferred(retire_tick, gi_ping_);
+    RetireImageDeferred(retire_tick, gi_src_mask_);
+    for (u32 i = 0u; i < 2u; ++i) {
+        RetireImageDeferred(retire_tick, gi_hist_[i]);
+        RetireImageDeferred(retire_tick, gi_moments_[i]);
+    }
+    gi_targets_primed_ = false;
+}
+
+void VkRtGiPass::ReleaseFusedHitCacheTarget(u64 retire_tick) {
+    RetireImageDeferred(retire_tick, gi_hit_cache_);
 }
 
 void VkRtGiPass::PollCompletedTimings() {
@@ -1037,51 +1347,86 @@ void VkRtGiPass::PollCompletedTimings() {
     }
     const vk::Device dev = instance_.GetDevice();
     for (auto& slot : ring_) {
-        if (!slot.timing_pending || !slot.timing_pool || !scheduler_.IsFree(slot.last_used_tick)) {
-            continue;
-        }
-        std::array<u64, kQueriesPerFrame> ts{};
-        const vk::Result res = dev.getQueryPoolResults(
-            *slot.timing_pool, 0u, kQueriesPerFrame, sizeof(ts), ts.data(), sizeof(u64),
-            vk::QueryResultFlagBits::e64);
-        slot.timing_pending = false;
-        if (res == vk::Result::eSuccess) {
-            auto dt_ms = [&](u32 a, u32 b) noexcept -> float {
-                return (ts[b] > ts[a]) ? float(double(ts[b] - ts[a]) * double(period_ns) * 1e-6)
-                                       : 0.0f;
-            };
-            const float pre = dt_ms(0u, 1u);
-            const float tr = dt_ms(2u, 3u);
-            const float tp = dt_ms(4u, 5u);
-            const float at = dt_ms(6u, 7u);
-            const float cp = dt_ms(8u, 9u);
-            stats_.pre_ms = (stats_.pre_ms > 0.0f) ? (stats_.pre_ms * 0.85f + pre * 0.15f) : pre;
-            stats_.trace_ms = (stats_.trace_ms > 0.0f) ? (stats_.trace_ms * 0.85f + tr * 0.15f) : tr;
-            stats_.temporal_ms =
-                (stats_.temporal_ms > 0.0f) ? (stats_.temporal_ms * 0.85f + tp * 0.15f) : tp;
-            stats_.atrous_ms =
-                (stats_.atrous_ms > 0.0f) ? (stats_.atrous_ms * 0.85f + at * 0.15f) : at;
-            stats_.composite_ms =
-                (stats_.composite_ms > 0.0f) ? (stats_.composite_ms * 0.85f + cp * 0.15f) : cp;
-            stats_.total_ms = stats_.pre_ms + stats_.trace_ms + stats_.temporal_ms +
-                              stats_.atrous_ms + stats_.composite_ms;
-        }
-        if (slot.stats_buf.mapped) {
-            if (!slot.stats_buf.is_coherent) {
-                vmaInvalidateAllocation(instance_.GetAllocator(), slot.stats_buf.alloc, 0u,
-                                        sizeof(RtGiGpuCounters));
+        if (slot.rtao_timing_pending && slot.rtao_timing_pool &&
+            scheduler_.IsFree(slot.rtao_last_used_tick)) {
+            std::array<u64, kRtaoQueriesPerFrame> ts{};
+            const vk::Result res = dev.getQueryPoolResults(
+                *slot.rtao_timing_pool, 0u, kRtaoQueriesPerFrame, sizeof(ts), ts.data(),
+                sizeof(u64), vk::QueryResultFlagBits::e64);
+            slot.rtao_timing_pending = false;
+            if (res == vk::Result::eSuccess) {
+                auto dt_ms = [&](u32 a, u32 b) noexcept -> float {
+                    return (ts[b] > ts[a]) ? float(double(ts[b] - ts[a]) * double(period_ns) * 1e-6)
+                                           : 0.0f;
+                };
+                const float tr = dt_ms(0u, 1u);
+                const float dn = dt_ms(2u, 3u);
+                const float up = dt_ms(4u, 5u);
+                stats_.rtao_trace_ms =
+                    (stats_.rtao_trace_ms > 0.0f) ? (stats_.rtao_trace_ms * 0.85f + tr * 0.15f) : tr;
+                stats_.rtao_denoise_ms = (stats_.rtao_denoise_ms > 0.0f)
+                                             ? (stats_.rtao_denoise_ms * 0.85f + dn * 0.15f)
+                                             : dn;
+                stats_.rtao_upsample_ms = (stats_.rtao_upsample_ms > 0.0f)
+                                              ? (stats_.rtao_upsample_ms * 0.85f + up * 0.15f)
+                                              : up;
+                stats_.rtao_total_ms =
+                    stats_.rtao_trace_ms + stats_.rtao_denoise_ms + stats_.rtao_upsample_ms;
             }
-            RtGiGpuCounters cnt{};
-            std::memcpy(&cnt, slot.stats_buf.mapped, sizeof(cnt));
-            stats_.traced_rays = cnt.traced_rays;
-            stats_.screen_hits = cnt.screen_hits;
-            stats_.offscreen_hits = cnt.offscreen_hits;
-            stats_.sky_misses = cnt.sky_misses;
-            stats_.ao_occluded_pct =
-                (cnt.traced_rays > 0u)
-                    ? (100.0f * static_cast<float>(cnt.ao_occluded) /
-                       static_cast<float>(cnt.traced_rays))
-                    : 0.0f;
+            if (slot.rtao_stats_buf.mapped) {
+                if (!slot.rtao_stats_buf.is_coherent) {
+                    vmaInvalidateAllocation(instance_.GetAllocator(), slot.rtao_stats_buf.alloc, 0u,
+                                            sizeof(RtRtaoGpuCounters));
+                }
+                RtRtaoGpuCounters rcnt{};
+                std::memcpy(&rcnt, slot.rtao_stats_buf.mapped, sizeof(rcnt));
+                stats_.rtao_rays = rcnt.rtao_rays;
+                const u32 half_px = std::max(half_w_ * half_h_, 1u);
+                stats_.ao_occluded_pct =
+                    100.0f * static_cast<float>(rcnt.rtao_occluded) / static_cast<float>(half_px);
+            }
+        }
+
+        if (slot.timing_pending && slot.timing_pool && scheduler_.IsFree(slot.last_used_tick)) {
+            std::array<u64, kGiQueriesPerFrame> ts{};
+            const vk::Result res = dev.getQueryPoolResults(
+                *slot.timing_pool, 0u, kGiQueriesPerFrame, sizeof(ts), ts.data(), sizeof(u64),
+                vk::QueryResultFlagBits::e64);
+            slot.timing_pending = false;
+            if (res == vk::Result::eSuccess) {
+                auto dt_ms = [&](u32 a, u32 b) noexcept -> float {
+                    return (ts[b] > ts[a]) ? float(double(ts[b] - ts[a]) * double(period_ns) * 1e-6)
+                                           : 0.0f;
+                };
+                const float pre = dt_ms(0u, 1u);
+                const float tr = dt_ms(2u, 3u);
+                const float tp = dt_ms(4u, 5u);
+                const float at = dt_ms(6u, 7u);
+                const float cp = dt_ms(8u, 9u);
+                stats_.pre_ms = (stats_.pre_ms > 0.0f) ? (stats_.pre_ms * 0.85f + pre * 0.15f) : pre;
+                stats_.trace_ms =
+                    (stats_.trace_ms > 0.0f) ? (stats_.trace_ms * 0.85f + tr * 0.15f) : tr;
+                stats_.temporal_ms =
+                    (stats_.temporal_ms > 0.0f) ? (stats_.temporal_ms * 0.85f + tp * 0.15f) : tp;
+                stats_.atrous_ms =
+                    (stats_.atrous_ms > 0.0f) ? (stats_.atrous_ms * 0.85f + at * 0.15f) : at;
+                stats_.composite_ms =
+                    (stats_.composite_ms > 0.0f) ? (stats_.composite_ms * 0.85f + cp * 0.15f) : cp;
+                stats_.total_ms = stats_.pre_ms + stats_.trace_ms + stats_.temporal_ms +
+                                  stats_.atrous_ms + stats_.composite_ms;
+            }
+            if (slot.stats_buf.mapped) {
+                if (!slot.stats_buf.is_coherent) {
+                    vmaInvalidateAllocation(instance_.GetAllocator(), slot.stats_buf.alloc, 0u,
+                                            sizeof(RtGiGpuCounters));
+                }
+                RtGiGpuCounters cnt{};
+                std::memcpy(&cnt, slot.stats_buf.mapped, sizeof(cnt));
+                stats_.traced_rays = cnt.traced_rays;
+                stats_.screen_hits = cnt.screen_hits;
+                stats_.offscreen_hits = cnt.offscreen_hits;
+                stats_.sky_misses = cnt.sky_misses;
+            }
         }
     }
 }
@@ -1089,11 +1434,67 @@ void VkRtGiPass::PollCompletedTimings() {
 void VkRtGiPass::ProcessFrameMaintenance() {
     DrainDeferredDeletions(/*force_all=*/false);
     PollCompletedTimings();
-    if (BbSettings::EffectiveRtGiMode() <= 0) {
+    const bool rtao_on = hw_supported_ && BbSettings::EffectiveRtaoEnabled();
+    const bool gi_on = hw_supported_ && (BbSettings::EffectiveRtGiMode() > 0);
+
+    if (!rtao_on && !gi_on) {
         if (initialized_ || alloc_w_ > 0u || total_vram_bytes_ > 0u) {
             ReleaseDisabledTargets(/*wait_idle=*/false);
         }
         stats_.active = false;
+        stats_.rtao_active = false;
+        stats_.rtao_fused = false;
+        stats_.mode = 0u;
+        stats_.debug_mode = 0u;
+        stats_.rtao_debug_mode = 0u;
+        stats_.rtao_trace_ms = 0.0f;
+        stats_.rtao_denoise_ms = 0.0f;
+        stats_.rtao_upsample_ms = 0.0f;
+        stats_.rtao_total_ms = 0.0f;
+        stats_.rtao_rays = 0u;
+        stats_.pre_ms = 0.0f;
+        stats_.trace_ms = 0.0f;
+        stats_.temporal_ms = 0.0f;
+        stats_.atrous_ms = 0.0f;
+        stats_.composite_ms = 0.0f;
+        stats_.total_ms = 0.0f;
+        stats_.cpu_ms = 0.0f;
+        stats_.traced_rays = 0u;
+        stats_.screen_hits = 0u;
+        stats_.offscreen_hits = 0u;
+        stats_.sky_misses = 0u;
+        stats_.ao_occluded_pct = 0.0f;
+        PublishStats();
+        return;
+    }
+
+    const u64 retire = scheduler_.CurrentTick();
+    if (!rtao_on) {
+        if (rtao_raw_.view) {
+            ReleaseRtaoOnlyTargets(retire);
+        }
+        if (gi_hit_cache_.view) {
+            ReleaseFusedHitCacheTarget(retire);
+        }
+        stats_.rtao_active = false;
+        stats_.rtao_fused = false;
+        stats_.rtao_debug_mode = 0u;
+        stats_.rtao_trace_ms = 0.0f;
+        stats_.rtao_denoise_ms = 0.0f;
+        stats_.rtao_upsample_ms = 0.0f;
+        stats_.rtao_total_ms = 0.0f;
+        stats_.rtao_rays = 0u;
+        stats_.ao_occluded_pct = 0.0f;
+    }
+    if (!gi_on) {
+        if (rad_pyramid_.view) {
+            ReleaseGiOnlyTargets(retire);
+        }
+        if (gi_hit_cache_.view) {
+            ReleaseFusedHitCacheTarget(retire);
+        }
+        stats_.active = false;
+        stats_.rtao_fused = false;
         stats_.mode = 0u;
         stats_.debug_mode = 0u;
         stats_.pre_ms = 0.0f;
@@ -1107,7 +1508,6 @@ void VkRtGiPass::ProcessFrameMaintenance() {
         stats_.screen_hits = 0u;
         stats_.offscreen_hits = 0u;
         stats_.sky_misses = 0u;
-        stats_.ao_occluded_pct = 0.0f;
     }
     PublishStats();
 }
@@ -1117,41 +1517,59 @@ void VkRtGiPass::ReleaseDisabledTargets(bool wait_idle) {
         scheduler_.Finish();
     }
     const u64 retire = scheduler_.CurrentTick();
-    RetireImageDeferred(retire, rad_pyramid_);
-    RetireImageDeferred(retire, gi_raw_);
     RetireImageDeferred(retire, gi_gbuf_raw_);
-    RetireImageDeferred(retire, gi_ping_);
     for (u32 i = 0u; i < 2u; ++i) {
-        RetireImageDeferred(retire, gi_hist_[i]);
-        RetireImageDeferred(retire, gi_moments_[i]);
         RetireImageDeferred(retire, gi_gbuf_[i]);
     }
+    ReleaseRtaoOnlyTargets(retire);
+    ReleaseGiOnlyTargets(retire);
+    ReleaseFusedHitCacheTarget(retire);
+
     for (auto& slot : ring_) {
         RetireBufferDeferred(retire, slot.trace_ubo);
         RetireBufferDeferred(retire, slot.denoise_ubo);
         RetireBufferDeferred(retire, slot.stats_buf);
+        RetireBufferDeferred(retire, slot.rtao_trace_ubo);
+        RetireBufferDeferred(retire, slot.rtao_denoise_ubo);
+        RetireBufferDeferred(retire, slot.rtao_stats_buf);
         slot.rad_set0 = VK_NULL_HANDLE;
         slot.trace_set0 = VK_NULL_HANDLE;
         slot.temporal_set0 = VK_NULL_HANDLE;
         slot.atrous_set0.fill(VK_NULL_HANDLE);
         slot.comp_set0 = VK_NULL_HANDLE;
         slot.debug_set0 = VK_NULL_HANDLE;
+        slot.rtao_trace_set0 = VK_NULL_HANDLE;
+        slot.rtao_temporal_set0 = VK_NULL_HANDLE;
+        slot.rtao_atrous_set0.fill(VK_NULL_HANDLE);
+        slot.rtao_upsample_set0 = VK_NULL_HANDLE;
         slot.timing_pending = false;
         slot.last_used_tick = 0u;
-        slot.static_desc_written = false;
-        if (!wait_idle && slot.timing_pool) {
+        slot.rtao_timing_pending = false;
+        slot.rtao_last_used_tick = 0u;
+        if (!wait_idle) {
             const vk::Device dev = instance_.GetDevice();
-            const vk::QueryPool qp = slot.timing_pool.release();
-            scheduler_.DeferOperation([dev, qp] { dev.destroyQueryPool(qp); });
+            if (slot.timing_pool) {
+                const vk::QueryPool qp = slot.timing_pool.release();
+                scheduler_.DeferOperation([dev, qp] { dev.destroyQueryPool(qp); });
+            }
+            if (slot.rtao_timing_pool) {
+                const vk::QueryPool rqp = slot.rtao_timing_pool.release();
+                scheduler_.DeferOperation([dev, rqp] { dev.destroyQueryPool(rqp); });
+            }
         }
     }
     RetireBufferDeferred(retire, dummy_ssbo_);
     RetireBufferDeferred(retire, dummy_meta_buf_);
+    RetireImageDeferred(retire, dummy_rg32ui_ro_);
+    RetireImageDeferred(retire, dummy_rg32ui_rw_);
+    RetireImageDeferred(retire, dummy_r8ui_ro_);
+    RetireImageDeferred(retire, dummy_r16f_ro_);
 
     if (wait_idle) {
         DrainDeferredDeletions(/*force_all=*/true);
         for (auto& slot : ring_) {
             slot.timing_pool.reset();
+            slot.rtao_timing_pool.reset();
         }
         comp_pipes_.clear();
         debug_pipes_.clear();
@@ -1162,12 +1580,20 @@ void VkRtGiPass::ReleaseDisabledTargets(bool wait_idle) {
         trace_pipe_.reset();
         temporal_pipe_.reset();
         atrous_pipe_.reset();
+        rtao_trace_pipe_.reset();
+        rtao_temporal_pipe_.reset();
+        rtao_atrous_pipe_.reset();
+        rtao_upsample_pipe_.reset();
         rad_pipe_layout_.reset();
         trace_pipe_layout_.reset();
         temporal_pipe_layout_.reset();
         atrous_pipe_layout_.reset();
         comp_pipe_layout_.reset();
         debug_pipe_layout_.reset();
+        rtao_trace_pipe_layout_.reset();
+        rtao_temporal_pipe_layout_.reset();
+        rtao_atrous_pipe_layout_.reset();
+        rtao_upsample_pipe_layout_.reset();
         desc_pool_.reset();
         fallback_set2_pool_.reset();
         empty_set1_ = VK_NULL_HANDLE;
@@ -1179,6 +1605,10 @@ void VkRtGiPass::ReleaseDisabledTargets(bool wait_idle) {
         atrous_set0_dsl_.reset();
         comp_set0_dsl_.reset();
         debug_set0_dsl_.reset();
+        rtao_trace_set0_dsl_.reset();
+        rtao_temporal_set0_dsl_.reset();
+        rtao_atrous_set0_dsl_.reset();
+        rtao_upsample_set0_dsl_.reset();
         fallback_set2_dsl_.reset();
         fallback_tex_view_.reset();
         if (fallback_tex_img_.image) {
@@ -1191,8 +1621,6 @@ void VkRtGiPass::ReleaseDisabledTargets(bool wait_idle) {
         initialized_ = false;
         total_vram_bytes_ = 0u;
     } else {
-        // Defer descriptor pool destruction via gpu_timeline and ALWAYS clear `initialized_`
-        // so re-enabling RT-GI cleanly reallocates ring UBOs & descriptor sets (0 UAF / 0 null write).
         const vk::Device dev = instance_.GetDevice();
         if (desc_pool_) {
             const vk::DescriptorPool dp = desc_pool_.release();
@@ -1212,9 +1640,14 @@ void VkRtGiPass::ReleaseDisabledTargets(bool wait_idle) {
     alloc_h_ = 0u;
     half_w_ = 0u;
     half_h_ = 0u;
-    targets_primed_ = false;
+    gbuf_targets_primed_ = false;
+    rtao_targets_primed_ = false;
+    gi_targets_primed_ = false;
     has_prev_cam_ = false;
+    cur_frame_cam_captured_ = false;
     ran_this_frame_ = false;
+    rtao_ran_this_frame_ = false;
+    rtao_fused_this_frame_ = false;
     PublishStats();
 }
 
@@ -1243,6 +1676,486 @@ bool VkRtGiPass::ComputeHistoryValid(const CameraMotion::SsrCameraSnapshot& cam,
     return true;
 }
 
+bool VkRtGiPass::ExecuteRtaoStage(const RtRtaoFrameInputs& in) {
+    if (!hw_supported_ || !in.depth_view || !in.normal_view || !in.dst_ao_view ||
+        in.width < 32u || in.height < 32u || !in.cam.valid) {
+        return false;
+    }
+    if (!rt_accel_.BuildFrame(in.cam)) {
+        return false;
+    }
+    const vk::AccelerationStructureKHR tlas = rt_accel_.ActiveTlas();
+    const vk::Buffer meta_buf = rt_accel_.ActiveMetaBuffer();
+    if (!tlas || !meta_buf || rt_accel_.ActiveInstanceCount() == 0u) {
+        return false;
+    }
+
+    const u32 w = in.width;
+    const u32 h = in.height;
+    const bool want_fused_gi = (in.also_rt_gi_mode > 0);
+    if (!EnsureInitialized() || !EnsureRtaoTargets(w, h)) {
+        return false;
+    }
+    if (want_fused_gi && !EnsureFusedHitCacheTarget(w, h)) {
+        return false;
+    }
+
+    DrainDeferredDeletions(/*force_all=*/false);
+    PollCompletedTimings();
+    BeginFrameStep(w, h);
+
+    rtao_hist_slot_ ^= 1u;
+    const u32 cur_r = rtao_hist_slot_;
+    const u32 prev_r = rtao_hist_slot_ ^ 1u;
+    const u32 cur_g = gbuf_slot_;
+    const u32 prev_g = gbuf_slot_ ^ 1u;
+
+    const RtGiDiagEnv& diag = GetRtGiDiagEnv();
+    const bool has_bindless =
+        bindless_ && bindless_->IsAvailable() && bindless_->DescriptorSet() != VK_NULL_HANDLE;
+    const vk::DescriptorSet set2_ds = has_bindless ? bindless_->DescriptorSet() : fallback_set2_;
+    if (!set2_ds) {
+        return false;
+    }
+
+    const u32 ridx = rtao_ring_idx_ % kFramesInFlight;
+    ++rtao_ring_idx_;
+    auto& slot = ring_[ridx];
+    if (!slot.rtao_trace_ubo.mapped || !slot.rtao_denoise_ubo.mapped || !slot.rtao_trace_set0) {
+        return false;
+    }
+    if (slot.rtao_last_used_tick != 0u && !scheduler_.IsFree(slot.rtao_last_used_tick)) {
+        scheduler_.Wait(slot.rtao_last_used_tick);
+    }
+
+    // 1. Populate RTAO Trace UBO
+    RtRtaoTraceUbo tubo{};
+    std::memcpy(tubo.cur_inv_view_row0, &in.cam.inv_view[0], 16u);
+    std::memcpy(tubo.cur_inv_view_row1, &in.cam.inv_view[4], 16u);
+    std::memcpy(tubo.cur_inv_view_row2, &in.cam.inv_view[8], 16u);
+    std::memcpy(tubo.cur_proj, in.cam.proj.data(), 16u);
+    tubo.cur_jitter_inv_half[0] = in.cam.jitter[0] / float(w);
+    tubo.cur_jitter_inv_half[1] = in.cam.jitter[1] / float(h);
+    tubo.cur_jitter_inv_half[2] = 1.0f / float(half_w_);
+    tubo.cur_jitter_inv_half[3] = 1.0f / float(half_h_);
+    tubo.inv_full_ranges[0] = 1.0f / float(w);
+    tubo.inv_full_ranges[1] = 1.0f / float(h);
+    tubo.inv_full_ranges[2] = kRtGiDefaultAoRadiusM;
+    tubo.inv_full_ranges[3] =
+        (in.also_rt_gi_mode >= 2) ? kRtGiDefaultMaxDistHighM : kRtGiDefaultMaxDistMedM;
+    tubo.dims[0] = half_w_;
+    tubo.dims[1] = half_h_;
+    tubo.dims[2] = w;
+    tubo.dims[3] = h;
+    u32 tflags = 0u;
+    if (want_fused_gi) {
+        tflags |= kRtRtaoTraceFlagSaveGiHit;
+        if (in.also_rt_gi_mode >= 2) {
+            tflags |= kRtRtaoTraceFlagGiFullHalfRes;
+        }
+    }
+    if (has_bindless) {
+        tflags |= kRtRtaoTraceFlagHasBindless;
+    }
+    if (!diag.trace_enabled) {
+        tflags |= kRtRtaoTraceFlagSkipRayQuery;
+    }
+    tubo.params[0] = tflags;
+    tubo.params[1] = frame_idx_;
+    tubo.params[2] = frame_idx_ & 1u;
+    tubo.params[3] = 0u;
+    // Near-camera 6 mm bias + smooth distance growth + grazing boost (0 flat-floor self-shadowing!)
+    tubo.tunings[0] = 0.006f;
+    tubo.tunings[1] = 0.0020f;
+    tubo.tunings[2] = 2.2f;
+    tubo.tunings[3] = 0.0f;
+    std::memcpy(slot.rtao_trace_ubo.mapped, &tubo, sizeof(tubo));
+    if (!slot.rtao_trace_ubo.is_coherent) {
+        vmaFlushAllocation(instance_.GetAllocator(), slot.rtao_trace_ubo.alloc, 0u, sizeof(tubo));
+    }
+
+    // 2. Populate RTAO Denoise UBO
+    RtGiDenoiseUbo dubo{};
+    float reproj[12]{};
+    float cam_speed = 0.0f;
+    const bool hist_valid = rtao_targets_primed_ && gbuf_targets_primed_ && diag.temporal_enabled &&
+                            ComputeHistoryValid(in.cam, w, h, reproj, cam_speed);
+    std::memcpy(dubo.reproject_row0, &reproj[0], 16u);
+    std::memcpy(dubo.reproject_row1, &reproj[4], 16u);
+    std::memcpy(dubo.reproject_row2, &reproj[8], 16u);
+    std::memcpy(dubo.cur_proj, in.cam.proj.data(), 16u);
+    std::memcpy(dubo.prev_proj, hist_valid ? prev_cam_.proj.data() : in.cam.proj.data(), 16u);
+    dubo.jitter_params[0] = in.cam.jitter[0] / float(w);
+    dubo.jitter_params[1] = in.cam.jitter[1] / float(h);
+    dubo.jitter_params[2] = hist_valid ? (prev_cam_.jitter[0] / float(w)) : dubo.jitter_params[0];
+    dubo.jitter_params[3] = hist_valid ? (prev_cam_.jitter[1] / float(h)) : dubo.jitter_params[1];
+    dubo.dims[0] = half_w_;
+    dubo.dims[1] = half_h_;
+    dubo.dims[2] = w;
+    dubo.dims[3] = h;
+    u32 dflags = kRtGiDenoiseFlagFullHalfRes;
+    if (hist_valid) {
+        dflags |= kRtGiDenoiseFlagHistValid;
+    }
+    if (!diag.atrous_enabled) {
+        dflags |= kRtGiDenoiseFlagSkipAtrous;
+    }
+    const float max_hist = 18.0f;
+    dubo.ctrl[0] = dflags;
+    dubo.ctrl[1] = frame_idx_ & 1u;
+    std::memcpy(&dubo.ctrl[2], &cam_speed, sizeof(float));
+    std::memcpy(&dubo.ctrl[3], &max_hist, sizeof(float));
+    dubo.atrous[0] = 2.0f;
+    dubo.atrous[1] = 32.0f;
+    dubo.atrous[2] = 0.06f;
+    dubo.atrous[3] = 0.18f;
+    dubo.inv_dims[0] = 1.0f / float(half_w_);
+    dubo.inv_dims[1] = 1.0f / float(half_h_);
+    dubo.inv_dims[2] = 1.0f / float(w);
+    dubo.inv_dims[3] = 1.0f / float(h);
+    std::memcpy(slot.rtao_denoise_ubo.mapped, &dubo, sizeof(dubo));
+    if (!slot.rtao_denoise_ubo.is_coherent) {
+        vmaFlushAllocation(instance_.GetAllocator(), slot.rtao_denoise_ubo.alloc, 0u, sizeof(dubo));
+    }
+
+    cur_frame_cam_ = in.cam;
+    cur_frame_cam_captured_ = true;
+
+    // 3. Descriptor updates
+    const vk::Device dev = instance_.GetDevice();
+    const vk::DescriptorImageInfo sp_ii{*samp_point_, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
+    const vk::DescriptorImageInfo dep_ii{VK_NULL_HANDLE, in.depth_view, in.depth_layout};
+    const vk::DescriptorImageInfo nrm_ii{VK_NULL_HANDLE, in.normal_view, in.normal_layout};
+    const vk::DescriptorImageInfo dst_ao_g{VK_NULL_HANDLE, in.dst_ao_view, vk::ImageLayout::eGeneral};
+    const vk::DescriptorImageInfo raw_g{VK_NULL_HANDLE, *rtao_raw_.view, vk::ImageLayout::eGeneral};
+    const vk::DescriptorImageInfo raw_r{VK_NULL_HANDLE, *rtao_raw_.view,
+                                        vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo ping_g{VK_NULL_HANDLE, *rtao_ping_.view, vk::ImageLayout::eGeneral};
+    const vk::DescriptorImageInfo ping_r{VK_NULL_HANDLE, *rtao_ping_.view,
+                                         vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo rh_cg{VK_NULL_HANDLE, *rtao_hist_[cur_r].view,
+                                        vk::ImageLayout::eGeneral};
+    const vk::DescriptorImageInfo rh_cr{VK_NULL_HANDLE, *rtao_hist_[cur_r].view,
+                                        vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo rh_pr{VK_NULL_HANDLE, *rtao_hist_[prev_r].view,
+                                        vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo gbraw_g{VK_NULL_HANDLE, *gi_gbuf_raw_.view,
+                                          vk::ImageLayout::eGeneral};
+    const vk::DescriptorImageInfo gbraw_r{VK_NULL_HANDLE, *gi_gbuf_raw_.view,
+                                          vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo g_cg{VK_NULL_HANDLE, *gi_gbuf_[cur_g].view,
+                                       vk::ImageLayout::eGeneral};
+    const vk::DescriptorImageInfo g_cr{VK_NULL_HANDLE, *gi_gbuf_[cur_g].view,
+                                       vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo g_pr{VK_NULL_HANDLE, *gi_gbuf_[prev_g].view,
+                                       vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo hit_g{
+        VK_NULL_HANDLE, want_fused_gi ? *gi_hit_cache_.view : *dummy_rg32ui_rw_.view,
+        vk::ImageLayout::eGeneral};
+
+    const vk::WriteDescriptorSetAccelerationStructureKHR as_w{
+        .accelerationStructureCount = 1u,
+        .pAccelerationStructures = &tlas,
+    };
+    const vk::DescriptorBufferInfo meta_bi{meta_buf, 0u, VK_WHOLE_SIZE};
+    const vk::DescriptorBufferInfo tubo_bi{vk::Buffer{slot.rtao_trace_ubo.handle}, 0u, sizeof(tubo)};
+    const vk::DescriptorBufferInfo dubo_bi{vk::Buffer{slot.rtao_denoise_ubo.handle}, 0u, sizeof(dubo)};
+    const vk::DescriptorBufferInfo st_bi{vk::Buffer{slot.rtao_stats_buf.handle}, 0u,
+                                         sizeof(RtRtaoGpuCounters)};
+
+    std::array<vk::WriteDescriptorSet, 40> ws{};
+    u32 wn = 0u;
+    auto pi = [&](vk::DescriptorSet ds, u32 b, vk::DescriptorType t,
+                  const vk::DescriptorImageInfo* ii) {
+        ws[wn++] = {.dstSet = ds, .dstBinding = b, .descriptorCount = 1u, .descriptorType = t, .pImageInfo = ii};
+    };
+    auto pb = [&](vk::DescriptorSet ds, u32 b, vk::DescriptorType t,
+                  const vk::DescriptorBufferInfo* bi) {
+        ws[wn++] = {.dstSet = ds, .dstBinding = b, .descriptorCount = 1u, .descriptorType = t, .pBufferInfo = bi};
+    };
+
+    // Trace
+    ws[wn++] = {
+        .pNext = &as_w,
+        .dstSet = slot.rtao_trace_set0,
+        .dstBinding = 0u,
+        .descriptorCount = 1u,
+        .descriptorType = vk::DescriptorType::eAccelerationStructureKHR,
+    };
+    pb(slot.rtao_trace_set0, 1u, vk::DescriptorType::eStorageBuffer, &meta_bi);
+    pb(slot.rtao_trace_set0, 2u, vk::DescriptorType::eUniformBuffer, &tubo_bi);
+    pi(slot.rtao_trace_set0, 3u, vk::DescriptorType::eSampledImage, &dep_ii);
+    pi(slot.rtao_trace_set0, 4u, vk::DescriptorType::eSampledImage, &nrm_ii);
+    pi(slot.rtao_trace_set0, 5u, vk::DescriptorType::eSampler, &sp_ii);
+    pi(slot.rtao_trace_set0, 6u, vk::DescriptorType::eStorageImage, &raw_g);
+    pi(slot.rtao_trace_set0, 7u, vk::DescriptorType::eStorageImage, &gbraw_g);
+    pi(slot.rtao_trace_set0, 8u, vk::DescriptorType::eStorageImage, &hit_g);
+    pb(slot.rtao_trace_set0, 9u, vk::DescriptorType::eStorageBuffer, &st_bi);
+
+    // Temporal
+    pb(slot.rtao_temporal_set0, 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
+    pi(slot.rtao_temporal_set0, 1u, vk::DescriptorType::eSampledImage, &raw_r);
+    pi(slot.rtao_temporal_set0, 2u, vk::DescriptorType::eSampledImage, &rh_pr);
+    pi(slot.rtao_temporal_set0, 3u, vk::DescriptorType::eSampledImage, &gbraw_r);
+    pi(slot.rtao_temporal_set0, 4u, vk::DescriptorType::eSampledImage, &g_pr);
+    pi(slot.rtao_temporal_set0, 5u, vk::DescriptorType::eSampler, &sp_ii);
+    pi(slot.rtao_temporal_set0, 6u, vk::DescriptorType::eStorageImage, &rh_cg);
+    pi(slot.rtao_temporal_set0, 7u, vk::DescriptorType::eStorageImage, &g_cg);
+
+    // A-Trous 0: rtao_hist_[cur_r] -> rtao_ping_
+    pb(slot.rtao_atrous_set0[0], 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
+    pi(slot.rtao_atrous_set0[0], 1u, vk::DescriptorType::eSampledImage, &rh_cr);
+    pi(slot.rtao_atrous_set0[0], 2u, vk::DescriptorType::eSampledImage, &g_cr);
+    pi(slot.rtao_atrous_set0[0], 3u, vk::DescriptorType::eSampler, &sp_ii);
+    pi(slot.rtao_atrous_set0[0], 4u, vk::DescriptorType::eStorageImage, &ping_g);
+
+    // A-Trous 1: rtao_ping_ -> rtao_raw_
+    pb(slot.rtao_atrous_set0[1], 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
+    pi(slot.rtao_atrous_set0[1], 1u, vk::DescriptorType::eSampledImage, &ping_r);
+    pi(slot.rtao_atrous_set0[1], 2u, vk::DescriptorType::eSampledImage, &g_cr);
+    pi(slot.rtao_atrous_set0[1], 3u, vk::DescriptorType::eSampler, &sp_ii);
+    pi(slot.rtao_atrous_set0[1], 4u, vk::DescriptorType::eStorageImage, &raw_g);
+
+    // Full-Res Upsample: rtao_raw_ -> dst_ao_view (R8Unorm [r13+0xc0])
+    pi(slot.rtao_upsample_set0, 0u, vk::DescriptorType::eSampledImage, &raw_r);
+    pi(slot.rtao_upsample_set0, 1u, vk::DescriptorType::eSampledImage, &g_cr);
+    pi(slot.rtao_upsample_set0, 2u, vk::DescriptorType::eSampledImage, &dep_ii);
+    pi(slot.rtao_upsample_set0, 3u, vk::DescriptorType::eSampledImage, &nrm_ii);
+    pi(slot.rtao_upsample_set0, 4u, vk::DescriptorType::eSampler, &sp_ii);
+    pi(slot.rtao_upsample_set0, 5u, vk::DescriptorType::eStorageImage, &dst_ao_g);
+
+    dev.updateDescriptorSets(wn, ws.data(), 0u, nullptr);
+
+    GpuProfiler::HudMarkPass(&scheduler_, BbStats::GpuSub_Ssao_GenReproj);
+    if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler_)) {
+        prof->Mark(MakeGpuProfilerResKey(0x3C00A001ULL, w, h, want_fused_gi ? 1u : 0u),
+                   [w, h, want_fused_gi] {
+                       return fmt::format("Hardware RTAO{} {}x{} [VK_KHR_ray_query]",
+                                          want_fused_gi ? " (Fused+GI)" : "", w, h);
+                   });
+    }
+
+    const vk::QueryPool qpool = slot.rtao_timing_pool ? *slot.rtao_timing_pool : VK_NULL_HANDLE;
+    const bool need_prime_rtao = !rtao_targets_primed_;
+    const bool need_prime_gbuf = !gbuf_targets_primed_;
+    rtao_targets_primed_ = true;
+    gbuf_targets_primed_ = true;
+
+    const u32 half_gx = (half_w_ + 7u) >> 3u;
+    const u32 half_gy = (half_h_ + 7u) >> 3u;
+    const u32 full_gx = (w + 7u) >> 3u;
+    const u32 full_gy = (h + 7u) >> 3u;
+
+    const RtRtaoUpsamplePush up_pc{
+        w,
+        h,
+        1.0f / float(half_w_),
+        1.0f / float(half_h_),
+        in.cam.proj[2],
+        in.cam.proj[3],
+        (in.rtao_debug_mode == 2) ? 1u : 0u,
+        1.15f,
+    };
+
+    const vk::Buffer st_h{slot.rtao_stats_buf.handle};
+    const vk::Image raw_img = rtao_raw_.img.image;
+    const vk::Image ping_img = rtao_ping_.img.image;
+    const vk::Image rh_cur_img = rtao_hist_[cur_r].img.image;
+    const vk::Image rh_prv_img = rtao_hist_[prev_r].img.image;
+    const vk::Image gbraw_img = gi_gbuf_raw_.img.image;
+    const vk::Image g_cur_img = gi_gbuf_[cur_g].img.image;
+    const vk::Image g_prv_img = gi_gbuf_[prev_g].img.image;
+    const vk::Image hit_img = want_fused_gi ? gi_hit_cache_.img.image : VK_NULL_HANDLE;
+
+    const vk::ImageLayout raw_old = rtao_raw_.layout;
+    const vk::ImageLayout ping_old = rtao_ping_.layout;
+    const vk::ImageLayout rh_cur_old = rtao_hist_[cur_r].layout;
+    const vk::ImageLayout gbraw_old = gi_gbuf_raw_.layout;
+    const vk::ImageLayout g_cur_old = gi_gbuf_[cur_g].layout;
+    const vk::ImageLayout hit_old = want_fused_gi ? gi_hit_cache_.layout : vk::ImageLayout::eUndefined;
+
+    rtao_raw_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    rtao_ping_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    rtao_hist_[cur_r].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    gi_gbuf_raw_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    gi_gbuf_[cur_g].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    if (need_prime_rtao) {
+        rtao_hist_[prev_r].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    }
+    if (need_prime_gbuf) {
+        gi_gbuf_[prev_g].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    }
+    if (want_fused_gi) {
+        gi_hit_cache_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    }
+
+    const vk::Pipeline tr_p = *rtao_trace_pipe_;
+    const vk::PipelineLayout tr_pl = *rtao_trace_pipe_layout_;
+    const std::array<vk::DescriptorSet, 3> tr_sets{slot.rtao_trace_set0, empty_set1_, set2_ds};
+    const vk::Pipeline tp_p = *rtao_temporal_pipe_;
+    const vk::PipelineLayout tp_pl = *rtao_temporal_pipe_layout_;
+    const vk::DescriptorSet tp_ds = slot.rtao_temporal_set0;
+    const vk::Pipeline at_p = *rtao_atrous_pipe_;
+    const vk::PipelineLayout at_pl = *rtao_atrous_pipe_layout_;
+    const std::array<vk::DescriptorSet, 2> at_ds = slot.rtao_atrous_set0;
+    const vk::Pipeline up_p = *rtao_upsample_pipe_;
+    const vk::PipelineLayout up_pl = *rtao_upsample_pipe_layout_;
+    const vk::DescriptorSet up_ds = slot.rtao_upsample_set0;
+
+    scheduler_.Record([qpool, st_h, need_prime_rtao, need_prime_gbuf, want_fused_gi, raw_img,
+                       ping_img, rh_cur_img, rh_prv_img, gbraw_img, g_cur_img, g_prv_img, hit_img,
+                       raw_old, ping_old, rh_cur_old, gbraw_old, g_cur_old, hit_old, tr_p, tr_pl,
+                       tr_sets, tp_p, tp_pl, tp_ds, at_p, at_pl, at_ds, up_p, up_pl, up_ds, up_pc,
+                       half_gx, half_gy, full_gx, full_gy](vk::CommandBuffer cmdbuf) {
+        const auto cs = vk::PipelineStageFlagBits2::eComputeShader;
+        const auto fs = vk::PipelineStageFlagBits2::eFragmentShader;
+        const auto wr = vk::AccessFlagBits2::eShaderStorageWrite;
+        const auto rd = vk::AccessFlagBits2::eShaderSampledRead;
+        const vk::ImageSubresourceRange one{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
+
+        if (qpool) {
+            cmdbuf.resetQueryPool(qpool, 0u, kRtaoQueriesPerFrame);
+        }
+        cmdbuf.fillBuffer(st_h, 0u, sizeof(RtRtaoGpuCounters), 0u);
+
+        std::array<vk::ImageMemoryBarrier2, 6> b0{};
+        u32 n0 = 0u;
+        b0[n0++] = MakeImgBarrier(raw_img, one, raw_old, vk::ImageLayout::eGeneral, cs, wr);
+        b0[n0++] = MakeImgBarrier(gbraw_img, one, gbraw_old, vk::ImageLayout::eGeneral, cs, wr);
+        if (want_fused_gi) {
+            b0[n0++] = MakeImgBarrier(hit_img, one, hit_old, vk::ImageLayout::eGeneral, cs, wr);
+        }
+        if (need_prime_rtao) {
+            b0[n0++] = MakeImgBarrier(rh_prv_img, one, vk::ImageLayout::eUndefined,
+                                      vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd);
+        }
+        if (need_prime_gbuf) {
+            b0[n0++] = MakeImgBarrier(g_prv_img, one, vk::ImageLayout::eUndefined,
+                                      vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd);
+        }
+        const vk::BufferMemoryBarrier2 sb{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = cs,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | wr,
+            .buffer = st_h,
+            .size = sizeof(RtRtaoGpuCounters),
+        };
+        cmdbuf.pipelineBarrier2({
+            .bufferMemoryBarrierCount = 1u,
+            .pBufferMemoryBarriers = &sb,
+            .imageMemoryBarrierCount = n0,
+            .pImageMemoryBarriers = b0.data(),
+        });
+
+        // Pass 1: RTAO 2-spp Trace (+ fused GI hit record)
+        if (qpool) {
+            cmdbuf.writeTimestamp2(cs, qpool, 0u);
+        }
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, tr_p);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, tr_pl, 0u, u32(tr_sets.size()),
+                                  tr_sets.data(), 0u, nullptr);
+        cmdbuf.dispatch(half_gx, half_gy, 1u);
+        if (qpool) {
+            cmdbuf.writeTimestamp2(cs, qpool, 1u);
+        }
+
+        std::array<vk::ImageMemoryBarrier2, 5> b1{};
+        u32 n1 = 0u;
+        b1[n1++] = MakeImgBarrier(raw_img, one, vk::ImageLayout::eGeneral,
+                                  vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd);
+        b1[n1++] = MakeImgBarrier(gbraw_img, one, vk::ImageLayout::eGeneral,
+                                  vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd);
+        b1[n1++] = MakeImgBarrier(rh_cur_img, one, rh_cur_old, vk::ImageLayout::eGeneral, cs, wr);
+        b1[n1++] = MakeImgBarrier(g_cur_img, one, g_cur_old, vk::ImageLayout::eGeneral, cs, wr);
+        if (want_fused_gi) {
+            b1[n1++] = MakeImgBarrier(hit_img, one, vk::ImageLayout::eGeneral,
+                                      vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd);
+        }
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = n1, .pImageMemoryBarriers = b1.data()});
+
+        // Pass 2: 16-bit FP16 Temporal Accumulation + 2-pass A-Trous
+        if (qpool) {
+            cmdbuf.writeTimestamp2(cs, qpool, 2u);
+        }
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, tp_p);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, tp_pl, 0u, 1u, &tp_ds, 0u,
+                                  nullptr);
+        cmdbuf.dispatch(half_gx, half_gy, 1u);
+
+        const std::array<vk::ImageMemoryBarrier2, 3> b2{{
+            MakeImgBarrier(rh_cur_img, one, vk::ImageLayout::eGeneral,
+                           vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+            MakeImgBarrier(g_cur_img, one, vk::ImageLayout::eGeneral,
+                           vk::ImageLayout::eShaderReadOnlyOptimal, cs | fs, rd),
+            MakeImgBarrier(ping_img, one, ping_old, vk::ImageLayout::eGeneral, cs, wr),
+        }};
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(b2.size()),
+                                 .pImageMemoryBarriers = b2.data()});
+
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, at_p);
+        {
+            const RtGiAtrousPush p0{1, 0u, 0u, 0u};
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, at_pl, 0u, 1u, &at_ds[0], 0u,
+                                      nullptr);
+            cmdbuf.pushConstants(at_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(p0), &p0);
+            cmdbuf.dispatch(half_gx, half_gy, 1u);
+        }
+        const std::array<vk::ImageMemoryBarrier2, 2> b3{{
+            MakeImgBarrier(ping_img, one, vk::ImageLayout::eGeneral,
+                           vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+            MakeImgBarrier(raw_img, one, vk::ImageLayout::eShaderReadOnlyOptimal,
+                           vk::ImageLayout::eGeneral, cs, wr),
+        }};
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(b3.size()),
+                                 .pImageMemoryBarriers = b3.data()});
+        {
+            const RtGiAtrousPush p1{2, 1u, 0u, 0u};
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, at_pl, 0u, 1u, &at_ds[1], 0u,
+                                      nullptr);
+            cmdbuf.pushConstants(at_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(p1), &p1);
+            cmdbuf.dispatch(half_gx, half_gy, 1u);
+        }
+        if (qpool) {
+            cmdbuf.writeTimestamp2(cs, qpool, 3u);
+        }
+
+        const vk::ImageMemoryBarrier2 b4 = MakeImgBarrier(
+            raw_img, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+            cs | fs, rd);
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &b4});
+
+        // Pass 3: Full-Res Joint-Bilateral Upsample into native R8Unorm [r13+0xc0]
+        if (qpool) {
+            cmdbuf.writeTimestamp2(cs, qpool, 4u);
+        }
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, up_p);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, up_pl, 0u, 1u, &up_ds, 0u,
+                                  nullptr);
+        cmdbuf.pushConstants(up_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(up_pc), &up_pc);
+        cmdbuf.dispatch(full_gx, full_gy, 1u);
+        if (qpool) {
+            cmdbuf.writeTimestamp2(cs, qpool, 5u);
+        }
+    });
+
+    slot.rtao_last_used_tick = scheduler_.CurrentTick();
+    slot.rtao_timing_pending = (qpool != VK_NULL_HANDLE);
+    rtao_ran_this_frame_ = true;
+    rtao_fused_this_frame_ = want_fused_gi;
+    rtao_fused_mode_ = want_fused_gi ? in.also_rt_gi_mode : 0;
+    last_rtao_depth_view_ = in.depth_view;
+    last_rtao_depth_layout_ = in.depth_layout;
+
+    stats_.rtao_active = true;
+    stats_.rtao_fused = want_fused_gi;
+    stats_.rtao_debug_mode = static_cast<u8>(in.rtao_debug_mode);
+    stats_.width = w;
+    stats_.height = h;
+    PublishStats();
+    return true;
+}
+
 bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
                          const RtGiFrameInputs& in, int mode, vk::Image proxy_img, u32 proxy_w,
                          u32 proxy_h) {
@@ -1250,7 +2163,6 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
         !in.g0_view || !in.g2_view || !in.cam.valid) {
         return false;
     }
-    // Ensure TLAS & RtInstanceMeta[] are built for this frame (idempotent if RT Shadows ran).
     if (!rt_accel_.BuildFrame(in.cam)) {
         return false;
     }
@@ -1267,17 +2179,23 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
         return false;
     }
 
-    if (!EnsureInitialized() || !EnsureTargets(w, h)) {
+    const bool res_matches_rtao = (alloc_w_ == w && alloc_h_ == h);
+    const bool use_fused_hit = rtao_fused_this_frame_ && res_matches_rtao &&
+                               bool(gi_hit_cache_.view) && (rtao_fused_mode_ == mode);
+
+    if (!EnsureInitialized() || !EnsureGiTargets(w, h)) {
         return false;
     }
 
     DrainDeferredDeletions(/*force_all=*/false);
     PollCompletedTimings();
+    BeginFrameStep(w, h);
 
-    ++frame_idx_;
-    hist_slot_ ^= 1u;
-    const u32 cur_h = hist_slot_;
-    const u32 prev_h = hist_slot_ ^ 1u;
+    gi_hist_slot_ ^= 1u;
+    const u32 cur_h = gi_hist_slot_;
+    const u32 prev_h = gi_hist_slot_ ^ 1u;
+    const u32 cur_g = gbuf_slot_;
+    const u32 prev_g = gbuf_slot_ ^ 1u;
 
     const RtGiMode gmode = (mode >= 2) ? RtGiMode::High : RtGiMode::Medium;
     const bool full_half = (gmode == RtGiMode::High);
@@ -1301,8 +2219,8 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
         }
     }
 
-    const u32 ridx = ring_idx_ % kFramesInFlight;
-    ++ring_idx_;
+    const u32 ridx = gi_ring_idx_ % kFramesInFlight;
+    ++gi_ring_idx_;
     auto& slot = ring_[ridx];
     if (!slot.trace_ubo.mapped || !slot.denoise_ubo.mapped || !slot.rad_set0 || !slot.trace_set0) {
         return false;
@@ -1311,7 +2229,7 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
         scheduler_.Wait(slot.last_used_tick);
     }
 
-    // 1. Populate Trace UBO
+    // 1. Populate Pure RT-GI Trace UBO
     RtGiTraceUbo tubo{};
     std::memcpy(tubo.cur_inv_view_row0, &in.cam.inv_view[0], 16u);
     std::memcpy(tubo.cur_inv_view_row1, &in.cam.inv_view[4], 16u);
@@ -1332,7 +2250,9 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     u32 tflags = kRtGiTraceFlagMoonShadowRay;
     if (full_half) {
         tflags |= kRtGiTraceFlagFullHalfRes;
-        tflags |= kRtGiTraceFlagExtraAoRay;
+    }
+    if (use_fused_hit) {
+        tflags |= kRtGiTraceFlagUseCachedGiHit;
     }
     if (has_bindless) {
         tflags |= kRtGiTraceFlagHasBindless;
@@ -1360,24 +2280,23 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     tubo.params1[3] = frame_idx_ & 1u;
     tubo.tunings[0] = kRtGiDefaultAoRadiusM;
     tubo.tunings[1] = (gmode == RtGiMode::High) ? kRtGiDefaultMaxDistHighM : kRtGiDefaultMaxDistMedM;
-    tubo.tunings[2] = 0.82f; // sky_scale (faithful Gothic night sky dome)
-    tubo.tunings[3] = 10.0f; // firefly_clamp
+    tubo.tunings[2] = 0.82f;
+    tubo.tunings[3] = 10.0f;
     tubo.prev_inv_dims[0] = 1.0f / float(w);
     tubo.prev_inv_dims[1] = 1.0f / float(h);
-    tubo.prev_inv_dims[2] = 1.15f; // physically calibrated 1-bounce energy scale
+    tubo.prev_inv_dims[2] = 1.15f;
     tubo.prev_inv_dims[3] = 0.0f;
     std::memcpy(slot.trace_ubo.mapped, &tubo, sizeof(tubo));
     if (!slot.trace_ubo.is_coherent) {
         vmaFlushAllocation(instance_.GetAllocator(), slot.trace_ubo.alloc, 0u, sizeof(tubo));
     }
 
-    // 2. Populate Denoise UBO
+    // 2. Populate GI Denoise UBO
     RtGiDenoiseUbo dubo{};
     float reproj[12]{};
     float cam_speed = 0.0f;
-    const bool hist_valid =
-        targets_primed_ && diag.temporal_enabled &&
-        ComputeHistoryValid(in.cam, w, h, reproj, cam_speed);
+    const bool hist_valid = gi_targets_primed_ && gbuf_targets_primed_ && diag.temporal_enabled &&
+                            ComputeHistoryValid(in.cam, w, h, reproj, cam_speed);
     std::memcpy(dubo.reproject_row0, &reproj[0], 16u);
     std::memcpy(dubo.reproject_row1, &reproj[4], 16u);
     std::memcpy(dubo.reproject_row2, &reproj[8], 16u);
@@ -1406,10 +2325,10 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     dubo.ctrl[1] = frame_idx_ & 1u;
     std::memcpy(&dubo.ctrl[2], &cam_speed, sizeof(float));
     std::memcpy(&dubo.ctrl[3], &max_hist, sizeof(float));
-    dubo.atrous[0] = 2.4f;  // phi_luma (variance-guided)
-    dubo.atrous[1] = 24.0f; // phi_normal
-    dubo.atrous[2] = 0.08f; // phi_depth
-    dubo.atrous[3] = 0.35f; // phi_ao
+    dubo.atrous[0] = 2.4f;
+    dubo.atrous[1] = 24.0f;
+    dubo.atrous[2] = 0.08f;
+    dubo.atrous[3] = 0.35f;
     dubo.inv_dims[0] = 1.0f / float(half_w_);
     dubo.inv_dims[1] = 1.0f / float(half_h_);
     dubo.inv_dims[2] = 1.0f / float(w);
@@ -1419,10 +2338,10 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
         vmaFlushAllocation(instance_.GetAllocator(), slot.denoise_ubo.alloc, 0u, sizeof(dubo));
     }
 
-    prev_cam_ = in.cam;
-    has_prev_cam_ = true;
+    cur_frame_cam_ = in.cam;
+    cur_frame_cam_captured_ = true;
 
-    // 3. Batch descriptor updates (caching static internal bindings per ring slot)
+    // 3. Batch descriptor updates
     const vk::Device dev = instance_.GetDevice();
     const vk::DescriptorImageInfo sp_ii{*samp_point_, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
     const vk::DescriptorImageInfo sl_ii{*samp_linear_, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
@@ -1435,14 +2354,17 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
 
     const vk::DescriptorImageInfo rad_all{VK_NULL_HANDLE, *rad_pyramid_.view,
                                           vk::ImageLayout::eShaderReadOnlyOptimal};
-    const vk::DescriptorImageInfo rad_m0{VK_NULL_HANDLE, *rad_pyramid_.mip_views[0],
-                                         vk::ImageLayout::eShaderReadOnlyOptimal};
     const vk::DescriptorImageInfo raw_g{VK_NULL_HANDLE, *gi_raw_.view, vk::ImageLayout::eGeneral};
     const vk::DescriptorImageInfo raw_r{VK_NULL_HANDLE, *gi_raw_.view,
                                         vk::ImageLayout::eShaderReadOnlyOptimal};
     const vk::DescriptorImageInfo ping_g{VK_NULL_HANDLE, *gi_ping_.view, vk::ImageLayout::eGeneral};
     const vk::DescriptorImageInfo ping_r{VK_NULL_HANDLE, *gi_ping_.view,
                                          vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo src_g{VK_NULL_HANDLE, *gi_src_mask_.view,
+                                        vk::ImageLayout::eGeneral};
+    const vk::DescriptorImageInfo hit_ro{
+        VK_NULL_HANDLE, use_fused_hit ? *gi_hit_cache_.view : *dummy_rg32ui_ro_.view,
+        vk::ImageLayout::eShaderReadOnlyOptimal};
     const vk::DescriptorImageInfo gbraw_g{VK_NULL_HANDLE, *gi_gbuf_raw_.view,
                                           vk::ImageLayout::eGeneral};
     const vk::DescriptorImageInfo gbraw_r{VK_NULL_HANDLE, *gi_gbuf_raw_.view,
@@ -1459,11 +2381,11 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
                                        vk::ImageLayout::eShaderReadOnlyOptimal};
     const vk::DescriptorImageInfo m_pr{VK_NULL_HANDLE, *gi_moments_[prev_h].view,
                                        vk::ImageLayout::eShaderReadOnlyOptimal};
-    const vk::DescriptorImageInfo g_cg{VK_NULL_HANDLE, *gi_gbuf_[cur_h].view,
+    const vk::DescriptorImageInfo g_cg{VK_NULL_HANDLE, *gi_gbuf_[cur_g].view,
                                        vk::ImageLayout::eGeneral};
-    const vk::DescriptorImageInfo g_cr{VK_NULL_HANDLE, *gi_gbuf_[cur_h].view,
+    const vk::DescriptorImageInfo g_cr{VK_NULL_HANDLE, *gi_gbuf_[cur_g].view,
                                        vk::ImageLayout::eShaderReadOnlyOptimal};
-    const vk::DescriptorImageInfo g_pr{VK_NULL_HANDLE, *gi_gbuf_[prev_h].view,
+    const vk::DescriptorImageInfo g_pr{VK_NULL_HANDLE, *gi_gbuf_[prev_g].view,
                                        vk::ImageLayout::eShaderReadOnlyOptimal};
 
     std::array<vk::DescriptorImageInfo, kPyramidMips> rad_m{};
@@ -1490,8 +2412,6 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     const vk::DescriptorBufferInfo stats_bi{vk::Buffer{slot.stats_buf.handle}, 0u,
                                             sizeof(RtGiGpuCounters)};
 
-    const bool write_static = !slot.static_desc_written;
-    slot.static_desc_written = true;
     std::array<vk::WriteDescriptorSet, 72> writes{};
     u32 wn = 0u;
     auto pi = [&](vk::DescriptorSet ds, u32 b, vk::DescriptorType t,
@@ -1507,16 +2427,14 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     pi(slot.rad_set0, 0u, vk::DescriptorType::eSampledImage, &hdr_ro);
     pi(slot.rad_set0, 1u, vk::DescriptorType::eSampledImage, &dep_ii);
     pi(slot.rad_set0, 2u, vk::DescriptorType::eSampledImage, &nrm_ii);
-    if (write_static) {
-        pi(slot.rad_set0, 3u, vk::DescriptorType::eSampler, &sp_ii);
-        pi(slot.rad_set0, 4u, vk::DescriptorType::eSampler, &sl_ii);
-        for (u32 m = 0u; m < kPyramidMips; ++m) {
-            pi(slot.rad_set0, 5u + m, vk::DescriptorType::eStorageImage, &rad_m[m]);
-        }
-        pi(slot.rad_set0, 9u, vk::DescriptorType::eStorageImage, &gbraw_g);
+    pi(slot.rad_set0, 3u, vk::DescriptorType::eSampler, &sp_ii);
+    pi(slot.rad_set0, 4u, vk::DescriptorType::eSampler, &sl_ii);
+    for (u32 m = 0u; m < kPyramidMips; ++m) {
+        pi(slot.rad_set0, 5u + m, vk::DescriptorType::eStorageImage, &rad_m[m]);
     }
+    pi(slot.rad_set0, 9u, vk::DescriptorType::eStorageImage, &gbraw_g);
 
-    // Trace
+    // Trace (16 bindings)
     writes[wn++] = {
         .pNext = &as_w,
         .dstSet = slot.trace_set0,
@@ -1525,78 +2443,65 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
         .descriptorType = vk::DescriptorType::eAccelerationStructureKHR,
     };
     pb(slot.trace_set0, 1u, vk::DescriptorType::eStorageBuffer, &meta_bi);
+    pb(slot.trace_set0, 2u, vk::DescriptorType::eUniformBuffer, &tubo_bi);
     pi(slot.trace_set0, 3u, vk::DescriptorType::eSampledImage, &dep_ii);
     pi(slot.trace_set0, 4u, vk::DescriptorType::eSampledImage, &nrm_ii);
     pi(slot.trace_set0, 5u, vk::DescriptorType::eSampledImage, &g0_ii);
+    pi(slot.trace_set0, 6u, vk::DescriptorType::eSampledImage, &rad_all);
+    pi(slot.trace_set0, 7u, vk::DescriptorType::eSampler, &sp_ii);
+    pi(slot.trace_set0, 8u, vk::DescriptorType::eSampler, &sl_ii);
     pb(slot.trace_set0, 9u, vk::DescriptorType::eStorageBuffer, &lights_bi);
     pb(slot.trace_set0, 10u, vk::DescriptorType::eStorageBuffer, &dir_bi);
     pb(slot.trace_set0, 11u, vk::DescriptorType::eStorageBuffer, &fog_bi);
-    if (write_static) {
-        pb(slot.trace_set0, 2u, vk::DescriptorType::eUniformBuffer, &tubo_bi);
-        pi(slot.trace_set0, 6u, vk::DescriptorType::eSampledImage, &rad_all);
-        pi(slot.trace_set0, 7u, vk::DescriptorType::eSampler, &sp_ii);
-        pi(slot.trace_set0, 8u, vk::DescriptorType::eSampler, &sl_ii);
-        pi(slot.trace_set0, 12u, vk::DescriptorType::eStorageImage, &raw_g);
-        pb(slot.trace_set0, 13u, vk::DescriptorType::eStorageBuffer, &stats_bi);
-    }
+    pi(slot.trace_set0, 12u, vk::DescriptorType::eStorageImage, &raw_g);
+    pb(slot.trace_set0, 13u, vk::DescriptorType::eStorageBuffer, &stats_bi);
+    pi(slot.trace_set0, 14u, vk::DescriptorType::eSampledImage, &hit_ro);
+    pi(slot.trace_set0, 15u, vk::DescriptorType::eStorageImage, &src_g);
 
-    // Temporal (ping-pong hist/moments/gbuf dynamic per frame)
+    // Temporal
+    pb(slot.temporal_set0, 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
+    pi(slot.temporal_set0, 1u, vk::DescriptorType::eSampledImage, &raw_r);
     pi(slot.temporal_set0, 2u, vk::DescriptorType::eSampledImage, &h_pr);
     pi(slot.temporal_set0, 3u, vk::DescriptorType::eSampledImage, &m_pr);
+    pi(slot.temporal_set0, 4u, vk::DescriptorType::eSampledImage, &gbraw_r);
     pi(slot.temporal_set0, 5u, vk::DescriptorType::eSampledImage, &g_pr);
+    pi(slot.temporal_set0, 6u, vk::DescriptorType::eSampler, &sp_ii);
+    pi(slot.temporal_set0, 7u, vk::DescriptorType::eSampler, &sl_ii);
     pi(slot.temporal_set0, 8u, vk::DescriptorType::eStorageImage, &h_cg);
     pi(slot.temporal_set0, 9u, vk::DescriptorType::eStorageImage, &m_cg);
     pi(slot.temporal_set0, 10u, vk::DescriptorType::eStorageImage, &g_cg);
-    if (write_static) {
-        pb(slot.temporal_set0, 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
-        pi(slot.temporal_set0, 1u, vk::DescriptorType::eSampledImage, &raw_r);
-        pi(slot.temporal_set0, 4u, vk::DescriptorType::eSampledImage, &gbraw_r);
-        pi(slot.temporal_set0, 6u, vk::DescriptorType::eSampler, &sp_ii);
-        pi(slot.temporal_set0, 7u, vk::DescriptorType::eSampler, &sl_ii);
-    }
 
-    // A-Trous Pass 0: gi_hist_[cur_h] -> gi_ping_
+    // A-Trous Pass 0..2
+    pb(slot.atrous_set0[0], 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
     pi(slot.atrous_set0[0], 1u, vk::DescriptorType::eSampledImage, &h_cr);
     pi(slot.atrous_set0[0], 2u, vk::DescriptorType::eSampledImage, &m_cr);
     pi(slot.atrous_set0[0], 3u, vk::DescriptorType::eSampledImage, &g_cr);
-    if (write_static) {
-        pb(slot.atrous_set0[0], 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
-        pi(slot.atrous_set0[0], 4u, vk::DescriptorType::eSampler, &sp_ii);
-        pi(slot.atrous_set0[0], 5u, vk::DescriptorType::eStorageImage, &ping_g);
-    }
+    pi(slot.atrous_set0[0], 4u, vk::DescriptorType::eSampler, &sp_ii);
+    pi(slot.atrous_set0[0], 5u, vk::DescriptorType::eStorageImage, &ping_g);
 
-    // A-Trous Pass 1: gi_ping_ -> gi_raw_
+    pb(slot.atrous_set0[1], 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
+    pi(slot.atrous_set0[1], 1u, vk::DescriptorType::eSampledImage, &ping_r);
     pi(slot.atrous_set0[1], 2u, vk::DescriptorType::eSampledImage, &m_cr);
     pi(slot.atrous_set0[1], 3u, vk::DescriptorType::eSampledImage, &g_cr);
-    if (write_static) {
-        pb(slot.atrous_set0[1], 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
-        pi(slot.atrous_set0[1], 1u, vk::DescriptorType::eSampledImage, &ping_r);
-        pi(slot.atrous_set0[1], 4u, vk::DescriptorType::eSampler, &sp_ii);
-        pi(slot.atrous_set0[1], 5u, vk::DescriptorType::eStorageImage, &raw_g);
-    }
+    pi(slot.atrous_set0[1], 4u, vk::DescriptorType::eSampler, &sp_ii);
+    pi(slot.atrous_set0[1], 5u, vk::DescriptorType::eStorageImage, &raw_g);
 
-    // A-Trous Pass 2: gi_raw_ -> gi_ping_
+    pb(slot.atrous_set0[2], 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
+    pi(slot.atrous_set0[2], 1u, vk::DescriptorType::eSampledImage, &raw_r);
     pi(slot.atrous_set0[2], 2u, vk::DescriptorType::eSampledImage, &m_cr);
     pi(slot.atrous_set0[2], 3u, vk::DescriptorType::eSampledImage, &g_cr);
-    if (write_static) {
-        pb(slot.atrous_set0[2], 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
-        pi(slot.atrous_set0[2], 1u, vk::DescriptorType::eSampledImage, &raw_r);
-        pi(slot.atrous_set0[2], 4u, vk::DescriptorType::eSampler, &sp_ii);
-        pi(slot.atrous_set0[2], 5u, vk::DescriptorType::eStorageImage, &ping_g);
-    }
+    pi(slot.atrous_set0[2], 4u, vk::DescriptorType::eSampler, &sp_ii);
+    pi(slot.atrous_set0[2], 5u, vk::DescriptorType::eStorageImage, &ping_g);
 
-    // Full-Res Bilateral Upsample & Composite
+    // Full-Res Pure Additive Composite (8 bindings)
+    pi(slot.comp_set0, 0u, vk::DescriptorType::eSampledImage, &ping_r);
     pi(slot.comp_set0, 1u, vk::DescriptorType::eSampledImage, &g_cr);
     pi(slot.comp_set0, 2u, vk::DescriptorType::eSampledImage, &dep_ii);
     pi(slot.comp_set0, 3u, vk::DescriptorType::eSampledImage, &nrm_ii);
     pi(slot.comp_set0, 4u, vk::DescriptorType::eSampledImage, &g0_ii);
     pi(slot.comp_set0, 5u, vk::DescriptorType::eSampledImage, &g2_ii);
-    if (write_static) {
-        pi(slot.comp_set0, 0u, vk::DescriptorType::eSampledImage, &ping_r);
-        pi(slot.comp_set0, 6u, vk::DescriptorType::eSampledImage, &rad_m0);
-        pi(slot.comp_set0, 7u, vk::DescriptorType::eSampler, &sp_ii);
-        pi(slot.comp_set0, 8u, vk::DescriptorType::eSampler, &sl_ii);
-    }
+    pi(slot.comp_set0, 6u, vk::DescriptorType::eSampler, &sp_ii);
+    pi(slot.comp_set0, 7u, vk::DescriptorType::eSampler, &sl_ii);
 
     dev.updateDescriptorSets(wn, writes.data(), 0u, nullptr);
 
@@ -1611,29 +2516,32 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     }
     GpuProfiler::HudMarkPass(&scheduler_, BbStats::GpuSub_Def_Ssgi);
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler_)) {
-        prof->Mark(MakeGpuProfilerResKey(0x3C3D0001ULL, w, h, static_cast<u32>(mode)), [w, h, mode] {
-            return fmt::format("RT GI & AO ({}) {}x{} [VK_KHR_ray_query]",
-                               mode >= 2 ? "High" : "Medium", w, h);
-        });
+        prof->Mark(MakeGpuProfilerResKey(0x3C3D0001ULL, w, h,
+                                         static_cast<u32>(mode) | (use_fused_hit ? 8u : 0u)),
+                   [w, h, mode, use_fused_hit] {
+                       return fmt::format("RT-GI ({}{}) {}x{} [VK_KHR_ray_query]",
+                                          mode >= 2 ? "High" : "Medium",
+                                          use_fused_hit ? "/Fused" : "", w, h);
+                   });
     }
 
     const vk::Pipeline comp_pipe = GetOrCreateCompositePipeline(hdr_image.info.pixel_format);
     const vk::QueryPool qpool = slot.timing_pool ? *slot.timing_pool : VK_NULL_HANDLE;
-    const bool need_prime = !targets_primed_;
-    targets_primed_ = true;
+    const bool need_prime_gi = !gi_targets_primed_;
+    const bool need_prime_gbuf = !gbuf_targets_primed_;
+    gi_targets_primed_ = true;
+    gbuf_targets_primed_ = true;
 
     const RtGiPrePush pre_pc{half_w_, half_h_, in.cam.proj[2], in.cam.proj[3], 14.0f, 0u, 0u, 0u};
-    u32 comp_flags = kRtGiCompFlagHeroReadability;
-    if (diag.ao_darken_enabled) {
-        comp_flags |= kRtGiCompFlagAoDarken;
-    }
+    const int gi_dbg_mode = BbSettings::EffectiveRtGiDebugMode();
+    const u32 comp_flags = (gi_dbg_mode == 2) ? kRtGiCompFlagSplitRight : 0u;
     const RtGiCompPush comp_pc{
         1.0f / float(half_w_),
         1.0f / float(half_h_),
         in.cam.proj[2],
         in.cam.proj[3],
         ClampRtGiIntensity(in.intensity),
-        (gmode == RtGiMode::High) ? 0.62f : 0.56f,
+        0.0f,
         comp_flags,
         72.0f,
     };
@@ -1642,39 +2550,42 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     const u32 half_gy = (half_h_ + 7u) >> 3u;
     const bool run_full_atrous = diag.atrous_enabled;
 
-    // Snapshot ALL Vulkan handles & layouts BY VALUE for async `bb:VkRecorder` safety!
     const vk::Buffer stats_buf_h{slot.stats_buf.handle};
     const vk::Image rad_img = rad_pyramid_.img.image;
     const vk::Image raw_img = gi_raw_.img.image;
     const vk::Image ping_img = gi_ping_.img.image;
+    const vk::Image src_img = gi_src_mask_.img.image;
     const vk::Image gbraw_img = gi_gbuf_raw_.img.image;
     const vk::Image hcur_img = gi_hist_[cur_h].img.image;
     const vk::Image hprv_img = gi_hist_[prev_h].img.image;
     const vk::Image mcur_img = gi_moments_[cur_h].img.image;
     const vk::Image mprv_img = gi_moments_[prev_h].img.image;
-    const vk::Image gcur_img = gi_gbuf_[cur_h].img.image;
-    const vk::Image gprv_img = gi_gbuf_[prev_h].img.image;
+    const vk::Image gcur_img = gi_gbuf_[cur_g].img.image;
+    const vk::Image gprv_img = gi_gbuf_[prev_g].img.image;
 
     const vk::ImageLayout rad_old = rad_pyramid_.layout;
     const vk::ImageLayout raw_old = gi_raw_.layout;
     const vk::ImageLayout ping_old = gi_ping_.layout;
+    const vk::ImageLayout src_old = gi_src_mask_.layout;
     const vk::ImageLayout gbraw_old = gi_gbuf_raw_.layout;
     const vk::ImageLayout hcur_old = gi_hist_[cur_h].layout;
     const vk::ImageLayout mcur_old = gi_moments_[cur_h].layout;
-    const vk::ImageLayout gcur_old = gi_gbuf_[cur_h].layout;
+    const vk::ImageLayout gcur_old = gi_gbuf_[cur_g].layout;
 
-    // Deterministic end-of-frame layouts tracked on producer thread.
     rad_pyramid_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     gi_raw_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     gi_ping_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    gi_src_mask_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     gi_gbuf_raw_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     gi_hist_[cur_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     gi_moments_[cur_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
-    gi_gbuf_[cur_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
-    if (need_prime) {
+    gi_gbuf_[cur_g].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    if (need_prime_gi) {
         gi_hist_[prev_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
         gi_moments_[prev_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
-        gi_gbuf_[prev_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    }
+    if (need_prime_gbuf) {
+        gi_gbuf_[prev_g].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     }
 
     const vk::Pipeline rad_p = *rad_pipe_;
@@ -1692,12 +2603,12 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     const vk::PipelineLayout comp_pl = *comp_pipe_layout_;
     const vk::DescriptorSet comp_ds = slot.comp_set0;
 
-    scheduler_.Record([qpool, stats_buf_h, use_proxy, proxy_img, need_prime, run_full_atrous,
-                       rad_img, raw_img, ping_img, gbraw_img, hcur_img, hprv_img, mcur_img,
-                       mprv_img, gcur_img, gprv_img, rad_old, raw_old, ping_old, gbraw_old,
-                       hcur_old, mcur_old, gcur_old, rad_p, rad_pl, rad_ds, trace_p, trace_pl,
-                       trace_sets, temp_p, temp_pl, temp_ds, at_p, at_pl, at_ds, pre_pc, half_gx,
-                       half_gy](vk::CommandBuffer cmdbuf) {
+    scheduler_.Record([qpool, stats_buf_h, use_proxy, proxy_img, need_prime_gi, need_prime_gbuf,
+                       run_full_atrous, rad_img, raw_img, ping_img, src_img, gbraw_img, hcur_img,
+                       hprv_img, mcur_img, mprv_img, gcur_img, gprv_img, rad_old, raw_old, ping_old,
+                       src_old, gbraw_old, hcur_old, mcur_old, gcur_old, rad_p, rad_pl, rad_ds,
+                       trace_p, trace_pl, trace_sets, temp_p, temp_pl, temp_ds, at_p, at_pl, at_ds,
+                       pre_pc, half_gx, half_gy](vk::CommandBuffer cmdbuf) {
         const auto cs_st = vk::PipelineStageFlagBits2::eComputeShader;
         const auto fs_st = vk::PipelineStageFlagBits2::eFragmentShader;
         const auto cs_wr = vk::AccessFlagBits2::eShaderStorageWrite;
@@ -1706,41 +2617,12 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
         const vk::ImageSubresourceRange pyr_mips{vk::ImageAspectFlagBits::eColor, 0u, kPyramidMips,
                                                  0u, 1u};
 
-        auto mk_bar = [](vk::Image img, vk::ImageSubresourceRange rng, vk::ImageLayout old_l,
-                         vk::ImageLayout new_l, vk::PipelineStageFlags2 dst_st,
-                         vk::AccessFlags2 dst_ac) -> vk::ImageMemoryBarrier2 {
-            vk::PipelineStageFlags2 src_st = vk::PipelineStageFlagBits2::eTopOfPipe;
-            vk::AccessFlags2 src_ac = vk::AccessFlagBits2::eNone;
-            if (old_l == vk::ImageLayout::eGeneral) {
-                src_st = vk::PipelineStageFlagBits2::eComputeShader;
-                src_ac = vk::AccessFlagBits2::eShaderStorageWrite |
-                         vk::AccessFlagBits2::eShaderStorageRead;
-            } else if (old_l == vk::ImageLayout::eShaderReadOnlyOptimal) {
-                src_st = vk::PipelineStageFlagBits2::eComputeShader |
-                         vk::PipelineStageFlagBits2::eFragmentShader;
-                src_ac = vk::AccessFlagBits2::eShaderSampledRead;
-            }
-            return vk::ImageMemoryBarrier2{
-                .srcStageMask = src_st,
-                .srcAccessMask = src_ac,
-                .dstStageMask = dst_st,
-                .dstAccessMask = dst_ac,
-                .oldLayout = old_l,
-                .newLayout = new_l,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = img,
-                .subresourceRange = rng,
-            };
-        };
-
         if (qpool) {
-            cmdbuf.resetQueryPool(qpool, 0u, kQueriesPerFrame);
+            cmdbuf.resetQueryPool(qpool, 0u, kGiQueriesPerFrame);
         }
         cmdbuf.fillBuffer(stats_buf_h, 0u, sizeof(RtGiGpuCounters), 0u);
 
-        // Batch 0: Prime previous history on first frame + transition RadSPD / Raw targets to General
-        std::array<vk::ImageMemoryBarrier2, 8> b0{};
+        std::array<vk::ImageMemoryBarrier2, 9> b0{};
         u32 n0 = 0u;
         if (use_proxy) {
             b0[n0++] = {
@@ -1756,23 +2638,25 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
                 .subresourceRange = one_mip,
             };
         }
-        b0[n0++] = mk_bar(rad_img, pyr_mips, rad_old, vk::ImageLayout::eGeneral, cs_st, cs_wr);
-        b0[n0++] = mk_bar(gbraw_img, one_mip, gbraw_old, vk::ImageLayout::eGeneral, cs_st, cs_wr);
-        b0[n0++] = mk_bar(raw_img, one_mip, raw_old, vk::ImageLayout::eGeneral, cs_st, cs_wr);
-        if (need_prime) {
-            b0[n0++] = mk_bar(hprv_img, one_mip, vk::ImageLayout::eUndefined,
-                              vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd);
-            b0[n0++] = mk_bar(mprv_img, one_mip, vk::ImageLayout::eUndefined,
-                              vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd);
-            b0[n0++] = mk_bar(gprv_img, one_mip, vk::ImageLayout::eUndefined,
-                              vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd);
+        b0[n0++] = MakeImgBarrier(rad_img, pyr_mips, rad_old, vk::ImageLayout::eGeneral, cs_st, cs_wr);
+        b0[n0++] = MakeImgBarrier(gbraw_img, one_mip, gbraw_old, vk::ImageLayout::eGeneral, cs_st, cs_wr);
+        b0[n0++] = MakeImgBarrier(raw_img, one_mip, raw_old, vk::ImageLayout::eGeneral, cs_st, cs_wr);
+        b0[n0++] = MakeImgBarrier(src_img, one_mip, src_old, vk::ImageLayout::eGeneral, cs_st, cs_wr);
+        if (need_prime_gi) {
+            b0[n0++] = MakeImgBarrier(hprv_img, one_mip, vk::ImageLayout::eUndefined,
+                                      vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd);
+            b0[n0++] = MakeImgBarrier(mprv_img, one_mip, vk::ImageLayout::eUndefined,
+                                      vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd);
+        }
+        if (need_prime_gbuf) {
+            b0[n0++] = MakeImgBarrier(gprv_img, one_mip, vk::ImageLayout::eUndefined,
+                                      vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd);
         }
         const vk::BufferMemoryBarrier2 stats_bar{
             .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
             .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
             .dstStageMask = cs_st,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
-                             vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | cs_wr,
             .buffer = stats_buf_h,
             .offset = 0u,
             .size = sizeof(RtGiGpuCounters),
@@ -1786,7 +2670,7 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
 
         // Pass 1: Pre — Half-Res HDR Radiance SPD + Packed Half-Res G-Buffer
         if (qpool) {
-            cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, qpool, 0u);
+            cmdbuf.writeTimestamp2(cs_st, qpool, 0u);
         }
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, rad_p);
         cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, rad_pl, 0u, 1u, &rad_ds, 0u,
@@ -1794,70 +2678,69 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
         cmdbuf.pushConstants(rad_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(pre_pc), &pre_pc);
         cmdbuf.dispatch(half_gx, half_gy, 1u);
         if (qpool) {
-            cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, qpool, 1u);
+            cmdbuf.writeTimestamp2(cs_st, qpool, 1u);
         }
 
-        // Batch 1: RadPyramid + HalfGbufRaw -> ShaderReadOnly for Trace & Temporal
         const std::array<vk::ImageMemoryBarrier2, 2> b1{{
-            mk_bar(rad_img, pyr_mips, vk::ImageLayout::eGeneral,
-                   vk::ImageLayout::eShaderReadOnlyOptimal, cs_st | fs_st, cs_rd),
-            mk_bar(gbraw_img, one_mip, vk::ImageLayout::eGeneral,
-                   vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
+            MakeImgBarrier(rad_img, pyr_mips, vk::ImageLayout::eGeneral,
+                           vk::ImageLayout::eShaderReadOnlyOptimal, cs_st | fs_st, cs_rd),
+            MakeImgBarrier(gbraw_img, one_mip, vk::ImageLayout::eGeneral,
+                           vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
         }};
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(b1.size()),
                                  .pImageMemoryBarriers = b1.data()});
 
-        // Pass 2: Hardware RT-GI + World-Space RTAO Trace
+        // Pass 2: Pure RT-GI Trace / Fused Hit Shading
         if (qpool) {
-            cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, qpool, 2u);
+            cmdbuf.writeTimestamp2(cs_st, qpool, 2u);
         }
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, trace_p);
         cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, trace_pl, 0u,
                                   u32(trace_sets.size()), trace_sets.data(), 0u, nullptr);
         cmdbuf.dispatch(half_gx, half_gy, 1u);
         if (qpool) {
-            cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, qpool, 3u);
+            cmdbuf.writeTimestamp2(cs_st, qpool, 3u);
         }
 
-        // Batch 2: gi_raw_ -> ShaderReadOnly; hist/mom/gbuf_cur -> General for Temporal
-        const std::array<vk::ImageMemoryBarrier2, 4> b2{{
-            mk_bar(raw_img, one_mip, vk::ImageLayout::eGeneral,
-                   vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
-            mk_bar(hcur_img, one_mip, hcur_old, vk::ImageLayout::eGeneral, cs_st, cs_wr),
-            mk_bar(mcur_img, one_mip, mcur_old, vk::ImageLayout::eGeneral, cs_st, cs_wr),
-            mk_bar(gcur_img, one_mip, gcur_old, vk::ImageLayout::eGeneral, cs_st, cs_wr),
+        const std::array<vk::ImageMemoryBarrier2, 5> b2{{
+            MakeImgBarrier(raw_img, one_mip, vk::ImageLayout::eGeneral,
+                           vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
+            MakeImgBarrier(src_img, one_mip, vk::ImageLayout::eGeneral,
+                           vk::ImageLayout::eShaderReadOnlyOptimal, fs_st, cs_rd),
+            MakeImgBarrier(hcur_img, one_mip, hcur_old, vk::ImageLayout::eGeneral, cs_st, cs_wr),
+            MakeImgBarrier(mcur_img, one_mip, mcur_old, vk::ImageLayout::eGeneral, cs_st, cs_wr),
+            MakeImgBarrier(gcur_img, one_mip, gcur_old, vk::ImageLayout::eGeneral, cs_st, cs_wr),
         }};
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(b2.size()),
                                  .pImageMemoryBarriers = b2.data()});
 
-        // Pass 3: Temporal Accumulation + Moments
+        // Pass 3: 16-bit FP16 Temporal Accumulation + Moments
         if (qpool) {
-            cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, qpool, 4u);
+            cmdbuf.writeTimestamp2(cs_st, qpool, 4u);
         }
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, temp_p);
         cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, temp_pl, 0u, 1u, &temp_ds, 0u,
                                   nullptr);
         cmdbuf.dispatch(half_gx, half_gy, 1u);
         if (qpool) {
-            cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, qpool, 5u);
+            cmdbuf.writeTimestamp2(cs_st, qpool, 5u);
         }
 
-        // Batch 3: hist/mom/gbuf_cur -> ShaderReadOnly; gi_ping_ -> General for A-Trous Pass 0
         const std::array<vk::ImageMemoryBarrier2, 4> b3{{
-            mk_bar(hcur_img, one_mip, vk::ImageLayout::eGeneral,
-                   vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
-            mk_bar(mcur_img, one_mip, vk::ImageLayout::eGeneral,
-                   vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
-            mk_bar(gcur_img, one_mip, vk::ImageLayout::eGeneral,
-                   vk::ImageLayout::eShaderReadOnlyOptimal, cs_st | fs_st, cs_rd),
-            mk_bar(ping_img, one_mip, ping_old, vk::ImageLayout::eGeneral, cs_st, cs_wr),
+            MakeImgBarrier(hcur_img, one_mip, vk::ImageLayout::eGeneral,
+                           vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
+            MakeImgBarrier(mcur_img, one_mip, vk::ImageLayout::eGeneral,
+                           vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
+            MakeImgBarrier(gcur_img, one_mip, vk::ImageLayout::eGeneral,
+                           vk::ImageLayout::eShaderReadOnlyOptimal, cs_st | fs_st, cs_rd),
+            MakeImgBarrier(ping_img, one_mip, ping_old, vk::ImageLayout::eGeneral, cs_st, cs_wr),
         }};
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(b3.size()),
                                  .pImageMemoryBarriers = b3.data()});
 
         // Pass 4: 3-Pass Variance-Guided A-Trous (`step = 1, 2, 4`)
         if (qpool) {
-            cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, qpool, 6u);
+            cmdbuf.writeTimestamp2(cs_st, qpool, 6u);
         }
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, at_p);
         {
@@ -1868,12 +2751,11 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
             cmdbuf.dispatch(half_gx, half_gy, 1u);
         }
         if (run_full_atrous) {
-            // Pass 1: gi_ping_ -> gi_raw_ (step 2)
             const std::array<vk::ImageMemoryBarrier2, 2> ba1{{
-                mk_bar(ping_img, one_mip, vk::ImageLayout::eGeneral,
-                       vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
-                mk_bar(raw_img, one_mip, vk::ImageLayout::eShaderReadOnlyOptimal,
-                       vk::ImageLayout::eGeneral, cs_st, cs_wr),
+                MakeImgBarrier(ping_img, one_mip, vk::ImageLayout::eGeneral,
+                               vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
+                MakeImgBarrier(raw_img, one_mip, vk::ImageLayout::eShaderReadOnlyOptimal,
+                               vk::ImageLayout::eGeneral, cs_st, cs_wr),
             }};
             cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(ba1.size()),
                                      .pImageMemoryBarriers = ba1.data()});
@@ -1883,12 +2765,11 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
             cmdbuf.pushConstants(at_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(p1), &p1);
             cmdbuf.dispatch(half_gx, half_gy, 1u);
 
-            // Pass 2: gi_raw_ -> gi_ping_ (step 4)
             const std::array<vk::ImageMemoryBarrier2, 2> ba2{{
-                mk_bar(raw_img, one_mip, vk::ImageLayout::eGeneral,
-                       vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
-                mk_bar(ping_img, one_mip, vk::ImageLayout::eShaderReadOnlyOptimal,
-                       vk::ImageLayout::eGeneral, cs_st, cs_wr),
+                MakeImgBarrier(raw_img, one_mip, vk::ImageLayout::eGeneral,
+                               vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
+                MakeImgBarrier(ping_img, one_mip, vk::ImageLayout::eShaderReadOnlyOptimal,
+                               vk::ImageLayout::eGeneral, cs_st, cs_wr),
             }};
             cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(ba2.size()),
                                      .pImageMemoryBarriers = ba2.data()});
@@ -1899,14 +2780,13 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
             cmdbuf.dispatch(half_gx, half_gy, 1u);
         }
         if (qpool) {
-            cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, qpool, 7u);
+            cmdbuf.writeTimestamp2(cs_st, qpool, 7u);
         }
 
-        // Batch 4: gi_ping_ -> ShaderReadOnly; restore proxy HDR to ColorAttachmentOptimal
         std::array<vk::ImageMemoryBarrier2, 2> b4{};
         u32 n4 = 0u;
-        b4[n4++] = mk_bar(ping_img, one_mip, vk::ImageLayout::eGeneral,
-                          vk::ImageLayout::eShaderReadOnlyOptimal, fs_st, cs_rd);
+        b4[n4++] = MakeImgBarrier(ping_img, one_mip, vk::ImageLayout::eGeneral,
+                                  vk::ImageLayout::eShaderReadOnlyOptimal, fs_st, cs_rd);
         if (use_proxy) {
             b4[n4++] = {
                 .srcStageMask = cs_st,
@@ -1925,7 +2805,7 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = n4, .pImageMemoryBarriers = b4.data()});
     });
 
-    // Pass 5: Full-Res Joint-Bilateral Upsample & Multiplicative-RTAO + Additive-GI Composite
+    // Pass 5: Full-Res Pure Additive GI Composite
     if (!use_proxy) {
         runtime_.Transit(&hdr_image, vk::ImageLayout::eColorAttachmentOptimal,
                          vk::PipelineStageFlagBits2::eColorAttachmentOutput,
@@ -1976,9 +2856,9 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
         float(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_t0)
                   .count());
     stats_.active = true;
+    stats_.rtao_fused = use_fused_hit;
     stats_.mode = static_cast<u8>(gmode);
-    stats_.debug_mode =
-        static_cast<u8>(BbSettings::Get().dbg_rt_gi_debug_mode.load(std::memory_order_relaxed));
+    stats_.debug_mode = static_cast<u8>(gi_dbg_mode);
     stats_.width = w;
     stats_.height = h;
     stats_.cpu_ms = (stats_.cpu_ms > 0.0f) ? (stats_.cpu_ms * 0.85f + cpu_ms * 0.15f) : cpu_ms;
@@ -1988,20 +2868,29 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
 
 bool VkRtGiPass::ExecuteDebugBlit(u32 debug_mode, float intensity, vk::Format hdr_format,
                                   vk::ImageView hdr_rt_view, vk::Image proxy_img,
-                                  vk::ImageLayout proxy_restore_layout, u32 width, u32 height) {
-    if (!ran_this_frame_ || !initialized_ || !gi_ping_.view || !last_depth_view_ || !hdr_rt_view ||
-        debug_mode < 2u || debug_mode > 4u || width < 16u || height < 16u) {
+                                  vk::ImageLayout proxy_restore_layout, u32 width, u32 height,
+                                  vk::ImageView fallback_depth_view,
+                                  vk::ImageLayout fallback_depth_layout) {
+    const vk::ImageView dv = last_depth_view_ ? last_depth_view_ : fallback_depth_view;
+    const vk::ImageLayout dl = last_depth_view_ ? last_depth_layout_ : fallback_depth_layout;
+    if (!ran_this_frame_ || !initialized_ || !gi_ping_.view || !gi_src_mask_.view || !dv ||
+        !hdr_rt_view || (debug_mode != 3u && debug_mode != 4u) || width < 16u || height < 16u) {
         return false;
     }
-    const u32 ridx = (ring_idx_ + kFramesInFlight - 1u) % kFramesInFlight;
+    const u32 ridx = (gi_ring_idx_ + kFramesInFlight - 1u) % kFramesInFlight;
     auto& slot = ring_[ridx];
     const vk::Device dev = instance_.GetDevice();
     const vk::DescriptorImageInfo gi_ii{VK_NULL_HANDLE, *gi_ping_.view,
                                         vk::ImageLayout::eShaderReadOnlyOptimal};
-    const vk::DescriptorImageInfo dep_ii{VK_NULL_HANDLE, last_depth_view_, last_depth_layout_};
+    const vk::DescriptorImageInfo dep_ii{VK_NULL_HANDLE, dv, dl};
     const vk::DescriptorImageInfo sp_ii{*samp_point_, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
     const vk::DescriptorImageInfo sl_ii{*samp_linear_, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
-    const std::array<vk::WriteDescriptorSet, 4> ws{{
+    const vk::DescriptorImageInfo src_ii{VK_NULL_HANDLE, *gi_src_mask_.view,
+                                         vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo ao_ii{
+        VK_NULL_HANDLE, rtao_raw_.view ? *rtao_raw_.view : *dummy_r16f_ro_.view,
+        vk::ImageLayout::eShaderReadOnlyOptimal};
+    const std::array<vk::WriteDescriptorSet, 6> ws{{
         {.dstSet = slot.debug_set0, .dstBinding = 0u, .descriptorCount = 1u,
          .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &gi_ii},
         {.dstSet = slot.debug_set0, .dstBinding = 1u, .descriptorCount = 1u,
@@ -2010,13 +2899,128 @@ bool VkRtGiPass::ExecuteDebugBlit(u32 debug_mode, float intensity, vk::Format hd
          .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &sp_ii},
         {.dstSet = slot.debug_set0, .dstBinding = 3u, .descriptorCount = 1u,
          .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &sl_ii},
+        {.dstSet = slot.debug_set0, .dstBinding = 4u, .descriptorCount = 1u,
+         .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &src_ii},
+        {.dstSet = slot.debug_set0, .dstBinding = 5u, .descriptorCount = 1u,
+         .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &ao_ii},
     }};
     dev.updateDescriptorSets(ws, {});
 
     const vk::Pipeline dbg_p = GetOrCreateDebugPipeline(hdr_format);
     const vk::PipelineLayout dbg_pl = *debug_pipe_layout_;
     const vk::DescriptorSet dbg_ds = slot.debug_set0;
-    const RtGiDebugPush dbg_pc{debug_mode, ClampRtGiIntensity(intensity), 0.0f, 0.0f};
+    const RtGiDebugPush dbg_pc{
+        debug_mode,
+        ClampRtGiIntensity(intensity),
+        1.0f / float(std::max(half_w_, 1u)),
+        1.0f / float(std::max(half_h_, 1u)),
+    };
+
+    scheduler_.Record([hdr_rt_view, proxy_img, proxy_restore_layout, dbg_p, dbg_pl, dbg_ds, dbg_pc,
+                       width, height](vk::CommandBuffer cmdbuf) {
+        const vk::ImageSubresourceRange rng{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
+        if (proxy_img && proxy_restore_layout != vk::ImageLayout::eColorAttachmentOptimal) {
+            const vk::ImageMemoryBarrier2 to_att{
+                .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .oldLayout = proxy_restore_layout,
+                .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .image = proxy_img,
+                .subresourceRange = rng,
+            };
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &to_att});
+        }
+        const vk::RenderingAttachmentInfo color_att{
+            .imageView = hdr_rt_view,
+            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eDontCare,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+        };
+        const vk::RenderingInfo ri{
+            .renderArea = {{0, 0}, {width, height}},
+            .layerCount = 1u,
+            .colorAttachmentCount = 1u,
+            .pColorAttachments = &color_att,
+        };
+        cmdbuf.beginRendering(ri);
+        cmdbuf.setViewport(0u, vk::Viewport{0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f});
+        cmdbuf.setScissor(0u, vk::Rect2D{{0, 0}, {width, height}});
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, dbg_p);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, dbg_pl, 0u, 1u, &dbg_ds, 0u,
+                                  nullptr);
+        cmdbuf.pushConstants(dbg_pl, vk::ShaderStageFlagBits::eFragment, 0u, sizeof(dbg_pc),
+                             &dbg_pc);
+        cmdbuf.draw(3u, 1u, 0u, 0u);
+        cmdbuf.endRendering();
+        if (proxy_img && proxy_restore_layout != vk::ImageLayout::eColorAttachmentOptimal) {
+            const vk::ImageMemoryBarrier2 restore{
+                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+                .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .newLayout = proxy_restore_layout,
+                .image = proxy_img,
+                .subresourceRange = rng,
+            };
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &restore});
+        }
+    });
+    return true;
+}
+
+bool VkRtGiPass::ExecuteRtaoDebugBlit(vk::Format hdr_format, vk::ImageView hdr_rt_view,
+                                      vk::Image proxy_img, vk::ImageLayout proxy_restore_layout,
+                                      u32 width, u32 height, vk::ImageView fallback_depth_view,
+                                      vk::ImageLayout fallback_depth_layout) {
+    const vk::ImageView dv = last_rtao_depth_view_ ? last_rtao_depth_view_ : fallback_depth_view;
+    const vk::ImageLayout dl =
+        last_rtao_depth_view_ ? last_rtao_depth_layout_ : fallback_depth_layout;
+    if (!rtao_ran_this_frame_ || !initialized_ || !rtao_raw_.view || !dv || !hdr_rt_view ||
+        width < 16u || height < 16u) {
+        return false;
+    }
+    const u32 ridx = (rtao_ring_idx_ + kFramesInFlight - 1u) % kFramesInFlight;
+    auto& slot = ring_[ridx];
+    const vk::Device dev = instance_.GetDevice();
+    const vk::DescriptorImageInfo gi_ii{
+        VK_NULL_HANDLE, gi_ping_.view ? *gi_ping_.view : *fallback_tex_view_,
+        vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo dep_ii{VK_NULL_HANDLE, dv, dl};
+    const vk::DescriptorImageInfo sp_ii{*samp_point_, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
+    const vk::DescriptorImageInfo sl_ii{*samp_linear_, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
+    const vk::DescriptorImageInfo src_ii{
+        VK_NULL_HANDLE, gi_src_mask_.view ? *gi_src_mask_.view : *dummy_r8ui_ro_.view,
+        vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo ao_ii{VK_NULL_HANDLE, *rtao_raw_.view,
+                                        vk::ImageLayout::eShaderReadOnlyOptimal};
+    const std::array<vk::WriteDescriptorSet, 6> ws{{
+        {.dstSet = slot.debug_set0, .dstBinding = 0u, .descriptorCount = 1u,
+         .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &gi_ii},
+        {.dstSet = slot.debug_set0, .dstBinding = 1u, .descriptorCount = 1u,
+         .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &dep_ii},
+        {.dstSet = slot.debug_set0, .dstBinding = 2u, .descriptorCount = 1u,
+         .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &sp_ii},
+        {.dstSet = slot.debug_set0, .dstBinding = 3u, .descriptorCount = 1u,
+         .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &sl_ii},
+        {.dstSet = slot.debug_set0, .dstBinding = 4u, .descriptorCount = 1u,
+         .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &src_ii},
+        {.dstSet = slot.debug_set0, .dstBinding = 5u, .descriptorCount = 1u,
+         .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &ao_ii},
+    }};
+    dev.updateDescriptorSets(ws, {});
+
+    const vk::Pipeline dbg_p = GetOrCreateDebugPipeline(hdr_format);
+    const vk::PipelineLayout dbg_pl = *debug_pipe_layout_;
+    const vk::DescriptorSet dbg_ds = slot.debug_set0;
+    const RtGiDebugPush dbg_pc{
+        5u, // Hardware RTAO Only
+        1.0f,
+        1.0f / float(std::max(half_w_, 1u)),
+        1.0f / float(std::max(half_h_, 1u)),
+    };
 
     scheduler_.Record([hdr_rt_view, proxy_img, proxy_restore_layout, dbg_p, dbg_pl, dbg_ds, dbg_pc,
                        width, height](vk::CommandBuffer cmdbuf) {
@@ -2082,22 +3086,24 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
     }
     constexpr u32 kW = 128u;
     constexpr u32 kH = 128u;
-    if (!EnsureInitialized() || !EnsureTargets(kW, kH)) {
-        rep.failure_reason = "EnsureInitialized / EnsureTargets failed";
+    if (!EnsureInitialized() || !EnsureRtaoTargets(kW, kH)) {
+        rep.failure_reason = "EnsureInitialized / EnsureRtaoTargets failed";
+        return rep;
+    }
+    rep.vram_rtao_only_bytes = total_vram_bytes_;
+
+    if (!EnsureGiTargets(kW, kH) || !EnsureFusedHitCacheTarget(kW, kH)) {
+        rep.failure_reason = "EnsureGiTargets / EnsureFusedHitCacheTarget failed";
         return rep;
     }
 
     const vk::Device dev = instance_.GetDevice();
     const VmaAllocator alloc = instance_.GetAllocator();
 
-    // 1. Build a real 3D test room BLAS + TLAS:
-    //    - Wall A at z = +2.5 m (facing camera, close enough to trigger crisp RTAO near wall-floor edge!)
-    //    - Wall B at x = -2.2 m (left side wall, catches warm orange fire light for 360-deg off-screen GI!)
+    // 1. Build a real 3D test room BLAS + TLAS (back wall at z=2.5m + side wall at x=-2.0m)
     struct Vtx { float x, y, z; };
     const std::array<Vtx, 8> verts{{
-        // Close back wall at z = 2.5m (x in [-4, 4], y in [0, 4])
         {-4.0f, 0.0f, 2.5f}, {4.0f, 0.0f, 2.5f}, {4.0f, 4.0f, 2.5f}, {-4.0f, 4.0f, 2.5f},
-        // Side wall at x = -2.0m (z in [0, 5], y in [0, 4]) — creates a sharp 90-deg corner!
         {-2.0f, 0.0f, 0.0f}, {-2.0f, 0.0f, 5.0f}, {-2.0f, 4.0f, 5.0f}, {-2.0f, 4.0f, 0.0f},
     }};
     const std::array<u32, 12> indices{{
@@ -2263,7 +3269,6 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
     OwnedBuffer meta_buf = make_buf(&meta, sizeof(meta), vk::BufferUsageFlagBits::eStorageBuffer,
                                     "RTGI:TestMeta");
 
-    // Warm orange bonfire light illuminating the walls (`z=1.5m, x=-1.0m, y=1.2m`)
     GpuClusteredLight light{};
     light.pos_world_inv_r2[0] = -1.0f;
     light.pos_world_inv_r2[1] = 1.2f;
@@ -2277,29 +3282,25 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
                                       vk::BufferUsageFlagBits::eStorageBuffer, "RTGI:TestLights");
 
     std::array<float, 72> dir_data{};
-    dir_data[0] = 0.2f; dir_data[1] = 0.85f; dir_data[2] = -0.48f; // L0_dir
-    dir_data[16] = 0.9f; dir_data[17] = 1.05f; dir_data[18] = 1.4f; // D0_col (cold moonlight)
+    dir_data[0] = 0.2f; dir_data[1] = 0.85f; dir_data[2] = -0.48f;
+    dir_data[16] = 0.9f; dir_data[17] = 1.05f; dir_data[18] = 1.4f;
     OwnedBuffer dir_buf = make_buf(dir_data.data(), sizeof(dir_data),
                                    vk::BufferUsageFlagBits::eStorageBuffer, "RTGI:TestDir");
 
-    // Synthetic G-Buffer floor (`y=0`, camera at `(0, 1.8, -2.0)` looking at `(0, 0.2, 2.0)`):
-    // Upper half looks toward the close 2.5m corner wall (`RTAO < 0.70`), lower half is open floor (`RTAO > 0.85`).
     OwnedImage t_hdr = CreateOwnedImage(kW, kH, 1u, vk::Format::eR16G16B16A16Sfloat, "RTGI:TestHdr",
                                         vk::ImageUsageFlagBits::eColorAttachment);
     OwnedImage t_depth = CreateOwnedImage(kW, kH, 1u, vk::Format::eR32Sfloat, "RTGI:TestDepth");
     OwnedImage t_norm = CreateOwnedImage(kW, kH, 1u, vk::Format::eR8G8B8A8Unorm, "RTGI:TestNorm");
     OwnedImage t_g0 = CreateOwnedImage(kW, kH, 1u, vk::Format::eR8G8B8A8Unorm, "RTGI:TestG0");
-    OwnedImage t_g2 = CreateOwnedImage(kW, kH, 1u, vk::Format::eR8G8B8A8Unorm, "RTGI:TestG2");
+    OwnedImage t_ao_r8 = CreateOwnedImage(kW, kH, 1u, vk::Format::eR8Unorm, "RTAO:TestDstR8",
+                                          vk::ImageUsageFlagBits::eTransferSrc);
 
     const float p_z = 1.0f;
     const float p_w = -0.1f;
     std::vector<float> depth_px(kW * kH, 0.99999f);
-    std::vector<u32> norm_px(kW * kH, 0xFF80FF80u); // (0, +1, 0) up-facing floor
-    std::vector<u32> g0_px(kW * kH, 0x00303030u);   // lset=0, dielectric F0
-    std::vector<u32> g2_px(kW * kH, 0xFF707070u);   // mid-grey stone albedo
+    std::vector<u32> norm_px(kW * kH, 0xFF80FF80u);
+    std::vector<u32> g0_px(kW * kH, 0x00303030u);
     for (u32 y = 0u; y < kH; ++y) {
-        // Depth spans z = 4.3m (right against the z=2.5m wall at world z=2.3m -> occluded!)
-        // down to z = 1.8m (open floor at world z=-0.2m, >2.7m from walls -> unoccluded!)
         const float z_lin = 4.35f - (float(y) / float(kH - 1u)) * 2.65f;
         const float d_raw = p_z + p_w / z_lin;
         for (u32 x = 0u; x < kW; ++x) {
@@ -2312,12 +3313,10 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
                                    vk::BufferUsageFlagBits::eTransferSrc, "RTGI:StNorm");
     OwnedBuffer st_g0 = make_buf(g0_px.data(), g0_px.size() * sizeof(u32),
                                  vk::BufferUsageFlagBits::eTransferSrc, "RTGI:StG0");
-    OwnedBuffer st_g2 = make_buf(g2_px.data(), g2_px.size() * sizeof(u32),
-                                 vk::BufferUsageFlagBits::eTransferSrc, "RTGI:StG2");
 
     scheduler_.Record([hi = t_hdr.img.image, di = t_depth.img.image, ni = t_norm.img.image,
-                       g0i = t_g0.img.image, g2i = t_g2.img.image, sd = st_depth.handle,
-                       sn = st_norm.handle, s0 = st_g0.handle, s2 = st_g2.handle](vk::CommandBuffer cmd) {
+                       g0i = t_g0.img.image, aoi = t_ao_r8.img.image, sd = st_depth.handle,
+                       sn = st_norm.handle, s0 = st_g0.handle](vk::CommandBuffer cmd) {
         const vk::ImageSubresourceRange rng{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
         auto to_dst = [&](vk::Image im) {
             return vk::ImageMemoryBarrier2{
@@ -2331,8 +3330,7 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
                 .subresourceRange = rng,
             };
         };
-        const std::array<vk::ImageMemoryBarrier2, 5> b0{
-            to_dst(hi), to_dst(di), to_dst(ni), to_dst(g0i), to_dst(g2i)};
+        const std::array<vk::ImageMemoryBarrier2, 4> b0{to_dst(hi), to_dst(di), to_dst(ni), to_dst(g0i)};
         cmd.pipelineBarrier2({.imageMemoryBarrierCount = u32(b0.size()),
                               .pImageMemoryBarriers = b0.data()});
         const vk::ClearColorValue hclr{std::array<float, 4>{0.15f, 0.16f, 0.20f, 1.0f}};
@@ -2344,7 +3342,6 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
         cmd.copyBufferToImage(vk::Buffer{sd}, di, vk::ImageLayout::eTransferDstOptimal, 1u, &bic);
         cmd.copyBufferToImage(vk::Buffer{sn}, ni, vk::ImageLayout::eTransferDstOptimal, 1u, &bic);
         cmd.copyBufferToImage(vk::Buffer{s0}, g0i, vk::ImageLayout::eTransferDstOptimal, 1u, &bic);
-        cmd.copyBufferToImage(vk::Buffer{s2}, g2i, vk::ImageLayout::eTransferDstOptimal, 1u, &bic);
         auto to_ro = [&](vk::Image im) {
             return vk::ImageMemoryBarrier2{
                 .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
@@ -2359,27 +3356,303 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
             };
         };
         const std::array<vk::ImageMemoryBarrier2, 5> b1{
-            to_ro(hi), to_ro(di), to_ro(ni), to_ro(g0i), to_ro(g2i)};
+            to_ro(hi), to_ro(di), to_ro(ni), to_ro(g0i),
+            vk::ImageMemoryBarrier2{
+                .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
+                .srcAccessMask = vk::AccessFlagBits2::eNone,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .image = aoi,
+                .subresourceRange = rng,
+            },
+        };
         cmd.pipelineBarrier2({.imageMemoryBarrierCount = u32(b1.size()),
                               .pImageMemoryBarriers = b1.data()});
     });
 
-    // Camera at `(0, 0.2, -2.0)` looking along `+Z` (view = translate(0, -0.2, +2.0), inv_view = translate(0, +0.2, -2.0))
     CameraMotion::SsrCameraSnapshot cam{};
     cam.valid = true;
     cam.view = {1, 0, 0, 0, 0, 1, 0, -0.2f, 0, 0, 1, 2.0f};
     cam.inv_view = {1, 0, 0, 0, 0, 1, 0, 0.2f, 0, 0, 1, -2.0f};
     cam.proj = {1.0f, -1.0f, p_z, p_w};
 
-    // Run 4 iterations (2 Medium + 2 High) directly through RadSPD -> Trace -> Temporal -> 3x ATrous!
-    for (u32 iter = 0u; iter < 4u; ++iter) {
-        const bool is_high = (iter >= 2u);
+    // Run 3 iterations:
+    //   iter 0: Standalone RT-GI Medium (checkerboard primary rays)
+    //   iter 1: Standalone RT-GI High (full half-res primary rays)
+    //   iter 2: Fused Hardware RTAO (writes R8Unorm + RG32Uint hit cache) -> RT-GI High (0 primary rays!)
+    for (u32 iter = 0u; iter < 3u; ++iter) {
+        const bool is_high = (iter >= 1u);
+        const bool is_fused = (iter == 2u);
         ++frame_idx_;
-        hist_slot_ ^= 1u;
-        const u32 cur_h = hist_slot_;
-        const u32 prev_h = hist_slot_ ^ 1u;
+        gbuf_slot_ ^= 1u;
+        gi_hist_slot_ ^= 1u;
+        if (is_fused) {
+            rtao_hist_slot_ ^= 1u;
+        }
+        const u32 cur_g = gbuf_slot_;
+        const u32 prev_g = gbuf_slot_ ^ 1u;
+        const u32 cur_h = gi_hist_slot_;
+        const u32 prev_h = gi_hist_slot_ ^ 1u;
+        const u32 cur_r = rtao_hist_slot_;
+        const u32 prev_r = rtao_hist_slot_ ^ 1u;
         auto& slot = ring_[iter % kFramesInFlight];
 
+        const vk::DescriptorImageInfo sp_ii{*samp_point_, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
+        const vk::DescriptorImageInfo sl_ii{*samp_linear_, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
+        const vk::DescriptorImageInfo hdr_ro{VK_NULL_HANDLE, *t_hdr.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo dep_ii{VK_NULL_HANDLE, *t_depth.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo nrm_ii{VK_NULL_HANDLE, *t_norm.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo g0_ii{VK_NULL_HANDLE, *t_g0.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo ao_dst_g{VK_NULL_HANDLE, *t_ao_r8.view, vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo rad_all{VK_NULL_HANDLE, *rad_pyramid_.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo raw_g{VK_NULL_HANDLE, *gi_raw_.view, vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo raw_r{VK_NULL_HANDLE, *gi_raw_.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo ping_g{VK_NULL_HANDLE, *gi_ping_.view, vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo src_g{VK_NULL_HANDLE, *gi_src_mask_.view, vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo hit_g{VK_NULL_HANDLE, *gi_hit_cache_.view, vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo hit_ro{
+            VK_NULL_HANDLE, is_fused ? *gi_hit_cache_.view : *dummy_rg32ui_ro_.view,
+            vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo gbraw_g{VK_NULL_HANDLE, *gi_gbuf_raw_.view, vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo gbraw_r{VK_NULL_HANDLE, *gi_gbuf_raw_.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo h_cg{VK_NULL_HANDLE, *gi_hist_[cur_h].view, vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo h_cr{VK_NULL_HANDLE, *gi_hist_[cur_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo h_pr{VK_NULL_HANDLE, *gi_hist_[prev_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo m_cg{VK_NULL_HANDLE, *gi_moments_[cur_h].view, vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo m_cr{VK_NULL_HANDLE, *gi_moments_[cur_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo m_pr{VK_NULL_HANDLE, *gi_moments_[prev_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo g_cg{VK_NULL_HANDLE, *gi_gbuf_[cur_g].view, vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo g_cr{VK_NULL_HANDLE, *gi_gbuf_[cur_g].view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo g_pr{VK_NULL_HANDLE, *gi_gbuf_[prev_g].view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo rraw_g{VK_NULL_HANDLE, *rtao_raw_.view, vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo rraw_r{VK_NULL_HANDLE, *rtao_raw_.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo rping_g{VK_NULL_HANDLE, *rtao_ping_.view, vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo rping_r{VK_NULL_HANDLE, *rtao_ping_.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo rh_cg{VK_NULL_HANDLE, *rtao_hist_[cur_r].view, vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo rh_cr{VK_NULL_HANDLE, *rtao_hist_[cur_r].view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo rh_pr{VK_NULL_HANDLE, *rtao_hist_[prev_r].view, vk::ImageLayout::eShaderReadOnlyOptimal};
+
+        std::array<vk::DescriptorImageInfo, kPyramidMips> rm{};
+        for (u32 m = 0u; m < kPyramidMips; ++m) {
+            rm[m] = {VK_NULL_HANDLE, *rad_pyramid_.mip_views[m], vk::ImageLayout::eGeneral};
+        }
+        const vk::AccelerationStructureKHR tlas_raw = *tlas_h;
+        const vk::WriteDescriptorSetAccelerationStructureKHR as_w{
+            .accelerationStructureCount = 1u, .pAccelerationStructures = &tlas_raw};
+        const vk::DescriptorBufferInfo meta_bi{vk::Buffer{meta_buf.handle}, 0u, VK_WHOLE_SIZE};
+        const vk::DescriptorBufferInfo tubo_bi{vk::Buffer{slot.trace_ubo.handle}, 0u, sizeof(RtGiTraceUbo)};
+        const vk::DescriptorBufferInfo dubo_bi{vk::Buffer{slot.denoise_ubo.handle}, 0u, sizeof(RtGiDenoiseUbo)};
+        const vk::DescriptorBufferInfo rtubo_bi{vk::Buffer{slot.rtao_trace_ubo.handle}, 0u, sizeof(RtRtaoTraceUbo)};
+        const vk::DescriptorBufferInfo rdubo_bi{vk::Buffer{slot.rtao_denoise_ubo.handle}, 0u, sizeof(RtGiDenoiseUbo)};
+        const vk::DescriptorBufferInfo lights_bi{vk::Buffer{lights_buf.handle}, 0u, VK_WHOLE_SIZE};
+        const vk::DescriptorBufferInfo dir_bi{vk::Buffer{dir_buf.handle}, 0u, VK_WHOLE_SIZE};
+        const vk::DescriptorBufferInfo dum_bi{vk::Buffer{dummy_ssbo_.handle}, 0u, VK_WHOLE_SIZE};
+        const vk::DescriptorBufferInfo st_bi{vk::Buffer{slot.stats_buf.handle}, 0u, sizeof(RtGiGpuCounters)};
+        const vk::DescriptorBufferInfo rst_bi{vk::Buffer{slot.rtao_stats_buf.handle}, 0u, sizeof(RtRtaoGpuCounters)};
+
+        const vk::DescriptorSet set2_ds =
+            (bindless_ && bindless_->IsAvailable() && bindless_->DescriptorSet())
+                ? bindless_->DescriptorSet()
+                : fallback_set2_;
+        const u32 hgx = (half_w_ + 7u) >> 3u;
+        const u32 hgy = (half_h_ + 7u) >> 3u;
+        const u32 fgx = (kW + 7u) >> 3u;
+        const u32 fgy = (kH + 7u) >> 3u;
+
+        // If fused iteration, run full Hardware RTAO stage first (populates `t_ao_r8` + `gi_hit_cache_`)!
+        if (is_fused) {
+            RtRtaoTraceUbo rt_ubo{};
+            std::memcpy(rt_ubo.cur_inv_view_row0, &cam.inv_view[0], 16u);
+            std::memcpy(rt_ubo.cur_inv_view_row1, &cam.inv_view[4], 16u);
+            std::memcpy(rt_ubo.cur_inv_view_row2, &cam.inv_view[8], 16u);
+            std::memcpy(rt_ubo.cur_proj, cam.proj.data(), 16u);
+            rt_ubo.cur_jitter_inv_half[2] = 1.0f / float(half_w_);
+            rt_ubo.cur_jitter_inv_half[3] = 1.0f / float(half_h_);
+            rt_ubo.inv_full_ranges[0] = 1.0f / float(kW);
+            rt_ubo.inv_full_ranges[1] = 1.0f / float(kH);
+            rt_ubo.inv_full_ranges[2] = kRtGiDefaultAoRadiusM;
+            rt_ubo.inv_full_ranges[3] = kRtGiDefaultMaxDistHighM;
+            rt_ubo.dims[0] = half_w_;
+            rt_ubo.dims[1] = half_h_;
+            rt_ubo.dims[2] = kW;
+            rt_ubo.dims[3] = kH;
+            rt_ubo.params[0] = kRtRtaoTraceFlagSaveGiHit | kRtRtaoTraceFlagGiFullHalfRes;
+            rt_ubo.params[1] = frame_idx_;
+            rt_ubo.params[2] = frame_idx_ & 1u;
+            rt_ubo.tunings[0] = 0.006f;
+            rt_ubo.tunings[1] = 0.0020f;
+            rt_ubo.tunings[2] = 2.2f;
+            std::memcpy(slot.rtao_trace_ubo.mapped, &rt_ubo, sizeof(rt_ubo));
+
+            RtGiDenoiseUbo rd_ubo{};
+            rd_ubo.reproject_row0[0] = 1.0f;
+            rd_ubo.reproject_row1[1] = 1.0f;
+            rd_ubo.reproject_row2[2] = 1.0f;
+            std::memcpy(rd_ubo.cur_proj, cam.proj.data(), 16u);
+            std::memcpy(rd_ubo.prev_proj, cam.proj.data(), 16u);
+            rd_ubo.dims[0] = half_w_;
+            rd_ubo.dims[1] = half_h_;
+            rd_ubo.dims[2] = kW;
+            rd_ubo.dims[3] = kH;
+            rd_ubo.ctrl[0] = kRtGiDenoiseFlagFullHalfRes;
+            const float mh = 18.0f;
+            std::memcpy(&rd_ubo.ctrl[3], &mh, sizeof(float));
+            rd_ubo.atrous[0] = 2.0f; rd_ubo.atrous[1] = 32.0f; rd_ubo.atrous[2] = 0.06f; rd_ubo.atrous[3] = 0.18f;
+            rd_ubo.inv_dims[0] = 1.0f / float(half_w_);
+            rd_ubo.inv_dims[1] = 1.0f / float(half_h_);
+            rd_ubo.inv_dims[2] = 1.0f / float(kW);
+            rd_ubo.inv_dims[3] = 1.0f / float(kH);
+            std::memcpy(slot.rtao_denoise_ubo.mapped, &rd_ubo, sizeof(rd_ubo));
+
+            std::array<vk::WriteDescriptorSet, 40> rws{};
+            u32 rn = 0u;
+            auto rpi = [&](vk::DescriptorSet ds, u32 b, vk::DescriptorType t, const vk::DescriptorImageInfo* ii) {
+                rws[rn++] = {.dstSet = ds, .dstBinding = b, .descriptorCount = 1u, .descriptorType = t, .pImageInfo = ii};
+            };
+            auto rpb = [&](vk::DescriptorSet ds, u32 b, vk::DescriptorType t, const vk::DescriptorBufferInfo* bi) {
+                rws[rn++] = {.dstSet = ds, .dstBinding = b, .descriptorCount = 1u, .descriptorType = t, .pBufferInfo = bi};
+            };
+            rws[rn++] = {.pNext = &as_w, .dstSet = slot.rtao_trace_set0, .dstBinding = 0u,
+                         .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eAccelerationStructureKHR};
+            rpb(slot.rtao_trace_set0, 1u, vk::DescriptorType::eStorageBuffer, &meta_bi);
+            rpb(slot.rtao_trace_set0, 2u, vk::DescriptorType::eUniformBuffer, &rtubo_bi);
+            rpi(slot.rtao_trace_set0, 3u, vk::DescriptorType::eSampledImage, &dep_ii);
+            rpi(slot.rtao_trace_set0, 4u, vk::DescriptorType::eSampledImage, &nrm_ii);
+            rpi(slot.rtao_trace_set0, 5u, vk::DescriptorType::eSampler, &sp_ii);
+            rpi(slot.rtao_trace_set0, 6u, vk::DescriptorType::eStorageImage, &rraw_g);
+            rpi(slot.rtao_trace_set0, 7u, vk::DescriptorType::eStorageImage, &gbraw_g);
+            rpi(slot.rtao_trace_set0, 8u, vk::DescriptorType::eStorageImage, &hit_g);
+            rpb(slot.rtao_trace_set0, 9u, vk::DescriptorType::eStorageBuffer, &rst_bi);
+
+            rpb(slot.rtao_temporal_set0, 0u, vk::DescriptorType::eUniformBuffer, &rdubo_bi);
+            rpi(slot.rtao_temporal_set0, 1u, vk::DescriptorType::eSampledImage, &rraw_r);
+            rpi(slot.rtao_temporal_set0, 2u, vk::DescriptorType::eSampledImage, &rh_pr);
+            rpi(slot.rtao_temporal_set0, 3u, vk::DescriptorType::eSampledImage, &gbraw_r);
+            rpi(slot.rtao_temporal_set0, 4u, vk::DescriptorType::eSampledImage, &g_pr);
+            rpi(slot.rtao_temporal_set0, 5u, vk::DescriptorType::eSampler, &sp_ii);
+            rpi(slot.rtao_temporal_set0, 6u, vk::DescriptorType::eStorageImage, &rh_cg);
+            rpi(slot.rtao_temporal_set0, 7u, vk::DescriptorType::eStorageImage, &g_cg);
+
+            rpb(slot.rtao_atrous_set0[0], 0u, vk::DescriptorType::eUniformBuffer, &rdubo_bi);
+            rpi(slot.rtao_atrous_set0[0], 1u, vk::DescriptorType::eSampledImage, &rh_cr);
+            rpi(slot.rtao_atrous_set0[0], 2u, vk::DescriptorType::eSampledImage, &g_cr);
+            rpi(slot.rtao_atrous_set0[0], 3u, vk::DescriptorType::eSampler, &sp_ii);
+            rpi(slot.rtao_atrous_set0[0], 4u, vk::DescriptorType::eStorageImage, &rping_g);
+
+            rpb(slot.rtao_atrous_set0[1], 0u, vk::DescriptorType::eUniformBuffer, &rdubo_bi);
+            rpi(slot.rtao_atrous_set0[1], 1u, vk::DescriptorType::eSampledImage, &rping_r);
+            rpi(slot.rtao_atrous_set0[1], 2u, vk::DescriptorType::eSampledImage, &g_cr);
+            rpi(slot.rtao_atrous_set0[1], 3u, vk::DescriptorType::eSampler, &sp_ii);
+            rpi(slot.rtao_atrous_set0[1], 4u, vk::DescriptorType::eStorageImage, &rraw_g);
+
+            rpi(slot.rtao_upsample_set0, 0u, vk::DescriptorType::eSampledImage, &rraw_r);
+            rpi(slot.rtao_upsample_set0, 1u, vk::DescriptorType::eSampledImage, &g_cr);
+            rpi(slot.rtao_upsample_set0, 2u, vk::DescriptorType::eSampledImage, &dep_ii);
+            rpi(slot.rtao_upsample_set0, 3u, vk::DescriptorType::eSampledImage, &nrm_ii);
+            rpi(slot.rtao_upsample_set0, 4u, vk::DescriptorType::eSampler, &sp_ii);
+            rpi(slot.rtao_upsample_set0, 5u, vk::DescriptorType::eStorageImage, &ao_dst_g);
+
+            dev.updateDescriptorSets(rn, rws.data(), 0u, nullptr);
+
+            const std::array<vk::DescriptorSet, 3> rt_sets{slot.rtao_trace_set0, empty_set1_, set2_ds};
+            const RtRtaoUpsamplePush up_pc{kW, kH, 1.0f / float(half_w_), 1.0f / float(half_h_),
+                                           p_z, p_w, 0u, 1.15f};
+            const vk::ImageLayout gbraw_old = gi_gbuf_raw_.layout;
+            const vk::ImageLayout gcur_old = gi_gbuf_[cur_g].layout;
+            gi_gbuf_raw_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            gi_gbuf_[cur_g].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            rtao_raw_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            rtao_ping_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            rtao_hist_[cur_r].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            rtao_hist_[prev_r].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            gi_hit_cache_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+
+            scheduler_.Record([rst_h = vk::Buffer{slot.rtao_stats_buf.handle},
+                               rraw_i = rtao_raw_.img.image, rping_i = rtao_ping_.img.image,
+                               rhc_i = rtao_hist_[cur_r].img.image, rhp_i = rtao_hist_[prev_r].img.image,
+                               gbraw_i = gi_gbuf_raw_.img.image, gc_i = gi_gbuf_[cur_g].img.image,
+                               hit_i = gi_hit_cache_.img.image, gbraw_old, gcur_old,
+                               tr_p = *rtao_trace_pipe_, tr_pl = *rtao_trace_pipe_layout_, rt_sets,
+                               tp_p = *rtao_temporal_pipe_, tp_pl = *rtao_temporal_pipe_layout_, tp_ds = slot.rtao_temporal_set0,
+                               at_p = *rtao_atrous_pipe_, at_pl = *rtao_atrous_pipe_layout_, at_ds = slot.rtao_atrous_set0,
+                               up_p = *rtao_upsample_pipe_, up_pl = *rtao_upsample_pipe_layout_, up_ds = slot.rtao_upsample_set0,
+                               up_pc, hgx, hgy, fgx, fgy](vk::CommandBuffer cmd) {
+                const auto cs = vk::PipelineStageFlagBits2::eComputeShader;
+                const auto wr = vk::AccessFlagBits2::eShaderStorageWrite;
+                const auto rd = vk::AccessFlagBits2::eShaderSampledRead;
+                const vk::ImageSubresourceRange one{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
+                cmd.fillBuffer(rst_h, 0u, sizeof(RtRtaoGpuCounters), 0u);
+                const vk::BufferMemoryBarrier2 sb{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                    .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                    .dstStageMask = cs,
+                    .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | wr,
+                    .buffer = rst_h,
+                    .size = sizeof(RtRtaoGpuCounters),
+                };
+                const std::array<vk::ImageMemoryBarrier2, 4> b0{{
+                    MakeImgBarrier(rraw_i, one, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral, cs, wr),
+                    MakeImgBarrier(gbraw_i, one, gbraw_old, vk::ImageLayout::eGeneral, cs, wr),
+                    MakeImgBarrier(hit_i, one, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral, cs, wr),
+                    MakeImgBarrier(rhp_i, one, vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+                }};
+                cmd.pipelineBarrier2({.bufferMemoryBarrierCount = 1u, .pBufferMemoryBarriers = &sb,
+                                      .imageMemoryBarrierCount = u32(b0.size()), .pImageMemoryBarriers = b0.data()});
+
+                cmd.bindPipeline(vk::PipelineBindPoint::eCompute, tr_p);
+                cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, tr_pl, 0u, u32(rt_sets.size()), rt_sets.data(), 0u, nullptr);
+                cmd.dispatch(hgx, hgy, 1u);
+
+                const std::array<vk::ImageMemoryBarrier2, 5> b1{{
+                    MakeImgBarrier(rraw_i, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+                    MakeImgBarrier(gbraw_i, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+                    MakeImgBarrier(hit_i, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+                    MakeImgBarrier(rhc_i, one, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral, cs, wr),
+                    MakeImgBarrier(gc_i, one, gcur_old, vk::ImageLayout::eGeneral, cs, wr),
+                }};
+                cmd.pipelineBarrier2({.imageMemoryBarrierCount = u32(b1.size()), .pImageMemoryBarriers = b1.data()});
+
+                cmd.bindPipeline(vk::PipelineBindPoint::eCompute, tp_p);
+                cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, tp_pl, 0u, 1u, &tp_ds, 0u, nullptr);
+                cmd.dispatch(hgx, hgy, 1u);
+
+                const std::array<vk::ImageMemoryBarrier2, 3> b2{{
+                    MakeImgBarrier(rhc_i, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+                    MakeImgBarrier(gc_i, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+                    MakeImgBarrier(rping_i, one, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral, cs, wr),
+                }};
+                cmd.pipelineBarrier2({.imageMemoryBarrierCount = u32(b2.size()), .pImageMemoryBarriers = b2.data()});
+
+                cmd.bindPipeline(vk::PipelineBindPoint::eCompute, at_p);
+                const RtGiAtrousPush p0{1, 0u, 0u, 0u};
+                cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, at_pl, 0u, 1u, &at_ds[0], 0u, nullptr);
+                cmd.pushConstants(at_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(p0), &p0);
+                cmd.dispatch(hgx, hgy, 1u);
+
+                const std::array<vk::ImageMemoryBarrier2, 2> b3{{
+                    MakeImgBarrier(rping_i, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+                    MakeImgBarrier(rraw_i, one, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eGeneral, cs, wr),
+                }};
+                cmd.pipelineBarrier2({.imageMemoryBarrierCount = 2u, .pImageMemoryBarriers = b3.data()});
+                const RtGiAtrousPush p1{2, 1u, 0u, 0u};
+                cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, at_pl, 0u, 1u, &at_ds[1], 0u, nullptr);
+                cmd.pushConstants(at_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(p1), &p1);
+                cmd.dispatch(hgx, hgy, 1u);
+
+                const vk::ImageMemoryBarrier2 b4 =
+                    MakeImgBarrier(rraw_i, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd);
+                cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &b4});
+
+                cmd.bindPipeline(vk::PipelineBindPoint::eCompute, up_p);
+                cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, up_pl, 0u, 1u, &up_ds, 0u, nullptr);
+                cmd.pushConstants(up_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(up_pc), &up_pc);
+                cmd.dispatch(fgx, fgy, 1u);
+            });
+        }
+
+        // Now run RT-GI stage (standalone on iter 0/1, fused 0-primary-ray on iter 2!)
         RtGiTraceUbo tubo{};
         std::memcpy(tubo.cur_inv_view_row0, &cam.inv_view[0], 16u);
         std::memcpy(tubo.cur_inv_view_row1, &cam.inv_view[4], 16u);
@@ -2394,9 +3667,12 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
         tubo.dims[1] = half_h_;
         tubo.dims[2] = kW;
         tubo.dims[3] = kH;
-        u32 tf = kRtGiTraceFlagHasDirLight | kRtGiTraceFlagHasClusterLights;
+        u32 tf = kRtGiTraceFlagHasDirLight | kRtGiTraceFlagHasClusterLights | kRtGiTraceFlagMoonShadowRay;
         if (is_high) {
-            tf |= kRtGiTraceFlagFullHalfRes | kRtGiTraceFlagExtraAoRay | kRtGiTraceFlagMoonShadowRay;
+            tf |= kRtGiTraceFlagFullHalfRes;
+        }
+        if (is_fused) {
+            tf |= kRtGiTraceFlagUseCachedGiHit;
         }
         tubo.params0[0] = tf;
         tubo.params0[1] = frame_idx_;
@@ -2406,7 +3682,7 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
         tubo.params1[2] = 32u;
         tubo.params1[3] = frame_idx_ & 1u;
         tubo.tunings[0] = kRtGiDefaultAoRadiusM;
-        tubo.tunings[1] = 32.0f;
+        tubo.tunings[1] = 22.0f;
         tubo.tunings[2] = 0.82f;
         tubo.tunings[3] = 10.0f;
         tubo.prev_inv_dims[0] = 1.0f / float(kW);
@@ -2435,43 +3711,6 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
         dubo.inv_dims[2] = 1.0f / float(kW);
         dubo.inv_dims[3] = 1.0f / float(kH);
         std::memcpy(slot.denoise_ubo.mapped, &dubo, sizeof(dubo));
-
-        const vk::DescriptorImageInfo sp_ii{*samp_point_, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
-        const vk::DescriptorImageInfo sl_ii{*samp_linear_, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
-        const vk::DescriptorImageInfo hdr_ro{VK_NULL_HANDLE, *t_hdr.view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo dep_ii{VK_NULL_HANDLE, *t_depth.view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo nrm_ii{VK_NULL_HANDLE, *t_norm.view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo g0_ii{VK_NULL_HANDLE, *t_g0.view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo rad_all{VK_NULL_HANDLE, *rad_pyramid_.view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo raw_g{VK_NULL_HANDLE, *gi_raw_.view, vk::ImageLayout::eGeneral};
-        const vk::DescriptorImageInfo raw_r{VK_NULL_HANDLE, *gi_raw_.view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo ping_g{VK_NULL_HANDLE, *gi_ping_.view, vk::ImageLayout::eGeneral};
-        const vk::DescriptorImageInfo ping_r{VK_NULL_HANDLE, *gi_ping_.view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo gbraw_g{VK_NULL_HANDLE, *gi_gbuf_raw_.view, vk::ImageLayout::eGeneral};
-        const vk::DescriptorImageInfo gbraw_r{VK_NULL_HANDLE, *gi_gbuf_raw_.view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo h_cg{VK_NULL_HANDLE, *gi_hist_[cur_h].view, vk::ImageLayout::eGeneral};
-        const vk::DescriptorImageInfo h_cr{VK_NULL_HANDLE, *gi_hist_[cur_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo h_pr{VK_NULL_HANDLE, *gi_hist_[prev_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo m_cg{VK_NULL_HANDLE, *gi_moments_[cur_h].view, vk::ImageLayout::eGeneral};
-        const vk::DescriptorImageInfo m_cr{VK_NULL_HANDLE, *gi_moments_[cur_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo m_pr{VK_NULL_HANDLE, *gi_moments_[prev_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo g_cg{VK_NULL_HANDLE, *gi_gbuf_[cur_h].view, vk::ImageLayout::eGeneral};
-        const vk::DescriptorImageInfo g_cr{VK_NULL_HANDLE, *gi_gbuf_[cur_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo g_pr{VK_NULL_HANDLE, *gi_gbuf_[prev_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        std::array<vk::DescriptorImageInfo, kPyramidMips> rm{};
-        for (u32 m = 0u; m < kPyramidMips; ++m) {
-            rm[m] = {VK_NULL_HANDLE, *rad_pyramid_.mip_views[m], vk::ImageLayout::eGeneral};
-        }
-        const vk::AccelerationStructureKHR tlas_raw = *tlas_h;
-        const vk::WriteDescriptorSetAccelerationStructureKHR as_w{
-            .accelerationStructureCount = 1u, .pAccelerationStructures = &tlas_raw};
-        const vk::DescriptorBufferInfo meta_bi{vk::Buffer{meta_buf.handle}, 0u, VK_WHOLE_SIZE};
-        const vk::DescriptorBufferInfo tubo_bi{vk::Buffer{slot.trace_ubo.handle}, 0u, sizeof(tubo)};
-        const vk::DescriptorBufferInfo dubo_bi{vk::Buffer{slot.denoise_ubo.handle}, 0u, sizeof(dubo)};
-        const vk::DescriptorBufferInfo lights_bi{vk::Buffer{lights_buf.handle}, 0u, VK_WHOLE_SIZE};
-        const vk::DescriptorBufferInfo dir_bi{vk::Buffer{dir_buf.handle}, 0u, VK_WHOLE_SIZE};
-        const vk::DescriptorBufferInfo dum_bi{vk::Buffer{dummy_ssbo_.handle}, 0u, VK_WHOLE_SIZE};
-        const vk::DescriptorBufferInfo st_bi{vk::Buffer{slot.stats_buf.handle}, 0u, sizeof(RtGiGpuCounters)};
 
         std::array<vk::WriteDescriptorSet, 64> ws{};
         u32 wn = 0u;
@@ -2504,6 +3743,8 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
         pb(slot.trace_set0, 11u, vk::DescriptorType::eStorageBuffer, &dum_bi);
         pi(slot.trace_set0, 12u, vk::DescriptorType::eStorageImage, &raw_g);
         pb(slot.trace_set0, 13u, vk::DescriptorType::eStorageBuffer, &st_bi);
+        pi(slot.trace_set0, 14u, vk::DescriptorType::eSampledImage, &hit_ro);
+        pi(slot.trace_set0, 15u, vk::DescriptorType::eStorageImage, &src_g);
 
         pb(slot.temporal_set0, 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
         pi(slot.temporal_set0, 1u, vk::DescriptorType::eSampledImage, &raw_r);
@@ -2526,42 +3767,39 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
 
         dev.updateDescriptorSets(wn, ws.data(), 0u, nullptr);
 
-        const vk::DescriptorSet set2_ds =
-            (bindless_ && bindless_->IsAvailable() && bindless_->DescriptorSet())
-                ? bindless_->DescriptorSet()
-                : fallback_set2_;
         const std::array<vk::DescriptorSet, 3> tsets{slot.trace_set0, empty_set1_, set2_ds};
         const RtGiPrePush pre_pc{half_w_, half_h_, p_z, p_w, 14.0f, 0u, 0u, 0u};
-        const u32 hgx = (half_w_ + 7u) >> 3u;
-        const u32 hgy = (half_h_ + 7u) >> 3u;
         const bool need_prime = (iter == 0u);
         const vk::ImageLayout rad_old = rad_pyramid_.layout;
         const vk::ImageLayout raw_old = gi_raw_.layout;
         const vk::ImageLayout ping_old = gi_ping_.layout;
+        const vk::ImageLayout src_old = gi_src_mask_.layout;
         const vk::ImageLayout gbraw_old = gi_gbuf_raw_.layout;
         const vk::ImageLayout hcur_old = gi_hist_[cur_h].layout;
         const vk::ImageLayout mcur_old = gi_moments_[cur_h].layout;
-        const vk::ImageLayout gcur_old = gi_gbuf_[cur_h].layout;
+        const vk::ImageLayout gcur_old = gi_gbuf_[cur_g].layout;
         rad_pyramid_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
         gi_raw_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
         gi_ping_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+        gi_src_mask_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
         gi_gbuf_raw_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
         gi_hist_[cur_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
         gi_moments_[cur_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
-        gi_gbuf_[cur_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+        gi_gbuf_[cur_g].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
         if (need_prime) {
             gi_hist_[prev_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
             gi_moments_[prev_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
-            gi_gbuf_[prev_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            gi_gbuf_[prev_g].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
         }
 
         scheduler_.Record([stats_h = vk::Buffer{slot.stats_buf.handle}, need_prime,
                            rad_img = rad_pyramid_.img.image, raw_img = gi_raw_.img.image,
-                           ping_img = gi_ping_.img.image, gbraw_img = gi_gbuf_raw_.img.image,
+                           ping_img = gi_ping_.img.image, src_img = gi_src_mask_.img.image,
+                           gbraw_img = gi_gbuf_raw_.img.image,
                            hcur_img = gi_hist_[cur_h].img.image, hprv_img = gi_hist_[prev_h].img.image,
                            mcur_img = gi_moments_[cur_h].img.image, mprv_img = gi_moments_[prev_h].img.image,
-                           gcur_img = gi_gbuf_[cur_h].img.image, gprv_img = gi_gbuf_[prev_h].img.image,
-                           rad_old, raw_old, ping_old, gbraw_old, hcur_old, mcur_old, gcur_old,
+                           gcur_img = gi_gbuf_[cur_g].img.image, gprv_img = gi_gbuf_[prev_g].img.image,
+                           rad_old, raw_old, ping_old, src_old, gbraw_old, hcur_old, mcur_old, gcur_old,
                            rad_p = *rad_pipe_, rad_pl = *rad_pipe_layout_, rad_ds = slot.rad_set0,
                            trace_p = *trace_pipe_, trace_pl = *trace_pipe_layout_, tsets,
                            temp_p = *temporal_pipe_, temp_pl = *temporal_pipe_layout_, temp_ds = slot.temporal_set0,
@@ -2572,19 +3810,6 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
             const auto rd = vk::AccessFlagBits2::eShaderSampledRead;
             const vk::ImageSubresourceRange one{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
             const vk::ImageSubresourceRange pyr{vk::ImageAspectFlagBits::eColor, 0u, kPyramidMips, 0u, 1u};
-            auto bar = [&](vk::Image im, vk::ImageSubresourceRange r, vk::ImageLayout ol,
-                           vk::ImageLayout nl, vk::AccessFlags2 da) {
-                return vk::ImageMemoryBarrier2{
-                    .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-                    .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead,
-                    .dstStageMask = cs,
-                    .dstAccessMask = da,
-                    .oldLayout = ol,
-                    .newLayout = nl,
-                    .image = im,
-                    .subresourceRange = r,
-                };
-            };
             cmd.fillBuffer(stats_h, 0u, sizeof(RtGiGpuCounters), 0u);
             const vk::BufferMemoryBarrier2 sb{
                 .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
@@ -2594,15 +3819,16 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
                 .buffer = stats_h,
                 .size = sizeof(RtGiGpuCounters),
             };
-            std::array<vk::ImageMemoryBarrier2, 6> b0{};
+            std::array<vk::ImageMemoryBarrier2, 7> b0{};
             u32 n0 = 0u;
-            b0[n0++] = bar(rad_img, pyr, rad_old, vk::ImageLayout::eGeneral, wr);
-            b0[n0++] = bar(gbraw_img, one, gbraw_old, vk::ImageLayout::eGeneral, wr);
-            b0[n0++] = bar(raw_img, one, raw_old, vk::ImageLayout::eGeneral, wr);
+            b0[n0++] = MakeImgBarrier(rad_img, pyr, rad_old, vk::ImageLayout::eGeneral, cs, wr);
+            b0[n0++] = MakeImgBarrier(gbraw_img, one, gbraw_old, vk::ImageLayout::eGeneral, cs, wr);
+            b0[n0++] = MakeImgBarrier(raw_img, one, raw_old, vk::ImageLayout::eGeneral, cs, wr);
+            b0[n0++] = MakeImgBarrier(src_img, one, src_old, vk::ImageLayout::eGeneral, cs, wr);
             if (need_prime) {
-                b0[n0++] = bar(hprv_img, one, vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal, rd);
-                b0[n0++] = bar(mprv_img, one, vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal, rd);
-                b0[n0++] = bar(gprv_img, one, vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal, rd);
+                b0[n0++] = MakeImgBarrier(hprv_img, one, vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd);
+                b0[n0++] = MakeImgBarrier(mprv_img, one, vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd);
+                b0[n0++] = MakeImgBarrier(gprv_img, one, vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd);
             }
             cmd.pipelineBarrier2({.bufferMemoryBarrierCount = 1u, .pBufferMemoryBarriers = &sb,
                                   .imageMemoryBarrierCount = n0, .pImageMemoryBarriers = b0.data()});
@@ -2613,8 +3839,8 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
             cmd.dispatch(hgx, hgy, 1u);
 
             const std::array<vk::ImageMemoryBarrier2, 2> b1{
-                bar(rad_img, pyr, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, rd),
-                bar(gbraw_img, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, rd),
+                MakeImgBarrier(rad_img, pyr, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+                MakeImgBarrier(gbraw_img, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
             };
             cmd.pipelineBarrier2({.imageMemoryBarrierCount = 2u, .pImageMemoryBarriers = b1.data()});
 
@@ -2622,23 +3848,24 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
             cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, trace_pl, 0u, u32(tsets.size()), tsets.data(), 0u, nullptr);
             cmd.dispatch(hgx, hgy, 1u);
 
-            const std::array<vk::ImageMemoryBarrier2, 4> b2{
-                bar(raw_img, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, rd),
-                bar(hcur_img, one, hcur_old, vk::ImageLayout::eGeneral, wr),
-                bar(mcur_img, one, mcur_old, vk::ImageLayout::eGeneral, wr),
-                bar(gcur_img, one, gcur_old, vk::ImageLayout::eGeneral, wr),
+            const std::array<vk::ImageMemoryBarrier2, 5> b2{
+                MakeImgBarrier(raw_img, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+                MakeImgBarrier(src_img, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+                MakeImgBarrier(hcur_img, one, hcur_old, vk::ImageLayout::eGeneral, cs, wr),
+                MakeImgBarrier(mcur_img, one, mcur_old, vk::ImageLayout::eGeneral, cs, wr),
+                MakeImgBarrier(gcur_img, one, gcur_old, vk::ImageLayout::eGeneral, cs, wr),
             };
-            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 4u, .pImageMemoryBarriers = b2.data()});
+            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 5u, .pImageMemoryBarriers = b2.data()});
 
             cmd.bindPipeline(vk::PipelineBindPoint::eCompute, temp_p);
             cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, temp_pl, 0u, 1u, &temp_ds, 0u, nullptr);
             cmd.dispatch(hgx, hgy, 1u);
 
             const std::array<vk::ImageMemoryBarrier2, 4> b3{
-                bar(hcur_img, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, rd),
-                bar(mcur_img, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, rd),
-                bar(gcur_img, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, rd),
-                bar(ping_img, one, ping_old, vk::ImageLayout::eGeneral, wr),
+                MakeImgBarrier(hcur_img, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+                MakeImgBarrier(mcur_img, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+                MakeImgBarrier(gcur_img, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+                MakeImgBarrier(ping_img, one, ping_old, vk::ImageLayout::eGeneral, cs, wr),
             };
             cmd.pipelineBarrier2({.imageMemoryBarrierCount = 4u, .pImageMemoryBarriers = b3.data()});
 
@@ -2649,7 +3876,7 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
             cmd.dispatch(hgx, hgy, 1u);
 
             const vk::ImageMemoryBarrier2 b4 =
-                bar(ping_img, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, rd);
+                MakeImgBarrier(ping_img, one, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd);
             cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &b4});
         });
 
@@ -2659,70 +3886,100 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
         }
         RtGiGpuCounters cnt{};
         std::memcpy(&cnt, slot.stats_buf.mapped, sizeof(cnt));
-        if (!is_high) {
+        if (iter == 0u) {
             rep.traced_rays_med = cnt.traced_rays;
-        } else {
+        } else if (iter == 1u) {
             rep.traced_rays_high = cnt.traced_rays;
+        } else {
+            rep.fused_gi_primary_rays = cnt.traced_rays;
+            rep.fused_reused_hits = cnt.ao_occluded; // slot[4] = fused hits reused!
+            if (!slot.rtao_stats_buf.is_coherent) {
+                vmaInvalidateAllocation(alloc, slot.rtao_stats_buf.alloc, 0u, sizeof(RtRtaoGpuCounters));
+            }
+            RtRtaoGpuCounters rcnt{};
+            std::memcpy(&rcnt, slot.rtao_stats_buf.mapped, sizeof(rcnt));
+            rep.rtao_rays = rcnt.rtao_rays;
         }
     }
 
-    // Read back denoised `gi_ping_` (`RGBA16F`) to validate GI bounce + RTAO contrast!
-    OwnedBuffer rb = CreateOwnedBuffer(u64(half_w_) * u64(half_h_) * 8ull,
-                                       vk::BufferUsageFlagBits::eTransferDst, "RTGI:Readback",
-                                       /*host_visible=*/true);
-    scheduler_.Record([ping_img = gi_ping_.img.image, rb_h = vk::Buffer{rb.handle}, hw = half_w_,
-                       hh = half_h_](vk::CommandBuffer cmd) {
+    // Read back denoised GI (`gi_ping_` B10G11R11F) AND full-res native `R8Unorm` RTAO (`t_ao_r8`)!
+    OwnedBuffer rb_gi = CreateOwnedBuffer(u64(half_w_) * u64(half_h_) * 4ull,
+                                          vk::BufferUsageFlagBits::eTransferDst, "RTGI:ReadbackGI",
+                                          /*host_visible=*/true);
+    OwnedBuffer rb_ao = CreateOwnedBuffer(u64(kW) * u64(kH),
+                                          vk::BufferUsageFlagBits::eTransferDst, "RTAO:ReadbackR8",
+                                          /*host_visible=*/true);
+    scheduler_.Record([ping_img = gi_ping_.img.image, ao_img = t_ao_r8.img.image,
+                       rb_gi_h = vk::Buffer{rb_gi.handle}, rb_ao_h = vk::Buffer{rb_ao.handle},
+                       hw = half_w_, hh = half_h_](vk::CommandBuffer cmd) {
         const vk::ImageSubresourceRange one{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
-        const vk::ImageMemoryBarrier2 to_src{
-            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .srcAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
-            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
-            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
-            .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
-            .image = ping_img,
-            .subresourceRange = one,
-        };
-        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &to_src});
-        const vk::BufferImageCopy bic{
+        const std::array<vk::ImageMemoryBarrier2, 2> to_src{{
+            {
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+                .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .image = ping_img,
+                .subresourceRange = one,
+            },
+            {
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .image = ao_img,
+                .subresourceRange = one,
+            },
+        }};
+        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 2u, .pImageMemoryBarriers = to_src.data()});
+        const vk::BufferImageCopy bic_gi{
             .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0u, 0u, 1u},
             .imageExtent = {hw, hh, 1u},
         };
-        cmd.copyImageToBuffer(ping_img, vk::ImageLayout::eTransferSrcOptimal, rb_h, 1u, &bic);
+        const vk::BufferImageCopy bic_ao{
+            .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0u, 0u, 1u},
+            .imageExtent = {kW, kH, 1u},
+        };
+        cmd.copyImageToBuffer(ping_img, vk::ImageLayout::eTransferSrcOptimal, rb_gi_h, 1u, &bic_gi);
+        cmd.copyImageToBuffer(ao_img, vk::ImageLayout::eTransferSrcOptimal, rb_ao_h, 1u, &bic_ao);
     });
     scheduler_.Finish();
 
-    if (!rb.is_coherent) {
-        vmaInvalidateAllocation(alloc, rb.alloc, 0u, rb.size_bytes);
+    if (!rb_gi.is_coherent) {
+        vmaInvalidateAllocation(alloc, rb_gi.alloc, 0u, rb_gi.size_bytes);
     }
-    auto half_to_float = [](u16 h) noexcept -> float {
-        const u32 sign = u32(h & 0x8000u) << 16u;
-        const u32 exp = (h >> 10u) & 0x1Fu;
-        const u32 mant = h & 0x03FFu;
-        u32 f = 0u;
+    if (!rb_ao.is_coherent) {
+        vmaInvalidateAllocation(alloc, rb_ao.alloc, 0u, rb_ao.size_bytes);
+    }
+    auto unpack_ufloat = [](u32 bits, u32 mant_bits) noexcept -> float {
+        const u32 exp = bits >> mant_bits;
+        const u32 mant = bits & ((1u << mant_bits) - 1u);
         if (exp == 0u) {
-            f = sign;
-        } else if (exp == 31u) {
-            f = sign | 0x7F800000u | (mant << 13u);
-        } else {
-            f = sign | ((exp + 112u) << 23u) | (mant << 13u);
+            return std::ldexp(float(mant), -14 - int(mant_bits));
         }
-        float out = 0.0f;
-        std::memcpy(&out, &f, sizeof(float));
-        return out;
+        if (exp == 31u) {
+            return 0.0f;
+        }
+        return std::ldexp(float((1u << mant_bits) | mant), int(exp) - 15 - int(mant_bits));
     };
-    const auto* raw16 = static_cast<const u16*>(rb.mapped);
+    const auto* raw32 = static_cast<const u32*>(rb_gi.mapped);
     float peak_l = 0.0f;
+    for (u32 i = 0u; i < half_w_ * half_h_; ++i) {
+        const u32 p = raw32[i];
+        const float r = unpack_ufloat(p & 0x7FFu, 6u);
+        const float g = unpack_ufloat((p >> 11u) & 0x7FFu, 6u);
+        const float b = unpack_ufloat((p >> 22u) & 0x3FFu, 5u);
+        peak_l = std::max(peak_l, 0.2126f * r + 0.7152f * g + 0.0722f * b);
+    }
+    const auto* raw8 = static_cast<const u8*>(rb_ao.mapped);
     float min_ao = 1.0f;
     float max_ao = 0.0f;
-    const u32 total_px = half_w_ * half_h_;
-    for (u32 i = 0u; i < total_px; ++i) {
-        const float r = half_to_float(raw16[i * 4u + 0u]);
-        const float g = half_to_float(raw16[i * 4u + 1u]);
-        const float b = half_to_float(raw16[i * 4u + 2u]);
-        const float a = half_to_float(raw16[i * 4u + 3u]);
-        const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-        peak_l = std::max(peak_l, lum);
+    for (u32 i = 0u; i < kW * kH; ++i) {
+        const float a = float(raw8[i]) * (1.0f / 255.0f);
         min_ao = std::min(min_ao, a);
         max_ao = std::max(max_ao, a);
     }
@@ -2731,17 +3988,16 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
     rep.max_rtao = max_ao;
     rep.vram_while_active_bytes = total_vram_bytes_;
 
-    // Destroy test resources & release pass targets back to strictly 0 B!
-    DestroyOwnedBufferNow(rb);
+    DestroyOwnedBufferNow(rb_gi);
+    DestroyOwnedBufferNow(rb_ao);
     DestroyOwnedBufferNow(st_depth);
     DestroyOwnedBufferNow(st_norm);
     DestroyOwnedBufferNow(st_g0);
-    DestroyOwnedBufferNow(st_g2);
     DestroyOwnedImageNow(t_hdr);
     DestroyOwnedImageNow(t_depth);
     DestroyOwnedImageNow(t_norm);
     DestroyOwnedImageNow(t_g0);
-    DestroyOwnedImageNow(t_g2);
+    DestroyOwnedImageNow(t_ao_r8);
     DestroyOwnedBufferNow(dir_buf);
     DestroyOwnedBufferNow(lights_buf);
     DestroyOwnedBufferNow(meta_buf);
@@ -2756,8 +4012,9 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
 
     // Regression guard: verify async On -> Off(wait_idle=false) -> On re-init (0 null UBO / 0 UAF)!
     ReleaseDisabledTargets(/*wait_idle=*/false);
-    if (!EnsureInitialized() || !EnsureTargets(kW, kH) || !ring_[0].trace_ubo.mapped ||
-        !ring_[0].denoise_ubo.mapped || !ring_[0].rad_set0) {
+    if (!EnsureInitialized() || !EnsureRtaoTargets(kW, kH) || !EnsureGiTargets(kW, kH) ||
+        !ring_[0].trace_ubo.mapped || !ring_[0].rtao_trace_ubo.mapped || !ring_[0].rad_set0 ||
+        !ring_[0].rtao_trace_set0) {
         rep.failure_reason = "Async ReleaseDisabledTargets(false) -> re-EnsureInitialized failed";
         ReleaseDisabledTargets(/*wait_idle=*/true);
         return rep;
@@ -2767,13 +4024,17 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
     rep.vram_after_release_bytes = total_vram_bytes_;
 
     if (rep.traced_rays_med == 0u || rep.traced_rays_high == 0u) {
-        rep.failure_reason = "Expected traced_rays > 0 in both Medium and High";
+        rep.failure_reason = "Expected standalone GI traced_rays > 0 in both Medium and High";
     } else if (rep.traced_rays_high <= rep.traced_rays_med) {
         rep.failure_reason = "Expected High full half-res rays > Medium checkerboard rays";
+    } else if (rep.rtao_rays == 0u) {
+        rep.failure_reason = "Expected Hardware RTAO rays > 0";
+    } else if (rep.fused_gi_primary_rays != 0u || rep.fused_reused_hits == 0u) {
+        rep.failure_reason = "Expected fused RT-GI to reuse RTAO RG32Uint hits with 0 primary rays";
     } else if (rep.peak_gi_luma <= 0.05f) {
         rep.failure_reason = "Expected visible GI bounce luminance > 0.05";
-    } else if (rep.min_rtao >= 0.75f || rep.max_rtao <= 0.85f) {
-        rep.failure_reason = "Expected RTAO crevice contrast (min_rtao < 0.75 and max_rtao > 0.85)";
+    } else if (rep.min_rtao >= 0.70f || rep.max_rtao <= 0.85f) {
+        rep.failure_reason = "Expected native R8Unorm RTAO crevice contrast (< 0.70 to > 0.85)";
     } else if (rep.vram_after_release_bytes != 0u) {
         rep.failure_reason = "Expected strictly 0 B VRAM after ReleaseDisabledTargets";
     } else {

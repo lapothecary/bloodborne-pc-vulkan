@@ -3746,8 +3746,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         if (rt_accel) {
             rt_accel->ProcessFrameMaintenance();
         }
-        if (native_ao && BbSettings::EffectiveAoAlgorithm() <= 0) {
-            native_ao_upscale_armed = false;
+        if (native_ao &&
+            (BbSettings::EffectiveAoAlgorithm() <= 0 || BbSettings::EffectiveAoAlgorithm() == 3)) {
+            if (BbSettings::EffectiveAoAlgorithm() <= 0) {
+                native_ao_upscale_armed = false;
+            }
             native_ao->ReleaseDisabledTargets();
         }
     }
@@ -4655,13 +4658,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     }
 
-    // Native Vulkan 1.3 Full-Resolution Compute AO Suite (VBAO / Full-Res XeGTAO / HBAO+ / Temporal VBAO).
+    // Native Vulkan 1.3 Full-Resolution Compute AO Suite (VBAO / Full-Res XeGTAO) + Stage 3C Hardware RTAO.
     // Step A (ps_cbbca5dc / ps_83da8467): capture exact Bloodborne invProj, world->view normal
     // matrix, GPARAM ao_scale/ao_bias/radius, and current-frame G-Buffer normal target; skip the
     // redundant half-res fragment draw once main-scene full-res upscale is armed.
-    // Step B (ps_c45c51cb): replace the half-res bilateral upscale with 100% Full-Res Compute AO
-    // writing directly into Bloodborne's full-res R8Unorm [r13+0xc0] target.
-    if (native_ao && !FrameCapture::Active()) {
+    // Step B (ps_c45c51cb): replace the half-res bilateral upscale with Full-Res Compute AO or
+    // Hardware RTAO writing directly into Bloodborne's full-res R8Unorm [r13+0xc0] target.
+    if ((native_ao || rt_gi) && !FrameCapture::Active()) {
         const auto* ao_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         const u64 ao_ps_hash = ao_ps ? ao_ps->pgm_hash : 0ull;
         const bool is_ao_gen =
@@ -4671,7 +4674,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             const int ao_algo_idx = BbSettings::EffectiveAoAlgorithm();
             if (ao_algo_idx <= 0) {
                 native_ao_upscale_armed = false;
-                native_ao->ReleaseDisabledTargets();
+                if (native_ao) {
+                    native_ao->ReleaseDisabledTargets();
+                }
             } else if (is_ao_gen) {
                 const bool gen_state_ok =
                     cb_descs[0].first && !ao_ps->buffers.empty() && ao_ps->images.size() >= 2u;
@@ -4791,8 +4796,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         }
                     }
 
+                    rtao_nrm_id_ = nrm_id;
+                    rtao_nrm_uid_ = nrm_uid;
+                    rtao_nrm_view_ = nrm_view;
                     const bool cap_ok =
-                        cb_p && native_ao->CaptureSceneParams(cb_p, cb_sz, nrm_id, nrm_uid, nrm_view);
+                        (ao_algo_idx == 3)
+                            ? bool(nrm_id || csm_gbuf_normal_id)
+                            : (native_ao && cb_p &&
+                               native_ao->CaptureSceneParams(cb_p, cb_sz, nrm_id, nrm_uid,
+                                                             nrm_view));
                     if (cap_ok) {
                         if (native_ao_upscale_armed) {
                             ResetBindings(true);
@@ -4872,16 +4884,189 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         depth_id = last_scene_depth_id;
                     }
                     const auto& cb0_range = cb_descs[0].second.view_info.range;
-                    const auto algo = static_cast<NativeAo::Algorithm>(ao_algo_idx);
-                    if (depth_id && depth_view &&
-                        native_ao->TryDispatch(algo, depth_id, depth_view, cb_descs[0].first,
-                                               cb0_range.base.level, cb0_range.base.layer,
-                                               csm_gbuf_normal_id, csm_gbuf_normal_uid,
-                                               csm_gbuf_normal_view)) {
-                        native_ao_upscale_armed = true;
-                        ResetBindings(true);
-                        draw_inputs.pipeline = nullptr;
-                        return;
+                    if (ao_algo_idx == 3 && rt_gi && rt_accel && rt_accel->IsHardwareSupported() &&
+                        camera_motion && depth_id && depth_view) {
+                        // Stage 3C: Hardware RTAO directly into full-res R8Unorm [r13+0xc0]
+                        // BEFORE `ps_3fe9e964` IBL/Specular AO (with fused RG32Uint hit cache when
+                        // RT-GI is also active!).
+                        auto& depth_img = texture_cache.GetImage(depth_id);
+                        auto& dst_img = texture_cache.GetImage(cb_descs[0].first);
+                        VideoCore::Image* nrm_img = nullptr;
+                        vk::ImageView bound_nrm_view{};
+                        if (rtao_nrm_id_) {
+                            nrm_img = texture_cache.TryGetImage(rtao_nrm_id_, rtao_nrm_uid_);
+                            if (nrm_img) {
+                                bound_nrm_view = rtao_nrm_view_;
+                            }
+                        }
+                        if (!nrm_img && csm_gbuf_normal_id) {
+                            nrm_img =
+                                texture_cache.TryGetImage(csm_gbuf_normal_id, csm_gbuf_normal_uid);
+                            if (nrm_img) {
+                                bound_nrm_view = csm_gbuf_normal_view;
+                            }
+                        }
+                        const u32 dst_mip =
+                            std::min(cb0_range.base.level, dst_img.info.resources.levels - 1u);
+                        const u32 dst_layer =
+                            std::min(cb0_range.base.layer, dst_img.info.resources.layers - 1u);
+                        const u32 native_w = std::max(1u, dst_img.info.size.width >> dst_mip);
+                        const u32 native_h = std::max(1u, dst_img.info.size.height >> dst_mip);
+                        const bool rtao_fmt_ok =
+                            dst_img.info.pixel_format == vk::Format::eR8Unorm &&
+                            dst_img.info.num_samples == 1u && !dst_img.info.props.is_depth &&
+                            !dst_img.info.props.is_block &&
+                            bool(dst_img.usage_flags & vk::ImageUsageFlagBits::eStorage) &&
+                            depth_img.info.num_samples == 1u && nrm_img &&
+                            !nrm_img->info.props.is_depth && nrm_img->info.num_samples == 1u &&
+                            native_w >= 32u && native_h >= 32u;
+                        const auto cam_snap = camera_motion->SnapshotForSsr();
+                        if (rtao_fmt_ok && cam_snap.valid) {
+                            bool depth_is_proxy =
+                                scene_targets &&
+                                scene_targets->OwnsView(depth_img.image_uid, depth_view);
+                            bool dst_is_proxy = false;
+                            u32 full_w = native_w;
+                            u32 full_h = native_h;
+                            if (scene_targets) {
+                                const auto proxy_sz = scene_targets->ProxySize(dst_img, dst_mip);
+                                const bool dst_has_storage =
+                                    dst_img.backing &&
+                                    bool(dst_img.backing->image.image_ci.usage &
+                                         vk::ImageUsageFlagBits::eStorage);
+                                if (NativeAo::ShouldUseProxyTarget(
+                                        scene_targets->Reduced(), scene_targets->Eligible(dst_img),
+                                        dst_layer, dst_has_storage, proxy_sz.width,
+                                        proxy_sz.height)) {
+                                    dst_is_proxy = true;
+                                    full_w = proxy_sz.width;
+                                    full_h = proxy_sz.height;
+                                }
+                            }
+                            const VideoCore::SubresourceRange dst_range{
+                                .base = {.level = dst_mip, .layer = dst_layer},
+                                .extent = {.levels = 1u, .layers = 1u},
+                            };
+                            VideoCore::ImageViewInfo dst_vi{};
+                            dst_vi.type = Gcn::ImageType::Color2D;
+                            dst_vi.format = vk::Format::eR8Unorm;
+                            dst_vi.range = dst_range;
+                            dst_vi.is_storage = true;
+
+                            vk::ImageView rtao_nrm_v = bound_nrm_view;
+                            if (!rtao_nrm_v) {
+                                VideoCore::ImageViewInfo nvi{};
+                                nvi.type = Gcn::ImageType::Color2D;
+                                nvi.format = nrm_img->info.pixel_format;
+                                nvi.range = {{0u, 0u}, {1u, 1u}};
+                                nvi.is_storage = false;
+                                rtao_nrm_v = *nrm_img->FindView(nvi).image_view;
+                            }
+
+                            if (rtao_nrm_v) {
+                                scheduler.EndRendering();
+                                vk::ImageView rtao_dep_v = depth_view;
+                                if (dst_is_proxy && !depth_is_proxy &&
+                                    scene_targets->ProxyCurrent(depth_img, 0u, 1u)) {
+                                    VideoCore::ImageViewInfo dvi{};
+                                    dvi.type = Gcn::ImageType::Color2D;
+                                    dvi.format = depth_img.info.props.is_depth
+                                                     ? vk::Format::eD32Sfloat
+                                                     : depth_img.info.pixel_format;
+                                    dvi.range = {{0u, 0u}, {1u, 1u}};
+                                    dvi.is_storage = false;
+                                    if (const auto dp = scene_targets->SampleProxy(depth_img, dvi);
+                                        dp && dp->view) {
+                                        rtao_dep_v = dp->view;
+                                        depth_is_proxy = true;
+                                    }
+                                }
+                                bool nrm_is_proxy =
+                                    scene_targets &&
+                                    scene_targets->OwnsView(nrm_img->image_uid, rtao_nrm_v);
+                                if (dst_is_proxy && !nrm_is_proxy &&
+                                    scene_targets->ProxyCurrent(*nrm_img, 0u, 1u)) {
+                                    VideoCore::ImageViewInfo nvi{};
+                                    nvi.type = Gcn::ImageType::Color2D;
+                                    nvi.format = nrm_img->info.pixel_format;
+                                    nvi.range = {{0u, 0u}, {1u, 1u}};
+                                    nvi.is_storage = false;
+                                    if (const auto np = scene_targets->SampleProxy(*nrm_img, nvi);
+                                        np && np->view) {
+                                        rtao_nrm_v = np->view;
+                                        nrm_is_proxy = true;
+                                    }
+                                }
+                                vk::ImageView dst_view{};
+                                if (dst_is_proxy) {
+                                    dst_view =
+                                        scene_targets->StorageWrite(cb_descs[0].first, dst_vi).view;
+                                } else {
+                                    dst_view = *dst_img.FindView(dst_vi).image_view;
+                                }
+                                if (dst_view) {
+                                    const vk::ImageLayout dep_layout =
+                                        depth_is_proxy
+                                            ? scene_targets->PrepareSample(depth_img, 0u)
+                                            : (depth_img.info.props.is_depth
+                                                   ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                                   : vk::ImageLayout::eShaderReadOnlyOptimal);
+                                    const VideoCore::SubresourceRange mip0_rng{{0u, 0u}, {1u, 1u}};
+                                    if (!depth_is_proxy) {
+                                        runtime.Transit(&depth_img, dep_layout,
+                                                        vk::PipelineStageFlagBits2::eComputeShader,
+                                                        vk::AccessFlagBits2::eShaderRead, mip0_rng);
+                                    }
+                                    const vk::ImageLayout nrm_layout =
+                                        nrm_is_proxy ? scene_targets->PrepareSample(*nrm_img, 0u)
+                                                     : vk::ImageLayout::eShaderReadOnlyOptimal;
+                                    if (!nrm_is_proxy) {
+                                        runtime.Transit(nrm_img, nrm_layout,
+                                                        vk::PipelineStageFlagBits2::eComputeShader,
+                                                        vk::AccessFlagBits2::eShaderRead, mip0_rng);
+                                    }
+                                    if (!dst_is_proxy) {
+                                        runtime.Transit(&dst_img, vk::ImageLayout::eGeneral,
+                                                        vk::PipelineStageFlagBits2::eComputeShader,
+                                                        vk::AccessFlagBits2::eShaderWrite,
+                                                        dst_range);
+                                    }
+                                    runtime.FlushBarriers();
+
+                                    RtRtaoFrameInputs rtao_in{};
+                                    rtao_in.depth_view = rtao_dep_v;
+                                    rtao_in.depth_layout = dep_layout;
+                                    rtao_in.normal_view = rtao_nrm_v;
+                                    rtao_in.normal_layout = nrm_layout;
+                                    rtao_in.dst_ao_view = dst_view;
+                                    rtao_in.width = full_w;
+                                    rtao_in.height = full_h;
+                                    rtao_in.cam = cam_snap;
+                                    rtao_in.also_rt_gi_mode = BbSettings::EffectiveRtGiMode();
+                                    rtao_in.rtao_debug_mode = BbSettings::EffectiveRtaoDebugMode();
+                                    if (rt_gi->ExecuteRtaoStage(rtao_in)) {
+                                        scheduler.BumpPushConstantsEpoch();
+                                        dst_img.gpu_write_tick = scheduler.CurrentTick();
+                                        native_ao_upscale_armed = true;
+                                        ResetBindings(true);
+                                        draw_inputs.pipeline = nullptr;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    } else if (native_ao && ao_algo_idx > 0 && ao_algo_idx < 3) {
+                        const auto algo = static_cast<NativeAo::Algorithm>(ao_algo_idx);
+                        if (depth_id && depth_view &&
+                            native_ao->TryDispatch(algo, depth_id, depth_view, cb_descs[0].first,
+                                                   cb0_range.base.level, cb0_range.base.layer,
+                                                   csm_gbuf_normal_id, csm_gbuf_normal_uid,
+                                                   csm_gbuf_normal_view)) {
+                            native_ao_upscale_armed = true;
+                            ResetBindings(true);
+                            draw_inputs.pipeline = nullptr;
+                            return;
+                        }
                     }
                     static bool logged_up_fail = false;
                     if (!logged_up_fail) {
@@ -9268,6 +9453,9 @@ void Rasterizer::NoteFrameStart() {
     clustered_ssao_captured_this_frame_ = false;
     clustered_ssao_prepared_this_frame_ = false;
     clustered_ssao_view_ = VK_NULL_HANDLE;
+    rtao_nrm_id_ = {};
+    rtao_nrm_uid_ = 0u;
+    rtao_nrm_view_ = VK_NULL_HANDLE;
     frame_fx_mask_valid = false;
     {
         // Latch Pass 0x2e / NativePostFX Q4.4 FPS scale once per frame so ST draws, MT worker

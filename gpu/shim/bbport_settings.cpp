@@ -732,7 +732,9 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     } else if (key == "ssao_quality") {
         v.ssao_quality = (value != "0" && value != "false" && value != "off");
     } else if (key == "ao_algo") {
-        if (value == "xegtao" || value == "xegtao_full" || value == "2") {
+        if (value == "rtao" || value == "rt" || value == "3") {
+            v.ao_algo = 3;
+        } else if (value == "xegtao" || value == "xegtao_full" || value == "2") {
             v.ao_algo = 2;
         } else {
             // Default & legacy test values (vbao/half/hbao/temporal) map cleanly to VBAO.
@@ -2020,7 +2022,7 @@ void Save() {
     put("ui_upscale", flag(v.ui_upscale.load()));
     put("ui_interp", flag(v.ui_interp.load()));
     put("ssao_quality", flag(v.ssao_quality.load()));
-    put("ao_algo", (v.ao_algo.load() == 2) ? "xegtao" : "vbao");
+    put("ao_algo", (v.ao_algo.load() == 3) ? "rtao" : ((v.ao_algo.load() == 2) ? "xegtao" : "vbao"));
     {
         const int dse = v.dynamic_shadows_enhanced.load();
         put("dynamic_shadows_enhanced", (dse == 3) ? "3" : ((dse >= 1) ? "2" : "0"));

@@ -2248,17 +2248,28 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                 hud_text += rf_line;
             }
             const auto rt_gi = Vulkan::VkRtGiPass::SnapshotStatsGlobal();
-            if (rt_gi.active || rt_gi.vram_bytes > 0u) {
+            if (rt_gi.rtao_active) {
+                char ao_line[256];
+                std::snprintf(
+                    ao_line, sizeof(ao_line),
+                    "RTAO%s: %.2f ms (Tr/Dn/Up %.2f/%.2f/%.2f) | Rays %u | Occ %.0f%% | %.1f MiB\n",
+                    rt_gi.rtao_fused ? " [Fused+GI]" : "", rt_gi.rtao_total_ms,
+                    rt_gi.rtao_trace_ms, rt_gi.rtao_denoise_ms, rt_gi.rtao_upsample_ms,
+                    rt_gi.rtao_rays, rt_gi.ao_occluded_pct,
+                    static_cast<double>(rt_gi.vram_bytes) / (1024.0 * 1024.0));
+                hud_text += ao_line;
+            }
+            if (rt_gi.active || (!rt_gi.rtao_active && rt_gi.vram_bytes > 0u)) {
                 const char* mode_s =
                     (rt_gi.mode >= 2u) ? "High" : (rt_gi.mode == 1u ? "Medium" : "Off");
                 char gi_line[320];
                 std::snprintf(
                     gi_line, sizeof(gi_line),
-                    "RT GI+AO [%s]: %.2f ms (Pre/Tr/Tp/AT/Cmp %.2f/%.2f/%.2f/%.2f/%.2f) | "
-                    "Rays %u [Scr %u Off %u Sky %u] | AO %.0f%% | %.1f MiB\n",
-                    mode_s, rt_gi.total_ms, rt_gi.pre_ms, rt_gi.trace_ms, rt_gi.temporal_ms,
-                    rt_gi.atrous_ms, rt_gi.composite_ms, rt_gi.traced_rays, rt_gi.screen_hits,
-                    rt_gi.offscreen_hits, rt_gi.sky_misses, rt_gi.ao_occluded_pct,
+                    "RT-GI [%s%s]: %.2f ms (Pre/Tr/Tp/AT/Cmp %.2f/%.2f/%.2f/%.2f/%.2f) | "
+                    "Rays %u [Scr %u Off %u Sky %u] | %.1f MiB\n",
+                    mode_s, rt_gi.rtao_fused ? "/Fused" : "", rt_gi.total_ms, rt_gi.pre_ms,
+                    rt_gi.trace_ms, rt_gi.temporal_ms, rt_gi.atrous_ms, rt_gi.composite_ms,
+                    rt_gi.traced_rays, rt_gi.screen_hits, rt_gi.offscreen_hits, rt_gi.sky_misses,
                     static_cast<double>(rt_gi.vram_bytes) / (1024.0 * 1024.0));
                 hud_text += gi_line;
             }
@@ -4684,20 +4695,34 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
                 AppendLogFmt(out, "[RTRefl] mode=OFF (0.00 ms | 0.0 MiB)\n");
             }
             const auto rt_gi = Vulkan::VkRtGiPass::SnapshotStatsGlobal();
-            if (rt_gi.active || rt_gi.vram_bytes > 0u) {
+            if (rt_gi.rtao_active) {
+                AppendLogFmt(
+                    out,
+                    "[RTAO] mode=ON%s | %.2f ms (Trace=%.2f Denoise=%.2f Upsample=%.2f) | "
+                    "Rays=%u | Occ=%.1f%% | SharedPoolVRAM=%.1f MiB\n",
+                    rt_gi.rtao_fused ? "(Fused+GI)" : "(Standalone)", rt_gi.rtao_total_ms,
+                    rt_gi.rtao_trace_ms, rt_gi.rtao_denoise_ms, rt_gi.rtao_upsample_ms,
+                    rt_gi.rtao_rays, rt_gi.ao_occluded_pct,
+                    static_cast<double>(rt_gi.vram_bytes) / (1024.0 * 1024.0));
+            } else {
+                AppendLogFmt(out, "[RTAO] mode=OFF (0.00 ms)\n");
+            }
+            if (rt_gi.active || (!rt_gi.rtao_active && rt_gi.vram_bytes > 0u)) {
                 const char* mode_s =
                     (rt_gi.mode >= 2u) ? "High" : (rt_gi.mode == 1u ? "Medium" : "Off");
                 AppendLogFmt(
                     out,
-                    "[RTGI] mode=%s | %.2f ms (Pre=%.2f Trace=%.2f Temp=%.2f AT=%.2f Comp=%.2f | cpu=%.2f) | "
-                    "Rays=%u [Scr=%u Off=%u Sky=%u] | AO=%.1f%% | VRAM=%.1f MiB\n",
-                    mode_s, rt_gi.total_ms, rt_gi.pre_ms, rt_gi.trace_ms, rt_gi.temporal_ms,
-                    rt_gi.atrous_ms, rt_gi.composite_ms, rt_gi.cpu_ms, rt_gi.traced_rays,
-                    rt_gi.screen_hits, rt_gi.offscreen_hits, rt_gi.sky_misses,
-                    rt_gi.ao_occluded_pct,
-                    static_cast<double>(rt_gi.vram_bytes) / (1024.0 * 1024.0));
+                    "[RTGI] mode=%s%s | %.2f ms (Pre=%.2f Trace=%.2f Temp=%.2f AT=%.2f Comp=%.2f | cpu=%.2f) | "
+                    "PrimaryRays=%u [Scr=%u Off=%u Sky=%u] | VRAM=%.1f MiB\n",
+                    mode_s, rt_gi.rtao_fused ? "(Fused)" : "", rt_gi.total_ms, rt_gi.pre_ms,
+                    rt_gi.trace_ms, rt_gi.temporal_ms, rt_gi.atrous_ms, rt_gi.composite_ms,
+                    rt_gi.cpu_ms, rt_gi.traced_rays, rt_gi.screen_hits, rt_gi.offscreen_hits,
+                    rt_gi.sky_misses, static_cast<double>(rt_gi.vram_bytes) / (1024.0 * 1024.0));
             } else {
-                AppendLogFmt(out, "[RTGI] mode=OFF (0.00 ms | 0.0 MiB)\n");
+                AppendLogFmt(out, "[RTGI] mode=OFF (0.00 ms | %.1f MiB)\n",
+                             rt_gi.rtao_active
+                                 ? (static_cast<double>(rt_gi.vram_bytes) / (1024.0 * 1024.0))
+                                 : 0.0);
             }
         }
     }

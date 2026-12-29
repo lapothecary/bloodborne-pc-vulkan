@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Stage 3C + 3D (v1.3.9-beta): Full-Res Joint-Bilateral Upsample & Art-Direction-Preserving
-// Hardware RTAO + RT-GI Composite onto Pre-VFX HDR.
+// Stage 3D (v1.3.9-beta): Full-Res Joint-Bilateral Upsample & Pure Additive Diffuse RT-GI
+// Composite onto Pre-VFX HDR (ZERO post-lighting AO darkening -> strictly 0 double AO!).
 //
-// Blend equation (`srcColor = ONE`, `dstColor = SRC_ALPHA`, `colorWriteMask = R|G|B`, preserving `dst_a`):
-//   dst_new.rgb = dst_old.rgb * frag_color0.a + frag_color0.rgb
-//     - `frag_color0.a` (`ao_mul` in [0.42 .. 1.0]): luminance-protected world-space RTAO crevice
-//       darkening (grounds dark corners/alcoves/under-floorboards while leaving direct fires &
-//       moonlight highlights untouched + preserving 25-40% Hero Readability Fill on the Hunter!).
-//     - `frag_color0.rgb` (`gi_bounce`): physically grounded 360-deg diffuse bounce modulated by
-//       Bloodborne's G-Buffer diffuse albedo (`g2.rgb * (1 - g0.rgb^2)`) & tunable `pc.intensity`.
+// Blend equation (`srcColor = ONE`, `dstColor = ONE`, `colorWriteMask = R|G|B`, preserving `dst_a`):
+//   dst_new.rgb = dst_old.rgb + gi_bounce
+// Ambient Occlusion (Off / Default / XeGTAO / VBAO / Hardware RTAO) is strictly handled natively
+// at `ps_c45c51cb` -> `R8Unorm [r13+0xc0]` BEFORE `ps_3fe9e964` IBL lighting.
 //
 // Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & 16-bit HDR10 safe.
 #version 460
@@ -18,15 +15,14 @@ precision highp int;
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 frag_color0;
 
-layout(set = 0, binding = 0) uniform texture2D tex_gi_final;  // Half-Res RGBA16F (rgb=GI, a=RTAO)
+layout(set = 0, binding = 0) uniform texture2D tex_gi_final;  // Half-Res B10G11R11F denoised GI
 layout(set = 0, binding = 1) uniform utexture2D tex_half_gbuf;// Half-Res R32Uint (z15 | oct12 | len5)
 layout(set = 0, binding = 2) uniform texture2D tex_depth;     // Full-Res depth
 layout(set = 0, binding = 3) uniform texture2D tex_normal;    // Full-Res world normal
 layout(set = 0, binding = 4) uniform texture2D tex_g0;        // Full-Res spec F0 / lset
 layout(set = 0, binding = 5) uniform texture2D tex_g2;        // Full-Res diffuse albedo
-layout(set = 0, binding = 6) uniform texture2D tex_rad_mip0;  // Half-Res pre-GI HDR luma reference
-layout(set = 0, binding = 7) uniform sampler samp_point;
-layout(set = 0, binding = 8) uniform sampler samp_linear;
+layout(set = 0, binding = 6) uniform sampler samp_point;
+layout(set = 0, binding = 7) uniform sampler samp_linear;
 
 layout(push_constant) uniform RtGiCompPush {
     float inv_half_w;
@@ -34,8 +30,8 @@ layout(push_constant) uniform RtGiCompPush {
     float proj_z;
     float proj_w;
     float intensity;
-    float ao_strength;
-    uint flags; // bit 0 = ao_darken, bit 1 = hero_readability
+    float ao_strength; // unused (reserved for ABI stability; 0 post-lighting AO!)
+    uint flags;        // bit 2 = kRtGiCompFlagSplitRight (Left = Direct | Right = +RT-GI)
     float max_dist;
 } pc;
 
@@ -69,6 +65,10 @@ bool unpack_gbuf(uint packed, out float out_z, out vec3 out_n) {
 }
 
 void main() {
+    if ((pc.flags & 4u) != 0u && uv.x < 0.5) {
+        discard;
+    }
+
     const float d_c = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
     if (d_c <= 0.0 || d_c >= 0.99995) {
         discard;
@@ -83,7 +83,7 @@ void main() {
     const float nl2 = dot(nr, nr);
     const vec3 N_c = (nl2 > 1e-8) ? (nr * inversesqrt(nl2)) : vec3(0.0, 1.0, 0.0);
 
-    // 4-tap Depth + OctNormal Joint-Bilateral Upsample from half-res RT-GI + RTAO (0 OpImageFetch!).
+    // 4-tap Depth + OctNormal Joint-Bilateral Upsample from half-res RT-GI (0 OpImageFetch!).
     const vec2 inv_h = vec2(pc.inv_half_w, pc.inv_half_h);
     const vec2 half_sz = 1.0 / max(inv_h, vec2(1e-6));
     const vec2 hf = uv * half_sz - 0.5;
@@ -102,14 +102,14 @@ void main() {
         (1.0 - f.x) * f.y,         f.x * f.y
     );
 
-    vec4 acc = vec4(0.0);
+    vec3 acc = vec3(0.0);
     float w_sum = 0.0;
     float best_score = 1e9;
-    vec4 best_val = vec4(0.0, 0.0, 0.0, 1.0);
+    vec3 best_val = vec3(0.0);
 
     for (int i = 0; i < 4; ++i) {
         const vec2 huv = (hpts[i] + 0.5) * inv_h;
-        const vec4 val = max(textureLod(sampler2D(tex_gi_final, samp_point), huv, 0.0), vec4(0.0));
+        const vec3 val = max(textureLod(sampler2D(tex_gi_final, samp_point), huv, 0.0).rgb, vec3(0.0));
         const uint hg = textureLod(usampler2D(tex_half_gbuf, samp_point), huv, 0.0).r;
         float z_s;
         vec3 N_s;
@@ -129,9 +129,7 @@ void main() {
         w_sum += w;
     }
 
-    const vec4 gi_ao = (w_sum > 1e-4) ? (acc / w_sum) : best_val;
-    const vec3 gi_irr = max(gi_ao.rgb, vec3(0.0));
-    const float rtao = clamp(gi_ao.a, 0.0, 1.0);
+    const vec3 gi_irr = max((w_sum > 1e-4) ? (acc / w_sum) : best_val, vec3(0.0));
 
     // Bloodborne PBR diffuse bounce reflectance (preserves true blacks while lifting dark Gothic
     // stone/wood/cloth cleanly into physical bounce readability).
@@ -150,23 +148,5 @@ void main() {
         gi_bounce *= (capped / gb_l);
     }
 
-    // Luminance-protected world-space RTAO crevice darkening:
-    // Attenuates Bloodborne's flat baked ambient in occluded corners/crevices without dulling
-    // direct bright lights or crushing the Hunter's black coat into a featureless cutout!
-    float ao_mul = 1.0;
-    if ((pc.flags & 1u) != 0u) {
-        const vec3 cur_hdr = max(textureLod(sampler2D(tex_rad_mip0, samp_linear), uv, 0.0).rgb, vec3(0.0));
-        const float cur_l = dot(cur_hdr, vec3(0.2126, 0.7152, 0.0722));
-        const float direct_protect = 1.0 / (1.0 + cur_l * 2.2);
-        // Hero Readability Guard (Roadmap Sec 1): protect dark near-camera silhouettes (Hunter coat).
-        float min_floor = 0.38;
-        if ((pc.flags & 2u) != 0u) {
-            const float near_hero = 1.0 - smoothstep(2.2, 6.0, z_c);
-            min_floor = mix(0.38, 0.58, near_hero);
-        }
-        const float eff_str = pc.ao_strength * direct_protect * dist_fade;
-        ao_mul = clamp(mix(1.0, max(rtao, min_floor), eff_str), min_floor, 1.0);
-    }
-
-    frag_color0 = vec4(max(gi_bounce, vec3(0.0)), ao_mul);
+    frag_color0 = vec4(max(gi_bounce, vec3(0.0)), 1.0);
 }

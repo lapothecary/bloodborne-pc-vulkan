@@ -28,12 +28,13 @@ enum class RtReflectionsMode : u8 {
     High = 2u,   ///< Full Hardware RT (`rayQueryEXT` on all glossy surfaces with GGX VNDF)
 };
 
-/// Developer Debug visualization modes (`Insert -> Developer Debug -> RT Reflections Debug View`).
+/// Standardized Developer Debug visualization modes (`Insert -> Developer Debug -> RT Reflections Debug View`).
 enum class RtReflectionsDebugMode : u8 {
-    Off = 0u,            ///< Normal game rendering
-    Final = 1u,          ///< Crisp final reflections view (skips DoF for distant inspection)
-    ReflectionsOnly = 2u,///< Isolated denoised HDR reflection buffer
-    HitDistAndMask = 3u, ///< Source mask (Cyan=SSR, Green=RT Screen, Orange=RT Offscreen, Blue=Sky) x hit_dist
+    Off = 0u,             ///< Normal game rendering
+    Final = 1u,           ///< Crisp final reflections view (skips DoF for distant inspection)
+    Split = 2u,           ///< Split screen: Left = Vanilla IBL | Right = RT Reflections (2px divider)
+    ReflectionsOnly = 3u, ///< Isolated denoised HDR reflection buffer
+    HitDistAndMask = 4u,  ///< Source mask (Cyan=SSR, Green=RT Screen, Orange=RT Offscreen, Blue=Sky) x hit_dist
 };
 
 /// Packed 2-bit ray source classification stored in `refl_raw_aux_` bits `[7:6]`.
@@ -80,6 +81,7 @@ inline constexpr u32 kRtReflDenoiseFlagSkipAtrous = 1u << 4u; ///< `BB_RT_REFL_A
 
 /// Bit flags for `RtReflCompPush::flags`.
 inline constexpr u32 kRtReflCompFlagSpecAo = 1u << 0u;
+inline constexpr u32 kRtReflCompFlagSplitRight = 1u << 1u; ///< Split debug: Left = Vanilla IBL | Right = RT Reflections
 
 /// Hard VRAM cap target for Stage 3B at 2560x1440 (`<= 120 MiB`).
 inline constexpr u64 kRtReflVramBudget1440pBytes = 120ull * 1024ull * 1024ull;

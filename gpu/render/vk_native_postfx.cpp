@@ -3298,16 +3298,22 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         const int rt_sh_dbg = (BbSettings::EffectiveRtShadowsMode() > 0)
                                   ? BbSettings::EffectiveRtShadowsDebugMode()
                                   : 0;
+        const int rtao_dbg =
+            BbSettings::EffectiveRtaoEnabled() ? BbSettings::EffectiveRtaoDebugMode() : 0;
         const int rt_refl_dbg = (BbSettings::EffectiveRtReflectionsMode() > 0)
                                     ? BbSettings::EffectiveRtReflectionsDebugMode()
                                     : 0;
         const int rt_gi_dbg =
             (BbSettings::EffectiveRtGiMode() > 0) ? BbSettings::EffectiveRtGiDebugMode() : 0;
+        const vk::ImageView dbg_depth_v = has_depth ? depth_view : VK_NULL_HANDLE;
+        const vk::ImageLayout dbg_depth_l = depth_read_layout;
+        bool xray_rendered = false;
+
         if (rt_dbg_mode > 0 && camera_motion) {
             const auto cam = camera_motion->SnapshotForSsr();
             if (cam.valid && rt_accel->BuildFrame(cam)) {
                 if (reduced_proxy) {
-                    (void)rt_accel->ExecuteDebugView(
+                    xray_rendered = rt_accel->ExecuteDebugView(
                         static_cast<u32>(rt_dbg_mode), cam, hdr_image.info.pixel_format,
                         src_hdr_view, src_hdr_img, src_hdr_layout, render_extent.width,
                         render_extent.height);
@@ -3321,7 +3327,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                     rt_desc.view_info.mapping = vk::ComponentMapping{};
                     const vk::ImageView hdr_rt_view =
                         *texture_cache.FindTexture(hdr_id, rt_desc).image_view;
-                    (void)rt_accel->ExecuteDebugView(
+                    xray_rendered = rt_accel->ExecuteDebugView(
                         static_cast<u32>(rt_dbg_mode), cam, hdr_image.info.pixel_format,
                         hdr_rt_view, VK_NULL_HANDLE, vk::ImageLayout::eColorAttachmentOptimal,
                         render_extent.width, render_extent.height);
@@ -3334,13 +3340,13 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                     src_hdr_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
                 }
             }
-        } else if (rt_sh_dbg > 0 && rt_shadows) {
-            const vk::ImageView dbg_src = (rt_sh_dbg == 1) ? rt_shadows->MoonVisView()
+        } else if (rt_sh_dbg >= 3 && rt_shadows) {
+            const vk::ImageView dbg_src = (rt_sh_dbg == 3) ? rt_shadows->MoonVisView()
                                                            : rt_shadows->LocalVisView();
             const u32 ch_mode = 1u;
             if (dbg_src) {
                 if (reduced_proxy) {
-                    (void)rt_accel->ExecuteExternalDebugBlit(
+                    xray_rendered = rt_accel->ExecuteExternalDebugBlit(
                         dbg_src, ch_mode, hdr_image.info.pixel_format, src_hdr_view, src_hdr_img,
                         src_hdr_layout, render_extent.width, render_extent.height);
                 } else {
@@ -3353,7 +3359,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                     rt_desc.view_info.mapping = vk::ComponentMapping{};
                     const vk::ImageView hdr_rt_view =
                         *texture_cache.FindTexture(hdr_id, rt_desc).image_view;
-                    (void)rt_accel->ExecuteExternalDebugBlit(
+                    xray_rendered = rt_accel->ExecuteExternalDebugBlit(
                         dbg_src, ch_mode, hdr_image.info.pixel_format, hdr_rt_view, VK_NULL_HANDLE,
                         vk::ImageLayout::eColorAttachmentOptimal, render_extent.width,
                         render_extent.height);
@@ -3366,11 +3372,11 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                     src_hdr_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
                 }
             }
-        } else if (rt_refl_dbg >= 2 && rt_reflections && rt_reflections->ExecutedThisFrame()) {
+        } else if (rtao_dbg == 3 && rt_gi && rt_gi->RtaoExecutedThisFrame()) {
             if (reduced_proxy) {
-                (void)rt_reflections->ExecuteDebugBlit(
-                    static_cast<u32>(rt_refl_dbg), hdr_image.info.pixel_format, src_hdr_view,
-                    src_hdr_img, src_hdr_layout, render_extent.width, render_extent.height);
+                xray_rendered = rt_gi->ExecuteRtaoDebugBlit(
+                    hdr_image.info.pixel_format, src_hdr_view, src_hdr_img, src_hdr_layout,
+                    render_extent.width, render_extent.height, dbg_depth_v, dbg_depth_l);
             } else {
                 runtime.Transit(&hdr_image, vk::ImageLayout::eColorAttachmentOptimal,
                                 vk::PipelineStageFlagBits2::eColorAttachmentOutput,
@@ -3381,10 +3387,10 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                 rt_desc.view_info.mapping = vk::ComponentMapping{};
                 const vk::ImageView hdr_rt_view =
                     *texture_cache.FindTexture(hdr_id, rt_desc).image_view;
-                (void)rt_reflections->ExecuteDebugBlit(
-                    static_cast<u32>(rt_refl_dbg), hdr_image.info.pixel_format, hdr_rt_view,
-                    VK_NULL_HANDLE, vk::ImageLayout::eColorAttachmentOptimal,
-                    render_extent.width, render_extent.height);
+                xray_rendered = rt_gi->ExecuteRtaoDebugBlit(
+                    hdr_image.info.pixel_format, hdr_rt_view, VK_NULL_HANDLE,
+                    vk::ImageLayout::eColorAttachmentOptimal, render_extent.width,
+                    render_extent.height, dbg_depth_v, dbg_depth_l);
 
                 runtime.Transit(&hdr_image, vk::ImageLayout::eShaderReadOnlyOptimal,
                                 vk::PipelineStageFlagBits2::eComputeShader |
@@ -3393,13 +3399,13 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                 runtime.FlushBarriers();
                 src_hdr_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
             }
-        } else if (rt_gi_dbg >= 2 && rt_gi && rt_gi->ExecutedThisFrame()) {
-            const float gi_int = BbSettings::EffectiveRtGiIntensity();
+        } else if (rt_refl_dbg >= 3 && rt_reflections && rt_reflections->ExecutedThisFrame()) {
+            // Standardized UI indices (3 = Refl Only, 4 = Hit Dist & Mask) map to shader modes (2, 3).
+            const u32 refl_shader_mode = static_cast<u32>(rt_refl_dbg - 1);
             if (reduced_proxy) {
-                (void)rt_gi->ExecuteDebugBlit(static_cast<u32>(rt_gi_dbg), gi_int,
-                                              hdr_image.info.pixel_format, src_hdr_view,
-                                              src_hdr_img, src_hdr_layout, render_extent.width,
-                                              render_extent.height);
+                xray_rendered = rt_reflections->ExecuteDebugBlit(
+                    refl_shader_mode, hdr_image.info.pixel_format, src_hdr_view, src_hdr_img,
+                    src_hdr_layout, render_extent.width, render_extent.height);
             } else {
                 runtime.Transit(&hdr_image, vk::ImageLayout::eColorAttachmentOptimal,
                                 vk::PipelineStageFlagBits2::eColorAttachmentOutput,
@@ -3410,11 +3416,138 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                 rt_desc.view_info.mapping = vk::ComponentMapping{};
                 const vk::ImageView hdr_rt_view =
                     *texture_cache.FindTexture(hdr_id, rt_desc).image_view;
-                (void)rt_gi->ExecuteDebugBlit(static_cast<u32>(rt_gi_dbg), gi_int,
-                                              hdr_image.info.pixel_format, hdr_rt_view,
-                                              VK_NULL_HANDLE,
-                                              vk::ImageLayout::eColorAttachmentOptimal,
-                                              render_extent.width, render_extent.height);
+                xray_rendered = rt_reflections->ExecuteDebugBlit(
+                    refl_shader_mode, hdr_image.info.pixel_format, hdr_rt_view, VK_NULL_HANDLE,
+                    vk::ImageLayout::eColorAttachmentOptimal, render_extent.width,
+                    render_extent.height);
+
+                runtime.Transit(&hdr_image, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                vk::PipelineStageFlagBits2::eComputeShader |
+                                    vk::PipelineStageFlagBits2::eFragmentShader,
+                                vk::AccessFlagBits2::eShaderRead);
+                runtime.FlushBarriers();
+                src_hdr_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            }
+        } else if (rt_gi_dbg >= 3 && rt_gi && rt_gi->ExecutedThisFrame()) {
+            const float gi_int = BbSettings::EffectiveRtGiIntensity();
+            if (reduced_proxy) {
+                xray_rendered = rt_gi->ExecuteDebugBlit(
+                    static_cast<u32>(rt_gi_dbg), gi_int, hdr_image.info.pixel_format, src_hdr_view,
+                    src_hdr_img, src_hdr_layout, render_extent.width, render_extent.height,
+                    dbg_depth_v, dbg_depth_l);
+            } else {
+                runtime.Transit(&hdr_image, vk::ImageLayout::eColorAttachmentOptimal,
+                                vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                vk::AccessFlagBits2::eColorAttachmentWrite);
+                runtime.FlushBarriers();
+
+                VideoCore::TextureCache::ImageDesc rt_desc = hdr_desc;
+                rt_desc.view_info.mapping = vk::ComponentMapping{};
+                const vk::ImageView hdr_rt_view =
+                    *texture_cache.FindTexture(hdr_id, rt_desc).image_view;
+                xray_rendered = rt_gi->ExecuteDebugBlit(
+                    static_cast<u32>(rt_gi_dbg), gi_int, hdr_image.info.pixel_format, hdr_rt_view,
+                    VK_NULL_HANDLE, vk::ImageLayout::eColorAttachmentOptimal, render_extent.width,
+                    render_extent.height, dbg_depth_v, dbg_depth_l);
+
+                runtime.Transit(&hdr_image, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                vk::PipelineStageFlagBits2::eComputeShader |
+                                    vk::PipelineStageFlagBits2::eFragmentShader,
+                                vk::AccessFlagBits2::eShaderRead);
+                runtime.FlushBarriers();
+                src_hdr_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            }
+        }
+
+        // Zero-shader crisp 2px warm-gold vertical center Split divider (shared by all 4 RT Split views).
+        const bool any_rt_split =
+            !xray_rendered &&
+            ((rt_sh_dbg == 2 && rt_shadows) ||
+             (rtao_dbg == 2 && rt_gi && rt_gi->RtaoExecutedThisFrame()) ||
+             (rt_refl_dbg == 2 && rt_reflections && rt_reflections->ExecutedThisFrame()) ||
+             (rt_gi_dbg == 2 && rt_gi && rt_gi->ExecutedThisFrame()));
+        if (any_rt_split && render_extent.width >= 4u && render_extent.height >= 4u) {
+            const u32 rw = render_extent.width;
+            const u32 rh = render_extent.height;
+            const s32 line_x = static_cast<s32>(rw / 2u) - 1;
+            auto draw_split_line = [&](vk::ImageView rt_view, vk::Image px_img,
+                                       vk::ImageLayout px_restore) {
+                scheduler.Record([rt_view, px_img, px_restore, rw, rh,
+                                  line_x](vk::CommandBuffer cmd) {
+                    const vk::ImageSubresourceRange rng{vk::ImageAspectFlagBits::eColor, 0u, 1u,
+                                                        0u, 1u};
+                    if (px_img && px_restore != vk::ImageLayout::eColorAttachmentOptimal) {
+                        const vk::ImageMemoryBarrier2 to_att{
+                            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                            .srcAccessMask = vk::AccessFlagBits2::eMemoryRead |
+                                             vk::AccessFlagBits2::eMemoryWrite,
+                            .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                            .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
+                                             vk::AccessFlagBits2::eColorAttachmentWrite,
+                            .oldLayout = px_restore,
+                            .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                            .image = px_img,
+                            .subresourceRange = rng,
+                        };
+                        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1u,
+                                              .pImageMemoryBarriers = &to_att});
+                    }
+                    const vk::RenderingAttachmentInfo ca{
+                        .imageView = rt_view,
+                        .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                        .loadOp = vk::AttachmentLoadOp::eLoad,
+                        .storeOp = vk::AttachmentStoreOp::eStore,
+                    };
+                    cmd.beginRendering({
+                        .renderArea = {{0, 0}, {rw, rh}},
+                        .layerCount = 1u,
+                        .colorAttachmentCount = 1u,
+                        .pColorAttachments = &ca,
+                    });
+                    const vk::ClearAttachment clr_att{
+                        .aspectMask = vk::ImageAspectFlagBits::eColor,
+                        .colorAttachment = 0u,
+                        .clearValue =
+                            vk::ClearColorValue{std::array<float, 4>{0.85f, 0.72f, 0.22f, 1.0f}},
+                    };
+                    const vk::ClearRect clr_rect{
+                        .rect = {{line_x, 0}, {2u, rh}},
+                        .baseArrayLayer = 0u,
+                        .layerCount = 1u,
+                    };
+                    cmd.clearAttachments(1u, &clr_att, 1u, &clr_rect);
+                    cmd.endRendering();
+                    if (px_img && px_restore != vk::ImageLayout::eColorAttachmentOptimal) {
+                        const vk::ImageMemoryBarrier2 restore{
+                            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+                            .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                            .newLayout = px_restore,
+                            .image = px_img,
+                            .subresourceRange = rng,
+                        };
+                        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1u,
+                                              .pImageMemoryBarriers = &restore});
+                    }
+                });
+            };
+            if (reduced_proxy) {
+                draw_split_line(src_hdr_view, src_hdr_img, src_hdr_layout);
+            } else {
+                runtime.Transit(&hdr_image, vk::ImageLayout::eColorAttachmentOptimal,
+                                vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                vk::AccessFlagBits2::eColorAttachmentRead |
+                                    vk::AccessFlagBits2::eColorAttachmentWrite);
+                runtime.FlushBarriers();
+
+                VideoCore::TextureCache::ImageDesc rt_desc = hdr_desc;
+                rt_desc.view_info.mapping = vk::ComponentMapping{};
+                const vk::ImageView hdr_rt_view =
+                    *texture_cache.FindTexture(hdr_id, rt_desc).image_view;
+                draw_split_line(hdr_rt_view, VK_NULL_HANDLE,
+                                vk::ImageLayout::eColorAttachmentOptimal);
 
                 runtime.Transit(&hdr_image, vk::ImageLayout::eShaderReadOnlyOptimal,
                                 vk::PipelineStageFlagBits2::eComputeShader |
@@ -3480,6 +3613,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const bool rt_bvh_debug_on =
         (BbSettings::EffectiveRtBvhDebugMode() != 0) ||
         (BbSettings::EffectiveRtShadowsMode() > 0 && BbSettings::EffectiveRtShadowsDebugMode() != 0) ||
+        (BbSettings::EffectiveRtaoEnabled() && BbSettings::EffectiveRtaoDebugMode() != 0) ||
         (BbSettings::EffectiveRtReflectionsMode() > 0 &&
          BbSettings::EffectiveRtReflectionsDebugMode() != 0) ||
         (BbSettings::EffectiveRtGiMode() > 0 && BbSettings::EffectiveRtGiDebugMode() != 0);

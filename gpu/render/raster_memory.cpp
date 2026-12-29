@@ -2549,13 +2549,14 @@ bool Rasterizer::DrawCsmNormalShadow(const GraphicsPipeline* pipeline,
     constexpr int kTexelX10 = 22;
     constexpr int kMode = 0;
 
+    const bool rt_moon_split = rt_moon_ok && (BbSettings::EffectiveRtShadowsDebugMode() == 2);
     Shader::PushData csm_push = push_data;
     csm_push.buf_offsets[32] = static_cast<u8>(csm_dyn_mask);
     csm_push.buf_offsets[33] = static_cast<u8>(y_flip);
     csm_push.buf_offsets[34] = static_cast<u8>(1 + kWorldMm);
     csm_push.buf_offsets[35] = static_cast<u8>(1 + kTexelX10);
     csm_push.buf_offsets[36] = static_cast<u8>(kMode);
-    csm_push.buf_offsets[37] = rt_moon_ok ? 1u : 0u;
+    csm_push.buf_offsets[37] = rt_moon_ok ? (rt_moon_split ? 3u : 1u) : 0u;
 
     scheduler.Record([normal_pipe, normal_layout, csm_push, bufs, imgs](vk::CommandBuffer cmdbuf) {
         std::array<vk::WriteDescriptorSet, 9> writes{{
@@ -4371,6 +4372,7 @@ void Rasterizer::TryExecuteClusteredLightShadeAfterIbl(const vk::ImageView ps_im
         in.rt_local_diff_view = rt_shadows->LocalVisView();
         in.rt_local_spec_view = vk::ImageView{};
         in.use_rt_local_shadows = true;
+        in.rt_local_split_right = (BbSettings::EffectiveRtShadowsDebugMode() == 2);
     }
     in.ssbo1_info = buffer_infos[0];
     in.d0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;

@@ -26,11 +26,13 @@ enum class RtShadowsMode : u8 {
     High = 2,   ///< Full-res Hybrid Moon + Local Top-1 (+30% RIS 2nd ray) + 3-pass 5-tap SVGF
 };
 
-/// Developer Debug visualization modes for RT Shadows (`Insert -> Developer Debug`).
+/// Standardized Developer Debug visualization modes for RT Shadows (`Insert -> Developer Debug`).
 enum class RtShadowsDebugMode : u8 {
-    Final = 0,       ///< Normal gameplay composite
-    MoonVis = 1,     ///< Visualize denoised Moon RT shadow visibility [0..1]
-    LocalVis = 2,    ///< Visualize denoised Local Light RT shadow visibility [0..1]
+    Off = 0,      ///< Normal gameplay composite
+    Final = 1,    ///< Crisp final composite (skips DoF)
+    Split = 2,    ///< Split screen: Left = Vanilla Shadows | Right = RT Shadows (2px divider)
+    MoonVis = 3,  ///< Visualize denoised Moon RT shadow visibility [0..1]
+    LocalVis = 4, ///< Visualize denoised Local Light RT shadow visibility [0..1]
 };
 
 /// Default TLAS cross-fade range for Moon shadows (matches `kRtTlasRadiusMeters = 192 m`).

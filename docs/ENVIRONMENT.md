@@ -100,7 +100,8 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_REACTIVE_SCALE` | reactive mask scale (the menu's) |
 | `BB_REACTIVE_THRESHOLD` | reactive mask threshold (the menu's) |
 | `BB_RENDER_RES` | =WxH: render resolution through the startup patch (compatibility) |
-| `BB_RT_GI` | =0 / off / medium / high (or 0..2): Hardware RTAO + Hardware RT-GI (default 0; =0 acts as hard kill-switch) |
+| `BB_RTAO` | =0 / off: kill-switch disabling Hardware RTAO (falls back to VBAO when Ambient Occlusion is set to RTAO) |
+| `BB_RT_GI` | =0 / off / medium / high (or 0..2): Hardware Ray-Traced Global Illumination (default 0; =0 acts as hard kill-switch) |
 | `BB_RT_GI_INTENSITY` | =0.20..2.00: Hardware RT-GI indirect bounce intensity multiplier (default 1.00) |
 | `BB_RT_REFLECTIONS` | =0 / off / medium / high (or 0..2): Hardware Ray-Traced Reflections (default 0; =0 acts as hard kill-switch) |
 | `BB_RT_SHADOWS` | =0 / off / medium / high (or 0..2): Hardware Ray-Traced Shadows for Moon and unlimited local lights (default 0; =0 acts as hard kill-switch) |

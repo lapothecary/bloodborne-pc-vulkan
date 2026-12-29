@@ -2351,6 +2351,65 @@ int main() {
     BbUnifiedBisect::ResetAllDrawsTempToggles(s);
     assert(!s.dbg_bisect_skip_volumetric_fog.load());
 
+    // Stage 3C+3D (v1.3.9-beta): Separated Hardware RTAO, unified Reflections/GI UI & standardized Debug Views.
+    s.hw_rt_available.store(true, std::memory_order_release);
+    BbSettings::SetAoMode(2);
+    s.ao_algo.store(3, std::memory_order_relaxed);
+    assert(BbSettings::EffectiveAoAlgorithm() == 3);
+    assert(BbSettings::EffectiveRtaoEnabled());
+    BbSettings::Save();
+    assert(Read(path).find("ao_algo=rtao\n") != std::string::npos);
+    s.ao_algo.store(1, std::memory_order_relaxed);
+    BbSettings::Load();
+    assert(s.ao_algo.load() == 3);
+    // Graceful non-RT fallback: RTAO falls back to VBAO when hw_rt_available is false.
+    s.hw_rt_available.store(false, std::memory_order_release);
+    assert(BbSettings::EffectiveAoAlgorithm() == 1);
+    assert(!BbSettings::EffectiveRtaoEnabled());
+    s.hw_rt_available.store(true, std::memory_order_release);
+
+    // Unified Reflections UI index: 0=Off, 1=SSR Std, 2=SSR Ultra, 3=RT Med, 4=RT High
+    BbSettings::SetReflectionsUiIndex(3);
+    assert(BbSettings::EffectiveReflectionsUiIndex() == 3);
+    assert(BbSettings::EffectiveRtReflectionsMode() == 1);
+    assert(BbSettings::EffectiveSsrMode() == 0);
+    BbSettings::SetReflectionsUiIndex(2);
+    assert(BbSettings::EffectiveReflectionsUiIndex() == 2);
+    assert(BbSettings::EffectiveRtReflectionsMode() == 0);
+    assert(BbSettings::EffectiveSsrMode() == 2);
+    BbSettings::SetReflectionsUiIndex(0);
+    assert(BbSettings::EffectiveReflectionsUiIndex() == 0);
+
+    // Unified Global Illumination UI index: 0=Off, 1=SSGI, 2=RT-GI Med, 3=RT-GI High
+    BbSettings::SetGiUiIndex(1);
+    assert(BbSettings::EffectiveGiUiIndex() == 1);
+    assert(s.ssgi_enabled.load());
+    assert(BbSettings::EffectiveRtGiMode() == 0);
+    BbSettings::SetUnifiedGiIntensityPercent(150);
+    assert(BbSettings::EffectiveUnifiedGiIntensityPercent() == 150);
+    BbSettings::SetGiUiIndex(2);
+    assert(BbSettings::EffectiveGiUiIndex() == 2);
+    assert(!s.ssgi_enabled.load());
+    assert(BbSettings::EffectiveRtGiMode() == 1);
+    BbSettings::SetUnifiedGiIntensityPercent(135);
+    assert(BbSettings::EffectiveUnifiedGiIntensityPercent() == 135);
+    BbSettings::SetGiUiIndex(0);
+    assert(BbSettings::EffectiveGiUiIndex() == 0);
+
+    // Standardized Debug View clamps: Shadows 0..4, RTAO 0..3, Reflections 0..4, RT-GI 0..4
+    assert(BbSettings::ClampRtShadowsDebugMode(-1) == 0);
+    assert(BbSettings::ClampRtShadowsDebugMode(4) == 4);
+    assert(BbSettings::ClampRtShadowsDebugMode(9) == 4);
+    assert(BbSettings::ClampRtaoDebugMode(-1) == 0);
+    assert(BbSettings::ClampRtaoDebugMode(3) == 3);
+    assert(BbSettings::ClampRtaoDebugMode(4) == 3);
+    assert(BbSettings::ClampRtReflectionsDebugMode(-1) == 0);
+    assert(BbSettings::ClampRtReflectionsDebugMode(4) == 4);
+    assert(BbSettings::ClampRtReflectionsDebugMode(5) == 4);
+    assert(BbSettings::ClampRtGiDebugMode(-1) == 0);
+    assert(BbSettings::ClampRtGiDebugMode(4) == 4);
+    assert(BbSettings::ClampRtGiDebugMode(5) == 4);
+
     unlink(path);
     std::puts("PASS: settings save keeps other keys, menu position, menu language, controls, HDR10, camera FOV/distance, and native CSOptionsData");
 }

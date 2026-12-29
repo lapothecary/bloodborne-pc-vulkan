@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Stage 3C + 3D (v1.3.9-beta): Hardware Ray-Traced Diffuse GI + World-Space RTAO Tracer.
+// Stage 3D (v1.3.9-beta): Pure Hardware Ray-Traced Diffuse GI Tracer (`VK_KHR_ray_query`).
 //
 // Features:
 //   - Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & HDR10 safe.
 //   - `Set 0` (RT-GI inputs/outputs), `Set 1` (empty), `Set 2` (`VkBindlessRegistry` textures/mats).
-//   - Medium: half-res 2x1 checkerboard (1 cosine-hemisphere ray -> simultaneous RT-GI + RTAO).
-//   - High: full half-res (1 cosine-hemisphere GI+RTAO ray + 1 complementary 2.4m RTAO ray +
-//     1-tap opaque Moon shadow ray on off-screen `P_hit`).
-//   - Dual-source hit radiance:
-//       * On-screen hits validated against current depth reuse `rad_pyramid_` (capturing the
-//         glowing Astral Clockface, bonfire flames, emissive lamps & full direct lighting!).
-//       * Off-screen / behind-camera / behind-pillar hits evaluate `Bindless Set 2` coarse diffuse
-//         albedo (MIP 3.5) + LDS-preloaded 48 live `VkClusteredLightPass` fires/lanterns + live
-//         `ps_d92266b9` Moon/Fill + `GPARAM` ambient floor!
-//       * Sky misses sample Bloodborne's live `GPARAM` sky dome + directional Moon hemisphere glow!
+//   - Fused RTAO + RT-GI (`kFlagUseCachedGiHit`): consumes the compact 64-bit `RG32Uint` hit record
+//     written by `rt_rtao_trace.comp` at `ps_c45c51cb` with ZERO duplicate primary BVH traversal,
+//     ZERO BDA vertex reads, and ZERO Bindless albedo texture fetches!
+//   - Standalone RT-GI (when AO is Off/Default/XeGTAO/VBAO): traces 1 cosine-hemisphere GI ray
+//     with depth-reconstructed `N_geo` anti-self-intersection guard.
+//   - Dual-source hit radiance + `R8Uint` `dst_gi_src` debug mask:
+//       * `1u` Green: Smart Screen-Space HDR Reuse (`rad_pyramid_`: Clockface, flames, emissives)
+//       * `2u` Blue:  360-deg Off-Screen / Behind-Camera Analytical (`Bindless` + 96 LDS lights + 36m Moon)
+//       * `3u` Yellow: Live GPARAM Night Sky Dome + Moon Glow Miss
 #version 460
 #extension GL_EXT_ray_query : require
 #extension GL_GOOGLE_include_directive : require
@@ -40,7 +39,7 @@ const uint kFlagHasFogCb         = 1u << 3u;
 const uint kFlagHasClusterLights = 1u << 4u;
 const uint kFlagSkipRayQuery     = 1u << 5u;
 const uint kFlagMoonShadowRay    = 1u << 6u;
-const uint kFlagExtraAoRay       = 1u << 7u;
+const uint kFlagUseCachedGiHit   = 1u << 7u;
 
 struct GpuClusteredLight {
     vec4 pos_view_radius;      // +0x00: .xyz = View-space pos, .w = radius
@@ -87,10 +86,12 @@ layout(set = 0, binding = 10, std430) readonly buffer DirLightCbBuf {
 layout(set = 0, binding = 11, std430) readonly buffer FogCbBuf {
     uint data[];
 } fog_cb;
-layout(set = 0, binding = 12, rgba16f) uniform writeonly image2D dst_raw_gi;
+layout(set = 0, binding = 12, r11f_g11f_b10f) uniform writeonly image2D dst_raw_gi;
 layout(set = 0, binding = 13, std430) buffer RtGiStatsBuf {
-    uint counters[8];
+    uint counters[8]; // [0]=traced_rays, [1]=screen_hits, [2]=offscreen_hits, [3]=sky_misses, [4]=fused_hits
 } stats_buf;
+layout(set = 0, binding = 14) uniform utexture2D tex_gi_hit_cache; // RG32Uint from rt_rtao_trace
+layout(set = 0, binding = 15, r8ui) uniform writeonly uimage2D dst_gi_src;
 
 layout(set = 2, binding = 0) uniform texture2D g_bindless_textures[];
 layout(set = 2, binding = 1) uniform sampler g_bindless_samplers[];
@@ -142,7 +143,6 @@ void build_onb(vec3 n, out vec3 b1, out vec3 b2) {
     b2 = vec3(b, s + n.y * n.y * a, -n.y);
 }
 
-// Low-discrepancy spatial hash + R2 golden-ratio temporal sequence (zero repeating grid patterns).
 vec2 blue_noise_2d(uvec2 p, uint frame_idx) {
     const float ign0 = fract(52.9829189 * fract(dot(vec2(p), vec2(0.06711056, 0.00583715))));
     const float ign1 = fract(52.9829189 * fract(dot(vec2(p.yx + uvec2(17u, 31u)),
@@ -163,10 +163,23 @@ vec3 sample_cosine_hemisphere(vec3 N, vec2 xi) {
     return rt_safe_normalize(T * x + B * y + N * z);
 }
 
-// Reconstructs true geometric surface normal `N_geo` from 4 full-res depth neighbors (0 OpImageFetch!).
-// Prevents carved normal-map grooves on flat flagstones and cloth wrinkles from tilting hemisphere
-// rays below the real 3D triangle plane (eliminating black RTAO self-intersection cracks & glowing
-// GI self-hit seams on flat floors!).
+vec3 unpack_oct8x2(uint bits16) {
+    const vec2 f = unpackSnorm4x8(bits16 & 0xFFFFu).xy;
+    vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    if (n.z < 0.0) {
+        const vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    return rt_safe_normalize(n);
+}
+
+vec3 unpack_rgb565_sqrt(uint bits16) {
+    const vec3 s = vec3(float((bits16 >> 11u) & 31u) * (1.0 / 31.0),
+                        float((bits16 >> 5u) & 63u) * (1.0 / 63.0),
+                        float(bits16 & 31u) * (1.0 / 31.0));
+    return s * s;
+}
+
 vec3 reconstruct_geo_normal(vec2 uv, float dc, float zc, vec3 P_ws, vec3 V_ws, vec3 N_bump) {
     const vec2 du = vec2(u.prev_inv_dims.x, 0.0);
     const vec2 dv = vec2(0.0, u.prev_inv_dims.y);
@@ -276,15 +289,6 @@ vec3 soft_compress_firefly(vec3 c, float max_lum) {
     return min(c, vec3(24.0));
 }
 
-float eval_rtao_from_dist(bool hit, float hit_t, float ao_radius) {
-    if (!hit || hit_t >= ao_radius) {
-        return 1.0;
-    }
-    const float x = clamp(hit_t / max(ao_radius, 0.05), 0.0, 1.0);
-    // Smooth crevice contact curve: crisp dark contact at 0..0.4 m, gentle release toward 2.4 m.
-    return x * x * (3.0 - 2.0 * x);
-}
-
 void main() {
     const uint lid = gl_LocalInvocationIndex;
     if (lid == 0u) {
@@ -295,8 +299,6 @@ void main() {
     }
     barrier();
 
-    // Preload up to 96 live non-muted lights into LDS in 2 coalesced passes across 64 threads
-    // (covers 100% of Oedon Chapel's 92 candles/torches & Astral Clocktower's 74 lights!).
     if ((u.params0.x & kFlagHasClusterLights) != 0u) {
         const uint max_scan = min(min(u.params0.z, u.params1.z), 96u);
         for (uint idx = lid; idx < max_scan; idx += 64u) {
@@ -316,11 +318,14 @@ void main() {
     const bool full_half = (u.params0.x & kFlagFullHalfRes) != 0u;
     const bool is_traced = in_bounds && (full_half || (((hpx.x + hpx.y) & 1u) == (u.params1.w & 1u)));
 
-    if (is_traced) {
+    if (in_bounds && !is_traced) {
+        imageStore(dst_gi_src, ivec2(hpx), uvec4(0u));
+    } else if (is_traced) {
         const vec2 uv = (vec2(hpx) + 0.5) * u.cur_jitter_inv_half.zw;
         const float d_c = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
         if (d_c <= 0.0 || d_c >= 0.99995) {
             imageStore(dst_raw_gi, ivec2(hpx), vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(dst_gi_src, ivec2(hpx), uvec4(0u));
         } else {
             const float z_c = safe_linear_z(d_c);
             const vec2 scene_uv = uv - u.cur_jitter_inv_half.xy;
@@ -342,98 +347,70 @@ void main() {
                 N_ws = rt_safe_normalize(N_ws + V_ws * (0.04 - ndv));
             }
             const vec3 N_geo = reconstruct_geo_normal(uv, d_c, z_c, P_ws, V_ws, N_ws);
-            // Blend geometric + shading normal for hemisphere orientation, then strictly clamp
-            // every ray above the true geometric triangle plane (zero normal-map self-hits!).
-            const vec3 N_hemi = rt_safe_normalize(mix(N_geo, N_ws, 0.50));
 
             const float g0_a = textureLod(sampler2D(tex_g0, samp_point), uv, 0.0).a;
             const uint lset = uint(clamp(int(floor(g0_a * 255.0 + 0.5)), 0, 255));
             vec3 L0_dir, D0_col, L1_dir, D1_col, fog_sky_col;
             read_zone_lighting(lset, L0_dir, D0_col, L1_dir, D1_col, fog_sky_col);
 
-            const vec2 xi = blue_noise_2d(hpx, u.params0.y);
-            const vec3 ray_dir = clamp_above_geo_plane(sample_cosine_hemisphere(N_hemi, xi), N_geo);
-            const float origin_bias = clamp(0.032 + z_c * 0.0025, 0.032, 0.18);
-            const vec3 ray_orig = P_ws + N_geo * origin_bias + V_ws * (origin_bias * 0.22);
-
-            const float ao_radius = u.tunings.x;
             const float max_dist = u.tunings.y;
             const float sky_scale = u.tunings.z;
             const float firefly_clamp = u.tunings.w;
+            const bool use_cached = (u.params0.x & kFlagUseCachedGiHit) != 0u;
 
             vec3 gi_rad = vec3(0.0);
-            float rtao = 1.0;
+            uint src_tag = 0u;
 
             if ((u.params0.x & kFlagSkipRayQuery) == 0u) {
-                atomicAdd(sh_cnt[0], 1u);
+                bool valid_sample = false;
+                bool hit = false;
+                float hit_t = max_dist;
+                vec3 ray_dir = N_geo;
+                vec3 ray_orig = P_ws;
+                vec3 cached_N_hit = vec3(0.0, 1.0, 0.0);
+                vec3 cached_albedo = vec3(0.18, 0.17, 0.16);
 
-                rayQueryEXT rq;
-                rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT, 0xFFu,
-                                      ray_orig, 0.005, ray_dir, max_dist);
-                while (rayQueryProceedEXT(rq)) {
-                }
-
-                const bool hit =
-                    (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT);
-                const float hit_t = hit ? rayQueryGetIntersectionTEXT(rq, true) : max_dist;
-                rtao = eval_rtao_from_dist(hit, hit_t, ao_radius);
-
-                // High mode: 2nd complementary short-range (2.4 m) RTAO ray for 2-spp razor-sharp
-                // architectural crevice occlusion with near-zero BVH cost (short Tmax).
-                if ((u.params0.x & kFlagExtraAoRay) != 0u) {
-                    const vec2 xi2 = vec2(fract(xi.x + 0.5), fract(xi.y + 0.381966));
-                    const vec3 ao_dir = clamp_above_geo_plane(sample_cosine_hemisphere(N_hemi, xi2), N_geo);
-                    rayQueryEXT rq_ao;
-                    rayQueryInitializeEXT(rq_ao, u_tlas, gl_RayFlagsOpaqueEXT, 0xFFu,
-                                          ray_orig, 0.005, ao_dir, ao_radius);
-                    while (rayQueryProceedEXT(rq_ao)) {
-                    }
-                    const bool ao_hit = (rayQueryGetIntersectionTypeEXT(rq_ao, true) ==
-                                         gl_RayQueryCommittedIntersectionTriangleEXT);
-                    const float ao_t = ao_hit ? rayQueryGetIntersectionTEXT(rq_ao, true) : ao_radius;
-                    rtao = 0.5 * (rtao + eval_rtao_from_dist(ao_hit, ao_t, ao_radius));
-                }
-
-                if (rtao < 0.85) {
-                    atomicAdd(sh_cnt[4], 1u);
-                }
-
-                if (hit) {
-                    const vec3 P_hit = ray_orig + ray_dir * hit_t;
-
-                    // 1. Smart Screen-Space HDR Reuse: captures Astral Clockface window glow,
-                    //    burning bonfire flames, emissive lamps & full current-frame lighting!
-                    //    Require `hit_t >= 0.16` + front-facing screen normal to prevent micro
-                    //    self-hit feedback loops on curved cloth & flagstone grooves!
-                    bool used_screen = false;
-                    vec2 hit_uv;
-                    float hit_z;
-                    if (hit_t >= 0.16 && project_world_to_uvz(P_hit, hit_uv, hit_z) &&
-                        hit_uv.x > 0.015 && hit_uv.x < 0.985 &&
-                        hit_uv.y > 0.015 && hit_uv.y < 0.985) {
-                        const float d_scr = textureLod(sampler2D(tex_depth, samp_point), hit_uv, 0.0).r;
-                        if (d_scr > 0.0 && d_scr < 0.99995) {
-                            const float z_scr = safe_linear_z(d_scr);
-                            const float rel_dz = abs(z_scr - hit_z) / max(hit_z, 0.5);
-                            if (rel_dz < 0.10) {
-                                const vec3 n_scr_raw =
-                                    textureLod(sampler2D(tex_normal, samp_point), hit_uv, 0.0).rgb * 2.0 - 1.0;
-                                const vec3 n_scr = rt_safe_normalize(n_scr_raw);
-                                if (dot(n_scr, -ray_dir) > -0.15) {
-                                    const float mip = clamp(log2(max(hit_t * 0.45, 1.0)),
-                                                            0.0, float(u.params1.y));
-                                    gi_rad = textureLod(sampler2D(tex_rad_pyramid, samp_linear),
-                                                        hit_uv, mip).rgb;
-                                    used_screen = true;
-                                    atomicAdd(sh_cnt[1], 1u);
-                                }
+                if (use_cached) {
+                    // Zero-duplicate-ray fused path: consume 64-bit RG32Uint hit record from RTAO!
+                    const uvec2 pkt = textureLod(usampler2D(tex_gi_hit_cache, samp_point), uv, 0.0).rg;
+                    if (pkt.x != 0u) {
+                        const float ct = unpackHalf2x16(pkt.x & 0xFFFFu).x;
+                        if (ct != 0.0) {
+                            valid_sample = true;
+                            ray_dir = unpack_oct8x2(pkt.x >> 16u);
+                            const float abs_ndv = max(dot(N_geo, V_ws), 0.04);
+                            const float base_bias = clamp(0.006 + z_c * 0.0020, 0.006, 0.14);
+                            const float graze_mul = mix(2.2, 1.0, smoothstep(0.10, 0.45, abs_ndv));
+                            const float origin_bias = base_bias * graze_mul;
+                            ray_orig = P_ws + N_geo * origin_bias + V_ws * (origin_bias * 0.25);
+                            hit = (ct > 0.0);
+                            hit_t = hit ? ct : max_dist;
+                            if (hit) {
+                                cached_N_hit = unpack_oct8x2(pkt.y & 0xFFFFu);
+                                cached_albedo = unpack_rgb565_sqrt(pkt.y >> 16u);
                             }
+                            atomicAdd(sh_cnt[4], 1u);
                         }
                     }
+                } else {
+                    // Standalone RT-GI path (AO = Off/Default/XeGTAO/VBAO): trace 1 primary GI ray.
+                    valid_sample = true;
+                    atomicAdd(sh_cnt[0], 1u);
+                    const vec3 N_hemi = rt_safe_normalize(mix(N_geo, N_ws, 0.50));
+                    const vec2 xi = blue_noise_2d(hpx, u.params0.y);
+                    ray_dir = clamp_above_geo_plane(sample_cosine_hemisphere(N_hemi, xi), N_geo);
+                    const float origin_bias = clamp(0.024 + z_c * 0.0022, 0.024, 0.16);
+                    ray_orig = P_ws + N_geo * origin_bias + V_ws * (origin_bias * 0.22);
 
-                    // 2. Full 360-deg Off-Screen / Behind-Camera / Disoccluded Analytical P_hit Shading!
-                    if (!used_screen) {
-                        atomicAdd(sh_cnt[2], 1u);
+                    rayQueryEXT rq;
+                    rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT, 0xFFu,
+                                          ray_orig, 0.004, ray_dir, max_dist);
+                    while (rayQueryProceedEXT(rq)) {
+                    }
+                    hit = (rayQueryGetIntersectionTypeEXT(rq, true) ==
+                           gl_RayQueryCommittedIntersectionTriangleEXT);
+                    if (hit) {
+                        hit_t = rayQueryGetIntersectionTEXT(rq, true);
                         const uint custom_idx =
                             uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true)) & 0x00FFFFFFu;
                         const uint prim_id = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
@@ -441,9 +418,7 @@ void main() {
                         const mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
                         const RtInstanceMeta m = metas[custom_idx];
                         const RtHitSurface hs = rt_eval_hit_surface(m, prim_id, bary_uv, o2w, ray_dir, 0.0);
-                        const vec3 N_hit = hs.has_smooth_normal ? hs.smooth_normal : hs.geom_normal;
-
-                        vec3 hit_albedo = vec3(0.18, 0.17, 0.16);
+                        cached_N_hit = hs.has_smooth_normal ? hs.smooth_normal : hs.geom_normal;
                         if ((u.params0.x & kFlagHasBindless) != 0u && m.material_id > 0u) {
                             const RtGpuMaterialEntry mat = materials[m.material_id];
                             const uint diff_slot = rt_mat_tex_slot(mat, 0u);
@@ -455,74 +430,111 @@ void main() {
                                     sampler2D(g_bindless_textures[nonuniformEXT(diff_slot)],
                                               g_bindless_samplers[nonuniformEXT(samp_idx)]),
                                     uv_h, mip_h).rgb;
-                                hit_albedo = clamp(raw_alb * max(mat.albedo_scale.rgb, vec3(0.15)),
-                                                   vec3(0.02), vec3(0.85));
+                                cached_albedo = clamp(raw_alb * max(mat.albedo_scale.rgb, vec3(0.15)),
+                                                      vec3(0.02), vec3(0.85));
                             }
                         }
-
-                        // Direct Moon / Key light at P_hit + short 36 m opaque Moon shadow ray
-                        // (prevents indoor moonlight leaks on both Medium and High!).
-                        const float ndl1 = max(dot(N_hit, L1_dir), 0.0);
-                        vec3 hit_lit = fog_sky_col * 0.55 + D1_col * (0.18 + 0.45 * ndl1);
-                        const float ndl0 = max(dot(N_hit, L0_dir), 0.0);
-                        const float d0_l2 = dot(D0_col, D0_col);
-                        if (ndl0 > 0.05 && d0_l2 > 0.0025) {
-                            float moon_vis = 1.0;
-                            const bool do_moon_sh =
-                                ((u.params0.x & kFlagMoonShadowRay) != 0u) &&
-                                (full_half || (hit_t < 12.0 && ndl0 > 0.10));
-                            if (do_moon_sh) {
-                                rayQueryEXT rq_sh;
-                                rayQueryInitializeEXT(rq_sh, u_tlas,
-                                                      gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                                                      0xFFu, P_hit + N_hit * 0.06, 0.01, L0_dir, 36.0);
-                                while (rayQueryProceedEXT(rq_sh)) {
-                                }
-                                if (rayQueryGetIntersectionTypeEXT(rq_sh, true) !=
-                                    gl_RayQueryCommittedIntersectionNoneEXT) {
-                                    moon_vis = 0.0;
-                                }
-                            }
-                            hit_lit += D0_col * (ndl0 * moon_vis);
-                        }
-
-                        // Live 360-deg local bonfires, torches, fireplaces & lanterns (96 LDS slots!)
-                        const uint lc = sh_lcnt;
-                        for (uint li = 0u; li < lc; ++li) {
-                            const vec4 lp = sh_lpos[li];
-                            const vec3 to_l = lp.xyz - P_hit;
-                            const float d2 = dot(to_l, to_l);
-                            const float r_ratio = d2 * lp.w;
-                            if (r_ratio >= 1.0) {
-                                continue;
-                            }
-                            const float inv_d = inversesqrt(max(d2, 0.0625));
-                            const float ndl = max(dot(N_hit, to_l * inv_d), 0.0);
-                            if (ndl <= 0.002) {
-                                continue;
-                            }
-                            const float win = max(1.0 - r_ratio, 0.0);
-                            const float atten = (win * win) / (d2 + 0.25);
-                            hit_lit += sh_lcol[li] * (ndl * atten * 1.45);
-                        }
-
-                        gi_rad = hit_albedo * hit_lit;
                     }
-                } else {
-                    // Sky / Open Window Miss: live GPARAM Gothic night sky dome + Moon glow!
-                    atomicAdd(sh_cnt[3], 1u);
-                    const float up = clamp(ray_dir.y * 0.5 + 0.5, 0.0, 1.0);
-                    const float moon_lobe = max(dot(ray_dir, L0_dir), 0.0);
-                    const vec3 sky_dome = fog_sky_col * mix(0.65, 1.35, up) +
-                                          D0_col * (0.14 + 0.36 * moon_lobe * moon_lobe);
-                    gi_rad = sky_dome * sky_scale;
                 }
 
-                // Distance-softened bounce energy & anti-firefly compression.
-                gi_rad = soft_compress_firefly(gi_rad * u.prev_inv_dims.z, firefly_clamp);
+                if (valid_sample) {
+                    if (hit) {
+                        const vec3 P_hit = ray_orig + ray_dir * hit_t;
+
+                        // 1. Smart Screen-Space HDR Reuse (Astral Clockface, flames, emissives)
+                        bool used_screen = false;
+                        vec2 hit_uv;
+                        float hit_z;
+                        if (hit_t >= 0.16 && project_world_to_uvz(P_hit, hit_uv, hit_z) &&
+                            hit_uv.x > 0.015 && hit_uv.x < 0.985 &&
+                            hit_uv.y > 0.015 && hit_uv.y < 0.985) {
+                            const float d_scr = textureLod(sampler2D(tex_depth, samp_point), hit_uv, 0.0).r;
+                            if (d_scr > 0.0 && d_scr < 0.99995) {
+                                const float z_scr = safe_linear_z(d_scr);
+                                const float rel_dz = abs(z_scr - hit_z) / max(hit_z, 0.5);
+                                if (rel_dz < 0.10) {
+                                    const vec3 n_scr_raw =
+                                        textureLod(sampler2D(tex_normal, samp_point), hit_uv, 0.0).rgb * 2.0 - 1.0;
+                                    const vec3 n_scr = rt_safe_normalize(n_scr_raw);
+                                    if (dot(n_scr, -ray_dir) > -0.15) {
+                                        const float mip = clamp(log2(max(hit_t * 0.45, 1.0)),
+                                                                0.0, float(u.params1.y));
+                                        gi_rad = textureLod(sampler2D(tex_rad_pyramid, samp_linear),
+                                                            hit_uv, mip).rgb;
+                                        used_screen = true;
+                                        src_tag = 1u;
+                                        atomicAdd(sh_cnt[1], 1u);
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Full 360-deg Off-Screen / Behind-Camera Analytical P_hit Shading
+                        if (!used_screen) {
+                            src_tag = 2u;
+                            atomicAdd(sh_cnt[2], 1u);
+                            const vec3 N_hit = cached_N_hit;
+                            const float ndl1 = max(dot(N_hit, L1_dir), 0.0);
+                            vec3 hit_lit = fog_sky_col * 0.55 + D1_col * (0.18 + 0.45 * ndl1);
+                            const float ndl0 = max(dot(N_hit, L0_dir), 0.0);
+                            const float d0_l2 = dot(D0_col, D0_col);
+                            if (ndl0 > 0.05 && d0_l2 > 0.0025) {
+                                float moon_vis = 1.0;
+                                const bool do_moon_sh =
+                                    ((u.params0.x & kFlagMoonShadowRay) != 0u) &&
+                                    (full_half || (hit_t < 12.0 && ndl0 > 0.10));
+                                if (do_moon_sh) {
+                                    rayQueryEXT rq_sh;
+                                    rayQueryInitializeEXT(rq_sh, u_tlas,
+                                                          gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                                                          0xFFu, P_hit + N_hit * 0.06, 0.01, L0_dir, 36.0);
+                                    while (rayQueryProceedEXT(rq_sh)) {
+                                    }
+                                    if (rayQueryGetIntersectionTypeEXT(rq_sh, true) !=
+                                        gl_RayQueryCommittedIntersectionNoneEXT) {
+                                        moon_vis = 0.0;
+                                    }
+                                }
+                                hit_lit += D0_col * (ndl0 * moon_vis);
+                            }
+
+                            const uint lc = sh_lcnt;
+                            for (uint li = 0u; li < lc; ++li) {
+                                const vec4 lp = sh_lpos[li];
+                                const vec3 to_l = lp.xyz - P_hit;
+                                const float d2 = dot(to_l, to_l);
+                                const float r_ratio = d2 * lp.w;
+                                if (r_ratio >= 1.0) {
+                                    continue;
+                                }
+                                const float inv_d = inversesqrt(max(d2, 0.0625));
+                                const float ndl = max(dot(N_hit, to_l * inv_d), 0.0);
+                                if (ndl <= 0.002) {
+                                    continue;
+                                }
+                                const float win = max(1.0 - r_ratio, 0.0);
+                                const float atten = (win * win) / (d2 + 0.25);
+                                hit_lit += sh_lcol[li] * (ndl * atten * 1.45);
+                            }
+
+                            gi_rad = cached_albedo * hit_lit;
+                        }
+                    } else {
+                        src_tag = 3u;
+                        atomicAdd(sh_cnt[3], 1u);
+                        const float up = clamp(ray_dir.y * 0.5 + 0.5, 0.0, 1.0);
+                        const float moon_lobe = max(dot(ray_dir, L0_dir), 0.0);
+                        const vec3 sky_dome = fog_sky_col * mix(0.65, 1.35, up) +
+                                              D0_col * (0.14 + 0.36 * moon_lobe * moon_lobe);
+                        gi_rad = sky_dome * sky_scale;
+                    }
+
+                    gi_rad = soft_compress_firefly(gi_rad * u.prev_inv_dims.z, firefly_clamp);
+                }
             }
 
-            imageStore(dst_raw_gi, ivec2(hpx), vec4(gi_rad, clamp(rtao, 0.0, 1.0)));
+            imageStore(dst_raw_gi, ivec2(hpx), vec4(gi_rad, 1.0));
+            imageStore(dst_gi_src, ivec2(hpx), uvec4(src_tag, 0u, 0u, 0u));
         }
     }
 

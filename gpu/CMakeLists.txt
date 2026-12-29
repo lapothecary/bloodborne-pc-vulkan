@@ -326,6 +326,20 @@ add_own_shader(render/shaders/rt_refl_atrous.comp rt_refl_atrous_comp)
 add_own_shader(render/shaders/rt_refl_composite.frag rt_refl_composite_frag)
 add_own_shader(render/shaders/rt_refl_debug_blit.frag rt_refl_debug_blit_frag)
 add_own_shader(render/shaders/rt_refl_sky_capture.comp rt_refl_sky_capture_comp)
+add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_rtao_trace_comp.h
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
+    COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0
+            -o ${OWN_SHADER_DIR}/rt_rtao_trace_comp.h
+            --vn RT_RTAO_TRACE_COMP -I${CMAKE_CURRENT_SOURCE_DIR}/render/shaders
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_rtao_trace.comp
+    COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OWN_SHADER_DIR}/rt_rtao_trace_comp.h"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_rtao_trace.comp
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_common.glsl VERBATIM)
+list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_rtao_trace_comp.h)
+add_own_shader(render/shaders/rt_rtao_temporal.comp rt_rtao_temporal_comp)
+add_own_shader(render/shaders/rt_rtao_atrous.comp rt_rtao_atrous_comp)
+add_own_shader(render/shaders/rt_rtao_upsample.comp rt_rtao_upsample_comp)
 add_own_shader(render/shaders/rt_gi_rad_spd.comp rt_gi_rad_spd_comp)
 add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_gi_trace_comp.h
     COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}

@@ -114,6 +114,7 @@ struct ClusteredLightShadeInputs {
     vk::ImageView rt_local_diff_view{};
     vk::ImageView rt_local_spec_view{};
     bool use_rt_local_shadows{false};
+    bool rt_local_split_right{false};
     u32 ao_img_index{0u};
     vk::Format ao_format{vk::Format::eUndefined};
     u32 ao_width{0u};

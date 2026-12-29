@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage 3C (v1.3.9-beta): Standalone & Fused Hardware Ray-Traced Ambient Occlusion (`VK_KHR_ray_query`).
+//
+// Runs at Bloodborne's native SSAO stage (`ps_c45c51cb`, right after G-Buffer and BEFORE `ps_3fe9e964` IBL):
+//   - Always traces 2-spp cosine-hemisphere rays at half-res with near-camera `5.5-8 mm` geometric-normal
+//     origin bias + grazing Shadow-Terminator guard (catches tight 3-6 cm hood/collar crevices cleanly while
+//     guaranteeing zero flat-floor/curved-column self-shadowing cracks!).
+//   - Standalone RTAO (`RT-GI = Off/SSGI`): both rays use short `1.8 m` Tmax (`0` Bindless fetches, `~0.35 ms`).
+//   - Fused RTAO + RT-GI (`kFlagSaveGiHit`): Ray 1 traces full GI reach (`18-22 m`), simultaneously yielding
+//     RTAO sample #1 AND packing a compact 64-bit `RG32Uint` hit record (`hit_t`, `ray_dir`, `N_hit`,
+//     `hit_albedo` from `Bindless Set 2`) so `rt_gi_trace.comp` at `ps_32e47788` shades the exact same ray
+//     with `0.00 ms` duplicate primary BVH traversal!
+//
+// Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & 16-bit HDR10 safe.
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+precision highp float;
+precision highp int;
+
+#include "rt_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint kFlagSaveGiHit     = 1u << 0u;
+const uint kFlagGiFullHalfRes = 1u << 1u;
+const uint kFlagHasBindless   = 1u << 2u;
+const uint kFlagSkipRayQuery  = 1u << 3u;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
+layout(set = 0, binding = 1, std430) readonly buffer RtMetaBuf {
+    RtInstanceMeta metas[];
+};
+layout(set = 0, binding = 2, std140) uniform RtRtaoTraceUbo {
+    vec4 cur_inv_view_row0;
+    vec4 cur_inv_view_row1;
+    vec4 cur_inv_view_row2;
+    vec4 cur_proj;
+    vec4 cur_jitter_inv_half; // xy = jitter_uv, zw = 1/half_w, 1/half_h
+    vec4 inv_full_ranges;     // xy = 1/full_w, 1/full_h, z = ao_radius_m, w = gi_max_dist_m
+    uvec4 dims;               // half_w, half_h, full_w, full_h
+    uvec4 params;             // flags, frame_idx, gi_parity, pad
+    vec4 tunings;             // near_bias_m, dist_bias_slope, grazing_boost, pad
+    vec4 reserved;
+} u;
+
+layout(set = 0, binding = 3) uniform texture2D tex_depth;
+layout(set = 0, binding = 4) uniform texture2D tex_normal;
+layout(set = 0, binding = 5) uniform sampler samp_point;
+layout(set = 0, binding = 6, r16f) uniform writeonly image2D dst_rtao_raw;
+layout(set = 0, binding = 7, r32ui) uniform writeonly uimage2D dst_half_gbuf;
+layout(set = 0, binding = 8, rg32ui) uniform writeonly uimage2D dst_gi_hit;
+layout(set = 0, binding = 9, std430) buffer RtRtaoStatsBuf {
+    uint counters[4]; // [0]=rtao_rays, [1]=rtao_occ, [2]=gi_hit_saved, [3]=gi_sky_saved
+} stats_buf;
+
+layout(set = 2, binding = 0) uniform texture2D g_bindless_textures[];
+layout(set = 2, binding = 1) uniform sampler g_bindless_samplers[];
+layout(set = 2, binding = 2, std430) readonly buffer RtGpuMaterialTableBuf {
+    RtGpuMaterialEntry materials[];
+};
+
+shared uint sh_cnt[4];
+
+float safe_linear_z(float d_raw) {
+    const float denom = min(d_raw - u.cur_proj.z, -1e-8);
+    return u.cur_proj.w / denom;
+}
+
+vec3 view_to_world_pos(vec3 pos_v) {
+    const vec4 pv = vec4(pos_v, 1.0);
+    return vec3(dot(u.cur_inv_view_row0, pv),
+                dot(u.cur_inv_view_row1, pv),
+                dot(u.cur_inv_view_row2, pv));
+}
+
+void build_onb(vec3 n, out vec3 b1, out vec3 b2) {
+    const float s = (n.z >= 0.0) ? 1.0 : -1.0;
+    const float a = -1.0 / (s + n.z);
+    const float b = n.x * n.y * a;
+    b1 = vec3(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+    b2 = vec3(b, s + n.y * n.y * a, -n.y);
+}
+
+vec2 blue_noise_2d(uvec2 p, uint frame_idx) {
+    const float ign0 = fract(52.9829189 * fract(dot(vec2(p), vec2(0.06711056, 0.00583715))));
+    const float ign1 = fract(52.9829189 * fract(dot(vec2(p.yx + uvec2(17u, 31u)),
+                                                    vec2(0.06711056, 0.00583715))));
+    const float t = float(frame_idx & 63u);
+    return vec2(fract(ign0 + t * 0.7548776662466927),
+                fract(ign1 + t * 0.5698402909980532));
+}
+
+vec3 sample_cosine_hemisphere(vec3 N, vec2 xi) {
+    const float phi = 6.28318530718 * xi.x;
+    const float r = sqrt(clamp(xi.y, 0.0, 0.99999));
+    const float x = r * cos(phi);
+    const float y = r * sin(phi);
+    const float z = sqrt(max(1.0 - xi.y, 1e-5));
+    vec3 T, B;
+    build_onb(N, T, B);
+    return rt_safe_normalize(T * x + B * y + N * z);
+}
+
+vec2 oct_encode(vec3 n) {
+    n /= (abs(n.x) + abs(n.y) + abs(n.z) + 1e-8);
+    if (n.z < 0.0) {
+        const vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    return clamp(n.xy, vec2(-1.0), vec2(1.0));
+}
+
+uint pack_gbuf_z_oct(float z_c, vec3 N_ws) {
+    if (!(z_c > 0.01)) {
+        return 0u;
+    }
+    const float clamped = clamp(z_c, 0.05, 512.0);
+    const float norm = clamp(log2(clamped * 20.0) * (1.0 / 13.3219280949), 0.0, 1.0);
+    const uint z15 = clamp(1u + uint(floor(norm * 32766.0 + 0.5)), 1u, 32767u);
+    const vec2 oct = oct_encode(N_ws);
+    const uint ox = clamp(uint(floor((oct.x * 0.5 + 0.5) * 63.0 + 0.5)), 0u, 63u);
+    const uint oy = clamp(uint(floor((oct.y * 0.5 + 0.5) * 63.0 + 0.5)), 0u, 63u);
+    return z15 | (ox << 15u) | (oy << 21u);
+}
+
+uint pack_oct8x2(vec3 n) {
+    const vec2 o = oct_encode(n);
+    return packSnorm4x8(vec4(o, 0.0, 0.0)) & 0xFFFFu;
+}
+
+uint pack_rgb565_sqrt(vec3 c) {
+    const vec3 s = sqrt(clamp(c, vec3(0.0), vec3(1.0)));
+    const uint r = clamp(uint(floor(s.r * 31.0 + 0.5)), 0u, 31u);
+    const uint g = clamp(uint(floor(s.g * 63.0 + 0.5)), 0u, 63u);
+    const uint b = clamp(uint(floor(s.b * 31.0 + 0.5)), 0u, 31u);
+    return (r << 11u) | (g << 5u) | b;
+}
+
+// Reconstructs true geometric surface normal `N_geo` from 4 full-res depth neighbors (0 OpImageFetch!).
+vec3 reconstruct_geo_normal(vec2 uv, float dc, float zc, vec3 P_ws, vec3 V_ws, vec3 N_bump) {
+    const vec2 du = vec2(u.inv_full_ranges.x, 0.0);
+    const vec2 dv = vec2(0.0, u.inv_full_ranges.y);
+    const float dr = textureLod(sampler2D(tex_depth, samp_point), uv + du, 0.0).r;
+    const float dl = textureLod(sampler2D(tex_depth, samp_point), uv - du, 0.0).r;
+    const float dd = textureLod(sampler2D(tex_depth, samp_point), uv + dv, 0.0).r;
+    const float dt = textureLod(sampler2D(tex_depth, samp_point), uv - dv, 0.0).r;
+
+    const bool vr = (dr > 0.0 && dr < 0.99995);
+    const bool vl = (dl > 0.0 && dl < 0.99995);
+    const bool vd = (dd > 0.0 && dd < 0.99995);
+    const bool vt = (dt > 0.0 && dt < 0.99995);
+    const bool use_r = vr && (!vl || abs(dr - dc) <= abs(dl - dc));
+    const bool use_d = vd && (!vt || abs(dd - dc) <= abs(dt - dc));
+    const float dx = use_r ? dr : dl;
+    const float dy = use_d ? dd : dt;
+    if (!(dx > 0.0 && dx < 0.99995 && dy > 0.0 && dy < 0.99995)) {
+        return N_bump;
+    }
+
+    const float zx = safe_linear_z(dx);
+    const float zy = safe_linear_z(dy);
+    const float max_dz = max(zc * 0.032, 0.045);
+    if (abs(zx - zc) > max_dz || abs(zy - zc) > max_dz) {
+        return N_bump;
+    }
+
+    const vec2 uv_x = use_r ? (uv + du) : (uv - du);
+    const vec2 uv_y = use_d ? (uv + dv) : (uv - dv);
+    const vec2 ndcx = (uv_x - u.cur_jitter_inv_half.xy) * 2.0 - 1.0;
+    const vec2 ndcy = (uv_y - u.cur_jitter_inv_half.xy) * 2.0 - 1.0;
+    const vec3 Px = view_to_world_pos(vec3(ndcx.x * zx / u.cur_proj.x, ndcx.y * zx / u.cur_proj.y, zx));
+    const vec3 Py = view_to_world_pos(vec3(ndcy.x * zy / u.cur_proj.x, ndcy.y * zy / u.cur_proj.y, zy));
+    const vec3 e1 = use_r ? (Px - P_ws) : (P_ws - Px);
+    const vec3 e2 = use_d ? (Py - P_ws) : (P_ws - Py);
+    const vec3 c = cross(e1, e2);
+    const float cl2 = dot(c, c);
+    if (cl2 <= 1e-12) {
+        return N_bump;
+    }
+    vec3 ng = c * inversesqrt(cl2);
+    if (dot(ng, V_ws) < 0.0) {
+        ng = -ng;
+    }
+    return (dot(ng, N_bump) < 0.22) ? N_bump : ng;
+}
+
+// Strict anti-self-intersection horizon guard (`dot(dir, N_geo) > 0.06` -> safely > 0.02 on grazing
+// flagstones and smooth low-poly columns while preserving steep rays hitting hood brims & collars!).
+vec3 clamp_above_geo_plane(vec3 dir, vec3 N_geo) {
+    const float ndg = dot(dir, N_geo);
+    if (ndg < 0.06) {
+        return rt_safe_normalize(dir + N_geo * (0.08 - ndg));
+    }
+    return dir;
+}
+
+// Crisp physical contact falloff (`ao_radius = 1.8 m`): deep occlusion at 3-15 cm (hood/collar/clasp),
+// rich architectural corners at 0.3-0.9 m, clean 1.0 release by 1.8 m.
+float eval_rtao_from_dist(bool hit, float hit_t, float ao_radius) {
+    if (!hit || hit_t >= ao_radius) {
+        return 1.0;
+    }
+    const float x = clamp(hit_t / max(ao_radius, 0.05), 0.0, 1.0);
+    return clamp(x * (1.35 - 0.35 * x), 0.0, 1.0);
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationIndex;
+    if (lid < 4u) {
+        sh_cnt[lid] = 0u;
+    }
+    barrier();
+
+    const uvec2 hpx = gl_GlobalInvocationID.xy;
+    const bool in_bounds = (hpx.x < u.dims.x && hpx.y < u.dims.y);
+    const bool save_gi_hit = (u.params.x & kFlagSaveGiHit) != 0u;
+    const bool gi_full_half = (u.params.x & kFlagGiFullHalfRes) != 0u;
+    const bool want_gi_px =
+        save_gi_hit && (gi_full_half || (((hpx.x + hpx.y) & 1u) == (u.params.z & 1u)));
+
+    if (in_bounds) {
+        const vec2 uv = (vec2(hpx) + 0.5) * u.cur_jitter_inv_half.zw;
+        const float d_c = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
+        if (d_c <= 0.0 || d_c >= 0.99995) {
+            imageStore(dst_rtao_raw, ivec2(hpx), vec4(1.0, 0.0, 0.0, 1.0));
+            imageStore(dst_half_gbuf, ivec2(hpx), uvec4(0u));
+            if (save_gi_hit) {
+                imageStore(dst_gi_hit, ivec2(hpx), uvec4(0u));
+            }
+        } else {
+            const float z_c = safe_linear_z(d_c);
+            const vec2 scene_uv = uv - u.cur_jitter_inv_half.xy;
+            const vec2 ndc_down = scene_uv * 2.0 - 1.0;
+            const vec3 pos_v = vec3(ndc_down.x * z_c / u.cur_proj.x,
+                                    ndc_down.y * z_c / u.cur_proj.y, z_c);
+            const vec3 P_ws = view_to_world_pos(pos_v);
+            const vec3 cam_ws = vec3(u.cur_inv_view_row0.w,
+                                     u.cur_inv_view_row1.w,
+                                     u.cur_inv_view_row2.w);
+            const vec3 V_ws = rt_safe_normalize(cam_ws - P_ws);
+
+            const vec3 nr = textureLod(sampler2D(tex_normal, samp_point), uv, 0.0).rgb * 2.0 - 1.0;
+            vec3 N_ws = rt_safe_normalize(nr);
+            const float ndv = dot(N_ws, V_ws);
+            if (ndv < -0.5) {
+                N_ws = -N_ws;
+            } else if (ndv < 0.04) {
+                N_ws = rt_safe_normalize(N_ws + V_ws * (0.04 - ndv));
+            }
+            const vec3 N_geo = reconstruct_geo_normal(uv, d_c, z_c, P_ws, V_ws, N_ws);
+            const vec3 N_hemi = rt_safe_normalize(mix(N_geo, N_ws, 0.55));
+
+            imageStore(dst_half_gbuf, ivec2(hpx), uvec4(pack_gbuf_z_oct(z_c, N_ws)));
+
+            // Near-camera 5.5-8 mm bias catches tight hood/collar crevices cleanly, while smooth
+            // distance growth + grazing boost prevents shadow-terminator self-hits on flat floors/columns!
+            const float abs_ndv = max(dot(N_geo, V_ws), 0.04);
+            const float base_bias = clamp(u.tunings.x + z_c * u.tunings.y, u.tunings.x, 0.14);
+            const float graze_mul = mix(u.tunings.z, 1.0, smoothstep(0.10, 0.45, abs_ndv));
+            const float origin_bias = base_bias * graze_mul;
+            const vec3 ray_orig = P_ws + N_geo * origin_bias + V_ws * (origin_bias * 0.25);
+
+            const float ao_radius = u.inv_full_ranges.z;
+            const float gi_max_dist = u.inv_full_ranges.w;
+            const vec2 xi1 = blue_noise_2d(hpx, u.params.y);
+            const vec2 xi2 = vec2(fract(xi1.x + 0.5), fract(xi1.y + 0.381966));
+            const vec3 dir1 = clamp_above_geo_plane(sample_cosine_hemisphere(N_hemi, xi1), N_geo);
+            const vec3 dir2 = clamp_above_geo_plane(sample_cosine_hemisphere(N_hemi, xi2), N_geo);
+
+            float rtao = 1.0;
+            uvec2 packed_gi_hit = uvec2(0u, 0u);
+
+            if ((u.params.x & kFlagSkipRayQuery) == 0u) {
+                atomicAdd(sh_cnt[0], 2u);
+
+                // Ray 1: extends to `gi_max_dist` when fused with RT-GI, else short `ao_radius` (1.8 m).
+                const float r1_tmax = want_gi_px ? gi_max_dist : ao_radius;
+                rayQueryEXT rq1;
+                rayQueryInitializeEXT(rq1, u_tlas, gl_RayFlagsOpaqueEXT, 0xFFu,
+                                      ray_orig, 0.002, dir1, r1_tmax);
+                while (rayQueryProceedEXT(rq1)) {
+                }
+                const bool hit1 = (rayQueryGetIntersectionTypeEXT(rq1, true) ==
+                                   gl_RayQueryCommittedIntersectionTriangleEXT);
+                const float t1 = hit1 ? rayQueryGetIntersectionTEXT(rq1, true) : r1_tmax;
+                const float ao1 = eval_rtao_from_dist(hit1, t1, ao_radius);
+
+                // Save compact 64-bit GI hit record while `rq1` is still live in registers!
+                if (want_gi_px) {
+                    const uint dir_oct = pack_oct8x2(dir1);
+                    if (hit1) {
+                        atomicAdd(sh_cnt[2], 1u);
+                        const uint custom_idx =
+                            uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq1, true)) & 0x00FFFFFFu;
+                        const uint prim_id = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq1, true));
+                        const vec2 bary_uv = rayQueryGetIntersectionBarycentricsEXT(rq1, true);
+                        const mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq1, true);
+                        const RtInstanceMeta m = metas[custom_idx];
+                        const RtHitSurface hs = rt_eval_hit_surface(m, prim_id, bary_uv, o2w, dir1, 0.0);
+                        const vec3 N_hit = hs.has_smooth_normal ? hs.smooth_normal : hs.geom_normal;
+
+                        vec3 hit_albedo = vec3(0.18, 0.17, 0.16);
+                        if ((u.params.x & kFlagHasBindless) != 0u && m.material_id > 0u) {
+                            const RtGpuMaterialEntry mat = materials[m.material_id];
+                            const uint diff_slot = rt_mat_tex_slot(mat, 0u);
+                            const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
+                            if (diff_slot < 16384u) {
+                                const vec2 uv_h = rt_xform_uv(mat.uv_scale01.xy, hs.uv0);
+                                const float mip_h = clamp(2.0 + log2(max(t1, 1.0)), 2.0, 5.0);
+                                const vec3 raw_alb = textureLod(
+                                    sampler2D(g_bindless_textures[nonuniformEXT(diff_slot)],
+                                              g_bindless_samplers[nonuniformEXT(samp_idx)]),
+                                    uv_h, mip_h).rgb;
+                                hit_albedo = clamp(raw_alb * max(mat.albedo_scale.rgb, vec3(0.15)),
+                                                   vec3(0.02), vec3(0.85));
+                            }
+                        }
+                        const uint t_h16 = packHalf2x16(vec2(max(t1, 0.005), 0.0)) & 0xFFFFu;
+                        packed_gi_hit.x = t_h16 | (dir_oct << 16u);
+                        packed_gi_hit.y = pack_oct8x2(N_hit) | (pack_rgb565_sqrt(hit_albedo) << 16u);
+                    } else {
+                        atomicAdd(sh_cnt[3], 1u);
+                        const uint miss_h16 = packHalf2x16(vec2(-1.0, 0.0)) & 0xFFFFu;
+                        packed_gi_hit.x = miss_h16 | (dir_oct << 16u);
+                        packed_gi_hit.y = 0u;
+                    }
+                }
+
+                // Ray 2: complementary short-range (1.8 m) RTAO sample for 2-spp razor-sharp occlusion.
+                rayQueryEXT rq2;
+                rayQueryInitializeEXT(rq2, u_tlas, gl_RayFlagsOpaqueEXT, 0xFFu,
+                                      ray_orig, 0.002, dir2, ao_radius);
+                while (rayQueryProceedEXT(rq2)) {
+                }
+                const bool hit2 = (rayQueryGetIntersectionTypeEXT(rq2, true) ==
+                                   gl_RayQueryCommittedIntersectionTriangleEXT);
+                const float t2 = hit2 ? rayQueryGetIntersectionTEXT(rq2, true) : ao_radius;
+                const float ao2 = eval_rtao_from_dist(hit2, t2, ao_radius);
+
+                rtao = 0.5 * (ao1 + ao2);
+                if (rtao < 0.85) {
+                    atomicAdd(sh_cnt[1], 1u);
+                }
+            }
+
+            imageStore(dst_rtao_raw, ivec2(hpx), vec4(clamp(rtao, 0.0, 1.0), 0.0, 0.0, 1.0));
+            if (save_gi_hit) {
+                imageStore(dst_gi_hit, ivec2(hpx), uvec4(packed_gi_hit, 0u, 0u));
+            }
+        }
+    }
+
+    barrier();
+    if (lid < 4u && sh_cnt[lid] > 0u) {
+        atomicAdd(stats_buf.counters[lid], sh_cnt[lid]);
+    }
+}

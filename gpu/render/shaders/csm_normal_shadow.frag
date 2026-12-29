@@ -306,7 +306,9 @@ void main() {
     const float k_texel_scale = (texel_sc_raw == 0u) ? 2.2 : (float(texel_sc_raw - 1u) * 0.1);
 
     const bool shadows_off = (fx_bits & 0x40u) != 0u;
-    const bool rt_moon_active = !shadows_off && ((rt_moon_bits & 0x01u) != 0u);
+    const bool rt_moon_enabled = !shadows_off && ((rt_moon_bits & 0x01u) != 0u);
+    const bool rt_moon_split = (rt_moon_bits & 0x02u) != 0u;
+    const bool rt_moon_active = rt_moon_enabled && (!rt_moon_split || fs_in_attr1.x >= 0.5);
     const bool rt_moon_full_only = rt_moon_active && (dbg_mode < 2u) && (dist <= 172.0);
     const bool enhanced_shadows = !shadows_off && ((fx_bits & 0x02u) != 0u);
     const bool pcss_shadows = !shadows_off && ((fx_bits & 0x10u) != 0u);

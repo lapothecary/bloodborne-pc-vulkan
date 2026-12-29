@@ -563,10 +563,11 @@ inline int BuildVisibleEffectsList(int (&out)[TotalEffectsItems]) {
     out[n++] = FxRtShadows;
     out[n++] = FxPcss;
     out[n++] = FxContactShadows;
-    out[n++] = FxSsr;
-    out[n++] = FxRtReflections;
-    out[n++] = FxSsgi;
-    out[n++] = FxRtGi;
+    out[n++] = FxSsr;  // Unified Reflections (Off / SSR Standard / SSR Ultra [/ RT Medium / RT High])
+    out[n++] = FxRtGi; // Unified Global Illumination (Off / SSGI [/ RT-GI Medium / RT-GI High])
+    if (BbSettings::EffectiveGiUiIndex() > 0) {
+        out[n++] = FxSsgi; // Unified GI Intensity slider (20..200%)
+    }
     out[n++] = FxVolumetricFog;
     // 2) PostFX & Fire
     out[n++] = FxBloom;
@@ -596,7 +597,7 @@ inline int MaxEffectsScroll() {
 constexpr int MaxChoicesPerSlot = 24;
 constexpr int DefaultResetSentinel = -999;
 std::array<DynamicText, 1 + OutputSlots + 3 * ControlsSlotCount + 3 * DisplaySlotCount + 3 * EffectsSlotCount +
-                        ControlsSlotCount * MaxChoicesPerSlot + DisplaySlotCount * MaxChoicesPerSlot + EffectsSlotCount * 4>
+                        ControlsSlotCount * MaxChoicesPerSlot + DisplaySlotCount * MaxChoicesPerSlot + EffectsSlotCount * 6>
     dynamic_texts{};
 constexpr u32 AutoText = DynamicBase;                                       ///< "Auto (21:9)"
 constexpr u32 OutputTexts = DynamicBase + 1;                                ///< the resolutions (OutputSlots)
@@ -4413,14 +4414,14 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
      "Per-object velocity blur for characters, weapons, and cloth (Off / Low / Default / High — Off saves CPU)",
      "Пообъектное размытие персонажей, оружия и плащей (Выкл / Низкий / Стандарт / Высокий — Выкл экономит CPU)", true},
     {"Ambient Occlusion", "Затенение AO",
-     "Off / Default (lightweight SSAO) / XeGTAO (fast full-res) / VBAO (recommended physical thickness AO)",
-     "Выкл / Стандарт (лёгкий SSAO) / XeGTAO (быстрый полноразмерный) / VBAO (рекомендуется, с учётом толщины)", true},
+     "Off / Default (SSAO) / XeGTAO / VBAO / RTAO (hardware ray-traced 3D AO)",
+     "Выкл / Стандарт (SSAO) / XeGTAO / VBAO / RTAO (аппаратное 3D затенение)", true},
     {"Dynamic Shadows", "Динамические тени",
      "Off / Default / Enhanced (Balanced: player torch & static world lights) / Enhanced (Full: includes enemy torches)",
      "Выкл / Стандарт / Баланс (факел игрока и статичные огни мира) / Полные (включая факелы врагов)", true},
-    {"SSR Reflections", "Отражения SSR",
-     "Vulkan 1.3 Compute Hi-Z reflections on puddles, blood, wet stone, and armor (Off / Standard / Ultra)",
-     "Нативные Vulkan 1.3 Hi-Z отражения в лужах, крови, мокром камне и броне (Выкл / Стандарт / Ультра)", false},
+    {"Reflections", "Отражения",
+     "Specular reflections on puddles, wet stone, blood, and armor (Off / SSR Standard / SSR Ultra / RT Medium / RT High)",
+     "Отражения в лужах, мокром камне, крови и броне (Выкл / SSR Стандарт / SSR Ультра / RT Средние / RT Высокие)", false},
     {"Bloom", "Свечение (Bloom)",
      "Bloom glow intensity (0% = Off, default 100%, range 0..250%, step 10%)",
      "Интенсивность свечения Bloom (0% — выкл, по умолч. 100%, диапазон 0..250%, шаг 10%)", true},
@@ -4433,9 +4434,9 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
     {"PCSS Soft Shadows", "Мягкие тени PCSS",
      "Physical contact-hardening soft shadows for 4K sun/moon CSM and torch/bonfire lights",
      "Физически мягкие тени PCSS (чёткие у основания, мягкие вдали) для луны и костров", false},
-    {"Screen-Space GI (SSGI)", "Отражённый свет (SSGI)",
-     "Indirect bounce lighting intensity (0% = Off, default 100%, range 0..200%, step 10%)",
-     "Интенсивность отражённого света SSGI (0% — выкл, станд. 100%, диапазон 0..200%, шаг 10%)", false},
+    {"GI Intensity", "Интенсивность GI",
+     "Global Illumination indirect bounce intensity (default 100%, range 20..200%, step 10%)",
+     "Интенсивность отражённого света GI (станд. 100%, диапазон 20..200%, шаг 10%)", false},
     {"Fire Heat Haze", "Тепловое марево огня",
      "3D hot-air shimmer above bonfires and torches (built-in depth-tested refraction)",
      "3D-марево горячего воздуха над кострами и факелами (встроенное преломление)", true},
@@ -4469,9 +4470,9 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
      "Hardware ray-traced reflections on wet stone, puddles, blood, and armor with 360-degree off-screen geometry and fires (Off / Medium / High; replaces SSR)",
      "Аппаратные трассированные отражения на мокром камне, в лужах, крови и броне на 360° за экраном (Выкл / Средние / Высокие; заменяет SSR)",
      false},
-    {"RT GI & AO", "RT Свет и AO",
-     "360-degree hardware ray-traced diffuse Global Illumination + world-space RTAO (Off / Medium / High; replaces SSGI)",
-     "Аппаратное 360° глобальное освещение и мировое затенение RTAO: отскок света Луны и костров за углами (Выкл / Средние / Высокие; заменяет SSGI)",
+    {"Global Illumination", "Глобальное освещение",
+     "Indirect diffuse bounce lighting (Off / SSGI / RT-GI Medium / RT-GI High)",
+     "Отражённый рассеянный свет (Выкл / SSGI / RT-GI Среднее / RT-GI Высокое)",
      false},
 };
 
@@ -4524,16 +4525,16 @@ bool GetEffectsItemActive(int item_idx) {
     case 3: return s.motion_blur_object.load() > 0;
     case 4: return BbSettings::EffectiveAoMode() > 0;
     case 5: return BbSettings::EffectiveDynamicShadowsMode() > 0;
-    case 6: return BbSettings::EffectiveSsrMode() > 0;
+    case 6: return BbSettings::EffectiveReflectionsUiIndex() > 0;
     case 7: return BbSettings::EffectiveBloomPercent() > 0;
     case 8: return BbSettings::EffectiveAoMode() >= 2;
     case 9: return s.contact_shadows.load();
     case 10: return s.pcss_shadows.load();
-    case 11: return BbSettings::EffectiveSsgiPercent() > 0;
+    case 11: return BbSettings::EffectiveGiUiIndex() > 0;
     case FxVolumetricFog: return BbSettings::EffectiveVolumetricFogMode() > 0;
     case FxRtShadows: return BbSettings::EffectiveRtShadowsMode() > 0;
     case FxRtReflections: return BbSettings::EffectiveRtReflectionsMode() > 0;
-    case FxRtGi: return BbSettings::EffectiveRtGiMode() > 0;
+    case FxRtGi: return BbSettings::EffectiveGiUiIndex() > 0;
     case FxHeatHaze: return s.fire_heat_haze.load();
     case FxFireFlicker: return s.realistic_fire_flicker.load();
     case FxCaStyle: return s.native_ca_mode.load() != 0;
@@ -4674,7 +4675,7 @@ int GetMotionBlurItemChoiceIdx(int item_idx) {
 void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_selected_idx) {
     out_choices.clear();
     const int item_idx = ResolveEffectsItem(slot);
-    const u32 base_id = EffectsSlotChoices + u32(slot * 4);
+    const u32 base_id = EffectsSlotChoices + u32(slot * 6);
     if (item_idx == FxCaStyle) {
         SetDynamic(base_id + 0, "Default", "Стандарт");
         SetDynamic(base_id + 1, "Optical", "Оптическая");
@@ -4696,6 +4697,7 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         return;
     }
     if (item_idx == 4) {
+        const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
         SetDynamic(base_id + 0, "Off", "Выкл");
         SetDynamic(base_id + 1, "Default", "Стандарт");
         SetDynamic(base_id + 2, "XeGTAO", "XeGTAO");
@@ -4704,10 +4706,15 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         out_choices.push_back(base_id + 1);
         out_choices.push_back(base_id + 2);
         out_choices.push_back(base_id + 3);
+        if (hw_rt) {
+            SetDynamic(base_id + 4, "RTAO", "RTAO");
+            out_choices.push_back(base_id + 4);
+        }
         const int ao_m = BbSettings::EffectiveAoMode();
+        const int ao_a = BbSettings::EffectiveAoAlgorithm();
         out_selected_idx = (ao_m <= 0) ? 0
                          : (ao_m == 1) ? 1
-                         : (BbSettings::EffectiveAoAlgorithm() == 2) ? 2 : 3;
+                         : (ao_a == 3 && hw_rt) ? 4 : ((ao_a == 2) ? 2 : 3);
         return;
     }
     if (item_idx == 5) {
@@ -4730,13 +4737,21 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         return;
     }
     if (item_idx == 6) {
+        const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
         SetDynamic(base_id + 0, "Off", "Выкл");
-        SetDynamic(base_id + 1, "Standard", "Стандарт");
-        SetDynamic(base_id + 2, "Ultra", "Ультра");
+        SetDynamic(base_id + 1, "SSR Standard", "SSR Стандарт");
+        SetDynamic(base_id + 2, "SSR Ultra", "SSR Ультра");
         out_choices.push_back(base_id + 0);
         out_choices.push_back(base_id + 1);
         out_choices.push_back(base_id + 2);
-        out_selected_idx = BbSettings::EffectiveSsrMode();
+        if (hw_rt) {
+            SetDynamic(base_id + 3, "RT Medium", "RT Средние");
+            SetDynamic(base_id + 4, "RT High", "RT Высокие");
+            out_choices.push_back(base_id + 3);
+            out_choices.push_back(base_id + 4);
+        }
+        out_selected_idx = std::min(BbSettings::EffectiveReflectionsUiIndex(),
+                                    static_cast<int>(out_choices.size()) - 1);
         return;
     }
     if (item_idx == FxVolumetricFog) {
@@ -4788,19 +4803,19 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         return;
     }
     if (item_idx == FxRtGi) {
-        if (!BbSettings::Get().hw_rt_available.load(std::memory_order_acquire)) {
-            SetDynamic(base_id + 0, "Off (No HW RT)", "Выкл (Нет HW RT)");
-            out_choices.push_back(base_id + 0);
-            out_selected_idx = 0;
-            return;
-        }
+        const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
         SetDynamic(base_id + 0, "Off", "Выкл");
-        SetDynamic(base_id + 1, "Medium (Fast RT)", "Средние (Быстрый RT)");
-        SetDynamic(base_id + 2, "High (Full RT+AO)", "Высокие (Полный RT+AO)");
+        SetDynamic(base_id + 1, "SSGI", "SSGI");
         out_choices.push_back(base_id + 0);
         out_choices.push_back(base_id + 1);
-        out_choices.push_back(base_id + 2);
-        out_selected_idx = BbSettings::EffectiveRtGiMode();
+        if (hw_rt) {
+            SetDynamic(base_id + 2, "RT-GI Medium", "RT-GI Среднее");
+            SetDynamic(base_id + 3, "RT-GI High", "RT-GI Высокое");
+            out_choices.push_back(base_id + 2);
+            out_choices.push_back(base_id + 3);
+        }
+        out_selected_idx = std::min(BbSettings::EffectiveGiUiIndex(),
+                                    static_cast<int>(out_choices.size()) - 1);
         return;
     }
     if (item_idx == FxCa || item_idx == FxBloom || item_idx == FxSsgi ||
@@ -4836,12 +4851,14 @@ void RefreshEffectsSlotTexts(int slot) {
         return;
     }
     if (item_idx == 4) {
+        const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
         const int ao_m = BbSettings::EffectiveAoMode();
+        const int ao_a = BbSettings::EffectiveAoAlgorithm();
         const int idx = (ao_m <= 0) ? 0
                       : (ao_m == 1) ? 1
-                      : (BbSettings::EffectiveAoAlgorithm() == 2) ? 2 : 3;
-        static constexpr const char* kEn[4] = {"Off", "Default", "XeGTAO", "VBAO"};
-        static constexpr const char* kRu[4] = {"Выкл", "Стандарт", "XeGTAO", "VBAO"};
+                      : (ao_a == 3 && hw_rt) ? 4 : ((ao_a == 2) ? 2 : 3);
+        static constexpr const char* kEn[5] = {"Off", "Default", "XeGTAO", "VBAO", "RTAO"};
+        static constexpr const char* kRu[5] = {"Выкл", "Стандарт", "XeGTAO", "VBAO", "RTAO"};
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
@@ -4863,9 +4880,9 @@ void RefreshEffectsSlotTexts(int slot) {
         return;
     }
     if (item_idx == 6) {
-        const int idx = std::clamp(BbSettings::EffectiveSsrMode(), 0, 2);
-        static constexpr const char* kEn[3] = {"Off", "Standard", "Ultra"};
-        static constexpr const char* kRu[3] = {"Выкл", "Стандарт", "Ультра"};
+        const int idx = std::clamp(BbSettings::EffectiveReflectionsUiIndex(), 0, 4);
+        static constexpr const char* kEn[5] = {"Off", "SSR Standard", "SSR Ultra", "RT Medium", "RT High"};
+        static constexpr const char* kRu[5] = {"Выкл", "SSR Стандарт", "SSR Ультра", "RT Средние", "RT Высокие"};
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
@@ -4912,16 +4929,9 @@ void RefreshEffectsSlotTexts(int slot) {
         return;
     }
     if (item_idx == FxRtGi) {
-        if (!BbSettings::Get().hw_rt_available.load(std::memory_order_acquire)) {
-            SetDynamic(EffectsSlotHelp + u32(slot),
-                       "Requires a GPU with Vulkan hardware ray tracing (VK_KHR_ray_query)",
-                       "Требуется видеокарта с аппаратной трассировкой лучей (VK_KHR_ray_query)");
-            SetDynamic(EffectsSlotVal + u32(slot), "Off (No HW RT)", "Выкл (Нет HW RT)");
-            return;
-        }
-        const int idx = std::clamp(BbSettings::EffectiveRtGiMode(), 0, 2);
-        static constexpr const char* kEn[3] = {"Off", "Medium (Fast RT)", "High (Full RT+AO)"};
-        static constexpr const char* kRu[3] = {"Выкл", "Средние (Быстрый RT)", "Высокие (Полный RT)"};
+        const int idx = std::clamp(BbSettings::EffectiveGiUiIndex(), 0, 3);
+        static constexpr const char* kEn[4] = {"Off", "SSGI", "RT-GI Medium", "RT-GI High"};
+        static constexpr const char* kRu[4] = {"Выкл", "SSGI", "RT-GI Среднее", "RT-GI Высокое"};
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
@@ -4948,11 +4958,11 @@ void RefreshEffectsSlotTexts(int slot) {
         return;
     }
     if (item_idx == FxSsgi) {
-        const int pct = BbSettings::EffectiveSsgiPercent();
+        const int pct = BbSettings::EffectiveUnifiedGiIntensityPercent();
         const std::string en_help = fmt::format(
-            "Indirect bounce lighting (SSGI): {}% (0% = Off, default 100%, range 0..200%, step 10%)", pct);
+            "Global Illumination bounce intensity: {}% (default 100%, range 20..200%, step 10%)", pct);
         const std::string ru_help = fmt::format(
-            "Отражённый свет (SSGI): {}% (0% — выкл, станд. 100%, диапазон 0..200%, шаг 10%)", pct);
+            "Интенсивность отражённого света GI: {}% (станд. 100%, диапазон 20..200%, шаг 10%)", pct);
         SetDynamic(EffectsSlotHelp + u32(slot), en_help.c_str(), ru_help.c_str());
         const std::string lbl = fmt::format("{}%", pct);
         SetDynamic(EffectsSlotVal + u32(slot), lbl.c_str(), lbl.c_str());
@@ -4998,10 +5008,12 @@ void SyncEffectsSlotSliderWidget(u8* row, int slot, bool is_focused, int* out_mo
         return;
     }
     if (item_idx == FxSsgi) {
-        SyncPageSlotSliderWidget(active_effects_page, row, slot, BbSettings::EffectiveSsgiPercent(),
+        SyncPageSlotSliderWidget(active_effects_page, row, slot,
+                                 BbSettings::EffectiveUnifiedGiIntensityPercent(),
                                  is_focused, nullptr, out_mouse_target,
-                                 BbSettings::SsgiPercentMin, BbSettings::SsgiPercentMax,
-                                 BbSettings::SsgiPercentStep);
+                                 BbSettings::RtGiIntensityPercentMin,
+                                 BbSettings::RtGiIntensityPercentMax,
+                                 BbSettings::RtGiIntensityPercentStep);
         return;
     }
     if (IsEffectsLightSlider(item_idx)) {
@@ -5104,16 +5116,20 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         return;
     }
     if (item_idx == 4) {
-        const int clamped = std::clamp(choice_idx, 0, 3);
+        const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
+        const int max_ao = hw_rt ? 4 : 3;
+        const int clamped = std::clamp(choice_idx, 0, max_ao);
         const int prev_m = BbSettings::EffectiveAoMode();
+        const int prev_a = BbSettings::EffectiveAoAlgorithm();
         const int prev_idx = (prev_m <= 0) ? 0
                            : (prev_m == 1) ? 1
-                           : (BbSettings::EffectiveAoAlgorithm() == 2) ? 2 : 3;
+                           : (prev_a == 3 && hw_rt) ? 4 : ((prev_a == 2) ? 2 : 3);
         if (clamped != prev_idx) {
             if (clamped <= 1) {
                 BbSettings::SetAoMode(clamped);
             } else {
-                BbSettings::Get().ao_algo.store((clamped == 2) ? 2 : 1, std::memory_order_relaxed);
+                const int target_algo = (clamped == 4) ? 3 : ((clamped == 2) ? 2 : 1);
+                BbSettings::Get().ao_algo.store(target_algo, std::memory_order_relaxed);
                 BbSettings::SetAoMode(2);
             }
             SyncSsaoLegacyFlag();
@@ -5145,9 +5161,11 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         return;
     }
     if (item_idx == 6) {
-        const int clamped = std::clamp(choice_idx, 0, 2);
-        if (clamped != BbSettings::EffectiveSsrMode()) {
-            BbSettings::SetSsrMode(clamped);
+        const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
+        const int max_r = hw_rt ? 4 : 2;
+        const int clamped = std::clamp(choice_idx, 0, max_r);
+        if (clamped != BbSettings::EffectiveReflectionsUiIndex()) {
+            BbSettings::SetReflectionsUiIndex(clamped);
             SyncSsrLegacyFlag();
             BbSettings::Save();
             BbSysInfo::LogSettingsIfChanged();
@@ -5201,16 +5219,19 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         return;
     }
     if (item_idx == FxRtGi) {
-        if (!BbSettings::Get().hw_rt_available.load(std::memory_order_acquire)) {
-            RefreshEffectsSlotTexts(slot);
-            UpdateEffectsSlotRowDisplay(row, slot);
-            return;
-        }
-        const int clamped = std::clamp(choice_idx, 0, 2);
-        if (clamped != BbSettings::EffectiveRtGiMode()) {
-            BbSettings::SetRtGiMode(clamped);
+        const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
+        const int max_gi = hw_rt ? 3 : 1;
+        const int prev_gi = BbSettings::EffectiveGiUiIndex();
+        const int clamped = std::clamp(choice_idx, 0, max_gi);
+        const bool vis_changed = (prev_gi > 0) != (clamped > 0);
+        if (clamped != prev_gi) {
+            BbSettings::SetGiUiIndex(clamped);
             BbSettings::Save();
             BbSysInfo::LogSettingsIfChanged();
+        }
+        if (vis_changed) {
+            RefreshEffectsPage();
+            return;
         }
         RefreshEffectsSlotTexts(slot);
         UpdateEffectsSlotRowDisplay(row, slot);
@@ -5273,10 +5294,10 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         return;
     }
     if (item_idx == FxSsgi) {
-        const int target_pct =
-            std::clamp(choice_idx, BbSettings::SsgiPercentMin, BbSettings::SsgiPercentMax);
-        if (target_pct != BbSettings::EffectiveSsgiPercent()) {
-            BbSettings::SetSsgiPercent(target_pct);
+        const int target_pct = std::clamp(choice_idx, BbSettings::RtGiIntensityPercentMin,
+                                          BbSettings::RtGiIntensityPercentMax);
+        if (target_pct != BbSettings::EffectiveUnifiedGiIntensityPercent()) {
+            BbSettings::SetUnifiedGiIntensityPercent(target_pct);
             BbSettings::Save();
             BbSysInfo::LogSettingsIfChanged();
         }
@@ -5337,11 +5358,14 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
         return;
     }
     if (item_idx == 4) {
+        const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
+        const int count = hw_rt ? 5 : 4;
         const int ao_m = BbSettings::EffectiveAoMode();
+        const int ao_a = BbSettings::EffectiveAoAlgorithm();
         const int cur = (ao_m <= 0) ? 0
                       : (ao_m == 1) ? 1
-                      : (BbSettings::EffectiveAoAlgorithm() == 2) ? 2 : 3;
-        const int next = (cur + (delta > 0 ? 1 : 3)) % 4;
+                      : (ao_a == 3 && hw_rt) ? 4 : ((ao_a == 2) ? 2 : 3);
+        const int next = (cur + (delta > 0 ? 1 : (count - 1))) % count;
         PlayMenuStepSound();
         ApplyEffectsSlotChoiceIndex(row, slot, next);
         return;
@@ -5358,8 +5382,19 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
         return;
     }
     if (item_idx == 6) {
-        const int cur = BbSettings::EffectiveSsrMode();
-        const int next = (cur + (delta > 0 ? 1 : 2)) % 3;
+        const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
+        const int count = hw_rt ? 5 : 3;
+        const int cur = std::min(BbSettings::EffectiveReflectionsUiIndex(), count - 1);
+        const int next = (cur + (delta > 0 ? 1 : (count - 1))) % count;
+        PlayMenuStepSound();
+        ApplyEffectsSlotChoiceIndex(row, slot, next);
+        return;
+    }
+    if (item_idx == FxRtGi) {
+        const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
+        const int count = hw_rt ? 4 : 2;
+        const int cur = std::min(BbSettings::EffectiveGiUiIndex(), count - 1);
+        const int next = (cur + (delta > 0 ? 1 : (count - 1))) % count;
         PlayMenuStepSound();
         ApplyEffectsSlotChoiceIndex(row, slot, next);
         return;
@@ -5419,12 +5454,13 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
         return;
     }
     if (item_idx == FxSsgi) {
-        const int cur = BbSettings::EffectiveSsgiPercent();
-        const int raw = std::clamp(cur + delta, BbSettings::SsgiPercentMin, BbSettings::SsgiPercentMax);
+        const int cur = BbSettings::EffectiveUnifiedGiIntensityPercent();
+        const int raw = std::clamp(cur + delta, BbSettings::RtGiIntensityPercentMin,
+                                   BbSettings::RtGiIntensityPercentMax);
         const int next = std::clamp(
-            ((raw + BbSettings::SsgiPercentStep / 2) / BbSettings::SsgiPercentStep) *
-                BbSettings::SsgiPercentStep,
-            BbSettings::SsgiPercentMin, BbSettings::SsgiPercentMax);
+            ((raw + BbSettings::RtGiIntensityPercentStep / 2) / BbSettings::RtGiIntensityPercentStep) *
+                BbSettings::RtGiIntensityPercentStep,
+            BbSettings::RtGiIntensityPercentMin, BbSettings::RtGiIntensityPercentMax);
         if (next != cur) {
             PlayMenuStepSound();
             ApplyEffectsSlotChoiceIndex(row, slot, next);
@@ -6451,11 +6487,11 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
             SyncEffectsSlotSliderWidget(row, slot, is_focused, &mouse_target);
             const int cur_val = (item_idx == FxCa)            ? BbSettings::EffectiveCaPercent()
                                 : (item_idx == FxBloom)       ? BbSettings::EffectiveBloomPercent()
-                                : (item_idx == FxSsgi)        ? BbSettings::EffectiveSsgiPercent()
+                                : (item_idx == FxSsgi)        ? BbSettings::EffectiveUnifiedGiIntensityPercent()
                                                               : GetEffectsLightPercent(item_idx);
             const int step_pct = (item_idx == FxCa)           ? BbSettings::CaPercentStep
                                  : (item_idx == FxBloom)      ? BbSettings::BloomPercentStep
-                                 : (item_idx == FxSsgi)       ? BbSettings::SsgiPercentStep
+                                 : (item_idx == FxSsgi)       ? BbSettings::RtGiIntensityPercentStep
                                                               : BbSettings::PlayerLightPercentStep;
             if (mouse_target >= 0 && mouse_target != cur_val) {
                 StepEffectsSlotSetting(row, slot, mouse_target - cur_val);

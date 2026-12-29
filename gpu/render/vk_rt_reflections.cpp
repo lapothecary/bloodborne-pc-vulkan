@@ -2063,10 +2063,13 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
     };
     const RtReflPrepPush prep0_pc{0u, ray_list_cap_, off_hit_cap_, 0u};
     const RtReflPrepPush prep1_pc{1u, ray_list_cap_, off_hit_cap_, 0u};
+    const u32 comp_flags =
+        (in.spec_ao_on ? kRtReflCompFlagSpecAo : 0u) |
+        ((BbSettings::EffectiveRtReflectionsDebugMode() == 2) ? kRtReflCompFlagSplitRight : 0u);
     const RtReflCompPush comp_pc{
         in.ssr.d0_dword_offset,
         in.ssr.d1_dword_offset,
-        in.spec_ao_on ? kRtReflCompFlagSpecAo : 0u,
+        comp_flags,
         (tile_w_ & 0xFFFFu) | ((tile_h_ & 0xFFFFu) << 16u),
         1.0f / float(w),
         1.0f / float(h),

@@ -1041,32 +1041,35 @@ void DrawGraphicsAndQualitySection(BbSettings::Values& s) {
 void DrawEffectsAndLightingSection(BbSettings::Values& s) {
     ImGui::SeparatorText(BbSettings::MenuText("Effects & Lighting", "Эффекты и освещение"));
     {
-        const char* ao_labels[4] = {
+        const bool hw_rt = s.hw_rt_available.load(std::memory_order_acquire);
+        const char* ao_labels[5] = {
             BbSettings::MenuText("Off", "Выкл"),
             BbSettings::MenuText("Default", "Стандарт"),
             BbSettings::MenuText("XeGTAO", "XeGTAO"),
             BbSettings::MenuText("VBAO", "VBAO"),
+            BbSettings::MenuText("RTAO (Hardware RT)", "RTAO (Аппаратный RT)"),
         };
+        const int ao_count = hw_rt ? 5 : 4;
         const int ao_mode = BbSettings::EffectiveAoMode();
         const int ao_algo = BbSettings::EffectiveAoAlgorithm();
         int cur_ui = 0;
         if (ao_mode == 1) {
             cur_ui = 1;
         } else if (ao_mode >= 2) {
-            cur_ui = (ao_algo == 2) ? 2 : 3;
+            cur_ui = (ao_algo == 3 && hw_rt) ? 4 : ((ao_algo == 2) ? 2 : 3);
         }
         if (ImGui::BeginCombo(
                 BbSettings::MenuText("Ambient occlusion", "Затенение (AO)"),
                 ao_labels[cur_ui])) {
-            for (int k = 0; k < 4; ++k) {
+            for (int k = 0; k < ao_count; ++k) {
                 if (ImGui::Selectable(ao_labels[k], cur_ui == k)) {
                     if (k == 0) {
                         BbSettings::SetAoMode(0);
                     } else if (k == 1) {
                         BbSettings::SetAoMode(1);
                     } else {
-                        BbSettings::Get().ao_algo.store((k == 2) ? 2 : 1,
-                                                        std::memory_order_relaxed);
+                        const int target_algo = (k == 4) ? 3 : ((k == 2) ? 2 : 1);
+                        BbSettings::Get().ao_algo.store(target_algo, std::memory_order_relaxed);
                         BbSettings::SetAoMode(2);
                     }
                     BbGuestHooks::ApplyGameEffects();
@@ -1078,11 +1081,13 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
         }
         Hint(BbSettings::MenuText(
             "Off: disables AO. Default: original lightweight SSAO. XeGTAO: fast full-resolution "
-            "horizon AO with slightly deeper contrast. VBAO (recommended): physically based "
-            "visibility bitmask AO with finite thickness for natural cloth, hood, and room shading.",
+            "horizon AO. VBAO: physically based thickness AO. RTAO: hardware ray-traced 3D ambient "
+            "occlusion writing natively into Bloodborne's PBR AO buffer (deep hood/collar shading, "
+            "zero screen-edge fade; shares rays at 0.00 ms extra BVH cost when RT-GI is also on).",
             "Выкл: отключает AO. Стандарт: оригинальный лёгкий SSAO. XeGTAO: быстрый полноразмерный "
-            "горизонтный AO с чуть более глубоким контрастом. VBAO (рекомендуется): физически "
-            "корректный AO с учётом толщины для естественных теней на ткани, под капюшоном и в комнатах."));
+            "горизонтный AO. VBAO: физический AO с учётом толщины. RTAO: аппаратный 3D AO с записью "
+            "в родной PBR-буфер движка (глубокая тень под капюшоном и воротником, 0 пропадания у краёв "
+            "экрана; при включённом RT-GI делит один луч за 0.00 мс лишней трассировки)."));
     }
     {
         const char* dyn_labels[4] = {
@@ -1186,126 +1191,62 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
         "Обновляет фильтрацию теней с 4 точек PS4 до 12-точечного диска Вогеля и трассирует "
         "8 шагов контактных микро-теней в экранном пространстве вдоль точного вектора солнца/луны."));
     {
-        const auto rt_stats = Vulkan::VkRtAccelManager::SnapshotStatsGlobal();
-        const int rt_refl_cur = BbSettings::EffectiveRtReflectionsMode();
-        const bool ssr_overridden = (rt_refl_cur > 0);
-        const char* ssr_labels[3] = {
+        const bool hw_rt = s.hw_rt_available.load(std::memory_order_acquire);
+        const char* refl_labels[5] = {
             BbSettings::MenuText("Off", "Выкл"),
-            BbSettings::MenuText("Standard (Half-Res Hi-Z)", "Стандарт (Half-Res Hi-Z)"),
-            BbSettings::MenuText("Ultra (Full-Res Hi-Z)", "Ультра (Full-Res Hi-Z)"),
+            BbSettings::MenuText("SSR Standard (Half-Res Hi-Z)", "SSR Стандарт (Half-Res Hi-Z)"),
+            BbSettings::MenuText("SSR Ultra (Full-Res Hi-Z)", "SSR Ультра (Full-Res Hi-Z)"),
+            BbSettings::MenuText("RT Medium (Adaptive Fast RT)", "RT Средние (Адаптивный быстрый RT)"),
+            BbSettings::MenuText("RT High (Full RT)", "RT Высокие (Полный RT)"),
         };
-        const int cur = BbSettings::EffectiveSsrMode();
-        const char* ssr_preview =
-            ssr_overridden
-                ? BbSettings::MenuText("Superseded by RT Reflections",
-                                       "Заменено на RT Отражения")
-                : ssr_labels[cur];
-        ImGui::BeginDisabled(ssr_overridden);
+        const int refl_count = hw_rt ? 5 : 3;
+        const int cur_refl = std::min(BbSettings::EffectiveReflectionsUiIndex(), refl_count - 1);
         if (ImGui::BeginCombo(
-                BbSettings::MenuText("SSR reflections (Vulkan 1.3)", "Отражения SSR (Vulkan 1.3)"),
-                ssr_preview)) {
-            for (int k = 0; k < 3; ++k) {
-                if (ImGui::Selectable(ssr_labels[k], cur == k)) {
-                    BbSettings::SetSsrMode(k);
+                BbSettings::MenuText("Reflections", "Отражения"),
+                refl_labels[cur_refl])) {
+            for (int k = 0; k < refl_count; ++k) {
+                if (ImGui::Selectable(refl_labels[k], cur_refl == k)) {
+                    BbSettings::SetReflectionsUiIndex(k);
                     BbSettings::Save();
+                    BbSysInfo::LogSettingsIfChanged();
                 }
             }
             ImGui::EndCombo();
         }
-        ImGui::EndDisabled();
         Hint(BbSettings::MenuText(
-            "Native Vulkan 1.3 Compute Hi-Z reflections on puddles, blood, wet stone, and armor "
-            "(automatically replaced when RT Reflections is active).",
-            "Нативные Vulkan 1.3 Compute Hi-Z отражения в лужах, крови, мокром камне и броне "
-            "(автоматически заменяются при включённых RT Отражениях)."));
-
-        const char* rt_rf_labels[3] = {
-            BbSettings::MenuText("Off", "Выкл"),
-            BbSettings::MenuText("Medium (Adaptive Fast RT)",
-                                 "Средние (Адаптивный быстрый RT)"),
-            BbSettings::MenuText("High (Full RT)",
-                                 "Высокие (Полный RT)"),
-        };
-        const bool rt_rf_disabled = !rt_stats.hw_supported;
-        const char* rt_rf_preview =
-            rt_rf_disabled
-                ? BbSettings::MenuText("Off (No HW RT)", "Выкл (Нет HW RT)")
-                : rt_rf_labels[rt_refl_cur];
-        ImGui::BeginDisabled(rt_rf_disabled);
-        if (ImGui::BeginCombo(
-                BbSettings::MenuText("RT Reflections (Hardware Ray Tracing)",
-                                     "RT Отражения (Аппаратная трассировка)"),
-                rt_rf_preview)) {
-            for (int k = 0; k < 3; ++k) {
-                if (ImGui::Selectable(rt_rf_labels[k], rt_refl_cur == k)) {
-                    BbSettings::SetRtReflectionsMode(k);
-                    BbSettings::Save();
-                }
-            }
-            ImGui::EndCombo();
-        }
-        ImGui::EndDisabled();
-        Hint(BbSettings::MenuText(
-            "Hardware ray-traced reflections on wet cobblestones, puddles, blood, marble, and armor "
-            "with 360-degree off-screen geometry, fires, and Moonlight (replaces standard SSR when active; "
-            "0.00 ms / 0 B VRAM when Off).",
-            "Аппаратные трассированные отражения на мокрой брусчатке, в лужах, крови, мраморе и броне "
-            "с отражением геометрии, огней и Луны на 360° за экраном (заменяет обычный SSR; "
-            "0.00 мс и 0 Б VRAM при Выкл)."));
+            "Specular reflections on puddles, wet cobblestones, blood, marble, and armor: "
+            "SSR Standard/Ultra (fast screen-space Vulkan 1.3 Hi-Z) or RT Medium/High (360-degree "
+            "hardware ray tracing behind camera & Hunter silhouette; 0.00 ms / 0 B VRAM when Off).",
+            "Отражения в лужах, мокрой брусчатке, крови, мраморе и броне: SSR Стандарт/Ультра "
+            "(экранные Vulkan 1.3 Hi-Z) или RT Средние/Высокие (аппаратная трассировка 360° за "
+            "спиной камеры и силуэтом Охотника; 0.00 мс и 0 Б VRAM при Выкл)."));
     }
     {
-        const auto rt_stats = Vulkan::VkRtAccelManager::SnapshotStatsGlobal();
-        const int rt_gi_cur = BbSettings::EffectiveRtGiMode();
-        const bool ssgi_overridden = (rt_gi_cur > 0);
-        int ssgi_pct = BbSettings::EffectiveSsgiPercent();
-        const char* ssgi_fmt =
-            ssgi_overridden
-                ? BbSettings::MenuText("Superseded by RT GI", "Заменено на RT GI")
-                : ((ssgi_pct == 0) ? BbSettings::MenuText("%d%% (Off)", "%d%% (Выкл)") : "%d%%");
-        ImGui::BeginDisabled(ssgi_overridden);
-        if (ImGui::SliderInt(
-                BbSettings::MenuText("Screen-Space GI (SSGI)", "Отражённый свет (SSGI)"),
-                &ssgi_pct, BbSettings::SsgiPercentMin, BbSettings::SsgiPercentMax, ssgi_fmt)) {
-            const int snapped = std::clamp(
-                ((ssgi_pct + BbSettings::SsgiPercentStep / 2) / BbSettings::SsgiPercentStep) *
-                    BbSettings::SsgiPercentStep,
-                BbSettings::SsgiPercentMin, BbSettings::SsgiPercentMax);
-            BbSettings::SetSsgiPercent(snapped);
-            MarkDirty();
-        }
-        ImGui::EndDisabled();
-        Hint(BbSettings::MenuText(
-            "Horizon-based indirect bounce lighting (SSGI v3.5, 0% = Off, default 100%, up to 200%, step 10%; "
-            "automatically replaced when RT GI & AO is active).",
-            "Горизонтно-окклюзионный отражённый свет (SSGI v3.5, 0% — выкл, станд. 100%, до 200%, шаг 10%; "
-            "автоматически заменяется при включённом RT GI & AO)."));
-
-        const char* rt_gi_labels[3] = {
+        const bool hw_rt = s.hw_rt_available.load(std::memory_order_acquire);
+        const char* gi_labels[4] = {
             BbSettings::MenuText("Off", "Выкл"),
-            BbSettings::MenuText("Medium (Half-Res Fast RT)", "Средние (Half-Res Быстрый RT)"),
-            BbSettings::MenuText("High (Full RT + 2-spp RTAO)", "Высокие (Полный RT + 2-spp RTAO)"),
+            BbSettings::MenuText("SSGI (Screen-Space)", "SSGI (Экранный)"),
+            BbSettings::MenuText("RT-GI Medium (Half-Res Fast RT)", "RT-GI Среднее (Half-Res RT)"),
+            BbSettings::MenuText("RT-GI High (Full Half-Res RT)", "RT-GI Высокое (Полный RT)"),
         };
-        const bool rt_gi_disabled = !rt_stats.hw_supported;
-        const char* rt_gi_preview =
-            rt_gi_disabled ? BbSettings::MenuText("Off (No HW RT)", "Выкл (Нет HW RT)")
-                           : rt_gi_labels[rt_gi_cur];
-        ImGui::BeginDisabled(rt_gi_disabled);
+        const int gi_count = hw_rt ? 4 : 2;
+        const int cur_gi = std::min(BbSettings::EffectiveGiUiIndex(), gi_count - 1);
         if (ImGui::BeginCombo(
-                BbSettings::MenuText("RT GI & AO (Hardware Ray Tracing)",
-                                     "RT Глобальное освещение и AO"),
-                rt_gi_preview)) {
-            for (int k = 0; k < 3; ++k) {
-                if (ImGui::Selectable(rt_gi_labels[k], rt_gi_cur == k)) {
-                    BbSettings::SetRtGiMode(k);
+                BbSettings::MenuText("Global illumination", "Глобальное освещение (GI)"),
+                gi_labels[cur_gi])) {
+            for (int k = 0; k < gi_count; ++k) {
+                if (ImGui::Selectable(gi_labels[k], cur_gi == k)) {
+                    BbSettings::SetGiUiIndex(k);
                     BbSettings::Save();
+                    BbSysInfo::LogSettingsIfChanged();
                 }
             }
             ImGui::EndCombo();
         }
-        if (rt_gi_cur > 0) {
-            int gi_pct = BbSettings::EffectiveRtGiIntensityPercent();
+        if (cur_gi > 0) {
+            int gi_pct = BbSettings::EffectiveUnifiedGiIntensityPercent();
             if (ImGui::SliderInt(
-                    BbSettings::MenuText("RT GI bounce intensity", "Интенсивность отскока RT GI"),
+                    BbSettings::MenuText("GI intensity", "Интенсивность GI"),
                     &gi_pct, BbSettings::RtGiIntensityPercentMin,
                     BbSettings::RtGiIntensityPercentMax, "%d%%")) {
                 const int snapped = std::clamp(
@@ -1313,18 +1254,17 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
                      BbSettings::RtGiIntensityPercentStep) *
                         BbSettings::RtGiIntensityPercentStep,
                     BbSettings::RtGiIntensityPercentMin, BbSettings::RtGiIntensityPercentMax);
-                BbSettings::SetRtGiIntensityPercent(snapped);
+                BbSettings::SetUnifiedGiIntensityPercent(snapped);
                 MarkDirty();
             }
         }
-        ImGui::EndDisabled();
         Hint(BbSettings::MenuText(
-            "360-degree hardware ray-traced diffuse Global Illumination + world-space RTAO "
-            "(bounces Moonlight, clockface, bonfires, torches & lanterns around corners and behind camera, "
-            "deepens crevices with zero screen-edge fade, preserves Hunter readability; 0.00 ms / 0 B VRAM when Off).",
-            "Аппаратное 360° глобальное освещение (RT-GI) + мировое затенение (RTAO): физический отскок света "
-            "Луны, циферблата, костров, факелов и фонарей даже за спиной камеры и за углами, глубокие тени в щелях "
-            "без пропадания у краёв экрана (0.00 мс и 0 Б VRAM при Выкл)."));
+            "Indirect diffuse bounce lighting: SSGI (fast screen-space) or RT-GI Medium/High "
+            "(360-degree hardware ray-traced bounce from Moonlight, bonfires, torches & lanterns; "
+            "pure diffuse bounce with zero double AO, shares BVH rays when Ambient Occlusion = RTAO).",
+            "Отражённый рассеянный свет: SSGI (быстрый экранный) или RT-GI Среднее/Высокое "
+            "(аппаратный 360° отскок Луны, костров, факелов и свечей; чистый отскок без двойного AO, "
+            "при Затенении = RTAO делит один проход трассировки)."));
     }
     {
         const char* vf_labels[3] = {
@@ -2596,41 +2536,59 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
             }
             int rt_sh_dbg = BbSettings::EffectiveRtShadowsDebugMode();
             const char* rt_sh_dbg_items[] = {
-                BbSettings::MenuText("Final Composite", "Итоговый рендер (Final)"),
+                BbSettings::MenuText("Off", "Выкл"),
+                BbSettings::MenuText("Final (No DoF)", "Итоговый рендер (Без DoF)"),
+                BbSettings::MenuText("Split (Left: Vanilla | Right: RT)",
+                                     "Сплит (Слева: Ваниль | Справа: RT)"),
                 BbSettings::MenuText("Moon RT Visibility", "Маска лунных RT-теней (Moon Vis)"),
                 BbSettings::MenuText("Local Lights RT Visibility",
                                      "Маска локальных RT-теней (Local Vis)"),
             };
             if (ImGui::Combo(
-                    BbSettings::MenuText("RT Shadows Debug View", "Отладка RT-теней (Маски)"),
-                    &rt_sh_dbg, rt_sh_dbg_items, 3)) {
+                    BbSettings::MenuText("RT Shadows Debug View", "Отладка RT-теней"),
+                    &rt_sh_dbg, rt_sh_dbg_items, 5)) {
                 BbSettings::SetRtShadowsDebugMode(rt_sh_dbg);
+            }
+            int rtao_dbg = BbSettings::EffectiveRtaoDebugMode();
+            const char* rtao_dbg_items[] = {
+                BbSettings::MenuText("Off", "Выкл"),
+                BbSettings::MenuText("Final (No DoF)", "Итоговый рендер (Без DoF)"),
+                BbSettings::MenuText("Split (Left: Off | Right: RTAO)",
+                                     "Сплит (Слева: Выкл | Справа: RTAO)"),
+                BbSettings::MenuText("Hardware RTAO Only", "Только аппаратное RTAO"),
+            };
+            if (ImGui::Combo(
+                    BbSettings::MenuText("RTAO Debug View", "Отладка RTAO"),
+                    &rtao_dbg, rtao_dbg_items, 4)) {
+                BbSettings::SetRtaoDebugMode(rtao_dbg);
             }
             int rt_rf_dbg = BbSettings::EffectiveRtReflectionsDebugMode();
             const char* rt_rf_dbg_items[] = {
                 BbSettings::MenuText("Off", "Выкл"),
                 BbSettings::MenuText("Final (No DoF)", "Итоговый рендер (Без DoF)"),
+                BbSettings::MenuText("Split (Left: Vanilla IBL | Right: RT)",
+                                     "Сплит (Слева: Ваниль | Справа: RT)"),
                 BbSettings::MenuText("RT Reflections Only", "Только RT-отражения"),
-                BbSettings::MenuText("Hit Distance & Fallback Mask",
-                                     "Дистанция и маска SSR/RT"),
+                BbSettings::MenuText("Hit Distance & Source Mask",
+                                     "Дистанция и источник попадания"),
             };
             if (ImGui::Combo(
                     BbSettings::MenuText("RT Reflections Debug View",
                                          "Отладка RT-отражений"),
-                    &rt_rf_dbg, rt_rf_dbg_items, 4)) {
+                    &rt_rf_dbg, rt_rf_dbg_items, 5)) {
                 BbSettings::SetRtReflectionsDebugMode(rt_rf_dbg);
             }
             int rt_gi_dbg = BbSettings::EffectiveRtGiDebugMode();
             const char* rt_gi_dbg_items[] = {
                 BbSettings::MenuText("Off", "Выкл"),
                 BbSettings::MenuText("Final (No DoF)", "Итоговый рендер (Без DoF)"),
+                BbSettings::MenuText("Split (Left: Direct | Right: +RT-GI)",
+                                     "Сплит (Слева: Прямой | Справа: +RT-GI)"),
                 BbSettings::MenuText("RT-GI Irradiance Only", "Только отскок RT-GI"),
-                BbSettings::MenuText("Hardware RTAO Only", "Только аппаратное RTAO"),
-                BbSettings::MenuText("Split (Left: RTAO | Right: RT-GI)",
-                                     "Сплит (Слева: RTAO | Справа: RT-GI)"),
+                BbSettings::MenuText("GI Hit Source Mask", "Карта источников RT-GI"),
             };
             if (ImGui::Combo(
-                    BbSettings::MenuText("RT GI & AO Debug View", "Отладка RT-GI и RTAO"),
+                    BbSettings::MenuText("RT-GI Debug View", "Отладка RT-GI"),
                     &rt_gi_dbg, rt_gi_dbg_items, 5)) {
                 BbSettings::SetRtGiDebugMode(rt_gi_dbg);
             }
@@ -2680,15 +2638,24 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     rt_rf.rt_offscreen_hits, rt_rf.sky_misses, rf_mib);
             }
             const auto rt_gi = Vulkan::VkRtGiPass::SnapshotStatsGlobal();
-            if (rt_gi.active || rt_gi.vram_bytes > 0u) {
+            if (rt_gi.rtao_active) {
+                const double gi_mib = static_cast<double>(rt_gi.vram_bytes) / (1024.0 * 1024.0);
+                ImGui::TextDisabled(
+                    "RTAO%s: %.2f ms (Tr %.2f / Dn %.2f / Up %.2f) | Rays %u | Occ %.0f%% | Pool: %.1f MiB",
+                    rt_gi.rtao_fused ? " [Fused+GI]" : "", rt_gi.rtao_total_ms,
+                    rt_gi.rtao_trace_ms, rt_gi.rtao_denoise_ms, rt_gi.rtao_upsample_ms,
+                    rt_gi.rtao_rays, rt_gi.ao_occluded_pct, gi_mib);
+            }
+            if (rt_gi.active || (!rt_gi.rtao_active && rt_gi.vram_bytes > 0u)) {
                 const double gi_mib = static_cast<double>(rt_gi.vram_bytes) / (1024.0 * 1024.0);
                 const char* gi_tag = (rt_gi.mode >= 2u) ? "High" : "Med";
                 ImGui::TextDisabled(
-                    "RT GI+AO [%s]: %.2f ms (Pre %.2f / Tr %.2f / Tp %.2f / AT %.2f / Cp %.2f) | "
-                    "Rays %u (Scr %u / Off %u / Sky %u) | AO %.0f%% | VRAM: %.1f MiB",
-                    gi_tag, rt_gi.total_ms, rt_gi.pre_ms, rt_gi.trace_ms, rt_gi.temporal_ms,
-                    rt_gi.atrous_ms, rt_gi.composite_ms, rt_gi.traced_rays, rt_gi.screen_hits,
-                    rt_gi.offscreen_hits, rt_gi.sky_misses, rt_gi.ao_occluded_pct, gi_mib);
+                    "RT-GI [%s%s]: %.2f ms (Pre %.2f / Tr %.2f / Tp %.2f / AT %.2f / Cp %.2f) | "
+                    "Rays %u (Scr %u / Off %u / Sky %u) | Pool: %.1f MiB",
+                    gi_tag, rt_gi.rtao_fused ? "/Fused" : "", rt_gi.total_ms, rt_gi.pre_ms,
+                    rt_gi.trace_ms, rt_gi.temporal_ms, rt_gi.atrous_ms, rt_gi.composite_ms,
+                    rt_gi.traced_rays, rt_gi.screen_hits, rt_gi.offscreen_hits, rt_gi.sky_misses,
+                    gi_mib);
             }
         }
         ImGui::Spacing();

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Stage 3C + 3D (v1.3.9-beta): Half-Res Checkerboard Bilateral Fill + 16-bit FP16 Temporal
-// Accumulation + Luminance Variance Moments (`RG16F`) for Hardware RT-GI & RTAO.
+// Stage 3D (v1.3.9-beta): Half-Res Checkerboard Bilateral Fill + 100% 16-bit FP16 Temporal
+// Accumulation (`RGBA16F`) + Luminance Variance Moments (`RG16F`) for Pure Hardware RT-GI.
 //
 // Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & 16-bit HDR10 safe.
 #version 460
@@ -25,8 +25,8 @@ layout(set = 0, binding = 0, std140) uniform RtGiDenoiseUbo {
     vec4 inv_dims;      // x=1/half_w, y=1/half_h, z=1/full_w, w=1/full_h
 } u;
 
-layout(set = 0, binding = 1) uniform texture2D tex_raw_gi;      // RGBA16F (rgb=GI, a=RTAO)
-layout(set = 0, binding = 2) uniform texture2D tex_prev_hist;   // RGBA16F
+layout(set = 0, binding = 1) uniform texture2D tex_raw_gi;      // B10G11R11F (.rgb = GI)
+layout(set = 0, binding = 2) uniform texture2D tex_prev_hist;   // RGBA16F (16-bit FP16 history)
 layout(set = 0, binding = 3) uniform texture2D tex_prev_mom;    // RG16F (m1, m2)
 layout(set = 0, binding = 4) uniform utexture2D tex_curr_gbuf;  // R32Uint (z15 | oct12)
 layout(set = 0, binding = 5) uniform utexture2D tex_prev_gbuf;  // R32Uint (z15 | oct12 | len5)
@@ -96,26 +96,20 @@ void main() {
     const uint parity = u.ctrl.y & 1u;
     const bool center_traced = full_half || (((px.x + px.y) & 1u) == parity);
 
-    // 1. Gather current sample (+ bilateral 4-tap checkerboard fill when Medium skipped center)
-    //    and 3x3 neighborhood stats in tone-mapped space for firefly-proof Salvi variance clamp.
-    vec4 curr_val = vec4(0.0, 0.0, 0.0, 1.0);
+    vec3 curr_rgb = vec3(0.0);
     vec3 m1_tm = vec3(0.0);
     vec3 m2_tm = vec3(0.0);
-    float ao_m1 = 0.0;
-    float ao_m2 = 0.0;
     float n_stat = 0.0;
 
     if (center_traced) {
-        curr_val = max(textureLod(sampler2D(tex_raw_gi, samp_point), uv, 0.0), vec4(0.0));
-        const vec3 c_tm = tm_fwd(curr_val.rgb);
+        curr_rgb = max(textureLod(sampler2D(tex_raw_gi, samp_point), uv, 0.0).rgb, vec3(0.0));
+        const vec3 c_tm = tm_fwd(curr_rgb);
         m1_tm += c_tm;
         m2_tm += c_tm * c_tm;
-        ao_m1 += curr_val.a;
-        ao_m2 += curr_val.a * curr_val.a;
         n_stat += 1.0;
     }
 
-    vec4 recon_acc = vec4(0.0);
+    vec3 recon_acc = vec3(0.0);
     float recon_w = 0.0;
     const ivec2 offs[8] = ivec2[8](
         ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1),
@@ -139,32 +133,24 @@ void main() {
         if (rel_dz > 0.14 || nd < 0.65) {
             continue;
         }
-        const vec4 sv = max(textureLod(sampler2D(tex_raw_gi, samp_point), nuv, 0.0), vec4(0.0));
+        const vec3 sv = max(textureLod(sampler2D(tex_raw_gi, samp_point), nuv, 0.0).rgb, vec3(0.0));
         const float w = exp(-rel_dz * rel_dz * 64.0) * (nd * nd * nd * nd);
+        const vec3 s_tm = tm_fwd(sv);
         if (!center_traced) {
-            recon_acc += vec4(tm_fwd(sv.rgb), sv.a) * w;
+            recon_acc += s_tm * w;
             recon_w += w;
         }
-        const vec3 s_tm = tm_fwd(sv.rgb);
         m1_tm += s_tm;
         m2_tm += s_tm * s_tm;
-        ao_m1 += sv.a;
-        ao_m2 += sv.a * sv.a;
         n_stat += 1.0;
     }
 
     if (!center_traced) {
-        if (recon_w > 1e-5) {
-            const vec4 avg = recon_acc / recon_w;
-            curr_val = vec4(tm_inv(avg.rgb), clamp(avg.a, 0.0, 1.0));
-        } else {
-            curr_val = vec4(0.0, 0.0, 0.0, 1.0);
-        }
+        curr_rgb = (recon_w > 1e-5) ? tm_inv(recon_acc / recon_w) : vec3(0.0);
     }
 
-    // 2. Camera Reprojection into Previous Frame Half-Res History (100% 16-bit FP16!)
-    vec4 out_hist = curr_val;
-    float out_m1 = luma3(curr_val.rgb);
+    vec3 out_rgb = curr_rgb;
+    float out_m1 = luma3(curr_rgb);
     float out_m2 = out_m1 * out_m1;
     float out_len = 1.0;
 
@@ -182,7 +168,6 @@ void main() {
             const vec2 prev_uv = prev_ndc * 0.5 + 0.5 + u.jitter_params.zw;
             if (prev_uv.x > 0.002 && prev_uv.x < 0.998 &&
                 prev_uv.y > 0.002 && prev_uv.y < 0.998) {
-                // 2x2 bilinear geometry-validated history gather (zero temporal smearing across edges!)
                 const vec2 pcoord = prev_uv * vec2(u.dims.xy) - 0.5;
                 const ivec2 p0 = ivec2(floor(pcoord));
                 const vec2 pf = clamp(pcoord - vec2(p0), vec2(0.0), vec2(1.0));
@@ -197,7 +182,7 @@ void main() {
                     (1.0 - pf.x) * pf.y,         pf.x * pf.y
                 );
 
-                vec4 h_acc = vec4(0.0);
+                vec3 h_acc = vec3(0.0);
                 vec2 mom_acc = vec2(0.0);
                 float len_acc = 0.0;
                 float w_acc = 0.0;
@@ -215,7 +200,7 @@ void main() {
                         continue;
                     }
                     const float w = bw[i] * exp(-rel_dz * rel_dz * 80.0) * (nd * nd);
-                    const vec4 hv = max(textureLod(sampler2D(tex_prev_hist, samp_point), puv, 0.0), vec4(0.0));
+                    const vec3 hv = max(textureLod(sampler2D(tex_prev_hist, samp_point), puv, 0.0).rgb, vec3(0.0));
                     const vec2 mv = max(textureLod(sampler2D(tex_prev_mom, samp_point), puv, 0.0).rg, vec2(0.0));
                     h_acc += hv * w;
                     mom_acc += mv * w;
@@ -224,38 +209,29 @@ void main() {
                 }
 
                 if (w_acc > 0.05) {
-                    vec4 prev_hist = h_acc / w_acc;
+                    vec3 prev_rgb = h_acc / w_acc;
                     const vec2 prev_mom = mom_acc / w_acc;
                     const float prev_len = len_acc / w_acc;
 
-                    // Soft Salvi neighborhood clamp (wider on GI than reflections so 1-spp bounce
-                    // converges smoothly without dark bias, tighter during camera motion).
                     if (n_stat >= 2.0) {
                         const vec3 mean_tm = m1_tm / n_stat;
                         const vec3 var_tm = max(m2_tm / n_stat - mean_tm * mean_tm, vec3(0.0));
                         const vec3 sig_tm = sqrt(var_tm) + vec3(0.035);
                         const float cam_spd = uintBitsToFloat(u.ctrl.z);
                         const float k_box = mix(3.2, 1.8, clamp(cam_spd * 3.0, 0.0, 1.0));
-                        const vec3 ph_tm = clamp(tm_fwd(prev_hist.rgb),
+                        const vec3 ph_tm = clamp(tm_fwd(prev_rgb),
                                                  max(mean_tm - sig_tm * k_box, vec3(0.0)),
                                                  min(mean_tm + sig_tm * k_box, vec3(0.965)));
-                        prev_hist.rgb = tm_inv(ph_tm);
-
-                        const float ao_mean = ao_m1 / n_stat;
-                        const float ao_sig = sqrt(max(ao_m2 / n_stat - ao_mean * ao_mean, 0.0)) + 0.06;
-                        prev_hist.a = clamp(prev_hist.a,
-                                            clamp(ao_mean - ao_sig * k_box, 0.0, 1.0),
-                                            clamp(ao_mean + ao_sig * k_box, 0.0, 1.0));
+                        prev_rgb = tm_inv(ph_tm);
                     }
 
                     const float max_hist = uintBitsToFloat(u.ctrl.w);
                     out_len = min(prev_len + 1.0, max_hist);
                     const float alpha = max(1.0 / out_len, 1.0 / max_hist);
-                    // On untraced Medium checkerboard pixels, weight history higher so jitter stays 0!
                     const float eff_alpha = center_traced ? alpha : (alpha * 0.35);
-                    out_hist = mix(prev_hist, curr_val, eff_alpha);
+                    out_rgb = mix(prev_rgb, curr_rgb, eff_alpha);
 
-                    const float cur_l = luma3(curr_val.rgb);
+                    const float cur_l = luma3(curr_rgb);
                     out_m1 = mix(prev_mom.x, cur_l, eff_alpha);
                     out_m2 = mix(prev_mom.y, cur_l * cur_l, eff_alpha);
                 }
@@ -266,7 +242,7 @@ void main() {
     const uint len5 = clamp(uint(floor(out_len + 0.5)), 1u, 31u);
     const uint out_gbuf = (raw_gbuf & 0x07FFFFFFu) | (len5 << 27u);
 
-    imageStore(dst_hist, ivec2(px), vec4(max(out_hist.rgb, vec3(0.0)), clamp(out_hist.a, 0.0, 1.0)));
+    imageStore(dst_hist, ivec2(px), vec4(max(out_rgb, vec3(0.0)), 1.0));
     imageStore(dst_mom, ivec2(px), vec4(out_m1, out_m2, 0.0, 0.0));
     imageStore(dst_gbuf_len, ivec2(px), uvec4(out_gbuf));
 }

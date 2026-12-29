@@ -1,21 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Stage 3C + 3D (v1.3.9-beta): Hardware RTAO + Art-Direction-Preserving Hardware RT-GI
-// (`VK_KHR_ray_query`).
+// Stage 3C + 3D (v1.3.9-beta): Standalone & Fused Hardware RTAO (`ps_c45c51cb` -> native
+// `R8Unorm [r13+0xc0]`) + Pure Additive Hardware RT-GI (`ps_32e47788`, `VK_KHR_ray_query`).
 //
 // Owns:
-//   - Half-res firefly-clamped pre-VFX HDR radiance SPD (4 mips `B10G11R11F`) + half-res packed
-//     G-Buffer (`R32Uint`: `z15 | oct_n12`) (`rt_gi_rad_spd.comp`)
-//   - `Set 0 -> Set 1 -> Set 2` cosine-hemisphere Hardware RT-GI + World-Space RTAO tracer
-//     (`rt_gi_trace.comp`: Smart Screen-Space HDR Reuse + 360-deg Bindless Albedo & 48-light
-//     LDS off-screen shading + live GPARAM sky dome; High adds 2nd 2.4m RTAO ray & Moon shadow ray)
-//   - Half-res checkerboard bilateral fill + 100% 16-bit FP16 temporal accumulation (`RGBA16F` x 2)
-//     + luminance moments (`RG16F` x 2) (`rt_gi_temporal.comp`)
-//   - 3-pass variance-guided edge-stopping A-Trous (`step = 1, 2, 4`, `rt_gi_atrous.comp`)
-//   - Full-res 4-tap depth+normal joint-bilateral upsample & single-pass multiplicative-RTAO +
-//     additive-GI composite onto pre-VFX HDR with Hero Readability Fill (`rt_gi_composite.frag`)
-//   - Developer Debug View blit (`rt_gi_debug_blit.frag`: GI Only / RTAO Only / Split AO|GI)
-//   - Strictly 0 `OpImageFetch`, batched `pipelineBarrier2`, `<= 64 MiB` VRAM @ 1440p (`~50.4 MiB`),
-//     and strictly `0.00 ms / 0 B` VRAM when `Off`.
+//   - Stage 3C (Hardware RTAO, at `ps_c45c51cb` BEFORE `ps_3fe9e964` IBL/Specular AO):
+//       * `rt_rtao_trace.comp`: 2-spp cosine-hemisphere RTAO with near-camera `6 mm` `N_geo`
+//         origin bias + grazing Shadow-Terminator protection; when RT-GI is also active, extends
+//         Ray 1 to GI reach (`18-22 m`) and packs a 64-bit `RG32Uint` hit record (`hit_t`,
+//         `ray_dir`, `N_hit`, `hit_albedo`) for `0` duplicate primary BVH rays in RT-GI!
+//       * `rt_rtao_temporal.comp`: 16-bit FP16 (`RG16F`) bilateral temporal accumulation
+//       * `rt_rtao_atrous.comp`: 2-pass edge-stopping A-Trous (`step = 1, 2`)
+//       * `rt_rtao_upsample.comp`: full-res bilateral upsample directly into `R8Unorm [r13+0xc0]`
+//   - Stage 3D (Hardware RT-GI, at `ps_32e47788` `GXLightComposite`, superseding `SSGI`):
+//       * `rt_gi_rad_spd.comp`: 4-mip firefly-clamped `B10G11R11F` HDR radiance pyramid
+//       * `rt_gi_trace.comp`: consumes fused `RG32Uint` hit cache (0 primary rays!) or traces
+//         1 standalone GI ray -> Screen HDR Reuse + 360-deg 96-light LDS analytical shading +
+//         36 m Moon shadow ray + `R8Uint` Hit Source Mask
+//       * `rt_gi_temporal.comp`: 100% 16-bit FP16 (`RGBA16F`) temporal accumulation + `RG16F` moments
+//       * `rt_gi_atrous.comp`: 3-pass variance-guided A-Trous (`step = 1, 2, 4`)
+//       * `rt_gi_composite.frag`: pure additive (`ONE + ONE`, ZERO post-lighting AO -> 0 double AO!)
+//   - Standardized X-Ray Debug Blits (`rt_gi_debug_blit.frag`: GI Irradiance / GI Hit Source Mask /
+//     Hardware RTAO Only), strictly `0 OpImageFetch`, `<= 64 MiB` VRAM combined @ 1440p
+//     (`~21.1 MiB` RTAO-only, `~44.3 MiB` GI-only, `~61.8 MiB` combined, `0 B` when Off).
 #pragma once
 
 #include <array>
@@ -40,6 +46,19 @@ class Runtime;
 class Scheduler;
 class VkClusteredLightPass;
 class VkRtAccelManager;
+
+struct RtRtaoFrameInputs {
+    vk::ImageView depth_view{};
+    vk::ImageLayout depth_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::ImageView normal_view{};
+    vk::ImageLayout normal_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::ImageView dst_ao_view{}; ///< Full-res `R8Unorm [r13+0xc0]` storage view (`eGeneral`)
+    u32 width{0u};
+    u32 height{0u};
+    CameraMotion::SsrCameraSnapshot cam{};
+    int also_rt_gi_mode{0}; ///< 0=standalone RTAO, 1=fused w/ RT-GI Med, 2=fused w/ RT-GI High
+    int rtao_debug_mode{0}; ///< 2=Split (Left Off | Right RTAO)
+};
 
 struct RtGiFrameInputs {
     vk::ImageView g0_view{};
@@ -71,31 +90,52 @@ public:
     VkRtGiPass(const VkRtGiPass&) = delete;
     VkRtGiPass& operator=(const VkRtGiPass&) = delete;
 
-    /// Resets per-frame execution latch.
+    /// Commits previous frame camera and resets per-frame execution latches.
     void OnFrameStart() noexcept;
 
-    /// Drains deferred deletions and frees 100% of VRAM (`0 B`) when `RT GI & AO = Off`.
+    /// Drains deferred deletions, polls completed GPU timings, and lazily releases unused
+    /// sub-pools (`RTAO` / `RT-GI` / `gi_hit_cache_`) or 100% of VRAM (`0 B`) when both are Off.
     void ProcessFrameMaintenance();
 
     /// Releases all target images, UBOs, descriptor pools, and query pools cleanly via
     /// `gpu_timeline`. Pass `wait_idle = true` strictly on shutdown or unit tests.
     void ReleaseDisabledTargets(bool wait_idle = false);
 
-    /// Executes full Stage 3C+3D RTAO + RT-GI pipeline onto `hdr_image` (or reduced `proxy_img`)
+    /// Stage 3C: Executes Hardware RTAO at `ps_c45c51cb`, writing full-res denoised AO directly
+    /// into Bloodborne's native `R8Unorm [r13+0xc0]` target BEFORE `ps_3fe9e964` IBL/Specular AO.
+    /// When `in.also_rt_gi_mode > 0`, fuses Ray 1 to populate `gi_hit_cache_` (`RG32Uint`).
+    [[nodiscard]] bool ExecuteRtaoStage(const RtRtaoFrameInputs& in);
+
+    /// Stage 3D: Executes Pure Additive Hardware RT-GI onto `hdr_image` (or reduced `proxy_img`)
     /// right after `ps_32e47788` (`GXLightComposite`), superseding screen-space `SSGI`.
+    /// Automatically consumes `gi_hit_cache_` with 0 primary rays if `ExecuteRtaoStage` fused it!
     [[nodiscard]] bool Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
                                const RtGiFrameInputs& in, int mode,
                                vk::Image proxy_img = VK_NULL_HANDLE, u32 proxy_w = 0u,
                                u32 proxy_h = 0u);
 
-    /// Renders `RT GI & AO Debug View` (`2` GI Irradiance, `3` RTAO Only, `4` Split AO|GI)
+    /// Renders `RT-GI Debug View` (`3` = GI Irradiance Only, `4` = GI Hit Source Mask)
     /// onto `hdr_rt_view` inside `NativePostFx` (proxy-res & HDR10 safe).
     [[nodiscard]] bool ExecuteDebugBlit(u32 debug_mode, float intensity, vk::Format hdr_format,
                                         vk::ImageView hdr_rt_view, vk::Image proxy_img,
                                         vk::ImageLayout proxy_restore_layout, u32 width,
-                                        u32 height);
+                                        u32 height,
+                                        vk::ImageView fallback_depth_view = VK_NULL_HANDLE,
+                                        vk::ImageLayout fallback_depth_layout =
+                                            vk::ImageLayout::eShaderReadOnlyOptimal);
+
+    /// Renders `RTAO Debug View` (`3` = Hardware RTAO Only) onto `hdr_rt_view` inside `NativePostFx`.
+    [[nodiscard]] bool ExecuteRtaoDebugBlit(vk::Format hdr_format, vk::ImageView hdr_rt_view,
+                                            vk::Image proxy_img,
+                                            vk::ImageLayout proxy_restore_layout, u32 width,
+                                            u32 height,
+                                            vk::ImageView fallback_depth_view = VK_NULL_HANDLE,
+                                            vk::ImageLayout fallback_depth_layout =
+                                                vk::ImageLayout::eShaderReadOnlyOptimal);
 
     [[nodiscard]] bool ExecutedThisFrame() const noexcept { return ran_this_frame_; }
+    [[nodiscard]] bool RtaoExecutedThisFrame() const noexcept { return rtao_ran_this_frame_; }
+    [[nodiscard]] bool RtaoFusedThisFrame() const noexcept { return rtao_fused_this_frame_; }
     [[nodiscard]] u64 TotalAllocatedVramBytes() const noexcept { return total_vram_bytes_; }
 
     /// Thread-safe telemetry snapshot for F9 HUD, God Menu & `[AB-SNAPSHOT]`.
@@ -105,11 +145,15 @@ public:
     struct SelfTestReport {
         bool skipped_no_hw_rt{false};
         bool passed{false};
+        u32 rtao_rays{0u};
         u32 traced_rays_med{0u};
         u32 traced_rays_high{0u};
+        u32 fused_reused_hits{0u};
+        u32 fused_gi_primary_rays{0u};
         float peak_gi_luma{0.0f};
         float min_rtao{1.0f};
         float max_rtao{0.0f};
+        u64 vram_rtao_only_bytes{0u};
         u64 vram_while_active_bytes{0u};
         u64 vram_after_release_bytes{0u};
         std::string failure_reason;
@@ -119,8 +163,10 @@ public:
 private:
     static constexpr u32 kFramesInFlight = 4u;
     static constexpr u32 kPyramidMips = 4u;
-    // 0..1 Pre, 2..3 Trace, 4..5 Temporal, 6..7 ATrous, 8..9 Comp
-    static constexpr u32 kQueriesPerFrame = 10u;
+    // GI queries: 0..1 Pre, 2..3 Trace, 4..5 Temporal, 6..7 ATrous, 8..9 Comp
+    static constexpr u32 kGiQueriesPerFrame = 10u;
+    // RTAO queries: 0..1 Trace, 2..3 Temporal+ATrous, 4..5 Upsample
+    static constexpr u32 kRtaoQueriesPerFrame = 6u;
 
     struct OwnedBuffer {
         VkBuffer handle{VK_NULL_HANDLE};
@@ -149,6 +195,7 @@ private:
     };
 
     struct FrameRingSlot {
+        // RT-GI ring resources
         OwnedBuffer trace_ubo{};
         OwnedBuffer denoise_ubo{};
         OwnedBuffer stats_buf{};
@@ -161,13 +208,31 @@ private:
         vk::UniqueQueryPool timing_pool{};
         u64 last_used_tick{0u};
         bool timing_pending{false};
-        bool static_desc_written{false};
+
+        // Hardware RTAO ring resources
+        OwnedBuffer rtao_trace_ubo{};
+        OwnedBuffer rtao_denoise_ubo{};
+        OwnedBuffer rtao_stats_buf{};
+        vk::DescriptorSet rtao_trace_set0{VK_NULL_HANDLE};
+        vk::DescriptorSet rtao_temporal_set0{VK_NULL_HANDLE};
+        std::array<vk::DescriptorSet, 2> rtao_atrous_set0{};
+        vk::DescriptorSet rtao_upsample_set0{VK_NULL_HANDLE};
+        vk::UniqueQueryPool rtao_timing_pool{};
+        u64 rtao_last_used_tick{0u};
+        bool rtao_timing_pending{false};
     };
 
     bool EnsureInitialized();
     bool EnsurePipelines();
-    bool EnsureTargets(u32 width, u32 height);
-    bool EnsureFallbackSet2();
+    bool EnsureSharedGbufTargets(u32 width, u32 height);
+    bool EnsureRtaoTargets(u32 width, u32 height);
+    bool EnsureGiTargets(u32 width, u32 height);
+    bool EnsureFusedHitCacheTarget(u32 width, u32 height);
+    void ReleaseRtaoOnlyTargets(u64 retire_tick);
+    void ReleaseGiOnlyTargets(u64 retire_tick);
+    void ReleaseFusedHitCacheTarget(u64 retire_tick);
+    bool EnsureFallbackResources();
+    void BeginFrameStep(u32 width, u32 height) noexcept;
 
     [[nodiscard]] vk::Pipeline GetOrCreateCompositePipeline(vk::Format color_format);
     [[nodiscard]] vk::Pipeline GetOrCreateDebugPipeline(vk::Format color_format);
@@ -201,21 +266,37 @@ private:
     bool initialized_{false};
     bool init_failed_{false};
     bool pipes_ready_{false};
+
     bool ran_this_frame_{false};
+    bool rtao_ran_this_frame_{false};
+    bool rtao_fused_this_frame_{false};
+    int rtao_fused_mode_{0};
+    bool frame_step_begun_{false};
 
     u32 alloc_w_{0u};
     u32 alloc_h_{0u};
     u32 half_w_{0u};
     u32 half_h_{0u};
     u32 frame_idx_{0u};
-    u32 ring_idx_{0u};
-    u32 hist_slot_{0u};
-    bool targets_primed_{false};
+    u32 gi_ring_idx_{0u};
+    u32 rtao_ring_idx_{0u};
+    u32 gbuf_slot_{0u};
+    u32 gi_hist_slot_{0u};
+    u32 rtao_hist_slot_{0u};
+
+    bool gbuf_targets_primed_{false};
+    bool rtao_targets_primed_{false};
+    bool gi_targets_primed_{false};
+
     bool has_prev_cam_{false};
+    bool cur_frame_cam_captured_{false};
     CameraMotion::SsrCameraSnapshot prev_cam_{};
+    CameraMotion::SsrCameraSnapshot cur_frame_cam_{};
 
     vk::ImageView last_depth_view_{VK_NULL_HANDLE};
     vk::ImageLayout last_depth_layout_{vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::ImageView last_rtao_depth_view_{VK_NULL_HANDLE};
+    vk::ImageLayout last_rtao_depth_layout_{vk::ImageLayout::eShaderReadOnlyOptimal};
 
     vk::UniqueSampler samp_point_;
     vk::UniqueSampler samp_linear_;
@@ -227,6 +308,10 @@ private:
     vk::UniqueDescriptorSetLayout atrous_set0_dsl_;
     vk::UniqueDescriptorSetLayout comp_set0_dsl_;
     vk::UniqueDescriptorSetLayout debug_set0_dsl_;
+    vk::UniqueDescriptorSetLayout rtao_trace_set0_dsl_;
+    vk::UniqueDescriptorSetLayout rtao_temporal_set0_dsl_;
+    vk::UniqueDescriptorSetLayout rtao_atrous_set0_dsl_;
+    vk::UniqueDescriptorSetLayout rtao_upsample_set0_dsl_;
     vk::UniqueDescriptorSetLayout fallback_set2_dsl_;
 
     vk::UniqueDescriptorPool desc_pool_;
@@ -240,11 +325,19 @@ private:
     vk::UniquePipelineLayout atrous_pipe_layout_;
     vk::UniquePipelineLayout comp_pipe_layout_;
     vk::UniquePipelineLayout debug_pipe_layout_;
+    vk::UniquePipelineLayout rtao_trace_pipe_layout_;
+    vk::UniquePipelineLayout rtao_temporal_pipe_layout_;
+    vk::UniquePipelineLayout rtao_atrous_pipe_layout_;
+    vk::UniquePipelineLayout rtao_upsample_pipe_layout_;
 
     vk::UniquePipeline rad_pipe_;
     vk::UniquePipeline trace_pipe_;
     vk::UniquePipeline temporal_pipe_;
     vk::UniquePipeline atrous_pipe_;
+    vk::UniquePipeline rtao_trace_pipe_;
+    vk::UniquePipeline rtao_temporal_pipe_;
+    vk::UniquePipeline rtao_atrous_pipe_;
+    vk::UniquePipeline rtao_upsample_pipe_;
 
     vk::UniqueShaderModule comp_vs_;
     vk::UniqueShaderModule comp_fs_;
@@ -252,20 +345,35 @@ private:
     std::unordered_map<vk::Format, vk::UniquePipeline> comp_pipes_;
     std::unordered_map<vk::Format, vk::UniquePipeline> debug_pipes_;
 
-    // Half-res owned GPU images (`~50.4 MiB` total at 2560x1440, strictly <= 64 MiB).
+    // Shared half-res packed G-Buffer (`R32Uint` x 3 = 10.55 MiB @ 1440p).
+    OwnedImage gi_gbuf_raw_{};
+    std::array<OwnedImage, 2> gi_gbuf_{};
+
+    // Hardware RTAO targets (`R16F` + `RG16F` x 2 + `R16F` = 10.55 MiB @ 1440p).
+    OwnedImage rtao_raw_{};
+    std::array<OwnedImage, 2> rtao_hist_{};
+    OwnedImage rtao_ping_{};
+
+    // Fused RTAO -> RT-GI 64-bit hit cache (`RG32Uint` = 7.03 MiB @ 1440p, allocated ONLY when both on!).
+    OwnedImage gi_hit_cache_{};
+
+    // Hardware RT-GI targets (`~33.75 MiB` @ 1440p, 100% 16-bit `RGBA16F` history!).
     OwnedImage rad_pyramid_{};
     OwnedImage gi_raw_{};
     std::array<OwnedImage, 2> gi_hist_{};
     std::array<OwnedImage, 2> gi_moments_{};
-    OwnedImage gi_gbuf_raw_{};
-    std::array<OwnedImage, 2> gi_gbuf_{};
     OwnedImage gi_ping_{};
+    OwnedImage gi_src_mask_{};
 
-    // Tiny fallback resources for empty Bindless Set 2 / null lights / null CBs.
+    // Tiny fallback resources for empty Bindless Set 2 / null lights / unused debug/fused bindings.
     OwnedBuffer dummy_ssbo_{};
     OwnedBuffer dummy_meta_buf_{};
     VideoCore::HostImage fallback_tex_img_{};
     vk::UniqueImageView fallback_tex_view_;
+    OwnedImage dummy_rg32ui_ro_{};
+    OwnedImage dummy_rg32ui_rw_{};
+    OwnedImage dummy_r8ui_ro_{};
+    OwnedImage dummy_r16f_ro_{};
 
     std::array<FrameRingSlot, kFramesInFlight> ring_{};
     std::deque<DeferredItem> deferred_free_{};

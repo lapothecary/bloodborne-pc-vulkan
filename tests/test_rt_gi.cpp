@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Stage 3C + 3D (v1.3.9-beta): Unit, SPIR-V Validation & Live Vulkan Hardware RTAO + RT-GI Tests:
-//   1. Pure-CPU ABI, env parser, packed R32Uint G-Buffer encoding & <= 64 MiB 1440p VRAM budget.
-//   2. `spirv-val --target-env vulkan1.3` validation + strict `0 OpImageFetch` guard across ALL 6
-//      RT-GI/RTAO shaders (`rad_spd`, `trace`, `temporal`, `atrous`, `composite`, `debug_blit`).
+//   1. Pure-CPU ABI (`RtRtaoTraceUbo`, `RtRtaoUpsamplePush`, `RtRtaoGpuCounters`, `RtGiTraceUbo`,
+//      `RtGiDenoiseUbo`, etc.), env parser, packed R32Uint G-Buffer encoding & <= 64 MiB 1440p VRAM
+//      budget across standalone RTAO (~21.1 MiB), standalone RT-GI (~44.3 MiB), and fused (~61.8 MiB).
+//   2. `spirv-val --target-env vulkan1.3` validation + strict `0 OpImageFetch` guard across ALL 10
+//      Stage 3C+3D shaders (`rt_rtao_{trace,temporal,atrous,upsample}` + `rt_gi_{rad_spd,trace,
+//      temporal,atrous,composite,debug_blit}`).
 //   3. Live Vulkan Hardware RT GPU self-test (graceful skip on non-RT GPUs or `BB_HW_RT=0`):
 //        - Verifies lazy `0 B` VRAM before activation.
 //        - Verifies `BB_RT_GI=0` kill-switch.
-//        - Runs `VkRtGiPass::RunGpuSelfTest()`: builds real 3D corner room BLAS + TLAS, traces
-//          Medium (checkerboard) + High (full half-res + 2-spp RTAO + Moon shadow ray) across 4
-//          frames with 16-bit FP16 history & variance-guided A-Trous, verifies warm firelight GI
-//          bounce (`peak_gi_luma > 0.05`) + world-space RTAO corner contrast (`min_rtao < 0.75`
-//          and `max_rtao > 0.85`), and verifies strictly `0 B` VRAM after `ReleaseDisabledTargets`.
+//        - Runs `VkRtGiPass::RunGpuSelfTest()`: builds real 3D corner room BLAS + TLAS, verifies
+//          standalone RT-GI Medium + High, verifies fused Hardware RTAO (native full-res `R8Unorm`
+//          crevice contrast + 64-bit `RG32Uint` hit cache) -> RT-GI High with ZERO duplicate
+//          primary rays (`fused_gi_primary_rays == 0 && fused_reused_hits > 0`), verifies async
+//          `On -> Off(false) -> On` re-init safety, and verifies strictly `0 B` VRAM after release.
 
 #include <cassert>
 #include <cmath>
@@ -28,6 +31,10 @@
 #include "bbgpu/shaders/rt_gi_rad_spd_comp.h"
 #include "bbgpu/shaders/rt_gi_temporal_comp.h"
 #include "bbgpu/shaders/rt_gi_trace_comp.h"
+#include "bbgpu/shaders/rt_rtao_atrous_comp.h"
+#include "bbgpu/shaders/rt_rtao_temporal_comp.h"
+#include "bbgpu/shaders/rt_rtao_trace_comp.h"
+#include "bbgpu/shaders/rt_rtao_upsample_comp.h"
 #include "render/rt_gi_types.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
@@ -39,6 +46,10 @@
 using namespace Vulkan;
 
 static void TestPureCpuContractsAndBudget() {
+    static_assert(sizeof(RtRtaoTraceUbo) == 160u);
+    static_assert(alignof(RtRtaoTraceUbo) == 16u);
+    static_assert(sizeof(RtRtaoUpsamplePush) == 32u);
+    static_assert(sizeof(RtRtaoGpuCounters) == 16u);
     static_assert(sizeof(RtGiTraceUbo) == 224u);
     static_assert(alignof(RtGiTraceUbo) == 16u);
     static_assert(sizeof(RtGiDenoiseUbo) == 160u);
@@ -82,14 +93,20 @@ static void TestPureCpuContractsAndBudget() {
         assert(ulen == 18u);
     }
 
-    // 4. Hard 1440p VRAM budget guard (`<= 64 MiB` with 100% 16-bit FP16 history)
-    const u64 vram_1440p = EstimateRtGiVramBytes(2560u, 1440u);
-    assert(vram_1440p > 40ULL * 1024ULL * 1024ULL);
-    assert(vram_1440p <= kRtGiVramBudget1440pBytes);
+    // 4. Hard 1440p VRAM budget guards (`<= 64 MiB` combined with 100% 16-bit FP16 history!)
+    const u64 vram_rtao = EstimateRtGiVramBytes(2560u, 1440u, true, false);
+    const u64 vram_gi = EstimateRtGiVramBytes(2560u, 1440u, false, true);
+    const u64 vram_both = EstimateRtGiVramBytes(2560u, 1440u, true, true);
+    assert(EstimateRtGiVramBytes(2560u, 1440u, false, false) == 0u);
+    assert(vram_rtao <= 24ULL * 1024ULL * 1024ULL);
+    assert(vram_gi <= 48ULL * 1024ULL * 1024ULL);
+    assert(vram_both <= kRtGiVramBudget1440pBytes);
 
-    std::printf("[rt-gi-test] Pure CPU ABI, env parser, packed G-Buffer & 1440p VRAM budget "
-                "(%.2f MiB <= 64 MiB) PASS\n",
-                static_cast<double>(vram_1440p) / (1024.0 * 1024.0));
+    std::printf("[rt-gi-test] Pure CPU ABI, env parser, packed G-Buffer & 1440p VRAM budgets "
+                "(RTAO=%.2f MiB, GI=%.2f MiB, Fused=%.2f MiB <= 64 MiB) PASS\n",
+                static_cast<double>(vram_rtao) / (1024.0 * 1024.0),
+                static_cast<double>(vram_gi) / (1024.0 * 1024.0),
+                static_cast<double>(vram_both) / (1024.0 * 1024.0));
 }
 
 static void CheckSpirvShader(const u32* words, size_t word_count, const char* name) {
@@ -130,6 +147,12 @@ static void CheckSpirvShader(const u32* words, size_t word_count, const char* na
 }
 
 static void TestSpirvValidationAndOpcodeGuard() {
+    CheckSpirvShader(RT_RTAO_TRACE_COMP, std::size(RT_RTAO_TRACE_COMP), "rt_rtao_trace_comp");
+    CheckSpirvShader(RT_RTAO_TEMPORAL_COMP, std::size(RT_RTAO_TEMPORAL_COMP),
+                     "rt_rtao_temporal_comp");
+    CheckSpirvShader(RT_RTAO_ATROUS_COMP, std::size(RT_RTAO_ATROUS_COMP), "rt_rtao_atrous_comp");
+    CheckSpirvShader(RT_RTAO_UPSAMPLE_COMP, std::size(RT_RTAO_UPSAMPLE_COMP),
+                     "rt_rtao_upsample_comp");
     CheckSpirvShader(RT_GI_RAD_SPD_COMP, std::size(RT_GI_RAD_SPD_COMP), "rt_gi_rad_spd_comp");
     CheckSpirvShader(RT_GI_TRACE_COMP, std::size(RT_GI_TRACE_COMP), "rt_gi_trace_comp");
     CheckSpirvShader(RT_GI_TEMPORAL_COMP, std::size(RT_GI_TEMPORAL_COMP), "rt_gi_temporal_comp");
@@ -137,7 +160,7 @@ static void TestSpirvValidationAndOpcodeGuard() {
     CheckSpirvShader(RT_GI_COMPOSITE_FRAG, std::size(RT_GI_COMPOSITE_FRAG), "rt_gi_composite_frag");
     CheckSpirvShader(RT_GI_DEBUG_BLIT_FRAG, std::size(RT_GI_DEBUG_BLIT_FRAG),
                      "rt_gi_debug_blit_frag");
-    std::printf("[rt-gi-test] spirv-val --target-env vulkan1.3 (6 shaders + strictly 0 "
+    std::printf("[rt-gi-test] spirv-val --target-env vulkan1.3 (10 shaders + strictly 0 "
                 "OpImageFetch) PASS\n");
 }
 
@@ -177,20 +200,23 @@ static void TestLiveVulkanRtGi() {
     }
     if (!rep.passed) {
         std::fprintf(stderr,
-                     "[rt-gi-test] FAIL: %s (med=%u high=%u peak_gi=%.3f ao=[%.3f..%.3f] "
-                     "vram=%llu -> %llu)\n",
-                     rep.failure_reason.c_str(), rep.traced_rays_med, rep.traced_rays_high,
+                     "[rt-gi-test] FAIL: %s (rtao=%u med=%u high=%u fused_prim=%u fused_reuse=%u "
+                     "peak_gi=%.3f ao=[%.3f..%.3f] vram=%llu -> %llu)\n",
+                     rep.failure_reason.c_str(), rep.rtao_rays, rep.traced_rays_med,
+                     rep.traced_rays_high, rep.fused_gi_primary_rays, rep.fused_reused_hits,
                      double(rep.peak_gi_luma), double(rep.min_rtao), double(rep.max_rtao),
                      static_cast<unsigned long long>(rep.vram_while_active_bytes),
                      static_cast<unsigned long long>(rep.vram_after_release_bytes));
         std::abort();
     }
     assert(rep.vram_after_release_bytes == 0u);
-    std::printf("[rt-gi-test] Live Vulkan RTAO + RT-GI (Medium checkerboard + High 2-spp RTAO + "
-                "16-bit FP16 Temporal + A-Trous) PASS (med_rays=%u, high_rays=%u, peak_gi=%.3f, "
-                "rtao=[%.3f..%.3f], active_vram=%llu B -> released=0 B)\n",
-                rep.traced_rays_med, rep.traced_rays_high, double(rep.peak_gi_luma),
+    std::printf("[rt-gi-test] Live Vulkan RTAO (native R8Unorm) + Fused RT-GI (0 duplicate rays) "
+                "PASS (rtao_rays=%u, med_rays=%u, high_rays=%u, fused_prim=%u, fused_reuse=%u, "
+                "peak_gi=%.3f, rtao=[%.3f..%.3f], rtao_vram=%llu B, fused_vram=%llu B -> 0 B)\n",
+                rep.rtao_rays, rep.traced_rays_med, rep.traced_rays_high,
+                rep.fused_gi_primary_rays, rep.fused_reused_hits, double(rep.peak_gi_luma),
                 double(rep.min_rtao), double(rep.max_rtao),
+                static_cast<unsigned long long>(rep.vram_rtao_only_bytes),
                 static_cast<unsigned long long>(rep.vram_while_active_bytes));
 }
 
