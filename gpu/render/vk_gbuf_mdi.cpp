@@ -1750,6 +1750,9 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
     }
     stats_.last_rendered_active = can_render_active;
     stats_.last_depth_prepass_active = can_render_active && want_depth_prepass;
+    registry.NoteMainSceneDrawGroup(frame.cull.active_draw_group,
+                                    (frame.cull.view_flags & kGbufCullFlagHasDrawGroup) != 0u,
+                                    frame.cull.vis_mask64);
 
     // Wave 1 Step 3.3b: In Active mode, when ForceLegacy A/B or an unexpected target fallback
     // blocks rendering, skip `AcquireGbufCullRingSlot` + `gbuf_cull.comp` + readback completely

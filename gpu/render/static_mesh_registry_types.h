@@ -50,7 +50,7 @@ inline constexpr uint32_t kMaxStaticMeshEntities = 16384u;
 inline constexpr uint32_t kMaxStaticMeshes = 32768u;
 inline constexpr uint32_t kMaxStaticInstances = 65536u;
 inline constexpr uint32_t kMaxStaticDrawGroups = 2048u;
-inline constexpr uint32_t kMaxSubmeshesPerEntity = 64u;
+inline constexpr uint32_t kMaxSubmeshesPerEntity = 256u;
 inline constexpr uint32_t kInvalidMeshId = 0xFFFFFFFFu;
 inline constexpr uint32_t kInvalidEntitySlot = 0xFFFFFFFFu;
 

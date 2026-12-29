@@ -45,6 +45,7 @@
 #include "render/vk_async_compute.h"
 #include "render/vk_fire_heat_haze.h"
 #include "render/vk_gpu_profiler.h"
+#include "render/vk_rt_accel.h"
 #include "render/vk_volumetric_fog.h"
 #include "shader/info.h"
 #include "shim/bbport_frame_rate.h"
@@ -2880,7 +2881,8 @@ vk::Pipeline NativePostFx::GetOrCreateTonemapFusedHdrPipeline(vk::Format color_f
 bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                            TemporalUpscaler* upscaler, VideoCore::ImageId live_scene_depth_id,
                            u64 live_scene_depth_uid, const CameraMotion* camera_motion,
-                           u8 pass2e_fps_q4, VkVolumetricFog* volumetric_fog) {
+                           u8 pass2e_fps_q4, VkVolumetricFog* volumetric_fog,
+                           VkRtAccelManager* rt_accel) {
     if (!EnsureInit()) {
         return false;
     }
@@ -3260,6 +3262,48 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         }
     }
 
+    // Stage 2 (v1.3.9-beta): Hardware RT Acceleration Structures & BVH Debug View.
+    // Strictly 0.00 ms / 0 B VRAM when Off. When an RT BVH Debug mode is active in
+    // `Insert -> Developer Debug`, builds/compacts Static BLAS, refits Dynamic Skinned BLAS,
+    // builds 360-degree TLAS, and composites `rt_bvh_debug.comp` cleanly onto `src_hdr_view`
+    // (100% compatible with DLSS/FSR/XeSS proxy-res and 16-bit HDR10).
+    if (rt_accel && rt_accel->IsHardwareSupported()) {
+        rt_accel->ProcessFrameMaintenance();
+        const int rt_dbg_mode = BbSettings::EffectiveRtBvhDebugMode();
+        if (rt_dbg_mode > 0 && camera_motion) {
+            const auto cam = camera_motion->SnapshotForSsr();
+            if (cam.valid && rt_accel->BuildFrame(cam)) {
+                if (reduced_proxy) {
+                    (void)rt_accel->ExecuteDebugView(
+                        static_cast<u32>(rt_dbg_mode), cam, hdr_image.info.pixel_format,
+                        src_hdr_view, src_hdr_img, src_hdr_layout, render_extent.width,
+                        render_extent.height);
+                } else {
+                    runtime.Transit(&hdr_image, vk::ImageLayout::eColorAttachmentOptimal,
+                                    vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                    vk::AccessFlagBits2::eColorAttachmentWrite);
+                    runtime.FlushBarriers();
+
+                    VideoCore::TextureCache::ImageDesc rt_desc = hdr_desc;
+                    rt_desc.view_info.mapping = vk::ComponentMapping{};
+                    const vk::ImageView hdr_rt_view =
+                        *texture_cache.FindTexture(hdr_id, rt_desc).image_view;
+                    (void)rt_accel->ExecuteDebugView(
+                        static_cast<u32>(rt_dbg_mode), cam, hdr_image.info.pixel_format,
+                        hdr_rt_view, VK_NULL_HANDLE, vk::ImageLayout::eColorAttachmentOptimal,
+                        render_extent.width, render_extent.height);
+
+                    runtime.Transit(&hdr_image, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                    vk::PipelineStageFlagBits2::eComputeShader |
+                                        vk::PipelineStageFlagBits2::eFragmentShader,
+                                    vk::AccessFlagBits2::eShaderRead);
+                    runtime.FlushBarriers();
+                    src_hdr_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+                }
+            }
+        }
+    }
+
     const std::array<float, 2> frame_depth_jitter =
         (upscaler && wants_prepost_hdr) ? upscaler->Jitter() : std::array<float, 2>{0.0f, 0.0f};
     TemporalUpscaler::PrePostHdrResult aa_res{};
@@ -3311,8 +3355,9 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
             BbStats::mb_idle_skip_dilate.store(false, std::memory_order_relaxed);
         }
     }
+    const bool rt_bvh_debug_on = (BbSettings::EffectiveRtBvhDebugMode() != 0);
     const bool dof_active =
-        dof_wanted && has_depth &&
+        !rt_bvh_debug_on && dof_wanted && has_depth &&
         EnsureDofTargets(render_extent.width, render_extent.height, !can_fuse_postfx);
     const bool bloom_on =
         bloom_flag_on && EnsureBloomPyramid(post_aa_extent.width, post_aa_extent.height);

@@ -61,6 +61,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_HDR_NATIVE` | =1 / 0: True 16-bit Pre-Tonemap FP16 Native HDR10 capture with paper-white HUD isolation (default 1) |
 | `BB_HDR_OUTPUT` | =1 / 0: Native 10-bit HDR10 (Rec.2020 ST.2084 PQ) swapchain output |
 | `BB_HUD_ANCHOR` | =0: on wide screens the HUD stays in the 16:9 middle |
+| `BB_HW_RT` | =0: disable Vulkan hardware ray tracing extensions (VK_KHR_acceleration_structure / VK_KHR_ray_query) even on RT-capable GPUs |
 | `BB_INTEL_TONEMAP_FIX` | =0 / 1: Intel CPU tone mapping fix patch off / on (default on on Intel) |
 | `BB_JITTER` | =0 / 1: upscaler camera jitter (the menu's) |
 | `BB_JUMP_GAP_MS` | =N (default 70): pause around a keyboard jump while running |

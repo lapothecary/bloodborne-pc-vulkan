@@ -149,7 +149,8 @@ function(add_shader_header SOURCE OUT_DIR SHADER_NAME)
     add_custom_command(OUTPUT ${OUT}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${OUT_DIR}
         COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0 -o ${OUT} --vn ${SYMBOL} ${DEFINES}
-                -I${CMAKE_CURRENT_SOURCE_DIR}/third_party/amd-fsr1 ${SOURCE}
+                -I${CMAKE_CURRENT_SOURCE_DIR}/third_party/amd-fsr1
+                -I${CMAKE_CURRENT_SOURCE_DIR}/render/shaders ${SOURCE}
         COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OUT}" -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
         DEPENDS ${SOURCE} VERBATIM)
     set(SHADER_HEADERS ${SHADER_HEADERS} ${OUT} PARENT_SCOPE)
@@ -251,6 +252,17 @@ add_own_shader(render/shaders/volumetric_fog_resolve.comp volumetric_fog_resolve
 add_own_shader(render/shaders/volumetric_fog_inject.comp volumetric_fog_inject_comp)
 add_own_shader(render/shaders/volumetric_fog_integrate.comp volumetric_fog_integrate_comp)
 add_own_shader(render/shaders/volumetric_fog_apply.frag volumetric_fog_apply_frag)
+add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_bvh_debug_comp.h
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
+    COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0 -o ${OWN_SHADER_DIR}/rt_bvh_debug_comp.h
+            --vn RT_BVH_DEBUG_COMP -I${CMAKE_CURRENT_SOURCE_DIR}/render/shaders
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_bvh_debug.comp
+    COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OWN_SHADER_DIR}/rt_bvh_debug_comp.h"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_bvh_debug.comp
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_common.glsl VERBATIM)
+list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_bvh_debug_comp.h)
+add_own_shader(render/shaders/rt_bvh_debug_blit.frag rt_bvh_debug_blit_frag)
 add_own_shader(render/shaders/portrait_studio_aa.comp portrait_studio_aa_comp)
 add_own_shader(render/shaders/portrait_studio_mip.comp portrait_studio_mip_comp)
 add_own_shader(render/shaders/portrait_studio_taa.comp portrait_studio_taa_comp)
@@ -846,6 +858,13 @@ target_include_directories(volumetric-fog-test PRIVATE . shim ${SHADER_INCLUDE} 
 target_compile_options(volumetric-fog-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
 target_link_libraries(volumetric-fog-test PRIVATE bbgpu)
 add_dependencies(volumetric-fog-test host_shaders)
+
+add_executable(rt-accel-test EXCLUDE_FROM_ALL ../tests/test_rt_accel.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(rt-accel-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_compile_options(rt-accel-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
+target_link_libraries(rt-accel-test PRIVATE bbgpu)
+add_dependencies(rt-accel-test host_shaders)
 
 add_executable(gpu-skinning-test EXCLUDE_FROM_ALL ../tests/test_gpu_skinning.cpp
     ../tests/test_gpu_runtime_stubs.cpp)

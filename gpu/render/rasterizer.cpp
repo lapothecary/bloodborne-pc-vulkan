@@ -1690,6 +1690,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     gpu_skinning_pass = std::make_unique<VkGpuSkinningPass>(
         instance, scheduler, runtime, bindless_registry.get(), &pipeline_cache);
     gpu_skinning_pass_enabled_ = gpu_skinning_pass && gpu_skinning_pass->IsEnabled();
+    rt_accel = std::make_unique<VkRtAccelManager>(
+        instance, scheduler, runtime, static_mesh_registry.get(), gpu_skinning_pass.get(),
+        bindless_registry.get(), &pipeline_cache);
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         // work_semaphore.NextTick() has already advanced CurrentTick() to (submitted + 1).
         // Pin BufferCache's active recording tick to `submitted` while pre-submit buffer copies
@@ -3724,6 +3727,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         if (volumetric_fog) {
             volumetric_fog->ReleaseDisabledTargets();
+        }
+        if (rt_accel) {
+            rt_accel->ProcessFrameMaintenance();
         }
         if (native_ao && BbSettings::EffectiveAoAlgorithm() <= 0) {
             native_ao_upscale_armed = false;

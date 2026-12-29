@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage 2 (v1.3.9-beta): Hardware Ray Tracing BVH Debug View (`VK_KHR_ray_query`).
+//
+// Strictly 0 `OpImageFetch` (100% proxy-res DLSS/FSR/XeSS & 16-bit HDR10 safe).
+// Preserves Descriptor Set Contract `0 -> 1 -> 2`:
+//   - Set 0: TLAS (`binding 0`), `RtInstanceMeta[]` (`binding 1`), `rgba16f` output (`binding 2`),
+//            `RtDebugUbo` (`binding 3`).
+//   - Set 1: Reserved empty layout (Character Motion Vectors contract).
+//   - Set 2: `BindlessRegistry` (`texture2D[]`, `sampler[]`, `GpuMaterialEntry[]`).
+//
+// Debug modes (`u.debug_mode`):
+//   1 = World Normals          (misses = bright magenta to expose any missing geometry hole)
+//   2 = Bindless Albedo        (hit -> RtInstanceMeta -> BDA UV0 -> Set 2 Bindless diffuse)
+//   3 = Alpha-Cutout & Masks   (live CandidateTriangle alpha-test + color-coded RtInstanceMask)
+//   4 = 360° Rear Mirror       (180-degree backward camera rays proving zero frustum/Hi-Z cull)
+//   5 = Smooth Normal / Term   (interpolated smooth normal + Estevez/Chiang/Kulla 2019 offset heat)
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+#include "rt_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
+
+layout(set = 0, binding = 1, scalar) readonly buffer RtInstanceMetaBuf {
+    RtInstanceMeta metas[];
+};
+
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D u_out_hdr;
+
+layout(set = 0, binding = 3, std140) uniform RtDebugUbo {
+    vec4 inv_view_row0;
+    vec4 inv_view_row1;
+    vec4 inv_view_row2;
+    vec4 proj;
+    uint width;
+    uint height;
+    uint debug_mode;
+    uint flags; // bit 0 = has_bindless, bit 1 = z_neg_fwd
+    float max_dist;
+    float terminator_alpha;
+    float pad0;
+    float pad1;
+} u;
+
+// Set 1 intentionally reserved for Character Motion Vectors.
+
+layout(set = 2, binding = 0) uniform texture2D g_bindless_textures[];
+layout(set = 2, binding = 1) uniform sampler g_bindless_samplers[];
+layout(set = 2, binding = 2, std430) readonly buffer RtGpuMaterialTableBuf {
+    RtGpuMaterialEntry materials[];
+};
+
+vec4 rt_sample_bindless_diffuse(uint mat_idx, vec2 uv0, out float alpha_cutoff, out bool valid_mat) {
+    alpha_cutoff = 0.5;
+    valid_mat = false;
+    if ((u.flags & 1u) == 0u || mat_idx == 0u) {
+        return vec4(1.0);
+    }
+    const RtGpuMaterialEntry mat = materials[mat_idx];
+    const uint diff_slot = rt_mat_tex_slot(mat, 0u);
+    const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
+    const uint safe_slot = (diff_slot < 16384u) ? diff_slot : 0u;
+    const vec2 uv = rt_xform_uv(mat.uv_scale01.xy, uv0);
+    // Strictly normalized `textureLod` (0 `OpImageFetch` — safe at every proxy resolution).
+    const vec4 tex = textureLod(
+        sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx)]),
+        uv, 0.0);
+    alpha_cutoff = (mat.alpha_cutoff > 1e-4) ? mat.alpha_cutoff : 0.35;
+    valid_mat = true;
+    return vec4(tex.rgb * max(mat.albedo_scale.rgb, vec3(0.05)), tex.a);
+}
+
+bool rt_candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv) {
+    const RtInstanceMeta m = metas[custom_idx];
+    if ((m.flags & RT_META_FLAG_CUTOUT) == 0u) {
+        return true;
+    }
+    if ((u.flags & 1u) == 0u || m.material_id == 0u || (m.flags & RT_META_FLAG_HAS_UV) == 0u) {
+        return true;
+    }
+    const uvec3 idx = rt_fetch_tri_indices(m, prim_id);
+    const vec3 bary = vec3(1.0 - bary_uv.x - bary_uv.y, bary_uv.x, bary_uv.y);
+    const vec2 uv0 = bary.x * rt_fetch_vtx_uv0(m, idx.x) +
+                     bary.y * rt_fetch_vtx_uv0(m, idx.y) +
+                     bary.z * rt_fetch_vtx_uv0(m, idx.z);
+    float cutoff = 0.35;
+    bool valid_mat = false;
+    const vec4 sample_rgba = rt_sample_bindless_diffuse(m.material_id, uv0, cutoff, valid_mat);
+    const float inst_alpha = float((m.mask_and_alpha >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
+    const float a = sample_rgba.a * max(inst_alpha, 0.001);
+    return (a > 0.0) && (a >= cutoff);
+}
+
+vec3 rt_heatmap_mm(float mm) {
+    // 0 mm = dark blue, 2 mm = cyan, 5 mm = green/yellow, >= 12 mm = hot orange/white.
+    const float t = clamp(mm / 12.0, 0.0, 1.0);
+    if (t < 0.25) {
+        return mix(vec3(0.04, 0.08, 0.20), vec3(0.05, 0.72, 0.95), t * 4.0);
+    }
+    if (t < 0.55) {
+        return mix(vec3(0.05, 0.72, 0.95), vec3(0.95, 0.92, 0.12), (t - 0.25) / 0.30);
+    }
+    return mix(vec3(0.95, 0.92, 0.12), vec3(1.0, 0.22, 0.08), (t - 0.55) / 0.45);
+}
+
+void main() {
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(u.width) || px.y >= int(u.height)) {
+        return;
+    }
+
+    const vec2 uv = (vec2(px) + 0.5) / vec2(float(u.width), float(u.height));
+    const vec2 ndc = uv * 2.0 - 1.0;
+    const float safe_px = (abs(u.proj.x) > 1e-5) ? u.proj.x : 1.0;
+    const float safe_py = (abs(u.proj.y) > 1e-5) ? u.proj.y : -1.0;
+
+    // Bloodborne `SsrCameraSnapshot::inv_view` uses +Z forward; mode 4 flips 180 deg behind camera.
+    const bool rear_mirror = (u.debug_mode == 4u);
+    const float z_sign = ((u.flags & 2u) != 0u) ? -1.0 : 1.0;
+    const vec3 view_dir = rear_mirror
+                              ? vec3(-ndc.x / safe_px, ndc.y / safe_py, -z_sign)
+                              : vec3(ndc.x / safe_px, ndc.y / safe_py, z_sign);
+
+    const vec3 origin = vec3(u.inv_view_row0.w, u.inv_view_row1.w, u.inv_view_row2.w);
+    const vec3 dir = rt_safe_normalize(vec3(
+        dot(u.inv_view_row0.xyz, view_dir),
+        dot(u.inv_view_row1.xyz, view_dir),
+        dot(u.inv_view_row2.xyz, view_dir)));
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsNoneEXT, 0xFFu, origin, 0.02, dir, u.max_dist);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) ==
+            gl_RayQueryCandidateIntersectionTriangleEXT) {
+            const uint cand_idx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            const uint cand_prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            const vec2 cand_bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+            if (rt_candidate_passes_cutout(cand_idx, cand_prim, cand_bary)) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+
+    const bool hit = (rayQueryGetIntersectionTypeEXT(rq, true) ==
+                      gl_RayQueryCommittedIntersectionTriangleEXT);
+
+    vec3 out_rgb = vec3(0.0);
+    if (!hit) {
+        if (u.debug_mode == 1u) {
+            // Vivid magenta miss makes any geometry gap/hole jump out immediately (attenuated
+            // linear scale stays crisp without NativePostFX bloom haloing).
+            out_rgb = vec3(0.55, 0.02, 0.42);
+        } else if (u.debug_mode == 4u) {
+            out_rgb = vec3(0.04, 0.06, 0.14);
+        } else {
+            out_rgb = vec3(0.02, 0.03, 0.06);
+        }
+    } else {
+        const uint custom_idx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        const uint prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        const vec2 bary_uv = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        const mat4x3 obj_to_world = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+        const RtInstanceMeta m = metas[custom_idx];
+        const RtHitSurface s = rt_eval_hit_surface(
+            m, prim_id, bary_uv, obj_to_world, dir, u.terminator_alpha);
+        const float ndv = clamp(abs(dot(s.smooth_normal, -dir)), 0.15, 1.0);
+
+        if (u.debug_mode == 1u) {
+            // Mode 1: World Normals (attenuated linear scale avoids white floor blowout under
+            // NativePostFX auto-exposure & bloom while preserving full RGB normal contrast).
+            out_rgb = clamp(s.smooth_normal * 0.5 + 0.5, 0.0, 1.0) * 0.42;
+        } else if (u.debug_mode == 2u) {
+            // Mode 2: Bindless Albedo (direct proof of Stage 3B/3D material readiness)
+            float cutoff = 0.35;
+            bool valid_mat = false;
+            const vec4 alb = rt_sample_bindless_diffuse(m.material_id, s.uv0, cutoff, valid_mat);
+            if (valid_mat) {
+                out_rgb = alb.rgb * (0.35 + 0.65 * ndv);
+            } else {
+                // Unmaterialized / fallback-only mesh (e.g. shadow/vel-only skinned submesh):
+                // distinct amber shading so material coverage is immediately legible.
+                out_rgb = vec3(0.75, 0.45, 0.10) * (0.35 + 0.65 * ndv);
+            }
+        } else if (u.debug_mode == 3u) {
+            // Mode 3: Alpha-Cutout & RtInstanceMask breakdown
+            const uint mask_bits = m.mask_and_alpha & 0xFFu;
+            vec3 mask_col = vec3(0.70, 0.70, 0.70);
+            if ((mask_bits & RT_MASK_SKINNED) != 0u) {
+                mask_col = vec3(1.00, 0.72, 0.10); // Gold: Dynamic Skinned BLAS
+            } else if ((mask_bits & RT_MASK_DYNAMIC_PROP) != 0u) {
+                mask_col = vec3(0.95, 0.22, 0.85); // Magenta-Pink: Rigid/Dynamic Prop
+            } else if ((mask_bits & RT_MASK_STATIC_CUTOUT) != 0u ||
+                       (m.flags & RT_META_FLAG_CUTOUT) != 0u) {
+                mask_col = vec3(0.12, 0.92, 0.34); // Emerald: Alpha-Cutout (fences/foliage)
+            } else if ((mask_bits & RT_MASK_STATIC_OPAQUE) != 0u) {
+                mask_col = vec3(0.24, 0.54, 0.96); // Steel Blue: Static World Opaque
+            }
+            out_rgb = mask_col * (0.30 + 0.70 * ndv);
+        } else if (u.debug_mode == 4u) {
+            // Mode 4: 360-degree Rear Mirror (lit Bindless Albedo + subtle cyan border)
+            float cutoff = 0.35;
+            bool valid_mat = false;
+            const vec4 alb = rt_sample_bindless_diffuse(m.material_id, s.uv0, cutoff, valid_mat);
+            const vec3 base = valid_mat ? alb.rgb : (s.smooth_normal * 0.5 + 0.5);
+            const float sky_fill = 0.35 + 0.45 * clamp(s.smooth_normal.y * 0.5 + 0.5, 0.0, 1.0) +
+                                   0.20 * ndv;
+            out_rgb = base * sky_fill;
+        } else {
+            // Mode 5: Smooth Normal + Estevez/Chiang/Kulla 2019 Shadow Terminator Offset Heat
+            const vec3 n_vis = clamp(s.smooth_normal * 0.5 + 0.5, 0.0, 1.0) * 0.45;
+            const float off_mm = s.terminator_len * 1000.0;
+            const float heat_w = clamp(off_mm / 3.0, 0.0, 0.85);
+            out_rgb = mix(n_vis, rt_heatmap_mm(off_mm), heat_w);
+        }
+    }
+
+    // Subtle 4 px frame border in 360-degree Rear Mirror mode so rear orientation is unmistakable.
+    if (rear_mirror) {
+        if (px.x < 4 || px.y < 4 || px.x >= int(u.width) - 4 || px.y >= int(u.height) - 4) {
+            out_rgb = vec3(0.10, 0.85, 0.95);
+        }
+    }
+
+    imageStore(u_out_hdr, px, vec4(out_rgb, 1.0));
+}

@@ -493,6 +493,55 @@ public:
     [[nodiscard]] vk::Buffer DrawGroupBuffer() const noexcept;
     [[nodiscard]] vk::Buffer IndexMegaBufferU16() const noexcept;
     [[nodiscard]] vk::Buffer IndexMegaBufferU32() const noexcept;
+    [[nodiscard]] u64 IndexMegaBufferU16Bda() const noexcept;
+    [[nodiscard]] u64 IndexMegaBufferU32Bda() const noexcept;
+
+    /// Stage 2 RT: Read-only descriptors exported to `VkRtAccelManager` (0 cost when RT is Off).
+    struct RtStaticMeshInfo {
+        u32 mesh_id{kInvalidMeshId};
+        u32 chunk_gen{0u};
+        u64 vb_bda{0u};
+        u64 ib_bda{0u};
+        u64 ib_bda_orig{0u};
+        u64 vb2_bda{0u};
+        u32 index_count{0u};
+        u32 max_vertex{0u};
+        s32 vertex_offset{0};
+        u16 vb_stride{0u};
+        u16 vb2_stride{0u};
+        u16 pos_offset{0u};
+        u16 normal_offset{0u};
+        u16 uv0_offset{0u};
+        u8 normal_fmt{0u};
+        u8 uv_fmt{0u};
+        u32 material_id{0u};
+        u32 pso_bucket_id{0u};
+        bool is_u32{false};
+        bool is_cutout{false};
+        bool is_cull_none{false};
+        bool has_smooth_normal{false};
+        bool has_uv{false};
+    };
+
+    struct RtStaticInstanceInfo {
+        u32 inst_id{0u};
+        u32 mesh_id{kInvalidMeshId};
+        u32 chunk_gen{0u};
+        float world_row0[4]{1.0f, 0.0f, 0.0f, 0.0f};
+        float world_row1[4]{0.0f, 1.0f, 0.0f, 0.0f};
+        float world_row2[4]{0.0f, 0.0f, 1.0f, 0.0f};
+        float dist_sq{0.0f};
+        float inst_alpha{1.0f};
+        u32 inst_flags{0u};
+    };
+
+    void NoteMainSceneDrawGroup(const u32 (&draw_group)[8], bool has_draw_group,
+                                u64 vis_mask64) noexcept;
+    [[nodiscard]] bool GetRtStaticMeshInfo(u32 mesh_id, u32 expected_chunk_gen,
+                                           RtStaticMeshInfo& out) const noexcept;
+    [[nodiscard]] bool IsMeshAliveWithGen(u32 mesh_id, u32 expected_chunk_gen) const noexcept;
+    void ExportRtStaticInstances(const float (&cam_eye)[3], float radius_m,
+                                 std::vector<RtStaticInstanceInfo>& out) const;
     [[nodiscard]] u32 LiveInstanceHighWater() const noexcept {
         return instance_high_water_;
     }
@@ -717,6 +766,9 @@ private:
     u32 last_executed_gbuf_frame_id_{0};
     u64 last_gbuf_exec_flip_{0};
     u32 maint_ticks_since_gbuf_exec_{0};
+    std::array<u32, 8> last_main_draw_group_{};
+    bool last_main_has_draw_group_{false};
+    u64 last_main_vis_mask64_{0u};
 
     // Page-granular dirty bitsets (`64` elements/page) for SSBO dirty-run coalescing (P1-10).
     DirtyPageBitset<kMaxStaticMeshes, 64u> dirty_mesh_pages_{};

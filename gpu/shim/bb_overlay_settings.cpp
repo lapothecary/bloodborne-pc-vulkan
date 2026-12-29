@@ -38,6 +38,7 @@
 #include "render/vk_gbuf_mdi.h"
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_gpu_skinning.h"
+#include "render/vk_rt_accel.h"
 #include "render/vk_shadow_mdi.h"
 #include "render/vk_static_mesh_registry.h"
 #include "shader/backend/spirv/native_shaders.h"
@@ -2416,6 +2417,64 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                    "OK -> %s (%u passes, %u shaders)",
                                    short_name.empty() ? "gpu_profile_dump.txt" : short_name.c_str(),
                                    n_lbl, n_drw);
+            }
+        }
+        ImGui::Spacing();
+        {
+            ImGui::SeparatorText(BbSettings::MenuText("Hardware Ray Tracing (Stage 2 BVH)",
+                                                      "Аппаратный Ray Tracing (Stage 2 BVH)"));
+            const auto rt_stats = Vulkan::VkRtAccelManager::SnapshotStatsGlobal();
+            if (rt_stats.hw_supported) {
+                ImGui::TextColored(
+                    ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                    BbSettings::MenuText(
+                        "HW RT: VK_KHR_acceleration_structure + VK_KHR_ray_query Ready",
+                        "HW RT: VK_KHR_acceleration_structure + VK_KHR_ray_query готов"));
+            } else if (rt_stats.disabled_by_env) {
+                ImGui::TextColored(
+                    ImVec4(1.0f, 0.78f, 0.28f, 1.0f), "%s",
+                    BbSettings::MenuText("HW RT: Disabled via BB_HW_RT=0 (non-RT fallback)",
+                                         "HW RT: Отключён через BB_HW_RT=0 (non-RT режим)"));
+            } else {
+                ImGui::TextDisabled(
+                    "%s",
+                    BbSettings::MenuText("HW RT: Not supported on this GPU / driver",
+                                         "HW RT: Не поддерживается этим GPU / драйвером"));
+            }
+
+            ImGui::BeginDisabled(!rt_stats.hw_supported);
+            int rt_dbg = BbSettings::EffectiveRtBvhDebugMode();
+            const char* rt_dbg_items[] = {
+                BbSettings::MenuText("Off", "Выкл"),
+                BbSettings::MenuText("World Normals", "Мировые нормали (World Normals)"),
+                BbSettings::MenuText("Bindless Albedo", "Альбедо Bindless Set 2"),
+                BbSettings::MenuText("Alpha-Cutout & Masks", "Альфа-вырезы и маски (Cutout/Masks)"),
+                BbSettings::MenuText("360° Rear Mirror", "Зеркало 360° назад (Rear Mirror)"),
+                BbSettings::MenuText("Smooth Normal / Terminator",
+                                     "Гладкие нормали / Shadow Terminator"),
+            };
+            if (ImGui::Combo(BbSettings::MenuText("RT BVH Debug View", "Отладка RT BVH (Рентген)"),
+                             &rt_dbg, rt_dbg_items, 6)) {
+                BbSettings::SetRtBvhDebugMode(rt_dbg);
+            }
+            ImGui::EndDisabled();
+            Hint(BbSettings::MenuText(
+                "Developer RT BVH X-Ray (0.00 ms / 0 B VRAM when Off). Inspects Static World BLAS, "
+                "Dynamic Skinned BLAS, Bindless Set 2 UV0/Albedo, Alpha-Cutout pass-through, "
+                "360-degree off-camera TLAS coverage, and Shadow Terminator offset.",
+                "Рентген RT BVH для отладки (0.00 мс и 0 Б VRAM при Выкл). Показывает статические "
+                "и динамические BLAS, Bindless Set 2 текстуры, альфа-вырезы решёток/листвы, "
+                "360° покрытие TLAS за спиной камеры и смещение Shadow Terminator."));
+            if (rt_stats.active || rt_stats.TotalVramBytes() > 0u) {
+                const double vram_mib = static_cast<double>(rt_stats.TotalVramBytes()) / (1024.0 * 1024.0);
+                ImGui::TextDisabled(
+                    "BLAS: Static %u/%u cmp (pend %u) | Dyn %u (refit %u) | TLAS: %u "
+                    "(Opq %u / Cut %u / Skin %u / Prop %u) | VRAM: %.1f MiB",
+                    rt_stats.static_blas_compacted, rt_stats.static_blas_total,
+                    rt_stats.static_blas_pending_build, rt_stats.dynamic_blas_active,
+                    rt_stats.dynamic_blas_refit_this_frame, rt_stats.tlas_total,
+                    rt_stats.tlas_static_opaque, rt_stats.tlas_static_cutout,
+                    rt_stats.tlas_skinned, rt_stats.tlas_dynamic_prop, vram_mib);
             }
         }
         ImGui::Spacing();

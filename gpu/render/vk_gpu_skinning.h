@@ -67,6 +67,88 @@ struct GpuSkinningCpuTask {
     u32 entity_hash_lo{0u};
     u32 gbuf_vfmt_meta{0u}; ///< Packed `GpuSkinGbufVfmt` (UV0/UV1 + Color BDA pulling metadata)
     u64 bone_palette_hash{0u}; ///< Non-zero XXH3_64bits of finalized world-space `shadow_buf_bones` (B3-1)
+    u8 rt_only{0u}; ///< Stage 2B: 1 = RT-only task (rigid multi-bone `<Obj>`, FaceGen/mutable VB); ignored by raster MDI
+};
+
+/// Stage 2B RT-only CPU-1 captured extra skinned / multi-bone rigid `<Obj>` draw (empty when RT Off).
+struct GpuSkinRtExtraCpuDraw {
+    u32 task_idx{0u};
+    u64 mat_key_hash{0u};
+    u64 ib_va{0u};
+    u32 ib_bytes{0u};
+    u32 first_index{0u};
+    u32 index_count{0u};
+    u32 vfmt_meta{0u};
+    u32 strides_packed{0u};
+    u8 is_u32{0u};
+    u8 is_cutout{0u};
+    u8 cull_none{0u};
+    u8 is_dynamic_prop{0u}; ///< 1 = multi-bone rigid `<Obj>` (`RtInstanceMask::DynamicProp`), 0 = Skinned
+    u8 from_main{0u};
+};
+
+/// Stage 2B RT-only CPU-1 captured `ClothXPBD` draw (`cloth_begin[group_sub_idx]` override VB).
+struct GpuSkinRtClothCpuDraw {
+    u64 entity_sub_key{0u};
+    u64 cloth_vb_va{0u};
+    u32 cloth_blob_offset{0xFFFFFFFFu}; ///< 16B-aligned offset into `rt_cloth_vb_blob` (`0xFFFFFFFF` = fallback `cloth_vb_va`)
+    u32 cloth_vb_bytes{0u};
+    u64 uv_src_va{0u};
+    u32 uv_src_bytes{0u};
+    u64 ib_va{0u};
+    u32 ib_bytes{0u};
+    u32 first_index{0u};
+    u32 index_count{0u};
+    u32 vertex_count{0u};
+    u64 mat_key_hash{0u};
+    u16 vb0_stride{0u};
+    u16 uv_stride{0u};
+    u8 pos_off{0u};
+    u8 nrm_off{0u};
+    u8 uv_off{0u};
+    u8 uv_fmt{0u};
+    u8 is_u32{0u};
+    u8 is_cutout{0u};
+    u8 cull_none{0u};
+    u8 has_nrm{0u};
+    u8 has_uv{0u};
+    u8 uv_is_pair{0u};
+    u8 from_main{0u};
+    float world_row0[4]{1.0f, 0.0f, 0.0f, 0.0f};
+    float world_row1[4]{0.0f, 1.0f, 0.0f, 0.0f};
+    float world_row2[4]{0.0f, 0.0f, 1.0f, 0.0f};
+};
+
+/// Stage 2B RT-only CPU-1 captured single-bone / non-global rigid `<Obj>` draw (empty when RT Off).
+struct GpuSkinRtRigidCpuDraw {
+    u64 vb0_va{0u};
+    u32 vb0_bytes{0u};
+    u64 vb1_va{0u};
+    u32 vb1_bytes{0u};
+    u64 ib_va{0u};
+    u32 ib_bytes{0u};
+    u32 first_index{0u};
+    u32 index_count{0u};
+    u32 vertex_count{0u};
+    u64 mat_key_hash{0u};
+    u16 vb0_stride{0u};
+    u16 vb1_stride{0u};
+    u8 pos_off{0u};
+    u8 nrm_off{0u};
+    u8 uv_off{0u};
+    u8 uv_fmt{0u};
+    u8 is_u32{0u};
+    u8 is_cutout{0u};
+    u8 cull_none{0u};
+    u8 has_nrm{0u};
+    u8 nrm_stream1{0u};
+    u8 has_uv{0u};
+    u8 uv_is_pair{0u};
+    u8 uv_stream1{0u};
+    u8 from_main{0u};
+    float world_row0[4]{1.0f, 0.0f, 0.0f, 0.0f};
+    float world_row1[4]{0.0f, 1.0f, 0.0f, 0.0f};
+    float world_row2[4]{0.0f, 0.0f, 1.0f, 0.0f};
 };
 
 /// CPU-1 captured eligible Skinned G-Buffer candidate for Step 3.2B-1 Dry-Run Audit (zero legacy skip).
@@ -208,6 +290,12 @@ struct GpuSkinningCpuSnapshot {
     std::vector<GpuSkinGbufCpuEntity> gbuf_entities;
     std::vector<GpuSkinGbufCpuDraw> gbuf_draws;
     std::vector<GpuSkinVelCpuDraw> vel_draws;
+    // Stage 2B RT-only capture arrays (strictly empty / 0 B when RT is Off).
+    std::vector<GpuSkinRtExtraCpuDraw> rt_extra_draws;
+    std::vector<GpuSkinRtClothCpuDraw> rt_cloth_draws;
+    std::vector<u8> rt_cloth_vb_blob; ///< 16B-aligned live CPU `ClothXPBD` vertex bytes (`cloth_vb_prov+0x48`)
+    std::vector<GpuSkinRtRigidCpuDraw> rt_rigid_draws;
+    std::vector<GpuSkinGbufCpuCandidate> rt_mat_candidates;
 };
 
 /// Fast atomic queries for CPU-1 guest hooks (~1 ns when Off).
@@ -571,6 +659,96 @@ public:
     }
 
     /// Read-only accessors for Phase B consumers (G-Buffer / Shadows / MV / RT BLAS).
+    struct RtSkinnedMeshDraw {
+        u32 slot_id{0u};
+        u32 vtx_off{0u};
+        u32 vertex_count{0u};
+        u64 ib_bda{0u};
+        u32 first_index{0u};
+        u32 index_count{0u};
+        u64 src_vb0_bda{0u};
+        u64 src_vb1_bda{0u};
+        u32 vfmt_meta{0u};
+        u32 strides_packed{0u};
+        u32 bindless_mat_id{0u};
+        u8 is_u32{0u};
+        u8 is_cutout{0u};
+        u8 cull_none{0u};
+        u8 is_dynamic_prop{0u}; ///< 1 = multi-bone rigid `<Obj>` (`RtInstanceMask::DynamicProp`)
+    };
+
+    /// Stage 2B: Resolved CPU-simulated `ClothXPBD` draw ready for Dynamic BLAS Refit (`eUpdate`).
+    struct RtClothMeshDraw {
+        u64 entity_sub_key{0u};
+        u64 cloth_vb_bda{0u};
+        u32 cloth_blob_offset{0xFFFFFFFFu}; ///< 16B-aligned offset into `ActiveRtClothVbBlob()`
+        u32 cloth_vb_bytes{0u};
+        u64 uv_src_bda{0u};
+        u64 ib_bda{0u};
+        u32 first_index{0u};
+        u32 index_count{0u};
+        u32 vertex_count{0u};
+        u32 bindless_mat_id{0u};
+        u16 vb0_stride{0u};
+        u16 uv_stride{0u};
+        u8 pos_off{0u};
+        u8 nrm_off{0u};
+        u8 uv_off{0u};
+        u8 uv_fmt{0u};
+        u8 is_u32{0u};
+        u8 is_cutout{0u};
+        u8 cull_none{0u};
+        u8 has_nrm{0u};
+        u8 has_uv{0u};
+        u8 uv_is_pair{0u};
+        float world_row0[4]{1.0f, 0.0f, 0.0f, 0.0f};
+        float world_row1[4]{0.0f, 1.0f, 0.0f, 0.0f};
+        float world_row2[4]{0.0f, 0.0f, 1.0f, 0.0f};
+    };
+
+    /// Stage 2B: Resolved animated / non-MDI rigid `<Obj>` draw ready for cached Rigid BLAS + live TLAS transform.
+    struct RtRigidMeshDraw {
+        u64 vb0_bda{0u};
+        u64 vb1_bda{0u};
+        u64 ib_bda{0u};
+        u32 first_index{0u};
+        u32 index_count{0u};
+        u32 vertex_count{0u};
+        u32 bindless_mat_id{0u};
+        u16 vb0_stride{0u};
+        u16 vb1_stride{0u};
+        u8 pos_off{0u};
+        u8 nrm_off{0u};
+        u8 uv_off{0u};
+        u8 uv_fmt{0u};
+        u8 is_u32{0u};
+        u8 is_cutout{0u};
+        u8 cull_none{0u};
+        u8 has_nrm{0u};
+        u8 nrm_stream1{0u};
+        u8 has_uv{0u};
+        u8 uv_is_pair{0u};
+        u8 uv_stream1{0u};
+        float world_row0[4]{1.0f, 0.0f, 0.0f, 0.0f};
+        float world_row1[4]{0.0f, 1.0f, 0.0f, 0.0f};
+        float world_row2[4]{0.0f, 0.0f, 1.0f, 0.0f};
+    };
+
+    void SetRtCaptureEnabled(bool enabled) noexcept;
+    [[nodiscard]] const std::vector<RtSkinnedMeshDraw>& ActiveRtSkinnedDraws() const noexcept {
+        return active_rt_skinned_;
+    }
+    [[nodiscard]] const std::vector<RtClothMeshDraw>& ActiveRtClothDraws() const noexcept {
+        return active_rt_cloth_;
+    }
+    [[nodiscard]] const std::vector<u8>& ActiveRtClothVbBlob() const noexcept {
+        return active_rt_cloth_vb_blob_;
+    }
+    [[nodiscard]] const std::vector<RtRigidMeshDraw>& ActiveRtRigidDraws() const noexcept {
+        return active_rt_rigid_;
+    }
+    [[nodiscard]] u64 SkinFrameIdx() const noexcept { return skin_frame_idx_; }
+
     [[nodiscard]] vk::Buffer CurrSkinnedVb() const noexcept {
         return vb_pool_[curr_bank_] ? vb_pool_[curr_bank_]->Handle() : VK_NULL_HANDLE;
     }
@@ -827,7 +1005,7 @@ private:
                                                  bool has_stencil, ShadowMode mode,
                                                  bool cull_none);
     void WarmupBindlessMaterial(const GpuSkinGbufCpuCandidate& cand, bool is_gbuf_audit,
-                                bool& out_acquired_new);
+                                bool& out_acquired_new, bool register_gbuf_ready = true);
     bool EnsureGbufResources();
     const GbufPipeSet* GetOrCreateGbufPipelines(const std::array<vk::Format, 6>& color_fmts,
                                                 vk::Format depth_fmt, bool motion_mrt);
@@ -878,6 +1056,11 @@ private:
 
     bool gpu_ready_{false};
     bool gpu_init_failed_{false};
+    bool rt_capture_enabled_{false};
+    std::vector<RtSkinnedMeshDraw> active_rt_skinned_;
+    std::vector<RtClothMeshDraw> active_rt_cloth_;
+    std::vector<u8> active_rt_cloth_vb_blob_;
+    std::vector<RtRigidMeshDraw> active_rt_rigid_;
     bool periodic_log_enabled_{false};
     bool shadow_base_ready_{false};
     bool shadow_cutout_enabled_{true};

@@ -37,6 +37,7 @@ class CommandProcessor;
 #include "render/native_stream_consumer.h"
 #include "render/scheduler.h"
 #include "render/vk_native_ssr.h"
+#include "render/vk_rt_accel.h"
 #include "render/vk_volumetric_fog.h"
 #include "textures/texture_cache.h"
 
@@ -2011,6 +2012,7 @@ private:
     bool clustered_light_pass_enabled_{false};
     std::unique_ptr<class VkGpuSkinningPass> gpu_skinning_pass;       ///< Stage 3 GPU Compute Skinning (Phase A)
     bool gpu_skinning_pass_enabled_{false};
+    std::unique_ptr<VkRtAccelManager> rt_accel;                       ///< Stage 2 (v1.3.9) Hardware RT BLAS/TLAS & BVH Debug View
     VideoCore::ImageId clustered_ssao_target_id_{};
     u64 clustered_ssao_target_uid_{0u};
     VideoCore::SubresourceRange clustered_ssao_target_range_{};

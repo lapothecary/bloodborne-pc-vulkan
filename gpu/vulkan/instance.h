@@ -445,6 +445,32 @@ public:
     bool IsShaderSubgroupClockSupported() const {
         return ext.shader_clock && subgroup_clock;
     }
+    /// Stage 2 (v1.3.9): Hardware Ray Tracing (`VK_KHR_deferred_host_operations` +
+    /// `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`, `R32G32B32_SFLOAT` AS vertex support,
+    /// and all KHR dispatch pointers loaded; disabled cleanly when `BB_HW_RT=0`).
+    [[nodiscard]] bool IsRayTracingSupported() const noexcept {
+        return ray_tracing_supported;
+    }
+    [[nodiscard]] bool IsRayTracingDisabledByEnv() const noexcept {
+        return ray_tracing_disabled_by_env;
+    }
+    [[nodiscard]] const vk::PhysicalDeviceAccelerationStructurePropertiesKHR&
+    GetAccelerationStructureProperties() const noexcept {
+        return accel_struct_props;
+    }
+    [[nodiscard]] u32 MinAccelScratchOffsetAlignment() const noexcept {
+        return std::max<u32>(accel_struct_props.minAccelerationStructureScratchOffsetAlignment,
+                             256u);
+    }
+    [[nodiscard]] u64 MaxAccelInstanceCount() const noexcept {
+        return accel_struct_props.maxInstanceCount;
+    }
+    [[nodiscard]] u64 MaxAccelPrimitiveCount() const noexcept {
+        return accel_struct_props.maxPrimitiveCount;
+    }
+    [[nodiscard]] u64 MaxAccelGeometryCount() const noexcept {
+        return accel_struct_props.maxGeometryCount;
+    }
     /// Guest memory can be exported as a dma-buf (BbGuestMemory).
     bool IsGuestMemoryExportSupported() const {
         return ext.memory_fd && ext.dma_buf;
@@ -573,7 +599,8 @@ private:
             memory_fd, dma_buf, memory_host, compute_derivatives, mixed_float_dot, cooperative_matrix,
             float8, shader_clock, guest_uncached, hdr_metadata, nv_low_latency2, amd_anti_lag,
             device_fault, pipeline_shading_rate, present_timing, fifo_latest_ready,
-            google_display_timing, full_screen_exclusive;
+            google_display_timing, full_screen_exclusive, deferred_host_operations,
+            acceleration_structure, ray_query;
     };
 
     vk::UniqueInstance instance;
@@ -606,6 +633,7 @@ private:
     vk::PhysicalDeviceVulkan11Properties vk11_props;
     vk::PhysicalDeviceVulkan12Properties vk12_props;
     vk::PhysicalDeviceVulkan13Properties vk13_props;
+    vk::PhysicalDeviceAccelerationStructurePropertiesKHR accel_struct_props{};
     vk::DriverId driver_id{};
     u32 max_push_descriptors = 0;
     vk::PhysicalDeviceFeatures features;
@@ -627,6 +655,8 @@ private:
     bool derivatives_linear = false;
     bool block_texel_view = false;
     bool shader_draw_parameters = false;
+    bool ray_tracing_supported = false;
+    bool ray_tracing_disabled_by_env = false;
 
     std::vector<std::string> available_extensions;
     std::unordered_map<vk::Format, vk::FormatFeatureFlags2> format_features;

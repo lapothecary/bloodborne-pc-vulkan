@@ -99,6 +99,7 @@ const uint kFlagNrmStream1   = 1u << 2u;
 const uint kFlagTanStream1   = 1u << 3u;
 const uint kFlagBoneIStream1 = 1u << 4u;
 const uint kFlagBoneWStream1 = 1u << 5u;
+const uint kFlagRigidNrmW    = 1u << 6u;
 
 shared uint s_wg_written;
 shared uint s_wg_oob_clamps;
@@ -179,67 +180,80 @@ void main() {
                     float((tan_raw >> 24u) & 0xFFu)) - 127.0) * kInv127;
             }
 
-            // BoneIndices: 98.3% R8G8B8A8_UINT + 1.7% R16G16B16A16_UINT (bosses > 255 bones).
-            const uint64_t bi_bda = ((tflags & kFlagBoneIStream1) != 0u) ? v1_bda : v0_bda;
-            uvec4 bidx;
-            if ((tflags & kFlagBoneIdxU16) != 0u) {
-                const uvec2 w01 = RawUvec2Ptr(bi_bda + uint64_t(bi_off)).val;
-                bidx = uvec4(w01.x & 0xFFFFu, w01.x >> 16u, w01.y & 0xFFFFu, w01.y >> 16u);
-            } else {
-                const uint w0 = readStreamU32(bi_bda, bi_off);
-                bidx = uvec4(w0 & 0xFFu, (w0 >> 8u) & 0xFFu, (w0 >> 16u) & 0xFFu, w0 >> 24u);
-            }
-
-            // BoneWeights: 100.0% R8G8B8A8_UNORM (`u8 / 255`), normalized with exact `vs_3deaa573` floor.
-            const uint64_t bw_bda = ((tflags & kFlagBoneWStream1) != 0u) ? v1_bda : v0_bda;
-            const uint bw_raw = readStreamU32(bw_bda, bw_off);
-            const float kInv255 = 1.0 / 255.0;
-            vec4 w = vec4(
-                float(bw_raw & 0xFFu),
-                float((bw_raw >> 8u) & 0xFFu),
-                float((bw_raw >> 16u) & 0xFFu),
-                float((bw_raw >> 24u) & 0xFFu)) * kInv255;
-            const float w_sum = w.x + w.y + w.z + w.w;
-            if (track_stats && w_sum < 1e-4) {
-                atomicAdd(s_wg_zero_weights, 1u);
-            }
-            w *= (1.0 / max(0.00100000005, w_sum));
-
-            // Blend up to 4 row-major 3x4 world * invBind bone matrices.
             const uint max_local = t.bone_count - 1u;
             const uint max_global = pc.max_bones - 1u;
             uint local_oob = 0u;
+            vec4 m0;
+            vec4 m1;
+            vec4 m2;
 
-            uint lb0 = bidx.x;
-            if (lb0 > max_local) { lb0 = max_local; ++local_oob; }
-            uint gb0 = min(t.bone_base_idx + lb0, max_global);
-            vec4 m0 = bone_rows[gb0 * 3u + 0u] * w.x;
-            vec4 m1 = bone_rows[gb0 * 3u + 1u] * w.x;
-            vec4 m2 = bone_rows[gb0 * 3u + 2u] * w.x;
+            if ((tflags & kFlagRigidNrmW) != 0u) {
+                // Stage 2B: Multi-bone rigid `<Obj>` (`vs_9da6aacb`: bone index in `normal.w` byte).
+                uint lb0 = (nrm_raw >> 24u) & 0xFFu;
+                if (lb0 > max_local) { lb0 = max_local; ++local_oob; }
+                uint gb0 = min(t.bone_base_idx + lb0, max_global);
+                m0 = bone_rows[gb0 * 3u + 0u];
+                m1 = bone_rows[gb0 * 3u + 1u];
+                m2 = bone_rows[gb0 * 3u + 2u];
+            } else {
+                // BoneIndices: 98.3% R8G8B8A8_UINT + 1.7% R16G16B16A16_UINT (bosses > 255 bones).
+                const uint64_t bi_bda = ((tflags & kFlagBoneIStream1) != 0u) ? v1_bda : v0_bda;
+                uvec4 bidx;
+                if ((tflags & kFlagBoneIdxU16) != 0u) {
+                    const uvec2 w01 = RawUvec2Ptr(bi_bda + uint64_t(bi_off)).val;
+                    bidx = uvec4(w01.x & 0xFFFFu, w01.x >> 16u, w01.y & 0xFFFFu, w01.y >> 16u);
+                } else {
+                    const uint w0 = readStreamU32(bi_bda, bi_off);
+                    bidx = uvec4(w0 & 0xFFu, (w0 >> 8u) & 0xFFu, (w0 >> 16u) & 0xFFu, w0 >> 24u);
+                }
 
-            if (w.y > 0.0) {
-                uint lb1 = bidx.y;
-                if (lb1 > max_local) { lb1 = max_local; ++local_oob; }
-                uint gb1 = min(t.bone_base_idx + lb1, max_global);
-                m0 += bone_rows[gb1 * 3u + 0u] * w.y;
-                m1 += bone_rows[gb1 * 3u + 1u] * w.y;
-                m2 += bone_rows[gb1 * 3u + 2u] * w.y;
-            }
-            if (w.z > 0.0) {
-                uint lb2 = bidx.z;
-                if (lb2 > max_local) { lb2 = max_local; ++local_oob; }
-                uint gb2 = min(t.bone_base_idx + lb2, max_global);
-                m0 += bone_rows[gb2 * 3u + 0u] * w.z;
-                m1 += bone_rows[gb2 * 3u + 1u] * w.z;
-                m2 += bone_rows[gb2 * 3u + 2u] * w.z;
-            }
-            if (w.w > 0.0) {
-                uint lb3 = bidx.w;
-                if (lb3 > max_local) { lb3 = max_local; ++local_oob; }
-                uint gb3 = min(t.bone_base_idx + lb3, max_global);
-                m0 += bone_rows[gb3 * 3u + 0u] * w.w;
-                m1 += bone_rows[gb3 * 3u + 1u] * w.w;
-                m2 += bone_rows[gb3 * 3u + 2u] * w.w;
+                // BoneWeights: 100.0% R8G8B8A8_UNORM (`u8 / 255`), normalized with exact `vs_3deaa573` floor.
+                const uint64_t bw_bda = ((tflags & kFlagBoneWStream1) != 0u) ? v1_bda : v0_bda;
+                const uint bw_raw = readStreamU32(bw_bda, bw_off);
+                const float kInv255 = 1.0 / 255.0;
+                vec4 w = vec4(
+                    float(bw_raw & 0xFFu),
+                    float((bw_raw >> 8u) & 0xFFu),
+                    float((bw_raw >> 16u) & 0xFFu),
+                    float((bw_raw >> 24u) & 0xFFu)) * kInv255;
+                const float w_sum = w.x + w.y + w.z + w.w;
+                if (track_stats && w_sum < 1e-4) {
+                    atomicAdd(s_wg_zero_weights, 1u);
+                }
+                w *= (1.0 / max(0.00100000005, w_sum));
+
+                // Blend up to 4 row-major 3x4 world * invBind bone matrices.
+                uint lb0 = bidx.x;
+                if (lb0 > max_local) { lb0 = max_local; ++local_oob; }
+                uint gb0 = min(t.bone_base_idx + lb0, max_global);
+                m0 = bone_rows[gb0 * 3u + 0u] * w.x;
+                m1 = bone_rows[gb0 * 3u + 1u] * w.x;
+                m2 = bone_rows[gb0 * 3u + 2u] * w.x;
+
+                if (w.y > 0.0) {
+                    uint lb1 = bidx.y;
+                    if (lb1 > max_local) { lb1 = max_local; ++local_oob; }
+                    uint gb1 = min(t.bone_base_idx + lb1, max_global);
+                    m0 += bone_rows[gb1 * 3u + 0u] * w.y;
+                    m1 += bone_rows[gb1 * 3u + 1u] * w.y;
+                    m2 += bone_rows[gb1 * 3u + 2u] * w.y;
+                }
+                if (w.z > 0.0) {
+                    uint lb2 = bidx.z;
+                    if (lb2 > max_local) { lb2 = max_local; ++local_oob; }
+                    uint gb2 = min(t.bone_base_idx + lb2, max_global);
+                    m0 += bone_rows[gb2 * 3u + 0u] * w.z;
+                    m1 += bone_rows[gb2 * 3u + 1u] * w.z;
+                    m2 += bone_rows[gb2 * 3u + 2u] * w.z;
+                }
+                if (w.w > 0.0) {
+                    uint lb3 = bidx.w;
+                    if (lb3 > max_local) { lb3 = max_local; ++local_oob; }
+                    uint gb3 = min(t.bone_base_idx + lb3, max_global);
+                    m0 += bone_rows[gb3 * 3u + 0u] * w.w;
+                    m1 += bone_rows[gb3 * 3u + 1u] * w.w;
+                    m2 += bone_rows[gb3 * 3u + 2u] * w.w;
+                }
             }
 
             const vec3 out_pos = vec3(

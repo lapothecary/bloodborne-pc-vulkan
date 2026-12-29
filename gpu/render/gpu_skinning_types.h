@@ -186,6 +186,21 @@ enum class GpuSkinningFallbackReason : u8 {
 /// Maximum sanity limit for per-model Havok/XPBD cloth submesh override vector (`0x10498d0`).
 inline constexpr std::size_t kGpuSkinMaxClothSubmeshes = 512u;
 
+/// Sealed 16-byte CPU cloth vertex entry inside `cloth_vb_prov + 0x48` (`eboot.bin` `0x1049fb6` /
+/// `0x104a6c4` / `0x1049860`). Havok Cloth (`0x1067de0`) / `ClothExp` writes live simulated
+/// vertex positions (`float3` at `+0x00`) and normals (`u8x4` at `+0x0c`) directly into `cpu_ptr`
+/// every frame, then `0x1068018` uploads `cpu_ptr -> MapDynamicBuffer_B` (the static `CGBufferGnm`
+/// GPU VA at `+0x20` stays all-zero in guest CPU memory).
+struct GpuSkinClothCpuVbEntry {
+    u32 mesh_idx{0u};
+    u32 byte_size{0u};
+    const void* cpu_ptr{nullptr};
+};
+static_assert(sizeof(GpuSkinClothCpuVbEntry) == 16u);
+static_assert(offsetof(GpuSkinClothCpuVbEntry, mesh_idx) == 0x00u);
+static_assert(offsetof(GpuSkinClothCpuVbEntry, byte_size) == 0x04u);
+static_assert(offsetof(GpuSkinClothCpuVbEntry, cpu_ptr) == 0x08u);
+
 /// Sealed per-submesh Havok / XPBD Cloth StreamHook (`eboot.bin` `0xfd4710 -> 0x104a2b0 -> 0x10498d0`).
 /// A submesh `me` (`group_sub_idx = *(u16*)(me + 0x02)`) is cloth iff
 /// `group_sub_idx < count && begin[group_sub_idx] != nullptr`. Non-cloth submeshes of the same
@@ -193,10 +208,38 @@ inline constexpr std::size_t kGpuSkinMaxClothSubmeshes = 512u;
 struct GpuSkinClothVbProvider {
     void* const* begin{nullptr};
     std::size_t count{0u};
+    const GpuSkinClothCpuVbEntry* cpu_begin{nullptr};
+    std::size_t cpu_count{0u};
 
     [[nodiscard]] bool IsSubmeshCloth(u16 group_sub_idx) const noexcept {
         return begin != nullptr && static_cast<std::size_t>(group_sub_idx) < count &&
                begin[group_sub_idx] != nullptr;
+    }
+
+    [[nodiscard]] void* GetSubmeshVb(u16 group_sub_idx) const noexcept {
+        return IsSubmeshCloth(group_sub_idx) ? begin[group_sub_idx] : nullptr;
+    }
+
+    /// Looks up the live CPU-simulated vertex buffer for `group_sub_idx` (`0x104a6c4..0x104a707`).
+    [[nodiscard]] bool GetSubmeshCpuVb(u16 group_sub_idx, const void*& out_ptr,
+                                       u32& out_bytes) const noexcept {
+        out_ptr = nullptr;
+        out_bytes = 0u;
+        if (cpu_begin == nullptr || cpu_count == 0u) {
+            return false;
+        }
+        const u32 want = static_cast<u32>(group_sub_idx);
+        for (std::size_t i = 0u; i < cpu_count; ++i) {
+            if (cpu_begin[i].mesh_idx == want) {
+                if (cpu_begin[i].cpu_ptr != nullptr && cpu_begin[i].byte_size > 0u) {
+                    out_ptr = cpu_begin[i].cpu_ptr;
+                    out_bytes = cpu_begin[i].byte_size;
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
     }
 };
 
@@ -213,7 +256,9 @@ struct GpuSkinCustomHookInfo {
 };
 
 /// Resolves the per-submesh Havok/XPBD cloth VB provider directly from `p40` (`emit_params + 0x20`):
-///   if `p40[0x6a] != 0`: `cloth_vb_prov = *(p40 + 0x38)` -> Dinkumware `std::vector<void*>` `[+0x20, +0x28)`.
+///   if `p40[0x6a] != 0`: `cloth_vb_prov = *(p40 + 0x38)`:
+///     - `[+0x20, +0x28)`: `std::vector<void*>` of `CGBufferGnm*` GPU buffers
+///     - `[+0x48, +0x50)`: `std::vector<GpuSkinClothCpuVbEntry>` of live simulated CPU VBs
 /// Safely returns an empty provider (non-cloth) on null/disabled/malformed pointers (mirrors `0xfd4744`).
 template <typename IsSanePtrFn>
 [[nodiscard]] inline GpuSkinClothVbProvider ResolveGpuSkinClothVbProviderFromHook(
@@ -237,6 +282,18 @@ template <typename IsSanePtrFn>
     }
     out.begin = cloth_begin;
     out.count = n;
+
+    const auto* cpu_b =
+        *reinterpret_cast<const GpuSkinClothCpuVbEntry* const*>(cloth_vb_prov + 0x48u);
+    const auto* cpu_e =
+        *reinterpret_cast<const GpuSkinClothCpuVbEntry* const*>(cloth_vb_prov + 0x50u);
+    if (is_sane_ptr(cpu_b) && is_sane_ptr(cpu_e) && cpu_e > cpu_b) {
+        const std::size_t cn = static_cast<std::size_t>(cpu_e - cpu_b);
+        if (cn <= kGpuSkinMaxClothSubmeshes) {
+            out.cpu_begin = cpu_b;
+            out.cpu_count = cn;
+        }
+    }
     return out;
 }
 
@@ -291,6 +348,7 @@ inline constexpr u32 kGpuSkinFlagNrmStream1   = 1u << 2; ///< 1 = Normal in stre
 inline constexpr u32 kGpuSkinFlagTanStream1   = 1u << 3; ///< 1 = Tangent0 in stream 1, 0 = stream 0
 inline constexpr u32 kGpuSkinFlagBoneIStream1 = 1u << 4; ///< 1 = BoneIndices in stream 1, 0 = stream 0
 inline constexpr u32 kGpuSkinFlagBoneWStream1 = 1u << 5; ///< 1 = BoneWeights in stream 1, 0 = stream 0
+inline constexpr u32 kGpuSkinFlagRigidNrmW    = 1u << 6; ///< 1 = Rigid 1-bone-per-vertex from `normal.w` byte (`vs_9da6aacb` multi-bone `<Obj>`)
 
 /// Sealed FLVER2 DXGI_FORMAT IDs from `eboot.bin` `sub_e4faa0` table (file 0x472ea80).
 inline constexpr u32 kFlverDxgiPosR32G32B32Float   = 6u;
@@ -932,6 +990,21 @@ inline void ClassifyGpuSkinGbufSpx(const char16_t* spx, std::size_t slen, u32 ma
     const bool is_cutout = (mat_flags == 4u) || (info8c != 0u);
     out_bucket = is_cutout ? GpuSkinGbufBucket::CutoutIbl : GpuSkinGbufBucket::OpaqueIbl;
     out_rej_kind = 0u;
+}
+
+/// Stage 2B RT-only exclusion filter for dynamic/skinned/cloth/rigid submeshes:
+/// excludes swaying ground grass, translucent water, stream-out, decals, ghost/VFX layers while
+/// admitting solid characters, SSS skin/hair, `_Df` cloth/armor, burning props, and animated `<Obj>`.
+[[nodiscard]] inline bool IsRtExcludedDynamicSpx(const char16_t* spx, std::size_t slen) noexcept {
+    if (!spx || slen == 0u) {
+        return false;
+    }
+    return GpuSkinU16ContainsAscii(spx, slen, "Grass") ||
+           GpuSkinU16ContainsAscii(spx, slen, "Water") ||
+           GpuSkinU16ContainsAscii(spx, slen, "SOPos") ||
+           GpuSkinU16ContainsAscii(spx, slen, "Ghost") ||
+           GpuSkinU16ContainsAscii(spx, slen, "_Decal") ||
+           GpuSkinU16ContainsAscii(spx, slen, "_ZFeather");
 }
 
 /// 64-byte GPU per-draw descriptor for Skinned G-Buffer MDI (Step 3.2B-2 ready, std430).
@@ -1944,52 +2017,63 @@ inline void UnpackGpuSkinnedVertexCpu(const GpuSkinnedVertex& v, float out_pos[3
         tw = (static_cast<float>((tan_raw >> 24u) & 0xFFu) - 127.0f) * kInv127;
     }
 
-    u32 bidx[4]{0u, 0u, 0u, 0u};
-    const bool bi_s1 = (flags & kGpuSkinFlagBoneIStream1) != 0u;
-    if ((flags & kGpuSkinFlagBoneIdxU16) != 0u) {
-        const u32 w0 = read_u32(bi_s1, bi_off + 0u);
-        const u32 w1 = read_u32(bi_s1, bi_off + 4u);
-        bidx[0] = w0 & 0xFFFFu;
-        bidx[1] = w0 >> 16u;
-        bidx[2] = w1 & 0xFFFFu;
-        bidx[3] = w1 >> 16u;
-    } else {
-        const u32 w0 = read_u32(bi_s1, bi_off);
-        bidx[0] = w0 & 0xFFu;
-        bidx[1] = (w0 >> 8u) & 0xFFu;
-        bidx[2] = (w0 >> 16u) & 0xFFu;
-        bidx[3] = (w0 >> 24u) & 0xFFu;
-    }
-
-    const u32 bw_raw = read_u32((flags & kGpuSkinFlagBoneWStream1) != 0u, bw_off);
-    constexpr float kInv255 = 1.0f / 255.0f;
-    float w[4]{
-        static_cast<float>(bw_raw & 0xFFu) * kInv255,
-        static_cast<float>((bw_raw >> 8u) & 0xFFu) * kInv255,
-        static_cast<float>((bw_raw >> 16u) & 0xFFu) * kInv255,
-        static_cast<float>((bw_raw >> 24u) & 0xFFu) * kInv255,
-    };
-    const float w_sum = w[0] + w[1] + w[2] + w[3];
-    const float inv_w_sum = 1.0f / std::max(0.00100000005f, w_sum);
-    for (int i = 0; i < 4; ++i) {
-        w[i] *= inv_w_sum;
-    }
-
     float m0[4]{0.0f, 0.0f, 0.0f, 0.0f};
     float m1[4]{0.0f, 0.0f, 0.0f, 0.0f};
     float m2[4]{0.0f, 0.0f, 0.0f, 0.0f};
     const u32 max_local_bone = task.bone_count - 1u;
-    for (int i = 0; i < 4; ++i) {
-        if (i > 0 && w[i] == 0.0f) {
-            continue;
-        }
-        const u32 local_b = std::min(bidx[i], max_local_bone);
+    if ((flags & kGpuSkinFlagRigidNrmW) != 0u) {
+        const u32 local_b = std::min((nrm_raw >> 24u) & 0xFFu, max_local_bone);
         const u32 global_b = std::min(task.bone_base_idx + local_b, total_bones - 1u);
         const GpuSkinBone3x4& b = bones[global_b];
         for (int c = 0; c < 4; ++c) {
-            m0[c] += b.row0[c] * w[i];
-            m1[c] += b.row1[c] * w[i];
-            m2[c] += b.row2[c] * w[i];
+            m0[c] = b.row0[c];
+            m1[c] = b.row1[c];
+            m2[c] = b.row2[c];
+        }
+    } else {
+        u32 bidx[4]{0u, 0u, 0u, 0u};
+        const bool bi_s1 = (flags & kGpuSkinFlagBoneIStream1) != 0u;
+        if ((flags & kGpuSkinFlagBoneIdxU16) != 0u) {
+            const u32 w0 = read_u32(bi_s1, bi_off + 0u);
+            const u32 w1 = read_u32(bi_s1, bi_off + 4u);
+            bidx[0] = w0 & 0xFFFFu;
+            bidx[1] = w0 >> 16u;
+            bidx[2] = w1 & 0xFFFFu;
+            bidx[3] = w1 >> 16u;
+        } else {
+            const u32 w0 = read_u32(bi_s1, bi_off);
+            bidx[0] = w0 & 0xFFu;
+            bidx[1] = (w0 >> 8u) & 0xFFu;
+            bidx[2] = (w0 >> 16u) & 0xFFu;
+            bidx[3] = (w0 >> 24u) & 0xFFu;
+        }
+
+        const u32 bw_raw = read_u32((flags & kGpuSkinFlagBoneWStream1) != 0u, bw_off);
+        constexpr float kInv255 = 1.0f / 255.0f;
+        float w[4]{
+            static_cast<float>(bw_raw & 0xFFu) * kInv255,
+            static_cast<float>((bw_raw >> 8u) & 0xFFu) * kInv255,
+            static_cast<float>((bw_raw >> 16u) & 0xFFu) * kInv255,
+            static_cast<float>((bw_raw >> 24u) & 0xFFu) * kInv255,
+        };
+        const float w_sum = w[0] + w[1] + w[2] + w[3];
+        const float inv_w_sum = 1.0f / std::max(0.00100000005f, w_sum);
+        for (int i = 0; i < 4; ++i) {
+            w[i] *= inv_w_sum;
+        }
+
+        for (int i = 0; i < 4; ++i) {
+            if (i > 0 && w[i] == 0.0f) {
+                continue;
+            }
+            const u32 local_b = std::min(bidx[i], max_local_bone);
+            const u32 global_b = std::min(task.bone_base_idx + local_b, total_bones - 1u);
+            const GpuSkinBone3x4& b = bones[global_b];
+            for (int c = 0; c < 4; ++c) {
+                m0[c] += b.row0[c] * w[i];
+                m1[c] += b.row1[c] * w[i];
+                m2[c] += b.row2[c] * w[i];
+            }
         }
     }
 

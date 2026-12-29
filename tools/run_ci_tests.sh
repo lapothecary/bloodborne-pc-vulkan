@@ -63,6 +63,7 @@ GPU_TESTS=(
     gbuf-mdi-test
     clustered-lights-test
     volumetric-fog-test
+    rt-accel-test
     gpu-skinning-test
 )
 

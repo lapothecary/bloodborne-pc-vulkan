@@ -206,6 +206,15 @@ void Instance::ReadProperties() {
     for (const auto& extension : extensions) {
         available_extensions.emplace_back(extension.extensionName.data());
     }
+    if (std::ranges::contains(available_extensions,
+                              std::string_view{VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME})) {
+        const auto as_chain =
+            physical_device
+                .getProperties2<vk::PhysicalDeviceProperties2,
+                                vk::PhysicalDeviceAccelerationStructurePropertiesKHR>();
+        accel_struct_props =
+            as_chain.get<vk::PhysicalDeviceAccelerationStructurePropertiesKHR>();
+    }
 
     if (const char* env = std::getenv("BB_FSR4_FORCE"); env && env[0] == '1') {
         fsr4_force = true;
@@ -480,6 +489,40 @@ void Instance::CreateDevice() {
     ext.shader_clock = enable(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
     subgroup_clock = query.get<vk::PhysicalDeviceShaderClockFeaturesKHR>().shaderSubgroupClock;
 
+    // Stage 2 (v1.3.9): Optional Hardware Ray Tracing (`VK_KHR_deferred_host_operations` +
+    // `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`). Strictly skipped on non-RT GPUs or
+    // when `BB_HW_RT=0` (0 overhead, 0 warnings, 1:1 non-RT fallback).
+    ray_tracing_disabled_by_env = [] {
+        const char* env = std::getenv("BB_HW_RT");
+        return env && env[0] == '0' && env[1] == '\0';
+    }();
+    if (ray_tracing_disabled_by_env) {
+        std::printf("Hardware RT: disabled via BB_HW_RT=0 (non-RT fallback path)\n");
+    } else if (has(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
+               has(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+               has(VK_KHR_RAY_QUERY_EXTENSION_NAME) && vk12_features.bufferDeviceAddress &&
+               vk12_features.scalarBlockLayout && features.shaderInt64) {
+        vk::FormatProperties3 pos_fp3{};
+        vk::FormatProperties2 pos_fp2{.pNext = &pos_fp3};
+        physical_device.getFormatProperties2(vk::Format::eR32G32B32Sfloat, &pos_fp2);
+        const bool pos_as_vb_supported =
+            bool(pos_fp3.bufferFeatures &
+                 vk::FormatFeatureFlagBits2::eAccelerationStructureVertexBufferKHR);
+        const auto rt_feat_chain =
+            physical_device
+                .getFeatures2<vk::PhysicalDeviceFeatures2,
+                              vk::PhysicalDeviceAccelerationStructureFeaturesKHR,
+                              vk::PhysicalDeviceRayQueryFeaturesKHR>();
+        const auto& as_feat =
+            rt_feat_chain.get<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>();
+        const auto& rq_feat = rt_feat_chain.get<vk::PhysicalDeviceRayQueryFeaturesKHR>();
+        if (pos_as_vb_supported && as_feat.accelerationStructure && rq_feat.rayQuery) {
+            ext.deferred_host_operations = enable(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+            ext.acceleration_structure = enable(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+            ext.ray_query = enable(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+        }
+    }
+
     // Queues: the first graphics family (2 queues when >= 2 available on non-NVIDIA GPUs or
     // BB_PRESENT_OWN_QUEUE=1 so present_scheduler + vkQueuePresentKHR never queue behind
     // draw[N+1] on queue 0); a compute family without graphics for readbacks, dedicated hardware
@@ -683,6 +726,9 @@ void Instance::CreateDevice() {
         .image2DViewOf3D = views.image2DViewOf3D, .sampler2DViewOf3D = views.sampler2DViewOf3D};
     vk::PhysicalDeviceImageViewMinLodFeaturesEXT min_lod{.minLod = true};
     vk::PhysicalDeviceShaderClockFeaturesKHR clock{.shaderSubgroupClock = subgroup_clock};
+    vk::PhysicalDeviceAccelerationStructureFeaturesKHR accel_struct_enable{
+        .accelerationStructure = true};
+    vk::PhysicalDeviceRayQueryFeaturesKHR ray_query_enable{.rayQuery = true};
     vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives_enable{
         .computeDerivativeGroupQuads = derivatives.computeDerivativeGroupQuads,
         .computeDerivativeGroupLinear = derivatives_linear};
@@ -754,6 +800,8 @@ void Instance::CreateDevice() {
     link_if(ext.view_2d_of_3d, view3d);
     link_if(ext.image_view_min_lod, min_lod);
     link_if(ext.shader_clock, clock);
+    link_if(ext.acceleration_structure, accel_struct_enable);
+    link_if(ext.ray_query, ray_query_enable);
     link_if(ext.compute_derivatives, derivatives_enable);
     link_if(ext.mixed_float_dot, mixed_dot);
     link_if(ext.cooperative_matrix, matrix);
@@ -826,6 +874,29 @@ void Instance::CreateDevice() {
     }
     device = Check<"create the Vulkan device">(std::move(created));
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
+    if (ext.deferred_host_operations && ext.acceleration_structure && ext.ray_query) {
+        const auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
+        const bool dispatch_ok =
+            (d.vkCreateAccelerationStructureKHR != nullptr) &&
+            (d.vkDestroyAccelerationStructureKHR != nullptr) &&
+            (d.vkGetAccelerationStructureBuildSizesKHR != nullptr) &&
+            (d.vkCmdBuildAccelerationStructuresKHR != nullptr) &&
+            (d.vkCmdCopyAccelerationStructureKHR != nullptr) &&
+            (d.vkGetAccelerationStructureDeviceAddressKHR != nullptr) &&
+            (d.vkCmdWriteAccelerationStructuresPropertiesKHR != nullptr);
+        if (dispatch_ok) {
+            ray_tracing_supported = true;
+            std::printf("Hardware RT: VK_KHR_acceleration_structure + VK_KHR_ray_query ready "
+                        "(scratchAlign=%u, maxInst=%llu, maxPrim=%llu)\n",
+                        MinAccelScratchOffsetAlignment(),
+                        static_cast<unsigned long long>(accel_struct_props.maxInstanceCount),
+                        static_cast<unsigned long long>(accel_struct_props.maxPrimitiveCount));
+        } else {
+            LOG_WARNING(Render_Vulkan,
+                        "Hardware RT extensions enabled, but one or more KHR dispatch pointers "
+                        "failed to load; disabling HW RT cleanly");
+        }
+    }
     const vk::DescriptorSetLayoutBinding motion_addr_binding{
         .binding = 0u,
         .descriptorType = vk::DescriptorType::eUniformBuffer,

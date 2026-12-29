@@ -648,6 +648,10 @@ struct Values {
     std::atomic<std::uint8_t> dbg_sel_csm_cull{0xFF};
     std::atomic<std::uint8_t> dbg_sel_local_cull{0xFF};
     // Live NativePostFX Sub-Pass Bisector (Insert -> Developer Debug only; 0 overhead when OFF).
+    // Stage 2 Hardware RT BVH Debug View (Insert -> Developer Debug only; 0 = Off / 0.00 ms / 0 B).
+    //   1 = World Normals, 2 = Bindless Albedo, 3 = Alpha-Cutout & Masks,
+    //   4 = 360 Rear Mirror, 5 = Smooth Normal / Terminator.
+    std::atomic<int> rt_bvh_debug_mode{0};
     // Bitmask bits: 0=Bloom, 1=DoF, 2=MotionBlur, 3=AutoExp, 4=Lut3D, 5=FusedPostFX,
     //               6=Vignette, 7=CA, 8=TrueBlack, 9=FireHeatHaze, 10=ForceSyncBloomRawHdr,
     //               11=DisableBloomLdsBlur.
@@ -960,6 +964,15 @@ inline int EffectiveVolumetricFogMode() noexcept {
 }
 inline void SetVolumetricFogMode(int mode) noexcept {
     Get().volumetric_fog.store(ClampVolumetricFogMode(mode), std::memory_order_relaxed);
+}
+[[nodiscard]] constexpr int ClampRtBvhDebugMode(int mode) noexcept {
+    return mode < 0 ? 0 : (mode > 5 ? 5 : mode);
+}
+[[nodiscard]] inline int EffectiveRtBvhDebugMode() noexcept {
+    return ClampRtBvhDebugMode(Get().rt_bvh_debug_mode.load(std::memory_order_relaxed));
+}
+inline void SetRtBvhDebugMode(int mode) noexcept {
+    Get().rt_bvh_debug_mode.store(ClampRtBvhDebugMode(mode), std::memory_order_relaxed);
 }
 inline float EffectiveVolumetricFogIntensity() noexcept {
     const float f = Get().volumetric_fog_intensity.load(std::memory_order_relaxed);

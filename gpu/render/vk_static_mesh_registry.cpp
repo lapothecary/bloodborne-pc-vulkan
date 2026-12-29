@@ -9,6 +9,7 @@
 
 #include "buffers/buffer.h"
 #include "buffers/direct_buffers.h"
+#include "render/rt_accel_types.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_bindless_registry.h"
@@ -2803,6 +2804,235 @@ vk::Buffer StaticMeshRegistry::IndexMegaBufferU16() const noexcept {
 }
 vk::Buffer StaticMeshRegistry::IndexMegaBufferU32() const noexcept {
     return mega_ib_u32_ ? mega_ib_u32_->Handle() : vk::Buffer{};
+}
+u64 StaticMeshRegistry::IndexMegaBufferU16Bda() const noexcept {
+    return mega_ib_u16_ ? static_cast<u64>(mega_ib_u16_->buffer.bda_addr) : 0ULL;
+}
+u64 StaticMeshRegistry::IndexMegaBufferU32Bda() const noexcept {
+    return mega_ib_u32_ ? static_cast<u64>(mega_ib_u32_->buffer.bda_addr) : 0ULL;
+}
+
+void StaticMeshRegistry::NoteMainSceneDrawGroup(const u32 (&draw_group)[8], bool has_draw_group,
+                                                u64 vis_mask64) noexcept {
+    for (u32 w = 0u; w < 8u; ++w) {
+        last_main_draw_group_[w] = draw_group[w];
+    }
+    last_main_has_draw_group_ = has_draw_group;
+    last_main_vis_mask64_ = vis_mask64;
+}
+
+bool StaticMeshRegistry::IsMeshAliveWithGen(u32 mesh_id, u32 expected_chunk_gen) const noexcept {
+    if (mesh_id >= mesh_meta_.size() || mesh_id >= cpu_meshes_hot_.size()) {
+        return false;
+    }
+    const auto& mm = mesh_meta_[mesh_id];
+    const auto& hot = cpu_meshes_hot_[mesh_id];
+    return mm.alive && ((hot.flags & kMeshFlagAlive) != 0u) && hot.chunk_gen == expected_chunk_gen;
+}
+
+bool StaticMeshRegistry::GetRtStaticMeshInfo(u32 mesh_id, u32 expected_chunk_gen,
+                                             RtStaticMeshInfo& out) const noexcept {
+    out = {};
+    if (mesh_id >= mesh_meta_.size() || mesh_id >= cpu_meshes_hot_.size() ||
+        mesh_id >= cpu_meshes_cold_.size()) {
+        return false;
+    }
+    const auto& mm = mesh_meta_[mesh_id];
+    const auto& hot = cpu_meshes_hot_[mesh_id];
+    const auto& cold = cpu_meshes_cold_[mesh_id];
+    if (!mm.alive || ((hot.flags & kMeshFlagAlive) == 0u) ||
+        hot.chunk_gen != expected_chunk_gen || cold.chunk_gen != expected_chunk_gen) {
+        return false;
+    }
+    if (hot.vb_bda == 0ULL || hot.vb_stride < 12u || hot.index_count < 3u ||
+        cold.max_vertex < 3u) {
+        return false;
+    }
+    const bool is_u32 = (hot.flags & kMeshFlagIndexU32) != 0u;
+    const u64 mega_bda = is_u32 ? IndexMegaBufferU32Bda() : IndexMegaBufferU16Bda();
+    if (mega_bda == 0ULL) {
+        return false;
+    }
+    const u64 elem_sz = is_u32 ? 4ULL : 2ULL;
+
+    out.mesh_id = mesh_id;
+    out.chunk_gen = hot.chunk_gen;
+    out.vb_bda = hot.vb_bda;
+    out.ib_bda = mega_bda + static_cast<u64>(hot.mega_ib_first_idx) * elem_sz;
+    out.ib_bda_orig = cold.ib_bda;
+    out.vb2_bda = cold.vb2_bda;
+    out.index_count = hot.index_count;
+    out.max_vertex = cold.max_vertex;
+    out.vertex_offset = hot.vertex_offset;
+    out.vb_stride = hot.vb_stride;
+    out.vb2_stride = cold.vb2_stride;
+    out.pos_offset = hot.pos_offset;
+    out.normal_offset = cold.normal_offset;
+    out.uv0_offset = cold.uv0_offset;
+    out.normal_fmt = cold.normal_fmt;
+    out.uv_fmt = cold.uv_fmt;
+    out.material_id = cold.material_id;
+    out.pso_bucket_id = cold.pso_bucket_id;
+    out.is_u32 = is_u32;
+    out.is_cutout = (cold.pso_bucket_id == 4u) || ((hot.flags & kMeshFlagAlphaTest) != 0u);
+    out.is_cull_none = (hot.flags & kMeshFlagCullNone) != 0u;
+    out.has_smooth_normal =
+        (cold.normal_fmt == 30u) && ((cold.normal_offset & 3u) == 0u) &&
+        (static_cast<u32>(cold.normal_offset) + 4u <= hot.vb_stride);
+    out.has_uv =
+        ((cold.uv_fmt == 14u || cold.uv_fmt == 38u) && ((cold.uv0_offset & 3u) == 0u) &&
+         (static_cast<u32>(cold.uv0_offset) + 4u <= hot.vb_stride));
+    return true;
+}
+
+void StaticMeshRegistry::ExportRtStaticInstances(
+    const float (&cam_eye)[3], float radius_m,
+    std::vector<RtStaticInstanceInfo>& out) const {
+    out.clear();
+    if (!resources_initialized_ || cpu_instances_.empty() || entity_to_instances_.empty()) {
+        return;
+    }
+    auto& b = Bridge();
+    if (!b.initialized.load(std::memory_order_acquire) || !b.entity_live_state) {
+        return;
+    }
+    const u32 ent_limit = std::min<u32>(
+        b.entity_slot_high_water.load(std::memory_order_acquire),
+        static_cast<u32>(std::min(entity_to_instances_.size(), entity_gen_cpu3_.size())));
+    const u32 inst_limit = std::min<u32>(
+        instance_high_water_,
+        static_cast<u32>(std::min(cpu_instances_.size(), instance_meta_.size())));
+    const u32 mesh_limit = static_cast<u32>(
+        std::min({cpu_meshes_hot_.size(), cpu_meshes_cold_.size(), mesh_meta_.size()}));
+    const u32 dg_limit = draw_groups_.HighWater();
+    const bool check_dg = last_main_has_draw_group_;
+    const u64 vis_mask = last_main_vis_mask64_;
+    const bool check_vis = (vis_mask != 0ULL);
+
+    out.reserve(std::min<std::size_t>(live_instances_, kMaxRtTlasInstances));
+
+    for (u32 eslot = 0u; eslot < ent_limit; ++eslot) {
+        const auto& inst_list = entity_to_instances_[eslot];
+        if (inst_list.empty()) {
+            continue;
+        }
+        const u32 egen = entity_gen_cpu3_[eslot];
+        if (egen == 0u) {
+            continue;
+        }
+        const u32 estate = b.entity_live_state[eslot].load(std::memory_order_acquire);
+        if ((estate >> 8u) != egen || (estate & 4u) == 0u) {
+            continue; // Inactive / broken `<Obj>` / unloaded chunk -> 0-frame disable
+        }
+
+        if (check_dg && eslot < entity_draw_group_.size()) {
+            const u32 dg_slot = entity_draw_group_[eslot];
+            if (dg_slot != 0u && dg_slot < dg_limit) {
+                const auto& dg = draw_groups_.At(dg_slot);
+                u32 any_bit = 0u;
+                for (u32 w = 0u; w < 8u; ++w) {
+                    any_bit |= (dg.words[w] & last_main_draw_group_[w]);
+                }
+                if (any_bit == 0u) {
+                    continue; // Hidden room / DrawGroup
+                }
+            }
+        }
+
+        // Pass 1 over this entity's instances: collect present valid LOD bits within 360-degree
+        // radius (ZERO frustum or Hi-Z culling) so strictly ONE LOD is emitted per entity.
+        u8 present_lod_mask = 0u;
+        for (const u32 inst_id : inst_list) {
+            if (inst_id >= inst_limit || !instance_meta_[inst_id].alive) {
+                continue;
+            }
+            const auto& inst = cpu_instances_[inst_id];
+            if ((inst.flags & kInstFlagActive) == 0u || inst.mesh_id >= mesh_limit ||
+                inst.entity_slot != eslot || inst.entity_gen != egen) {
+                continue;
+            }
+            if (check_vis) {
+                const u64 masked = inst.draw_mask64 & vis_mask;
+                if (static_cast<u32>(masked) == 0u || static_cast<u32>(masked >> 32u) == 0u) {
+                    continue;
+                }
+            }
+            const auto& hot = cpu_meshes_hot_[inst.mesh_id];
+            const auto& cold = cpu_meshes_cold_[inst.mesh_id];
+            if (!mesh_meta_[inst.mesh_id].alive || ((hot.flags & kMeshFlagAlive) == 0u) ||
+                hot.chunk_gen != inst.chunk_gen || cold.chunk_gen != inst.chunk_gen ||
+                hot.index_count < 3u || cold.max_vertex < 3u || hot.vb_bda == 0ULL) {
+                continue;
+            }
+            const float dx = inst.sphere_xyz_r[0] - cam_eye[0];
+            const float dy = inst.sphere_xyz_r[1] - cam_eye[1];
+            const float dz = inst.sphere_xyz_r[2] - cam_eye[2];
+            const float dist_sq = dx * dx + dy * dy + dz * dz;
+            const float max_r = radius_m + std::max(0.0f, inst.sphere_xyz_r[3]);
+            if (dist_sq > max_r * max_r) {
+                continue;
+            }
+            if (inst.lod_level <= 2u) {
+                present_lod_mask |= static_cast<u8>(1u << inst.lod_level);
+            }
+        }
+
+        const u8 chosen_lod = SelectRtExclusiveLod(present_lod_mask);
+        if (chosen_lod > 2u) {
+            continue;
+        }
+
+        float ent_alpha = 1.0f;
+        if (eslot < cpu_entity_gbuf_cold_.size() && (cpu_entity_gbuf_cold_[eslot].flags & 8u) != 0u) {
+            ent_alpha = cpu_entity_gbuf_cold_[eslot].inst_alpha;
+        }
+
+        // Pass 2: emit strictly the chosen exclusive LOD instances.
+        for (const u32 inst_id : inst_list) {
+            if (inst_id >= inst_limit || !instance_meta_[inst_id].alive) {
+                continue;
+            }
+            const auto& inst = cpu_instances_[inst_id];
+            if ((inst.flags & kInstFlagActive) == 0u || inst.lod_level != chosen_lod ||
+                inst.mesh_id >= mesh_limit || inst.entity_slot != eslot ||
+                inst.entity_gen != egen) {
+                continue;
+            }
+            if (check_vis) {
+                const u64 masked = inst.draw_mask64 & vis_mask;
+                if (static_cast<u32>(masked) == 0u || static_cast<u32>(masked >> 32u) == 0u) {
+                    continue;
+                }
+            }
+            const auto& hot = cpu_meshes_hot_[inst.mesh_id];
+            const auto& cold = cpu_meshes_cold_[inst.mesh_id];
+            if (!mesh_meta_[inst.mesh_id].alive || ((hot.flags & kMeshFlagAlive) == 0u) ||
+                hot.chunk_gen != inst.chunk_gen || cold.chunk_gen != inst.chunk_gen ||
+                hot.index_count < 3u || cold.max_vertex < 3u || hot.vb_bda == 0ULL) {
+                continue;
+            }
+            const float dx = inst.sphere_xyz_r[0] - cam_eye[0];
+            const float dy = inst.sphere_xyz_r[1] - cam_eye[1];
+            const float dz = inst.sphere_xyz_r[2] - cam_eye[2];
+            const float dist_sq = dx * dx + dy * dy + dz * dz;
+            const float max_r = radius_m + std::max(0.0f, inst.sphere_xyz_r[3]);
+            if (dist_sq > max_r * max_r) {
+                continue;
+            }
+
+            RtStaticInstanceInfo info{};
+            info.inst_id = inst_id;
+            info.mesh_id = inst.mesh_id;
+            info.chunk_gen = inst.chunk_gen;
+            std::memcpy(info.world_row0, inst.world_row0, sizeof(info.world_row0));
+            std::memcpy(info.world_row1, inst.world_row1, sizeof(info.world_row1));
+            std::memcpy(info.world_row2, inst.world_row2, sizeof(info.world_row2));
+            info.dist_sq = dist_sq;
+            info.inst_alpha = ent_alpha;
+            info.inst_flags = inst.flags;
+            out.push_back(info);
+        }
+    }
 }
 
 StaticMeshRegistryAuditStats StaticMeshRegistry::SnapshotStats() const noexcept {

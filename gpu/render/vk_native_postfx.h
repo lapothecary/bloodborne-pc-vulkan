@@ -25,6 +25,7 @@ class Instance;
 class Runtime;
 class Scheduler;
 class TemporalUpscaler;
+class VkRtAccelManager;
 class VkVolumetricFog;
 
 class NativePostFx {
@@ -47,7 +48,8 @@ public:
     bool Execute(const BbCp::DirectVk::NativePostProcessArgs& args, TemporalUpscaler* upscaler,
                  VideoCore::ImageId live_scene_depth_id = {}, u64 live_scene_depth_uid = 0u,
                  const CameraMotion* camera_motion = nullptr, u8 pass2e_fps_q4 = 0u,
-                 VkVolumetricFog* volumetric_fog = nullptr);
+                 VkVolumetricFog* volumetric_fog = nullptr,
+                 VkRtAccelManager* rt_accel = nullptr);
 
     /// Runs Vulkan 1.3 SSGI v3 (Single-Pass 4-Mip LDS SPD + Real-Normal 24-tap HBIL + 2-Pass
     /// Depth+Normal A-Trous + Pure Additive Upsample) onto `hdr_image` right after `ps_32e47788`.

@@ -34,6 +34,7 @@
 #include "render/vk_gbuf_mdi.h"
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_gpu_skinning.h"
+#include "render/vk_rt_accel.h"
 #include "render/vk_shadow_mdi.h"
 #include "render/vk_static_mesh_registry.h"
 #include "vulkan/instance.h"
@@ -5305,6 +5306,27 @@ void FpsCounter() {
         ImGui::EndTable();
     }
     ImGui::PopStyleVar();
+    {
+        const auto rt = Vulkan::VkRtAccelManager::SnapshotStatsGlobal();
+        if (rt.hw_supported || rt.disabled_by_env) {
+            const double vram_mib =
+                static_cast<double>(rt.TotalVramBytes()) / (1024.0 * 1024.0);
+            if (rt.active || rt.TotalVramBytes() > 0u) {
+                ImGui::TextColored(
+                    ImVec4(0.55f, 0.88f, 1.0f, 1.0f),
+                    "RT BVH: %.2f ms (St %.2f / Refit %.2f / TLAS %.2f / Dbg %.2f) | "
+                    "BLAS St %u/%u Dyn %u | TLAS %u (O:%u C:%u S:%u P:%u) | %.1f MiB",
+                    rt.TotalMs(), rt.ms_static_build, rt.ms_dynamic_refit, rt.ms_tlas_build,
+                    rt.ms_debug_view, rt.static_blas_compacted, rt.static_blas_total,
+                    rt.dynamic_blas_active, rt.tlas_total, rt.tlas_static_opaque,
+                    rt.tlas_static_cutout, rt.tlas_skinned, rt.tlas_dynamic_prop, vram_mib);
+            } else {
+                ImGui::TextDisabled(
+                    "RT BVH: Off (0.00 ms | 0.0 MiB | %s)",
+                    rt.hw_supported ? "HW RT Ready" : "BB_HW_RT=0");
+            }
+        }
+    }
     ImGui::Separator();
     const ImVec4 limit_col = (h.bottleneck_kind == 5 || h.bottleneck_kind == 6)
                                  ? ImVec4(0.55f, 0.90f, 0.68f, 1.0f)

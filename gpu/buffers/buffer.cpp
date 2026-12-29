@@ -200,9 +200,13 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
                MemoryType type, std::string_view debug_name, bool dedicated)
     : cpu_addr{cpu_addr_}, size_bytes{size_bytes_}, mem_type{type},
       buffer{instance.GetDevice(), instance.GetAllocator()} {
+    vk::BufferUsageFlags usage = AllFlags;
+    if (instance.IsRayTracingSupported()) {
+        usage |= vk::BufferUsageFlagBits::eAccelerationStructureBuildInputReadOnlyKHR;
+    }
     vk::BufferCreateInfo create_info{
         .size = size_bytes,
-        .usage = AllFlags,
+        .usage = usage,
         .sharingMode = vk::SharingMode::eExclusive,
     };
     // Arenas are read by the readback queue, and Stream/DeviceLocal/HostUncached/Sparse buffers
@@ -257,6 +261,9 @@ Buffer::Buffer(const Vulkan::Instance& instance, u64 size_bytes_, vk::DeviceMemo
         usage |= vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eIndexBuffer |
                  vk::BufferUsageFlagBits::eIndirectBuffer |
                  vk::BufferUsageFlagBits::eShaderDeviceAddress;
+        if (instance.IsRayTracingSupported()) {
+            usage |= vk::BufferUsageFlagBits::eAccelerationStructureBuildInputReadOnlyKHR;
+        }
     }
     const auto device = instance.GetDevice();
     buffer.buffer = Vulkan::Check(device.createBuffer({
