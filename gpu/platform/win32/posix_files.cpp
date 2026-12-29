@@ -4,13 +4,18 @@
 #include <windows.h>
 
 #include <cerrno>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include <bcrypt.h>
 #include <fcntl.h>
@@ -69,14 +74,44 @@ void SetErrnoFromWin32() {
     case ERROR_DISK_FULL:
         errno = ENOSPC;
         break;
+    case ERROR_NOACCESS:
+        errno = EFAULT;
+        break;
     default:
         errno = EIO;
         break;
     }
 }
 
+int Win32ErrToErrno(DWORD err) {
+    switch (err) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_INVALID_NAME:
+        return ENOENT;
+    case ERROR_ACCESS_DENIED:
+    case ERROR_SHARING_VIOLATION:
+        return EACCES;
+    case ERROR_ALREADY_EXISTS:
+    case ERROR_FILE_EXISTS:
+        return EEXIST;
+    case ERROR_DIR_NOT_EMPTY:
+        return ENOTEMPTY;
+    case ERROR_DISK_FULL:
+        return ENOSPC;
+    case ERROR_NOACCESS:
+        return EFAULT;
+    default:
+        return EIO;
+    }
+}
+
 // Directory fds: no Windows file descriptor opens a directory; these stand for one by its path.
 constexpr int DirectoryFdBase = 0x40000000;
+// Pre-opened read-only game asset fds: opened and warmed into the OS cache across background
+// threads so Windows Defender's per-open scan runs in parallel across up to 16 workers instead
+// of serializing thousands of area assets on Bloodborne's loader thread.
+constexpr int PreopenFdBase = 0x20000000;
 std::mutex directories_mutex;
 std::unordered_map<int, std::string> directories;
 int next_directory = DirectoryFdBase;
@@ -84,6 +119,160 @@ int next_directory = DirectoryFdBase;
 bool IsDirectoryFd(int fd) {
     return fd >= DirectoryFdBase;
 }
+
+bool IsPreopenFd(int fd) {
+    return fd >= PreopenFdBase && fd < DirectoryFdBase;
+}
+
+struct PreopenFile {
+    std::wstring wide_path;
+    WIN32_FILE_ATTRIBUTE_DATA attrs{};
+    int64_t size = 0;
+    std::mutex mu;
+    std::condition_variable cv;
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    int open_errno = 0;
+    int64_t pos = 0;
+    bool opening = true;
+    bool closed = false;
+    bool reader_wanted = false;
+    uint32_t inflight_ops = 0;
+};
+
+std::mutex preopen_mutex;
+std::unordered_map<int, std::shared_ptr<PreopenFile>> preopen_files;
+int next_preopen = PreopenFdBase;
+
+std::shared_ptr<PreopenFile> FindPreopenFile(int fd) {
+    std::scoped_lock lock{preopen_mutex};
+    const auto it = preopen_files.find(fd);
+    return it == preopen_files.end() ? nullptr : it->second;
+}
+
+bool OpenAheadEnabled() {
+    static const bool enabled = [] {
+        return !bb_env_off("BB_OPEN_AHEAD");
+    }();
+    return enabled;
+}
+
+class PreopenPool {
+public:
+    static PreopenPool& Get() {
+        static PreopenPool& pool = *new PreopenPool(); // lives until process exit
+        return pool;
+    }
+
+    void Add(std::shared_ptr<PreopenFile> f) {
+        bool spawn = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            todo_.push_back(std::move(f));
+            if (todo_.size() > idle_ && threads_ < kMaxThreads) {
+                ++threads_;
+                spawn = true;
+            }
+        }
+        if (spawn) {
+            std::thread([this] { Work(); }).detach();
+        }
+        wake_.notify_one();
+    }
+
+private:
+    static constexpr size_t kMaxThreads = 16;
+    static constexpr int64_t kAheadMaxBytes = 32LL << 20;
+    static constexpr size_t kAheadChunkBytes = 256u << 10;
+
+    void Work() {
+        SetThreadDescription(GetCurrentThread(), L"bb-open");
+        std::vector<char> scratch(kAheadChunkBytes);
+        for (;;) {
+            std::shared_ptr<PreopenFile> f;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                ++idle_;
+                wake_.wait(lk, [&] { return !todo_.empty(); });
+                --idle_;
+                f = std::move(todo_.front());
+                todo_.pop_front();
+            }
+            {
+                std::lock_guard<std::mutex> flk(f->mu);
+                if (f->closed) {
+                    f->opening = false;
+                    f->cv.notify_all();
+                    continue;
+                }
+            }
+            const HANDLE h = CreateFileW(
+                f->wide_path.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            const DWORD err = (h == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+
+            bool close_now = false;
+            bool do_readahead = false;
+            {
+                std::lock_guard<std::mutex> flk(f->mu);
+                f->opening = false;
+                if (f->closed) {
+                    close_now = (h != INVALID_HANDLE_VALUE);
+                } else if (h == INVALID_HANDLE_VALUE) {
+                    f->open_errno = Win32ErrToErrno(err);
+                } else {
+                    f->handle = h;
+                    do_readahead = (f->size > 0 && f->size <= kAheadMaxBytes && !f->reader_wanted);
+                }
+                f->cv.notify_all();
+            }
+            if (close_now) {
+                CloseHandle(h);
+                continue;
+            }
+            if (!do_readahead) {
+                continue;
+            }
+            for (int64_t at = 0; at < f->size; at += int64_t(kAheadChunkBytes)) {
+                HANDLE rh = INVALID_HANDLE_VALUE;
+                {
+                    std::lock_guard<std::mutex> flk(f->mu);
+                    if (f->closed || f->reader_wanted || f->handle == INVALID_HANDLE_VALUE) {
+                        break;
+                    }
+                    rh = f->handle;
+                    ++f->inflight_ops;
+                }
+                OVERLAPPED ov{};
+                ov.Offset = DWORD(at);
+                ov.OffsetHigh = DWORD(uint64_t(at) >> 32);
+                const int64_t rem = f->size - at;
+                const DWORD ask = DWORD(rem < int64_t(kAheadChunkBytes) ? rem : int64_t(kAheadChunkBytes));
+                DWORD got = 0;
+                const BOOL ok = ReadFile(rh, scratch.data(), ask, &got, &ov);
+                bool notify = false;
+                {
+                    std::lock_guard<std::mutex> flk(f->mu);
+                    if (--f->inflight_ops == 0 && f->closed) {
+                        notify = true;
+                    }
+                }
+                if (notify) {
+                    f->cv.notify_all();
+                }
+                if (!ok || got == 0) {
+                    break;
+                }
+            }
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable wake_;
+    std::deque<std::shared_ptr<PreopenFile>> todo_;
+    size_t threads_ = 0;
+    size_t idle_ = 0;
+};
 
 std::string DirectoryPath(int fd) {
     std::scoped_lock lock{directories_mutex};
@@ -129,6 +318,20 @@ void FillStat(const BY_HANDLE_FILE_INFORMATION& info, BbStat* out) {
     out->st_atim = FromFileTime(info.ftLastAccessTime);
     out->st_mtim = FromFileTime(info.ftLastWriteTime);
     out->st_ctim = FromFileTime(info.ftCreationTime);
+}
+
+void FillStatFromAttrs(const WIN32_FILE_ATTRIBUTE_DATA& fa, BbStat* out) {
+    std::memset(out, 0, sizeof(*out));
+    const bool directory = (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    out->st_mode = directory ? (_S_IFDIR | 0755)
+                             : (_S_IFREG | ((fa.dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 0444 : 0644));
+    out->st_nlink = 1;
+    out->st_size = directory ? 0 : int64_t((uint64_t(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow);
+    out->st_blksize = 4096;
+    out->st_blocks = (out->st_size + 511) / 512;
+    out->st_atim = FromFileTime(fa.ftLastAccessTime);
+    out->st_mtim = FromFileTime(fa.ftLastWriteTime);
+    out->st_ctim = FromFileTime(fa.ftCreationTime);
 }
 
 int StatPath(const std::string& path, BbStat* out) {
@@ -206,6 +409,15 @@ int bb_fstat(int fd, BbStat* out) {
     if (IsDirectoryFd(fd)) {
         return StatPath(DirectoryPath(fd), out);
     }
+    if (IsPreopenFd(fd)) {
+        const auto f = FindPreopenFile(fd);
+        if (!f) {
+            errno = EBADF;
+            return -1;
+        }
+        FillStatFromAttrs(f->attrs, out);
+        return 0;
+    }
     const HANDLE file = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
     BY_HANDLE_FILE_INFORMATION info{};
     if (file == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(file, &info)) {
@@ -231,6 +443,43 @@ int bb_open(const char* path, int flags, ...) {
     return OpenPath(path, flags, mode);
 }
 
+int bb_open_ahead(const char* path, int flags, int mode) {
+    if (!OpenAheadEnabled() ||
+        (flags & (_O_WRONLY | _O_RDWR | _O_CREAT | _O_TRUNC | _O_APPEND | OpenDirectory)) != 0) {
+        return OpenPath(path, flags, mode);
+    }
+    const std::wstring wpath = Wide(path);
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (!GetFileAttributesExW(wpath.c_str(), GetFileExInfoStandard, &fa)) {
+        SetErrnoFromWin32();
+        return -1;
+    }
+    if (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        return NewDirectoryFd(path);
+    }
+    auto f = std::make_shared<PreopenFile>();
+    f->wide_path = wpath;
+    f->attrs = fa;
+    f->size = int64_t((uint64_t(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow);
+    int fd = -1;
+    {
+        std::scoped_lock lock{preopen_mutex};
+        if (next_preopen >= DirectoryFdBase) {
+            next_preopen = PreopenFdBase;
+        }
+        while (preopen_files.find(next_preopen) != preopen_files.end()) {
+            ++next_preopen;
+            if (next_preopen >= DirectoryFdBase) {
+                next_preopen = PreopenFdBase;
+            }
+        }
+        fd = next_preopen++;
+        preopen_files.emplace(fd, f);
+    }
+    PreopenPool::Get().Add(std::move(f));
+    return fd;
+}
+
 int bb_openat(int dir, const char* path, int flags, ...) {
     int mode = 0;
     if (flags & _O_CREAT) {
@@ -247,10 +496,136 @@ int bb_close(int fd) {
         std::scoped_lock lock{directories_mutex};
         return directories.erase(fd) ? 0 : (errno = EBADF, -1);
     }
+    if (IsPreopenFd(fd)) {
+        std::shared_ptr<PreopenFile> f;
+        {
+            std::scoped_lock lock{preopen_mutex};
+            const auto it = preopen_files.find(fd);
+            if (it == preopen_files.end()) {
+                errno = EBADF;
+                return -1;
+            }
+            f = std::move(it->second);
+            preopen_files.erase(it);
+        }
+        HANDLE h = INVALID_HANDLE_VALUE;
+        {
+            std::unique_lock<std::mutex> flk(f->mu);
+            f->closed = true;
+            f->cv.wait(flk, [&] { return f->inflight_ops == 0; });
+            if (!f->opening && f->handle != INVALID_HANDLE_VALUE) {
+                h = f->handle;
+                f->handle = INVALID_HANDLE_VALUE;
+            }
+        }
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+        }
+        return 0;
+    }
     return _close(fd);
 }
 
+static ssize_t ReadPreopenAt(const std::shared_ptr<PreopenFile>& f, void* buffer, size_t size,
+                             int64_t offset, bool update_pos) {
+    if (offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    HANDLE h = INVALID_HANDLE_VALUE;
+    {
+        std::unique_lock<std::mutex> flk(f->mu);
+        f->reader_wanted = true;
+        f->cv.wait(flk, [&] { return !f->opening || f->closed; });
+        if (f->closed) {
+            errno = EBADF;
+            return -1;
+        }
+        if (f->handle == INVALID_HANDLE_VALUE) {
+            errno = f->open_errno ? f->open_errno : EIO;
+            return -1;
+        }
+        if (update_pos) {
+            offset = f->pos;
+        }
+        h = f->handle;
+        ++f->inflight_ops;
+    }
+    OVERLAPPED at{};
+    at.Offset = DWORD(offset);
+    at.OffsetHigh = DWORD(uint64_t(offset) >> 32);
+    DWORD done = 0;
+    const DWORD ask = DWORD(size > 0x7fffffffu ? 0x7fffffffu : size);
+    const BOOL ok = ReadFile(h, buffer, ask, &done, &at);
+    const DWORD err = ok ? 0 : GetLastError();
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> flk(f->mu);
+        if (ok && update_pos) {
+            f->pos = offset + int64_t(done);
+        }
+        if (--f->inflight_ops == 0 && f->closed) {
+            notify = true;
+        }
+    }
+    if (notify) {
+        f->cv.notify_all();
+    }
+    if (!ok) {
+        if (err == ERROR_HANDLE_EOF) return 0;
+        errno = Win32ErrToErrno(err);
+        return -1;
+    }
+    return ssize_t(done);
+}
+
+ssize_t bb_read(int fd, void* buffer, size_t size) {
+    if (IsPreopenFd(fd)) {
+        const auto f = FindPreopenFile(fd);
+        if (!f) {
+            errno = EBADF;
+            return -1;
+        }
+        return ReadPreopenAt(f, buffer, size, 0, true);
+    }
+    return _read(fd, buffer, unsigned(size > 0x7fffffffu ? 0x7fffffffu : size));
+}
+
+int64_t bb_lseek(int fd, int64_t offset, int whence) {
+    if (IsPreopenFd(fd)) {
+        const auto f = FindPreopenFile(fd);
+        if (!f) {
+            errno = EBADF;
+            return -1;
+        }
+        std::lock_guard<std::mutex> flk(f->mu);
+        int64_t target = 0;
+        if (whence == SEEK_SET) target = offset;
+        else if (whence == SEEK_CUR) target = f->pos + offset;
+        else if (whence == SEEK_END) target = f->size + offset;
+        else {
+            errno = EINVAL;
+            return -1;
+        }
+        if (target < 0) {
+            errno = EINVAL;
+            return -1;
+        }
+        f->pos = target;
+        return target;
+    }
+    return _lseeki64(fd, offset, whence);
+}
+
 ssize_t bb_pread(int fd, void* buffer, size_t size, int64_t offset) {
+    if (IsPreopenFd(fd)) {
+        const auto f = FindPreopenFile(fd);
+        if (!f) {
+            errno = EBADF;
+            return -1;
+        }
+        return ReadPreopenAt(f, buffer, size, offset, false);
+    }
     const HANDLE file = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
     OVERLAPPED at{};
     at.Offset = DWORD(offset);

@@ -149,7 +149,34 @@ inline constexpr std::uint64_t VelomapFormatImm          = 0x022c3e04ull;
 inline constexpr std::uint64_t WaterWaveTargetPatch      = 0x022c4f5aull;
 inline constexpr std::uint64_t SceneBothSidesColor       = 0x022c3af3ull;
 inline constexpr std::uint64_t SceneBothSidesDepth       = 0x022c3b44ull;
+
+// Loading-screen cadence unlocks (verified in out/boot.bin):
+//   - 0x01593764..0x01593773: sub_15934d0 map-block part walk 20-parts/frame budget (INT32_MAX on load screens)
+//   - 0x015656dd..0x015656e6: sub_1565450 100 ms inter-area countdown (1/30 s floor per frame on load screens)
+//   - 0x0553e8b8: CSNowLoadingHelper* (+0x50 || +0x51 => in-game world active)
+inline constexpr std::uint64_t MapParts_Budget           = 0x01593764ull;
+inline constexpr std::uint64_t MapParts_BudgetOn         = 0x0159376aull;
+inline constexpr std::uint64_t MapParts_Again            = 0x01593773ull;
+inline constexpr std::uint64_t AreaWait_Read             = 0x015656ddull;
+inline constexpr std::uint64_t AreaWait_ReadOn           = 0x015656e6ull;
+inline constexpr std::uint64_t NowLoadingHelperPtr       = 0x0553e8b8ull;
 } // namespace Vma
+
+namespace MapParts {
+inline constexpr std::int32_t kInPlay = 20;
+inline constexpr std::int32_t kAll = 0x7fffffff;
+[[nodiscard]] constexpr std::int32_t ComputeBudget(bool loading_screen, bool cutscene) noexcept {
+    return (loading_screen && !cutscene) ? kAll : kInPlay;
+}
+} // namespace MapParts
+
+namespace AreaWait {
+inline constexpr float kInPlay = 0.0f;
+inline constexpr float kOnLoadingScreens = 1.0f / 30.0f;
+[[nodiscard]] constexpr float ComputeFloor(bool loading_screen, bool cutscene) noexcept {
+    return (loading_screen && !cutscene) ? kOnLoadingScreens : kInPlay;
+}
+} // namespace AreaWait
 
 /// Whether BB_FAST_LOAD is enabled (default 1; BB_FAST_LOAD=0 disables all fast-load paths).
 bool Enabled() noexcept;

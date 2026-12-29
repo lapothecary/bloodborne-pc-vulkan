@@ -17,6 +17,7 @@
 // what counts them down uses the real time.
 #include "common/types.h"
 #include "bbport_cloth_interp.h"
+#include "bbport_engine_fixes.h"
 #include "bbport_fast_load.h"
 #include "bbport_frame_rate.h"
 #include "bbport_guest_code.h"
@@ -1008,6 +1009,9 @@ void MaybePrintClothTrace(float frame_dt) noexcept;
 /// game's main loop thread. Every subsystem guards its entry behind a single relaxed atomic
 /// load, so idle frames cost ~4 predicted-not-taken branches with zero game-state mutation.
 void TickMainThreadTools() noexcept {
+    if (BbEngineFixes::NeedsFrameTick()) {
+        BbEngineFixes::OnFrameBoundary();
+    }
     if (BbItemSpawner::HasPending()) {
         BbItemSpawner::TickOnGameThread();
     }
@@ -2179,6 +2183,43 @@ bool HookPacerWait() {
     e.Bytes({0xc5, 0xf8, 0x57, 0xc0}); // vxorps xmm0, xmm0, xmm0
     e.JmpAbs(image_base + 0x2034c55);
     return Detour(0x2034964, code, sizeof(code), e);
+}
+
+/// Safe-place 30 Hz cadence hook (sub_193ac10 @ 0x194183d):
+/// MoveMapStep pushes the player's current grounded position into a 5-slot ring once per frame
+/// and copies the oldest entry to GameStateMan+0x15b0 (used by Continue on reload). At 30 FPS
+/// the oldest slot is 0.133 s (~0.53 m) back from a cliff edge; at 240 FPS it shrinks to 7 cm.
+/// Pushing only on 30 Hz ticks (`current_ticks30 != 0`) keeps exact PS4 safe-place distance.
+bool HookSafePlace30Hz() {
+    if (const char* env = std::getenv("BB_SAFE_PLACE_30HZ"); env && env[0] == '0' && env[1] == '\0') {
+        return false;
+    }
+    static_assert(sizeof(current_ticks30) == 4u &&
+                  decltype(current_ticks30)::is_always_lock_free);
+    constexpr u64 kPush = 0x194183dull;
+    constexpr u64 kPushOn = 0x1941845ull;
+    constexpr u64 kCounted = 0x1941915ull;
+    constexpr u8 kPushBytes[8] = {0xc5, 0xf9, 0x6f, 0xd0, 0x48, 0x8b, 0x4b, 0x58};
+    constexpr u8 kCountedBytes[20] = {
+        0x83, 0xf9, 0x02, 0xc5, 0xf9, 0x6f, 0xc2, 0x4c, 0x8d, 0x3d,
+        0xfd, 0x97, 0xbf, 0x03, 0x0f, 0x8c, 0xa1, 0x00, 0x00, 0x00,
+    };
+    if (std::memcmp(reinterpret_cast<const void*>(image_base + kCounted), kCountedBytes,
+                    sizeof(kCountedBytes)) != 0) {
+        return false;
+    }
+    Emitter e;
+    e.Bytes({0x48, 0xb9}); // movabs rcx, &current_ticks30
+    e.U64(reinterpret_cast<u64>(&current_ticks30));
+    e.Bytes({0x83, 0x39, 0x00});                               // cmp dword [rcx], 0
+    e.Bytes({0x74, static_cast<u8>(sizeof(kPushBytes) + 14u)}); // je skip_push (8 + 14 = 22 B)
+    for (const u8 b : kPushBytes) e.Bytes({b});
+    e.JmpAbs(image_base + kPushOn);
+    // skip_push: preserve xmm2 = xmm0 (frame dt) and pass ecx = 0 to kCounted (< 2 -> skip write)
+    e.Bytes({0xc5, 0xf9, 0x6f, 0xd0}); // vmovdqa xmm2, xmm0
+    e.Bytes({0x31, 0xc9});             // xor ecx, ecx
+    e.JmpAbs(image_base + kCounted);
+    return Detour(kPush, kPushBytes, sizeof(kPushBytes), e);
 }
 
 /// The pacer keeps its one vblank when a frame came late (0x2034d96: `test dl, dl; je; mov eax,
@@ -4443,6 +4484,7 @@ void PatchImage(unsigned char* image, std::uint64_t image_size) {
     const bool ragdoll_path_a = HookRagdollPathA();
     chrmake_turn_hooked = HookChrMakeTurnTable();
     const bool sound_wake_hooked = HookSoundWake();
+    const bool safe_place_30hz = HookSafePlace30Hz();
     const bool foliage = HookFoliageSway();
     const int sfx_emit = HookSfxNodeEmitters();
     const int run = HookRunSpeed();
@@ -4489,13 +4531,14 @@ void PatchImage(unsigned char* image, std::uint64_t image_size) {
         return (env && *env) ? std::atoi(env) : 3;
     }();
     std::printf("Frame rate: free (hooks, no patches): the game steps by each frame's time "
-                "(pacer=%s%s, sim=1/%d..1/30 s); %d fixed steps (ragdollA=%d, chrmake=%d, sound_wake=%d), %d of %zu per-frame values follow the frame's "
+                "(pacer=%s%s, sim=1/%d..1/30 s); %d fixed steps (ragdollA=%d, chrmake=%d, sound_wake=%d, safe_place30=%d), %d of %zu per-frame values follow the frame's "
                 "time, foliage sway=%s, sfx_emit=%d/2, pacer usleep spin=%d/3, the run's wall check %s, "
                 "cloth=%s (stiffness %s, exp=%.3f, type5=%d [r8=%d/2], friction=%d/17, world_dt_sync=%s, "
                 "dir_wind=%s, wind_eval=%d/3, pbd_damp=%.2f, post_col=%d)\n",
                 live->shortest > 0.0f ? "capped" : "truly uncapped (0.0 ms)",
                 pacer_wait_hooked ? " + monotonic-abstime" : "", MaxRate,
                 steps, ragdoll_path_a ? 1 : 0, chrmake_turn_hooked ? 1 : 0, sound_wake_hooked ? 1 : 0,
+                safe_place_30hz ? 1 : 0,
                 redirected, std::size(Redirects),
                 foliage ? "fixed-amplitude + dt-phase" : "unchanged", sfx_emit, spin_redirected,
                 run == 1 ? "by speed" : run == 2 ? "by speed (a Sprint Fix patch did it already)"

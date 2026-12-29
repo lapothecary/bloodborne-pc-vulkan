@@ -22,6 +22,8 @@
 #include "gpu/shim/bb_world_state.h"
 #include "gpu/shim/bbport_camera_follow.h"
 #include "gpu/shim/bbport_dyn_shadow_policy.h"
+#include "gpu/shim/bbport_engine_fixes.h"
+#include "gpu/shim/bbport_fast_load.h"
 #include "gpu/shim/bbport_lamp_bonfire.h"
 #include "gpu/shim/bbport_moon_phase.h"
 #include "gpu/shim/bbport_settings.h"
@@ -2227,6 +2229,79 @@ int main() {
         assert(!BbGuestMem::IsReadableRange(span_base + page_sz, page_sz));
         assert(::munmap(span_mem, 3u * page_sz) == 0);
 #endif
+    }
+
+    // Engine correctness & loading cadence tests (bbport_engine_fixes + bbport_fast_load):
+    {
+        // 1. Loading map-parts budget & inter-area wait cadence (cutscene-safe).
+        assert(BbFastLoad::MapParts::ComputeBudget(false, false) == 20);
+        assert(BbFastLoad::MapParts::ComputeBudget(true, false) == 0x7fffffff);
+        assert(BbFastLoad::MapParts::ComputeBudget(true, true) == 20);
+        assert(BbFastLoad::AreaWait::ComputeFloor(false, false) == 0.0f);
+        assert(std::fabs(BbFastLoad::AreaWait::ComputeFloor(true, false) - (1.0f / 30.0f)) < 1e-6f);
+        assert(BbFastLoad::AreaWait::ComputeFloor(true, true) == 0.0f);
+
+        // 2. Havok AI NavMesh changed-faces deferred-free queue.
+        BbEngineFixes::NavFaces::OutgrownQueue q;
+        assert(!q.HasPending());
+        BbEngineFixes::NavFaces::Table t{0x10002000ull, 4, 8u};
+        assert(BbEngineFixes::NavFaces::Owns(t));
+        assert(q.Keep(0x10000000ull, t, 32u));
+        assert(!BbEngineFixes::NavFaces::Owns(t));
+        assert((t.capacity & BbEngineFixes::NavFaces::kNotOwn) != 0u);
+        assert(!q.Keep(0x10000000ull, t, 32u)); // second keep on non-owned table is a no-op
+        assert(q.HasPending());
+        std::vector<BbEngineFixes::NavFaces::Block> freed;
+        const std::size_t n = q.LetGo([&](const BbEngineFixes::NavFaces::Block& b) {
+            freed.push_back(b);
+        });
+        assert(n == 1u && freed.size() == 1u);
+        assert(freed[0].allocator == 0x10000000ull);
+        assert(freed[0].data == 0x10002000ull);
+        assert(freed[0].bytes == 256u);
+        assert(!q.HasPending());
+        assert(q.LetGo([](const BbEngineFixes::NavFaces::Block&) { assert(false); }) == 0u);
+
+        // 3. Distant Characters Smooth animation rate & co-op automatic fallback.
+        using namespace BbEngineFixes::DistantChr;
+        assert(WantEveryFrame(true, 0u));
+        assert(!WantEveryFrame(true, 1u));
+        assert(!WantEveryFrame(false, 0u));
+        assert(ComputeNearestCount(kGame, true) == kEvery);
+        assert(ComputeNearestCount(kEvery, true) == kEvery);
+        assert(ComputeNearestCount(kEvery, false) == kGame);
+        assert(ComputeNearestCount(kGame, false) == kGame);
+        assert(ComputeNearestCount(42, true) == 42);  // preserve custom/debug override
+        assert(ComputeNearestCount(42, false) == 42);
+
+        // 4. Area Light Angles stub & site pattern encoding (pure byte-level check, no PROT_EXEC).
+        std::uint8_t site0[BbEngineFixes::LightAngles::kSiteBytes]{};
+        BbEngineFixes::LightAngles::SiteExpectedBytes(0u, site0);
+        assert(site0[0] == 0xc5 && site0[3] == 0xc0 && site0[12] == 0xc8);
+        std::uint8_t site5[BbEngineFixes::LightAngles::kSiteBytes]{};
+        BbEngineFixes::LightAngles::SiteExpectedBytes(5u, site5);
+        assert(site5[3] == 0xe8);
+        std::uint8_t stub_buf[BbEngineFixes::LightAngles::kStubBytes]{};
+        std::uint32_t dummy_counter = 0u;
+        const std::size_t emitted = BbEngineFixes::LightAngles::EmitStub(
+            stub_buf, 0x801000000ull, 5u, 0x801000000ull - 16ull, 0x8022de419ull + 13ull,
+            &dummy_counter);
+        assert(emitted == BbEngineFixes::LightAngles::kStubBytes);
+        assert(stub_buf[0] == 0xc5 && stub_buf[3] == 0xe8 && stub_buf[61] == 0xe9);
+        std::uint8_t jmp_buf[BbEngineFixes::LightAngles::kSiteBytes]{};
+        assert(BbEngineFixes::LightAngles::EmitJump(jmp_buf, 0x8022de419ull, 0x801000000ull));
+        assert(jmp_buf[0] == 0xe9 && jmp_buf[5] == 0x0f);
+
+        // 5. distant_characters_smooth INI save/load round-trip.
+        BbSettings::Get().distant_characters_smooth = false;
+        BbSettings::Save();
+        assert(Read(path).find("distant_characters_smooth=0\n") != std::string::npos);
+        BbSettings::Get().distant_characters_smooth = true;
+        BbSettings::Load();
+        assert(!BbSettings::Get().distant_characters_smooth.load());
+        BbSettings::Get().distant_characters_smooth = true;
+        BbSettings::Save();
+        assert(Read(path).find("distant_characters_smooth=1\n") != std::string::npos);
     }
 
     unlink(path);

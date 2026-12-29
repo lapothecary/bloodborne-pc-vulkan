@@ -256,6 +256,17 @@
       "defaults": { "cloth_exp_mode": "1.2" }
     },
     {
+      "id": "distant_characters_smooth",
+      "label": "Distant Characters",
+      "help": "Smooth animates distant on-screen enemies every frame in solo play (auto-reverts in co-op).",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Smooth", "set": { "distant_characters_smooth": "1" } },
+        { "label": "Default", "set": { "distant_characters_smooth": "0" } }
+      ],
+      "defaults": { "distant_characters_smooth": "1" }
+    },
+    {
       "id": "pcss_shadows",
       "label": "Soft Shadows (PCSS)",
       "group": "Graphics",

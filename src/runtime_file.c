@@ -864,12 +864,24 @@ static int64_t do_open(const char *guest,int flags,int mode) {
         if (host<0) { errno=-host; host=-1; }
     } else {
         if (game_path(guest) && (e=runtime_remote_fetch(current))) return -e;
+#ifdef _WIN32
+        const int use_ahead = game_path(guest) && !(flags & (3|0x8|0x200|0x400|0x800|0x20000));
+        host = use_ahead ? bb_open_ahead(current, host_flags(flags), mode ? mode : 0644)
+                         : open(current, host_flags(flags), mode ? mode : 0644);
+        if (host<0 && errno==ENOENT && !(flags&0x200) && !save_path(guest) && fix_case(current)) {
+            if (game_path(guest) && (e=runtime_remote_fetch(current))) return -e;
+            host = use_ahead ? bb_open_ahead(current, host_flags(flags), mode ? mode : 0644)
+                             : open(current, host_flags(flags), mode ? mode : 0644);
+            snprintf(path,sizeof(path),"%s",current); // the directory listing below uses it
+        }
+#else
         host=open(current,host_flags(flags),mode ? mode : 0644);
         if (host<0 && errno==ENOENT && !(flags&0x200) && !save_path(guest) && fix_case(current)) {
             if (game_path(guest) && (e=runtime_remote_fetch(current))) return -e;
             host=open(current,host_flags(flags),mode ? mode : 0644);
             snprintf(path,sizeof(path),"%s",current); // the directory listing below uses it
         }
+#endif
     }
     if (host>=0 && (flags&0x200)) invalidate_case_cache();
     if (host>=0 && !lamp_rows && !(flags&3) && game_path(guest)) host=menu_layout_file(guest,host);
@@ -891,6 +903,18 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     struct stat s;
     Listing *dir=NULL;
     if (!fstat(host,&s) && S_ISDIR(s.st_mode)) dir=list_directory(path);
+#if defined(__linux__) && defined(POSIX_FADV_WILLNEED)
+    if (!dir && !(flags&3) && game_path(guest) && !lamp_rows &&
+        s.st_size>0 && s.st_size<=(64LL<<20)) {
+        static int open_ahead_linux=-1;
+        int oa=__atomic_load_n(&open_ahead_linux,__ATOMIC_RELAXED);
+        if (oa<0) {
+            oa=bb_env_off("BB_OPEN_AHEAD") ? 0 : 1;
+            __atomic_store_n(&open_ahead_linux,oa,__ATOMIC_RELAXED);
+        }
+        if (oa) (void)posix_fadvise(host,0,0,POSIX_FADV_WILLNEED);
+    }
+#endif
     pthread_mutex_lock(&lock);
     int fd=-1;
     for (int i=3;i<MAX_FILES;++i) if (!files[i].used) { fd=i; break; }
@@ -973,7 +997,11 @@ static void touch_for_write(void *buffer,uint64_t size) {
 static ssize_t read_retrying(int h,void *buffer,uint64_t size,int64_t offset,int positional) {
     ssize_t n=-1;
     for (int attempt=0; attempt<8; ++attempt) {
+#ifdef _WIN32
+        n=positional ? pread(h,buffer,size,offset) : bb_read(h,buffer,size);
+#else
         n=positional ? pread(h,buffer,size,offset) : read(h,buffer,size);
+#endif
         if (n>=0 || errno!=EFAULT) break;
         touch_for_write(buffer,size);
     }
@@ -1046,7 +1074,11 @@ static int64_t do_lseek(int fd,int64_t offset,int whence) {
         if (whence==0 && offset>=0) { f->position=(size_t)offset; return offset; }
         return -EINVAL;
     }
+#ifdef _WIN32
+    int64_t r=bb_lseek(f->host,offset,whence);
+#else
     off_t r=lseek(f->host,offset,whence);
+#endif
     return r<0 ? -errno : r;
 }
 static int64_t do_fstat(int fd,GuestStat *out) {

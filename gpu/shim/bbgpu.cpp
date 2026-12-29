@@ -1,6 +1,7 @@
 #include "bb_guest_mem.h"
 #include "bbport_write_log.h"
 #include "bbport_crash_blackbox.h"
+#include "bbport_engine_fixes.h"
 #include "bbport_fast_load.h"
 #include "bbport_frame_rate.h"
 #include "bbport_ui_interp.h"
@@ -544,6 +545,7 @@ extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
     BbCheats::PatchImage(image, size);
     BbGameEngine::PatchImage(image, size);
     BbFastLoad::PatchImage(image, size);
+    BbEngineFixes::PatchImage(image, size);
     BbItemSpawner::PatchImage(image, size);
     BbRespec::PatchImage(image, size);
     BbLampBonfire::PatchImage(image, size);

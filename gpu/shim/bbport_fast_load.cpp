@@ -47,6 +47,21 @@ std::atomic<std::uint64_t> g_inflate_calls{0};
 std::atomic<bool> g_loading_burst_active{false};
 std::atomic<bool> g_title_menu_reached{false};
 std::atomic<std::uint64_t> g_boot_start_ns{0};
+// Live loading-screen cadence controls read directly by guest stubs in sub_15934d0 / sub_1565450.
+std::atomic<std::int32_t> g_map_parts_budget{MapParts::kInPlay};
+std::atomic<float> g_area_wait_floor{AreaWait::kInPlay};
+static_assert(sizeof(g_map_parts_budget) == 4 && decltype(g_map_parts_budget)::is_always_lock_free);
+static_assert(sizeof(g_area_wait_floor) == 4 && decltype(g_area_wait_floor)::is_always_lock_free);
+
+bool EncodeRel32(std::uint64_t from_end, std::uint64_t to, std::uint8_t* out) noexcept {
+    const std::int64_t d = static_cast<std::int64_t>(to) - static_cast<std::int64_t>(from_end);
+    if (d < -(1ll << 31) || d >= (1ll << 31)) {
+        return false;
+    }
+    const auto v = static_cast<std::int32_t>(d);
+    std::memcpy(out, &v, 4u);
+    return true;
+}
 
 void PS4_SYSV_ABI HostZlibBridgeFree(void* opaque, void* address) noexcept {
     (void)opaque;
@@ -358,6 +373,92 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
             ++installed;
         }
     }
+
+    // Loading speedup #1: sub_15934d0 map-block part walk (20/frame in play -> all in 1 frame on load screens).
+    bool loading_parts_ok = false;
+    std::uint8_t* extra_stub = stubs + ((installed * kSlotSize + 15u) & ~std::size_t(15u));
+    if (!bb_env_off("BB_FAST_LOAD_PARTS")) {
+        static constexpr std::array<std::uint8_t, 6> kBudgetBytes = {
+            0x41, 0xbe, 0x14, 0x00, 0x00, 0x00, // mov r14d, 20
+        };
+        static constexpr std::array<std::uint8_t, 17> kBudgetOnBytes = {
+            0x44, 0x39, 0xe0, 0x0f, 0x83, 0x57, 0x03, 0x00, 0x00,
+            0x41, 0xbe, 0x14, 0x00, 0x00, 0x00, 0xeb, 0x35,
+        };
+        static constexpr std::array<std::uint8_t, 6> kBudgetNop = {
+            0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00,
+        };
+        if (Vma::MapParts_BudgetOn + kBudgetOnBytes.size() <= size &&
+            std::memcmp(image + Vma::MapParts_Budget, kBudgetBytes.data(), kBudgetBytes.size()) == 0 &&
+            std::memcmp(image + Vma::MapParts_BudgetOn, kBudgetOnBytes.data(), kBudgetOnBytes.size()) == 0) {
+            constexpr std::size_t kPartsStubLen = 18u;
+            const auto stub_at = reinterpret_cast<std::uint64_t>(extra_stub);
+            const auto budget_ptr =
+                static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&g_map_parts_budget));
+            extra_stub[0] = 0x49;
+            extra_stub[1] = 0xbe; // movabs r14, &g_map_parts_budget
+            std::memcpy(extra_stub + 2, &budget_ptr, 8u);
+            extra_stub[10] = 0x45;
+            extra_stub[11] = 0x8b;
+            extra_stub[12] = 0x36; // mov r14d, [r14]
+            extra_stub[13] = 0xe9; // jmp MapParts_BudgetOn
+            std::uint8_t jmp[6] = {0xe9, 0, 0, 0, 0, 0x90};
+            if (EncodeRel32(stub_at + kPartsStubLen,
+                            reinterpret_cast<std::uint64_t>(image + Vma::MapParts_BudgetOn),
+                            extra_stub + 14) &&
+                EncodeRel32(reinterpret_cast<std::uint64_t>(image + Vma::MapParts_Budget) + 5u,
+                            stub_at, jmp + 1)) {
+                const bool a = WriteVerifiedBytes(image + Vma::MapParts_Again, kBudgetNop.data(),
+                                                  kBudgetNop.size(), page);
+                const bool b = WriteVerifiedBytes(image + Vma::MapParts_Budget, jmp, sizeof(jmp), page);
+                if (a && b) {
+                    loading_parts_ok = true;
+                    extra_stub += 32u;
+                }
+            }
+        }
+    }
+
+    // Loading speedup #2: sub_1565450 inter-area 100 ms wait (3 frames @ 1/30 s floor on load screens).
+    bool loading_wait_ok = false;
+    if (!bb_env_off("BB_FAST_LOAD_WAIT")) {
+        static constexpr std::array<std::uint8_t, 9> kWaitReadBytes = {
+            0xc4, 0xc1, 0x7a, 0x10, 0x8e, 0x28, 0x2b, 0x00, 0x00, // vmovss xmm1, [r14+0x2b28]
+        };
+        static constexpr std::array<std::uint8_t, 29> kWaitOnBytes = {
+            0xc5, 0xf2, 0x5c, 0xc0, 0xc5, 0xf0, 0x57, 0xc9, 0xc5, 0xf8, 0x2e, 0xc1, 0x41, 0x0f, 0x97,
+            0xc7, 0xc5, 0xfa, 0x5f, 0xc1, 0xc4, 0xc1, 0x7a, 0x11, 0x86, 0x28, 0x2b, 0x00, 0x00,
+        };
+        if (Vma::AreaWait_ReadOn + kWaitOnBytes.size() <= size &&
+            std::memcmp(image + Vma::AreaWait_Read, kWaitReadBytes.data(), kWaitReadBytes.size()) == 0 &&
+            std::memcmp(image + Vma::AreaWait_ReadOn, kWaitOnBytes.data(), kWaitOnBytes.size()) == 0) {
+            constexpr std::size_t kWaitStubLen = 32u;
+            const auto stub_at = reinterpret_cast<std::uint64_t>(extra_stub);
+            const auto floor_ptr =
+                static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&g_area_wait_floor));
+            extra_stub[0] = 0x48;
+            extra_stub[1] = 0xb8; // movabs rax, &g_area_wait_floor
+            std::memcpy(extra_stub + 2, &floor_ptr, 8u);
+            static constexpr std::uint8_t kMaxFloor[] = {
+                0xc5, 0xfa, 0x10, 0x08, // vmovss xmm1, [rax]
+                0xc5, 0xfa, 0x5f, 0xc1, // vmaxss xmm0, xmm0, xmm1
+            };
+            std::memcpy(extra_stub + 10, kMaxFloor, sizeof(kMaxFloor));
+            std::memcpy(extra_stub + 18, kWaitReadBytes.data(), kWaitReadBytes.size());
+            extra_stub[27] = 0xe9; // jmp AreaWait_ReadOn
+            std::uint8_t jmp[9] = {0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90};
+            if (EncodeRel32(stub_at + kWaitStubLen,
+                            reinterpret_cast<std::uint64_t>(image + Vma::AreaWait_ReadOn),
+                            extra_stub + 28) &&
+                EncodeRel32(reinterpret_cast<std::uint64_t>(image + Vma::AreaWait_Read) + 5u,
+                            stub_at, jmp + 1)) {
+                if (WriteVerifiedBytes(image + Vma::AreaWait_Read, jmp, sizeof(jmp), page)) {
+                    loading_wait_ok = true;
+                    extra_stub += 48u;
+                }
+            }
+        }
+    }
     ::mprotect(stubs, stub_alloc, PROT_READ | PROT_EXEC);
 
     // Upgrade DcxDfltDecompressor streaming chunk size from 16 KiB (0x4000) to 64 KiB (0x10000).
@@ -566,11 +667,14 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     g_title_menu_reached.store(false, std::memory_order_release);
 
     std::printf("[bb_vulkan] Fast Load: host SIMD zlib %s (%zu/11 hooks, libz %s), DcxDflt 64 KiB "
-                "chunk %s, 500 Hz loading+boot pacer ON, 12s tips timer %s, auto-online %s, "
-                "login 1s delays %s, logo gates %s, deflate-lvl1 %s, postproc3 %s, "
-                "velomap16f %s, waterwave-full %s, scene-both-sides %s\n",
+                "chunk %s, 500 Hz loading+boot pacer ON, load-parts=%s, area-wait=%s, "
+                "12s tips timer %s, auto-online %s, login 1s delays %s, logo gates %s, "
+                "deflate-lvl1 %s, postproc3 %s, velomap16f %s, waterwave-full %s, "
+                "scene-both-sides %s\n",
                 installed == 11 ? "ON" : "PARTIAL", installed, ::zlibVersion(),
                 chunk_64k ? "ON" : "OFF",
+                loading_parts_ok ? "ALL/frame" : "20/frame",
+                loading_wait_ok ? "3-frame" : "100ms",
                 g_tips_timer_site_verified.load(std::memory_order_relaxed)
                     ? (BbSettings::Get().loading_tips_timer.load(std::memory_order_relaxed)
                            ? "KEPT (menu=On)"
@@ -628,7 +732,7 @@ bool UpdateFrameAndCheckBurst(std::uint64_t now_ns, std::uint64_t frame_draws) n
     const unsigned char* base = g_image_base.load(std::memory_order_acquire);
     const std::uint64_t img_size = g_image_size.load(std::memory_order_relaxed);
     // M6-8: SprjRemo cutscene guard (`0x05540058` -> `+8` -> `+0x168 & 1 || +0xf8 != 0`):
-    // never activate 500 Hz loading burst during an active in-engine cutscene.
+    // never activate 500 Hz loading burst, unlimited map parts, or 3-frame wait during a cutscene.
     constexpr std::uint64_t kSprjRemoPtrOff = 0x05540058ull;
     if (base && kSprjRemoPtrOff + sizeof(std::uint64_t) <= img_size) {
         const std::uint64_t remo =
@@ -641,9 +745,27 @@ bool UpdateFrameAndCheckBurst(std::uint64_t now_ns, std::uint64_t frame_draws) n
                 const std::uint8_t playing = *reinterpret_cast<const std::uint8_t*>(inner + 0x168u);
                 const std::uint32_t state = *reinterpret_cast<const std::uint32_t*>(inner + 0xf8u);
                 if ((playing & 1u) != 0u || state != 0u) {
+                    g_map_parts_budget.store(MapParts::kInPlay, std::memory_order_relaxed);
+                    g_area_wait_floor.store(AreaWait::kInPlay, std::memory_order_relaxed);
                     g_loading_burst_active.store(false, std::memory_order_relaxed);
                     return false;
                 }
+            }
+        }
+    }
+    bool in_game_helper = false;
+    if (base && Vma::NowLoadingHelperPtr + sizeof(std::uint64_t) <= img_size) {
+        std::uintptr_t helper = 0u;
+        if (BbGuestMem::SafeReadPtr(reinterpret_cast<std::uintptr_t>(base) + Vma::NowLoadingHelperPtr,
+                                    helper, reinterpret_cast<std::uintptr_t>(base),
+                                    static_cast<std::size_t>(img_size))) {
+            std::uint8_t f50 = 0u;
+            std::uint8_t f51 = 0u;
+            if (BbGuestMem::SafeReadAt(helper, 0x50u, f50, reinterpret_cast<std::uintptr_t>(base),
+                                       static_cast<std::size_t>(img_size)) &&
+                BbGuestMem::SafeReadAt(helper, 0x51u, f51, reinterpret_cast<std::uintptr_t>(base),
+                                       static_cast<std::size_t>(img_size))) {
+                in_game_helper = (f50 != 0u || f51 != 0u);
             }
         }
     }
@@ -675,6 +797,12 @@ bool UpdateFrameAndCheckBurst(std::uint64_t now_ns, std::uint64_t frame_draws) n
             }
         }
     }
+
+    const bool loading_cadence = engine_now_loading && !in_game_helper;
+    g_map_parts_budget.store(MapParts::ComputeBudget(loading_cadence, false),
+                             std::memory_order_relaxed);
+    g_area_wait_floor.store(AreaWait::ComputeFloor(loading_cadence, false),
+                            std::memory_order_relaxed);
 
     // Track exact loading-screen transitions in the log for verification.
     static bool prev_engine_loading = false;

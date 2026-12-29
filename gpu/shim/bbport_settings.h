@@ -386,6 +386,9 @@ struct Values {
     /// Applied at start (patches.py); the menu shows when a restart is needed.
     std::atomic<bool> effects[EffectCount]{};
     std::atomic<int> model_lod{0}; ///< -2 highest .. 2 lowest, 0 the game's
+    /// Distant on-screen character animation rate: true = Smooth (every frame in solo; auto-restores
+    /// stock every-2nd-frame when another player is in the world), false = Default (stock nearest-10).
+    std::atomic<bool> distant_characters_smooth{true};
     std::atomic<int> aspect{AspectAuto};
     std::atomic<int> window_mode{WindowModeBorderless};
     std::atomic<bool> window_mode_chosen{false};

@@ -535,6 +535,9 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.fsr4_invert_jitter = i != 0;
     } else if (key == "model_lod") {
         v.model_lod = std::clamp(i, -2, 2);
+    } else if (key == "distant_characters_smooth") {
+        v.distant_characters_smooth = (value != "0" && value != "false" && value != "off" &&
+                                       value != "default");
     } else if (key == "frame_generation") {
         if (value == "0" || value == "off" || value == "false") {
             v.frame_generation = FrameGenOff;
@@ -1445,6 +1448,7 @@ void Load() {
         {"BB_UPSCALE_PRESET", "preset"},            {"BB_OBJECT_MOTION", "object_motion"},
         {"BB_FRAME_GEN", "frame_generation"},       {"BB_UI_UPSCALE", "ui_upscale"},
         {"BB_UI_INTERP", "ui_interp"},
+        {"BB_DISTANT_CHARACTERS", "distant_characters_smooth"},
         {"BB_SSAO_QUALITY", "ssao_quality"},        {"BB_AO_ALGO", "ao_algo"},
         {"BB_CONTACT_SHADOWS", "contact_shadows"},
         {"BB_DYNAMIC_SHADOWS_ENHANCED", "dynamic_shadows_enhanced"},
@@ -1859,6 +1863,7 @@ void Save() {
         put(Effects[e].key, flag(v.effects[e]));
     }
     put("model_lod", std::to_string(v.model_lod.load()));
+    put("distant_characters_smooth", flag(v.distant_characters_smooth.load()));
     put("aspect_ratio", AspectKey(v.aspect));
     put("output_res", v.output_res_auto.load() ? std::string("auto") : SizeText(CurrentOutput()));
     put("window_mode", WindowModeName(v.window_mode.load()));

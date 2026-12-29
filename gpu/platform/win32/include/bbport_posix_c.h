@@ -63,8 +63,11 @@ int bb_fstatat(int dir, const char* path, struct bb_stat* out, int flags);
 #define fstatat bb_fstatat
 
 int bb_open(const char* path, int flags, ...);
+int bb_open_ahead(const char* path, int flags, int mode);
 int bb_openat(int dir, const char* path, int flags, ...);
 int bb_close(int fd);
+ssize_t bb_read(int fd, void* buffer, size_t size);
+int64_t bb_lseek(int fd, int64_t offset, int whence);
 ssize_t bb_pread(int fd, void* buffer, size_t size, int64_t offset);
 ssize_t bb_pwrite(int fd, const void* buffer, size_t size, int64_t offset);
 int bb_fsync(int fd);

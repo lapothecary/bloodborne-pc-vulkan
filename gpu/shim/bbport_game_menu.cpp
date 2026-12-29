@@ -488,6 +488,7 @@ enum DisplayItem : int {
     DispItemShadowQuality,
     DispItemAnisotropic,
     DispItemModelLod,
+    DispItemDistantCharacters,
     DispItemUiUpscale,
     DispItemUiInterp,
     DispItemClothPhysics,
@@ -3327,6 +3328,13 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         return;
     }
 
+    if (item_idx == DispItemDistantCharacters) {
+        add_choice("Default", "По умолчанию");
+        add_choice("Smooth", "Плавно");
+        out_selected_idx = s.distant_characters_smooth.load() ? 1 : 0;
+        return;
+    }
+
     if (item_idx == DispItemUiUpscale) {
         add_choice("Off", "Выкл");
         add_choice("On (AI / SDF 2x-4x)", "Вкл (AI / SDF 2x-4x)");
@@ -3768,6 +3776,19 @@ void RefreshDisplaySlotTexts(int slot) {
             SetDynamic(val_id, "Lower", "Ниже");
         } else {
             SetDynamic(val_id, "Lowest", "Минимальная");
+        }
+        return;
+    }
+
+    if (item_idx == DispItemDistantCharacters) {
+        SetDynamic(name_id, "Distant Characters", "Дальние персонажи");
+        SetDynamic(help_id,
+                   "Smooth animates distant on-screen enemies every frame in solo (auto-Default in co-op; live)",
+                   "Плавно обновляет дальних врагов в кадре каждый кадр в соло (в коопе авто-стандарт; сразу)");
+        if (s.distant_characters_smooth.load()) {
+            SetDynamic(val_id, "Smooth", "Плавно");
+        } else {
+            SetDynamic(val_id, "Default", "По умолчанию");
         }
         return;
     }
@@ -4235,6 +4256,17 @@ void ApplyDisplaySlotChoiceIndex(u8* row, int slot, int choice_idx) {
             values[ModelLod] = idx;
             applied[ModelLod] = idx;
             BbGuestHooks::ApplyGameEffects();
+            BbSettings::Save();
+        }
+        RefreshDisplaySlotTexts(slot);
+        UpdateDisplaySlotRowDisplay(row, slot);
+        return;
+    }
+
+    if (item_idx == DispItemDistantCharacters) {
+        const bool new_smooth = (choice_idx != 0);
+        if (new_smooth != s.distant_characters_smooth.load()) {
+            s.distant_characters_smooth = new_smooth;
             BbSettings::Save();
         }
         RefreshDisplaySlotTexts(slot);
@@ -5722,6 +5754,7 @@ void ResetDisplayPageToDefaults() {
         s.model_lod = 0;
         values[ModelLod] = 1;
         applied[ModelLod] = 1;
+        s.distant_characters_smooth = true;
         BbGuestHooks::ApplyGameEffects();
         s.ui_upscale = true;
         s.ui_interp = true;

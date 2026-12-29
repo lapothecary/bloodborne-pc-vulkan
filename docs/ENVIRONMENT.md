@@ -7,7 +7,7 @@ at its start (`Environment:` in the log) and warns about `BB_*` names it does no
 `=1: ...` / `=0: ...` / `=N: ...` say what that value does; `set: ...` means any value
 turns it on (even `0`).
 
-## Settings (108)
+## Settings (110)
 
 What players and the launchers set. The menu, bbport.ini and the launcher write most of them; set one by hand to override them.
 
@@ -34,6 +34,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_CURSOR` | =0: the system's mouse cursor instead of the port's |
 | `BB_DECK_DESKTOP_INPUT` | =1: keep keyboard and mouse on a Steam Deck in game mode |
 | `BB_DISPLAY` | =N: the monitor to open the window on |
+| `BB_DISTANT_CHARACTERS` | =0 / 1: distant on-screen character animation rate (0=Default every-2nd-frame, 1=Smooth every-frame in solo) |
 | `BB_DLSS` | =0: no DLSS even on NVIDIA RTX |
 | `BB_DLSS_MIP_OFFSET` | =auto/-2..0: alias for BB_UPSCALER_MIP_BIAS |
 | `BB_DMEM_EXTRA_MB` | =N (0-2048, default 1024): direct memory beyond the PS4's for the port's extras |
@@ -57,6 +58,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_GPU_ID` | =N: the GPU to use, by Vulkan index (the launcher's) |
 | `BB_GPU_PROFILE` | =1: GPU profiler: time per labelled pass in the log (the launcher's) |
 | `BB_HDR` | =1: HDR output allowed |
+| `BB_HDR_NATIVE` | =1 / 0: True 16-bit Pre-Tonemap FP16 Native HDR10 capture with paper-white HUD isolation (default 1) |
 | `BB_HDR_OUTPUT` | =1 / 0: Native 10-bit HDR10 (Rec.2020 ST.2084 PQ) swapchain output |
 | `BB_HUD_ANCHOR` | =0: on wide screens the HUD stays in the 16:9 middle |
 | `BB_INTEL_TONEMAP_FIX` | =0 / 1: Intel CPU tone mapping fix patch off / on (default on on Intel) |
@@ -122,7 +124,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 | `BB_WINDOW_MODE` | =fullscreen / borderless / windowed: startup window mode |
 
-## Tuning (280)
+## Tuning (288)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -209,6 +211,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DYN_SHADOW_WORLD_NEAR` | Cubemap near clip plane in meters for world/enemy point lights in Enhanced mode (default 0.14) |
 | `BB_EVENT_FRAMES_FIX` | =0: off (default on): keep EMEVD scripted frame waits at 1/30 s above 30 FPS (fixes Doll level-up kneel) |
 | `BB_FAST_LOAD` | =0 / 1: host SIMD zlib .dcx decompression, 500 Hz loading-screen pacer, P-core loader affinity, and async save fsync (default 1) |
+| `BB_FAST_LOAD_PARTS` | =0: keep stock 20 map-block parts/frame cap during loading screens (default 1 = all parts/frame) |
+| `BB_FAST_LOAD_WAIT` | =0: keep stock 100 ms inter-area loading countdown instead of 3-frame loading wait (default 1) |
 | `BB_FAULT_WINDOW` | =KiB: window unprotected around a guest write fault (default 256) |
 | `BB_FIXED_ARENA` | =1 / 0: force the fixed arena on or off (tests) |
 | `BB_FIX_CHARA_ID` | =0: without the character id guard fix |
@@ -263,8 +267,10 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GX_MODULES` | =all / list: native C++20 GX engine module selection |
 | `BB_GX_REGION_MB` | =160..416 (default 160): Bloodborne in-game GX range allocator size in MiB (runtime upgrades cache to 1024 MiB via BB_RENDER_RESOURCE_CACHE_MB) |
 | `BB_GX_WORKERS_GPU_CCD` | =1: pin GXWorker threads to the secondary GPU L3 domain on Multi-CCD CPUs |
-| `BB_HDR_PAPER_WHITE` | =N (default 240): HDR10 SDR paper white luminance in nits (80..600) |
-| `BB_HDR_PEAK_NITS` | =N (default 800): Peak HDR10 highlight luminance in nits (300..4000) |
+| `BB_HDR_COLOR_PRESERVE` | =F (default 0.80): Pre-tonemap highlight chromaticity preservation (0.00..1.00) |
+| `BB_HDR_HIGHLIGHT_BOOST` | =F (default 1.00): HDR10 highlight boost into display headroom (0.00=Off .. 1.50=Max) |
+| `BB_HDR_PAPER_WHITE` | =N (default 200): HDR10 SDR/UI paper-white luminance in nits (80..500) |
+| `BB_HDR_PEAK_NITS` | =N (default auto / 1000): Peak HDR10 display luminance in nits (300..4000) |
 | `BB_HDR_PREPOST_AA` | =0: run DLAA/DLSS/FSR/TAA on post-tonemap LDR instead of Linear HDR before NativePostFX (default 1) |
 | `BB_HEAP_GROW` | =0: the graphics heap whole from the start instead of growing on demand |
 | `BB_HIT_COLLECTOR_CAP` | =N (default 65536): hits per call before the overflow fix takes over |
@@ -303,6 +309,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_LAYER_WATCH` | =0: blocks with unannounced bytes get no watched VRAM copy |
 | `BB_LAYER_WRITE_TRAPS` | =0: no write traps on layer blocks |
 | `BB_LIGHTSHAFT_HLE` | =0: disable Pack #6 Half-Res FP16 Graphics Light-Shaft HLE (ps_e55e45eb Pass 2; default 1) |
+| `BB_LIGHT_ANGLES_FIX` | =0: disable Intel/Xeon area-light rsqrtps asinf/acosf clamp and angle-drift fix (default 1) |
 | `BB_LIGHT_TILE_BATCH` | =0: disable Stage-A local-light tile quad batcher and allow MT compilation (default 1) |
 | `BB_LIVE_HYBRID` | =1: the startup resolution patch with live presets over it |
 | `BB_LOCAL_SHADOW_TIMESLICE` | =0 / 1: staggered ~60 Hz time-slicing + color-only FullFaceCache for distant (>4.5 m) local lights at high FPS (default 1) |
@@ -314,6 +321,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_MT_OCC_CULL` | =1 / 0: worker-thread G-Buffer hardware occlusion culling in secondary command buffers (default 1) |
 | `BB_NATIVE_SHADERS` | =1 / 0: precompiled native SPIR-V shader replacements |
 | `BB_NATIVE_STREAM` | =1 / 0: Stage 5 flat Native Vulkan 1.3 command stream bypassing Gcn::Regs unpack on Stage B (default 1) |
+| `BB_NAV_FACES_FIX` | =0: disable deferred Havok AI NavMesh changed-faces block free (default 1) |
 | `BB_NET_MODULE` | =path: the online module to load (default gpu/libbbnet20.so beside bb-probe) |
 | `BB_NP_COUNTRY` | =code: the online user's country (default us) |
 | `BB_NP_LANGUAGE` | =code: the online user's language (default en) |
@@ -324,6 +332,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_NV_POWER` | =0: leave the NVIDIA driver profile of bb-probe.exe alone (Windows; by default its power management mode is set to prefer maximum performance unless the user chose one) |
 | `BB_OCCLUSION_LABEL_ORDER` | =0: occlusion labels may go ahead |
 | `BB_OCCLUSION_QUERIES` | =0: a fixed occlusion result sequence instead of real queries |
+| `BB_OPEN_AHEAD` | =0: disable Windows parallel read-only pre-open pool / Linux posix_fadvise WILLNEED for game assets (default 1) |
 | `BB_PAD_CENTER` | =lx,ly,rx,ry: the sticks' neutral position |
 | `BB_PAD_CENTER_CAL` | =0: no measurement of the sticks' neutral position |
 | `BB_PC_MODEL` | =1 / 0: native C++20 PC execution model |
@@ -360,6 +369,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_REMO_PREROLL_FAST` | =0: disable PS4-parity 1/30 s stepping during unrendered cutscene pre-roll ticks (default 1) |
 | `BB_RENDER_RESOURCE_CACHE_MB` | =N (160: the game's own): the game's render resource cache size |
 | `BB_RESOLVE_WORKERS` | =N (0-4): threads that check and copy draw resources (stage 2) |
+| `BB_SAFE_PLACE_30HZ` | =0: keep per-frame safe-place ring push instead of 30 Hz cadence at high FPS (default 1) |
 | `BB_SAVE_AUTO_BACKUP` | =0: off (default on): background throttled auto_safepoint save backups under user/savedata_backups/auto_safepoint |
 | `BB_SCENE_WITHOUT_UI` | =0: cinematics without a UI pass are not finished as scenes |
 | `BB_SFX_EMIT_FIX` | =0: disable high-FPS FXNode emitter interval floor and State-5 infinite-child deadlock guard (default 1) |
@@ -409,7 +419,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_WINDOW_POLL_DELAY` | =1: fall back to legacy 2 ms SDL_Delay window polling instead of event-driven SDL_WaitEventTimeout (default 0) |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (265)
+## Diagnostics (266)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -532,6 +542,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GX_SKIP_MIN` | =N: lower bound for native GX draw skip bisection |
 | `BB_GX_SKIP_MODS` | =03,04,05,06,07: optional module filter restricting BB_GX_SKIP_MIN..MAX so core 01/02 stay intact |
 | `BB_HAVOK_EXTRA_WORKERS` | =0..2: Extra PC Havok worker threads beyond PS4 5 (default 0; max 7 workers / 8 total threads = hkpMultithreadedSimulation 8-slot cap) |
+| `BB_HDR_DEBUG` | =1: enable live HDR10 nit heatmap & mode status overlay |
 | `BB_HEAP_HOOKS` | =0 (bisecting): the heap's ranges not reported |
 | `BB_HEAP_SITES` | =1: the game's malloc replacement sites |
 | `BB_HLE_OFF` | =mask (experiment): 1 image copy, 2 metadata clear, 4 image clear run as real shaders |
@@ -681,7 +692,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_WRITE_VERIFY` | =1: page protection to catch writes nothing announced |
 | `BB_ZERO_SCAN` | =seconds: that long after the first mapping, how much direct memory is zero |
 
-## Internal (30)
+## Internal (31)
 
 Passed between the launchers, run.py / run.sh and the game. Not meant to be set by hand.
 

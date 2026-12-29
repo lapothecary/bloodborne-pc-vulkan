@@ -952,6 +952,16 @@ void DrawGraphicsAndQualitySection(BbSettings::Values& s) {
             ImGui::EndCombo();
         }
     }
+    Checkbox(BbSettings::MenuText("Smooth Distant Characters (Every Frame)",
+                                  "Плавные дальние персонажи (каждый кадр)"),
+             s.distant_characters_smooth);
+    Hint(BbSettings::MenuText(
+        "Animates all distant on-screen enemies and NPCs every frame instead of stepping at half "
+        "frame rate beyond the nearest 10 characters (automatically reverts to Default in co-op / "
+        "multiplayer to preserve network priority ranking).",
+        "Анимирует всех дальних врагов и NPC в кадре каждый кадр вместо половинной частоты "
+        "обновления дальше 10 ближайших персонажей (в коопе/мультиплеере автоматически "
+        "возвращается в стандартный режим ради сетевого приоритета)."));
     Checkbox(BbSettings::MenuText("UI & Icons Super-Resolution (AI / SDF 2x-4x)",
                                   "Апскейл иконок и интерфейса (AI / SDF 2x-4x)"),
              s.ui_upscale);
