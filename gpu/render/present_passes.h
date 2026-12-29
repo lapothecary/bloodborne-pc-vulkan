@@ -27,8 +27,10 @@ public:
         float hdr_highlight_boost = 1.0f;
         /// Bit 0: Compare Split (left SDR paper-white | right HDR10),
         /// Bit 1: HDR Nit Heatmap debug overlay (BB_HDR_DEBUG=1),
-        /// Bit 2: pre_hud_sdr_tex contains post-tonemap AA/RCAS (FXAA/SMAA/RCAS/blit).
+        /// Bit 2: pre_hud_sdr_tex contains post-tonemap AA/RCAS without native FP16 HDR AA.
         u32 hdr_flags = 0u;
+        /// Independent HUD / menu UI luminance (nits, 80..500) in HDR10 mode.
+        float hdr_ui_nits = 200.0f;
     };
 
     EncodePass(vk::Device device, vk::Format sdr_output_format);

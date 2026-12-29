@@ -996,7 +996,7 @@ bool VkClusteredLightPass::ExecuteCull(u32 target_w, u32 target_h) {
     constexpr u32 kGroupsX =
         (kTotalClusters + kClusterCullWorkgroupSize - 1u) / kClusterCullWorkgroupSize;
 
-    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+    scheduler.RecordCrumb({.name = "ClusteredLights:Cull"}, [=](vk::CommandBuffer cmdbuf) {
         if (do_init_white_ao) {
             const vk::ImageSubresourceRange rng{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
             const vk::ImageMemoryBarrier2 to_dst{
@@ -1308,7 +1308,7 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
         {.sampler = *linear_sampler_},
     }};
 
-    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+    scheduler.RecordCrumb({.name = "ClusteredLights:Shade"}, [=](vk::CommandBuffer cmdbuf) {
         std::array<vk::WriteDescriptorSet, 12> writes{};
         for (u32 b = 0u; b < 5u; ++b) {
             writes[b] = {

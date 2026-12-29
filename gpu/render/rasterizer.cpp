@@ -1457,6 +1457,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     if (!EmulatorSettings.IsNullGPU()) {
         object_vel_culler = std::make_unique<ObjectVelocityCuller>();
         scene_occlusion_culler->EnsureInit(instance);
+        InitNullSampledViews();
     }
     mt_direct_recorder = std::make_unique<VkMtDirectRecorder>(instance, scheduler, *this);
     draw_prep = std::make_unique<DrawPreparation>(pipeline_cache);

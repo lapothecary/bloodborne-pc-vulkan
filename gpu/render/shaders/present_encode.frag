@@ -34,6 +34,7 @@ layout(push_constant) uniform Settings {
     float hdr_paper_white;
     float hdr_highlight_boost;
     uint hdr_flags;
+    float hdr_ui_nits;
 } settings;
 
 // The sRGB curve's constants: linear below the knee, a power above it.
@@ -188,10 +189,15 @@ vec3 EncodeRec2020NitsToPQ(vec3 rec2020_nits) {
     return clamp(pq, 0.0, 1.0);
 }
 
-// Finalizes HDR10 PQ output with optional live Compare Split (bit 0) and Nit Heatmap Debug (bit 1).
-vec3 FinalizeHdr10PQ(vec3 hdr_lin709, vec3 sdr_ref_lin709, float ui_mask, uint mode_tag) {
+// Finalizes HDR10 PQ output with independent Paper White (3D scene) & UI Brightness (HUD/menus),
+// plus optional live Compare Split (bit 0) and Nit Heatmap Debug (bit 1).
+vec3 FinalizeHdr10PQ(vec3 hdr_scene_lin709, vec3 hud_lin709, float ui_mask, uint mode_tag) {
     const float pw = max(settings.hdr_paper_white, 80.0);
     const float pk = max(settings.hdr_peak_nits, pw);
+    const float ui_pw = min(max(settings.hdr_ui_nits, 80.0), pk);
+    const vec3 scene_nits = MapLinear709ToRec2020Nits(hdr_scene_lin709, pw, pk);
+    const vec3 hud_nits = MapLinear709ToRec2020Nits(clamp(hud_lin709, 0.0, 1.0), ui_pw, pk);
+    const vec3 out_nits = mix(scene_nits, hud_nits, ui_mask);
 
     // Bit 1: Live HDR Nit Heatmap diagnostic view (BB_HDR_DEBUG=1 or Insert checkbox).
     if ((settings.hdr_flags & 2u) != 0u) {
@@ -203,11 +209,10 @@ vec3 FinalizeHdr10PQ(vec3 hdr_lin709, vec3 sdr_ref_lin709, float ui_mask, uint m
             } else if (mode_tag == 2u) {
                 tag_col = vec3(0.15, 0.55, 1.0);
             }
-            return EncodeRec2020NitsToPQ(kRec709ToRec2020 * tag_col * pw);
+            return EncodeRec2020NitsToPQ(kRec709ToRec2020 * tag_col * ui_pw);
         }
-        const vec3 nits_rgb = MapLinear709ToRec2020Nits(hdr_lin709, pw, pk);
-        const float L = max(nits_rgb.r, max(nits_rgb.g, nits_rgb.b));
-        const float base_luma = clamp(dot(sdr_ref_lin709, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        const float L = max(out_nits.r, max(out_nits.g, out_nits.b));
+        const float base_luma = clamp(dot(hud_lin709, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
         vec3 vis = vec3(base_luma * 0.35);
         if (ui_mask > 0.25) {
             vis = mix(vis, vec3(0.85, 0.10, 0.85), ui_mask);
@@ -234,12 +239,13 @@ vec3 FinalizeHdr10PQ(vec3 hdr_lin709, vec3 sdr_ref_lin709, float ui_mask, uint m
             return EncodeRec2020NitsToPQ(vec3(pw * 0.55));
         }
         if (uv.x < 0.5) {
-            return EncodeRec2020NitsToPQ(
-                MapLinear709ToRec2020Nits(clamp(sdr_ref_lin709, 0.0, 1.0), pw, pw));
+            const vec3 sdr_scene_nits =
+                MapLinear709ToRec2020Nits(clamp(hud_lin709, 0.0, 1.0), pw, pw);
+            return EncodeRec2020NitsToPQ(mix(sdr_scene_nits, hud_nits, ui_mask));
         }
     }
 
-    return EncodeRec2020NitsToPQ(MapLinear709ToRec2020Nits(hdr_lin709, pw, pk));
+    return EncodeRec2020NitsToPQ(out_nits);
 }
 
 #ifdef FUSE_GAMMA_LUT
@@ -387,8 +393,7 @@ void main() {
         hdr_scene = ExpandNativeHdrHighlights(hdr_scene, settings.hdr_highlight_boost,
                                               settings.hdr_paper_white, settings.hdr_peak_nits);
 
-        const vec3 final_lin709 = mix(hdr_scene, hud_lin, ui_mask);
-        color = vec4(FinalizeHdr10PQ(final_lin709, hud_lin, ui_mask, 3u), 1.0);
+        color = vec4(FinalizeHdr10PQ(hdr_scene, hud_lin, ui_mask, 3u), 1.0);
         return;
     }
 #endif
@@ -449,8 +454,7 @@ void main() {
         hdr_scene = ExpandNativeHdrHighlights(hdr_scene, settings.hdr_highlight_boost,
                                               settings.hdr_paper_white, settings.hdr_peak_nits);
 
-        const vec3 final_lin709 = mix(hdr_scene, hud_lin, ui_mask);
-        color = vec4(FinalizeHdr10PQ(final_lin709, hud_lin, ui_mask, 3u), 1.0);
+        color = vec4(FinalizeHdr10PQ(hdr_scene, hud_lin, ui_mask, 3u), 1.0);
         return;
     }
 #endif

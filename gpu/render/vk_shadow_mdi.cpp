@@ -536,7 +536,7 @@ bool VkShadowMdiPass::EnsureBatchCulled(u32 batch_id) {
     const vk::PipelineLayout cull_layout = *cull_pipe_layout_;
     const ShadowMdiRingSlot ring = active_ring_;
 
-    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+    scheduler.RecordCrumb({.name = "ShadowMdi:Cull"}, [=](vk::CommandBuffer cmdbuf) {
         cmdbuf.fillBuffer(ring.draw_count_buf, 0u, count_clear_bytes, 0u);
         const vk::MemoryBarrier2 fill_to_comp{
             .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
@@ -779,7 +779,7 @@ bool VkShadowMdiPass::ExecuteLocalShadowFace(u32 batch_id, u32 view_idx, u32 exp
     const float bias_const = view.depth_bias_const;
     const float bias_slope = view.depth_bias_slope;
 
-    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+    scheduler.RecordCrumb({.name = "ShadowMdi:DrawLocal"}, [=](vk::CommandBuffer cmdbuf) {
         if (!has_b0 && !has_b1 && !has_b2 && !has_b3) {
             return;
         }
@@ -1009,7 +1009,7 @@ bool VkShadowMdiPass::ExecuteCsmCascade(u32 batch_id, u32 view_idx, u32 cascade_
     const ShadowMdiRingSlot ring = active_ring_;
     const u32 max_draws = ring.max_draws_per_view_bucket;
 
-    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+    scheduler.RecordCrumb({.name = "ShadowMdi:DrawCsm"}, [=](vk::CommandBuffer cmdbuf) {
         if (!has_b0 && !has_b1 && !has_b2 && !has_b3) {
             return;
         }

@@ -431,9 +431,10 @@ std::string BuildActiveSettingsLine() {
     const int hdr_on = s.hdr_output.load(std::memory_order_relaxed) ? 1 : 0;
     char hdr_buf[48];
     if (hdr_on) {
-        std::snprintf(hdr_buf, sizeof(hdr_buf), "1(%d/%d/%d%%)",
+        std::snprintf(hdr_buf, sizeof(hdr_buf), "1(%d/%d/ui%d/%d%%)",
                       int(std::lround(s.hdr_peak_nits.load(std::memory_order_relaxed))),
                       int(std::lround(s.hdr_paper_white.load(std::memory_order_relaxed))),
+                      int(std::lround(s.hdr_ui_nits.load(std::memory_order_relaxed))),
                       int(std::lround(s.hdr_highlight_boost.load(std::memory_order_relaxed) * 100.0f)));
     } else {
         std::snprintf(hdr_buf, sizeof(hdr_buf), "0");

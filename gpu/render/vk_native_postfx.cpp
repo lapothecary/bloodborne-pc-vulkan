@@ -2612,6 +2612,29 @@ bool NativePostFx::EnsurePreHudCopyTarget(u32 out_w, u32 out_h, vk::Format unorm
     return true;
 }
 
+bool NativePostFx::GetPendingNativeHdr(vk::ImageView& out_view, vk::Extent2D& out_extent) {
+    std::scoped_lock lock{native_hdr_mutex};
+    if (!pending_native_hdr.valid || !pending_native_hdr.hdr_view) {
+        return false;
+    }
+    out_view = pending_native_hdr.hdr_view;
+    out_extent = pending_native_hdr.extent;
+    return true;
+}
+
+void NativePostFx::SetPendingNativeHdrAaView(vk::ImageView aa_hdr_view, vk::Extent2D aa_extent) {
+    if (!aa_hdr_view) {
+        return;
+    }
+    std::scoped_lock lock{native_hdr_mutex};
+    if (pending_native_hdr.valid) {
+        pending_native_hdr.hdr_view = aa_hdr_view;
+        pending_native_hdr.extent = aa_extent;
+        pending_native_hdr.native_hdr_aa_applied = true;
+        pending_native_hdr.pre_hud_post_processed = false;
+    }
+}
+
 void NativePostFx::CapturePreHudSnapshot(vk::Image src_img, vk::ImageLayout src_layout, u32 width,
                                          u32 height, vk::Format src_format, bool post_aa_or_rcas) {
     if (!HasPendingNativeHdr() || !src_img || width < 64u || height < 64u) {
@@ -2697,8 +2720,10 @@ void NativePostFx::CapturePreHudSnapshot(vk::Image src_img, vk::ImageLayout src_
     if (pending_native_hdr.valid) {
         pending_native_hdr.pre_hud_view = *pre_hud_copy_view;
         pending_native_hdr.pre_hud_extent = vk::Extent2D{width, height};
-        pending_native_hdr.pre_hud_post_processed =
-            pending_native_hdr.pre_hud_post_processed || post_aa_or_rcas;
+        if (!pending_native_hdr.native_hdr_aa_applied) {
+            pending_native_hdr.pre_hud_post_processed =
+                pending_native_hdr.pre_hud_post_processed || post_aa_or_rcas;
+        }
     }
 }
 

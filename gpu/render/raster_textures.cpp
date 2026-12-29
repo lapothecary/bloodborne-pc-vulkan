@@ -655,13 +655,25 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         sample_proxies &&
         (Shader::Backend::SPIRV::IsNativeProxySafeShader(stage.pgm_hash) ||
          (stage.pgm_hash == 0x00000000c45c51cbULL && BbSettings::EffectiveAoAlgorithm() > 0));
-    // An invalid T# binds a null descriptor.
-    const auto bind_null = [&] {
+    // An invalid T# binds a real 1x1x6 zeroed dummy sampled view for array/cubemap and depth
+    // bindings (preventing undefined OpImageQuerySizeLod / textureSize on VK_NULL_HANDLE on AMD
+    // RDNA 4 LLPC), falling back to VK_NULL_HANDLE only for storage or arbitrary scalar/3D bindings.
+    const auto bind_null = [&](const Shader::ImageResource& desc) {
+        vk::ImageView safe_view = VK_NULL_HANDLE;
+        if (!desc.is_written) {
+            const bool is_arr =
+                desc.is_array || (desc.post_op == Shader::SharpFetchPostOp::ConvertCubeTo2DArray);
+            if (desc.is_depth) {
+                safe_view = is_arr ? *null_sampled_depth_2d_array_view_ : *null_sampled_depth_2d_view_;
+            } else if (is_arr) {
+                safe_view = *null_sampled_2d_array_view_;
+            }
+        }
         image_bindings.emplace_back(VideoCore::ImageId{}, &image_desc_storage.emplace_back());
         image_binding_entries.push_back(nullptr);
         binding_proxy_ok.push_back(false);
         binding_norm_ok.push_back(false);
-        direct_portrait_views.push_back(VK_NULL_HANDLE);
+        direct_portrait_views.push_back(safe_view);
         image_descriptor_array_sizes.push_back(1);
     };
 
@@ -688,7 +700,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         if (tsharp.Address() == 0 || data_fmt == Gcn::DataFormat::FormatInvalid ||
             (image_desc.is_depth && data_fmt != Gcn::DataFormat::Format16 &&
              data_fmt != Gcn::DataFormat::Format32)) {
-            bind_null();
+            bind_null(image_desc);
             continue;
         }
 
@@ -700,7 +712,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         tsharp.Address(), static_cast<u32>(tsharp.pitch),
                         static_cast<u32>(tsharp.width), static_cast<u32>(data_fmt),
                         static_cast<u32>(num_fmt));
-            bind_null();
+            bind_null(image_desc);
             continue;
         }
 
@@ -2906,6 +2918,113 @@ vk::Sampler Rasterizer::ResolveSamplerMt(const Gcn::Sampler& raw_ssharp, bool is
         }
     }
     return resolved;
+}
+
+void Rasterizer::InitNullSampledViews() {
+    if (null_sampled_2d_array_view_) {
+        return;
+    }
+    const vk::Device dev = instance.GetDevice();
+    const VmaAllocator alloc = instance.GetAllocator();
+
+    null_sampled_color_img_ = VideoCore::HostImage(dev, alloc);
+    null_sampled_color_img_.Create(vk::ImageCreateInfo{
+        .imageType = vk::ImageType::e2D,
+        .format = vk::Format::eR8G8B8A8Unorm,
+        .extent = {1u, 1u, 1u},
+        .mipLevels = 1u,
+        .arrayLayers = 6u,
+        .samples = vk::SampleCountFlagBits::e1,
+        .tiling = vk::ImageTiling::eOptimal,
+        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+        .initialLayout = vk::ImageLayout::eUndefined,
+    });
+    null_sampled_2d_array_view_ =
+        Check<"create null sampled 2DArray view">(dev.createImageViewUnique({
+            .image = vk::Image(null_sampled_color_img_),
+            .viewType = vk::ImageViewType::e2DArray,
+            .format = vk::Format::eR8G8B8A8Unorm,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 6u},
+        }));
+
+    null_sampled_depth_img_ = VideoCore::HostImage(dev, alloc);
+    null_sampled_depth_img_.Create(vk::ImageCreateInfo{
+        .imageType = vk::ImageType::e2D,
+        .format = vk::Format::eD32Sfloat,
+        .extent = {1u, 1u, 1u},
+        .mipLevels = 1u,
+        .arrayLayers = 6u,
+        .samples = vk::SampleCountFlagBits::e1,
+        .tiling = vk::ImageTiling::eOptimal,
+        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+        .initialLayout = vk::ImageLayout::eUndefined,
+    });
+    null_sampled_depth_2d_view_ =
+        Check<"create null sampled depth 2D view">(dev.createImageViewUnique({
+            .image = vk::Image(null_sampled_depth_img_),
+            .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eD32Sfloat,
+            .subresourceRange = {vk::ImageAspectFlagBits::eDepth, 0u, 1u, 0u, 1u},
+        }));
+    null_sampled_depth_2d_array_view_ =
+        Check<"create null sampled depth 2DArray view">(dev.createImageViewUnique({
+            .image = vk::Image(null_sampled_depth_img_),
+            .viewType = vk::ImageViewType::e2DArray,
+            .format = vk::Format::eD32Sfloat,
+            .subresourceRange = {vk::ImageAspectFlagBits::eDepth, 0u, 1u, 0u, 6u},
+        }));
+
+    const vk::Image c_img = vk::Image(null_sampled_color_img_);
+    const vk::Image d_img = vk::Image(null_sampled_depth_img_);
+    scheduler.Record([c_img, d_img](vk::CommandBuffer cmdbuf) {
+        const vk::ImageSubresourceRange c_rng{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 6u};
+        const vk::ImageSubresourceRange d_rng{vk::ImageAspectFlagBits::eDepth, 0u, 1u, 0u, 6u};
+        const std::array<vk::ImageMemoryBarrier2, 2> to_dst{{
+            {.srcStageMask = vk::PipelineStageFlagBits2::eNone,
+             .srcAccessMask = vk::AccessFlagBits2::eNone,
+             .dstStageMask = vk::PipelineStageFlagBits2::eClear,
+             .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+             .oldLayout = vk::ImageLayout::eUndefined,
+             .newLayout = vk::ImageLayout::eTransferDstOptimal,
+             .image = c_img,
+             .subresourceRange = c_rng},
+            {.srcStageMask = vk::PipelineStageFlagBits2::eNone,
+             .srcAccessMask = vk::AccessFlagBits2::eNone,
+             .dstStageMask = vk::PipelineStageFlagBits2::eClear,
+             .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+             .oldLayout = vk::ImageLayout::eUndefined,
+             .newLayout = vk::ImageLayout::eTransferDstOptimal,
+             .image = d_img,
+             .subresourceRange = d_rng},
+        }};
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 2u, .pImageMemoryBarriers = to_dst.data()});
+        cmdbuf.clearColorImage(c_img, vk::ImageLayout::eTransferDstOptimal,
+                               vk::ClearColorValue{std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}},
+                               c_rng);
+        cmdbuf.clearDepthStencilImage(d_img, vk::ImageLayout::eTransferDstOptimal,
+                                      vk::ClearDepthStencilValue{0.0f, 0u}, d_rng);
+        const std::array<vk::ImageMemoryBarrier2, 2> to_ro{{
+            {.srcStageMask = vk::PipelineStageFlagBits2::eClear,
+             .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+             .dstStageMask = vk::PipelineStageFlagBits2::eAllGraphics |
+                             vk::PipelineStageFlagBits2::eComputeShader,
+             .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+             .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+             .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+             .image = c_img,
+             .subresourceRange = c_rng},
+            {.srcStageMask = vk::PipelineStageFlagBits2::eClear,
+             .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+             .dstStageMask = vk::PipelineStageFlagBits2::eAllGraphics |
+                             vk::PipelineStageFlagBits2::eComputeShader,
+             .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+             .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+             .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+             .image = d_img,
+             .subresourceRange = d_rng},
+        }};
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 2u, .pImageMemoryBarriers = to_ro.data()});
+    });
 }
 
 } // namespace Vulkan

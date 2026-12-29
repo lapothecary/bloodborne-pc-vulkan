@@ -349,11 +349,14 @@ void WindowSDL::ReadHdrLevels() {
             (peak >= 300.0f && peak <= 4000.0f) ? (std::round(peak / 10.0f) * 10.0f) : 1000.0f;
         s.hdr_peak_nits.store(std::clamp(auto_peak, 300.0f, 4000.0f), std::memory_order_relaxed);
     }
-    if (sdr_white >= 80.0f && sdr_white <= 500.0f &&
-        !s.hdr_paper_white_chosen.load(std::memory_order_relaxed)) {
-        const float rounded_white = std::round(sdr_white / 10.0f) * 10.0f;
-        s.hdr_paper_white.store(std::clamp(rounded_white, 80.0f, 500.0f),
-                                std::memory_order_relaxed);
+    if (sdr_white >= 80.0f && sdr_white <= 500.0f) {
+        const float rounded_white = std::clamp(std::round(sdr_white / 10.0f) * 10.0f, 80.0f, 500.0f);
+        if (!s.hdr_paper_white_chosen.load(std::memory_order_relaxed)) {
+            s.hdr_paper_white.store(rounded_white, std::memory_order_relaxed);
+        }
+        if (!s.hdr_ui_nits_chosen.load(std::memory_order_relaxed)) {
+            s.hdr_ui_nits.store(rounded_white, std::memory_order_relaxed);
+        }
     }
     if (hdr_on && peak > 0.0f) {
         std::printf("Display: OS HDR active (SDR white %.0f nits, peak %.0f nits)\n",

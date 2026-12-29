@@ -460,12 +460,34 @@ public:
     }
 
     // Upscalers.
-    /// FSR 4 v07 INT8/DOT4: Float16, Int8, Int16, int8 dot products, linear compute derivatives,
-    /// extended storage image formats.
+    /// AMD RDNA 1 (Navi 10/12/14: RX 5500/5600/5700) lacks native INT8 DP4a (`v_dot4_i32_i8`);
+    /// AMD Windows drivers emulate `shaderIntegerDotProduct` in software, causing 15+ s shader
+    /// compile stalls on FSR 4.
+    [[nodiscard]] bool IsAmdRdna1Gpu() const noexcept {
+        if (properties.vendorID != 0x1002u) {
+            return false;
+        }
+        const u32 id = properties.deviceID;
+        return (id >= 0x7310u && id <= 0x731Fu) || (id >= 0x7340u && id <= 0x734Fu) ||
+               (id >= 0x7360u && id <= 0x736Fu);
+    }
+    /// True when the GPU has genuine hardware INT8 DP4a acceleration (excludes software-emulated
+    /// `shaderIntegerDotProduct` on RDNA 1 / Vega / Polaris / Pascal).
+    [[nodiscard]] bool HasHardwareInt8Dot4() const noexcept {
+        const bool signed_hw = bool(vk13_props.integerDotProduct4x8BitPackedSignedAccelerated) ||
+                               bool(vk13_props.integerDotProduct8BitSignedAccelerated);
+        const bool unsigned_hw =
+            bool(vk13_props.integerDotProduct4x8BitPackedUnsignedAccelerated) ||
+            bool(vk13_props.integerDotProduct8BitUnsignedAccelerated);
+        return signed_hw && unsigned_hw && !IsAmdRdna1Gpu();
+    }
+    /// FSR 4 v07 INT8/DOT4: Float16, Int8, Int16, hardware-accelerated int8 dot products, linear
+    /// compute derivatives, extended storage image formats (override via BB_FSR4_FORCE=1).
     bool IsFsr4Int8Supported() const {
         return vk12_features.shaderFloat16 && vk12_features.shaderInt8 && features.shaderInt16 &&
-               vk13_features.shaderIntegerDotProduct && ext.compute_derivatives &&
-               derivatives_linear && features.shaderStorageImageExtendedFormats;
+               vk13_features.shaderIntegerDotProduct && (fsr4_force || HasHardwareInt8Dot4()) &&
+               ext.compute_derivatives && derivatives_linear &&
+               features.shaderStorageImageExtendedFormats;
     }
     /// FSR 4.1.1: INT8 model passes and VK_VALVE_shader_mixed_float_dot_product.
     bool IsFsr411Supported() const {
@@ -595,6 +617,7 @@ private:
     bool dynamic_depth_clamp_enable = false;
     bool dynamic_rendering_unused_attachments = false;
     bool list_restart = false;
+    bool fsr4_force = false;
     bool patch_list_restart = false;
     bool atomic_float_buffer_minmax = false;
     bool atomic_float_image_minmax = false;

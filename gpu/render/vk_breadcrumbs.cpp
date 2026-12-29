@@ -441,7 +441,8 @@ void Report(const char* title, const char* where) {
             std::fflush(stdout);
             DumpPrograms(stream, id);
         }
-        for (u64 next = id + 2; next <= std::min(last, id + 4); ++next) {
+        const u64 after_start = (value & 1) ? (id + 2) : (id + 1);
+        for (u64 next = after_start; next <= std::min(last, id + 4); ++next) {
             PrintEntry(stream, next, "later");
         }
     }

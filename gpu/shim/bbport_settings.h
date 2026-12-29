@@ -516,9 +516,12 @@ struct Values {
     /// Display peak luminance (nits) for logarithmic PQ roll-off & VK_EXT_hdr_metadata.
     std::atomic<float> hdr_peak_nits{1000.0f};
     std::atomic<bool> hdr_peak_chosen{false};
-    /// Reference diffuse white / HUD luminance (nits) in HDR10 mode.
+    /// Reference diffuse white luminance for the 3D scene (nits, 80..500) in HDR10 mode.
     std::atomic<float> hdr_paper_white{200.0f};
     std::atomic<bool> hdr_paper_white_chosen{false};
+    /// Independent HUD & menu UI luminance (nits, 80..500) in HDR10 mode.
+    std::atomic<float> hdr_ui_nits{200.0f};
+    std::atomic<bool> hdr_ui_nits_chosen{false};
     /// Highlight boost into [paper_white..peak_nits] headroom (0.0 = Off/Ref, 1.0 = High, 1.5 = Max).
     std::atomic<float> hdr_highlight_boost{1.0f};
     /// True pre-tonemap highlight chromaticity preservation (0.0 = filmic white-core, 1.0 = full hue).

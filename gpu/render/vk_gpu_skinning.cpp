@@ -5239,7 +5239,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
     const vk::Pipeline pipe = *compute_pipeline_;
     const vk::PipelineLayout layout = *pipe_layout_;
 
-    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+    scheduler.RecordCrumb({.name = "GpuSkinning:Compute"}, [=](vk::CommandBuffer cmdbuf) {
         if (need_rb_copy) {
             cmdbuf.fillBuffer(stats_dev_h, 0u, sizeof(GpuSkinStatsGpu), 0u);
         }
@@ -6440,7 +6440,8 @@ bool VkGpuSkinningPass::ExecuteShadowMdi(u64 snap_seq, u32 view_idx,
     // Move draws by value into closure for 100% safety under threaded recording (`scheduler.h:311`).
     std::vector<ResolvedShadowDraw> owned_draws = std::move(rv.draws);
 
-    scheduler.Record([=, draws = std::move(owned_draws)](vk::CommandBuffer cmdbuf) {
+    scheduler.RecordCrumb({.name = "GpuSkinning:ShadowMDI"},
+                          [=, draws = std::move(owned_draws)](vk::CommandBuffer cmdbuf) {
         cmdbuf.setViewport(0u, 1u, &vp);
         cmdbuf.setScissor(0u, 1u, &sc);
         cmdbuf.setDepthBias(db_const, db_clamp, db_slope);
@@ -7648,9 +7649,10 @@ void VkGpuSkinningPass::RecordPreparedGbufMdiInline(PreparedGbufMdi& prep) {
     const u32 s_cmask = prep.stencil_compare_mask;
     const u32 s_wmask = prep.stencil_write_mask;
 
-    scheduler.Record([layout, sets012, p_op_back, p_op_none, p_cut_back, p_cut_none, w, h, jitter_x,
-                      jitter_y, s_cmask, s_wmask,
-                      draws = std::move(prep.draws)](vk::CommandBuffer cmdbuf) {
+    scheduler.RecordCrumb({.name = "GpuSkinning:GbufMDI"},
+                          [layout, sets012, p_op_back, p_op_none, p_cut_back, p_cut_none, w, h,
+                           jitter_x, jitter_y, s_cmask, s_wmask,
+                           draws = std::move(prep.draws)](vk::CommandBuffer cmdbuf) {
         const vk::Viewport vp{jitter_x, static_cast<float>(h) + jitter_y,
                               static_cast<float>(w), -static_cast<float>(h), 0.0f, 1.0f};
         const vk::Rect2D sc{{0, 0}, {w, h}};
@@ -8297,8 +8299,9 @@ bool VkGpuSkinningPass::ExecuteVelMdi(u64 snap_seq, const GpuSkinVelRenderTarget
                                             active_vel_draws_.begin() + draw_count);
 
     scheduler.BeginRendering(rs);
-    scheduler.Record([layout, set0, curr_vb, prev_vb, p_back, p_none, w, h,
-                      draws = std::move(draws_copy)](vk::CommandBuffer cmdbuf) {
+    scheduler.RecordCrumb({.name = "GpuSkinning:VelMDI"},
+                          [layout, set0, curr_vb, prev_vb, p_back, p_none, w, h,
+                           draws = std::move(draws_copy)](vk::CommandBuffer cmdbuf) {
         // Unjittered GCN Y-flipped viewport (`Pass 0x2e` runs with jitter = 0, matching `vs 855f61b6`).
         const vk::Viewport vp{0.0f, static_cast<float>(h), static_cast<float>(w),
                               -static_cast<float>(h), 0.0f, 1.0f};

@@ -88,10 +88,10 @@ void main() {
     const bool uv_stream1 = (vflags & 4u) != 0u;
 
     vec2 uv0 = vec2(0.0);
-    if (has_uv) {
+    if (has_uv && uv_off != 0xFFu) {
         const uint64_t uv_base = uv_stream1 ? dd.src_vb1_bda : dd.src_vb0_bda;
         const uint uv_stride = uv_stream1 ? stride1 : stride0;
-        if (uv_base != 0ul) {
+        if (uv_base != 0ul && uv_stride != 0u) {
             const uint64_t uv_addr =
                 uv_base + uint64_t(local_vtx) * uint64_t(uv_stride) + uint64_t(uv_off);
             uv0 = unpack_s16x2_uv(UintPtr(uv_addr).v);

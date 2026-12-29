@@ -767,6 +767,11 @@ void Set(Values& v, const std::string& key, const std::string& value) {
             v.hdr_paper_white = std::clamp(f, 80.0f, 500.0f);
             v.hdr_paper_white_chosen = true;
         }
+    } else if (key == "hdr_ui_nits") {
+        if (f > 0.0f) {
+            v.hdr_ui_nits = std::clamp(f, 80.0f, 500.0f);
+            v.hdr_ui_nits_chosen = true;
+        }
     } else if (key == "hdr_highlight_boost") {
         v.hdr_highlight_boost = std::clamp(f, 0.0f, 1.5f);
     } else if (key == "hdr_color_preserve") {
@@ -1455,6 +1460,7 @@ void Load() {
         {"BB_SSR_QUALITY", "ssr_quality"},          {"BB_TRUE_BLACK_HDR", "true_black_hdr"},
         {"BB_HDR_OUTPUT", "hdr_output"},            {"BB_HDR_NATIVE", "hdr_native"},
         {"BB_HDR_PEAK_NITS", "hdr_peak_nits"},      {"BB_HDR_PAPER_WHITE", "hdr_paper_white"},
+        {"BB_HDR_UI_NITS", "hdr_ui_nits"},
         {"BB_HDR_HIGHLIGHT_BOOST", "hdr_highlight_boost"},
         {"BB_HDR_COLOR_PRESERVE", "hdr_color_preserve"},
         {"BB_HDR_DEBUG", "hdr_debug"},
@@ -1589,8 +1595,10 @@ void ConfigureUpscalerSupport(bool fsr4, bool fsr411) {
             v.upscaler = UpscalerFsr3;
         }
     } else if (requested == UpscalerFsr4 && !v.fsr4_supported) {
-        v.fsr4_problem = "GPU does not support the selected FSR 4 shaders; using FSR 3.1";
-        std::printf("Upscaler: %s unsupported on this GPU; falling back to FSR 3.1 before the first frame\n",
+        v.fsr4_problem =
+            "GPU lacks hardware INT8 dot4 acceleration for FSR 4; using FSR 3.1";
+        std::printf("Upscaler: %s unsupported on this GPU (no hardware INT8 dot4); falling back to "
+                    "FSR 3.1 before the first frame\n",
                     UpscalerName(requested));
         v.upscaler = UpscalerFsr3;
     }
@@ -1976,6 +1984,9 @@ void Save() {
     }
     if (v.hdr_paper_white_chosen.load(std::memory_order_relaxed)) {
         put("hdr_paper_white", std::to_string(int(std::lround(v.hdr_paper_white.load()))));
+    }
+    if (v.hdr_ui_nits_chosen.load(std::memory_order_relaxed)) {
+        put("hdr_ui_nits", std::to_string(int(std::lround(v.hdr_ui_nits.load()))));
     }
     {
         char hb_buf[16];

@@ -138,6 +138,38 @@
       "defaults": { "hdr_output": "0" }
     },
     {
+      "id": "hdr_paper_white",
+      "label": "HDR Paper White",
+      "help": "Reference diffuse white level for the 3D scene in HDR10 (nits), independent of Peak Brightness and UI Brightness.",
+      "group": "Display",
+      "choices": [
+        { "label": "100 nits", "set": { "hdr_paper_white": "100" } },
+        { "label": "140 nits", "set": { "hdr_paper_white": "140" } },
+        { "label": "180 nits", "set": { "hdr_paper_white": "180" } },
+        { "label": "200 nits", "set": { "hdr_paper_white": "200" } },
+        { "label": "250 nits", "set": { "hdr_paper_white": "250" } },
+        { "label": "300 nits", "set": { "hdr_paper_white": "300" } },
+        { "label": "400 nits", "set": { "hdr_paper_white": "400" } }
+      ],
+      "defaults": { "hdr_paper_white": "200" }
+    },
+    {
+      "id": "hdr_ui_nits",
+      "label": "HDR UI Brightness",
+      "help": "Independent brightness for HUD, menus, and text in HDR10 (nits).",
+      "group": "Display",
+      "choices": [
+        { "label": "100 nits", "set": { "hdr_ui_nits": "100" } },
+        { "label": "140 nits", "set": { "hdr_ui_nits": "140" } },
+        { "label": "180 nits", "set": { "hdr_ui_nits": "180" } },
+        { "label": "200 nits", "set": { "hdr_ui_nits": "200" } },
+        { "label": "250 nits", "set": { "hdr_ui_nits": "250" } },
+        { "label": "300 nits", "set": { "hdr_ui_nits": "300" } },
+        { "label": "400 nits", "set": { "hdr_ui_nits": "400" } }
+      ],
+      "defaults": { "hdr_ui_nits": "200" }
+    },
+    {
       "id": "hdr_highlight_boost",
       "label": "HDR Highlight Boost",
       "help": "Boosts moonlight, torches, and bonfires toward your display's peak HDR brightness without lifting shadows or UI.",

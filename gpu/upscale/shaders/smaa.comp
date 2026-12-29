@@ -26,8 +26,15 @@ layout(push_constant) uniform Constants {
 #endif
 
 #if PASS == 0
-layout(binding = 0) uniform sampler2D color_tex; // gamma-space colour (UNORM view)
+layout(binding = 0) uniform sampler2D color_tex; // SDR gamma-space UNORM or linear FP16 HDR
 layout(binding = 1, rgba8) uniform writeonly image2D edges_img;
+#ifdef HDR_FP16
+float SmaaHdrLuma(vec3 rgb) {
+    const vec3 c = max(rgb, vec3(0.0));
+    const vec3 p = sqrt(c / (vec3(1.0) + c));
+    return dot(p, vec3(0.2126, 0.7152, 0.0722));
+}
+#endif
 #elif PASS == 1
 layout(binding = 0) uniform sampler2D edges_tex;
 layout(binding = 1, rgba8) uniform writeonly image2D weights_img;
@@ -35,13 +42,33 @@ layout(binding = 2) uniform sampler2D area_tex;
 layout(binding = 3) uniform sampler2D search_tex; // point sampling
 #elif PASS == 2
 layout(binding = 0) uniform sampler2D color_tex;
+#ifdef HDR_FP16
+layout(binding = 1, rgba16f) uniform writeonly image2D output_img;
+#else
 layout(binding = 1, rgba8) uniform writeonly image2D output_img;
+#endif
 layout(binding = 2) uniform sampler2D weights_tex;
 #else
 layout(binding = 0) uniform sampler2D current_tex;
+#ifdef HDR_FP16
+layout(binding = 1, rgba16f) uniform writeonly image2D resolve_img;
+#else
 layout(binding = 1, rgba8) uniform writeonly image2D resolve_img;
+#endif
 layout(binding = 2) uniform sampler2D previous_tex;
 layout(binding = 3) uniform sampler2D motion_tex; // RG16F pixels (previous - current), point sampled
+
+#ifdef HDR_FP16
+vec3 CompressHdr(vec3 c) {
+    const vec3 p = max(c, vec3(0.0));
+    return p / (vec3(1.0) + p);
+}
+
+vec3 ExpandHdr(vec3 c) {
+    const vec3 p = clamp(c, vec3(0.0), vec3(0.9999));
+    return p / max(vec3(1.0) - p, vec3(1e-4));
+}
+#endif
 
 vec3 toYCoCg(vec3 c) {
     return vec3(dot(c, vec3(0.25, 0.5, 0.25)),
@@ -73,7 +100,29 @@ void main() {
 #if PASS == 0
     vec4 offset[3];
     SMAAEdgeDetectionVS(texcoord, offset);
+#ifdef HDR_FP16
+    // Perceptual-luma SMAA Ultra edge detection directly on unclipped FP16 HDR radiance.
+    const float L = SmaaHdrLuma(textureLod(color_tex, texcoord, 0.0).rgb);
+    const float Lleft = SmaaHdrLuma(textureLod(color_tex, offset[0].xy, 0.0).rgb);
+    const float Ltop = SmaaHdrLuma(textureLod(color_tex, offset[0].zw, 0.0).rgb);
+    vec4 delta;
+    delta.xy = abs(L - vec2(Lleft, Ltop));
+    vec2 edges = step(vec2(SMAA_THRESHOLD), delta.xy);
+    if (dot(edges, vec2(1.0)) > 0.0) {
+        const float Lright = SmaaHdrLuma(textureLod(color_tex, offset[1].xy, 0.0).rgb);
+        const float Lbottom = SmaaHdrLuma(textureLod(color_tex, offset[1].zw, 0.0).rgb);
+        delta.zw = abs(L - vec2(Lright, Lbottom));
+        vec2 maxDelta = max(delta.xy, delta.zw);
+        const float Lleftleft = SmaaHdrLuma(textureLod(color_tex, offset[2].xy, 0.0).rgb);
+        const float Ltoptop = SmaaHdrLuma(textureLod(color_tex, offset[2].zw, 0.0).rgb);
+        delta.zw = abs(vec2(Lleft, Ltop) - vec2(Lleftleft, Ltoptop));
+        maxDelta = max(maxDelta.xy, delta.zw);
+        const float finalDelta = max(maxDelta.x, maxDelta.y);
+        edges.xy *= step(vec2(finalDelta), SMAA_LOCAL_CONTRAST_ADAPTATION_FACTOR * delta.xy);
+    }
+#else
     const vec2 edges = SMAALumaEdgeDetectionPS(texcoord, offset, color_tex);
+#endif
     imageStore(edges_img, pixel, vec4(edges, 0.0, 0.0));
 #elif PASS == 1
     vec2 pixcoord;
@@ -87,22 +136,23 @@ void main() {
     SMAANeighborhoodBlendingVS(texcoord, offset);
     imageStore(output_img, pixel, SMAANeighborhoodBlendingPS(texcoord, offset, color_tex, weights_tex));
 #else
-    const vec3 current = texelFetch(current_tex, pixel, 0).rgb;
+    const vec3 current = textureLod(current_tex, texcoord, 0.0).rgb;
     if (subsample.x > 0.5) {
         imageStore(resolve_img, pixel, vec4(current, 1.0));
         return;
     }
 
-    // 5-tap cross velocity dilation: picks foreground motion on thin fences/foliage and
-    // measures local velocity divergence to attenuate disocclusions (CryEngine SMAA T2x).
-    const ivec2 offsets[5] = ivec2[5](ivec2(0, 0), ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-    const vec2 center_motion = texelFetch(motion_tex, pixel, 0).rg;
+    // 5-tap cross velocity dilation (zero OpImageFetch — normalized textureLod): picks foreground
+    // motion on thin fences/foliage and attenuates disocclusions (CryEngine SMAA T2x).
+    const vec2 offsets[5] = vec2[5](vec2(0.0, 0.0), vec2(-1.0, 0.0), vec2(1.0, 0.0),
+                                    vec2(0.0, -1.0), vec2(0.0, 1.0));
+    const vec2 center_motion = textureLod(motion_tex, texcoord, 0.0).rg;
     vec2 best_motion = center_motion;
     float best_len2 = dot(center_motion, center_motion);
     float max_vel_diff = 0.0;
     for (int i = 1; i < 5; ++i) {
-        const ivec2 q = clamp(pixel + offsets[i], ivec2(0), size - 1);
-        const vec2 m = texelFetch(motion_tex, q, 0).rg;
+        const vec2 quv = clamp(texcoord + offsets[i] * metrics.xy, vec2(0.0), vec2(1.0));
+        const vec2 m = textureLod(motion_tex, quv, 0.0).rg;
         const float len2 = dot(m, m);
         if (len2 > best_len2) {
             best_len2 = len2;
@@ -125,8 +175,14 @@ void main() {
     vec3 y_max = vec3(-1e9);
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
-            const ivec2 q = clamp(pixel + ivec2(dx, dy), ivec2(0), size - 1);
-            const vec3 y = toYCoCg(texelFetch(current_tex, q, 0).rgb);
+            const vec2 quv = clamp(texcoord + vec2(float(dx), float(dy)) * metrics.xy,
+                                   vec2(0.0), vec2(1.0));
+            const vec3 sample_rgb = textureLod(current_tex, quv, 0.0).rgb;
+#ifdef HDR_FP16
+            const vec3 y = toYCoCg(CompressHdr(sample_rgb));
+#else
+            const vec3 y = toYCoCg(sample_rgb);
+#endif
             m1 += y;
             m2 += y * y;
             y_min = min(y_min, y);
@@ -139,12 +195,16 @@ void main() {
     const vec3 box_max = min(y_max, mean + 1.0 * sigma);
 
     const vec3 prev_rgb = textureLod(previous_tex, prev_uv, 0.0).rgb;
-    const vec3 prev_clipped = clamp(fromYCoCg(clipToBox(toYCoCg(prev_rgb), box_min, box_max)), 0.0, 1.0);
-
-    // True 2x temporal resolve (50% current SMAA Ultra + 50% reprojected previous SMAA Ultra),
-    // attenuated at silhouette velocity discontinuities for zero ghosting.
     const float weight = 0.5 * clamp(1.0 - max_vel_diff * 0.25, 0.0, 1.0);
+#ifdef HDR_FP16
+    const vec3 cur_c = CompressHdr(current);
+    const vec3 prev_c = clamp(fromYCoCg(clipToBox(toYCoCg(CompressHdr(prev_rgb)), box_min, box_max)),
+                              0.0, 0.9999);
+    const vec3 resolved = max(ExpandHdr(mix(cur_c, prev_c, weight)), vec3(0.0));
+#else
+    const vec3 prev_clipped = clamp(fromYCoCg(clipToBox(toYCoCg(prev_rgb), box_min, box_max)), 0.0, 1.0);
     const vec3 resolved = mix(current, prev_clipped, weight);
+#endif
     imageStore(resolve_img, pixel, vec4(resolved, 1.0));
 #endif
 }

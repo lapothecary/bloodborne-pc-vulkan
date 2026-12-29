@@ -2123,6 +2123,15 @@ private:
     bool cmb_albedo_fuse_logged = false;
     bool cmb_albedo_mat_logged = false;
     void OnDirectClearImageForCmbAlbedo(VideoCore::ImageId image_id);
+
+    // Real 1x1x6 zeroed dummy sampled views bound in place of VK_NULL_HANDLE on null T# array/depth
+    // descriptors so OpImageQuerySizeLod (`textureSize`) is 100% spec-legal on AMD RDNA 4 LLPC.
+    VideoCore::HostImage null_sampled_color_img_;
+    vk::UniqueImageView null_sampled_2d_array_view_;
+    VideoCore::HostImage null_sampled_depth_img_;
+    vk::UniqueImageView null_sampled_depth_2d_view_;
+    vk::UniqueImageView null_sampled_depth_2d_array_view_;
+    void InitNullSampledViews();
 };
 
 /// Step 1 Fire/SFX Remaster diagnostic: records all 1-MRT forward/VFX/blended draws over a short

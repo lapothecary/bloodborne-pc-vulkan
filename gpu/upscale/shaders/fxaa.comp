@@ -12,10 +12,23 @@ layout(push_constant) uniform Constants {
 };
 
 layout(binding = 0) uniform sampler2D color_tex;
+#ifdef HDR_FP16
+layout(binding = 1, rgba16f) uniform writeonly image2D output_img;
+#else
 layout(binding = 1, rgba8) uniform writeonly image2D output_img;
+#endif
 
 float FxaaLuma(vec3 rgb) {
+#ifdef HDR_FP16
+    // Perceptual Reinhard + gamma ~2.0 compression strictly for luma edge detection so 1000-nit
+    // Moonlight limbs and dark Yharnam edges share exact FXAA 3.11 sensitivity while final
+    // bilinear blending reads unclipped FP16 radiance directly (zero halos, full stone sparkles).
+    const vec3 c = max(rgb, vec3(0.0));
+    const vec3 p = sqrt(c / (vec3(1.0) + c));
+    return dot(p, vec3(0.299, 0.587, 0.114));
+#else
     return dot(rgb, vec3(0.299, 0.587, 0.114));
+#endif
 }
 
 void main() {

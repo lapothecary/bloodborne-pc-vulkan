@@ -128,7 +128,7 @@ ImVec4 HdrAwareColor(ImVec4 c) {
     if (!cfg.hdr_swapchain_active.load(std::memory_order_relaxed)) {
         return c;
     }
-    const float pw = std::clamp(cfg.hdr_paper_white.load(std::memory_order_relaxed), 80.0f, 500.0f);
+    const float pw = std::clamp(cfg.hdr_ui_nits.load(std::memory_order_relaxed), 80.0f, 500.0f);
     auto srgb_to_lin = [](float x) -> float {
         x = std::clamp(x, 0.0f, 1.0f);
         return x <= 0.04045f ? x / 12.92f : std::pow((x + 0.055f) / 1.055f, 2.4f);

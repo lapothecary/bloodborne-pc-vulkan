@@ -144,11 +144,11 @@ void main() {
 
     vec2 uv0 = vec2(0.0);
     vec2 uv1 = vec2(0.0);
-    if (has_uv) {
+    if (has_uv && uv_off != 0xFFu) {
         const uint64_t uv_base =
             uv_stream1 ? draw_descs[draw_idx].src_vb1_bda : draw_descs[draw_idx].src_vb0_bda;
         const uint uv_stride = uv_stream1 ? stride1 : stride0;
-        if (uv_base != 0ul) {
+        if (uv_base != 0ul && uv_stride != 0u) {
             const uint64_t uv_addr =
                 uv_base + uint64_t(local_vtx) * uint64_t(uv_stride) + uint64_t(uv_off);
             if (uv_is_pair) {
@@ -166,7 +166,7 @@ void main() {
         const uint64_t col_base =
             color_stream1 ? draw_descs[draw_idx].src_vb1_bda : draw_descs[draw_idx].src_vb0_bda;
         const uint col_stride = color_stream1 ? stride1 : stride0;
-        if (col_base != 0ul) {
+        if (col_base != 0ul && col_stride != 0u) {
             const uint64_t col_addr =
                 col_base + uint64_t(local_vtx) * uint64_t(col_stride) + uint64_t(col_off);
             vert_col = unpackUnorm4x8(UintPtr(col_addr).v);

@@ -646,7 +646,7 @@ ImU32 SwapchainCol32(u8 r, u8 g, u8 b, float alpha) {
     if (!cfg.hdr_swapchain_active.load(std::memory_order_relaxed)) {
         return IM_COL32(r, g, b, static_cast<int>(af * 255.0f + 0.5f));
     }
-    const float pw = std::clamp(cfg.hdr_paper_white.load(std::memory_order_relaxed), 80.0f, 500.0f);
+    const float pw = std::clamp(cfg.hdr_ui_nits.load(std::memory_order_relaxed), 80.0f, 500.0f);
     auto srgb_to_lin = [](float x) -> float {
         x = std::clamp(x, 0.0f, 1.0f);
         return x <= 0.04045f ? x / 12.92f : std::pow((x + 0.055f) / 1.055f, 2.4f);
@@ -1904,7 +1904,7 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
         }
         const auto& cfg = BbSettings::Get();
         const bool hdr_on = cfg.hdr_swapchain_active.load(std::memory_order_relaxed);
-        const float pw = std::clamp(cfg.hdr_paper_white.load(std::memory_order_relaxed), 80.0f, 500.0f);
+        const float pw = std::clamp(cfg.hdr_ui_nits.load(std::memory_order_relaxed), 80.0f, 500.0f);
         if (hdr_on != last_hdr_active || (hdr_on && std::abs(pw - last_hdr_pw) > 1.0f)) {
             if (!hdr_on) {
                 std::memcpy(style.Colors, sdr_colors, sizeof(sdr_colors));

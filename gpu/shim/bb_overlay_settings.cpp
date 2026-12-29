@@ -428,11 +428,23 @@ void DrawDisplayAndFrameRateSection(BbSettings::Values& s) {
         float paper_white = s.hdr_paper_white.load(std::memory_order_relaxed);
         ImGui::SetNextItemWidth(220.0f * base_scale);
         if (ImGui::SliderFloat(
-                BbSettings::MenuText("Paper White / UI (nits)", "Белый / интерфейс (нит)"),
+                BbSettings::MenuText("HDR Paper White (nits)", "Базовый белый HDR (нит)"),
                 &paper_white, 80.0f, 500.0f, "%.0f nit")) {
             paper_white = std::round(std::clamp(paper_white, 80.0f, 500.0f) / 10.0f) * 10.0f;
             s.hdr_paper_white.store(paper_white, std::memory_order_relaxed);
             s.hdr_paper_white_chosen.store(true, std::memory_order_relaxed);
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            BbSettings::Save();
+        }
+        float ui_nits = s.hdr_ui_nits.load(std::memory_order_relaxed);
+        ImGui::SetNextItemWidth(220.0f * base_scale);
+        if (ImGui::SliderFloat(
+                BbSettings::MenuText("HDR UI Brightness (nits)", "Яркость интерфейса HDR (нит)"),
+                &ui_nits, 80.0f, 500.0f, "%.0f nit")) {
+            ui_nits = std::round(std::clamp(ui_nits, 80.0f, 500.0f) / 10.0f) * 10.0f;
+            s.hdr_ui_nits.store(ui_nits, std::memory_order_relaxed);
+            s.hdr_ui_nits_chosen.store(true, std::memory_order_relaxed);
         }
         if (ImGui::IsItemDeactivatedAfterEdit()) {
             BbSettings::Save();

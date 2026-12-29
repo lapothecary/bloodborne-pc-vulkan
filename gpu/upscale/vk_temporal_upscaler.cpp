@@ -2982,12 +2982,12 @@ bool TemporalUpscaler::SharpenLdrWanted() const noexcept {
         return false;
     }
     // Under True Native HDR10 (hdr == 3) without a temporal upscaler or post-LDR AA,
-    // Presenter::EncodePass sharpens the pre-HUD HDR scene from pre_hud_sdr_tex so HUD masking
-    // stays bit-exact. When post-LDR AA (FXAA/SMAA) is active, NativePostFX disables hdr==3
-    // (falling back to ITMO hdr==2 where EncodePass sharpen is 0), so run LDR RCAS here.
+    // Under True Pre-Tonemap Native HDR10 (hdr == 3), Presenter::EncodePass runs highlight-safe
+    // sharpening from pre_hud_sdr_tex without touching HUD or clipping FP16 highlights (works
+    // identically with AA Off and native FP16 HDR FXAA/SMAA).
     if (BbSettings::NativePostFxActive() &&
         s.hdr_swapchain_active.load(std::memory_order_relaxed) &&
-        s.hdr_native.load(std::memory_order_relaxed) && !PostLdrAaWanted()) {
+        s.hdr_native.load(std::memory_order_relaxed)) {
         return false;
     }
     return camera_motion.Ready();
@@ -3127,7 +3127,17 @@ vk::Image TemporalUpscaler::RunSmaa(VideoCore::ImageId color_id, bool proxy) {
         runtime.FlushBarriers();
     }
     if (is_fxaa) {
-        return smaa->RecordFxaa(view, layout, w, h) ? smaa->Output() : vk::Image{};
+        const bool ok_sdr = smaa->RecordFxaa(view, layout, w, h);
+        if (native_postfx && native_postfx->HasPendingNativeHdr()) {
+            vk::ImageView nhdr_view{};
+            vk::Extent2D nhdr_ext{};
+            if (native_postfx->GetPendingNativeHdr(nhdr_view, nhdr_ext) &&
+                smaa->RecordFxaaHdr(nhdr_view, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                    nhdr_ext.width, nhdr_ext.height)) {
+                native_postfx->SetPendingNativeHdrAaView(smaa->HdrOutputView(), nhdr_ext);
+            }
+        }
+        return ok_sdr ? smaa->Output() : vk::Image{};
     }
     if (temporal) {
         if (!smaa->PrepareMotion(w, h)) {
@@ -3139,6 +3149,20 @@ vk::Image TemporalUpscaler::RunSmaa(VideoCore::ImageId color_id, bool proxy) {
     const u32 subsample_phase =
         (temporal && jitter[0] != 0.0f) ? (jitter[0] < 0.0f ? 1u : 2u) : 0u;
     if (smaa->Record(view, layout, w, h, temporal, frame_reset, subsample_phase)) {
+        if (native_postfx && native_postfx->HasPendingNativeHdr()) {
+            vk::ImageView nhdr_view{};
+            vk::Extent2D nhdr_ext{};
+            if (native_postfx->GetPendingNativeHdr(nhdr_view, nhdr_ext)) {
+                const bool hdr_temporal =
+                    temporal && (nhdr_ext.width == w) && (nhdr_ext.height == h);
+                if (smaa->RecordHdr(nhdr_view, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                    nhdr_ext.width, nhdr_ext.height, hdr_temporal, frame_reset,
+                                    subsample_phase,
+                                    hdr_temporal ? smaa->MotionView() : vk::ImageView{})) {
+                    native_postfx->SetPendingNativeHdrAaView(smaa->HdrOutputView(), nhdr_ext);
+                }
+            }
+        }
         if (temporal) {
             reset = false;
             dispatched_last_frame = true;

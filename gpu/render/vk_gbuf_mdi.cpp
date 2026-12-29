@@ -455,7 +455,7 @@ void VkGbufMdiPass::RecordPointLightHiZCull(const GbufMdiFrameSubmit& frame,
     const vk::ImageView hiz_view = hiz_full_view_;
     const vk::Buffer ring_buf = pl_hiz_ring_buf_;
 
-    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+    scheduler.RecordCrumb({.name = "GbufMdi:PointLightHiZ"}, [=](vk::CommandBuffer cmdbuf) {
         const vk::MemoryBarrier2 host_to_cs{
             .srcStageMask = vk::PipelineStageFlagBits2::eHost,
             .srcAccessMask = vk::AccessFlagBits2::eHostWrite,
@@ -1106,7 +1106,7 @@ void VkGbufMdiPass::RecordHiZBuild(vk::Image depth_image, vk::ImageView depth_sa
     const bool was_in_read_layout = hiz_pyramid_in_read_layout_;
     const u32 max_mip = dims.mip_count - 1u;
 
-    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+    scheduler.RecordCrumb({.name = "GbufMdi:HiZBuild"}, [=](vk::CommandBuffer cmdbuf) {
         // 1. Transition live depth target (`depth_layout -> eShaderReadOnlyOptimal`, ALL aspects
         //    so D32S8 layout stays unified with zero VUID-09601/03319) and Hi-Z pyramid (`-> eGeneral`).
         const std::array<vk::ImageMemoryBarrier2, 2> pre_barriers{{
@@ -2206,7 +2206,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
     const vk::Buffer bisect_pins_buf = bisect_pins_buf_;
     const bool p1_needs_transfer = need_rb_copy && (!run_phase2_hiz || !can_render_active);
 
-    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+    scheduler.RecordCrumb({.name = "GbufMdi:CullP1"}, [=](vk::CommandBuffer cmdbuf) {
         // Step 4.1c + B2-3 + W4-3: On stationary no-readback frames only zero Phase-1 draw counts
         // `[0..45]` (184 B, skipping `updateBuffer`); otherwise zero full draw_counts + Phase-2 init.
         if (skip_stationary_hiz_and_p2 && !need_rb_copy) {
@@ -2381,7 +2381,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             .max_draws_per_bucket = ring.max_draws_per_bucket,
             .num_buckets = kNumGbufMdiBuckets,
         };
-        scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        scheduler.RecordCrumb({.name = "GbufMdi:SortP1"}, [=](vk::CommandBuffer cmdbuf) {
             const std::array<vk::DescriptorBufferInfo, 6> sort_bufs{{
                 {mesh_hot_buf, 0u, VK_WHOLE_SIZE},
                 {inst_buf, 0u, VK_WHOLE_SIZE},
@@ -2504,7 +2504,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             }
 
             scheduler.BeginRendering(depth_rs);
-            scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+            scheduler.RecordCrumb({.name = prof_label}, [=](vk::CommandBuffer cmdbuf) {
                 const vk::Viewport vp{jitter_x, static_cast<float>(h) + jitter_y,
                                       static_cast<float>(w), -static_cast<float>(h), 0.0f, 1.0f};
                 const vk::Rect2D sc{{0, 0}, {w, h}};
@@ -2651,7 +2651,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             }
 
             scheduler.BeginRendering(rs);
-            scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+            scheduler.RecordCrumb({.name = prof_label}, [=](vk::CommandBuffer cmdbuf) {
                 // Exact PS4 GCN Y-flipped viewport (`height = -h`, paired with `FrontFace::eCounterClockwise`)
                 // plus exact temporal-upscaler sub-pixel jitter (matches `raster_state.cpp:285-288`).
                 const vk::Viewport vp{jitter_x, static_cast<float>(h) + jitter_y,
@@ -2811,7 +2811,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                         .bisect_pin_count = 0u,
                     };
 
-                    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+                    scheduler.RecordCrumb({.name = "GbufMdi:CullP2"}, [=](vk::CommandBuffer cmdbuf) {
                         const std::array<vk::MemoryBarrier2, 2> pre_p2_barriers{{
                             {
                                 .srcStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |

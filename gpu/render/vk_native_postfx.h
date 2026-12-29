@@ -74,12 +74,17 @@ public:
         vk::Extent2D pre_hud_extent{};     ///< Extent of pre_hud_view (matches Presenter source_size)
         bool valid = false;
         bool had_3d_scene = false;         ///< True whenever NativePostFX rendered a 3D frame this flip
-        bool pre_hud_post_processed = false; ///< True when FXAA/SMAA/RCAS/blit ran on pre_hud_view
+        bool pre_hud_post_processed = false; ///< True when FXAA/SMAA/RCAS/blit ran on pre_hud_view without FP16 HDR AA
+        bool native_hdr_aa_applied = false;  ///< True when FP16 FXAA/SMAA ran directly on native_hdr_tex
     };
     /// Lock-free fast check (1 relaxed atomic load, 0.000 ms in SDR) for TemporalUpscaler pre-HUD hook.
     [[nodiscard]] bool HasPendingNativeHdr() const noexcept {
         return pending_native_hdr_fast.load(std::memory_order_relaxed);
     }
+    /// Reads the pending unclipped FP16 HDR view & extent for native FP16 FXAA/SMAA.
+    [[nodiscard]] bool GetPendingNativeHdr(vk::ImageView& out_view, vk::Extent2D& out_extent);
+    /// Replaces the pending FP16 HDR view with an FP16 anti-aliased output (bypassing 8-bit AA blend).
+    void SetPendingNativeHdrAaView(vk::ImageView aa_hdr_view, vk::Extent2D aa_extent);
     /// Snapshots the finished pre-HUD SDR frame (after FXAA/SMAA/RCAS/blit, right before Scaleform
     /// HUD draws) so pixel-exact HUD isolation works across all AA modes and output resolutions.
     void CapturePreHudSnapshot(vk::Image src_img, vk::ImageLayout src_layout, u32 width, u32 height,

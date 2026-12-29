@@ -472,6 +472,7 @@ enum DisplayItem : int {
     DispItemHdr10,
     DispItemHdrPeak,
     DispItemHdrPaperWhite,
+    DispItemHdrUi,
     DispItemHdrBoost,
     DispItemTrueBlack,
     DispItemDisplayHud,
@@ -494,12 +495,12 @@ enum DisplayItem : int {
     DispItemClothPhysics,
     TotalDisplayItems
 };
-constexpr int DisplayPageItemCount = DispItemAntiAliasing; // 15 items (0..14)
-constexpr int GraphicsPageFirstItem = DispItemAntiAliasing; // 15
+constexpr int DisplayPageItemCount = DispItemAntiAliasing; // 16 items (0..15)
+constexpr int GraphicsPageFirstItem = DispItemAntiAliasing; // 16
 constexpr int GraphicsPageMaxItems = TotalDisplayItems - GraphicsPageFirstItem; // up to 13 items
 constexpr int kHdrPeakSteps[] = {0, 400, 500, 600, 700, 800, 900, 1000, 1200, 1500, 2000, 3000, 4000};
 constexpr int kHdrPeakCount = int(sizeof(kHdrPeakSteps) / sizeof(kHdrPeakSteps[0]));
-constexpr int kHdrPaperWhiteSteps[] = {100, 140, 180, 200, 220, 250, 280, 320, 360, 400, 450, 500};
+constexpr int kHdrPaperWhiteSteps[] = {80, 100, 120, 140, 160, 180, 200, 220, 250, 280, 320, 360, 400, 450, 500};
 constexpr int kHdrPaperWhiteCount = int(sizeof(kHdrPaperWhiteSteps) / sizeof(kHdrPaperWhiteSteps[0]));
 constexpr float kHdrBoostSteps[] = {0.0f, 0.40f, 0.70f, 1.00f, 1.40f};
 constexpr const char* kHdrBoostEn[] = {"Off (0%)", "Low (40%)", "Medium (70%)", "High (100%)", "Max (140%)"};
@@ -3154,7 +3155,25 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
 
     if (item_idx == DispItemHdrPaperWhite) {
         const float cur = s.hdr_paper_white.load(std::memory_order_relaxed);
-        int best = 3; // 200 nits default
+        int best = 6; // 200 nits default
+        float best_diff = 1e9f;
+        for (int i = 0; i < kHdrPaperWhiteCount; ++i) {
+            const std::string en = fmt::format("{} nits", kHdrPaperWhiteSteps[i]);
+            const std::string ru = fmt::format("{} нит", kHdrPaperWhiteSteps[i]);
+            add_choice(en.c_str(), ru.c_str());
+            const float diff = std::abs(float(kHdrPaperWhiteSteps[i]) - cur);
+            if (diff < best_diff) {
+                best_diff = diff;
+                best = i;
+            }
+        }
+        out_selected_idx = best;
+        return;
+    }
+
+    if (item_idx == DispItemHdrUi) {
+        const float cur = s.hdr_ui_nits.load(std::memory_order_relaxed);
+        int best = 6; // 200 nits default
         float best_diff = 1e9f;
         for (int i = 0; i < kHdrPaperWhiteCount; ++i) {
             const std::string en = fmt::format("{} nits", kHdrPaperWhiteSteps[i]);
@@ -3542,11 +3561,23 @@ void RefreshDisplaySlotTexts(int slot) {
     }
 
     if (item_idx == DispItemHdrPaperWhite) {
-        SetDynamic(name_id, "HDR UI Brightness", "Яркость UI (HDR)");
+        SetDynamic(name_id, "HDR Paper White", "Базовый белый HDR");
         SetDynamic(help_id,
-                   "HDR10 paper-white & HUD brightness in nits (independent of Peak Brightness)",
-                   "Базовая яркость интерфейса и белого в HDR10 (независимо от пиковой яркости)");
+                   "Overall 3D scene diffuse white level in nits (independent of Peak Brightness and UI Brightness)",
+                   "Базовая яркость 3D-сцены в нитах (независимо от пиковой яркости и яркости интерфейса)");
         const int nits = int(std::lround(s.hdr_paper_white.load(std::memory_order_relaxed)));
+        const std::string en = fmt::format("{} nits", nits);
+        const std::string ru = fmt::format("{} нит", nits);
+        SetDynamic(val_id, en.c_str(), ru.c_str());
+        return;
+    }
+
+    if (item_idx == DispItemHdrUi) {
+        SetDynamic(name_id, "HDR UI Brightness", "Яркость интерфейса HDR");
+        SetDynamic(help_id,
+                   "HUD, menus, and text brightness in nits (independent of 3D scene Paper White and Peak Brightness)",
+                   "Отдельная яркость HUD, меню и текста в нитах (независимо от сцены и пиковой яркости)");
+        const int nits = int(std::lround(s.hdr_ui_nits.load(std::memory_order_relaxed)));
         const std::string en = fmt::format("{} nits", nits);
         const std::string ru = fmt::format("{} нит", nits);
         SetDynamic(val_id, en.c_str(), ru.c_str());
@@ -4066,6 +4097,19 @@ void ApplyDisplaySlotChoiceIndex(u8* row, int slot, int choice_idx) {
         if (std::abs(s.hdr_paper_white.load(std::memory_order_relaxed) - nits) > 0.5f) {
             s.hdr_paper_white.store(nits, std::memory_order_relaxed);
             s.hdr_paper_white_chosen.store(true, std::memory_order_relaxed);
+            BbSettings::Save();
+        }
+        RefreshDisplaySlotTexts(slot);
+        UpdateDisplaySlotRowDisplay(row, slot);
+        return;
+    }
+
+    if (item_idx == DispItemHdrUi) {
+        const int idx = std::clamp(choice_idx, 0, kHdrPaperWhiteCount - 1);
+        const float nits = float(kHdrPaperWhiteSteps[idx]);
+        if (std::abs(s.hdr_ui_nits.load(std::memory_order_relaxed) - nits) > 0.5f) {
+            s.hdr_ui_nits.store(nits, std::memory_order_relaxed);
+            s.hdr_ui_nits_chosen.store(true, std::memory_order_relaxed);
             BbSettings::Save();
         }
         RefreshDisplaySlotTexts(slot);
@@ -5719,6 +5763,8 @@ void ResetDisplayPageToDefaults() {
         s.hdr_peak_chosen.store(false, std::memory_order_relaxed);
         s.hdr_paper_white.store(200.0f, std::memory_order_relaxed);
         s.hdr_paper_white_chosen.store(false, std::memory_order_relaxed);
+        s.hdr_ui_nits.store(200.0f, std::memory_order_relaxed);
+        s.hdr_ui_nits_chosen.store(false, std::memory_order_relaxed);
         s.hdr_highlight_boost.store(1.0f, std::memory_order_relaxed);
         s.hdr_color_preserve.store(0.80f, std::memory_order_relaxed);
         s.hdr_compare.store(false, std::memory_order_relaxed);

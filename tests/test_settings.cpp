@@ -291,11 +291,14 @@ int main() {
     // Pre-Tonemap Native HDR10 settings round-trip + runtime-only Compare/Debug non-persistence.
     assert(std::abs(s.hdr_highlight_boost.load() - 1.0f) < 1e-3f);
     assert(std::abs(s.hdr_paper_white.load() - 200.0f) < 1e-3f);
+    assert(std::abs(s.hdr_ui_nits.load() - 200.0f) < 1e-3f);
     s.hdr_native = false;
     s.hdr_peak_nits = 1400.0f;
     s.hdr_peak_chosen = true;
     s.hdr_paper_white = 260.0f;
     s.hdr_paper_white_chosen = true;
+    s.hdr_ui_nits = 140.0f;
+    s.hdr_ui_nits_chosen = true;
     s.hdr_highlight_boost = 1.40f;
     s.hdr_color_preserve = 0.65f;
     s.hdr_compare = true;
@@ -304,6 +307,7 @@ int main() {
     s.hdr_native = true;
     s.hdr_peak_nits = 1000.0f;
     s.hdr_paper_white = 200.0f;
+    s.hdr_ui_nits = 200.0f;
     s.hdr_highlight_boost = 1.0f;
     s.hdr_color_preserve = 0.80f;
     s.hdr_compare = false;
@@ -312,10 +316,17 @@ int main() {
     assert(!s.hdr_native.load());
     assert(std::abs(s.hdr_peak_nits.load() - 1400.0f) < 1e-3f);
     assert(std::abs(s.hdr_paper_white.load() - 260.0f) < 1e-3f);
+    assert(std::abs(s.hdr_ui_nits.load() - 140.0f) < 1e-3f);
     assert(std::abs(s.hdr_highlight_boost.load() - 1.40f) < 1e-3f);
     assert(std::abs(s.hdr_color_preserve.load() - 0.65f) < 1e-3f);
     assert(!s.hdr_compare.load());
     assert(!s.hdr_debug.load());
+
+    // Verify FSR 4 safe fallback to FSR 3.1 when GPU lacks hardware INT8 dot4 (e.g. RDNA 1).
+    s.upscaler = BbSettings::UpscalerFsr4;
+    BbSettings::ConfigureUpscalerSupport(/*fsr4=*/false, /*fsr411=*/false);
+    assert(s.upscaler.load() == BbSettings::UpscalerFsr3);
+    assert(s.fsr4_problem.load() != nullptr);
 
     // Pure-math verification of S-tier HDR10 curve (ExpandNativeHdrHighlights + Log2 top-30%
     // peak roll-off + pure 2.2 OLED EOTF): verifies shadows are untouched, UI stays at paper_white,

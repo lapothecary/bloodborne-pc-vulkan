@@ -614,6 +614,8 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
         std::clamp(bb_settings.hdr_peak_nits.load(std::memory_order_relaxed), 300.0f, 4000.0f);
     const float hdr_paper_white =
         std::clamp(bb_settings.hdr_paper_white.load(std::memory_order_relaxed), 80.0f, 500.0f);
+    const float hdr_ui_nits =
+        std::clamp(bb_settings.hdr_ui_nits.load(std::memory_order_relaxed), 80.0f, 500.0f);
     const float hdr_highlight_boost =
         std::clamp(bb_settings.hdr_highlight_boost.load(std::memory_order_relaxed), 0.0f, 1.5f);
     NativePostFx::NativeHdrOutput native_hdr{};
@@ -664,6 +666,7 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
         .hdr_paper_white = hdr_paper_white,
         .hdr_highlight_boost = hdr_highlight_boost,
         .hdr_flags = hdr_flags,
+        .hdr_ui_nits = hdr_ui_nits,
     };
     const vk::ImageView nhdr_view = use_native_hdr ? native_hdr.hdr_view : vk::ImageView{};
     const vk::ImageView phud_view = use_native_hdr ? native_hdr.pre_hud_view : vk::ImageView{};

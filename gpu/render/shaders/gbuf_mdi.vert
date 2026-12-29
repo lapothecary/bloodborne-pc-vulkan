@@ -205,14 +205,16 @@ void main() {
 
     // 1+2. Coalesced 128-bit `LDG.E.128` for standard FLVER (`pos@0 + nrm@12`) with exact fallback.
     vec3 pos_in;
-    uint nrm_word;
+    uint nrm_word = 0x007F7FFEu; // default (0, 1, 0) in u8x4 SNORM-biased encoding
     if (pos_off == 0u && nrm_off == 12u) {
         const uvec4 pn = Uvec4Ptr(vbase).v;
         pos_in = uintBitsToFloat(pn.xyz);
         nrm_word = pn.w;
     } else {
         pos_in = Vec3Ptr(vbase + uint64_t(pos_off)).v;
-        nrm_word = UintPtr(vbase + uint64_t(nrm_off)).v;
+        if (nrm_off != 0xFFFFu) {
+            nrm_word = UintPtr(vbase + uint64_t(nrm_off)).v;
+        }
     }
     const vec3 n_in = (unpack_u8x4(nrm_word).xyz - 127.0) * 0.00787401572;
 
@@ -237,12 +239,15 @@ void main() {
     //      uv1_off (mode 1) = {uv_mask.xy}.
     //    - Mode 2 (2LFull MulMaskDOL, sealed from `vs_c829ee58`):
     //      uv0_off (fmt=14, 8 B) = {uv0.xy, uv1.xy}; uv1_off (fmt=14, 8 B) = {uv_lm.xy, uv_mask.xy}.
-    vec2 uv0;
+    vec2 uv0 = vec2(0.0);
     vec2 uv_lm_raw = vec2(0.0);
 #if GBUF_VERTEX_MODE == 2
-    const uvec2 uv01_w = Uvec2Ptr(vbase + uint64_t(uv0_off)).v;
-    uv0 = unpack_s16x2_uv(uv01_w.x);
-    const vec2 uv1 = unpack_s16x2_uv(uv01_w.y);
+    vec2 uv1 = vec2(0.0);
+    if (uv0_off != 0xFFFFu) {
+        const uvec2 uv01_w = Uvec2Ptr(vbase + uint64_t(uv0_off)).v;
+        uv0 = unpack_s16x2_uv(uv01_w.x);
+        uv1 = unpack_s16x2_uv(uv01_w.y);
+    }
     vec2 uv_mask = uv0;
     if (uv1_off != 0xFFFFu) {
         const uvec2 lm_msk_w = Uvec2Ptr(vbase + uint64_t(uv1_off)).v;
@@ -255,12 +260,14 @@ void main() {
         t1_in = (unpack_u8x4(UintPtr(vbase + uint64_t(tan1_off)).v) - 127.0) * 0.00787401572;
     }
 #else
-    if (uv0_fmt == 14u) {
-        const uvec2 uv0_lm_w = Uvec2Ptr(vbase + uint64_t(uv0_off)).v;
-        uv0 = unpack_s16x2_uv(uv0_lm_w.x);
-        uv_lm_raw = unpack_s16x2_uv(uv0_lm_w.y);
-    } else {
-        uv0 = unpack_s16x2_uv(UintPtr(vbase + uint64_t(uv0_off)).v);
+    if (uv0_off != 0xFFFFu) {
+        if (uv0_fmt == 14u) {
+            const uvec2 uv0_lm_w = Uvec2Ptr(vbase + uint64_t(uv0_off)).v;
+            uv0 = unpack_s16x2_uv(uv0_lm_w.x);
+            uv_lm_raw = unpack_s16x2_uv(uv0_lm_w.y);
+        } else {
+            uv0 = unpack_s16x2_uv(UintPtr(vbase + uint64_t(uv0_off)).v);
+        }
     }
 #if GBUF_VERTEX_MODE == 1
     vec2 uv_mask = uv0;

@@ -207,6 +207,9 @@ void Instance::ReadProperties() {
         available_extensions.emplace_back(extension.extensionName.data());
     }
 
+    if (const char* env = std::getenv("BB_FSR4_FORCE"); env && env[0] == '1') {
+        fsr4_force = true;
+    }
     // In every log: reports of hangs and lost devices need it.
     std::printf("GPU: %s%s, %llu MiB VRAM; %s %s (%s), Vulkan %s\n",
                 properties.deviceName.data(), IsIntegrated() ? " (integrated)" : "",
@@ -262,6 +265,14 @@ void Instance::CreateDevice() {
     const auto& vk11 = query.get<vk::PhysicalDeviceVulkan11Features>();
     vk12_features = query.get<vk::PhysicalDeviceVulkan12Features>();
     vk13_features = query.get<vk::PhysicalDeviceVulkan13Features>();
+    if (vk13_features.shaderIntegerDotProduct && !HasHardwareInt8Dot4()) {
+        std::printf("Upscaler: FSR 4 %s on %s (no hardware INT8 dot4 acceleration%s; %s)\n",
+                    fsr4_force ? "forced via BB_FSR4_FORCE=1" : "disabled",
+                    properties.deviceName.data(),
+                    IsAmdRdna1Gpu() ? ", AMD RDNA 1" : "",
+                    fsr4_force ? "expect long shader compiles"
+                               : "using FSR 3.1; set BB_FSR4_FORCE=1 to override");
+    }
 
     std::vector<const char*> enabled;
     const auto has = [&](std::string_view name) {
