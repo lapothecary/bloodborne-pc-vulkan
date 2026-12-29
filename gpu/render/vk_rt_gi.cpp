@@ -303,7 +303,10 @@ void VkRtGiPass::DrainDeferredDeletions(bool force_all) {
 }
 
 bool VkRtGiPass::EnsureFallbackSet2() {
-    if (fallback_set2_ && fallback_tex_view_) {
+    const bool has_bindless =
+        bindless_ && bindless_->IsAvailable() && bindless_->SetLayout();
+    if (dummy_ssbo_.handle && dummy_meta_buf_.handle && fallback_tex_view_ &&
+        (has_bindless || fallback_set2_)) {
         return true;
     }
     const vk::Device dev = instance_.GetDevice();
@@ -467,24 +470,28 @@ bool VkRtGiPass::EnsureInitialized() {
         return false;
     }
     const vk::Device dev = instance_.GetDevice();
-    samp_point_ = Check<"create RT GI point sampler">(dev.createSamplerUnique({
-        .magFilter = vk::Filter::eNearest,
-        .minFilter = vk::Filter::eNearest,
-        .mipmapMode = vk::SamplerMipmapMode::eNearest,
-        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
-        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
-        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
-        .maxLod = 12.0f,
-    }));
-    samp_linear_ = Check<"create RT GI linear sampler">(dev.createSamplerUnique({
-        .magFilter = vk::Filter::eLinear,
-        .minFilter = vk::Filter::eLinear,
-        .mipmapMode = vk::SamplerMipmapMode::eLinear,
-        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
-        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
-        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
-        .maxLod = 12.0f,
-    }));
+    if (!samp_point_) {
+        samp_point_ = Check<"create RT GI point sampler">(dev.createSamplerUnique({
+            .magFilter = vk::Filter::eNearest,
+            .minFilter = vk::Filter::eNearest,
+            .mipmapMode = vk::SamplerMipmapMode::eNearest,
+            .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+            .maxLod = 12.0f,
+        }));
+    }
+    if (!samp_linear_) {
+        samp_linear_ = Check<"create RT GI linear sampler">(dev.createSamplerUnique({
+            .magFilter = vk::Filter::eLinear,
+            .minFilter = vk::Filter::eLinear,
+            .mipmapMode = vk::SamplerMipmapMode::eLinear,
+            .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+            .maxLod = 12.0f,
+        }));
+    }
 
     if (!EnsureFallbackSet2()) {
         init_failed_ = true;
@@ -1130,7 +1137,13 @@ void VkRtGiPass::ReleaseDisabledTargets(bool wait_idle) {
         slot.comp_set0 = VK_NULL_HANDLE;
         slot.debug_set0 = VK_NULL_HANDLE;
         slot.timing_pending = false;
+        slot.last_used_tick = 0u;
         slot.static_desc_written = false;
+        if (!wait_idle && slot.timing_pool) {
+            const vk::Device dev = instance_.GetDevice();
+            const vk::QueryPool qp = slot.timing_pool.release();
+            scheduler_.DeferOperation([dev, qp] { dev.destroyQueryPool(qp); });
+        }
     }
     RetireBufferDeferred(retire, dummy_ssbo_);
     RetireBufferDeferred(retire, dummy_meta_buf_);
@@ -1178,17 +1191,21 @@ void VkRtGiPass::ReleaseDisabledTargets(bool wait_idle) {
         initialized_ = false;
         total_vram_bytes_ = 0u;
     } else {
-        DrainDeferredDeletions(/*force_all=*/false);
-        if (initialized_) {
-            if (scheduler_.IsFree(retire)) {
-                for (auto& slot : ring_) {
-                    slot.timing_pool.reset();
-                }
-                desc_pool_.reset();
-                empty_set1_ = VK_NULL_HANDLE;
-                initialized_ = false;
-            }
+        // Defer descriptor pool destruction via gpu_timeline and ALWAYS clear `initialized_`
+        // so re-enabling RT-GI cleanly reallocates ring UBOs & descriptor sets (0 UAF / 0 null write).
+        const vk::Device dev = instance_.GetDevice();
+        if (desc_pool_) {
+            const vk::DescriptorPool dp = desc_pool_.release();
+            scheduler_.DeferOperation([dev, dp] { dev.destroyDescriptorPool(dp); });
         }
+        if (fallback_set2_pool_) {
+            const vk::DescriptorPool fdp = fallback_set2_pool_.release();
+            scheduler_.DeferOperation([dev, fdp] { dev.destroyDescriptorPool(fdp); });
+        }
+        empty_set1_ = VK_NULL_HANDLE;
+        fallback_set2_ = VK_NULL_HANDLE;
+        initialized_ = false;
+        DrainDeferredDeletions(/*force_all=*/false);
     }
 
     alloc_w_ = 0u;
@@ -1287,6 +1304,9 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     const u32 ridx = ring_idx_ % kFramesInFlight;
     ++ring_idx_;
     auto& slot = ring_[ridx];
+    if (!slot.trace_ubo.mapped || !slot.denoise_ubo.mapped || !slot.rad_set0 || !slot.trace_set0) {
+        return false;
+    }
     if (slot.last_used_tick != 0u && !scheduler_.IsFree(slot.last_used_tick)) {
         scheduler_.Wait(slot.last_used_tick);
     }
@@ -2734,6 +2754,15 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
     DestroyOwnedBufferNow(blas_buf);
     DestroyOwnedBufferNow(ib);
     DestroyOwnedBufferNow(vb);
+
+    // Regression guard: verify async On -> Off(wait_idle=false) -> On re-init (0 null UBO / 0 UAF)!
+    ReleaseDisabledTargets(/*wait_idle=*/false);
+    if (!EnsureInitialized() || !EnsureTargets(kW, kH) || !ring_[0].trace_ubo.mapped ||
+        !ring_[0].denoise_ubo.mapped || !ring_[0].rad_set0) {
+        rep.failure_reason = "Async ReleaseDisabledTargets(false) -> re-EnsureInitialized failed";
+        ReleaseDisabledTargets(/*wait_idle=*/true);
+        return rep;
+    }
 
     ReleaseDisabledTargets(/*wait_idle=*/true);
     rep.vram_after_release_bytes = total_vram_bytes_;
