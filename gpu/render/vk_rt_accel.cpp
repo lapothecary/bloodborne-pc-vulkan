@@ -972,6 +972,22 @@ void VkRtAccelManager::ProcessFrameMaintenance() {
         } else if (!deferred_deletions_.Empty()) {
             DrainDeferredDeletions(/*force_all=*/false);
             PublishStats();
+        } else if (stats_.TotalVramBytes() > 0u && static_blases_.empty() &&
+                   dynamic_blases_.empty() && rigid_obj_blases_.empty() &&
+                   scratch_buf_.handle == VK_NULL_HANDLE && !debug_out_view_) {
+            LOG_WARNING(Render_Vulkan,
+                        "[RTBVH] Stale VRAM accounting when idle (st={} dyn={} tlas={} scr={} "
+                        "meta={} dbg={}) — resetting to 0 B",
+                        stats_.vram_static_blas_bytes, stats_.vram_dynamic_blas_bytes,
+                        stats_.vram_tlas_bytes, stats_.vram_scratch_bytes,
+                        stats_.vram_meta_inst_bytes, stats_.vram_debug_target_bytes);
+            stats_.vram_static_blas_bytes = 0u;
+            stats_.vram_dynamic_blas_bytes = 0u;
+            stats_.vram_tlas_bytes = 0u;
+            stats_.vram_scratch_bytes = 0u;
+            stats_.vram_meta_inst_bytes = 0u;
+            stats_.vram_debug_target_bytes = 0u;
+            PublishStats();
         }
         return;
     }

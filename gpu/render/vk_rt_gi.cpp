@@ -1329,11 +1329,10 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     tubo.dims[2] = w;
     tubo.dims[3] = h;
 
-    u32 tflags = 0u;
+    u32 tflags = kRtGiTraceFlagMoonShadowRay;
     if (full_half) {
         tflags |= kRtGiTraceFlagFullHalfRes;
         tflags |= kRtGiTraceFlagExtraAoRay;
-        tflags |= kRtGiTraceFlagMoonShadowRay;
     }
     if (has_bindless) {
         tflags |= kRtGiTraceFlagHasBindless;
@@ -1357,7 +1356,7 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     tubo.params0[3] = in.dir_d0_dword_offset;
     tubo.params1[0] = in.fog_d0_dword_offset;
     tubo.params1[1] = kPyramidMips - 1u;
-    tubo.params1[2] = (gmode == RtGiMode::High) ? 48u : 32u;
+    tubo.params1[2] = (gmode == RtGiMode::High) ? 96u : 64u;
     tubo.params1[3] = frame_idx_ & 1u;
     tubo.tunings[0] = kRtGiDefaultAoRadiusM;
     tubo.tunings[1] = (gmode == RtGiMode::High) ? kRtGiDefaultMaxDistHighM : kRtGiDefaultMaxDistMedM;

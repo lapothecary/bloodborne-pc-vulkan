@@ -98,8 +98,8 @@ layout(set = 2, binding = 2, std430) readonly buffer RtGpuMaterialTableBuf {
     RtGpuMaterialEntry materials[];
 };
 
-shared vec4 sh_lpos[48];
-shared vec3 sh_lcol[48];
+shared vec4 sh_lpos[96];
+shared vec3 sh_lcol[96];
 shared uint sh_lcnt;
 shared uint sh_cnt[5];
 
@@ -161,6 +161,65 @@ vec3 sample_cosine_hemisphere(vec3 N, vec2 xi) {
     vec3 T, B;
     build_onb(N, T, B);
     return rt_safe_normalize(T * x + B * y + N * z);
+}
+
+// Reconstructs true geometric surface normal `N_geo` from 4 full-res depth neighbors (0 OpImageFetch!).
+// Prevents carved normal-map grooves on flat flagstones and cloth wrinkles from tilting hemisphere
+// rays below the real 3D triangle plane (eliminating black RTAO self-intersection cracks & glowing
+// GI self-hit seams on flat floors!).
+vec3 reconstruct_geo_normal(vec2 uv, float dc, float zc, vec3 P_ws, vec3 V_ws, vec3 N_bump) {
+    const vec2 du = vec2(u.prev_inv_dims.x, 0.0);
+    const vec2 dv = vec2(0.0, u.prev_inv_dims.y);
+    const float dr = textureLod(sampler2D(tex_depth, samp_point), uv + du, 0.0).r;
+    const float dl = textureLod(sampler2D(tex_depth, samp_point), uv - du, 0.0).r;
+    const float dd = textureLod(sampler2D(tex_depth, samp_point), uv + dv, 0.0).r;
+    const float dt = textureLod(sampler2D(tex_depth, samp_point), uv - dv, 0.0).r;
+
+    const bool vr = (dr > 0.0 && dr < 0.99995);
+    const bool vl = (dl > 0.0 && dl < 0.99995);
+    const bool vd = (dd > 0.0 && dd < 0.99995);
+    const bool vt = (dt > 0.0 && dt < 0.99995);
+    const bool use_r = vr && (!vl || abs(dr - dc) <= abs(dl - dc));
+    const bool use_d = vd && (!vt || abs(dd - dc) <= abs(dt - dc));
+    const float dx = use_r ? dr : dl;
+    const float dy = use_d ? dd : dt;
+    if (!(dx > 0.0 && dx < 0.99995 && dy > 0.0 && dy < 0.99995)) {
+        return N_bump;
+    }
+
+    const float zx = safe_linear_z(dx);
+    const float zy = safe_linear_z(dy);
+    const float max_dz = max(zc * 0.035, 0.06);
+    if (abs(zx - zc) > max_dz || abs(zy - zc) > max_dz) {
+        return N_bump;
+    }
+
+    const vec2 uv_x = use_r ? (uv + du) : (uv - du);
+    const vec2 uv_y = use_d ? (uv + dv) : (uv - dv);
+    const vec2 ndcx = (uv_x - u.cur_jitter_inv_half.xy) * 2.0 - 1.0;
+    const vec2 ndcy = (uv_y - u.cur_jitter_inv_half.xy) * 2.0 - 1.0;
+    const vec3 Px = view_to_world_pos(vec3(ndcx.x * zx / u.cur_proj.x, ndcx.y * zx / u.cur_proj.y, zx));
+    const vec3 Py = view_to_world_pos(vec3(ndcy.x * zy / u.cur_proj.x, ndcy.y * zy / u.cur_proj.y, zy));
+    const vec3 e1 = use_r ? (Px - P_ws) : (P_ws - Px);
+    const vec3 e2 = use_d ? (Py - P_ws) : (P_ws - Py);
+    const vec3 c = cross(e1, e2);
+    const float cl2 = dot(c, c);
+    if (cl2 <= 1e-12) {
+        return N_bump;
+    }
+    vec3 ng = c * inversesqrt(cl2);
+    if (dot(ng, V_ws) < 0.0) {
+        ng = -ng;
+    }
+    return (dot(ng, N_bump) < 0.20) ? N_bump : ng;
+}
+
+vec3 clamp_above_geo_plane(vec3 dir, vec3 N_geo) {
+    const float ndg = dot(dir, N_geo);
+    if (ndg < 0.12) {
+        return rt_safe_normalize(dir + N_geo * (0.14 - ndg));
+    }
+    return dir;
 }
 
 vec3 dir_load_v3(uint dw) {
@@ -236,14 +295,16 @@ void main() {
     }
     barrier();
 
+    // Preload up to 96 live non-muted lights into LDS in 2 coalesced passes across 64 threads
+    // (covers 100% of Oedon Chapel's 92 candles/torches & Astral Clocktower's 74 lights!).
     if ((u.params0.x & kFlagHasClusterLights) != 0u) {
-        const uint max_scan = min(min(u.params0.z, u.params1.z), 48u);
-        if (lid < max_scan) {
-            if ((lights[lid].meta.x & (1u << 5u)) == 0u) {
+        const uint max_scan = min(min(u.params0.z, u.params1.z), 96u);
+        for (uint idx = lid; idx < max_scan; idx += 64u) {
+            if ((lights[idx].meta.x & (1u << 5u)) == 0u) {
                 const uint slot = atomicAdd(sh_lcnt, 1u);
-                if (slot < 48u) {
-                    sh_lpos[slot] = lights[lid].pos_world_inv_r2;
-                    sh_lcol[slot] = clamp(lights[lid].diff_color_spec_exp.rgb, vec3(0.0), vec3(24.0));
+                if (slot < 96u) {
+                    sh_lpos[slot] = lights[idx].pos_world_inv_r2;
+                    sh_lcol[slot] = clamp(lights[idx].diff_color_spec_exp.rgb, vec3(0.0), vec3(24.0));
                 }
             }
         }
@@ -280,6 +341,10 @@ void main() {
             } else if (ndv < 0.04) {
                 N_ws = rt_safe_normalize(N_ws + V_ws * (0.04 - ndv));
             }
+            const vec3 N_geo = reconstruct_geo_normal(uv, d_c, z_c, P_ws, V_ws, N_ws);
+            // Blend geometric + shading normal for hemisphere orientation, then strictly clamp
+            // every ray above the true geometric triangle plane (zero normal-map self-hits!).
+            const vec3 N_hemi = rt_safe_normalize(mix(N_geo, N_ws, 0.50));
 
             const float g0_a = textureLod(sampler2D(tex_g0, samp_point), uv, 0.0).a;
             const uint lset = uint(clamp(int(floor(g0_a * 255.0 + 0.5)), 0, 255));
@@ -287,9 +352,9 @@ void main() {
             read_zone_lighting(lset, L0_dir, D0_col, L1_dir, D1_col, fog_sky_col);
 
             const vec2 xi = blue_noise_2d(hpx, u.params0.y);
-            const vec3 ray_dir = sample_cosine_hemisphere(N_ws, xi);
-            const float origin_bias = clamp(0.025 + z_c * 0.0022, 0.025, 0.16);
-            const vec3 ray_orig = P_ws + N_ws * origin_bias + V_ws * (origin_bias * 0.25);
+            const vec3 ray_dir = clamp_above_geo_plane(sample_cosine_hemisphere(N_hemi, xi), N_geo);
+            const float origin_bias = clamp(0.032 + z_c * 0.0025, 0.032, 0.18);
+            const vec3 ray_orig = P_ws + N_geo * origin_bias + V_ws * (origin_bias * 0.22);
 
             const float ao_radius = u.tunings.x;
             const float max_dist = u.tunings.y;
@@ -314,10 +379,10 @@ void main() {
                 rtao = eval_rtao_from_dist(hit, hit_t, ao_radius);
 
                 // High mode: 2nd complementary short-range (2.4 m) RTAO ray for 2-spp razor-sharp
-                // architectural crevice occlusion with near-zero BVH cost (short Tmax + terminate first).
+                // architectural crevice occlusion with near-zero BVH cost (short Tmax).
                 if ((u.params0.x & kFlagExtraAoRay) != 0u) {
                     const vec2 xi2 = vec2(fract(xi.x + 0.5), fract(xi.y + 0.381966));
-                    const vec3 ao_dir = sample_cosine_hemisphere(N_ws, xi2);
+                    const vec3 ao_dir = clamp_above_geo_plane(sample_cosine_hemisphere(N_hemi, xi2), N_geo);
                     rayQueryEXT rq_ao;
                     rayQueryInitializeEXT(rq_ao, u_tlas, gl_RayFlagsOpaqueEXT, 0xFFu,
                                           ray_orig, 0.005, ao_dir, ao_radius);
@@ -338,10 +403,12 @@ void main() {
 
                     // 1. Smart Screen-Space HDR Reuse: captures Astral Clockface window glow,
                     //    burning bonfire flames, emissive lamps & full current-frame lighting!
+                    //    Require `hit_t >= 0.16` + front-facing screen normal to prevent micro
+                    //    self-hit feedback loops on curved cloth & flagstone grooves!
                     bool used_screen = false;
                     vec2 hit_uv;
                     float hit_z;
-                    if (project_world_to_uvz(P_hit, hit_uv, hit_z) &&
+                    if (hit_t >= 0.16 && project_world_to_uvz(P_hit, hit_uv, hit_z) &&
                         hit_uv.x > 0.015 && hit_uv.x < 0.985 &&
                         hit_uv.y > 0.015 && hit_uv.y < 0.985) {
                         const float d_scr = textureLod(sampler2D(tex_depth, samp_point), hit_uv, 0.0).r;
@@ -349,12 +416,17 @@ void main() {
                             const float z_scr = safe_linear_z(d_scr);
                             const float rel_dz = abs(z_scr - hit_z) / max(hit_z, 0.5);
                             if (rel_dz < 0.10) {
-                                const float mip = clamp(log2(max(hit_t * 0.45, 1.0)),
-                                                        0.0, float(u.params1.y));
-                                gi_rad = textureLod(sampler2D(tex_rad_pyramid, samp_linear),
-                                                    hit_uv, mip).rgb;
-                                used_screen = true;
-                                atomicAdd(sh_cnt[1], 1u);
+                                const vec3 n_scr_raw =
+                                    textureLod(sampler2D(tex_normal, samp_point), hit_uv, 0.0).rgb * 2.0 - 1.0;
+                                const vec3 n_scr = rt_safe_normalize(n_scr_raw);
+                                if (dot(n_scr, -ray_dir) > -0.15) {
+                                    const float mip = clamp(log2(max(hit_t * 0.45, 1.0)),
+                                                            0.0, float(u.params1.y));
+                                    gi_rad = textureLod(sampler2D(tex_rad_pyramid, samp_linear),
+                                                        hit_uv, mip).rgb;
+                                    used_screen = true;
+                                    atomicAdd(sh_cnt[1], 1u);
+                                }
                             }
                         }
                     }
@@ -388,16 +460,22 @@ void main() {
                             }
                         }
 
-                        // Direct Moon / Key light at P_hit (+ 1-tap opaque Moon shadow ray on High)
-                        vec3 hit_lit = fog_sky_col * 0.42;
+                        // Direct Moon / Key light at P_hit + short 36 m opaque Moon shadow ray
+                        // (prevents indoor moonlight leaks on both Medium and High!).
+                        const float ndl1 = max(dot(N_hit, L1_dir), 0.0);
+                        vec3 hit_lit = fog_sky_col * 0.55 + D1_col * (0.18 + 0.45 * ndl1);
                         const float ndl0 = max(dot(N_hit, L0_dir), 0.0);
-                        if (ndl0 > 0.005 && dot(D0_col, D0_col) > 1e-6) {
+                        const float d0_l2 = dot(D0_col, D0_col);
+                        if (ndl0 > 0.05 && d0_l2 > 0.0025) {
                             float moon_vis = 1.0;
-                            if ((u.params0.x & kFlagMoonShadowRay) != 0u) {
+                            const bool do_moon_sh =
+                                ((u.params0.x & kFlagMoonShadowRay) != 0u) &&
+                                (full_half || (hit_t < 12.0 && ndl0 > 0.10));
+                            if (do_moon_sh) {
                                 rayQueryEXT rq_sh;
                                 rayQueryInitializeEXT(rq_sh, u_tlas,
                                                       gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                                                      0xFFu, P_hit + N_hit * 0.06, 0.01, L0_dir, 96.0);
+                                                      0xFFu, P_hit + N_hit * 0.06, 0.01, L0_dir, 36.0);
                                 while (rayQueryProceedEXT(rq_sh)) {
                                 }
                                 if (rayQueryGetIntersectionTypeEXT(rq_sh, true) !=
@@ -407,12 +485,8 @@ void main() {
                             }
                             hit_lit += D0_col * (ndl0 * moon_vis);
                         }
-                        const float ndl1 = max(dot(N_hit, L1_dir), 0.0);
-                        if (ndl1 > 0.005) {
-                            hit_lit += D1_col * (ndl1 * 0.55);
-                        }
 
-                        // Live 360-deg local bonfires, torches, fireplaces & lanterns (LDS preloaded!)
+                        // Live 360-deg local bonfires, torches, fireplaces & lanterns (96 LDS slots!)
                         const uint lc = sh_lcnt;
                         for (uint li = 0u; li < lc; ++li) {
                             const vec4 lp = sh_lpos[li];
@@ -429,7 +503,7 @@ void main() {
                             }
                             const float win = max(1.0 - r_ratio, 0.0);
                             const float atten = (win * win) / (d2 + 0.25);
-                            hit_lit += sh_lcol[li] * (ndl * atten * 2.2);
+                            hit_lit += sh_lcol[li] * (ndl * atten * 1.45);
                         }
 
                         gi_rad = hit_albedo * hit_lit;

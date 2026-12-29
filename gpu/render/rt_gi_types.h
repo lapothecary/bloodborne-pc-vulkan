@@ -63,9 +63,9 @@ inline constexpr u64 kRtGiVramBudget1440pBytes = 64ull * 1024ull * 1024ull;
 
 /// Default RTAO world-space occlusion radius in meters (tight Gothic crevices & architecture).
 inline constexpr float kRtGiDefaultAoRadiusM = 2.4f;
-/// Default GI bounce ray max reach in meters (covers full Astral Clocktower & Yharnam streets).
-inline constexpr float kRtGiDefaultMaxDistHighM = 40.0f;
-inline constexpr float kRtGiDefaultMaxDistMedM = 30.0f;
+/// Default GI bounce ray max reach in meters (covers full Oedon Chapel, Clocktower & Yharnam plazas).
+inline constexpr float kRtGiDefaultMaxDistHighM = 22.0f;
+inline constexpr float kRtGiDefaultMaxDistMedM = 18.0f;
 
 /// Parses `BB_RT_GI` env var:
 ///   - unset / empty / invalid -> `-1` (use UI/INI setting)
