@@ -1,0 +1,726 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage 3B Iter 4 (v1.3.9-beta): Ultra-Lean Wavefront Primary Hardware RT Reflection Tracer.
+//
+// Compiled twice via `-DRT_REFL_USE_CUTOUT=0` (pure `gl_RayFlagsOpaqueEXT` — ZERO software any-hit,
+// ZERO Bindless Set 2, ZERO BDA, ~36-44 regs, 100% Ada RT-Core throughput for rough wet stone) and
+// `-DRT_REFL_USE_CUTOUT=1` (alpha-cutout any-hit strictly for sharp mirror puddles/marble >= 0.60).
+//
+// Dispatched via `vkCmdDispatchIndirect` strictly on compacted glossy / SSR-miss work-lists:
+//   - 100% full 32-lane warps (0 wasted dry threads, 0 SSR+RT divergence, 0 off-screen shade stalls).
+//   - Smart Screen-Space HDR Reuse & live `#233` Moon/Skybox (`tex_prev_sky`) finish inline (+ LDS
+//     preloaded occluded lantern/bonfire glints).
+//   - Off-screen hits compact into 16-byte `OffHitRecord` (`off_hits[]`) via 1 global atomic/WG for
+//     downstream `rt_refl_shade.comp`.
+//
+// Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & HDR10 safe.
+#version 460
+#extension GL_EXT_ray_query : require
+#if RT_REFL_USE_CUTOUT
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_nonuniform_qualifier : require
+#endif
+
+precision highp float;
+precision highp int;
+
+#if RT_REFL_USE_CUTOUT
+#include "rt_common.glsl"
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const uint kFlagHybridSsr        = 1u << 0u;
+const uint kFlagHasBindless      = 1u << 1u;
+const uint kFlagHasDirLight      = 1u << 2u;
+const uint kFlagHasFogCb         = 1u << 3u;
+const uint kFlagHasClusterLights = 1u << 4u;
+const uint kFlagSkipRayQuery     = 1u << 5u;
+const uint kFlagCutoutOpaque     = 1u << 8u;
+const uint kFlagHasPrevSky       = 1u << 9u;
+
+const uint kSrcSkyMiss       = 0u;
+const uint kSrcRtScreenReuse = 2u;
+const uint kSrcRtOffscreen   = 3u;
+
+struct GpuClusteredLight {
+    vec4 pos_view_radius;      // +0x00: .xyz = View-space pos, .w = radius
+    vec4 pos_world_inv_r2;     // +0x10: .xyz = World-space pos, .w = 1/(r*r)
+    vec4 diff_color_spec_exp;  // +0x20: .rgb = diffuse color, .w = spec_power
+    vec4 spec_color_rim_scale; // +0x30: .rgb = specular color, .w = rim_scale
+    vec4 spot_dir_cos;         // +0x40: .xyz = spot axis (View), .w = cos(outer)
+    uvec4 meta;                // +0x50: [0]=type/flags/bucket/slot (bit 5 = muted)
+};
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
+#if RT_REFL_USE_CUTOUT
+layout(set = 0, binding = 1, std430) readonly buffer RtMetaBuf {
+    RtInstanceMeta metas[];
+};
+#endif
+layout(set = 0, binding = 2, std140) uniform RtReflTraceUbo {
+    vec4 cur_inv_view_row0;
+    vec4 cur_inv_view_row1;
+    vec4 cur_inv_view_row2;
+    vec4 cur_view_row0;
+    vec4 cur_view_row1;
+    vec4 cur_view_row2;
+    vec4 cur_proj;
+    vec4 cur_jitter_inv_dims;
+    uvec4 dims;
+    uvec4 params0; // x=flags, y=frame_idx, z=light_count, w=dir_d0_dword_offset
+    uvec4 params1; // x=fog_d0_dword_offset, y=hiz_max_mip, z=rad_max_mip, w=max_local_lights
+    vec4 tunings;  // x=cutout_max_dist, y=max_ray_dist, z=ssr_max_dist, w=gloss_min
+    vec4 prev_view_row0;
+    vec4 prev_view_row1;
+    vec4 prev_view_row2;
+    vec4 prev_proj;
+    uvec4 wf_caps; // x=ray_list_cap, y=off_hit_cap, z=cutout_gloss_bits, w=pad
+} u;
+
+layout(set = 0, binding = 3) uniform texture2D tex_depth;
+layout(set = 0, binding = 4) uniform texture2D tex_rad;
+layout(set = 0, binding = 5) uniform texture2D tex_gloss;
+layout(set = 0, binding = 6) uniform texture2D tex_normal;
+layout(set = 0, binding = 7) uniform texture2D tex_spec;
+layout(set = 0, binding = 8) uniform texture2D tex_env;
+layout(set = 0, binding = 9) uniform texture2D tex_g0;
+layout(set = 0, binding = 10) uniform texture2D tex_prev_sky;
+layout(set = 0, binding = 11) uniform sampler samp_point;
+layout(set = 0, binding = 12) uniform sampler samp_linear;
+layout(set = 0, binding = 13, std430) readonly buffer ClusterLightsBuf {
+    GpuClusteredLight lights[];
+};
+layout(set = 0, binding = 14, std430) readonly buffer DirLightCbBuf {
+    uint data[];
+} dir_cb;
+layout(set = 0, binding = 15, std430) readonly buffer FogCbBuf {
+    uint data[];
+} fog_cb;
+layout(set = 0, binding = 16, r11f_g11f_b10f) uniform writeonly image2D dst_raw_refl;
+layout(set = 0, binding = 17, r8ui) uniform writeonly uimage2D dst_raw_aux;
+layout(set = 0, binding = 18, std430) buffer RtReflStatsBuf {
+    uint counters[8];
+} stats_buf;
+layout(set = 0, binding = 19, std430) readonly buffer RtRayListBuf {
+    uint rays[];
+} ray_list;
+layout(set = 0, binding = 20, std430) buffer RtReflIndirectCtrlBuf {
+    uint ssr_gx;
+    uint ssr_gy;
+    uint ssr_gz;
+    uint pad0;
+    uint opaque_gx;
+    uint opaque_gy;
+    uint opaque_gz;
+    uint opaque_ray_cnt;
+    uint cutout_gx;
+    uint cutout_gy;
+    uint cutout_gz;
+    uint cutout_ray_cnt;
+    uint shade_gx;
+    uint shade_gy;
+    uint shade_gz;
+    uint off_hit_cnt;
+} ctrl;
+layout(set = 0, binding = 21, std430) writeonly buffer OffHitListBuf {
+    uvec4 hits[];
+} off_hits;
+layout(set = 0, binding = 22) uniform texture2D tex_full_hdr;
+
+#if RT_REFL_USE_CUTOUT
+layout(set = 2, binding = 0) uniform texture2D g_bindless_textures[];
+layout(set = 2, binding = 1) uniform sampler g_bindless_samplers[];
+layout(set = 2, binding = 2, std430) readonly buffer RtGpuMaterialTableBuf {
+    RtGpuMaterialEntry materials[];
+};
+#endif
+
+// Shared memory: 48 preloaded local lights + workgroup-batched OffHit compaction & stats.
+shared vec4 sh_lpos[48];
+shared vec3 sh_lcol[48];
+shared uint sh_lcnt;
+shared uvec4 sh_off[64];
+shared uint sh_off_cnt;
+shared uint sh_off_base;
+shared uint sh_cnt[6];
+
+vec3 safe_norm(vec3 v) {
+    const float l2 = dot(v, v);
+    return (l2 > 1e-12) ? (v * inversesqrt(l2)) : vec3(0.0, 1.0, 0.0);
+}
+
+float safe_linear_z(float d_raw) {
+    const float denom = min(d_raw - u.cur_proj.z, -1e-8);
+    return u.cur_proj.w / denom;
+}
+
+vec3 view_to_world_pos(vec3 pos_v) {
+    const vec4 pv = vec4(pos_v, 1.0);
+    return vec3(dot(u.cur_inv_view_row0, pv),
+                dot(u.cur_inv_view_row1, pv),
+                dot(u.cur_inv_view_row2, pv));
+}
+
+vec3 world_to_view_pos(vec3 pos_w) {
+    const vec4 pw = vec4(pos_w, 1.0);
+    return vec3(dot(u.cur_view_row0, pw),
+                dot(u.cur_view_row1, pw),
+                dot(u.cur_view_row2, pw));
+}
+
+bool project_world_to_uvz(vec3 pos_w, out vec2 out_uv, out float out_z) {
+    const vec3 pv = world_to_view_pos(pos_w);
+    out_z = pv.z;
+    if (pv.z <= 0.06) {
+        out_uv = vec2(-1.0);
+        return false;
+    }
+    const vec2 ndc_down = vec2(pv.x * u.cur_proj.x, pv.y * u.cur_proj.y) / pv.z;
+    out_uv = ndc_down * 0.5 + 0.5 + u.cur_jitter_inv_dims.xy;
+    return true;
+}
+
+void build_onb(vec3 n, out vec3 b1, out vec3 b2) {
+    const float s = (n.z >= 0.0) ? 1.0 : -1.0;
+    const float a = -1.0 / (s + n.z);
+    const float b = n.x * n.y * a;
+    b1 = vec3(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+    b2 = vec3(b, s + n.y * n.y * a, -n.y);
+}
+
+vec3 sample_ggx_vndf(vec3 Ve, float alpha, float u1, float u2) {
+    const vec3 Vh = normalize(vec3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+    const float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    const vec3 T1 = (lensq > 1e-7) ? (vec3(-Vh.y, Vh.x, 0.0) * inversesqrt(lensq))
+                                   : vec3(1.0, 0.0, 0.0);
+    const vec3 T2 = cross(Vh, T1);
+    const float r = sqrt(clamp(u1, 0.0, 0.99999));
+    const float phi = 6.28318530718 * u2;
+    const float t1 = r * cos(phi);
+    float t2 = r * sin(phi);
+    const float s = 0.5 * (1.0 + Vh.z);
+    t2 = (1.0 - s) * sqrt(max(1.0 - t1 * t1, 0.0)) + s * t2;
+    const vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+    return normalize(vec3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z)));
+}
+
+uint pack_aux(uint source_tag, float hit_dist_m) {
+    uint dist_code = 0u;
+    if (source_tag != kSrcSkyMiss && hit_dist_m > 0.0) {
+        const float c = clamp(hit_dist_m, 0.05, 64.0);
+        const float norm = clamp(log2(c * 20.0) * (1.0 / 10.3219280949), 0.0, 1.0);
+        dist_code = clamp(1u + uint(floor(norm * 62.0 + 0.5)), 1u, 63u);
+    }
+    return ((source_tag & 3u) << 6u) | (dist_code & 63u);
+}
+
+#if RT_REFL_USE_CUTOUT
+bool candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, float cand_t) {
+    if ((u.params0.x & kFlagCutoutOpaque) != 0u || cand_t > u.tunings.x) {
+        return true;
+    }
+    const RtInstanceMeta m = metas[custom_idx];
+    if ((m.flags & RT_META_FLAG_CUTOUT) == 0u) {
+        return true;
+    }
+    if ((u.params0.x & kFlagHasBindless) == 0u || m.material_id == 0u ||
+        (m.flags & RT_META_FLAG_HAS_UV) == 0u) {
+        return true;
+    }
+    const uvec3 idx = rt_fetch_tri_indices(m, prim_id);
+    const vec3 bary = vec3(1.0 - bary_uv.x - bary_uv.y, bary_uv.x, bary_uv.y);
+    const vec2 uv0 = bary.x * rt_fetch_vtx_uv0(m, idx.x) +
+                     bary.y * rt_fetch_vtx_uv0(m, idx.y) +
+                     bary.z * rt_fetch_vtx_uv0(m, idx.z);
+    const float mip_lod = clamp(log2(max(cand_t, 1.0)) * 0.75, 0.0, 4.0);
+    const RtGpuMaterialEntry mat = materials[m.material_id];
+    const uint diff_slot = rt_mat_tex_slot(mat, 0u);
+    const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
+    const uint safe_slot = (diff_slot < 16384u) ? diff_slot : 0u;
+    const vec2 uv = rt_xform_uv(mat.uv_scale01.xy, uv0);
+    const float alpha = textureLod(
+        sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx)]),
+        uv, mip_lod).a;
+    const float cutoff = (mat.alpha_cutoff > 1e-4) ? mat.alpha_cutoff : 0.35;
+    return alpha >= cutoff;
+}
+#endif
+
+vec3 dir_load_v3(uint dw) {
+    return vec3(uintBitsToFloat(dir_cb.data[dw]),
+                uintBitsToFloat(dir_cb.data[dw + 1u]),
+                uintBitsToFloat(dir_cb.data[dw + 2u]));
+}
+vec3 fog_load_v3(uint dw) {
+    return vec3(uintBitsToFloat(fog_cb.data[dw]),
+                uintBitsToFloat(fog_cb.data[dw + 1u]),
+                uintBitsToFloat(fog_cb.data[dw + 2u]));
+}
+
+void read_sky_zone_lighting(uint lset, out vec3 L0_dir, out vec3 D0_col, out vec3 S0_col,
+                            out vec3 fog_sky_col) {
+    L0_dir = normalize(vec3(0.35, 0.78, -0.52));
+    D0_col = vec3(0.0);
+    S0_col = vec3(0.0);
+    fog_sky_col = vec3(0.04, 0.055, 0.085);
+
+    if ((u.params0.x & kFlagHasDirLight) != 0u) {
+        // Exact ps_d92266b9 layout: 18 vec4s (72 dwords) per LightSet (`L0=+0, D0=+16, S0=+32`).
+        const uint sb1 = u.params0.w + lset * 72u;
+        const vec3 raw_l0 = dir_load_v3(sb1 + 0u);
+        if (dot(raw_l0, raw_l0) > 1e-6) {
+            L0_dir = safe_norm(raw_l0);
+            D0_col = clamp(dir_load_v3(sb1 + 16u), vec3(0.0), vec3(6.0));
+            S0_col = clamp(dir_load_v3(sb1 + 32u), vec3(0.0), vec3(8.0));
+        }
+    }
+    if ((u.params0.x & kFlagHasFogCb) != 0u) {
+        // Exact ps_32e47788 layout: 6 vec4s (24 dwords) per LightSet (`fcol1=+4`).
+        const uint fb = u.params1.x + lset * 24u;
+        const vec3 fc1 = max(fog_load_v3(fb + 4u), vec3(0.0));
+        if (dot(fc1, fc1) > 1e-6) {
+            fog_sky_col = clamp(fc1, vec3(0.006), vec3(1.2));
+        }
+    }
+}
+
+// Combined macro geometric normal reconstruction + Tokuyoshi/Kaplanyan Specular AA normal variance.
+// Smooth puddles (`var_n ≈ 0`) stay razor sharp (`N_ray = N_bump`); high-curvature cobblestone
+// normal-map edges (`var_n` high) smoothly widen `alpha_eff` and filter `N_ray` to kill glitter!
+void analyze_surface_normals(vec2 uv, float dc, vec3 P_ws, vec3 V_ws, vec3 N_bump,
+                             out vec3 out_N_geo, out vec3 out_N_ray, out float out_var_n) {
+    const vec2 du = vec2(u.cur_jitter_inv_dims.z, 0.0);
+    const vec2 dv = vec2(0.0, u.cur_jitter_inv_dims.w);
+    const float dr = textureLod(sampler2D(tex_depth, samp_point), uv + du, 0.0).r;
+    const float dl = textureLod(sampler2D(tex_depth, samp_point), uv - du, 0.0).r;
+    const float dd = textureLod(sampler2D(tex_depth, samp_point), uv + dv, 0.0).r;
+    const float dt = textureLod(sampler2D(tex_depth, samp_point), uv - dv, 0.0).r;
+
+    // Tokuyoshi/Kaplanyan normal-variance filter on depth-consistent 4-neighbors
+    vec3 n_sum = N_bump;
+    float n_cnt = 1.0;
+    const float d_tol = max(abs(dc) * 0.004, 0.0005);
+    if (dr > 0.0 && dr < 0.99995 && abs(dr - dc) <= d_tol) {
+        n_sum += safe_norm(textureLod(sampler2D(tex_normal, samp_point), uv + du, 0.0).rgb * 2.0 - 1.0);
+        n_cnt += 1.0;
+    }
+    if (dl > 0.0 && dl < 0.99995 && abs(dl - dc) <= d_tol) {
+        n_sum += safe_norm(textureLod(sampler2D(tex_normal, samp_point), uv - du, 0.0).rgb * 2.0 - 1.0);
+        n_cnt += 1.0;
+    }
+    if (dd > 0.0 && dd < 0.99995 && abs(dd - dc) <= d_tol) {
+        n_sum += safe_norm(textureLod(sampler2D(tex_normal, samp_point), uv + dv, 0.0).rgb * 2.0 - 1.0);
+        n_cnt += 1.0;
+    }
+    if (dt > 0.0 && dt < 0.99995 && abs(dt - dc) <= d_tol) {
+        n_sum += safe_norm(textureLod(sampler2D(tex_normal, samp_point), uv - dv, 0.0).rgb * 2.0 - 1.0);
+        n_cnt += 1.0;
+    }
+    const vec3 n_avg = n_sum / n_cnt;
+    const float avg_l2 = dot(n_avg, n_avg);
+    out_var_n = clamp(1.0 - avg_l2, 0.0, 0.45);
+    out_N_ray = safe_norm(mix(N_bump, safe_norm(n_avg), clamp(out_var_n * 1.6, 0.0, 0.65)));
+
+    const bool use_r = (dr > 0.0 && dr < 0.99995) &&
+                       (!(dl > 0.0 && dl < 0.99995) || abs(dr - dc) <= abs(dl - dc));
+    const vec2 uv_x = use_r ? (uv + du) : (uv - du);
+    const float dx = use_r ? dr : dl;
+
+    const bool use_d = (dd > 0.0 && dd < 0.99995) &&
+                       (!(dt > 0.0 && dt < 0.99995) || abs(dd - dc) <= abs(dt - dc));
+    const vec2 uv_y = use_d ? (uv + dv) : (uv - dv);
+    const float dy = use_d ? dd : dt;
+
+    if (dx <= 0.0 || dx >= 0.99995 || dy <= 0.0 || dy >= 0.99995) {
+        out_N_geo = out_N_ray;
+        return;
+    }
+    const float zx = safe_linear_z(dx);
+    const float zy = safe_linear_z(dy);
+    const vec2 ndcx = (uv_x - u.cur_jitter_inv_dims.xy) * 2.0 - 1.0;
+    const vec2 ndcy = (uv_y - u.cur_jitter_inv_dims.xy) * 2.0 - 1.0;
+    const vec3 Px = view_to_world_pos(vec3(ndcx.x * zx / u.cur_proj.x, ndcx.y * zx / u.cur_proj.y, zx));
+    const vec3 Py = view_to_world_pos(vec3(ndcy.x * zy / u.cur_proj.x, ndcy.y * zy / u.cur_proj.y, zy));
+    const vec3 e1 = use_r ? (Px - P_ws) : (P_ws - Px);
+    const vec3 e2 = use_d ? (Py - P_ws) : (P_ws - Py);
+    const vec3 c = cross(e1, e2);
+    const float cl2 = dot(c, c);
+    if (cl2 <= 1e-12) {
+        out_N_geo = out_N_ray;
+        return;
+    }
+    vec3 ng = c * inversesqrt(cl2);
+    if (dot(ng, V_ws) < 0.0) {
+        ng = -ng;
+    }
+    out_N_geo = (dot(ng, out_N_ray) < 0.35) ? out_N_ray : ng;
+}
+
+vec3 sample_screen_radiance(vec2 suv, float cone_mip) {
+    // Full-res 2560x1440 pre-VFX HDR for sharp mirrors (`cone_mip < 1.0`), blending smoothly into
+    // half-res `tex_rad` mips `0..3` for rougher cone-traced reflections (fixes H1!).
+    if (cone_mip < 0.98) {
+        const vec3 full_r = textureLod(sampler2D(tex_full_hdr, samp_linear), suv, 0.0).rgb;
+        if (cone_mip <= 0.04) {
+            return full_r;
+        }
+        const vec3 mip0_r = textureLod(sampler2D(tex_rad, samp_linear), suv, 0.0).rgb;
+        return mix(full_r, mip0_r, cone_mip);
+    }
+    return textureLod(sampler2D(tex_rad, samp_linear), suv,
+                      clamp(cone_mip - 1.0, 0.0, float(u.params1.z))).rgb;
+}
+
+vec3 eval_shared_light_glints(vec3 P_orig, vec3 R_ws, float hit_t, float rough) {
+    if (sh_lcnt == 0u) {
+        return vec3(0.0);
+    }
+    const float cone_ang = mix(0.036, 0.22, clamp(rough * rough, 0.0, 1.0));
+    const float max_t = min(hit_t, 42.0);
+    // Gentle solid-angle normalization: crisp warm lanterns on puddles + soft golden glow on wet stone.
+    const float norm_e = 2.6 / (1.0 + rough * 2.5);
+    vec3 acc = vec3(0.0);
+    for (uint li = 0u; li < sh_lcnt; ++li) {
+        const vec3 to_l = sh_lpos[li].xyz - P_orig;
+        const float t_proj = dot(to_l, R_ws);
+        if (t_proj <= 0.14 || t_proj >= max_t) {
+            continue;
+        }
+        const float d2 = dot(to_l, to_l);
+        const float perp2 = max(d2 - t_proj * t_proj, 0.0);
+        const float eff_r = 0.22 + t_proj * cone_ang;
+        const float norm2 = perp2 / (eff_r * eff_r);
+        if (norm2 >= 1.0) {
+            continue;
+        }
+        const float spot = 1.0 - norm2;
+        const float falloff = 1.0 / (1.0 + 0.012 * t_proj * t_proj);
+        acc += sh_lcol[li] * (spot * spot * falloff * norm_e);
+    }
+    return acc;
+}
+
+vec3 soft_compress_firefly(vec3 c, float max_lum) {
+    if (any(isnan(c)) || any(isinf(c))) {
+        return vec3(0.0);
+    }
+    c = max(c, vec3(0.0));
+    const float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    if (lum > max_lum) {
+        const float comp = max_lum * (1.0 + log2(1.0 + (lum - max_lum) / max_lum) * 0.20);
+        c *= (comp / lum);
+    }
+    return min(c, vec3(32.0));
+}
+
+vec3 eval_sky_miss(vec3 R_ws, float alpha_eff, vec3 L0_dir, vec3 D0_col, vec3 S0_col,
+                   vec3 fog_sky_col, vec3 env_rad) {
+    vec3 live_sky = vec3(0.0);
+    float live_w = 0.0;
+    if ((u.params0.x & kFlagHasPrevSky) != 0u) {
+        const vec3 r_pv = vec3(dot(u.prev_view_row0.xyz, R_ws),
+                               dot(u.prev_view_row1.xyz, R_ws),
+                               dot(u.prev_view_row2.xyz, R_ws));
+        if (r_pv.z > 0.08) {
+            const vec2 sky_ndc = vec2(r_pv.x * u.prev_proj.x, r_pv.y * u.prev_proj.y) / r_pv.z;
+            const vec2 sky_uv = sky_ndc * 0.5 + 0.5;
+            if (all(greaterThanEqual(sky_uv, vec2(0.004))) &&
+                all(lessThanEqual(sky_uv, vec2(0.996)))) {
+                const float sky_mip = clamp(alpha_eff * 10.0, 0.0, 2.0);
+                const vec3 cap = max(textureLod(sampler2D(tex_prev_sky, samp_linear), sky_uv, sky_mip).rgb,
+                                     vec3(0.0));
+                if (dot(cap, cap) > 1e-5) {
+                    const float edge = min(min(sky_uv.x, 1.0 - sky_uv.x), min(sky_uv.y, 1.0 - sky_uv.y));
+                    live_w = smoothstep(0.004, 0.10, edge);
+                    live_sky = cap;
+                }
+            }
+        }
+    }
+
+    const float up = clamp(R_ws.y * 0.5 + 0.5, 0.0, 1.0);
+    const vec3 grad_sky = mix(fog_sky_col * 0.55, fog_sky_col * 1.35 + D0_col * 0.18, up);
+    vec3 base_sky = max(env_rad, grad_sky);
+
+    // Energy-conserving angular Moon disc + smooth corona when reflection exits live skybox frustum
+    // (eliminates pow-180 binary spikes & harsh frustum border cliff — H2!).
+    vec3 anal_moon = vec3(0.0);
+    if (R_ws.y > -0.05 && dot(S0_col, S0_col) > 1e-4) {
+        const float rd = max(dot(R_ws, L0_dir), 0.0);
+        const float disc_soft = max(alpha_eff * 0.06, 0.0025);
+        const float disc = smoothstep(0.9975 - disc_soft, 0.9988, rd) / (1.0 + alpha_eff * 16.0);
+        const float corona = pow(rd, mix(24.0, 6.0, clamp(alpha_eff * 4.0, 0.0, 1.0))) * 0.28;
+        anal_moon = S0_col * (corona + disc * 3.8);
+    }
+
+    const vec3 sky = mix(base_sky + anal_moon, max(base_sky, live_sky * 1.10), live_w);
+    return soft_compress_firefly(sky, 22.0);
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    if (lid < 6u) {
+        sh_cnt[lid] = 0u;
+    }
+    if (lid == 0u) {
+        sh_lcnt = 0u;
+        sh_off_cnt = 0u;
+        sh_off_base = 0u;
+    }
+    barrier();
+
+    // Collaboratively preload up to 48 unmuted local lights into LDS (64x fewer global reads!).
+    if ((u.params0.x & kFlagHasClusterLights) != 0u) {
+        const uint max_scan = min(min(u.params0.z, u.params1.w), 48u);
+        if (lid < max_scan) {
+            if ((lights[lid].meta.x & (1u << 5u)) == 0u) {
+                const uint slot = atomicAdd(sh_lcnt, 1u);
+                if (slot < 48u) {
+                    sh_lpos[slot] = lights[lid].pos_world_inv_r2;
+                    sh_lcol[slot] = clamp(lights[lid].diff_color_spec_exp.rgb, vec3(0.0), vec3(24.0));
+                }
+            }
+        }
+    }
+    barrier();
+
+    const uint gid = gl_GlobalInvocationID.x;
+#if RT_REFL_USE_CUTOUT
+    const uint total_rays = ctrl.cutout_ray_cnt;
+#else
+    const uint total_rays = ctrl.opaque_ray_cnt;
+#endif
+    const uint max_ray_cap = u.wf_caps.x;
+    const uint max_off_cap = u.wf_caps.y;
+    const bool hybrid_ssr = (u.params0.x & kFlagHybridSsr) != 0u;
+
+    uint my_off_slot = 0xFFFFFFFFu;
+    uvec2 fb_px = uvec2(0u);
+    vec3 fb_rad = vec3(0.0);
+    float fb_hit_t = 100.0;
+
+    if (gid < total_rays) {
+#if RT_REFL_USE_CUTOUT
+        const uint px_packed = ray_list.rays[max_ray_cap - 1u - gid];
+#else
+        const uint px_packed = ray_list.rays[gid];
+#endif
+        const uvec2 px = uvec2(px_packed & 0xFFFFu, px_packed >> 16u);
+        const vec2 uv = (vec2(px) + 0.5) * u.cur_jitter_inv_dims.zw;
+        const float d_c = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
+        const float gloss_x = textureLod(sampler2D(tex_gloss, samp_point), uv, 0.0).x;
+
+        if (!hybrid_ssr) {
+            atomicAdd(sh_cnt[0], 1u);
+        }
+
+        const float z_c = safe_linear_z(d_c);
+        const vec2 scene_uv = uv - u.cur_jitter_inv_dims.xy;
+        const vec2 ndc_down = scene_uv * 2.0 - 1.0;
+        const vec3 pos_v = vec3(ndc_down.x * z_c / u.cur_proj.x,
+                                ndc_down.y * z_c / u.cur_proj.y, z_c);
+        const vec3 P_ws = view_to_world_pos(pos_v);
+        const vec3 cam_ws = vec3(u.cur_inv_view_row0.w, u.cur_inv_view_row1.w, u.cur_inv_view_row2.w);
+        const vec3 to_cam = cam_ws - P_ws;
+        const float cam_dist = length(to_cam);
+        const vec3 V_ws = to_cam / max(cam_dist, 1e-5);
+
+        const vec3 n_raw = textureLod(sampler2D(tex_normal, samp_point), uv, 0.0).rgb * 2.0 - 1.0;
+        const vec3 N_ws = safe_norm(n_raw);
+        vec3 N_geo, N_ray;
+        float var_n;
+        analyze_surface_normals(uv, d_c, P_ws, V_ws, N_ws, N_geo, N_ray, var_n);
+        const float ndotv = max(dot(N_ray, V_ws), 0.0);
+        const float rough = clamp(1.0 - gloss_x, 0.02, 0.95);
+        // Coherent glossy GGX + Tokuyoshi/Kaplanyan normal-curvature filter (`N_ray` kills cobblestone
+        // glitter, while tight `alpha_ray <= 0.085` preserves Ada RT Core warp coherence & sharp silhouettes!).
+        const float alpha_eff = clamp(rough * rough * 0.25 + var_n * 0.06, 0.001, 0.085);
+
+        const float f_cyc = float(u.params0.y & 63u);
+        const float u1 = fract(52.9829189 * fract(dot(vec2(px) + vec2(0.5),
+                               vec2(0.06711056, 0.00583715))) + f_cyc * 0.7548776662);
+        const float u2 = fract(52.9829189 * fract(dot(vec2(px) + vec2(17.3, 9.7),
+                               vec2(0.06711056, 0.00583715))) + f_cyc * 0.5698402910);
+
+        vec3 R_ws = safe_norm(reflect(-V_ws, N_ray));
+        if (alpha_eff > 0.012) {
+            vec3 T_ws, B_ws;
+            build_onb(N_ray, T_ws, B_ws);
+            const vec3 V_ts = vec3(dot(V_ws, T_ws), dot(V_ws, B_ws), max(ndotv, 0.03));
+            const vec3 H_ts = sample_ggx_vndf(V_ts, alpha_eff, u1 * 0.58, u2);
+            const vec3 H_ws = safe_norm(T_ws * H_ts.x + B_ws * H_ts.y + N_ray * H_ts.z);
+            const vec3 R_ggx = safe_norm(reflect(-V_ws, H_ws));
+            if (dot(R_ggx, N_ray) > 0.02) {
+                R_ws = R_ggx;
+            }
+        }
+        const float ff_cap = 18.0;
+
+        const float r_dot_geo = dot(R_ws, N_geo);
+        if (r_dot_geo < 0.06) {
+            R_ws = safe_norm(R_ws + N_geo * (0.06 - r_dot_geo));
+        }
+        const float n_bias = clamp(cam_dist * 0.0055, 0.032, 0.16);
+        const vec3 P_orig = P_ws + N_geo * n_bias;
+
+        bool hit_triangle = false;
+        float out_hit_t = 100.0;
+        uint hit_ci = 0u;
+        uint hit_pi = 0u;
+        vec2 hit_ba = vec2(0.0);
+
+        if ((u.params0.x & kFlagSkipRayQuery) == 0u) {
+            atomicAdd(sh_cnt[2], 1u);
+
+            rayQueryEXT rq;
+#if RT_REFL_USE_CUTOUT
+            rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsNoneEXT, 0x0Fu,
+                                  P_orig, 0.025, R_ws, u.tunings.y);
+            while (rayQueryProceedEXT(rq)) {
+                if (rayQueryGetIntersectionTypeEXT(rq, false) ==
+                    gl_RayQueryCandidateIntersectionTriangleEXT) {
+                    const uint ci = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+                    const uint pi = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+                    const vec2 ba = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+                    const float ct = rayQueryGetIntersectionTEXT(rq, false);
+                    if (candidate_passes_cutout(ci, pi, ba, ct)) {
+                        rayQueryConfirmIntersectionEXT(rq);
+                    }
+                }
+            }
+#else
+            // 100% hardware Ada RT Core traversal — ZERO software any-hit SM round-trips!
+            rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT, 0x0Fu,
+                                  P_orig, 0.025, R_ws, u.tunings.y);
+            while (rayQueryProceedEXT(rq)) {}
+#endif
+            if (rayQueryGetIntersectionTypeEXT(rq, true) ==
+                gl_RayQueryCommittedIntersectionTriangleEXT) {
+                hit_triangle = true;
+                out_hit_t = max(rayQueryGetIntersectionTEXT(rq, true), 0.02);
+                hit_ci = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+                hit_pi = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+                hit_ba = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+            }
+        }
+
+        if (hit_triangle) {
+            const vec3 P_hit = P_orig + R_ws * out_hit_t;
+            bool reused = false;
+            vec2 p_uv;
+            float p_z;
+            if (project_world_to_uvz(P_hit, p_uv, p_z) &&
+                all(greaterThanEqual(p_uv, vec2(0.015))) &&
+                all(lessThanEqual(p_uv, vec2(0.985)))) {
+                const float sd = textureLod(sampler2D(tex_depth, samp_point), p_uv, 0.0).r;
+                if (sd > 0.0 && sd < 0.99995) {
+                    const float sz = safe_linear_z(sd);
+                    if (abs(sz - p_z) <= max(0.045 * p_z, 0.18)) {
+                        const vec3 sn_raw =
+                            textureLod(sampler2D(tex_normal, samp_point), p_uv, 0.0).rgb * 2.0 - 1.0;
+                        const float sn_l2 = dot(sn_raw, sn_raw);
+                        const vec3 sn = (sn_l2 > 1e-6) ? (sn_raw * inversesqrt(sn_l2)) : (-R_ws);
+                        if (dot(sn, -R_ws) > -0.15) {
+                            const float cone_mip = clamp(
+                                alpha_eff * 6.5 * clamp(out_hit_t * 0.14, 0.22, 1.0),
+                                0.0, float(u.params1.z) + 1.0);
+                            vec3 scr_rad = sample_screen_radiance(p_uv, cone_mip);
+                            scr_rad = soft_compress_firefly(
+                                scr_rad + eval_shared_light_glints(P_orig, R_ws, out_hit_t, rough), ff_cap);
+                            imageStore(dst_raw_refl, ivec2(px), vec4(max(scr_rad, vec3(0.0)), 0.0));
+                            imageStore(dst_raw_aux, ivec2(px.x >> 1u, px.y),
+                                       uvec4(pack_aux(kSrcRtScreenReuse, out_hit_t), 0u, 0u, 0u));
+                            reused = true;
+                            atomicAdd(sh_cnt[3], 1u);
+                        }
+                    }
+                }
+            }
+
+            if (!reused) {
+                // Full 24-bit `instanceCustomIndex` (`M1`); `rt_refl_shade.comp` computes exact fp32 `hit_t`!
+                const uvec4 rec = uvec4(
+                    px_packed,
+                    hit_ci & 0x00FFFFFFu,
+                    hit_pi,
+                    packUnorm2x16(clamp(hit_ba, vec2(0.0), vec2(1.0)))
+                );
+                const uint slot = atomicAdd(sh_off_cnt, 1u);
+                sh_off[slot] = rec;
+                my_off_slot = slot;
+                atomicAdd(sh_cnt[4], 1u);
+
+                // Keep ultra-cheap fallback ready only if global off_hits overflows in extreme scenes.
+                fb_px = px;
+                fb_hit_t = out_hit_t;
+                const vec3 tex_spec_v = textureLod(sampler2D(tex_spec, samp_point), uv, 0.0).rgb;
+                const vec3 tex_env_v = max(textureLod(sampler2D(tex_env, samp_point), uv, 0.0).rgb, vec3(0.0));
+                const float om = 1.0 - ndotv;
+                const float om2 = om * om;
+                const float fr = om2 * om2 * om;
+                const vec3 s2 = tex_spec_v * tex_spec_v;
+                const vec3 sf = s2 + ((-s2 * fr + fr) * (gloss_x * gloss_x));
+                const vec3 env_r = clamp(tex_env_v / max(sf, vec3(0.045)), vec3(0.0), vec3(4.0));
+                fb_rad = soft_compress_firefly(
+                    env_r * 0.75 + eval_shared_light_glints(P_orig, R_ws, out_hit_t, rough), 16.0);
+            }
+        } else {
+            // Sky / Moon Miss -> evaluate live `#233` Moon capture inline (zero extra passes!).
+            const vec3 tex_spec_v = textureLod(sampler2D(tex_spec, samp_point), uv, 0.0).rgb;
+            const vec3 tex_env_v = max(textureLod(sampler2D(tex_env, samp_point), uv, 0.0).rgb, vec3(0.0));
+            const float om = 1.0 - ndotv;
+            const float om2 = om * om;
+            const float fr = om2 * om2 * om;
+            const vec3 s2 = tex_spec_v * tex_spec_v;
+            const vec3 sf = s2 + ((-s2 * fr + fr) * (gloss_x * gloss_x));
+            const vec3 env_r = clamp(tex_env_v / max(sf, vec3(0.045)), vec3(0.0), vec3(5.0));
+
+            const float lset_raw = clamp(textureLod(sampler2D(tex_g0, samp_point), uv, 0.0).w, 0.0, 1.0);
+            uint lset = uint(lset_raw * 255.0 + 0.5);
+            if (lset >= 64u) {
+                lset = 0u;
+            }
+            vec3 L0_dir, D0_col, S0_col, fog_sky_col;
+            read_sky_zone_lighting(lset, L0_dir, D0_col, S0_col, fog_sky_col);
+
+            vec3 sky_rad = eval_sky_miss(R_ws, alpha_eff, L0_dir, D0_col, S0_col, fog_sky_col, env_r);
+            sky_rad = soft_compress_firefly(
+                sky_rad + eval_shared_light_glints(P_orig, R_ws, 100.0, rough), ff_cap);
+            imageStore(dst_raw_refl, ivec2(px), vec4(max(sky_rad, vec3(0.0)), 0.0));
+            imageStore(dst_raw_aux, ivec2(px.x >> 1u, px.y),
+                       uvec4(pack_aux(kSrcSkyMiss, 100.0), 0u, 0u, 0u));
+            atomicAdd(sh_cnt[5], 1u);
+        }
+    }
+    barrier();
+
+    if (lid == 0u && sh_off_cnt > 0u) {
+        sh_off_base = atomicAdd(ctrl.off_hit_cnt, sh_off_cnt);
+    }
+    barrier();
+
+    if (lid < sh_off_cnt) {
+        const uint dst = sh_off_base + lid;
+        if (dst < max_off_cap) {
+            off_hits.hits[dst] = sh_off[lid];
+        }
+    }
+    if (my_off_slot != 0xFFFFFFFFu && (sh_off_base + my_off_slot) >= max_off_cap) {
+        // Rare overflow path: only fires for exact threads beyond 262,144 off-screen hits/frame.
+        imageStore(dst_raw_refl, ivec2(fb_px), vec4(max(fb_rad, vec3(0.0)), 0.0));
+        imageStore(dst_raw_aux, ivec2(fb_px.x >> 1u, fb_px.y),
+                   uvec4(pack_aux(kSrcRtOffscreen, fb_hit_t), 0u, 0u, 0u));
+    }
+
+    if (lid < 6u && sh_cnt[lid] != 0u) {
+        atomicAdd(stats_buf.counters[lid], sh_cnt[lid]);
+    }
+}

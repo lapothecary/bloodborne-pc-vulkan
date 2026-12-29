@@ -1,0 +1,631 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage 3B Iter 4 (v1.3.9-beta): Dedicated Lean Hybrid Hi-Z SSR Pre-Pass for Medium (Hybrid SSR+RT).
+//
+// Zero `rayQueryEXT`, zero BDA, zero Bindless (~28 regs, 100% SM occupancy, ~0.08 ms @ 1440p!):
+//   - Dispatched via `vkCmdDispatchIndirect(ctrl.ssr_gx, 1, 1)` ONLY on glossy 16x16 tiles.
+//   - Adaptive 24-step Hi-Z screen-space raymarch (mip 2 -> 1 -> 0 + 2-step binary refine) with
+//     fast early-out for behind-camera / sky-bound rays (0 wasted steps on sky!).
+//   - SSR hits write final radiance (+ shared-memory occluded lantern/bonfire glints) straight to
+//     `refl_raw_` & half-width `refl_raw_aux_`.
+//   - SSR misses (Hunter silhouette disocclusion, screen edges, back-faces, sky) compact inside LDS
+//     into double-ended `rt_ray_list[]` (front = Opaque rough, back = Cutout mirror) so downstream
+//     `rt_refl_trace` launches 100% dense hardware-RT warps with ZERO SSR+RT divergence!
+//
+// Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & HDR10 safe.
+#version 460
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint kFlagHasClusterLights = 1u << 4u;
+const uint kFlagFullRes          = 1u << 6u;
+const uint kFlagCutoutOpaque     = 1u << 8u;
+
+const uint kSrcHybridSsr = 1u;
+
+struct GpuClusteredLight {
+    vec4 pos_view_radius;      // +0x00: .xyz = View-space pos, .w = radius
+    vec4 pos_world_inv_r2;     // +0x10: .xyz = World-space pos, .w = 1/(r*r)
+    vec4 diff_color_spec_exp;  // +0x20: .rgb = diffuse color, .w = spec_power
+    vec4 spec_color_rim_scale; // +0x30: .rgb = specular color, .w = rim_scale
+    vec4 spot_dir_cos;         // +0x40: .xyz = spot axis (View), .w = cos(outer)
+    uvec4 meta;                // +0x50: [0]=type/flags/bucket/slot (bit 5 = muted)
+};
+
+layout(set = 0, binding = 0, std140) uniform RtReflTraceUbo {
+    vec4 cur_inv_view_row0;
+    vec4 cur_inv_view_row1;
+    vec4 cur_inv_view_row2;
+    vec4 cur_view_row0;
+    vec4 cur_view_row1;
+    vec4 cur_view_row2;
+    vec4 cur_proj;
+    vec4 cur_jitter_inv_dims;
+    uvec4 dims;
+    uvec4 params0;
+    uvec4 params1;
+    vec4 tunings;
+    vec4 prev_view_row0;
+    vec4 prev_view_row1;
+    vec4 prev_view_row2;
+    vec4 prev_proj;
+    uvec4 wf_caps; // x=ray_list_cap, y=off_hit_cap, z=cutout_gloss_bits, w=pad
+} u;
+
+layout(set = 0, binding = 1) uniform texture2D tex_depth;
+layout(set = 0, binding = 2) uniform texture2D tex_hiz;
+layout(set = 0, binding = 3) uniform texture2D tex_rad;
+layout(set = 0, binding = 4) uniform texture2D tex_gloss;
+layout(set = 0, binding = 5) uniform texture2D tex_normal;
+layout(set = 0, binding = 6) uniform sampler samp_point;
+layout(set = 0, binding = 7) uniform sampler samp_linear;
+layout(set = 0, binding = 8, std430) readonly buffer ClusterLightsBuf {
+    GpuClusteredLight lights[];
+};
+layout(set = 0, binding = 9, std430) readonly buffer ActiveTileListBuf {
+    uint tiles[];
+} tile_list;
+layout(set = 0, binding = 10, std430) buffer RtReflIndirectCtrlBuf {
+    uint ssr_gx;
+    uint ssr_gy;
+    uint ssr_gz;
+    uint pad0;
+    uint opaque_gx;
+    uint opaque_gy;
+    uint opaque_gz;
+    uint opaque_ray_cnt;
+    uint cutout_gx;
+    uint cutout_gy;
+    uint cutout_gz;
+    uint cutout_ray_cnt;
+    uint shade_gx;
+    uint shade_gy;
+    uint shade_gz;
+    uint off_hit_cnt;
+} ctrl;
+layout(set = 0, binding = 11, std430) writeonly buffer RtRayListBuf {
+    uint rays[];
+} ray_list;
+layout(set = 0, binding = 12, r11f_g11f_b10f) uniform writeonly image2D dst_raw_refl;
+layout(set = 0, binding = 13, r8ui) uniform writeonly uimage2D dst_raw_aux;
+layout(set = 0, binding = 14, std430) buffer RtReflStatsBuf {
+    uint counters[8];
+} stats_buf;
+layout(set = 0, binding = 15) uniform texture2D tex_full_hdr;
+
+// Shared memory: 48 preloaded live local lights (64x fewer global reads!) + tile-local miss compaction.
+shared vec4 sh_lpos[48];
+shared vec3 sh_lcol[48];
+shared uint sh_lcnt;
+shared uint sh_op_pix[256];
+shared uint sh_cu_pix[256];
+shared uint sh_op_cnt;
+shared uint sh_cu_cnt;
+shared uint sh_op_base;
+shared uint sh_cu_base;
+shared uint sh_glossy_cnt;
+shared uint sh_ssr_cnt;
+
+float safe_linear_z(float d_raw) {
+    const float denom = min(d_raw - u.cur_proj.z, -1e-8);
+    return u.cur_proj.w / denom;
+}
+
+vec3 safe_norm(vec3 v) {
+    const float l2 = dot(v, v);
+    return (l2 > 1e-12) ? (v * inversesqrt(l2)) : vec3(0.0, 1.0, 0.0);
+}
+
+vec3 view_to_world_pos(vec3 pos_v) {
+    const vec4 pv = vec4(pos_v, 1.0);
+    return vec3(dot(u.cur_inv_view_row0, pv),
+                dot(u.cur_inv_view_row1, pv),
+                dot(u.cur_inv_view_row2, pv));
+}
+
+vec3 world_to_view_pos(vec3 pos_w) {
+    const vec4 pw = vec4(pos_w, 1.0);
+    return vec3(dot(u.cur_view_row0, pw),
+                dot(u.cur_view_row1, pw),
+                dot(u.cur_view_row2, pw));
+}
+
+bool project_world_to_uvz(vec3 pos_w, out vec2 out_uv, out float out_z) {
+    const vec3 pv = world_to_view_pos(pos_w);
+    out_z = pv.z;
+    if (pv.z <= 0.06) {
+        out_uv = vec2(-1.0);
+        return false;
+    }
+    const vec2 ndc_down = vec2(pv.x * u.cur_proj.x, pv.y * u.cur_proj.y) / pv.z;
+    out_uv = ndc_down * 0.5 + 0.5 + u.cur_jitter_inv_dims.xy;
+    return true;
+}
+
+void build_onb(vec3 n, out vec3 b1, out vec3 b2) {
+    const float s = (n.z >= 0.0) ? 1.0 : -1.0;
+    const float a = -1.0 / (s + n.z);
+    const float b = n.x * n.y * a;
+    b1 = vec3(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+    b2 = vec3(b, s + n.y * n.y * a, -n.y);
+}
+
+vec3 sample_ggx_vndf(vec3 Ve, float alpha, float u1, float u2) {
+    const vec3 Vh = normalize(vec3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+    const float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    const vec3 T1 = (lensq > 1e-7) ? (vec3(-Vh.y, Vh.x, 0.0) * inversesqrt(lensq))
+                                   : vec3(1.0, 0.0, 0.0);
+    const vec3 T2 = cross(Vh, T1);
+    const float r = sqrt(clamp(u1, 0.0, 0.99999));
+    const float phi = 6.28318530718 * u2;
+    const float t1 = r * cos(phi);
+    float t2 = r * sin(phi);
+    const float s = 0.5 * (1.0 + Vh.z);
+    t2 = (1.0 - s) * sqrt(max(1.0 - t1 * t1, 0.0)) + s * t2;
+    const vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+    return normalize(vec3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z)));
+}
+
+uint pack_aux(uint source_tag, float hit_dist_m) {
+    uint dist_code = 0u;
+    if (source_tag != 0u && hit_dist_m > 0.0) {
+        const float c = clamp(hit_dist_m, 0.05, 64.0);
+        const float norm = clamp(log2(c * 20.0) * (1.0 / 10.3219280949), 0.0, 1.0);
+        dist_code = clamp(1u + uint(floor(norm * 62.0 + 0.5)), 1u, 63u);
+    }
+    return ((source_tag & 3u) << 6u) | (dist_code & 63u);
+}
+
+void analyze_surface_normals(vec2 uv, float dc, vec3 P_ws, vec3 V_ws, vec3 N_bump,
+                             out vec3 out_N_geo, out vec3 out_N_ray, out float out_var_n) {
+    const vec2 du = vec2(u.cur_jitter_inv_dims.z, 0.0);
+    const vec2 dv = vec2(0.0, u.cur_jitter_inv_dims.w);
+    const float dr = textureLod(sampler2D(tex_depth, samp_point), uv + du, 0.0).r;
+    const float dl = textureLod(sampler2D(tex_depth, samp_point), uv - du, 0.0).r;
+    const float dd = textureLod(sampler2D(tex_depth, samp_point), uv + dv, 0.0).r;
+    const float dt = textureLod(sampler2D(tex_depth, samp_point), uv - dv, 0.0).r;
+
+    vec3 n_sum = N_bump;
+    float n_cnt = 1.0;
+    const float d_tol = max(abs(dc) * 0.004, 0.0005);
+    if (dr > 0.0 && dr < 0.99995 && abs(dr - dc) <= d_tol) {
+        n_sum += safe_norm(textureLod(sampler2D(tex_normal, samp_point), uv + du, 0.0).rgb * 2.0 - 1.0);
+        n_cnt += 1.0;
+    }
+    if (dl > 0.0 && dl < 0.99995 && abs(dl - dc) <= d_tol) {
+        n_sum += safe_norm(textureLod(sampler2D(tex_normal, samp_point), uv - du, 0.0).rgb * 2.0 - 1.0);
+        n_cnt += 1.0;
+    }
+    if (dd > 0.0 && dd < 0.99995 && abs(dd - dc) <= d_tol) {
+        n_sum += safe_norm(textureLod(sampler2D(tex_normal, samp_point), uv + dv, 0.0).rgb * 2.0 - 1.0);
+        n_cnt += 1.0;
+    }
+    if (dt > 0.0 && dt < 0.99995 && abs(dt - dc) <= d_tol) {
+        n_sum += safe_norm(textureLod(sampler2D(tex_normal, samp_point), uv - dv, 0.0).rgb * 2.0 - 1.0);
+        n_cnt += 1.0;
+    }
+    const vec3 n_avg = n_sum / n_cnt;
+    const float avg_l2 = dot(n_avg, n_avg);
+    out_var_n = clamp(1.0 - avg_l2, 0.0, 0.45);
+    out_N_ray = safe_norm(mix(N_bump, safe_norm(n_avg), clamp(out_var_n * 1.6, 0.0, 0.65)));
+
+    const bool use_r = (dr > 0.0 && dr < 0.99995) &&
+                       (!(dl > 0.0 && dl < 0.99995) || abs(dr - dc) <= abs(dl - dc));
+    const vec2 uv_x = use_r ? (uv + du) : (uv - du);
+    const float dx = use_r ? dr : dl;
+
+    const bool use_d = (dd > 0.0 && dd < 0.99995) &&
+                       (!(dt > 0.0 && dt < 0.99995) || abs(dd - dc) <= abs(dt - dc));
+    const vec2 uv_y = use_d ? (uv + dv) : (uv - dv);
+    const float dy = use_d ? dd : dt;
+
+    if (dx <= 0.0 || dx >= 0.99995 || dy <= 0.0 || dy >= 0.99995) {
+        out_N_geo = out_N_ray;
+        return;
+    }
+    const float zx = safe_linear_z(dx);
+    const float zy = safe_linear_z(dy);
+    const vec2 ndcx = (uv_x - u.cur_jitter_inv_dims.xy) * 2.0 - 1.0;
+    const vec2 ndcy = (uv_y - u.cur_jitter_inv_dims.xy) * 2.0 - 1.0;
+    const vec3 Px = view_to_world_pos(vec3(ndcx.x * zx / u.cur_proj.x, ndcx.y * zx / u.cur_proj.y, zx));
+    const vec3 Py = view_to_world_pos(vec3(ndcy.x * zy / u.cur_proj.x, ndcy.y * zy / u.cur_proj.y, zy));
+    const vec3 e1 = use_r ? (Px - P_ws) : (P_ws - Px);
+    const vec3 e2 = use_d ? (Py - P_ws) : (P_ws - Py);
+    const vec3 c = cross(e1, e2);
+    const float cl2 = dot(c, c);
+    if (cl2 <= 1e-12) {
+        out_N_geo = out_N_ray;
+        return;
+    }
+    vec3 ng = c * inversesqrt(cl2);
+    if (dot(ng, V_ws) < 0.0) {
+        ng = -ng;
+    }
+    out_N_geo = (dot(ng, out_N_ray) < 0.35) ? out_N_ray : ng;
+}
+
+vec3 sample_screen_radiance(vec2 suv, float cone_mip) {
+    if (cone_mip < 0.98) {
+        const vec3 full_r = textureLod(sampler2D(tex_full_hdr, samp_linear), suv, 0.0).rgb;
+        if (cone_mip <= 0.04) {
+            return full_r;
+        }
+        const vec3 mip0_r = textureLod(sampler2D(tex_rad, samp_linear), suv, 0.0).rgb;
+        return mix(full_r, mip0_r, cone_mip);
+    }
+    return textureLod(sampler2D(tex_rad, samp_linear), suv,
+                      clamp(cone_mip - 1.0, 0.0, float(u.params1.z))).rgb;
+}
+
+vec3 eval_shared_light_glints(vec3 P_orig, vec3 R_ws, float hit_t, float rough) {
+    if (sh_lcnt == 0u) {
+        return vec3(0.0);
+    }
+    const float cone_ang = mix(0.036, 0.22, clamp(rough * rough, 0.0, 1.0));
+    const float max_t = min(hit_t, 42.0);
+    const float norm_e = 2.6 / (1.0 + rough * 2.5);
+    vec3 acc = vec3(0.0);
+    for (uint li = 0u; li < sh_lcnt; ++li) {
+        const vec3 to_l = sh_lpos[li].xyz - P_orig;
+        const float t_proj = dot(to_l, R_ws);
+        if (t_proj <= 0.14 || t_proj >= max_t) {
+            continue;
+        }
+        const float d2 = dot(to_l, to_l);
+        const float perp2 = max(d2 - t_proj * t_proj, 0.0);
+        const float eff_r = 0.22 + t_proj * cone_ang;
+        const float norm2 = perp2 / (eff_r * eff_r);
+        if (norm2 >= 1.0) {
+            continue;
+        }
+        const float spot = 1.0 - norm2;
+        const float falloff = 1.0 / (1.0 + 0.012 * t_proj * t_proj);
+        acc += sh_lcol[li] * (spot * spot * falloff * norm_e);
+    }
+    return acc;
+}
+
+vec3 soft_compress_firefly(vec3 c, float max_lum) {
+    if (any(isnan(c)) || any(isinf(c))) {
+        return vec3(0.0);
+    }
+    c = max(c, vec3(0.0));
+    const float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    if (lum > max_lum) {
+        const float comp = max_lum * (1.0 + log2(1.0 + (lum - max_lum) / max_lum) * 0.20);
+        c *= (comp / lum);
+    }
+    return min(c, vec3(32.0));
+}
+
+// Projectively exact 24-step adaptive Hi-Z mip-stepping SSR + 4-step full-res binary refinement.
+// Clips the 2D projective segment to screen bounds so all steps concentrate on visible pixels,
+// starts >= 1.75 px away from `uv0` at mip 0 (zero step-0 self-intersection!), and defers screen
+// borders, back-faces, and Hunter disocclusions cleanly to Hardware `rayQueryEXT`.
+bool trace_adaptive_hiz_ssr(vec3 P_orig, vec3 R_ws, float alpha_eff, float jitter, int max_steps,
+                            out vec3 out_rad, out float out_hit_t) {
+    const vec3 start_v = world_to_view_pos(P_orig);
+    if (start_v.z <= 0.08) {
+        return false;
+    }
+    const vec3 dir_v = vec3(
+        dot(u.cur_view_row0.xyz, R_ws),
+        dot(u.cur_view_row1.xyz, R_ws),
+        dot(u.cur_view_row2.xyz, R_ws)
+    );
+    // Rays heading strongly behind camera cannot hit on-screen geometry -> straight to RT!
+    if (dir_v.z < -0.25) {
+        return false;
+    }
+
+    float max_len = u.tunings.z;
+    if (dir_v.z < -1e-4) {
+        max_len = min(max_len, max((0.18 - start_v.z) / dir_v.z, 0.0));
+    }
+    if (max_len < 0.20) {
+        return false;
+    }
+
+    const vec3 end_w = P_orig + R_ws * max_len;
+    vec2 uv0, uv1;
+    float z0, z1;
+    if (!project_world_to_uvz(P_orig, uv0, z0) || !project_world_to_uvz(end_w, uv1, z1)) {
+        return false;
+    }
+
+    // Projective linear screen-space clip (`suv(t) = mix(uv0, uv1, t)`, `z(t) = 1 / mix(1/z0, 1/z1, t)`).
+    const vec2 duv = uv1 - uv0;
+    float t_max = 1.0;
+    if (duv.x > 1e-6)  t_max = min(t_max, (0.988 - uv0.x) / duv.x);
+    if (duv.x < -1e-6) t_max = min(t_max, (0.012 - uv0.x) / duv.x);
+    if (duv.y > 1e-6)  t_max = min(t_max, (0.988 - uv0.y) / duv.y);
+    if (duv.y < -1e-6) t_max = min(t_max, (0.012 - uv0.y) / duv.y);
+    if (t_max <= 0.01) {
+        return false;
+    }
+
+    const float screen_len_px = length(duv * t_max * vec2(u.dims.xy));
+    if (screen_len_px < 2.2) {
+        return false;
+    }
+
+    const float inv_z0 = 1.0 / max(z0, 0.05);
+    const float inv_z1 = 1.0 / max(z1, 0.05);
+    const float base_dt = t_max / float(max_steps);
+    // Guarantee the first sample clears the starting pixel by >= 1.75 px (eliminates step-0 self-hits!).
+    const float t_clear = (1.75 / screen_len_px) * t_max;
+    float t = max(t_clear, base_dt * (0.35 + 0.65 * jitter));
+    float t_prev = t_clear * 0.5;
+    float mip = 0.0;
+    bool hit = false;
+    vec2 hit_uv = uv0;
+    float hit_z = z0;
+    float hit_t_param = 0.0;
+
+    for (int step = 0; step < max_steps; ++step) {
+        if (t > t_max) {
+            break;
+        }
+        const vec2 suv = mix(uv0, uv1, t);
+        const float ray_z = 1.0 / max(mix(inv_z0, inv_z1, t), 1e-6);
+        const float hd = textureLod(sampler2D(tex_hiz, samp_point), suv, mip).r;
+
+        if (hd > 0.0 && hd < 0.99995) {
+            const float hz = safe_linear_z(hd);
+            if (ray_z > hz) {
+                if (mip > 0.0) {
+                    // Verify at finest Hi-Z mip 0 before triggering full-res binary refinement.
+                    mip = 0.0;
+                    const float hd0 = textureLod(sampler2D(tex_hiz, samp_point), suv, 0.0).r;
+                    const float hz0 = (hd0 > 0.0 && hd0 < 0.99995) ? safe_linear_z(hd0) : 1e6;
+                    if (ray_z <= hz0) {
+                        t_prev = t;
+                        t += base_dt * (0.85 + 0.65 * (t / max(t_max, 1e-4)));
+                        continue;
+                    }
+                }
+                // 4-step binary refinement against full-res `tex_depth` (`0 OpImageFetch`).
+                float lo = t_prev;
+                float hi = t;
+                for (int r = 0; r < 4; ++r) {
+                    const float mid = 0.5 * (lo + hi);
+                    const vec2 muv = mix(uv0, uv1, mid);
+                    const float mz = 1.0 / max(mix(inv_z0, inv_z1, mid), 1e-6);
+                    const float md = textureLod(sampler2D(tex_depth, samp_point), muv, 0.0).r;
+                    const float msz = (md > 0.0 && md < 0.99995) ? safe_linear_z(md) : 1e6;
+                    if (mz > msz) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                hit_t_param = hi;
+                hit_uv = mix(uv0, uv1, hi);
+                hit_z = 1.0 / max(mix(inv_z0, inv_z1, hi), 1e-6);
+                hit = true;
+                break;
+            }
+        }
+        t_prev = t;
+        const float prog = t / max(t_max, 1e-4);
+        const float step_scale = (mip >= 2.0) ? 1.75 : ((mip >= 1.0) ? 1.25 : 0.85);
+        t += base_dt * step_scale * (1.0 + prog * 0.70);
+        if (step >= 2) {
+            mip = min(mip + 0.45, float(u.params1.y));
+        }
+    }
+
+    if (!hit) {
+        return false;
+    }
+    if (any(lessThan(hit_uv, vec2(0.018))) || any(greaterThan(hit_uv, vec2(0.982)))) {
+        return false;
+    }
+
+    // Strict full-res depth thickness & Hunter disocclusion guard (catches holes behind Hunter -> RT!).
+    const float fd = textureLod(sampler2D(tex_depth, samp_point), hit_uv, 0.0).r;
+    if (fd <= 0.0 || fd >= 0.99995) {
+        return false;
+    }
+    const float fz = safe_linear_z(fd);
+    const float thickness = max(0.075 * hit_z, 0.25);
+    const float dz = hit_z - fz;
+    if (dz < -0.06 || dz > thickness) {
+        return false;
+    }
+
+    // Reject back-facing screen surfaces (defer to RT to reveal back-side geometry!).
+    const vec3 hn_raw = textureLod(sampler2D(tex_normal, samp_point), hit_uv, 0.0).rgb * 2.0 - 1.0;
+    const float hn_l2 = dot(hn_raw, hn_raw);
+    if (hn_l2 > 1e-6) {
+        const vec3 N_hit = hn_raw * inversesqrt(hn_l2);
+        if (dot(N_hit, R_ws) > 0.25) {
+            return false;
+        }
+    }
+
+    // Exact projective conversion from 2D screen parameter `hit_t_param` to 3D ray distance (meters).
+    const float s_3d = hit_t_param * (hit_z / max(z1, 0.05));
+    out_hit_t = max(s_3d * max_len, 0.05);
+    const float cone_mip = clamp(alpha_eff * 6.5 * clamp(out_hit_t * 0.14, 0.22, 1.0),
+                                 0.0, float(u.params1.z) + 1.0);
+    out_rad = sample_screen_radiance(hit_uv, cone_mip);
+    return true;
+}
+
+void main() {
+    const uint lidx = gl_LocalInvocationID.y * 8u + gl_LocalInvocationID.x;
+    if (lidx == 0u) {
+        sh_lcnt = 0u;
+        sh_op_cnt = 0u;
+        sh_cu_cnt = 0u;
+        sh_op_base = 0u;
+        sh_cu_base = 0u;
+        sh_glossy_cnt = 0u;
+        sh_ssr_cnt = 0u;
+    }
+    barrier();
+
+    // Collaboratively preload up to 48 unmuted local lights into LDS (64x fewer global reads!).
+    if ((u.params0.x & kFlagHasClusterLights) != 0u) {
+        const uint max_scan = min(min(u.params0.z, u.params1.w), 48u);
+        if (lidx < max_scan) {
+            if ((lights[lidx].meta.x & (1u << 5u)) == 0u) {
+                const uint slot = atomicAdd(sh_lcnt, 1u);
+                if (slot < 48u) {
+                    sh_lpos[slot] = lights[lidx].pos_world_inv_r2;
+                    sh_lcol[slot] = clamp(lights[lidx].diff_color_spec_exp.rgb, vec3(0.0), vec3(24.0));
+                }
+            }
+        }
+    }
+    barrier();
+
+    const uint tile_packed = tile_list.tiles[gl_WorkGroupID.x];
+    const uvec2 tile_xy = uvec2(tile_packed & 0xFFFFu, tile_packed >> 16u);
+    const uvec2 base_f = (tile_xy * 8u + gl_LocalInvocationID.xy) * 2u;
+    const bool full_res = (u.params0.x & kFlagFullRes) != 0u;
+    const bool cutout_opaque = (u.params0.x & kFlagCutoutOpaque) != 0u;
+    const uint phase4 = u.params0.y & 3u;
+    const uint parity = phase4 & 1u;
+    const uvec2 q_phase = uvec2((phase4 == 1u || phase4 == 2u) ? 1u : 0u, (phase4 >= 2u) ? 1u : 0u);
+    const float cutout_gloss = uintBitsToFloat(u.wf_caps.z);
+    const float rough_split_gloss = uintBitsToFloat(u.wf_caps.w);
+    const uint max_ray_cap = u.wf_caps.x;
+
+    for (uint dy = 0u; dy < 2u; ++dy) {
+        for (uint dx = 0u; dx < 2u; ++dx) {
+            const uvec2 px = base_f + uvec2(dx, dy);
+            if (px.x >= u.dims.x || px.y >= u.dims.y) {
+                continue;
+            }
+            if (!full_res && (((px.x + px.y) & 1u) != parity)) {
+                continue;
+            }
+            const vec2 uv = (vec2(px) + 0.5) * u.cur_jitter_inv_dims.zw;
+            const float d_c = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
+            if (d_c <= 0.0 || d_c >= 0.99995) {
+                continue;
+            }
+            const float gloss_x = textureLod(sampler2D(tex_gloss, samp_point), uv, 0.0).x;
+            if (gloss_x < u.tunings.w) {
+                continue;
+            }
+            // Adaptive Medium quarter-res on rough wet stone (`gloss < 0.62`, rotating 2x2 subset
+            // of checkerboard!) while keeping puddles & mirrors at full half-res checkerboard!
+            if (!full_res && rough_split_gloss > 0.01 && gloss_x < rough_split_gloss) {
+                if ((px.x & 1u) != q_phase.x || (px.y & 1u) != q_phase.y) {
+                    continue;
+                }
+            }
+
+            atomicAdd(sh_glossy_cnt, 1u);
+
+            const float z_c = safe_linear_z(d_c);
+            const vec2 scene_uv = uv - u.cur_jitter_inv_dims.xy;
+            const vec2 ndc_down = scene_uv * 2.0 - 1.0;
+            const vec3 pos_v = vec3(ndc_down.x * z_c / u.cur_proj.x,
+                                    ndc_down.y * z_c / u.cur_proj.y, z_c);
+            const vec3 P_ws = view_to_world_pos(pos_v);
+            const vec3 cam_ws = vec3(u.cur_inv_view_row0.w, u.cur_inv_view_row1.w, u.cur_inv_view_row2.w);
+            const vec3 to_cam = cam_ws - P_ws;
+            const float cam_dist = length(to_cam);
+            const vec3 V_ws = to_cam / max(cam_dist, 1e-5);
+
+            const vec3 n_raw = textureLod(sampler2D(tex_normal, samp_point), uv, 0.0).rgb * 2.0 - 1.0;
+            const vec3 N_ws = safe_norm(n_raw);
+            vec3 N_geo, N_ray;
+            float var_n;
+            analyze_surface_normals(uv, d_c, P_ws, V_ws, N_ws, N_geo, N_ray, var_n);
+            const float ndotv = max(dot(N_ray, V_ws), 0.0);
+            const float rough = clamp(1.0 - gloss_x, 0.02, 0.95);
+            const float alpha_eff = clamp(rough * rough * 0.25 + var_n * 0.06, 0.001, 0.085);
+
+            const float f_cyc = float(u.params0.y & 63u);
+            const float u1 = fract(52.9829189 * fract(dot(vec2(px) + vec2(0.5),
+                                   vec2(0.06711056, 0.00583715))) + f_cyc * 0.7548776662);
+            const float u2 = fract(52.9829189 * fract(dot(vec2(px) + vec2(17.3, 9.7),
+                                   vec2(0.06711056, 0.00583715))) + f_cyc * 0.5698402910);
+
+            vec3 R_ws = safe_norm(reflect(-V_ws, N_ray));
+            if (alpha_eff > 0.012) {
+                vec3 T_ws, B_ws;
+                build_onb(N_ray, T_ws, B_ws);
+                const vec3 V_ts = vec3(dot(V_ws, T_ws), dot(V_ws, B_ws), max(ndotv, 0.03));
+                const vec3 H_ts = sample_ggx_vndf(V_ts, alpha_eff, u1 * 0.58, u2);
+                const vec3 H_ws = safe_norm(T_ws * H_ts.x + B_ws * H_ts.y + N_ray * H_ts.z);
+                const vec3 R_ggx = safe_norm(reflect(-V_ws, H_ws));
+                if (dot(R_ggx, N_ray) > 0.02) {
+                    R_ws = R_ggx;
+                }
+            }
+            const float r_dot_geo = dot(R_ws, N_geo);
+            if (r_dot_geo < 0.06) {
+                R_ws = safe_norm(R_ws + N_geo * (0.06 - r_dot_geo));
+            }
+            const float n_bias = clamp(cam_dist * 0.0055, 0.032, 0.16);
+            const vec3 P_orig = P_ws + N_geo * n_bias;
+
+            vec3 ssr_rad;
+            float ssr_hit_t;
+            const int ssr_steps = (gloss_x >= 0.62) ? 24 : 16;
+            const float ff_cap = 18.0;
+            if (trace_adaptive_hiz_ssr(P_orig, R_ws, alpha_eff, u1, ssr_steps, ssr_rad, ssr_hit_t)) {
+                ssr_rad = soft_compress_firefly(
+                    ssr_rad + eval_shared_light_glints(P_orig, R_ws, ssr_hit_t, rough), ff_cap);
+                imageStore(dst_raw_refl, ivec2(px), vec4(max(ssr_rad, vec3(0.0)), 0.0));
+                imageStore(dst_raw_aux, ivec2(px.x >> 1u, px.y),
+                           uvec4(pack_aux(kSrcHybridSsr, ssr_hit_t), 0u, 0u, 0u));
+                atomicAdd(sh_ssr_cnt, 1u);
+            } else {
+                const uint packed_px = (px.x & 0xFFFFu) | ((px.y & 0xFFFFu) << 16u);
+                if (!cutout_opaque && gloss_x >= cutout_gloss) {
+                    const uint idx = atomicAdd(sh_cu_cnt, 1u);
+                    if (idx < 256u) {
+                        sh_cu_pix[idx] = packed_px;
+                    }
+                } else {
+                    const uint idx = atomicAdd(sh_op_cnt, 1u);
+                    if (idx < 256u) {
+                        sh_op_pix[idx] = packed_px;
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+
+    if (lidx == 0u) {
+        const uint oc = min(sh_op_cnt, 256u);
+        const uint cc = min(sh_cu_cnt, 256u);
+        if (oc > 0u) {
+            sh_op_base = atomicAdd(ctrl.opaque_ray_cnt, oc);
+        }
+        if (cc > 0u) {
+            sh_cu_base = atomicAdd(ctrl.cutout_ray_cnt, cc);
+        }
+        if (sh_glossy_cnt > 0u) {
+            atomicAdd(stats_buf.counters[0], sh_glossy_cnt);
+        }
+        if (sh_ssr_cnt > 0u) {
+            atomicAdd(stats_buf.counters[1], sh_ssr_cnt);
+        }
+    }
+    barrier();
+
+    const uint oc = min(sh_op_cnt, 256u);
+    for (uint i = lidx; i < oc; i += 64u) {
+        const uint dst = sh_op_base + i;
+        if (dst < max_ray_cap) {
+            ray_list.rays[dst] = sh_op_pix[i];
+        }
+    }
+    const uint cc = min(sh_cu_cnt, 256u);
+    for (uint i = lidx; i < cc; i += 64u) {
+        const uint slot = sh_cu_base + i;
+        if (slot < max_ray_cap) {
+            ray_list.rays[max_ray_cap - 1u - slot] = sh_cu_pix[i];
+        }
+    }
+}

@@ -39,6 +39,7 @@
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_gpu_skinning.h"
 #include "render/vk_rt_accel.h"
+#include "render/vk_rt_reflections.h"
 #include "render/vk_rt_shadows.h"
 #include "render/vk_shadow_mdi.h"
 #include "render/vk_static_mesh_registry.h"
@@ -1184,15 +1185,24 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
         "Обновляет фильтрацию теней с 4 точек PS4 до 12-точечного диска Вогеля и трассирует "
         "8 шагов контактных микро-теней в экранном пространстве вдоль точного вектора солнца/луны."));
     {
+        const auto rt_stats = Vulkan::VkRtAccelManager::SnapshotStatsGlobal();
+        const int rt_refl_cur = BbSettings::EffectiveRtReflectionsMode();
+        const bool ssr_overridden = (rt_refl_cur > 0);
         const char* ssr_labels[3] = {
             BbSettings::MenuText("Off", "Выкл"),
             BbSettings::MenuText("Standard (Half-Res Hi-Z)", "Стандарт (Half-Res Hi-Z)"),
             BbSettings::MenuText("Ultra (Full-Res Hi-Z)", "Ультра (Full-Res Hi-Z)"),
         };
         const int cur = BbSettings::EffectiveSsrMode();
+        const char* ssr_preview =
+            ssr_overridden
+                ? BbSettings::MenuText("Superseded by RT Reflections",
+                                       "Заменено на RT Отражения")
+                : ssr_labels[cur];
+        ImGui::BeginDisabled(ssr_overridden);
         if (ImGui::BeginCombo(
                 BbSettings::MenuText("SSR reflections (Vulkan 1.3)", "Отражения SSR (Vulkan 1.3)"),
-                ssr_labels[cur])) {
+                ssr_preview)) {
             for (int k = 0; k < 3; ++k) {
                 if (ImGui::Selectable(ssr_labels[k], cur == k)) {
                     BbSettings::SetSsrMode(k);
@@ -1201,11 +1211,46 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
             }
             ImGui::EndCombo();
         }
+        ImGui::EndDisabled();
         Hint(BbSettings::MenuText(
             "Native Vulkan 1.3 Compute Hi-Z reflections on puddles, blood, wet stone, and armor "
-            "(pre-VFX current-frame — zero blood/fire explosion bleed or PS4 binary hacks).",
+            "(automatically replaced when RT Reflections is active).",
             "Нативные Vulkan 1.3 Compute Hi-Z отражения в лужах, крови, мокром камне и броне "
-            "(по текущему кадру до VFX — без засвета от крови/огня и без PS4-патчей)."));
+            "(автоматически заменяются при включённых RT Отражениях)."));
+
+        const char* rt_rf_labels[3] = {
+            BbSettings::MenuText("Off", "Выкл"),
+            BbSettings::MenuText("Medium (Adaptive Fast RT)",
+                                 "Средние (Адаптивный быстрый RT)"),
+            BbSettings::MenuText("High (Full RT)",
+                                 "Высокие (Полный RT)"),
+        };
+        const bool rt_rf_disabled = !rt_stats.hw_supported;
+        const char* rt_rf_preview =
+            rt_rf_disabled
+                ? BbSettings::MenuText("Off (No HW RT)", "Выкл (Нет HW RT)")
+                : rt_rf_labels[rt_refl_cur];
+        ImGui::BeginDisabled(rt_rf_disabled);
+        if (ImGui::BeginCombo(
+                BbSettings::MenuText("RT Reflections (Hardware Ray Tracing)",
+                                     "RT Отражения (Аппаратная трассировка)"),
+                rt_rf_preview)) {
+            for (int k = 0; k < 3; ++k) {
+                if (ImGui::Selectable(rt_rf_labels[k], rt_refl_cur == k)) {
+                    BbSettings::SetRtReflectionsMode(k);
+                    BbSettings::Save();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        Hint(BbSettings::MenuText(
+            "Hardware ray-traced reflections on wet cobblestones, puddles, blood, marble, and armor "
+            "with 360-degree off-screen geometry, fires, and Moonlight (replaces standard SSR when active; "
+            "0.00 ms / 0 B VRAM when Off).",
+            "Аппаратные трассированные отражения на мокрой брусчатке, в лужах, крови, мраморе и броне "
+            "с отражением геометрии, огней и Луны на 360° за экраном (заменяет обычный SSR; "
+            "0.00 мс и 0 Б VRAM при Выкл)."));
     }
     {
         int ssgi_pct = BbSettings::EffectiveSsgiPercent();
@@ -2508,6 +2553,20 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     &rt_sh_dbg, rt_sh_dbg_items, 3)) {
                 BbSettings::SetRtShadowsDebugMode(rt_sh_dbg);
             }
+            int rt_rf_dbg = BbSettings::EffectiveRtReflectionsDebugMode();
+            const char* rt_rf_dbg_items[] = {
+                BbSettings::MenuText("Off", "Выкл"),
+                BbSettings::MenuText("Final (No DoF)", "Итоговый рендер (Без DoF)"),
+                BbSettings::MenuText("RT Reflections Only", "Только RT-отражения"),
+                BbSettings::MenuText("Hit Distance & Fallback Mask",
+                                     "Дистанция и маска SSR/RT"),
+            };
+            if (ImGui::Combo(
+                    BbSettings::MenuText("RT Reflections Debug View",
+                                         "Отладка RT-отражений"),
+                    &rt_rf_dbg, rt_rf_dbg_items, 4)) {
+                BbSettings::SetRtReflectionsDebugMode(rt_rf_dbg);
+            }
             ImGui::EndDisabled();
             Hint(BbSettings::MenuText(
                 "Developer RT BVH X-Ray (0.00 ms / 0 B VRAM when Off). Inspects Static World BLAS, "
@@ -2537,6 +2596,21 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     rt_sh.MoonAtrousMs(), rt_sh.ms_local_trace, rt_sh.ms_local_temporal,
                     rt_sh.LocalAtrousMs(), rt_sh.rt_local_lights_frame,
                     rt_sh.cubemaps_bypassed_frame, sh_mib);
+            }
+            const auto rt_rf = Vulkan::VkRtReflectionsPass::SnapshotStatsGlobal();
+            if (rt_rf.active || rt_rf.vram_bytes > 0u) {
+                const double rf_mib = static_cast<double>(rt_rf.vram_bytes) / (1024.0 * 1024.0);
+                const char* rf_tag = rt_rf.hybrid_ssr
+                                         ? "Hybrid"
+                                         : (rt_rf.mode == 1u ? "AdaptRT" : "FullRT");
+                ImGui::TextDisabled(
+                    "RT Refl [%s]: %.2f ms (Pre %.2f / Tr %.2f [S%.2f O%.2f C%.2f H%.2f] / Tp %.2f / AT %.2f / Cp %.2f) | "
+                    "RT %.0f%% (SSR %u / Scr %u / Off %u / Sky %u) | VRAM: %.1f MiB",
+                    rf_tag, rt_rf.total_ms, rt_rf.pre_ms,
+                    rt_rf.trace_ms, rt_rf.ssr_ms, rt_rf.trace_opaque_ms, rt_rf.trace_cutout_ms,
+                    rt_rf.shade_off_ms, rt_rf.temporal_ms, rt_rf.atrous_ms, rt_rf.composite_ms,
+                    rt_rf.rt_fallback_pct, rt_rf.ssr_hits, rt_rf.rt_screen_reuse,
+                    rt_rf.rt_offscreen_hits, rt_rf.sky_misses, rf_mib);
             }
         }
         ImGui::Spacing();
@@ -3155,6 +3229,15 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                                              "Скрыть RT Тени"),
                                         &skip_rt_sh)) {
                         s.dbg_bisect_skip_rt_shadows.store(skip_rt_sh, std::memory_order_relaxed);
+                    }
+                    ImGui::SameLine();
+                    bool skip_rt_rf =
+                        s.dbg_bisect_skip_rt_reflections.load(std::memory_order_relaxed);
+                    if (ImGui::Checkbox(BbSettings::MenuText("Skip RT Reflections",
+                                                             "Скрыть RT Отражения"),
+                                        &skip_rt_rf)) {
+                        s.dbg_bisect_skip_rt_reflections.store(skip_rt_rf,
+                                                               std::memory_order_relaxed);
                     }
                     ImGui::SameLine();
                     bool skip_svel = s.dbg_bisect_skip_skin_vel.load(std::memory_order_relaxed);

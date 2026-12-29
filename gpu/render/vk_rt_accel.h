@@ -95,9 +95,11 @@ public:
                                                 vk::ImageLayout proxy_restore_layout, u32 width,
                                                 u32 height);
 
-    /// Current frame's live TLAS & `RtInstanceMeta[]` descriptors for Stage 3A-3D consumers.
+    /// Current frame's live TLAS, `RtInstanceMeta[]`, and `VkAccelerationStructureInstanceKHR[]`
+    /// descriptors for Stage 3A-3D consumers (including Wavefront RT Reflections & RT-GI).
     [[nodiscard]] vk::AccelerationStructureKHR ActiveTlas() const noexcept { return active_tlas_; }
     [[nodiscard]] vk::Buffer ActiveMetaBuffer() const noexcept { return active_meta_buf_; }
+    [[nodiscard]] vk::Buffer ActiveInstancesBuffer() const noexcept { return active_instances_buf_; }
     [[nodiscard]] u32 ActiveInstanceCount() const noexcept { return active_instance_count_; }
 
     /// Exact live VRAM footprint across all RT pools (0 when disabled & drained).
@@ -270,6 +272,7 @@ private:
     u32 active_ring_slot_{0u};
     vk::AccelerationStructureKHR active_tlas_{VK_NULL_HANDLE};
     vk::Buffer active_meta_buf_{VK_NULL_HANDLE};
+    vk::Buffer active_instances_buf_{VK_NULL_HANDLE};
     u32 active_instance_count_{0u};
     u64 rt_frame_idx_{0u};
     u64 last_rt_submit_tick_{0u};

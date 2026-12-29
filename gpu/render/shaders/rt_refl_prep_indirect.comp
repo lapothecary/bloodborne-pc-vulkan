@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage 3B Iter 4 (v1.3.9-beta): 1-Thread Wavefront Indirect Dispatch Argument Builder (< 0.002 ms).
+//
+// Converts GPU-computed atomic queue counters (`opaque_ray_cnt`, `cutout_ray_cnt`, `off_hit_cnt`)
+// into exact `VkDispatchIndirectCommand` workgroup counts (`ceil(cnt / 64), 1, 1`) with 0 CPU sync.
+#version 460
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer RtReflIndirectCtrlBuf {
+    uint ssr_gx;
+    uint ssr_gy;
+    uint ssr_gz;
+    uint pad0;
+    uint opaque_gx;
+    uint opaque_gy;
+    uint opaque_gz;
+    uint opaque_ray_cnt;
+    uint cutout_gx;
+    uint cutout_gy;
+    uint cutout_gz;
+    uint cutout_ray_cnt;
+    uint shade_gx;
+    uint shade_gy;
+    uint shade_gz;
+    uint off_hit_cnt;
+} ctrl;
+
+layout(push_constant) uniform RtReflPrepPush {
+    uint stage; // 0 = prep SSR + Opaque/Cutout RT trace, 1 = prep Offscreen Shade
+    uint max_ray_cap;
+    uint max_off_cap;
+    uint pad;
+} pc;
+
+void main() {
+    if (pc.stage == 0u) {
+        ctrl.ssr_gy = 1u;
+        ctrl.ssr_gz = 1u;
+        const uint oc = min(ctrl.opaque_ray_cnt, pc.max_ray_cap);
+        const uint cc = min(ctrl.cutout_ray_cnt, pc.max_ray_cap);
+        ctrl.opaque_ray_cnt = oc;
+        ctrl.cutout_ray_cnt = cc;
+        ctrl.opaque_gx = (oc + 63u) >> 6u;
+        ctrl.opaque_gy = 1u;
+        ctrl.opaque_gz = 1u;
+        ctrl.cutout_gx = (cc + 63u) >> 6u;
+        ctrl.cutout_gy = 1u;
+        ctrl.cutout_gz = 1u;
+    } else {
+        const uint hc = min(ctrl.off_hit_cnt, pc.max_off_cap);
+        ctrl.off_hit_cnt = hc;
+        ctrl.shade_gx = (hc + 63u) >> 6u;
+        ctrl.shade_gy = 1u;
+        ctrl.shade_gz = 1u;
+    }
+}

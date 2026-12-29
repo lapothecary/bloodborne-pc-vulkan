@@ -35,6 +35,7 @@
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_gpu_skinning.h"
 #include "render/vk_rt_accel.h"
+#include "render/vk_rt_reflections.h"
 #include "render/vk_rt_shadows.h"
 #include "render/vk_shadow_mdi.h"
 #include "render/vk_static_mesh_registry.h"
@@ -2228,6 +2229,22 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                     rt_sh.rt_local_lights_frame, rt_sh.cubemaps_bypassed_frame,
                     static_cast<double>(rt_sh.vram_bytes) / (1024.0 * 1024.0));
                 hud_text += sh_line;
+            }
+            const auto rt_rf = Vulkan::VkRtReflectionsPass::SnapshotStatsGlobal();
+            if (rt_rf.active || rt_rf.vram_bytes > 0u) {
+                const char* mode_s =
+                    (rt_rf.mode >= 2u) ? "High" : (rt_rf.mode == 1u ? "Medium" : "Off");
+                char rf_line[320];
+                std::snprintf(
+                    rf_line, sizeof(rf_line),
+                    "RT Refl [%s/%s]: %.2f ms (Pre/Tr/Tp/AT/Cmp %.2f/%.2f/%.2f/%.2f/%.2f) | "
+                    "RT=%.0f%% (SSR %u / RT %u [Scr %u Off %u Sky %u]) | %.1f MiB\n",
+                    mode_s, rt_rf.hybrid_ssr ? "Hybrid" : "FullRT", rt_rf.total_ms, rt_rf.pre_ms,
+                    rt_rf.trace_ms, rt_rf.temporal_ms, rt_rf.atrous_ms, rt_rf.composite_ms,
+                    rt_rf.rt_fallback_pct, rt_rf.ssr_hits, rt_rf.rt_rays, rt_rf.rt_screen_reuse,
+                    rt_rf.rt_offscreen_hits, rt_rf.sky_misses,
+                    static_cast<double>(rt_rf.vram_bytes) / (1024.0 * 1024.0));
+                hud_text += rf_line;
             }
         }
         static const bool explicit_hud_file = [] {
@@ -4630,6 +4647,26 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             } else {
                 AppendLogFmt(out, "[RTShadows] mode=OFF (0.00 ms | 0.0 MiB)\n");
             }
+            const auto rt_rf = Vulkan::VkRtReflectionsPass::SnapshotStatsGlobal();
+            if (rt_rf.active || rt_rf.vram_bytes > 0u) {
+                const char* mode_s =
+                    (rt_rf.mode >= 2u) ? "High" : (rt_rf.mode == 1u ? "Medium" : "Off");
+                const char* path_s =
+                    rt_rf.hybrid_ssr ? "Hybrid" : (rt_rf.mode == 1u ? "AdaptRT" : "FullRT");
+                AppendLogFmt(
+                    out,
+                    "[RTRefl] mode=%s(%s) | %.2f ms (Pre=%.2f Trace=%.2f[SSR=%.2f Op=%.2f Cu=%.2f Sh=%.2f] "
+                    "Temp=%.2f AT=%.2f Comp=%.2f | cpu=%.2f) | "
+                    "RT=%.1f%% (Glossy=%u SSR=%u RT=%u [Scr=%u Off=%u Sky=%u]) | VRAM=%.1f MiB\n",
+                    mode_s, path_s, rt_rf.total_ms, rt_rf.pre_ms,
+                    rt_rf.trace_ms, rt_rf.ssr_ms, rt_rf.trace_opaque_ms, rt_rf.trace_cutout_ms,
+                    rt_rf.shade_off_ms, rt_rf.temporal_ms, rt_rf.atrous_ms, rt_rf.composite_ms,
+                    rt_rf.cpu_ms, rt_rf.rt_fallback_pct, rt_rf.glossy_samples, rt_rf.ssr_hits,
+                    rt_rf.rt_rays, rt_rf.rt_screen_reuse, rt_rf.rt_offscreen_hits, rt_rf.sky_misses,
+                    static_cast<double>(rt_rf.vram_bytes) / (1024.0 * 1024.0));
+            } else {
+                AppendLogFmt(out, "[RTRefl] mode=OFF (0.00 ms | 0.0 MiB)\n");
+            }
         }
     }
 
@@ -5408,6 +5445,17 @@ void FpsCounter() {
                     rt_sh.MoonAtrousMs(), rt_sh.ms_local_trace, rt_sh.ms_local_temporal,
                     rt_sh.LocalAtrousMs(), rt_sh.rt_local_lights_frame,
                     rt_sh.cubemaps_bypassed_frame, sh_mib);
+            }
+            const auto rt_rf = Vulkan::VkRtReflectionsPass::SnapshotStatsGlobal();
+            if (rt_rf.active || rt_rf.vram_bytes > 0u) {
+                const double rf_mib =
+                    static_cast<double>(rt_rf.vram_bytes) / (1024.0 * 1024.0);
+                ImGui::TextColored(
+                    ImVec4(0.54f, 0.88f, 0.98f, 1.0f),
+                    "RT Refl: %.2f ms (Pre/Tr/Tp/AT/Cp %.2f/%.2f/%.2f/%.2f/%.2f) | "
+                    "RT %.0f%% | %.1f MiB",
+                    rt_rf.total_ms, rt_rf.pre_ms, rt_rf.trace_ms, rt_rf.temporal_ms,
+                    rt_rf.atrous_ms, rt_rf.composite_ms, rt_rf.rt_fallback_pct, rf_mib);
             }
         }
     }

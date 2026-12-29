@@ -125,7 +125,9 @@ bool VkRtAccelManager::IsActiveThisFrame() const noexcept {
     if (!hw_supported_) {
         return false;
     }
-    return BbSettings::EffectiveRtBvhDebugMode() != 0 || BbSettings::EffectiveRtShadowsMode() != 0;
+    return BbSettings::EffectiveRtBvhDebugMode() != 0 ||
+           BbSettings::EffectiveRtShadowsMode() != 0 ||
+           BbSettings::EffectiveRtReflectionsMode() != 0;
 }
 
 RtStatsSnapshot VkRtAccelManager::SnapshotStatsGlobal() noexcept {
@@ -411,6 +413,7 @@ bool VkRtAccelManager::EnsureFrameSlotCapacity(FrameRingSlot& slot, u32 needed_i
     slot.instance_buf = CreateOwnedBuffer(
         static_cast<u64>(new_cap) * sizeof(VkAccelerationStructureInstanceKHR),
         vk::BufferUsageFlagBits::eAccelerationStructureBuildInputReadOnlyKHR |
+            vk::BufferUsageFlagBits::eStorageBuffer |
             vk::BufferUsageFlagBits::eShaderDeviceAddress,
         /*host_visible=*/true, "RtTlasInstances");
     slot.meta_buf = CreateOwnedBuffer(
@@ -930,6 +933,7 @@ void VkRtAccelManager::ReleaseDisabledTargets(bool wait_idle) {
 
     active_tlas_ = VK_NULL_HANDLE;
     active_meta_buf_ = VK_NULL_HANDLE;
+    active_instances_buf_ = VK_NULL_HANDLE;
     active_instance_count_ = 0u;
     was_active_ = false;
     built_this_frame_ = false;
@@ -2043,6 +2047,8 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     }
 
     const u32 inst_count = static_cast<u32>(scratch_tlas_insts_.size());
+    // Hard invariant relied on by `rt_refl_shade.comp` (`instances[custom_idx]` == `metas[custom_idx]`).
+    ASSERT(scratch_tlas_insts_.size() == scratch_tlas_metas_.size());
 
     // 4. Grow per-frame TLAS / Meta / Instance ring slot & allocate/grow TLAS & scratch.
     if (!EnsureFrameSlotCapacity(slot, std::max<u32>(inst_count, 1u))) {
@@ -2356,6 +2362,7 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     active_ring_slot_ = ring_idx;
     active_tlas_ = slot.tlas;
     active_meta_buf_ = vk::Buffer{slot.meta_buf.handle};
+    active_instances_buf_ = vk::Buffer{slot.instance_buf.handle};
     active_instance_count_ = inst_count;
     built_this_frame_ = true;
 

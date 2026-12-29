@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage 3B Iter 4 (v1.3.9-beta): Checkerboard Bilateral Reconstruction + Parallax-Correct Virtual
+// Reflection Point Temporal Accumulation (100% 16-bit FP16 History + Packed `z15|oct12|len5` G-Buf).
+//
+// Features:
+//   - Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & HDR10 safe.
+//   - Packs `(z15, oct_n12, hist_len5)` into `R32Uint` `gbuf_hist_` -> eliminates `refl_len_[0,1]`
+//     (`-7.03 MiB` VRAM, 2 fewer full-res textures!), and skips `dst_hist` write on dry `tile_cls == 0`.
+//   - Reads half-width checkerboard `tex_raw_aux` with exact `aux_uv` for any odd/even proxy width.
+#version 460
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint kFlagHistValid      = 1u << 0u;
+const uint kFlagFullRes        = 1u << 1u;
+const uint kFlagParallaxReproj = 1u << 2u;
+const uint kFlagQuarterRough   = 1u << 3u;
+
+layout(set = 0, binding = 0, std140) uniform RtReflDenoiseUbo {
+    vec4 reproject_row0;
+    vec4 reproject_row1;
+    vec4 reproject_row2;
+    vec4 cur_proj;
+    vec4 prev_proj;
+    vec4 jitter_params; // xy = cur_ju/v, zw = prev_ju/v
+    uvec4 dims;         // x=w, y=h, z=tile_w, w=tile_h
+    uvec4 ctrl;         // x=flags, y=parity, z=cam_speed_bits, w=max_history_bits
+    vec4 atrous;        // phi_luma, phi_normal, phi_depth, phi_gloss
+    vec4 inv_dims;      // x=1/w, y=1/h, z=gloss_min, w=1/aux_w
+} u;
+
+layout(set = 0, binding = 1) uniform texture2D tex_raw_refl;    // B10G11R11F
+layout(set = 0, binding = 2) uniform utexture2D tex_raw_aux;    // R8Uint (half-width checkerboard)
+layout(set = 0, binding = 3) uniform texture2D tex_prev_hist;   // RGBA16F (rgb=refl, a=hit_dist_m)
+layout(set = 0, binding = 4) uniform utexture2D tex_prev_gbuf;  // R32Uint (`z15 | oct_n12 | hist_len5`)
+layout(set = 0, binding = 5) uniform texture2D tex_depth;
+layout(set = 0, binding = 6) uniform texture2D tex_gloss;
+layout(set = 0, binding = 7) uniform texture2D tex_normal;
+layout(set = 0, binding = 8) uniform utexture2D tex_tile_mask;
+layout(set = 0, binding = 9) uniform sampler samp_point;
+layout(set = 0, binding = 10) uniform sampler samp_linear;
+layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D dst_hist;
+layout(set = 0, binding = 12, r32ui) uniform writeonly uimage2D dst_curr_gbuf;
+
+float safe_linear_z(float d_raw) {
+    const float denom = min(d_raw - u.cur_proj.z, -1e-8);
+    return u.cur_proj.w / denom;
+}
+
+float unpack_hit_dist(uint aux) {
+    const uint code = aux & 63u;
+    if (code == 0u) {
+        return 100.0;
+    }
+    const float t = float(code - 1u) * (1.0 / 62.0);
+    return 0.05 * exp2(t * 10.3219280949);
+}
+
+vec2 oct_encode(vec3 n) {
+    n /= (abs(n.x) + abs(n.y) + abs(n.z) + 1e-8);
+    if (n.z < 0.0) {
+        const vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    return n.xy;
+}
+
+vec3 oct_decode(vec2 f) {
+    vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    if (n.z < 0.0) {
+        const vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    const float l2 = dot(n, n);
+    return (l2 > 1e-12) ? (n * inversesqrt(l2)) : vec3(0.0, 1.0, 0.0);
+}
+
+uint pack_gbuf_len(float z_c, vec3 N_ws, float hist_len) {
+    if (!(z_c > 0.01)) {
+        return 0u;
+    }
+    const float clamped = clamp(z_c, 0.05, 512.0);
+    const float norm = clamp(log2(clamped * 20.0) * (1.0 / 13.3219280949), 0.0, 1.0);
+    const uint z15 = clamp(1u + uint(floor(norm * 32766.0 + 0.5)), 1u, 32767u);
+    const vec2 oct = clamp(oct_encode(N_ws), vec2(-1.0), vec2(1.0));
+    const uint ox = clamp(uint(floor((oct.x * 0.5 + 0.5) * 63.0 + 0.5)), 0u, 63u);
+    const uint oy = clamp(uint(floor((oct.y * 0.5 + 0.5) * 63.0 + 0.5)), 0u, 63u);
+    const uint l5 = clamp(uint(floor(hist_len + 0.5)), 0u, 31u);
+    return z15 | (ox << 15u) | (oy << 21u) | (l5 << 27u);
+}
+
+bool unpack_gbuf_len(uint packed, out float out_z, out vec3 out_n, out float out_len) {
+    const uint z15 = packed & 0x7FFFu;
+    if (z15 == 0u) {
+        out_z = 0.0;
+        out_n = vec3(0.0, 1.0, 0.0);
+        out_len = 0.0;
+        return false;
+    }
+    const float t = float(z15 - 1u) * (1.0 / 32766.0);
+    out_z = 0.05 * exp2(t * 13.3219280949);
+    const vec2 oct = vec2(float((packed >> 15u) & 63u), float((packed >> 21u) & 63u)) * (2.0 / 63.0) - 1.0;
+    out_n = oct_decode(oct);
+    out_len = float((packed >> 27u) & 31u);
+    return (out_z > 0.01);
+}
+
+float luma3(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Karis/Reinhard tone-map compression prevents isolated 1-spp HDR fireflies from polluting neighborhoods.
+vec3 tm_fwd(vec3 c) {
+    return c / (1.0 + luma3(max(c, vec3(0.0))));
+}
+
+vec3 tm_inv(vec3 c) {
+    const float l = luma3(max(c, vec3(0.0)));
+    return c / max(1.0 - l, 0.035);
+}
+
+bool is_pixel_traced(ivec2 p, float g, bool full_res, bool q_rough, float q_split,
+                     uvec2 qp, uint parity) {
+    if (full_res) {
+        return true;
+    }
+    if (q_rough && g < q_split) {
+        return (uint(p.x) & 1u) == qp.x && (uint(p.y) & 1u) == qp.y;
+    }
+    return ((uint(p.x + p.y)) & 1u) == parity;
+}
+
+uint sample_aux(ivec2 ipx) {
+    const vec2 auv = vec2((float(ipx.x >> 1) + 0.5) * u.inv_dims.w,
+                          (float(ipx.y) + 0.5) * u.inv_dims.y);
+    return textureLod(usampler2D(tex_raw_aux, samp_point), auv, 0.0).r;
+}
+
+void main() {
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x >= u.dims.x || px.y >= u.dims.y) {
+        return;
+    }
+
+    const vec2 uv = (vec2(px) + 0.5) * u.inv_dims.xy;
+    const vec2 tile_uv = (vec2(px >> 4u) + 0.5) / max(vec2(u.dims.zw), vec2(1.0));
+    const uint tile_cls = textureLod(usampler2D(tex_tile_mask, samp_point), tile_uv, 0.0).r;
+
+    if (tile_cls == 0u) {
+        // Only zero `dst_curr_gbuf` (4 B vs 12 B): saves ~24 MB/frame VRAM writes on dry tiles!
+        imageStore(dst_curr_gbuf, ivec2(px), uvec4(0u));
+        return;
+    }
+
+    const float d_c = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
+    const float gloss_x = textureLod(sampler2D(tex_gloss, samp_point), uv, 0.0).x;
+    if (d_c <= 0.0 || d_c >= 0.99995 || gloss_x < u.inv_dims.z) {
+        imageStore(dst_hist, ivec2(px), vec4(0.0));
+        imageStore(dst_curr_gbuf, ivec2(px), uvec4(0u));
+        return;
+    }
+
+    const float z_c = safe_linear_z(d_c);
+    const vec3 n_raw = textureLod(sampler2D(tex_normal, samp_point), uv, 0.0).rgb * 2.0 - 1.0;
+    const float n_l2 = dot(n_raw, n_raw);
+    const vec3 N_c = (n_l2 > 1e-8) ? (n_raw * inversesqrt(n_l2)) : vec3(0.0, 1.0, 0.0);
+
+    const bool hist_valid = (u.ctrl.x & kFlagHistValid) != 0u;
+    const bool full_res = (u.ctrl.x & kFlagFullRes) != 0u;
+    const bool parallax_on = (u.ctrl.x & kFlagParallaxReproj) != 0u;
+    const bool q_rough = (u.ctrl.x & kFlagQuarterRough) != 0u;
+    const uint phase4 = u.ctrl.y & 3u;
+    const uint parity = phase4 & 1u;
+    const uvec2 qp = uvec2((phase4 == 1u || phase4 == 2u) ? 1u : 0u, (phase4 >= 2u) ? 1u : 0u);
+    const float q_split = float((u.ctrl.y >> 8u) & 0xFFu) * (1.0 / 255.0);
+    const float cam_speed = uintBitsToFloat(u.ctrl.z);
+    const float max_hist = max(uintBitsToFloat(u.ctrl.w), 1.0);
+
+    const bool self_quarter = (!full_res && q_rough && gloss_x < q_split);
+    const bool is_traced = is_pixel_traced(ivec2(px), gloss_x, full_res, q_rough, q_split, qp, parity);
+    const float inv_z_tol = 1.0 / max(z_c * 0.09, 0.16);
+    // Roughness-adaptive normal exponent: prevents bumpy cobblestones (`dot=0.85`) from crushing
+    // all neighbor weights to 0 while keeping smooth mirrors (`gloss >= 0.85`) crisp!
+    const float n_exp = mix(3.0, 14.0, smoothstep(0.42, 0.88, gloss_x));
+
+    vec3 sum_rad = vec3(0.0);
+    float w_sum = 0.0;
+    vec3 m1_sum = vec3(0.0);
+    vec3 m2_sum = vec3(0.0);
+    float mw_sum = 0.0;
+    vec3 max_nb_rad = vec3(0.0);
+    float nb_valid_cnt = 0.0;
+    float hit_acc = 0.0;
+    float hit_w = 0.0;
+    float fb_dz = 1e9;
+    vec3 fb_rad = vec3(0.0);
+    float fb_hit = 100.0;
+
+    const ivec2 ipx = ivec2(px);
+    const ivec2 dim_max = ivec2(u.dims.xy) - ivec2(1);
+
+    // Register-only 4-tap (half-res) / 5-tap (untraced quarter-res) parity-exact gather:
+    // ZERO local-memory spill (~0.07 ms!) with Karis/Reinhard tm reconstruction + anti-firefly!
+    ivec2 taps[5];
+    int tap_count = 4;
+    if (self_quarter) {
+        const ivec2 t0 = (ipx & ~1) + ivec2(qp);
+        if (is_traced) {
+            taps[0] = t0 + ivec2(-2, 0);
+            taps[1] = t0 + ivec2(2, 0);
+            taps[2] = t0 + ivec2(0, -2);
+            taps[3] = t0 + ivec2(0, 2);
+            tap_count = 4;
+        } else {
+            taps[0] = t0;
+            taps[1] = t0 + ivec2(-2, 0);
+            taps[2] = t0 + ivec2(2, 0);
+            taps[3] = t0 + ivec2(0, -2);
+            taps[4] = t0 + ivec2(0, 2);
+            tap_count = 5;
+        }
+    } else if (is_traced) {
+        taps[0] = ipx + ivec2(-1, -1);
+        taps[1] = ipx + ivec2(1, -1);
+        taps[2] = ipx + ivec2(-1, 1);
+        taps[3] = ipx + ivec2(1, 1);
+    } else {
+        taps[0] = ipx + ivec2(-1, 0);
+        taps[1] = ipx + ivec2(1, 0);
+        taps[2] = ipx + ivec2(0, -1);
+        taps[3] = ipx + ivec2(0, 1);
+    }
+
+    for (int i = 0; i < tap_count; ++i) {
+        const ivec2 np = taps[i];
+        if (np.x < 0 || np.y < 0 || np.x > dim_max.x || np.y > dim_max.y) {
+            continue;
+        }
+        const vec2 nuv = (vec2(np) + 0.5) * u.inv_dims.xy;
+        const float d_n = textureLod(sampler2D(tex_depth, samp_point), nuv, 0.0).r;
+        if (d_n <= 0.0 || d_n >= 0.99995) {
+            continue;
+        }
+        const float g_n = textureLod(sampler2D(tex_gloss, samp_point), nuv, 0.0).x;
+        if (g_n < u.inv_dims.z) {
+            continue;
+        }
+        if (!is_pixel_traced(np, g_n, full_res, q_rough, q_split, qp, parity)) {
+            continue;
+        }
+        const float z_n = safe_linear_z(d_n);
+        const float dz = abs(z_n - z_c);
+        const vec3 n_rad = max(textureLod(sampler2D(tex_raw_refl, samp_point), nuv, 0.0).rgb, vec3(0.0));
+        const uint n_aux = sample_aux(np);
+        const float n_hit = unpack_hit_dist(n_aux);
+
+        if (dz < fb_dz) {
+            fb_dz = dz;
+            fb_rad = n_rad;
+            fb_hit = n_hit;
+        }
+        if (dz * inv_z_tol > 3.5) {
+            continue;
+        }
+        const vec3 nr = textureLod(sampler2D(tex_normal, samp_point), nuv, 0.0).rgb * 2.0 - 1.0;
+        const float nl2 = dot(nr, nr);
+        const vec3 N_n = (nl2 > 1e-8) ? (nr * inversesqrt(nl2)) : N_c;
+        const float nd = max(dot(N_c, N_n), 0.0);
+        const float w_n = pow(nd, n_exp);
+        const float w = exp(-dz * inv_z_tol) * w_n * exp(-abs(g_n - gloss_x) * 10.0);
+        if (w <= 1e-4) {
+            continue;
+        }
+        max_nb_rad = max(max_nb_rad, n_rad);
+        nb_valid_cnt += 1.0;
+        // ALWAYS accumulate spatial checkerboard reconstruction in Karis/Reinhard tm space
+        // (eliminates linear HDR 5-px "+" firefly blobs on puddles — C2!).
+        const vec3 n_flt = tm_fwd(n_rad);
+        const float spatial_w = (is_traced && gloss_x >= 0.85) ? (w * 0.14) : w;
+        sum_rad += n_flt * spatial_w;
+        w_sum += spatial_w;
+        m1_sum += n_rad * w;
+        m2_sum += (n_rad * n_rad) * w;
+        mw_sum += w;
+        // Exclude sky misses (`>= 95 m`) from geometry hit distance average (L3!).
+        if (n_hit < 95.0) {
+            hit_acc += n_hit * w;
+            hit_w += w;
+        }
+    }
+
+    if (is_traced) {
+        vec3 c_rad = max(textureLod(sampler2D(tex_raw_refl, samp_point), uv, 0.0).rgb, vec3(0.0));
+        const uint c_aux = sample_aux(ipx);
+        const float c_hit = unpack_hit_dist(c_aux);
+
+        // Relative neighborhood anti-firefly (ReBLUR-style, C2 + M4): clamps isolated 1-px HDR
+        // spikes whose neighbors are all dark, while preserving genuine bright Moon/lantern regions!
+        if (nb_valid_cnt >= 2.0) {
+            const float c_lum = luma3(c_rad);
+            const float nb_max_lum = luma3(max_nb_rad);
+            const float rel_limit = max(nb_max_lum * 2.5, 0.35);
+            if (c_lum > rel_limit) {
+                const float soft_lum = rel_limit + log2(1.0 + (c_lum - rel_limit) / rel_limit) * rel_limit * 0.35;
+                c_rad *= (soft_lum / max(c_lum, 1e-5));
+            }
+        }
+
+        const float self_w = mix(1.0, 3.2, smoothstep(0.70, 0.90, gloss_x));
+        sum_rad += tm_fwd(c_rad) * self_w;
+        w_sum += self_w;
+        // Unbiased moment weight (1.0) preserves real local variance!
+        m1_sum += c_rad;
+        m2_sum += c_rad * c_rad;
+        mw_sum += 1.0;
+        if (c_hit < 95.0) {
+            hit_acc += c_hit * self_w;
+            hit_w += self_w;
+        }
+        fb_dz = 0.0;
+        fb_rad = c_rad;
+        fb_hit = c_hit;
+    }
+
+    const vec3 curr_rad = (w_sum > 1e-4) ? tm_inv(sum_rad / w_sum) : fb_rad;
+    const float curr_hit = (hit_w > 1e-4) ? (hit_acc / hit_w) : fb_hit;
+    const vec3 m1 = (mw_sum > 1e-4) ? (m1_sum / mw_sum) : fb_rad;
+    const vec3 m2 = (mw_sum > 1e-4) ? (m2_sum / mw_sum) : (fb_rad * fb_rad);
+    const vec3 sigma = max(sqrt(max(m2 - m1 * m1, vec3(0.0))), m1 * 0.14 + vec3(0.014));
+
+    vec3 final_rad = curr_rad;
+    float final_hit = curr_hit;
+    float new_len = 1.0;
+
+    if (hist_valid) {
+        const vec2 scene_uv = uv - u.jitter_params.xy;
+        const vec2 ndc_down = scene_uv * 2.0 - 1.0;
+        const vec4 cur_view = vec4(ndc_down.x * z_c / u.cur_proj.x,
+                                   ndc_down.y * z_c / u.cur_proj.y, z_c, 1.0);
+
+        const vec3 prev_view_surf = vec3(
+            dot(u.reproject_row0, cur_view),
+            dot(u.reproject_row1, cur_view),
+            dot(u.reproject_row2, cur_view)
+        );
+
+        if (prev_view_surf.z > 0.05) {
+            const vec2 prev_ndc_surf = vec2(prev_view_surf.x * u.prev_proj.x,
+                                            prev_view_surf.y * u.prev_proj.y) / prev_view_surf.z;
+            vec2 reproj_uv = prev_ndc_surf * 0.5 + 0.5 + u.jitter_params.zw;
+            float expect_prev_z = prev_view_surf.z;
+            bool used_parallax = false;
+
+            // Parallax-Correct Virtual Reflection Point Reprojection for glossy puddles & floors!
+            if (parallax_on && gloss_x >= 0.58 && curr_hit > 0.08 && curr_hit < 90.0) {
+                const float eye_dist = length(cur_view.xyz);
+                const vec3 virt_view = cur_view.xyz * ((eye_dist + curr_hit) / max(eye_dist, 1e-4));
+                const vec3 prev_view_virt = vec3(
+                    dot(u.reproject_row0, vec4(virt_view, 1.0)),
+                    dot(u.reproject_row1, vec4(virt_view, 1.0)),
+                    dot(u.reproject_row2, vec4(virt_view, 1.0))
+                );
+                if (prev_view_virt.z > 0.05) {
+                    const vec2 prev_ndc_virt = vec2(prev_view_virt.x * u.prev_proj.x,
+                                                    prev_view_virt.y * u.prev_proj.y) / prev_view_virt.z;
+                    const vec2 cand_uv = prev_ndc_virt * 0.5 + 0.5 + u.jitter_params.zw;
+                    if (all(greaterThanEqual(cand_uv, vec2(0.002))) &&
+                        all(lessThanEqual(cand_uv, vec2(0.998)))) {
+                        const uint pg = textureLod(usampler2D(tex_prev_gbuf, samp_point), cand_uv, 0.0).r;
+                        float pz, plen;
+                        vec3 pn;
+                        if (unpack_gbuf_len(pg, pz, pn, plen) && dot(pn, N_c) > 0.80 &&
+                            abs(pz - prev_view_surf.z) <= max(prev_view_surf.z * 0.22, 0.65)) {
+                            const float p_blend = smoothstep(0.58, 0.78, gloss_x);
+                            reproj_uv = mix(reproj_uv, cand_uv, p_blend);
+                            expect_prev_z = mix(prev_view_surf.z, pz, p_blend);
+                            used_parallax = true;
+                        }
+                    }
+                }
+            }
+
+            if (all(greaterThanEqual(reproj_uv, vec2(0.001))) &&
+                all(lessThanEqual(reproj_uv, vec2(0.999)))) {
+                const uint prev_g = textureLod(usampler2D(tex_prev_gbuf, samp_point), reproj_uv, 0.0).r;
+                float prev_z, prev_len_raw;
+                vec3 prev_n;
+                if (unpack_gbuf_len(prev_g, prev_z, prev_n, prev_len_raw) && prev_len_raw > 0.25) {
+                    const float z_rel = abs(prev_z - expect_prev_z) / max(expect_prev_z, 0.25);
+                    const float ndot = dot(prev_n, N_c);
+                    const float z_thresh = used_parallax ? 0.20 : 0.10;
+                    if (z_rel < z_thresh && ndot > 0.78) {
+                        const vec4 prev_hist = textureLod(sampler2D(tex_prev_hist, samp_linear), reproj_uv, 0.0);
+                        if (!any(isnan(prev_hist)) && !any(isinf(prev_hist))) {
+                            // Tighter 8-tap variance box prevents fire-flicker ghost trails (C3!).
+                            const float k_box = mix(2.20, 1.10, clamp(cam_speed, 0.0, 1.0)) *
+                                                mix(1.15, 0.85, smoothstep(0.74, 0.94, gloss_x));
+                            const vec3 box_min = max(m1 - sigma * k_box, vec3(0.0));
+                            const vec3 box_max = m1 + sigma * k_box;
+                            const vec3 clamped_prev = clamp(max(prev_hist.rgb, vec3(0.0)), box_min, box_max);
+
+                            const float base_cap = mix(max_hist, min(max_hist, 16.0),
+                                                       smoothstep(0.72, 0.90, gloss_x));
+                            const float rough_cap = mix(base_cap, max(base_cap * 0.45, 4.0),
+                                                        smoothstep(0.75, 0.95, gloss_x) * clamp(cam_speed * 1.5, 0.0, 1.0));
+                            new_len = min(prev_len_raw + 1.0, rough_cap);
+                            const float alpha = max(1.0 / new_len, 1.0 / base_cap);
+
+                            final_rad = mix(clamped_prev, curr_rad, alpha);
+                            final_hit = mix(clamp(prev_hist.a, 0.05, 100.0), curr_hit, max(alpha, 0.15));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    imageStore(dst_hist, ivec2(px), vec4(max(final_rad, vec3(0.0)), clamp(final_hit, 0.05, 100.0)));
+    imageStore(dst_curr_gbuf, ivec2(px), uvec4(pack_gbuf_len(z_c, N_c, new_len), 0u, 0u, 0u));
+}

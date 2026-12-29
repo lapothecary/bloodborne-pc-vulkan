@@ -544,8 +544,11 @@ struct Values {
     /// Native Volumetric Froxel Fog intensity multiplier (0.20..2.00, 1.00 = 100% default).
     std::atomic<float> volumetric_fog_intensity{1.00f};
     /// Stage 3A Hardware Ray-Traced Shadows (Moon + Unlimited Local Lights):
-    /// 0 = Off [default, 0.00 ms / 0 B VRAM], 1 = Medium (4 local rays/px), 2 = High (8 local rays/px).
+    /// 0 = Off [default, 0.00 ms / 0 B VRAM], 1 = Medium (Half-Res Fast RT), 2 = High (Full-Res Precision RT).
     std::atomic<int> rt_shadows{0};
+    /// Stage 3B Hardware Ray-Traced Reflections (supersedes standard SSR when active):
+    /// 0 = Off [default, 0.00 ms / 0 B VRAM], 1 = Medium (Hybrid SSR+RT), 2 = High (Full RT).
+    std::atomic<int> rt_reflections{0};
     /// Runtime flag set once at Vulkan init when `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`
     /// are active (false on non-RT GPUs or when `BB_HW_RT=0`).
     std::atomic<bool> hw_rt_available{false};
@@ -632,6 +635,7 @@ struct Values {
     std::atomic<bool> dbg_bisect_skip_native_ssr{false};
     std::atomic<bool> dbg_bisect_skip_volumetric_fog{false};
     std::atomic<bool> dbg_bisect_skip_rt_shadows{false};
+    std::atomic<bool> dbg_bisect_skip_rt_reflections{false};
     std::atomic<bool> dbg_bisect_skip_skin_vel{false};
     // Live Point-Light Inspector (Insert -> Developer Debug only; 0 overhead when OFF).
     std::atomic<bool> dbg_light_inspect{false};
@@ -661,6 +665,8 @@ struct Values {
     std::atomic<int> rt_bvh_debug_mode{0};
     // Stage 3A RT Shadows Debug View (Insert -> Developer Debug only; 0 = Final, 1 = Moon Vis, 2 = Local Vis).
     std::atomic<int> dbg_rt_shadows_debug_mode{0};
+    // Stage 3B RT Reflections Debug View (Insert -> Developer Debug only; 0 = Off, 1 = Final, 2 = Reflections Only, 3 = Hit Dist & Mask).
+    std::atomic<int> dbg_rt_reflections_debug_mode{0};
     // Bitmask bits: 0=Bloom, 1=DoF, 2=MotionBlur, 3=AutoExp, 4=Lut3D, 5=FusedPostFX,
     //               6=Vignette, 7=CA, 8=TrueBlack, 9=FireHeatHaze, 10=ForceSyncBloomRawHdr,
     //               11=DisableBloomLdsBlur.
@@ -1026,6 +1032,48 @@ inline void SetRtShadowsMode(int mode) noexcept {
 inline void SetRtShadowsDebugMode(int mode) noexcept {
     Get().dbg_rt_shadows_debug_mode.store(ClampRtShadowsDebugMode(mode), std::memory_order_relaxed);
 }
+[[nodiscard]] constexpr int ClampRtReflectionsMode(int mode) noexcept {
+    return mode <= 0 ? 0 : (mode >= 2 ? 2 : 1);
+}
+[[nodiscard]] constexpr int ClampRtReflectionsDebugMode(int mode) noexcept {
+    return mode < 0 ? 0 : (mode > 3 ? 3 : mode);
+}
+inline bool RtReflectionsKillSwitchActive() noexcept {
+    static const bool killed = [] {
+        const char* env = std::getenv("BB_RT_REFLECTIONS");
+        if (!env || env[0] == '\0') {
+            return false;
+        }
+        return (env[0] == '0' && env[1] == '\0') ||
+               ((env[0] == 'o' || env[0] == 'O') && (env[1] == 'f' || env[1] == 'F')) ||
+               (env[0] == 'f' || env[0] == 'F');
+    }();
+    return killed;
+}
+[[nodiscard]] inline int EffectiveRtReflectionsMode() noexcept {
+    if (RtReflectionsKillSwitchActive()) {
+        return 0;
+    }
+    const auto& s = Get();
+    if (!s.hw_rt_available.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    if (s.dbg_bisect_skip_rt_reflections.load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    return ClampRtReflectionsMode(s.rt_reflections.load(std::memory_order_relaxed));
+}
+inline void SetRtReflectionsMode(int mode) noexcept {
+    Get().rt_reflections.store(ClampRtReflectionsMode(mode), std::memory_order_relaxed);
+}
+[[nodiscard]] inline int EffectiveRtReflectionsDebugMode() noexcept {
+    return ClampRtReflectionsDebugMode(
+        Get().dbg_rt_reflections_debug_mode.load(std::memory_order_relaxed));
+}
+inline void SetRtReflectionsDebugMode(int mode) noexcept {
+    Get().dbg_rt_reflections_debug_mode.store(ClampRtReflectionsDebugMode(mode),
+                                              std::memory_order_relaxed);
+}
 inline float EffectiveVolumetricFogIntensity() noexcept {
     const float f = Get().volumetric_fog_intensity.load(std::memory_order_relaxed);
     if (!(f >= 0.00f)) return 0.00f;
@@ -1261,6 +1309,7 @@ inline void ResetAllDrawsTempToggles(BbSettings::Values& s) noexcept {
     s.dbg_bisect_skip_native_ssr.store(false, std::memory_order_relaxed);
     s.dbg_bisect_skip_volumetric_fog.store(false, std::memory_order_relaxed);
     s.dbg_bisect_skip_rt_shadows.store(false, std::memory_order_relaxed);
+    s.dbg_bisect_skip_rt_reflections.store(false, std::memory_order_relaxed);
     s.dbg_bisect_skip_skin_vel.store(false, std::memory_order_relaxed);
 }
 

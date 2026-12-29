@@ -1,13 +1,12 @@
-# Environment variables
-
-Every `BB_*` variable the port reads, by kind. Made by `scripts/env_vars.py --doc` from
+Wrote docs/ENVIRONMENT.md
+very `BB_*` variable the port reads, by kind. Made by `scripts/env_vars.py --doc` from
 `gpu/shim/bb_env_vars.def`; edit that list, not this file. The game prints the variables set
 at its start (`Environment:` in the log) and warns about `BB_*` names it does not know.
 
 `=1: ...` / `=0: ...` / `=N: ...` say what that value does; `set: ...` means any value
 turns it on (even `0`).
 
-## Settings (113)
+## Settings (114)
 
 What players and the launchers set. The menu, bbport.ini and the launcher write most of them; set one by hand to override them.
 
@@ -101,6 +100,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_REACTIVE_SCALE` | reactive mask scale (the menu's) |
 | `BB_REACTIVE_THRESHOLD` | reactive mask threshold (the menu's) |
 | `BB_RENDER_RES` | =WxH: render resolution through the startup patch (compatibility) |
+| `BB_RT_REFLECTIONS` | =0 / off / medium / high (or 0..2): Hardware Ray-Traced Reflections (default 0; =0 acts as hard kill-switch) |
 | `BB_RT_SHADOWS` | =0 / off / medium / high (or 0..2): Hardware Ray-Traced Shadows for Moon and unlimited local lights (default 0; =0 acts as hard kill-switch) |
 | `BB_SAVE_LOG` | =1: the log and frame statistics also kept in logs/ |
 | `BB_SHADNET_NPID` | the shadNet account name (the launcher's) |
@@ -424,7 +424,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_WINDOW_POLL_DELAY` | =1: fall back to legacy 2 ms SDL_Delay window polling instead of event-driven SDL_WaitEventTimeout (default 0) |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (272)
+## Diagnostics (276)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -646,6 +646,10 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_RT_MOON_HYBRID` | =0/1 (default 1): enable Hybrid CSM Moon pre-classification before Moon RT rays |
 | `BB_RT_MOON_TRACE` | =0: run rt_shadows_moon.comp without firing rayQueryEXT |
 | `BB_RT_PIPELINE_STATS` | =1: log VK_KHR_pipeline_executable_properties register/spill statistics for RT shadow compute pipelines |
+| `BB_RT_REFL_FULLRES` | =1: trace full-resolution primary reflection rays instead of 2x1 checkerboard |
+| `BB_RT_REFL_HYBRID` | =0 / 1: override Hybrid SSR+RT mode in RT Reflections (0=Full RT, 1=Hybrid SSR+RT) |
+| `BB_RT_REFL_PIPELINE_STATS` | =1: log VK_KHR_pipeline_executable_properties register/spill statistics for RT reflection compute pipelines |
+| `BB_RT_REFL_TRACE` | =0: run rt_refl_trace.comp without firing rayQueryEXT (bisects shading/SSR vs BVH cost) |
 | `BB_SAMPLE_ALL` | =1: every sampled address as module+offset |
 | `BB_SAMPLE_RANGE` | =lo-hi: guest offsets the sampler reports |
 | `BB_SAMPLE_REPORT_SECONDS` | =N: thread samples every N seconds |

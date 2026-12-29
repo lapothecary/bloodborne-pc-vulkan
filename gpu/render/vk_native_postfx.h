@@ -26,6 +26,7 @@ class Runtime;
 class Scheduler;
 class TemporalUpscaler;
 class VkRtAccelManager;
+class VkRtReflectionsPass;
 class VkRtShadowsPass;
 class VkVolumetricFog;
 
@@ -51,7 +52,8 @@ public:
                  const CameraMotion* camera_motion = nullptr, u8 pass2e_fps_q4 = 0u,
                  VkVolumetricFog* volumetric_fog = nullptr,
                  VkRtAccelManager* rt_accel = nullptr,
-                 VkRtShadowsPass* rt_shadows = nullptr);
+                 VkRtShadowsPass* rt_shadows = nullptr,
+                 VkRtReflectionsPass* rt_reflections = nullptr);
 
     /// Runs Vulkan 1.3 SSGI v3 (Single-Pass 4-Mip LDS SPD + Real-Normal 24-tap HBIL + 2-Pass
     /// Depth+Normal A-Trous + Pure Additive Upsample) onto `hdr_image` right after `ps_32e47788`.

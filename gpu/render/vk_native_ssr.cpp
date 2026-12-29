@@ -554,7 +554,7 @@ bool NativeSsr::EnsureTargets(u32 full_w, u32 full_h, bool ultra_mode) {
 }
 
 void NativeSsr::ReleaseDisabledTargets() {
-    if (BbSettings::EffectiveSsrMode() != 0) {
+    if (BbSettings::EffectiveSsrMode() != 0 && BbSettings::EffectiveRtReflectionsMode() == 0) {
         return;
     }
     if (!hiz_full_view && !rad_full_view && !raw_trace_view && indirect_buf == VK_NULL_HANDLE) {
