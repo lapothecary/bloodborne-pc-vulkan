@@ -78,6 +78,11 @@ void main() {
     const uint64_t vb_bda = meshes_hot[mesh_id].vb_bda;
     const uint stride_pos = meshes_hot[mesh_id].vb_stride_pos_offset;
     const uint vb_stride = stride_pos & 0xFFFFu;
+    if (vb_bda == 0ul || vb_stride == 0u) {
+        out_linear_depth = 0.0;
+        gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+        return;
+    }
     const uint pos_offset = stride_pos >> 16u;
     const uint64_t vaddr =
         vb_bda + uint64_t(uint(gl_VertexIndex)) * uint64_t(vb_stride) + uint64_t(pos_offset);

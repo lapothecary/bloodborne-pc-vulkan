@@ -80,7 +80,7 @@ struct StaticMeshRegistryPoolProfile {
     bool tight_vram) noexcept {
     if (tight_vram) {
         return StaticMeshRegistryPoolProfile{
-            .u16_cap_indices = 16u << 20,                  // 32 MiB (vs 96 MiB)
+            .u16_cap_indices = 24u << 20,                  // 48 MiB (vs 96 MiB; avoids 32 MiB megaIB OOM in Central Yharnam, refs #89/#80)
             .u32_cap_indices = 2u << 20,                   //  8 MiB (vs 32 MiB)
             .shadow_max_draws_per_view_bucket = 1024u,     // 1024 (vs 1536)
             .shadow_cull_ring_slots = 16u,                 // 16 slots (vs 32)

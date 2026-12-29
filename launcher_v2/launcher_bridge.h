@@ -160,6 +160,8 @@ private:
     mutable uintmax_t recipe_cache_size_ = 0;
     mutable std::filesystem::file_time_type recipe_cache_mtime_{};
     mutable ShaderRecipeStats recipe_cache_stats_{};
+    mutable std::atomic<bool> launched_game_{false};
+    mutable std::atomic<bool> started_coop_server_{false};
 };
 
 std::string JsonEscape(const std::string& s);

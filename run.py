@@ -212,6 +212,7 @@ def online(env, user, bindir, prepare_only=False):
 
 _bbsc_server = None
 _coop_server = None
+_coop_server_pid = 0
 _mod_games = []
 
 
@@ -227,7 +228,8 @@ def _port_open(host, port, timeout=0.25):
 def coop_local_server(user, bindir, prepare_only=False):
     """Starts the bundled C++20 bb-coop-server in <user>/coop_server_data when not already
     listening on 127.0.0.1:31315. Returns True when 127.0.0.1:31315 and :20443 are ready."""
-    global _coop_server
+    global _coop_server, _coop_server_pid
+    _coop_server_pid = 0
     if _port_open('127.0.0.1', 31315) and _port_open('127.0.0.1', 20443):
         log('Co-op: bb-coop-server already listening on 127.0.0.1:31315/20443')
         return True
@@ -272,6 +274,9 @@ def coop_local_server(user, bindir, prepare_only=False):
         console.close()
     if not prepare_only:
         _coop_server = proc
+    _coop_server_pid = int(proc.pid)
+    with contextlib.suppress(OSError):
+        (server_data / 'server.pid').write_text(f'{proc.pid}\n', encoding='utf-8')
     deadline = time.monotonic() + 5.0
     ready = False
     while time.monotonic() < deadline:
@@ -635,6 +640,8 @@ def _write_launch_env(out_dir, probe_path, data_dir, game_dir, user_dir, env):
         f'USER={user_dir}',
         f'TIMEOUT={env.get("BB_TIMEOUT", "0")}',
     ]
+    if _coop_server_pid > 0:
+        lines.append(f'COOP_SERVER_PID={_coop_server_pid}')
     for k in sorted(env.keys()):
         if k.startswith(prefixes):
             v = str(env[k]).replace('\r', '').replace('\n', '')

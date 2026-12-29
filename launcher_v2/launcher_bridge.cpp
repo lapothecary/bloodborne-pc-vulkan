@@ -914,6 +914,9 @@ LauncherBridge::~LauncherBridge() {
     if (upd_thread_.joinable()) upd_thread_.join();
     if (thd_thread_.joinable()) thd_thread_.join();
     if (thd_check_thread_.joinable()) thd_check_thread_.join();
+    if (started_coop_server_.load() && !launched_game_.load()) {
+        StopCoopServer();
+    }
 }
 
 bool LauncherBridge::IsValidGameDir(const fs::path& p) const {
@@ -1476,6 +1479,7 @@ bool LauncherBridge::LaunchGameProcess() const {
         SpawnDetached({"/bin/bash", sh.string()}, ctx_.package_dir);
     }
 #endif
+    launched_game_.store(true);
     return true;
 }
 
@@ -2172,6 +2176,7 @@ bool LauncherBridge::StartCoopServer() const {
 #endif
 
     if (child_pid > 0) {
+        started_coop_server_.store(true);
         std::ofstream pf(pid_path);
         if (pf) pf << child_pid << "\n";
     }
@@ -2184,6 +2189,7 @@ bool LauncherBridge::StartCoopServer() const {
 }
 
 bool LauncherBridge::StopCoopServer() const {
+    started_coop_server_.store(false);
     const fs::path pid_path = ResolveUserDir() / "coop_server_data" / "server.pid";
     long long pid_val = -1;
     {

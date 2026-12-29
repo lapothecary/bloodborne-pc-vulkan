@@ -575,7 +575,22 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--rebuild-shader-cache"))
         return bbgpu_rebuild_shader_cache(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "--bake-shaders")) {
-#ifndef _WIN32
+#ifdef _WIN32
+        /* Suppress Windows Error Reporting popups and 750 MB crash-dump snapshots in short-lived
+         * shader pre-bake child processes when isolating driver compiler faults (refs #88). */
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+        {
+            HMODULE hWer = LoadLibraryW(L"wer.dll");
+            if (hWer) {
+                typedef HRESULT (WINAPI *FnWerSetFlags)(DWORD);
+                FnWerSetFlags fn = (FnWerSetFlags)GetProcAddress(hWer, "WerSetFlags");
+                if (fn) {
+                    /* WER_FAULT_REPORTING_NO_UI | NO_HEAP_ON_QUEUE | DISABLE_SNAPSHOT_CRASH */
+                    (void)fn(0x0020u | 0x0040u | 0x0080u);
+                }
+            }
+        }
+#else
         struct sigaction sa_bake = {0};
         sa_bake.sa_sigaction = fault;
         sa_bake.sa_flags = SA_SIGINFO;

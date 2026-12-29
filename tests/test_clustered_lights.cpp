@@ -64,11 +64,11 @@ static void TestEnvVramAndAbi() {
            full.max_lights_per_cluster == 128u &&
            full.max_cluster_indices == kTotalClusters * 64u);
     assert(compact.tight_vram && compact.max_lights == 512u && compact.max_spots == 128u &&
-           compact.max_lights_per_cluster == 64u &&
-           compact.max_cluster_indices == kTotalClusters * 32u);
+           compact.max_lights_per_cluster == 128u &&
+           compact.max_cluster_indices == kTotalClusters * 64u);
     assert(full.ring_slots == 4u && compact.ring_slots == 4u);
     assert(full.total_ring_bytes < 5u * 1024u * 1024u);
-    assert(compact.total_ring_bytes < 3u * 1024u * 1024u);
+    assert(compact.total_ring_bytes < 5u * 1024u * 1024u);
     assert(compact.total_ring_bytes < full.total_ring_bytes);
 
     // Sealed ABI checks.

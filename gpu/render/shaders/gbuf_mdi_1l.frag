@@ -103,8 +103,9 @@ vec2 xform_uv(vec2 s, vec2 uv) {
 // on ~95% of 8x4 pixel warps all lanes share one material/entity, eliminating NVIDIA `MATCH.ANY`
 // `nonuniformEXT` waterfall loops on all 6 texture fetches while staying 100% exact on seams.
 vec4 sample_mat(uint tex_slot, uint samp_idx, vec2 uv, float bias, bool u_group) {
+    const uint safe_slot = (tex_slot < 16384u) ? tex_slot : 0u;
     if (u_group) {
-        const uint ut = subgroupBroadcastFirst(tex_slot);
+        const uint ut = subgroupBroadcastFirst(safe_slot);
         const uint us = subgroupBroadcastFirst(samp_idx) & 3u;
         if (us == 0u) {
             return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[0]), uv, bias);
@@ -119,19 +120,20 @@ vec4 sample_mat(uint tex_slot, uint samp_idx, vec2 uv, float bias, bool u_group)
     }
     if (subgroupAll(samp_idx == 0u)) {
         return texture(
-            sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[0]),
+            sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)], g_bindless_samplers[0]),
             uv, bias);
     }
     return texture(
-        sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)],
+        sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
                   g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
         uv, bias);
 }
 
 // Unbiased full-rate implicit `texture()` for DOL1/DOL2 lightmaps (99.9% use ClampClamp slot 1).
 vec4 sample_lm(uint tex_slot, uint samp_idx, vec2 uv, bool u_group) {
+    const uint safe_slot = (tex_slot < 16384u) ? tex_slot : 2u;
     if (u_group) {
-        const uint ut = subgroupBroadcastFirst(tex_slot);
+        const uint ut = subgroupBroadcastFirst(safe_slot);
         const uint us = subgroupBroadcastFirst(samp_idx) & 3u;
         if (us == 1u) {
             return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[1]), uv);
@@ -146,19 +148,21 @@ vec4 sample_lm(uint tex_slot, uint samp_idx, vec2 uv, bool u_group) {
     }
     if (subgroupAll(samp_idx == 1u)) {
         return texture(
-            sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[1]),
+            sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)], g_bindless_samplers[1]),
             uv);
     }
     return texture(
-        sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)],
+        sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
                   g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
         uv);
 }
 
 void main() {
-    const bool u_mat_ent = subgroupAllEqual(in_mat_ent);
-    const uint mat_idx = u_mat_ent ? subgroupBroadcastFirst(in_mat_ent.x) : in_mat_ent.x;
-    const uint ent_word = u_mat_ent ? subgroupBroadcastFirst(in_mat_ent.y) : in_mat_ent.y;
+    const bool u_mat = subgroupAllEqual(in_mat_ent.x);
+    const bool u_ent = subgroupAllEqual(in_mat_ent.y);
+    const bool u_mat_ent = u_mat && u_ent;
+    const uint mat_idx = u_mat ? subgroupBroadcastFirst(in_mat_ent.x) : in_mat_ent.x;
+    const uint ent_word = u_ent ? subgroupBroadcastFirst(in_mat_ent.y) : in_mat_ent.y;
     const uint ent_slot = ent_word & 0xFFFFu;
     const uint live_mat_id = (ent_word >> 16u) & 0xFFu;
 
@@ -181,7 +185,7 @@ void main() {
 
     // Stage 1: Normal map -> TBN -> N (exact parity with ps_bb10e440_gbuf.frag:80-89)
     const vec2 uv_norm0 = xform_uv(materials[mat_idx].uv_scale23.xy, uv0);
-    const vec4 tex0 = sample_mat(norm0_slot, samp_base, uv_norm0, mip_bias, u_mat_ent);
+    const vec4 tex0 = sample_mat(norm0_slot, samp_base, uv_norm0, mip_bias, u_mat);
     const vec3 n_unit = safe_norm(in_normal);
     const vec3 N_vert = gl_FrontFacing ? n_unit : -n_unit;
     const vec3 T_vert = safe_norm(in_tangent.xyz);
@@ -201,7 +205,7 @@ void main() {
         const vec4 raw_dol2 = sample_lm(dol2_slot, samp_lm, uv_lm, u_mat_ent);
         tex1 = (dol2_slot != 2u) ? raw_dol2 : vec4(0.0);
     }
-    const mediump float tex3_x = sample_mat(shin0_slot, samp_base, uv_diff0, mip_bias, u_mat_ent).x;
+    const mediump float tex3_x = sample_mat(shin0_slot, samp_base, uv_diff0, mip_bias, u_mat).x;
     const vec4 spec_rough = materials[mat_idx].spec_rough_params;
     const mediump float gloss_scale = spec_rough.w;
     const mediump float gloss = tex3_x * gloss_scale;
@@ -235,8 +239,8 @@ void main() {
         const mediump vec4 raw_dol1 = sample_lm(dol1_slot, samp_lm, uv_lm, u_mat_ent);
         tex2 = (dol1_slot != 2u) ? raw_dol1 : vec4(0.0, 0.0, 0.0, 1.0);
     }
-    const mediump vec3 tex4_rgb = sample_mat(spec0_slot, samp_base, uv_diff0, mip_bias, u_mat_ent).rgb;
-    const mediump vec4 tex5 = sample_mat(diff0_slot, samp_base, uv_diff0, mip_bias, u_mat_ent);
+    const mediump vec3 tex4_rgb = sample_mat(spec0_slot, samp_base, uv_diff0, mip_bias, u_mat).rgb;
+    const mediump vec4 tex5 = sample_mat(diff0_slot, samp_base, uv_diff0, mip_bias, u_mat);
 
     const bool mono_spec = (tex4_rgb.z == 0.0) && (tex4_rgb.y == 0.0);
     const mediump vec3 spec = mono_spec ? vec3(tex4_rgb.x) : tex4_rgb;

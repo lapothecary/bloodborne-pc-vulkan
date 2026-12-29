@@ -268,7 +268,7 @@ void TestTightVramCompactPoolProfile() {
     const auto compact = Vulkan::ComputeStaticMeshRegistryPoolProfile(true);
     const auto full = Vulkan::ComputeStaticMeshRegistryPoolProfile(false);
 
-    assert(compact.u16_cap_indices == (16u << 20));
+    assert(compact.u16_cap_indices == (24u << 20));
     assert(compact.u32_cap_indices == (2u << 20));
     assert(compact.shadow_cull_ring_slots == 16u);
     assert(compact.shadow_max_draws_per_view_bucket == 1024u);
@@ -307,9 +307,9 @@ void TestTightVramCompactPoolProfile() {
     };
     const uint64_t compact_mib = calc_registry_device_local_bytes(compact) >> 20;
     const uint64_t full_mib = calc_registry_device_local_bytes(full) >> 20;
-    assert(compact_mib <= 90u);
+    assert(compact_mib <= 106u);
     assert(full_mib >= 220u);
-    assert((full_mib - compact_mib) >= 135u);
+    assert((full_mib - compact_mib) >= 120u);
 }
 
 } // namespace

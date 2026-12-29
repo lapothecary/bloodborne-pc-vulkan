@@ -1510,10 +1510,13 @@ bool HandleEvent(const SDL_Event& event) {
         }
         const bool walk_pass = AllowsMenuWalk();
         const SDL_Keycode kc = event.key.key;
-        if (walk_pass && (kc == SDLK_W || kc == SDLK_A || kc == SDLK_S || kc == SDLK_D ||
-                          kc == SDLK_LALT)) {
-            // Keep WASD + Left Alt out of ImGui while menu walk-through is active so
-            // ImGuiConfigFlags_NavEnableKeyboard (NavWindowingToggleLayer) never steals focus on Alt release.
+        const SDL_Scancode sc = event.key.scancode;
+        if (walk_pass &&
+            (sc == SDL_SCANCODE_W || sc == SDL_SCANCODE_A || sc == SDL_SCANCODE_S ||
+             sc == SDL_SCANCODE_D || sc == SDL_SCANCODE_LALT ||
+             kc == SDLK_W || kc == SDLK_A || kc == SDLK_S || kc == SDLK_D || kc == SDLK_LALT)) {
+            // Keep WASD + Left Alt out of ImGui (across both EN & RU layouts) while menu walk-through
+            // is active so ImGuiConfigFlags_NavEnableKeyboard never steals focus on Alt release.
             return true;
         }
         io.AddKeyEvent(ImGuiMod_Ctrl, (event.key.mod & SDL_KMOD_CTRL) != 0);

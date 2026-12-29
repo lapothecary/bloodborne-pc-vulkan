@@ -46,13 +46,14 @@ layout(location = 2) flat in uint in_mat_id;
 layout(location = 0) out vec4 frag_color0;
 
 vec4 sample_mat(uint tex_slot, uint samp_idx, vec2 uv) {
+    const uint safe_slot = (tex_slot < 16384u) ? tex_slot : 0u;
     if (subgroupAll(samp_idx == 0u)) {
         return texture(
-            sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[0]),
+            sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)], g_bindless_samplers[0]),
             uv);
     }
     return texture(
-        sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)],
+        sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
                   g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
         uv);
 }

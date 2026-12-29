@@ -370,18 +370,21 @@ void TextureCache::GarbageCollectImages() {
 
     std::scoped_lock lock{mutex};
     const u64 cur_sched_tick = CurrentTick();
+    const bool already_critical = total_used_memory >= critical_gc_memory;
     bool pressured = false;
     bool aggressive = false;
     bool is_emergency = false;
     u64 below_tick = 0;
     size_t deletions = 0;
     u32 visited = 0;
+    u32 visit_limit = 256;
     // `emergency`: over the critical mark after what was unused for a second went.
     const auto configure = [&](bool allow_aggressive, bool emergency = false) {
         pressured = total_used_memory >= pressure_gc_memory;
         aggressive = allow_aggressive && total_used_memory >= critical_gc_memory;
         is_emergency = emergency;
-        below_tick = gc_tick - std::min<u64>(aggressive ? 160 : pressured ? 80 : 16, gc_tick);
+        const u64 min_age_ticks = emergency ? 16u : (aggressive ? 64u : (pressured ? 80u : 16u));
+        below_tick = gc_tick - std::min<u64>(min_age_ticks, gc_tick);
         if (!pressured && !aggressive) {
             below_tick = std::min(below_tick, idle_tick);
         } else if (!emergency && second >= vram_short_until.load(std::memory_order_relaxed)) {
@@ -390,12 +393,13 @@ void TextureCache::GarbageCollectImages() {
         }
         deletions = aggressive ? 40 : pressured ? 20 : 10;
         visited = 0;
+        visit_limit = (emergency || aggressive) ? 1024u : 256u;
     };
     const u64 orphan_pressured_tick = tick_seconds_ago(15);
     u32 sync_downloads_this_pass = 0;
     constexpr u32 kMaxSyncDownloadsPerGcPass = 2u;
     const auto evict = [&](ImageId image_id) {
-        if (deletions == 0 || ++visited > 256) {
+        if (deletions == 0 || ++visited > visit_limit) {
             return true;
         }
         Image& image = slot_images[image_id];
@@ -419,10 +423,21 @@ void TextureCache::GarbageCollectImages() {
             BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        if (!is_emergency &&
-            (True(image.flags & ImageFlagBits::DirectImmutable) ||
-             Vulkan::BindlessRegistry::IsGuestAddrSubscribedGlobal(image.info.guest_address))) {
-            TouchImage(image);
+        // Protect live GPU-Driven MDI bindless textures (`IsGuestAddrSubscribedGlobal`) outside
+        // emergency mode (MDI reads Set 2 directly without updating `LastAccessTick()`). Only
+        // protect unsubscribed `DirectImmutable` textures below the pressure mark: under real VRAM
+        // pressure (`pressured` / `critical`), idle unsubscribed DirectImmutable textures MUST be
+        // evictable so 4 GB GPUs reclaim VRAM before spilling into PCIe GTT (refs Issue #80).
+        // Never call `TouchImage()` on skipped bindless images when already over `critical` so
+        // Pass 2 does not wipe LRU ages before emergency Pass 3 runs.
+        const bool bindless_sub =
+            Vulkan::BindlessRegistry::IsGuestAddrSubscribedGlobal(image.info.guest_address);
+        const bool protect_direct_immut =
+            !pressured && True(image.flags & ImageFlagBits::DirectImmutable);
+        if (!is_emergency && (bindless_sub || protect_direct_immut)) {
+            if (!already_critical && !aggressive) {
+                TouchImage(image);
+            }
             BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
@@ -474,8 +489,10 @@ void TextureCache::GarbageCollectImages() {
         return false;
     };
 
-    configure(false);
-    lru_cache.ForEachItemBelow(below_tick, evict);
+    if (!already_critical) {
+        configure(false);
+        lru_cache.ForEachItemBelow(below_tick, evict);
+    }
     if (total_used_memory >= critical_gc_memory) {
         configure(true);
         lru_cache.ForEachItemBelow(below_tick, evict);

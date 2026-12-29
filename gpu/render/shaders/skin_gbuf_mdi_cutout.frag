@@ -156,8 +156,9 @@ vec3 cube_uv(vec3 r) {
 }
 
 vec4 sample_mat(uint tex_slot, uint samp_idx, vec2 uv, float bias, bool u_group) {
+    const uint safe_slot = (tex_slot < 16384u) ? tex_slot : 0u;
     if (u_group) {
-        const uint ut = subgroupBroadcastFirst(tex_slot);
+        const uint ut = subgroupBroadcastFirst(safe_slot);
         const uint us = subgroupBroadcastFirst(samp_idx) & 3u;
         if (us == 0u) {
             return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[0]), uv, bias);
@@ -172,11 +173,11 @@ vec4 sample_mat(uint tex_slot, uint samp_idx, vec2 uv, float bias, bool u_group)
     }
     if (subgroupAll(samp_idx == 0u)) {
         return texture(
-            sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[0]),
+            sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)], g_bindless_samplers[0]),
             uv, bias);
     }
     return texture(
-        sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)],
+        sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
                   g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
         uv, bias);
 }

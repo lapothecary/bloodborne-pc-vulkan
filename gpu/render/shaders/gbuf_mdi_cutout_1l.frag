@@ -103,8 +103,9 @@ vec2 xform_uv(vec2 s, vec2 uv) {
 }
 
 vec4 sample_mat(uint tex_slot, uint samp_idx, vec2 uv, float bias, bool u_group) {
+    const uint safe_slot = (tex_slot < 16384u) ? tex_slot : 0u;
     if (u_group) {
-        const uint ut = subgroupBroadcastFirst(tex_slot);
+        const uint ut = subgroupBroadcastFirst(safe_slot);
         const uint us = subgroupBroadcastFirst(samp_idx) & 3u;
         if (us == 0u) {
             return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[0]), uv, bias);
@@ -119,18 +120,19 @@ vec4 sample_mat(uint tex_slot, uint samp_idx, vec2 uv, float bias, bool u_group)
     }
     if (subgroupAll(samp_idx == 0u)) {
         return texture(
-            sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[0]),
+            sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)], g_bindless_samplers[0]),
             uv, bias);
     }
     return texture(
-        sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)],
+        sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
                   g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
         uv, bias);
 }
 
 vec4 sample_lm(uint tex_slot, uint samp_idx, vec2 uv, bool u_group) {
+    const uint safe_slot = (tex_slot < 16384u) ? tex_slot : 2u;
     if (u_group) {
-        const uint ut = subgroupBroadcastFirst(tex_slot);
+        const uint ut = subgroupBroadcastFirst(safe_slot);
         const uint us = subgroupBroadcastFirst(samp_idx) & 3u;
         if (us == 1u) {
             return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[1]), uv);
@@ -145,11 +147,11 @@ vec4 sample_lm(uint tex_slot, uint samp_idx, vec2 uv, bool u_group) {
     }
     if (subgroupAll(samp_idx == 1u)) {
         return texture(
-            sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)], g_bindless_samplers[1]),
+            sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)], g_bindless_samplers[1]),
             uv);
     }
     return texture(
-        sampler2D(g_bindless_textures[nonuniformEXT(tex_slot)],
+        sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
                   g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
         uv);
 }
@@ -157,9 +159,11 @@ vec4 sample_lm(uint tex_slot, uint samp_idx, vec2 uv, bool u_group) {
 void main() {
     // Evaluate subgroup uniformity BEFORE `demote` / dead-quad early return so any surviving
     // subset of lanes still shares one identical material/entity (safe for `subgroupBroadcastFirst`).
-    const bool u_mat_ent = subgroupAllEqual(in_mat_ent);
-    const uint mat_idx = u_mat_ent ? subgroupBroadcastFirst(in_mat_ent.x) : in_mat_ent.x;
-    const uint ent_word = u_mat_ent ? subgroupBroadcastFirst(in_mat_ent.y) : in_mat_ent.y;
+    const bool u_mat = subgroupAllEqual(in_mat_ent.x);
+    const bool u_ent = subgroupAllEqual(in_mat_ent.y);
+    const bool u_mat_ent = u_mat && u_ent;
+    const uint mat_idx = u_mat ? subgroupBroadcastFirst(in_mat_ent.x) : in_mat_ent.x;
+    const uint ent_word = u_ent ? subgroupBroadcastFirst(in_mat_ent.y) : in_mat_ent.y;
     const uint ent_slot = ent_word & 0xFFFFu;
     const uint live_mat_id = (ent_word >> 16u) & 0xFFu;
 
@@ -174,7 +178,7 @@ void main() {
     // Stage 0: Early Alpha-Cutout + PS4 4x4 Bayer Dither + `demote` 2x2 quad-helper guard
     // (1:1 parity with `ps_1c3953c6_gbuf.frag:93-112`: dead 2x2 quads skip all 5 remaining fetches,
     // while live edge quads keep helper lanes alive through all implicit `texture()` calls).
-    const mediump vec4 tex5 = sample_mat(diff0_slot, samp_base, uv_diff0, mip_bias, u_mat_ent);
+    const mediump vec4 tex5 = sample_mat(diff0_slot, samp_base, uv_diff0, mip_bias, u_mat);
     const mediump float alpha_raw = tex5.w * in_color.w;
     const mediump float alpha_val = alpha_raw * entity_cold[ent_slot].inst_alpha;
     const float alpha_ref = materials[mat_idx].alpha_cutoff;
@@ -213,7 +217,7 @@ void main() {
     // Issue all remaining implicit `texture()` fetches while 2x2 quad helpers are intact,
     // keeping DOL1/DOL2 inside subgroup-uniform control flow (never inside non-uniform ternaries).
     const vec2 uv_norm0 = xform_uv(materials[mat_idx].uv_scale23.xy, uv0);
-    const vec4 tex0 = sample_mat(norm0_slot, samp_base, uv_norm0, mip_bias, u_mat_ent);
+    const vec4 tex0 = sample_mat(norm0_slot, samp_base, uv_norm0, mip_bias, u_mat);
     vec4 tex1 = vec4(0.0);
     if (!subgroupAll(dol2_slot == 2u)) {
         const vec4 raw_dol2 = sample_lm(dol2_slot, samp_lm, uv_lm, u_mat_ent);
@@ -224,8 +228,8 @@ void main() {
         const mediump vec4 raw_dol1 = sample_lm(dol1_slot, samp_lm, uv_lm, u_mat_ent);
         tex2 = (dol1_slot != 2u) ? raw_dol1 : vec4(0.0, 0.0, 0.0, 1.0);
     }
-    const mediump float tex3_x = sample_mat(shin0_slot, samp_base, uv_diff0, mip_bias, u_mat_ent).x;
-    const mediump vec3 tex4_rgb = sample_mat(spec0_slot, samp_base, uv_diff0, mip_bias, u_mat_ent).rgb;
+    const mediump float tex3_x = sample_mat(shin0_slot, samp_base, uv_diff0, mip_bias, u_mat).x;
+    const mediump vec3 tex4_rgb = sample_mat(spec0_slot, samp_base, uv_diff0, mip_bias, u_mat).rgb;
 
     // All implicit derivatives done — demoted lanes in edge quads exit early before TBN/BRDF ALU.
     if (keep == 0.0) {

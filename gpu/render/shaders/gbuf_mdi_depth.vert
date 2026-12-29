@@ -85,6 +85,10 @@ void main() {
     const uint vb_stride_pos_offset = meshes_hot[mesh_id].vb_stride_pos_offset;
 
     const uint vb_stride = vb_stride_pos_offset & 0xFFFFu;
+    if (vb_bda == 0ul || vb_stride == 0u) {
+        gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+        return;
+    }
     const uint pos_off = vb_stride_pos_offset >> 16u;
     const uint64_t vbase = vb_bda + uint64_t(uint(gl_VertexIndex)) * uint64_t(vb_stride);
 

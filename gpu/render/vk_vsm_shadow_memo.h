@@ -21,7 +21,7 @@ namespace Vulkan {
 
 class VsmShadowMemo {
 public:
-    static constexpr size_t kMaxFaces = 128u;
+    static constexpr size_t kMaxFaces = 160u;
     static constexpr size_t kMaxScratchLinks = 32u;
     static constexpr size_t kMaxDrawsPerFace = 768u;
     static constexpr u64 kMaxPeriodicRefreshFrames = 120u;

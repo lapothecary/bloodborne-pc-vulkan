@@ -273,7 +273,10 @@ static_assert(sizeof(GpuClusterShadePushConstants) == 48u);
     // B4-1 Direct Fixed-Stride Packed u16 layout: each cluster owns `(max_lights_per_cluster / 2)`
     // u32 words (2x u16 light indices/word), eliminating per-thread local array spills, 12-barrier
     // WG prefix sum, global atomicAdd contention, and global buffer overflow completely.
-    p.max_lights_per_cluster = tight_vram ? 64u : kClusterMaxLightsPerCluster;
+    // Keep 128 lights/cluster on compact <=6.5 GiB profiles too (+1.7 MiB total across 4 ring slots):
+    // capping at 64 overflowed dense Central Yharnam clusters (`ovf>10k`, triggering legacy fallbacks
+    // and GPU->CPU readbacks on handhelds/4-6 GB GPUs, refs Issue #89).
+    p.max_lights_per_cluster = kClusterMaxLightsPerCluster;
     p.max_cluster_indices = kTotalClusters * (p.max_lights_per_cluster >> 1u);
     p.ring_slots = kClusteredLightFramesInFlight;
     const uint64_t per_slot =

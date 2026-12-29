@@ -92,6 +92,7 @@ struct LaunchManifest {
     std::wstring app0;
     std::wstring user;
     std::wstring timeout = L"0";
+    DWORD coop_server_pid = 0;
     std::vector<std::pair<std::wstring, std::wstring>> env;
 };
 
@@ -128,12 +129,38 @@ bool ParseManifest(const fs::path& path, LaunchManifest& m) {
         else if (k == "APP0") m.app0 = Utf8ToWide(v);
         else if (k == "USER") m.user = Utf8ToWide(v);
         else if (k == "TIMEOUT") m.timeout = Utf8ToWide(v);
+        else if (k == "COOP_SERVER_PID") m.coop_server_pid = static_cast<DWORD>(std::strtoul(v.c_str(), nullptr, 10));
     }
     // Manifest v3 guarantees isolated per-port paths (refs #51) and stops overriding
     // bbport.ini's object_motion setting with BB_OBJECT_MOTION=0 (refs #55); pre-v3
     // manifests auto-regenerate on the first launch after updating.
     return m.manifest_version >= 3 && !m.exe.empty() && !m.boot.empty() && !m.content.empty() &&
            !m.patches.empty() && !m.app0.empty() && !m.user.empty();
+}
+
+void StopManagedCoopServer(DWORD pid, const fs::path& user_dir) {
+    if (pid == 0) return;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
+    if (hProc) {
+        wchar_t img_path[MAX_PATH * 2]{};
+        DWORD img_len = static_cast<DWORD>(std::size(img_path));
+        bool is_coop_server = false;
+        if (QueryFullProcessImageNameW(hProc, 0, img_path, &img_len)) {
+            std::wstring lower(img_path, img_len);
+            for (auto& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
+            if (lower.find(L"bb-coop-server") != std::wstring::npos) {
+                is_coop_server = true;
+            }
+        }
+        if (is_coop_server) {
+            TerminateProcess(hProc, 0);
+        }
+        CloseHandle(hProc);
+    }
+    if (!user_dir.empty()) {
+        std::error_code ec;
+        fs::remove(user_dir / L"coop_server_data" / L"server.pid", ec);
+    }
 }
 
 bool FileNewerThan(const fs::path& p, fs::file_time_type ref_time) {
@@ -518,6 +545,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             cwd.c_str(),
             &si,
             &pi)) {
+        StopManagedCoopServer(manifest.coop_server_pid, fs::path(manifest.user));
         if (shm_block) UnmapViewOfFile(shm_block);
         if (hShm) CloseHandle(hShm);
         if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
@@ -736,6 +764,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
     }
 
+    if (manifest.coop_server_pid != 0) {
+        // Always stop the auto-started local bb-coop-server.exe when the game exits (refs #87).
+        StopManagedCoopServer(manifest.coop_server_pid, fs::path(manifest.user));
+    }
     if (shm_block) UnmapViewOfFile(shm_block);
     if (hShm) CloseHandle(hShm);
     CloseHandle(pi.hThread);

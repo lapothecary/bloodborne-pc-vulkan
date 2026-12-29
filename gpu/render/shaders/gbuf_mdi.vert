@@ -185,6 +185,10 @@ void main() {
         (live_mid != 0xFFu) ? live_mid : (entity_cold[entity_slot].mat_id_u8 & 0xFFu);
 
     const uint vb_stride = vb_stride_pos_offset & 0xFFFFu;
+    if (vb_bda == 0ul || vb_stride == 0u) {
+        gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+        return;
+    }
     const uint pos_off = vb_stride_pos_offset >> 16u;
     const uint nrm_off = vb2_stride_nrm_off >> 16u;
     const uint tan_off = tan_uv0_off & 0xFFFFu;

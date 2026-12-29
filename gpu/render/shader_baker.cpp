@@ -1471,7 +1471,9 @@ std::filesystem::path BakeQuarantinePath(const std::filesystem::path& cache_root
 
 std::string MakeBakeQuarantineTag(const vk::PhysicalDeviceProperties& gpu_props) {
     char buf[160]{};
-    std::snprintf(buf, sizeof(buf), "v1:%04x:%04x:%08x:%u:%u",
+    // v2: canonical pre-remap zero-padded GraphicsPipelineKey / ComputePipelineKey hashes
+    // (fixes Issue #88 where non-deterministic perm_hash_remap invalidated v1 quarantine entries).
+    std::snprintf(buf, sizeof(buf), "v2:%04x:%04x:%08x:%u:%u",
                   static_cast<unsigned>(gpu_props.vendorID),
                   static_cast<unsigned>(gpu_props.deviceID),
                   static_cast<unsigned>(gpu_props.driverVersion),
@@ -1480,24 +1482,115 @@ std::string MakeBakeQuarantineTag(const vk::PhysicalDeviceProperties& gpu_props)
     return std::string{buf};
 }
 
-/// Parses `key=<16-hex>` from a bake_inflight.txt or bake_quarantine.txt line.
-bool ParseBakeKeyHex(const std::string& line, u64& out_key) {
-    const auto pos = line.find("key=");
-    if (pos == std::string::npos) {
-        return false;
-    }
-    char* endp = nullptr;
-    const unsigned long long v = std::strtoull(line.c_str() + pos + 4, &endp, 16);
-    if (endp == line.c_str() + pos + 4) {
-        return false;
-    }
-    out_key = static_cast<u64>(v);
-    return true;
+/// Copies all logical fields of a `GraphicsPipelineKey` into a zero-initialized struct so struct
+/// tail/interior padding bytes and unused bitfield bits are guaranteed zero before XXH3 hashing.
+[[nodiscard]] GraphicsPipelineKey CanonicalizeGraphicsPipelineKey(
+    const GraphicsPipelineKey& src) noexcept {
+    GraphicsPipelineKey dst{};
+    dst.stage_hashes = src.stage_hashes;
+    dst.vertex_buffer_formats = src.vertex_buffer_formats;
+    dst.patch_control_points = src.patch_control_points;
+    dst.num_color_attachments = src.num_color_attachments;
+    dst.color_buffers = src.color_buffers;
+    dst.blend_controls = src.blend_controls;
+    dst.write_masks = src.write_masks;
+    dst.cb_shader_mask = src.cb_shader_mask;
+    dst.logic_op = src.logic_op;
+    dst.num_samples = src.num_samples;
+    dst.depth_samples = src.depth_samples;
+    dst.color_samples = src.color_samples;
+    dst.mrt_mask = src.mrt_mask;
+    dst.motion_vectors = src.motion_vectors;
+    dst.z_format = src.z_format;
+    dst.stencil_format = src.stencil_format;
+    dst.depth_clamp_enable = src.depth_clamp_enable;
+    dst.prim_type = src.prim_type;
+    dst.polygon_mode = src.polygon_mode;
+    dst.clip_space = src.clip_space;
+    dst.provoking_vtx_last = src.provoking_vtx_last;
+    dst.depth_clip_enable = src.depth_clip_enable;
+    return dst;
 }
 
-std::unordered_set<u64> LoadBakeQuarantine(const std::filesystem::path& cache_root,
-                                           const std::string& expected_tag) {
-    std::unordered_set<u64> out;
+/// Deterministic pre-remap quarantine hash for a GraphicsPipelineKey (independent of parallel
+/// stage-compilation permutation indices in `perm_hash_remap`, refs Issue #88).
+[[nodiscard]] u64 ComputeCanonicalGfxQuarantineHash(const GraphicsPipelineKey& raw_key) noexcept {
+    const GraphicsPipelineKey canon = CanonicalizeGraphicsPipelineKey(raw_key);
+    return static_cast<u64>(std::hash<GraphicsPipelineKey>{}(canon));
+}
+
+/// Suppresses Windows Error Reporting dialogs and ~750 MB crash-dump snapshots in short-lived
+/// `--bake-shaders` worker processes when isolating driver compiler faults (e.g. Blackwell
+/// nvgpucomp64.dll 0xC0000409 __fastfail, refs Issue #88).
+void SuppressBakeCrashDumps() noexcept {
+#ifdef _WIN32
+    ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    using FnWerSetFlags = HRESULT(WINAPI*)(DWORD);
+    if (HMODULE hWer = ::LoadLibraryW(L"wer.dll")) {
+        if (auto* fn = reinterpret_cast<FnWerSetFlags>(::GetProcAddress(hWer, "WerSetFlags"))) {
+            // WER_FAULT_REPORTING_NO_UI (0x20) | WER_FAULT_REPORTING_NO_HEAP_ON_QUEUE (0x40) |
+            // WER_FAULT_REPORTING_DISABLE_SNAPSHOT_CRASH (0x80).
+            (void)fn(0x0020u | 0x0040u | 0x0080u);
+        }
+    }
+#endif
+}
+
+/// Parses `<token>=<hex>` from a bake_inflight.txt or bake_quarantine.txt line.
+bool ParseBakeHexField(const std::string& line, const char* token, u64& out_val) {
+    const std::string needle = std::string{token} + "=";
+    size_t search_pos = 0;
+    while (search_pos < line.size()) {
+        const auto pos = line.find(needle, search_pos);
+        if (pos == std::string::npos) {
+            return false;
+        }
+        if (pos == 0 || line[pos - 1] == ' ' || line[pos - 1] == '\t') {
+            char* endp = nullptr;
+            const char* start = line.c_str() + pos + needle.size();
+            const unsigned long long v = std::strtoull(start, &endp, 16);
+            if (endp == start) {
+                return false;
+            }
+            out_val = static_cast<u64>(v);
+            return true;
+        }
+        search_pos = pos + needle.size();
+    }
+    return false;
+}
+
+/// Parses `key=<16-hex>` from a bake_inflight.txt or bake_quarantine.txt line.
+bool ParseBakeKeyHex(const std::string& line, u64& out_key) {
+    return ParseBakeHexField(line, "key", out_key);
+}
+
+struct BakeQuarantineState {
+    std::unordered_set<u64> pso_keys;
+    std::unordered_set<u64> ps_hashes;
+    std::unordered_map<u64, u32> ps_crash_counts;
+
+    void NoteLine(const std::string& line) {
+        u64 kh = 0;
+        if (ParseBakeKeyHex(line, kh)) {
+            pso_keys.insert(kh);
+        }
+        u64 psh = 0;
+        if (ParseBakeHexField(line, "ps", psh) && psh != 0ull) {
+            const u32 cnt = ++ps_crash_counts[psh];
+            // If the exact same pixel shader triggers >= 2 fatal driver compiler crashes on this
+            // driver version, quarantine the PS across remaining PSO variants for this driver tag
+            // so Blackwell does not crash 15x on the first run (refs Issue #88).
+            if (cnt >= 2u) {
+                ps_hashes.insert(psh);
+            }
+        }
+    }
+};
+
+BakeQuarantineState LoadBakeQuarantine(const std::filesystem::path& cache_root,
+                                       const std::string& expected_tag) {
+    BakeQuarantineState out;
     const auto qpath = BakeQuarantinePath(cache_root);
     std::ifstream in(qpath);
     if (!in.is_open()) {
@@ -1520,10 +1613,7 @@ std::unordered_set<u64> LoadBakeQuarantine(const std::filesystem::path& cache_ro
     }
     std::string line;
     while (std::getline(in, line)) {
-        u64 kh = 0;
-        if (ParseBakeKeyHex(line, kh)) {
-            out.insert(kh);
-        }
+        out.NoteLine(line);
     }
     return out;
 }
@@ -2179,8 +2269,11 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
     const bool log_pso_breadcrumbs =
         (pso_threads == 1u) ||
         (std::getenv("BB_BAKE_LOG_PSO") != nullptr && std::getenv("BB_BAKE_LOG_PSO")[0] == '1');
+    if (close_store) {
+        SuppressBakeCrashDumps();
+    }
     const std::string quarantine_tag = MakeBakeQuarantineTag(gpu_props);
-    std::unordered_set<u64> quarantined_psos = LoadBakeQuarantine(cache_root, quarantine_tag);
+    BakeQuarantineState quarantine = LoadBakeQuarantine(cache_root, quarantine_tag);
     // Recover any stale bake_inflight.txt left by an earlier hard driver crash (e.g. direct
     // CLI `--bake-shaders` invocation without a supervising runner).
     {
@@ -2201,9 +2294,9 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
             std::filesystem::remove(stale_inflight, ec);
             u64 stale_key = 0;
             if (!stale_line.empty() && ParseBakeKeyHex(stale_line, stale_key) &&
-                !quarantined_psos.contains(stale_key)) {
+                !quarantine.pso_keys.contains(stale_key)) {
                 if (AppendBakeQuarantineLine(cache_root, quarantine_tag, stale_line, 0xC0000409u)) {
-                    quarantined_psos.insert(stale_key);
+                    quarantine.NoteLine(stale_line);
                     std::printf("[BB-BAKE] RECOVERED crashed PSO from previous run (%s) — "
                                 "quarantined\n",
                                 stale_line.c_str());
@@ -2220,9 +2313,11 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
          std::getenv("BB_BAKE_CHECKPOINT")[0] == '1');
     BakeInflightCheckpoint inflight_cp;
     inflight_cp.Open(BakeInflightPath(cache_root), enable_inflight_checkpoint);
-    if (!quarantined_psos.empty()) {
-        std::printf("[BB-BAKE] Quarantine active: skipping %zu previously driver-crashing PSO(s)\n",
-                    quarantined_psos.size());
+    if (!quarantine.pso_keys.empty() || !quarantine.ps_hashes.empty()) {
+        std::printf(
+            "[BB-BAKE] Quarantine active: skipping %zu previously driver-crashing PSO(s) and "
+            "%zu repeat-crashing PS hash(es)\n",
+            quarantine.pso_keys.size(), quarantine.ps_hashes.size());
         std::fflush(stdout);
     }
 
@@ -3034,7 +3129,9 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                     key.color_samples[cb] = 1;
                 }
                 const u64 pso_hash = std::hash<GraphicsPipelineKey>{}(key);
-                if (quarantined_psos.contains(pso_hash)) {
+                const u64 quarantine_hash = ComputeCanonicalGfxQuarantineHash(key);
+                if (quarantine.pso_keys.contains(quarantine_hash) ||
+                    quarantine.ps_hashes.contains(p_hash)) {
                     pso_skipped.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
@@ -3056,8 +3153,8 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
 
                 GraphicsPipeline::SerializationSupport sdata{};
                 std::unique_ptr<GraphicsPipeline> built;
-                inflight_cp.Write("pair_gfx", pso_hash, idx, v_hash, p_hash, 0ull, 0ull, 0ull,
-                                  static_cast<u32>(key.prim_type), key.num_color_attachments,
+                inflight_cp.Write("pair_gfx", quarantine_hash, idx, v_hash, p_hash, 0ull, 0ull,
+                                  0ull, static_cast<u32>(key.prim_type), key.num_color_attachments,
                                   cs_pso_built.load(std::memory_order_relaxed) +
                                       gfx_pso_built.load(std::memory_order_relaxed));
                 {
@@ -3151,7 +3248,15 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         ~StepGuard() { fn(); }
                     } step_guard{note_pso_step};
                     const auto& rec = pso_recipes[ridx];
-                    GraphicsPipelineKey key = rec.key;
+                    // Compute deterministic quarantine key BEFORE perm_hash_remap so quarantine
+                    // hits reliably across launches regardless of parallel stage compile order
+                    // (fixes Issue #88 11.5 GB CrashDumps loop on Blackwell).
+                    const u64 quarantine_hash = ComputeCanonicalGfxQuarantineHash(rec.key);
+                    if (quarantine.pso_keys.contains(quarantine_hash)) {
+                        pso_skipped.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    GraphicsPipelineKey key = CanonicalizeGraphicsPipelineKey(rec.key);
                     for (auto& sh_h : key.stage_hashes) {
                         if (sh_h != 0) {
                             if (const auto rm = perm_hash_remap.find(sh_h);
@@ -3161,10 +3266,6 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         }
                     }
                     const u64 pso_hash = std::hash<GraphicsPipelineKey>{}(key);
-                    if (quarantined_psos.contains(pso_hash)) {
-                        pso_skipped.fetch_add(1, std::memory_order_relaxed);
-                        continue;
-                    }
                     {
                         std::shared_lock gr_lk{graphics_pipelines_mutex};
                         if (baked_gfx_keys.contains(key)) {
@@ -3295,6 +3396,10 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         infos[static_cast<u32>(SwStage::Fragment)]
                             ? infos[static_cast<u32>(SwStage::Fragment)]->pgm_hash
                             : 0ull;
+                    if (ps_h != 0ull && quarantine.ps_hashes.contains(ps_h)) {
+                        pso_skipped.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
                     const u64 gs_h =
                         infos[static_cast<u32>(SwStage::Geometry)]
                             ? infos[static_cast<u32>(SwStage::Geometry)]->pgm_hash
@@ -3326,8 +3431,9 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             static_cast<unsigned>(key.prim_type),
                             static_cast<unsigned>(key.num_color_attachments));
                     }
-                    inflight_cp.Write("recipe_gfx", pso_hash, ridx, vs_h, ps_h, gs_h, tcs_h, tes_h,
-                                      static_cast<u32>(key.prim_type), key.num_color_attachments,
+                    inflight_cp.Write("recipe_gfx", quarantine_hash, ridx, vs_h, ps_h, gs_h, tcs_h,
+                                      tes_h, static_cast<u32>(key.prim_type),
+                                      key.num_color_attachments,
                                       cs_pso_built.load(std::memory_order_relaxed) +
                                           gfx_pso_built.load(std::memory_order_relaxed));
                     {
@@ -3450,6 +3556,11 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         ~StepGuard() { fn(); }
                     } step_guard{note_pso_step};
                     ComputePipelineKey key = cs_recipes[cidx].key;
+                    const u64 quarantine_cs_hash = key.value;
+                    if (quarantine.pso_keys.contains(quarantine_cs_hash)) {
+                        pso_skipped.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
                     if (const auto rm = perm_hash_remap.find(key.value);
                         rm != perm_hash_remap.end()) {
                         key.value = rm->second;
@@ -3468,17 +3579,13 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                     const size_t pidx = it->second.second;
                     ComputePipeline::SerializationSupport cs_sdata{};
                     std::unique_ptr<ComputePipeline> built;
-                    if (quarantined_psos.contains(key.value)) {
-                        pso_skipped.fetch_add(1, std::memory_order_relaxed);
-                        continue;
-                    }
                     if (log_pso_breadcrumbs) {
                         BbCrashBlackBox::RecordEventFmt(
                             "PSO", "recipe_cs[%zu] cs=%08llx perm=%zu", cidx,
                             static_cast<unsigned long long>(p->info.pgm_hash), pidx);
                     }
-                    inflight_cp.Write("recipe_cs", key.value, cidx, p->info.pgm_hash, 0ull, 0ull,
-                                      0ull, 0ull, 0u, 0u,
+                    inflight_cp.Write("recipe_cs", quarantine_cs_hash, cidx, p->info.pgm_hash, 0ull,
+                                      0ull, 0ull, 0ull, 0u, 0u,
                                       cs_pso_built.load(std::memory_order_relaxed) +
                                           gfx_pso_built.load(std::memory_order_relaxed));
                     {
