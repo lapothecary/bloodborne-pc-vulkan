@@ -459,9 +459,9 @@ bool IsControlsInlineToggle(ControlsRowKind k) {
     return k == ControlsRowKind::AutoTarget || k == ControlsRowKind::CameraAdjust ||
            k == ControlsRowKind::LoadingTipsTimer;
 }
-constexpr int DisplaySlotCount = 11; ///< 11 visible rows shared by Display (13, scrollable) and Graphics (12, scrollable)
+constexpr int DisplaySlotCount = 11; ///< 11 visible rows shared by Display (15, scrollable) and Graphics (12-13, scrollable)
 enum DisplayItem : int {
-    // System -> Display (13 screen/output/HUD items, scrolls smoothly via PortScrollBarV):
+    // System -> Display (15 screen/output/HUD items, scrolls smoothly via PortScrollBarV):
     DispItemAspect = 0,
     DispItemResolution,
     DispItemWindowMode,
@@ -470,7 +470,9 @@ enum DisplayItem : int {
     DispItemVsync,
     DispItemLowLatency,
     DispItemHdr10,
+    DispItemHdrPeak,
     DispItemHdrPaperWhite,
+    DispItemHdrBoost,
     DispItemTrueBlack,
     DispItemDisplayHud,
     DispItemSubtitles,
@@ -491,11 +493,17 @@ enum DisplayItem : int {
     DispItemClothPhysics,
     TotalDisplayItems
 };
-constexpr int DisplayPageItemCount = DispItemAntiAliasing; // 13 items (0..12)
-constexpr int GraphicsPageFirstItem = DispItemAntiAliasing; // 13
+constexpr int DisplayPageItemCount = DispItemAntiAliasing; // 15 items (0..14)
+constexpr int GraphicsPageFirstItem = DispItemAntiAliasing; // 15
 constexpr int GraphicsPageMaxItems = TotalDisplayItems - GraphicsPageFirstItem; // up to 13 items
+constexpr int kHdrPeakSteps[] = {0, 400, 500, 600, 700, 800, 900, 1000, 1200, 1500, 2000, 3000, 4000};
+constexpr int kHdrPeakCount = int(sizeof(kHdrPeakSteps) / sizeof(kHdrPeakSteps[0]));
 constexpr int kHdrPaperWhiteSteps[] = {100, 140, 180, 200, 220, 250, 280, 320, 360, 400, 450, 500};
 constexpr int kHdrPaperWhiteCount = int(sizeof(kHdrPaperWhiteSteps) / sizeof(kHdrPaperWhiteSteps[0]));
+constexpr float kHdrBoostSteps[] = {0.0f, 0.40f, 0.70f, 1.00f, 1.40f};
+constexpr const char* kHdrBoostEn[] = {"Off (0%)", "Low (40%)", "Medium (70%)", "High (100%)", "Max (140%)"};
+constexpr const char* kHdrBoostRu[] = {"Выкл (0%)", "Низкое (40%)", "Среднее (70%)", "Высокое (100%)", "Макс (140%)"};
+constexpr int kHdrBoostCount = int(sizeof(kHdrBoostSteps) / sizeof(kHdrBoostSteps[0]));
 bool active_display_is_graphics = false; ///< false = System->Display (13), true = System->Graphics (12-13)
 bool IsDispTemporalMotionMode() noexcept;
 int BuildVisibleGraphicsList(int (&out)[GraphicsPageMaxItems]);
@@ -3114,15 +3122,60 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         return;
     }
 
+    if (item_idx == DispItemHdrPeak) {
+        const float os_peak = s.display_hdr_peak_nits.load(std::memory_order_relaxed);
+        const bool is_auto = !s.hdr_peak_chosen.load(std::memory_order_relaxed);
+        const float cur = s.hdr_peak_nits.load(std::memory_order_relaxed);
+        if (os_peak >= 300.0f) {
+            const int d = int(std::lround(os_peak / 10.0f) * 10.0f);
+            add_choice(fmt::format("Auto ({} nits)", d).c_str(),
+                       fmt::format("Авто ({} нит)", d).c_str());
+        } else {
+            add_choice("Auto (1000 nits)", "Авто (1000 нит)");
+        }
+        int best = 0;
+        float best_diff = 1e9f;
+        for (int i = 1; i < kHdrPeakCount; ++i) {
+            const std::string en = fmt::format("{} nits", kHdrPeakSteps[i]);
+            const std::string ru = fmt::format("{} нит", kHdrPeakSteps[i]);
+            add_choice(en.c_str(), ru.c_str());
+            if (!is_auto) {
+                const float diff = std::abs(float(kHdrPeakSteps[i]) - cur);
+                if (diff < best_diff) {
+                    best_diff = diff;
+                    best = i;
+                }
+            }
+        }
+        out_selected_idx = is_auto ? 0 : best;
+        return;
+    }
+
     if (item_idx == DispItemHdrPaperWhite) {
         const float cur = s.hdr_paper_white.load(std::memory_order_relaxed);
-        int best = 4; // 220 nits default
+        int best = 3; // 200 nits default
         float best_diff = 1e9f;
         for (int i = 0; i < kHdrPaperWhiteCount; ++i) {
             const std::string en = fmt::format("{} nits", kHdrPaperWhiteSteps[i]);
             const std::string ru = fmt::format("{} нит", kHdrPaperWhiteSteps[i]);
             add_choice(en.c_str(), ru.c_str());
             const float diff = std::abs(float(kHdrPaperWhiteSteps[i]) - cur);
+            if (diff < best_diff) {
+                best_diff = diff;
+                best = i;
+            }
+        }
+        out_selected_idx = best;
+        return;
+    }
+
+    if (item_idx == DispItemHdrBoost) {
+        const float cur = s.hdr_highlight_boost.load(std::memory_order_relaxed);
+        int best = 3; // High (100%) default
+        float best_diff = 1e9f;
+        for (int i = 0; i < kHdrBoostCount; ++i) {
+            add_choice(kHdrBoostEn[i], kHdrBoostRu[i]);
+            const float diff = std::abs(kHdrBoostSteps[i] - cur);
             if (diff < best_diff) {
                 best_diff = diff;
                 best = i;
@@ -3459,21 +3512,55 @@ void RefreshDisplaySlotTexts(int slot) {
     if (item_idx == DispItemHdr10) {
         SetDynamic(name_id, "Native HDR10 (PQ)", "Настоящий HDR10 (PQ)");
         SetDynamic(help_id,
-                   "10-bit Rec.2020 ST.2084 PQ HDR output with highlight expansion (enable HDR in OS)",
-                   "10-битный вывод HDR10 (Rec.2020 PQ) с расширением яркости огня и луны (включи HDR в ОС)");
+                   "True 16-bit Pre-Tonemap HDR10 (Rec.2020 PQ) output with pure 2.2 OLED blacks (enable HDR in OS)",
+                   "Настоящий 16-битный HDR10 (Rec.2020 PQ) с глубоким чёрным 2.2 для OLED (включи HDR в ОС)");
         SetDynamic(val_id, s.hdr_output.load() ? "On" : "Off", s.hdr_output.load() ? "Вкл" : "Выкл");
         return;
     }
 
-    if (item_idx == DispItemHdrPaperWhite) {
-        SetDynamic(name_id, "HDR Brightness (UI)", "Яркость HDR (UI)");
+    if (item_idx == DispItemHdrPeak) {
+        SetDynamic(name_id, "HDR Peak Brightness", "Пиковая яркость HDR");
         SetDynamic(help_id,
-                   "HDR10 SDR/UI paper-white brightness in nits (only affects Native HDR10 output)",
-                   "Базовая яркость HDR10 и интерфейса в нитах (действует при включённом HDR10)");
+                   "Maximum HDR10 highlight brightness in nits — set to your display's peak (e.g. 1000 nits on OLED)",
+                   "Максимальная пиковая яркость HDR10 в нитах — выбери пик своего экрана (напр., 1000 нит на OLED)");
+        const int nits = int(std::lround(s.hdr_peak_nits.load(std::memory_order_relaxed)));
+        const bool is_auto = !s.hdr_peak_chosen.load(std::memory_order_relaxed);
+        const std::string en = is_auto ? fmt::format("Auto ({} nits)", nits)
+                                       : fmt::format("{} nits", nits);
+        const std::string ru = is_auto ? fmt::format("Авто ({} нит)", nits)
+                                       : fmt::format("{} нит", nits);
+        SetDynamic(val_id, en.c_str(), ru.c_str());
+        return;
+    }
+
+    if (item_idx == DispItemHdrPaperWhite) {
+        SetDynamic(name_id, "HDR UI Brightness", "Яркость UI (HDR)");
+        SetDynamic(help_id,
+                   "HDR10 paper-white & HUD brightness in nits (independent of Peak Brightness)",
+                   "Базовая яркость интерфейса и белого в HDR10 (независимо от пиковой яркости)");
         const int nits = int(std::lround(s.hdr_paper_white.load(std::memory_order_relaxed)));
         const std::string en = fmt::format("{} nits", nits);
         const std::string ru = fmt::format("{} нит", nits);
         SetDynamic(val_id, en.c_str(), ru.c_str());
+        return;
+    }
+
+    if (item_idx == DispItemHdrBoost) {
+        SetDynamic(name_id, "HDR Highlight Boost", "Усиление ярких огней HDR");
+        SetDynamic(help_id,
+                   "Boosts moonlight, torches, candles, and bonfires toward Peak Brightness without lifting shadows or UI",
+                   "Усиливает луну, факелы, свечи и костры до пиковой яркости экрана без засвета теней и UI");
+        const float cur = s.hdr_highlight_boost.load(std::memory_order_relaxed);
+        int best = 3;
+        float best_diff = 1e9f;
+        for (int i = 0; i < kHdrBoostCount; ++i) {
+            const float diff = std::abs(kHdrBoostSteps[i] - cur);
+            if (diff < best_diff) {
+                best_diff = diff;
+                best = i;
+            }
+        }
+        SetDynamic(val_id, kHdrBoostEn[best], kHdrBoostRu[best]);
         return;
     }
 
@@ -3930,12 +4017,46 @@ void ApplyDisplaySlotChoiceIndex(u8* row, int slot, int choice_idx) {
         return;
     }
 
+    if (item_idx == DispItemHdrPeak) {
+        const int idx = std::clamp(choice_idx, 0, kHdrPeakCount - 1);
+        if (idx == 0) {
+            s.hdr_peak_chosen.store(false, std::memory_order_relaxed);
+            const float os_peak = s.display_hdr_peak_nits.load(std::memory_order_relaxed);
+            const float auto_peak = (os_peak >= 300.0f && os_peak <= 4000.0f)
+                                        ? (std::round(os_peak / 10.0f) * 10.0f)
+                                        : 1000.0f;
+            s.hdr_peak_nits.store(std::clamp(auto_peak, 300.0f, 4000.0f),
+                                  std::memory_order_relaxed);
+            BbSettings::Save();
+        } else {
+            const float nits = float(kHdrPeakSteps[idx]);
+            s.hdr_peak_nits.store(nits, std::memory_order_relaxed);
+            s.hdr_peak_chosen.store(true, std::memory_order_relaxed);
+            BbSettings::Save();
+        }
+        RefreshDisplaySlotTexts(slot);
+        UpdateDisplaySlotRowDisplay(row, slot);
+        return;
+    }
+
     if (item_idx == DispItemHdrPaperWhite) {
         const int idx = std::clamp(choice_idx, 0, kHdrPaperWhiteCount - 1);
         const float nits = float(kHdrPaperWhiteSteps[idx]);
         if (std::abs(s.hdr_paper_white.load(std::memory_order_relaxed) - nits) > 0.5f) {
             s.hdr_paper_white.store(nits, std::memory_order_relaxed);
             s.hdr_paper_white_chosen.store(true, std::memory_order_relaxed);
+            BbSettings::Save();
+        }
+        RefreshDisplaySlotTexts(slot);
+        UpdateDisplaySlotRowDisplay(row, slot);
+        return;
+    }
+
+    if (item_idx == DispItemHdrBoost) {
+        const int idx = std::clamp(choice_idx, 0, kHdrBoostCount - 1);
+        const float boost = kHdrBoostSteps[idx];
+        if (std::abs(s.hdr_highlight_boost.load(std::memory_order_relaxed) - boost) > 1e-3f) {
+            s.hdr_highlight_boost.store(boost, std::memory_order_relaxed);
             BbSettings::Save();
         }
         RefreshDisplaySlotTexts(slot);
@@ -5558,8 +5679,18 @@ void ResetDisplayPageToDefaults() {
             s.hdr_output = false;
             need_swapchain = true;
         }
-        s.hdr_paper_white.store(220.0f, std::memory_order_relaxed);
+        const float os_peak = s.display_hdr_peak_nits.load(std::memory_order_relaxed);
+        const float reset_peak = (os_peak >= 300.0f && os_peak <= 4000.0f)
+                                     ? (std::round(os_peak / 10.0f) * 10.0f)
+                                     : 1000.0f;
+        s.hdr_peak_nits.store(std::clamp(reset_peak, 300.0f, 4000.0f), std::memory_order_relaxed);
+        s.hdr_peak_chosen.store(false, std::memory_order_relaxed);
+        s.hdr_paper_white.store(200.0f, std::memory_order_relaxed);
         s.hdr_paper_white_chosen.store(false, std::memory_order_relaxed);
+        s.hdr_highlight_boost.store(1.0f, std::memory_order_relaxed);
+        s.hdr_color_preserve.store(0.80f, std::memory_order_relaxed);
+        s.hdr_compare.store(false, std::memory_order_relaxed);
+        s.hdr_debug.store(false, std::memory_order_relaxed);
         s.true_black_hdr = true;
         SetNativeDisplayHud(true, false);
         SetNativeSubtitles(true, false);

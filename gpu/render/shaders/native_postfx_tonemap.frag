@@ -242,10 +242,10 @@ vec3 ApplyHueSatValContrast(vec3 c, vec4 cc) {
 }
 
 #ifdef BB_NATIVE_HDR_OUT
-vec3 DecodeSrgb(vec3 encoded) {
-    const vec3 e = clamp(encoded, 0.0, 1.0);
-    const vec3 curve = pow(max(e + vec3(0.055), vec3(0.0)) / 1.055, vec3(2.4));
-    return mix(curve, e / 12.92, lessThan(e, vec3(0.04045)));
+// Pure 2.2 power EOTF decode for HDR10 PQ output: avoids piecewise sRGB's linear toe (e/12.92),
+// which lifts Bloodborne's dark cathedral shadows into grey haze on OLED/Mini-LED panels.
+vec3 DecodeGamma22(vec3 encoded) {
+    return pow(clamp(encoded, 0.0, 1.0), vec3(2.2));
 }
 
 vec3 GradeToSrgb(vec3 tm_in, bool lut3d_on, bool true_black_on) {
@@ -409,7 +409,7 @@ void main() {
 
 #ifdef BB_NATIVE_HDR_OUT
     frag_pre_hud2 = vec4(c_out, 1.0);
-    const vec3 sdr_lin = DecodeSrgb(c);
+    const vec3 sdr_lin = DecodeGamma22(c);
     const vec3 hdr_c1 = EvalUnclippedYebis(hdr + bloom_raw, tone_type);
     const float m_c1 = max(hdr_c1.r, max(hdr_c1.g, hdr_c1.b));
     const float x_a = u.hdr_params.x;
@@ -419,7 +419,7 @@ void main() {
         const vec3 scaled_sdr = sdr_lin * gain;
         const float norm_scale = max(m_c1, 1.0);
         const vec3 norm_lin = clamp(hdr_c1 / norm_scale, 0.0, 1.0);
-        vec3 chroma_hdr = DecodeSrgb(GradeToSrgb(norm_lin, lut3d_on, true_black_on)) * norm_scale;
+        vec3 chroma_hdr = DecodeGamma22(GradeToSrgb(norm_lin, lut3d_on, true_black_on)) * norm_scale;
         // Gentle optical incandescent core desaturation only for extreme >6x paper-white cores.
         const float incand = clamp((m_c1 - 6.0) / 24.0, 0.0, 0.30);
         const float c_luma = dot(chroma_hdr, vec3(0.2126, 0.7152, 0.0722));

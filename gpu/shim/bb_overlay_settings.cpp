@@ -374,10 +374,10 @@ void DrawDisplayAndFrameRateSection(BbSettings::Values& s) {
             ImGui::TextColored(
                 ImVec4(0.45f, 0.92f, 0.55f, 1.0f), "%s",
                 s.hdr_native.load(std::memory_order_relaxed)
-                    ? BbSettings::MenuText("Active: 10-bit ST.2084 PQ (Pre-Tonemap FP16)",
-                                           "Активно: 10-бит ST.2084 PQ (Pre-Tonemap FP16)")
-                    : BbSettings::MenuText("Active: 10-bit ST.2084 PQ (BT.2390 ITMO)",
-                                           "Активно: 10-бит ST.2084 PQ (BT.2390 ITMO)"));
+                    ? BbSettings::MenuText("Active: 10-bit ST.2084 PQ (True 16-bit Pre-Tonemap FP16)",
+                                           "Активно: 10-бит ST.2084 PQ (настоящий 16-бит FP16)")
+                    : BbSettings::MenuText("Active: 10-bit ST.2084 PQ (ITMO Highlight Expansion)",
+                                           "Активно: 10-бит ST.2084 PQ (ITMO расширение)"));
         } else {
             ImGui::TextColored(
                 ImVec4(1.0f, 0.72f, 0.30f, 1.0f), "%s",
@@ -385,14 +385,34 @@ void DrawDisplayAndFrameRateSection(BbSettings::Values& s) {
                     "HDR10 swapchain not advertised by display (enable HDR in OS / Wayland)",
                     "Дисплей не отдал HDR10 swapchain (включи HDR в настройках ОС / Wayland)"));
         }
-        Checkbox(BbSettings::MenuText("Pre-Tonemap Native HDR10 (FP16 Highlights)",
-                                      "Нативный Pre-Tonemap HDR10 (FP16 хайлайты)"),
+        Checkbox(BbSettings::MenuText("Pre-Tonemap Native HDR10 (16-bit FP16)",
+                                      "Нативный Pre-Tonemap HDR10 (16-бит FP16)"),
                  s.hdr_native);
         Hint(BbSettings::MenuText(
-            "Captures true unclipped FP16 scene radiance before tonemapping (post-AA/upscaling) "
-            "preserving fiery chromaticity and locking HUD & menus strictly to Paper White.",
-            "Захватывает настоящий линейный FP16 свет до тонмаппинга (после сглаживания/апскейла), "
-            "сохраняя насыщенный цвет огня и фиксируя HUD и меню строго на уровне Paper White."));
+            "Captures true unclipped 16-bit FP16 scene radiance & bloom before tonemapping across "
+            "all AA modes (FXAA/SMAA/TAA/FSR/DLSS), preserving fiery colors and locking HUD to Paper White.",
+            "Захватывает настоящий 16-битный линейный свет и блум до тонмаппинга при любом сглаживании "
+            "(FXAA/SMAA/TAA/FSR/DLSS), сохраняя цвет огня и фиксируя интерфейс на Paper White."));
+        const float os_peak = s.display_hdr_peak_nits.load(std::memory_order_relaxed);
+        bool peak_auto = !s.hdr_peak_chosen.load(std::memory_order_relaxed);
+        if (ImGui::Checkbox(BbSettings::MenuText("Auto Peak Brightness from Display",
+                                                 "Авто пиковая яркость дисплея"),
+                            &peak_auto)) {
+            s.hdr_peak_chosen.store(!peak_auto, std::memory_order_relaxed);
+            if (peak_auto) {
+                const float auto_peak = (os_peak >= 300.0f && os_peak <= 4000.0f)
+                                            ? (std::round(os_peak / 10.0f) * 10.0f)
+                                            : 1000.0f;
+                s.hdr_peak_nits.store(std::clamp(auto_peak, 300.0f, 4000.0f),
+                                      std::memory_order_relaxed);
+            }
+            BbSettings::Save();
+        }
+        if (os_peak >= 300.0f) {
+            ImGui::SameLine();
+            ImGui::TextDisabled(BbSettings::MenuText("(Display: %.0f nits)", "(Экран: %.0f нит)"),
+                                double(os_peak));
+        }
         float peak_nits = s.hdr_peak_nits.load(std::memory_order_relaxed);
         ImGui::SetNextItemWidth(220.0f * base_scale);
         if (ImGui::SliderFloat(
@@ -404,12 +424,6 @@ void DrawDisplayAndFrameRateSection(BbSettings::Values& s) {
         }
         if (ImGui::IsItemDeactivatedAfterEdit()) {
             BbSettings::Save();
-        }
-        const float os_peak = s.display_hdr_peak_nits.load(std::memory_order_relaxed);
-        if (os_peak >= 300.0f) {
-            ImGui::SameLine();
-            ImGui::TextDisabled(BbSettings::MenuText("(Display: %.0f)", "(Экран: %.0f)"),
-                                double(os_peak));
         }
         float paper_white = s.hdr_paper_white.load(std::memory_order_relaxed);
         ImGui::SetNextItemWidth(220.0f * base_scale);
@@ -423,6 +437,24 @@ void DrawDisplayAndFrameRateSection(BbSettings::Values& s) {
         if (ImGui::IsItemDeactivatedAfterEdit()) {
             BbSettings::Save();
         }
+        float hi_boost_pct =
+            std::round(std::clamp(s.hdr_highlight_boost.load(std::memory_order_relaxed), 0.0f, 1.5f) *
+                       100.0f);
+        ImGui::SetNextItemWidth(220.0f * base_scale);
+        if (ImGui::SliderFloat(
+                BbSettings::MenuText("Highlight Boost", "Усиление ярких огней"),
+                &hi_boost_pct, 0.0f, 150.0f, "%.0f%%")) {
+            s.hdr_highlight_boost.store(std::clamp(hi_boost_pct / 100.0f, 0.0f, 1.5f),
+                                        std::memory_order_relaxed);
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            BbSettings::Save();
+        }
+        Hint(BbSettings::MenuText(
+            "Boosts torches, bonfires, candles, and moonlight into your display's peak HDR headroom "
+            "without brightening dark shadows or UI (0% = reference, 100% = High, 140% = Max).",
+            "Усиливает факелы, костры, свечи и луну до пиковой яркости экрана, не высветляя тени и "
+            "интерфейс (0% = эталон, 100% = Высокое, 140% = Макс)."));
         if (s.hdr_native.load(std::memory_order_relaxed)) {
             float color_pres = s.hdr_color_preserve.load(std::memory_order_relaxed);
             ImGui::SetNextItemWidth(220.0f * base_scale);
@@ -436,6 +468,19 @@ void DrawDisplayAndFrameRateSection(BbSettings::Values& s) {
             if (ImGui::IsItemDeactivatedAfterEdit()) {
                 BbSettings::Save();
             }
+        }
+        bool hdr_cmp = s.hdr_compare.load(std::memory_order_relaxed);
+        if (ImGui::Checkbox(BbSettings::MenuText("Compare Split: SDR | HDR",
+                                                 "Сравнение: SDR | HDR"),
+                            &hdr_cmp)) {
+            s.hdr_compare.store(hdr_cmp, std::memory_order_relaxed);
+        }
+        ImGui::SameLine();
+        bool hdr_dbg = s.hdr_debug.load(std::memory_order_relaxed);
+        if (ImGui::Checkbox(BbSettings::MenuText("Nit Heatmap (Debug)",
+                                                 "Карта нитов (Отладка)"),
+                            &hdr_dbg)) {
+            s.hdr_debug.store(hdr_dbg, std::memory_order_relaxed);
         }
         ImGui::Unindent(16.0f);
     }

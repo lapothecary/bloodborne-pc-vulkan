@@ -1604,6 +1604,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     async_compute = std::make_unique<AsyncComputeQueue>(instance);
     native_postfx = std::make_unique<NativePostFx>(instance, scheduler, texture_cache,
                                                    buffer_cache, runtime, async_compute.get());
+    if (upscaler) {
+        upscaler->SetNativePostFx(native_postfx.get());
+    }
     native_ssr = std::make_unique<NativeSsr>(instance, scheduler, runtime);
     vsm_blur_batcher = std::make_unique<VsmBlurBatcher>(instance, scheduler, runtime,
                                                         texture_cache, async_compute.get());

@@ -614,18 +614,25 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
         std::clamp(bb_settings.hdr_peak_nits.load(std::memory_order_relaxed), 300.0f, 4000.0f);
     const float hdr_paper_white =
         std::clamp(bb_settings.hdr_paper_white.load(std::memory_order_relaxed), 80.0f, 500.0f);
+    const float hdr_highlight_boost =
+        std::clamp(bb_settings.hdr_highlight_boost.load(std::memory_order_relaxed), 0.0f, 1.5f);
     NativePostFx::NativeHdrOutput native_hdr{};
     if (rasterizer && rasterizer->GetNativePostFx()) {
         native_hdr = rasterizer->GetNativePostFx()->ConsumeNativeHdrOutput();
     }
     const bool hdr_native_pref = bb_settings.hdr_native.load(std::memory_order_relaxed);
+    // Match `pre_hud_extent == source_size` (for exact pixelwise Scaleform HUD diff) without
+    // requiring `native_hdr.extent == source_size`, so Steam Deck 1280x800, ultrawide, and proxy
+    // scenes stay in True 16-bit Pre-Tonemap Native HDR10 while hardware-filtering native_hdr_tex.
     const bool use_native_hdr = frame->is_hdr && hdr_native_pref && native_hdr.valid &&
                                 native_hdr.hdr_view && native_hdr.pre_hud_view &&
-                                native_hdr.extent == source_size &&
+                                native_hdr.pre_hud_extent == source_size &&
                                 attribute.attrib.pixel_format !=
                                     BbVideoOut::PixelFormat::A2R10G10B10Bt2020Pq;
+    // Lock strictly genuine non-3D screens (Title/Main Menu/Loading/Movies where NativePostFX
+    // did NOT render a 3D frame) to paper-white (`hdr == 4`). Live 3D gameplay NEVER drops to 4.
     const bool pure_ui_hdr =
-        frame->is_hdr && hdr_native_pref && !use_native_hdr &&
+        frame->is_hdr && !use_native_hdr && !native_hdr.had_3d_scene &&
         BbSettings::NativePostFxActive() &&
         attribute.attrib.pixel_format != BbVideoOut::PixelFormat::A2R10G10B10Bt2020Pq;
     const u32 hdr_mode =
@@ -634,6 +641,10 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
             : (attribute.attrib.pixel_format == BbVideoOut::PixelFormat::A2R10G10B10Bt2020Pq
                    ? 1u
                    : (use_native_hdr ? 3u : (pure_ui_hdr ? 4u : 2u)));
+    const u32 hdr_flags =
+        (bb_settings.hdr_compare.load(std::memory_order_relaxed) ? 1u : 0u) |
+        (bb_settings.hdr_debug.load(std::memory_order_relaxed) ? 2u : 0u) |
+        ((use_native_hdr && native_hdr.pre_hud_post_processed) ? 4u : 0u);
     const EncodePass::Settings encode{
         .gamma = gamma.load(std::memory_order_relaxed),
         .hdr = hdr_mode,
@@ -642,15 +653,17 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
                           : u32(attribute.attrib.pixel_format ==
                                 BbVideoOut::PixelFormat::A2R10G10B10Srgb),
         // SDR and Temporal-Upscaled HDR10 sharpening runs strictly pre-UI via AMD FidelityFX RCAS
-        // (taa_sharpen.comp, FSR_RCAS_DENOISE=1, 0..2). Only Native HDR10 (hdr == 3) without a
-        // temporal upscaler sharpens here — strictly from pre_hud_sdr_tex onto hdr_scene (never HUD).
-        .sharpen = (hdr_mode == 3u &&
+        // (taa_sharpen.comp, FSR_RCAS_DENOISE=1, 0..2). Only Native HDR10 (hdr == 3) when no
+        // post-tonemap AA/RCAS snapshot already ran sharpens here strictly from pre_hud_sdr_tex.
+        .sharpen = (hdr_mode == 3u && !native_hdr.pre_hud_post_processed &&
                     BbSettings::EffectiveUpscaler() == BbSettings::UpscalerOff &&
                     bb_settings.sharpen)
                        ? std::clamp(bb_settings.sharpness.load(), 0.0f, 2.0f)
                        : 0.0f,
         .hdr_peak_nits = hdr_peak_nits,
         .hdr_paper_white = hdr_paper_white,
+        .hdr_highlight_boost = hdr_highlight_boost,
+        .hdr_flags = hdr_flags,
     };
     const vk::ImageView nhdr_view = use_native_hdr ? native_hdr.hdr_view : vk::ImageView{};
     const vk::ImageView phud_view = use_native_hdr ? native_hdr.pre_hud_view : vk::ImageView{};

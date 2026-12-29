@@ -5,6 +5,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dxgi1_6.h>
+#endif
 #include "bbgpu.h"
 #include <SDL3/SDL.h>
 #include "common/assert.h"
@@ -272,18 +282,72 @@ void WindowSDL::ReadHdrLevels() {
         return;
     }
     const SDL_PropertiesID wp = SDL_GetWindowProperties(window);
-    const bool hdr_on = SDL_GetBooleanProperty(wp, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+    bool hdr_on = SDL_GetBooleanProperty(wp, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
     const float sdr_white =
         SDL_GetFloatProperty(wp, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 0.0f) * 80.0f;
     const float headroom = SDL_GetFloatProperty(wp, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 0.0f);
-    const float peak = (sdr_white > 0.0f && headroom > 1.01f) ? (sdr_white * headroom) : 0.0f;
+    float peak = (sdr_white > 0.0f && headroom > 1.01f) ? (sdr_white * headroom) : 0.0f;
+#ifdef _WIN32
+    // Fallback / calibration query via dxgi.dll IDXGIOutput6::GetDesc1 (captures Windows 11 HDR
+    // Calibration app MaxLuminance when SDL3 does not advertise headroom directly).
+    if (peak < 300.0f) {
+        HWND hwnd = static_cast<HWND>(
+            SDL_GetPointerProperty(wp, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+        HMONITOR target_mon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+        if (HMODULE dxgi_mod = LoadLibraryW(L"dxgi.dll")) {
+            using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+            auto create_factory = reinterpret_cast<CreateFactoryFn>(
+                GetProcAddress(dxgi_mod, "CreateDXGIFactory1"));
+            IDXGIFactory1* factory = nullptr;
+            if (create_factory &&
+                SUCCEEDED(create_factory(__uuidof(IDXGIFactory1),
+                                         reinterpret_cast<void**>(&factory))) &&
+                factory) {
+                for (UINT ai = 0; peak < 300.0f; ++ai) {
+                    IDXGIAdapter1* adapter = nullptr;
+                    if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND || !adapter) {
+                        break;
+                    }
+                    for (UINT oi = 0; peak < 300.0f; ++oi) {
+                        IDXGIOutput* output = nullptr;
+                        if (adapter->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND || !output) {
+                            break;
+                        }
+                        IDXGIOutput6* output6 = nullptr;
+                        if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6),
+                                                             reinterpret_cast<void**>(&output6))) &&
+                            output6) {
+                            DXGI_OUTPUT_DESC1 desc1{};
+                            if (SUCCEEDED(output6->GetDesc1(&desc1)) &&
+                                (!target_mon || desc1.Monitor == target_mon)) {
+                                if (desc1.ColorSpace ==
+                                    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+                                    hdr_on = true;
+                                }
+                                if (desc1.MaxLuminance >= 300.0f && desc1.MaxLuminance <= 4000.0f) {
+                                    peak = desc1.MaxLuminance;
+                                }
+                            }
+                            output6->Release();
+                        }
+                        output->Release();
+                    }
+                    adapter->Release();
+                }
+                factory->Release();
+            }
+            FreeLibrary(dxgi_mod);
+        }
+    }
+#endif
     auto& s = BbSettings::Get();
     s.display_hdr_enabled.store(hdr_on, std::memory_order_relaxed);
     s.display_sdr_white_nits.store(sdr_white, std::memory_order_relaxed);
     s.display_hdr_peak_nits.store(peak, std::memory_order_relaxed);
-    if (peak >= 300.0f && peak <= 4000.0f && !s.hdr_peak_chosen.load(std::memory_order_relaxed)) {
-        const float rounded_peak = std::round(peak / 10.0f) * 10.0f;
-        s.hdr_peak_nits.store(std::clamp(rounded_peak, 300.0f, 4000.0f), std::memory_order_relaxed);
+    if (!s.hdr_peak_chosen.load(std::memory_order_relaxed)) {
+        const float auto_peak =
+            (peak >= 300.0f && peak <= 4000.0f) ? (std::round(peak / 10.0f) * 10.0f) : 1000.0f;
+        s.hdr_peak_nits.store(std::clamp(auto_peak, 300.0f, 4000.0f), std::memory_order_relaxed);
     }
     if (sdr_white >= 80.0f && sdr_white <= 500.0f &&
         !s.hdr_paper_white_chosen.load(std::memory_order_relaxed)) {
@@ -294,6 +358,17 @@ void WindowSDL::ReadHdrLevels() {
     if (hdr_on && peak > 0.0f) {
         std::printf("Display: OS HDR active (SDR white %.0f nits, peak %.0f nits)\n",
                     double(sdr_white), double(peak));
+    }
+}
+
+void WindowSDL::RefreshHdrLevels() {
+    auto& s = BbSettings::Get();
+    const float cached_peak = s.display_hdr_peak_nits.load(std::memory_order_relaxed);
+    if (!s.hdr_peak_chosen.load(std::memory_order_relaxed)) {
+        const float auto_peak = (cached_peak >= 300.0f && cached_peak <= 4000.0f)
+                                    ? (std::round(cached_peak / 10.0f) * 10.0f)
+                                    : 1000.0f;
+        s.hdr_peak_nits.store(std::clamp(auto_peak, 300.0f, 4000.0f), std::memory_order_relaxed);
     }
 }
 

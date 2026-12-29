@@ -764,8 +764,12 @@ void Set(Values& v, const std::string& key, const std::string& value) {
             v.hdr_paper_white = std::clamp(f, 80.0f, 500.0f);
             v.hdr_paper_white_chosen = true;
         }
+    } else if (key == "hdr_highlight_boost") {
+        v.hdr_highlight_boost = std::clamp(f, 0.0f, 1.5f);
     } else if (key == "hdr_color_preserve") {
         v.hdr_color_preserve = std::clamp(f, 0.0f, 1.0f);
+    } else if (key == "hdr_debug") {
+        v.hdr_debug = (value != "0" && value != "false" && value != "off");
     } else if (key == "pcss_shadows") {
         v.pcss_shadows = (value != "0" && value != "false" && value != "off");
     } else if (key == "ssgi_enabled") {
@@ -1447,7 +1451,9 @@ void Load() {
         {"BB_SSR_QUALITY", "ssr_quality"},          {"BB_TRUE_BLACK_HDR", "true_black_hdr"},
         {"BB_HDR_OUTPUT", "hdr_output"},            {"BB_HDR_NATIVE", "hdr_native"},
         {"BB_HDR_PEAK_NITS", "hdr_peak_nits"},      {"BB_HDR_PAPER_WHITE", "hdr_paper_white"},
+        {"BB_HDR_HIGHLIGHT_BOOST", "hdr_highlight_boost"},
         {"BB_HDR_COLOR_PRESERVE", "hdr_color_preserve"},
+        {"BB_HDR_DEBUG", "hdr_debug"},
         {"BB_PCSS_SHADOWS", "pcss_shadows"},
         {"BB_SSGI", "ssgi_enabled"},                {"BB_NATIVE_POSTFX", "native_postfx"},
         {"BB_FIRE_HEAT_HAZE", "fire_heat_haze"},
@@ -1965,6 +1971,12 @@ void Save() {
     }
     if (v.hdr_paper_white_chosen.load(std::memory_order_relaxed)) {
         put("hdr_paper_white", std::to_string(int(std::lround(v.hdr_paper_white.load()))));
+    }
+    {
+        char hb_buf[16];
+        std::snprintf(hb_buf, sizeof(hb_buf), "%.2f",
+                      double(std::clamp(v.hdr_highlight_boost.load(), 0.0f, 1.5f)));
+        put("hdr_highlight_boost", hb_buf);
     }
     {
         char cp_buf[16];

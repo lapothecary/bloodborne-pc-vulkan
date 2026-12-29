@@ -14,15 +14,21 @@ public:
     /// Push constants of present_encode.frag.
     struct Settings {
         float gamma = 1.0f;
-        /// 0 = SDR sRGB, 1 = passthrough PQ, 2 = BT.2390 ITMO HDR10,
-        /// 3 = True Pre-Tonemap FP16 Native HDR10 (with HUD isolation),
+        /// 0 = SDR sRGB, 1 = passthrough PQ, 2 = ITMO HDR10,
+        /// 3 = True Pre-Tonemap FP16 Native HDR10 (with pixel-exact Scaleform HUD isolation),
         /// 4 = Paper-White SDR-in-HDR10 (menus/loading screens without 3D NativePostFX).
         u32 hdr = 0;
         u32 srgb_input = 0;
         /// RCAS strength (0: none) on the finished frame: sharpening without an upscaler.
         float sharpen = 0.0f;
         float hdr_peak_nits = 1000.0f;
-        float hdr_paper_white = 220.0f;
+        float hdr_paper_white = 200.0f;
+        /// Highlight boost into [paper_white..peak_nits] headroom (0.0 = reference, 1.0 = High, 1.5 = Max).
+        float hdr_highlight_boost = 1.0f;
+        /// Bit 0: Compare Split (left SDR paper-white | right HDR10),
+        /// Bit 1: HDR Nit Heatmap debug overlay (BB_HDR_DEBUG=1),
+        /// Bit 2: pre_hud_sdr_tex contains post-tonemap AA/RCAS (FXAA/SMAA/RCAS/blit).
+        u32 hdr_flags = 0u;
     };
 
     EncodePass(vk::Device device, vk::Format sdr_output_format);

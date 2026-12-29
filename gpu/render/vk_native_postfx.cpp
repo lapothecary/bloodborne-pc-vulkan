@@ -364,11 +364,13 @@ NativePostFx::~NativePostFx() {
 }
 
 void NativePostFx::InvalidateNativeHdrOutput() {
+    pending_native_hdr_fast.store(false, std::memory_order_relaxed);
     std::scoped_lock lock{native_hdr_mutex};
     pending_native_hdr = {};
 }
 
 NativePostFx::NativeHdrOutput NativePostFx::ConsumeNativeHdrOutput() {
+    pending_native_hdr_fast.store(false, std::memory_order_relaxed);
     std::scoped_lock lock{native_hdr_mutex};
     NativeHdrOutput out = pending_native_hdr;
     pending_native_hdr = {};
@@ -403,7 +405,9 @@ void NativePostFx::ReleaseDisabledTargets() {
                             bool(ssgi_denoise_img) || bool(ssgi_norm_img));
     const bool drop_mb = !mb_enabled && (bool(mb_vel_img) || bool(mb_tile_max_img) || bool(mb_color_img));
     const bool drop_dof = !dof_enabled && (bool(dof_coc_img) || bool(dof_bokeh_img) || bool(dof_color_img));
-    const bool drop_hdr = !native_hdr_enabled && (bool(native_hdr_img) || bool(pre_hud_sdr_img));
+    const bool drop_hdr =
+        !native_hdr_enabled &&
+        (bool(native_hdr_img) || bool(pre_hud_sdr_img) || bool(pre_hud_copy_img));
     const bool drop_haze = !fire_haze_enabled && bool(fire_haze_hdr);
     if (!drop_bloom && !drop_ssgi && !drop_mb && !drop_dof && !drop_hdr && !drop_haze) {
         return;
@@ -469,8 +473,11 @@ void NativePostFx::ReleaseDisabledTargets() {
     if (drop_hdr) {
         native_hdr_view.reset();
         pre_hud_sdr_view.reset();
+        pre_hud_copy_view.reset();
         native_hdr_img = VideoCore::HostImage{};
         pre_hud_sdr_img = VideoCore::HostImage{};
+        pre_hud_copy_img = VideoCore::HostImage{};
+        pre_hud_copy_format = vk::Format::eUndefined;
         native_hdr_extent = vk::Extent2D{0u, 0u};
     }
     if (drop_haze) {
@@ -2568,6 +2575,133 @@ bool NativePostFx::EnsureNativeHdrTargets(u32 out_w, u32 out_h) {
     return true;
 }
 
+bool NativePostFx::EnsurePreHudCopyTarget(u32 out_w, u32 out_h, vk::Format unorm_fmt) {
+    if (out_w < 64u || out_h < 64u) {
+        return false;
+    }
+    if (ExtentMatches(pre_hud_copy_img, out_w, out_h) && pre_hud_copy_view &&
+        pre_hud_copy_format == unorm_fmt) {
+        return true;
+    }
+    scheduler.Finish();
+    if (async_compute) {
+        async_compute->WaitIdle(scheduler);
+    }
+    const vk::Device device = instance.GetDevice();
+    const VmaAllocator allocator = instance.GetAllocator();
+    pre_hud_copy_view.reset();
+    pre_hud_copy_img = VideoCore::HostImage(device, allocator);
+    pre_hud_copy_img.Create(vk::ImageCreateInfo{
+        .imageType = vk::ImageType::e2D,
+        .format = unorm_fmt,
+        .extent = {out_w, out_h, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = vk::SampleCountFlagBits::e1,
+        .tiling = vk::ImageTiling::eOptimal,
+        .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+        .initialLayout = vk::ImageLayout::eUndefined,
+    });
+    pre_hud_copy_view = Check<"create pre hud copy view">(device.createImageViewUnique({
+        .image = vk::Image(pre_hud_copy_img),
+        .viewType = vk::ImageViewType::e2D,
+        .format = unorm_fmt,
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+    }));
+    pre_hud_copy_format = unorm_fmt;
+    return true;
+}
+
+void NativePostFx::CapturePreHudSnapshot(vk::Image src_img, vk::ImageLayout src_layout, u32 width,
+                                         u32 height, vk::Format src_format, bool post_aa_or_rcas) {
+    if (!HasPendingNativeHdr() || !src_img || width < 64u || height < 64u) {
+        return;
+    }
+    const vk::Format unorm_fmt =
+        (src_format == vk::Format::eB8G8R8A8Unorm || src_format == vk::Format::eB8G8R8A8Srgb)
+            ? vk::Format::eB8G8R8A8Unorm
+            : vk::Format::eR8G8B8A8Unorm;
+    if (!EnsurePreHudCopyTarget(width, height, unorm_fmt)) {
+        return;
+    }
+    const vk::Image dst_img = vk::Image(pre_hud_copy_img);
+    const vk::ImageCopy region{
+        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .extent = {width, height, 1},
+    };
+    scheduler.Record([src_img, src_layout, dst_img, region](vk::CommandBuffer cmdbuf) {
+        const vk::ImageSubresourceRange one_range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+        const bool need_src_transit = (src_layout != vk::ImageLayout::eTransferSrcOptimal);
+        std::array<vk::ImageMemoryBarrier2, 2> pre{};
+        u32 pre_count = 0u;
+        pre[pre_count++] = vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+            .srcAccessMask = vk::AccessFlagBits2::eNone,
+            .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .image = dst_img,
+            .subresourceRange = one_range,
+        };
+        if (need_src_transit) {
+            pre[pre_count++] = vk::ImageMemoryBarrier2{
+                .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+                .oldLayout = src_layout,
+                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .image = src_img,
+                .subresourceRange = one_range,
+            };
+        }
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = pre_count,
+                                 .pImageMemoryBarriers = pre.data()});
+        cmdbuf.copyImage(src_img, vk::ImageLayout::eTransferSrcOptimal, dst_img,
+                         vk::ImageLayout::eTransferDstOptimal, region);
+        std::array<vk::ImageMemoryBarrier2, 2> post{};
+        u32 post_count = 0u;
+        post[post_count++] = vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            .image = dst_img,
+            .subresourceRange = one_range,
+        };
+        if (need_src_transit) {
+            post[post_count++] = vk::ImageMemoryBarrier2{
+                .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
+                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput |
+                                vk::PipelineStageFlagBits2::eComputeShader |
+                                vk::PipelineStageFlagBits2::eTransfer,
+                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
+                                 vk::AccessFlagBits2::eColorAttachmentWrite |
+                                 vk::AccessFlagBits2::eShaderRead |
+                                 vk::AccessFlagBits2::eTransferRead,
+                .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .newLayout = src_layout,
+                .image = src_img,
+                .subresourceRange = one_range,
+            };
+        }
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = post_count,
+                                 .pImageMemoryBarriers = post.data()});
+    });
+    std::scoped_lock lock{native_hdr_mutex};
+    if (pending_native_hdr.valid) {
+        pending_native_hdr.pre_hud_view = *pre_hud_copy_view;
+        pending_native_hdr.pre_hud_extent = vk::Extent2D{width, height};
+        pending_native_hdr.pre_hud_post_processed =
+            pending_native_hdr.pre_hud_post_processed || post_aa_or_rcas;
+    }
+}
+
 vk::Pipeline NativePostFx::GetOrCreateTonemapHdrPipeline(vk::Format color_format) {
     if (auto it = tonemap_hdr_pipelines.find(color_format); it != tonemap_hdr_pipelines.end()) {
         return *it->second;
@@ -3178,13 +3312,12 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         (fire_haze_plume_count > 0u) &&
         EnsureFireHazeTarget(render_extent.width, render_extent.height);
 
-    // True Pre-Tonemap FP16 Native HDR10 capture (allocated lazily only when HDR10 is active).
-    // When post-tonemap LDR AA (FXAA / SMAA 1x / SMAA T2x) runs downstream in RunUiOnly/OnDraw,
-    // let Presenter's BT.2390 ITMO HDR10 encode the antialiased LDR output directly rather than
-    // bypassing post-tonemap AA with an un-antialiased FP16 sidecar.
+    // True 16-bit Pre-Tonemap FP16 Native HDR10 capture (allocated lazily only when HDR10 is active).
+    // Active across ALL AA modes (including FXAA / SMAA 1x / SMAA T2x) and ALL output resolutions
+    // (including 1280x800 Steam Deck OLED): TemporalUpscaler snapshots the finished post-AA/RCAS
+    // pre-HUD SDR frame via CapturePreHudSnapshot() right before Scaleform HUD draws.
     const bool want_native_hdr = settings.hdr_swapchain_active.load(std::memory_order_relaxed) &&
-                                 settings.hdr_native.load(std::memory_order_relaxed) &&
-                                 !post_ldr_aa_wanted;
+                                 settings.hdr_native.load(std::memory_order_relaxed);
     const bool native_hdr_active =
         want_native_hdr && EnsureNativeHdrTargets(final_out_extent.width, final_out_extent.height);
     if (!native_hdr_active) {
@@ -5151,8 +5284,18 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
             .hdr_view = *native_hdr_view,
             .pre_hud_view = *pre_hud_sdr_view,
             .extent = final_out_extent,
+            .pre_hud_extent = final_out_extent,
             .valid = true,
+            .had_3d_scene = true,
+            .pre_hud_post_processed = false,
         };
+        pending_native_hdr_fast.store(true, std::memory_order_relaxed);
+    } else {
+        // Record that a live 3D frame rendered so Presenter never misclassifies gameplay as a
+        // paper-white title/loading screen (`hdr == 4`) if hdr_native is toggled off.
+        pending_native_hdr_fast.store(false, std::memory_order_relaxed);
+        std::scoped_lock lock{native_hdr_mutex};
+        pending_native_hdr = {.had_3d_scene = true};
     }
 
     out_image.gpu_write_tick = scheduler.CurrentTick();

@@ -129,13 +129,27 @@
     {
       "id": "hdr_output",
       "label": "HDR10 Output",
-      "help": "Requires an HDR-capable display with HDR enabled in your OS.",
+      "help": "True 16-bit Pre-Tonemap HDR10 (Rec.2020 PQ). Requires HDR enabled in your OS.",
       "group": "Display",
       "choices": [
         { "label": "Off", "set": { "hdr_output": "0" } },
         { "label": "On (HDR10)", "set": { "hdr_output": "1" } }
       ],
       "defaults": { "hdr_output": "0" }
+    },
+    {
+      "id": "hdr_highlight_boost",
+      "label": "HDR Highlight Boost",
+      "help": "Boosts moonlight, torches, and bonfires toward your display's peak HDR brightness without lifting shadows or UI.",
+      "group": "Display",
+      "choices": [
+        { "label": "Off (0%)", "set": { "hdr_highlight_boost": "0.00" } },
+        { "label": "Low (40%)", "set": { "hdr_highlight_boost": "0.40" } },
+        { "label": "Medium (70%)", "set": { "hdr_highlight_boost": "0.70" } },
+        { "label": "High (100%)", "set": { "hdr_highlight_boost": "1.00" } },
+        { "label": "Max (140%)", "set": { "hdr_highlight_boost": "1.40" } }
+      ],
+      "defaults": { "hdr_highlight_boost": "1.00" }
     },
     {
       "id": "show_fps",

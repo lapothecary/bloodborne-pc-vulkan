@@ -429,6 +429,15 @@ std::string BuildActiveSettingsLine() {
     const int ssgi_pct = BbSettings::EffectiveSsgiPercent();
     const int pcss_on = s.pcss_shadows.load(std::memory_order_relaxed) ? 1 : 0;
     const int hdr_on = s.hdr_output.load(std::memory_order_relaxed) ? 1 : 0;
+    char hdr_buf[48];
+    if (hdr_on) {
+        std::snprintf(hdr_buf, sizeof(hdr_buf), "1(%d/%d/%d%%)",
+                      int(std::lround(s.hdr_peak_nits.load(std::memory_order_relaxed))),
+                      int(std::lround(s.hdr_paper_white.load(std::memory_order_relaxed))),
+                      int(std::lround(s.hdr_highlight_boost.load(std::memory_order_relaxed) * 100.0f)));
+    } else {
+        std::snprintf(hdr_buf, sizeof(hdr_buf), "0");
+    }
     const char* fg_str = BbSettings::FrameGenName(fg_mode);
     const std::uint8_t om_sup = s.object_motion_support_state.load(std::memory_order_relaxed);
     const bool om_setting = s.object_motion.load(std::memory_order_relaxed);
@@ -449,10 +458,10 @@ std::string BuildActiveSettingsLine() {
         buf, sizeof(buf),
         "Active Settings: %dx%d -> %dx%d (%s, %s, %s, LL %s) | Up: %s (%s, P=%d, Jit=%d, FG=%s, ObjMotion=%s) | "
         "PostFX: %s (DoF=%d MB=%d/%d Bloom=%d%% Haze=%d Flick=%d CA=%d%%/%s) | "
-        "AO=%s DynSh=%s SSR=%s SSGI=%d%% PCSS=%d HDR=%d PL=%d/%d/%d/%d%% TQ=%d SQ=%d AF=%dx Cloth=%s | Vol(BGM=%d SE=%d V=%d UI=%d)",
+        "AO=%s DynSh=%s SSR=%s SSGI=%d%% PCSS=%d HDR=%s PL=%d/%d/%d/%d%% TQ=%d SQ=%d AF=%dx Cloth=%s | Vol(BGM=%d SE=%d V=%d UI=%d)",
         rw, rh, out.width, out.height, win_str, vsync_str, cap_str, ll_str, up_label.c_str(), preset_str,
         dlss_p, jitter_on, fg_str, obj_motion_str, nat_pfx ? "Native" : "Yebis2", dof_on, mb_cam, mb_obj, bloom_pct,
-        haze_on, flick_on, ca_pct, ca_mode_str, ao_str, dyn_sh_str, ssr_str, ssgi_pct, pcss_on, hdr_on,
+        haze_on, flick_on, ca_pct, ca_mode_str, ao_str, dyn_sh_str, ssr_str, ssgi_pct, pcss_on, hdr_buf,
         pl_pct, coop_pct, lant_pct, torch_pct, tq, sq, af, cloth_str,
         bgm_v, se_v, voice_v, ui_sfx_on);
     return std::string(buf);

@@ -2,13 +2,14 @@
 // bbport: the last pass before the swapchain.
 // - SDR (hdr == 0): linear color encoded with the sRGB curve shifted by user gamma.
 // - Passthrough PQ (hdr == 1): guest HDR10 buffer passed through verbatim.
-// - ITMO HDR10 (hdr == 2): Rec.709 -> Rec.2020 highlight expansion + ITU-R BT.2390 EETF PQ ST.2084
-//   (used when Pre-Tonemap Native HDR is disabled, in legacy Yebis2, or for FrameGen interp frames).
+// - ITMO HDR10 (hdr == 2): pure-2.2 OLED EOTF + highlight boost + logarithmic top-30% peak
+//   roll-off into Rec.2020 ST.2084 PQ (used for legacy Yebis2, non-native HDR, or FrameGen interps).
 // - True Pre-Tonemap Native HDR10 (hdr == 3, NATIVE_HDR_INPUT=1): combines NativePostFX's unclipped
-//   FP16 Rec.709 Linear HDR scene (binding 2) with exact pixelwise Scaleform HUD isolation against
-//   pre-HUD canonical RGB (binding 3) so HUD/text stays locked at paper_white while 3D highlights
-//   preserve true pre-tonemap chromaticity through ITU-R BT.2390 EETF PQ ST.2084.
-// - Paper-White SDR-in-HDR10 (hdr == 4): Title/Menu/Loading screens without 3D NativePostFX locked
+//   16-bit FP16 Rec.709 Linear HDR scene (binding 2) with exact pixelwise Scaleform HUD isolation
+//   against the pre-HUD SDR snapshot (binding 3, captured after FXAA/SMAA/RCAS) so HUD/text stays
+//   locked at paper_white while 3D highlights preserve true 16-bit pre-tonemap chromaticity & bloom
+//   through Highlight Boost + logarithmic top-30% soft peak roll-off into Rec.2020 ST.2084 PQ.
+// - Paper-White SDR-in-HDR10 (hdr == 4): genuine Title/Menu/Loading screens without 3D scene locked
 //   cleanly to 1.0x paper_white in Rec.2020 ST.2084 PQ (zero blinding white logos).
 #version 450
 
@@ -31,6 +32,8 @@ layout(push_constant) uniform Settings {
     float sharpen;
     float hdr_peak_nits;
     float hdr_paper_white;
+    float hdr_highlight_boost;
+    uint hdr_flags;
 } settings;
 
 // The sRGB curve's constants: linear below the knee, a power above it.
@@ -52,80 +55,15 @@ const float kPqC1 = 0.8359375;
 const float kPqC2 = 18.8515625;
 const float kPqC3 = 18.6875;
 
-float LinearToPQScalar(float L) {
-    const float Lm1 = pow(clamp(L, 0.0, 1.0), kPqM1);
-    return pow((kPqC1 + kPqC2 * Lm1) / (1.0 + kPqC3 * Lm1), kPqM2);
-}
-
-float PQToLinearScalar(float p) {
-    const float pm = pow(clamp(p, 0.0, 1.0), 1.0 / kPqM2);
-    return pow(max(pm - kPqC1, 0.0) / max(kPqC2 - kPqC3 * pm, 1e-6), 1.0 / kPqM1);
-}
-
 vec3 LinearToPQ(vec3 L) {
     const vec3 Lm1 = pow(clamp(L, 0.0, 1.0), vec3(kPqM1));
     return pow((kPqC1 + kPqC2 * Lm1) / (1.0 + kPqC3 * Lm1), vec3(kPqM2));
 }
 
-// ITU-R BT.2390 EETF Hermite roll-off in ST.2084 PQ space evaluated on the peak Rec.2020 channel
-// (preserves exact Rec.2020 chromaticity up to display peak_nits with zero hard clipping).
-vec3 EncodeBT2390PQ(vec3 linear709) {
-    vec3 c = max(linear709, vec3(0.0));
-    if (abs(settings.gamma - 1.0) > 1e-4) {
-        const float g_exp = 2.4 / max(3.4 - settings.gamma, 0.5);
-        const float m_c = max(c.r, max(c.g, c.b));
-        if (m_c > 1e-5) {
-            const float mapped_m = (m_c <= 1.0) ? pow(m_c, g_exp) : m_c;
-            c *= (mapped_m / m_c);
-        }
-    }
-    const float paper_white = max(settings.hdr_paper_white, 80.0);
-    const float peak_nits = max(settings.hdr_peak_nits, paper_white);
-    const vec3 rec2020_nits = max(kRec709ToRec2020 * c, vec3(0.0)) * paper_white;
-    const float L_max = max(rec2020_nits.r, max(rec2020_nits.g, rec2020_nits.b));
-    if (L_max <= 1e-6) {
-        return vec3(0.0);
-    }
-    const float max_pq = LinearToPQScalar(peak_nits / 10000.0);
-    const float paper_pq = LinearToPQScalar(paper_white / 10000.0);
-    const float src_pq = LinearToPQScalar(L_max / 10000.0);
-    // Keep the BT.2390 shoulder knee at or above paper_white on HDR400/HDR600 monitors so HUD and
-    // SDR midtones are never dimmed, while 1000+ nit OLEDs use the exact 1.5*max_pq - 0.5 standard.
-    const float ks = max(1.5 * max_pq - 0.5, min(paper_pq, max_pq * 0.92));
-    float dst_pq = src_pq;
-    if (src_pq > ks) {
-        const float t = clamp((src_pq - ks) / max(1.0 - ks, 1e-5), 0.0, 1.0);
-        const float t2 = t * t;
-        const float t3 = t2 * t;
-        dst_pq = (2.0 * t3 - 3.0 * t2 + 1.0) * ks +
-                 (t3 - 2.0 * t2 + t) * (1.0 - ks) +
-                 (-2.0 * t3 + 3.0 * t2) * max_pq;
-    }
-    const float dst_nits = PQToLinearScalar(dst_pq) * 10000.0;
-    const vec3 final_nits = rec2020_nits * (dst_nits / L_max);
-    vec3 pq = LinearToPQ(final_nits / 10000.0);
-    // Triangular 10-bit IGN dither (+/- 0.5 / 1023) eliminates OLED shadow banding in dark cathedrals.
-    const float n1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    const float n2 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 31.0),
-                                                  vec2(0.06711056, 0.00583715))));
-    pq += vec3((n1 - n2) * (0.5 / 1023.0));
-    return clamp(pq, 0.0, 1.0);
-}
-
-// Upgraded BT.2390 ITMO fallback (used for hdr == 2: non-native HDR toggle, legacy Yebis2, or FG).
-vec3 EncodeHdr10ItmoPQ(vec3 linear709) {
-    vec3 c = max(linear709, vec3(0.0));
-    const float paper_white = max(settings.hdr_paper_white, 80.0);
-    const float peak_ratio = max(settings.hdr_peak_nits / paper_white, 1.0);
-    const float max_c = max(c.r, max(c.g, c.b));
-    const float min_c = min(c.r, min(c.g, c.b));
-    const float sat = (max_c > 1e-4) ? ((max_c - min_c) / max_c) : 0.0;
-    const float target_ratio = mix(min(peak_ratio, 1.85), peak_ratio * 1.45, smoothstep(0.08, 0.45, sat));
-    const float hi = smoothstep(0.32, 1.0, max_c);
-    const float boost = 1.0 + (target_ratio - 1.0) * pow(hi, 2.1);
-    const float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    c = max(mix(vec3(luma), c, 1.0 + 0.10 * hi), vec3(0.0)) * boost;
-    return EncodeBT2390PQ(c);
+// Pure 2.2 power EOTF decode for HDR10 PQ output: eliminates piecewise sRGB's linear toe (e/12.92),
+// which lifts Bloodborne's dark shadows by ~3.7x into grey haze on OLED/Mini-LED panels.
+vec3 DecodeGamma22(vec3 encoded) {
+    return pow(clamp(encoded, 0.0, 1.0), vec3(2.2));
 }
 
 vec3 Encode(vec3 linear) {
@@ -140,10 +78,168 @@ vec3 EncodeSrgbExact(vec3 linear) {
     return clamp(mix(curve, Slope * l, lessThan(l, vec3(Knee))), 0.0, 1.0);
 }
 
-// The inverse of Encode at gamma 1.
+// The inverse of Encode at gamma 1 (used strictly for SDR output).
 vec3 Decode(vec3 encoded) {
     const vec3 curve = pow(max(encoded + Offset, 0.0) / Scale, vec3(2.4));
     return mix(curve, encoded / Slope, lessThan(encoded, vec3(Slope * Knee)));
+}
+
+// Converts an HDR-mode input pixel to pure-2.2 linear Rec.709 (preserving OLED black depth even
+// when Vulkan sampled an sRGB view with hardware piecewise-sRGB decode).
+vec3 ToHdrLinear22(vec3 raw_rgb) {
+    if (settings.srgb_input != 0u) {
+        return DecodeGamma22(raw_rgb);
+    }
+    return DecodeGamma22(EncodeSrgbExact(raw_rgb));
+}
+
+// C1-continuous, strictly monotonic scene-referred highlight expansion in linear/power space:
+// - Below knee (0.45 linear 2.2): 100% untouched FromSoftware midtones & shadows.
+// - Above knee: smoothly expands true 16-bit FP16 highlights into the display's HDR headroom
+//   proportional to hdr_highlight_boost (0.0 = reference, 1.0 = High, 1.5 = Max) while
+//   preserving exact Rec.709 chromaticity.
+vec3 ExpandNativeHdrHighlights(vec3 linear709, float boost, float paper_white, float peak_nits) {
+    const vec3 c = max(linear709, vec3(0.0));
+    const float peak_ratio = max(peak_nits / max(paper_white, 80.0), 1.0);
+    if (boost <= 1e-4 || peak_ratio <= 1.01) {
+        return c;
+    }
+    const float m = max(c.r, max(c.g, c.b));
+    const float knee = 0.45;
+    if (m <= knee) {
+        return c;
+    }
+    const float head_scale = clamp(log2(peak_ratio) / log2(5.0), 0.0, 1.25);
+    const float gamma_hi = 1.0 + boost * (0.25 + 0.95 * head_scale);
+    const float w = smoothstep(knee, 1.0, m);
+    const float exp_eff = mix(1.0, gamma_hi, w);
+    const float m_exp = knee * pow(m / knee, exp_eff);
+    return c * (m_exp / m);
+}
+
+// Upgraded ITMO highlight expansion (hdr == 2: legacy Yebis2, hdr_native=0, or FrameGen interps).
+// Tuned to match Native HDR10 brightness so FrameGen interpolated frames never flicker.
+vec3 ExpandItmoHighlights(vec3 linear709, float boost, float paper_white, float peak_nits) {
+    vec3 c = max(linear709, vec3(0.0));
+    const float peak_ratio = max(peak_nits / max(paper_white, 80.0), 1.0);
+    if (boost <= 1e-4 || peak_ratio <= 1.01) {
+        return c;
+    }
+    const float max_c = max(c.r, max(c.g, c.b));
+    const float min_c = min(c.r, min(c.g, c.b));
+    const float sat = (max_c > 1e-4) ? ((max_c - min_c) / max_c) : 0.0;
+    const float hi = smoothstep(0.45, 1.0, max_c);
+    if (hi <= 0.0) {
+        return c;
+    }
+    const float eff_boost = clamp(boost, 0.0, 1.5);
+    const float sat_extra = mix(0.75, 1.25, smoothstep(0.10, 0.50, sat));
+    const float target_peak = 1.0 + (peak_ratio - 1.0) * clamp(0.68 * eff_boost * sat_extra, 0.0, 1.45);
+    const float gain = 1.0 + (target_peak - 1.0) * pow(hi, 1.85);
+    const float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c = max(mix(vec3(luma), c, 1.0 + 0.08 * hi), vec3(0.0)) * gain;
+    return c;
+}
+
+// Maps linear Rec.709 radiance (1.0 = paper_white) to Rec.2020 nits with C1-continuous
+// logarithmic top-30% soft shoulder roll-off into display peak_nits (zero early mid-highlight
+// crushing, zero hard clipping, exact Rec.2020 chromaticity preservation).
+vec3 MapLinear709ToRec2020Nits(vec3 linear709, float paper_white, float peak_nits) {
+    vec3 c = max(linear709, vec3(0.0));
+    if (abs(settings.gamma - 1.0) > 1e-4) {
+        const float g_exp = 2.4 / max(3.4 - settings.gamma, 0.5);
+        const float m_c = max(c.r, max(c.g, c.b));
+        if (m_c > 1e-5) {
+            const float mapped_m = (m_c <= 1.0) ? pow(m_c, g_exp) : m_c;
+            c *= (mapped_m / m_c);
+        }
+    }
+    const float pw = max(paper_white, 80.0);
+    const float pk = max(peak_nits, pw);
+    vec3 rec2020_nits = max(kRec709ToRec2020 * c, vec3(0.0)) * pw;
+    const float L_max = max(rec2020_nits.r, max(rec2020_nits.g, rec2020_nits.b));
+    if (L_max <= 1e-6) {
+        return vec3(0.0);
+    }
+    if (L_max > pw && pk > pw + 1e-3) {
+        const float max_stops = log2(pk / pw);
+        const float knee_stops = 0.70 * max_stops;
+        const float s = log2(L_max / pw);
+        if (s > knee_stops) {
+            const float rem = max(max_stops - knee_stops, 1e-4);
+            const float d = s - knee_stops;
+            const float s_out = knee_stops + rem * (d / (d + rem));
+            const float dst_nits = pw * exp2(s_out);
+            rec2020_nits *= (dst_nits / L_max);
+        }
+    } else if (L_max > pk) {
+        rec2020_nits *= (pk / L_max);
+    }
+    return min(rec2020_nits, vec3(pk));
+}
+
+vec3 EncodeRec2020NitsToPQ(vec3 rec2020_nits) {
+    vec3 pq = LinearToPQ(max(rec2020_nits, vec3(0.0)) / 10000.0);
+    // Triangular 10-bit IGN dither (+/- 0.5 / 1023) eliminates OLED shadow banding in dark cathedrals.
+    const float n1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    const float n2 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 31.0),
+                                                  vec2(0.06711056, 0.00583715))));
+    pq += vec3((n1 - n2) * (0.5 / 1023.0));
+    return clamp(pq, 0.0, 1.0);
+}
+
+// Finalizes HDR10 PQ output with optional live Compare Split (bit 0) and Nit Heatmap Debug (bit 1).
+vec3 FinalizeHdr10PQ(vec3 hdr_lin709, vec3 sdr_ref_lin709, float ui_mask, uint mode_tag) {
+    const float pw = max(settings.hdr_paper_white, 80.0);
+    const float pk = max(settings.hdr_peak_nits, pw);
+
+    // Bit 1: Live HDR Nit Heatmap diagnostic view (BB_HDR_DEBUG=1 or Insert checkbox).
+    if ((settings.hdr_flags & 2u) != 0u) {
+        // Top-left 16x16 status indicator: green=Pre-Tonemap FP16, blue=ITMO, orange=UI Paper-White.
+        if (gl_FragCoord.x < 16.0 && gl_FragCoord.y < 16.0) {
+            vec3 tag_col = vec3(1.0, 0.45, 0.05);
+            if (mode_tag == 3u) {
+                tag_col = vec3(0.10, 0.90, 0.25);
+            } else if (mode_tag == 2u) {
+                tag_col = vec3(0.15, 0.55, 1.0);
+            }
+            return EncodeRec2020NitsToPQ(kRec709ToRec2020 * tag_col * pw);
+        }
+        const vec3 nits_rgb = MapLinear709ToRec2020Nits(hdr_lin709, pw, pk);
+        const float L = max(nits_rgb.r, max(nits_rgb.g, nits_rgb.b));
+        const float base_luma = clamp(dot(sdr_ref_lin709, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        vec3 vis = vec3(base_luma * 0.35);
+        if (ui_mask > 0.25) {
+            vis = mix(vis, vec3(0.85, 0.10, 0.85), ui_mask);
+        } else if (L > pw * 1.03) {
+            const float t = clamp((L - pw) / max(pk - pw, 1.0), 0.0, 1.0);
+            vec3 heat;
+            if (t < 0.33) {
+                heat = mix(vec3(0.10, 0.45, 1.0), vec3(0.10, 0.90, 0.35), t / 0.33);
+            } else if (t < 0.75) {
+                heat = mix(vec3(0.10, 0.90, 0.35), vec3(1.0, 0.90, 0.10), (t - 0.33) / 0.42);
+            } else {
+                heat = mix(vec3(1.0, 0.90, 0.10), vec3(1.0, 0.12, 0.10), (t - 0.75) / 0.25);
+            }
+            vis = heat;
+        }
+        return EncodeRec2020NitsToPQ(kRec709ToRec2020 * vis * pw);
+    }
+
+    // Bit 0: Live Compare Split (left half = pure-2.2 SDR at paper_white, right half = HDR10).
+    if ((settings.hdr_flags & 1u) != 0u) {
+        const float dx = abs(uv.x - 0.5);
+        const float px_w = max(fwidth(uv.x), 0.0005);
+        if (dx < px_w * 1.25) {
+            return EncodeRec2020NitsToPQ(vec3(pw * 0.55));
+        }
+        if (uv.x < 0.5) {
+            return EncodeRec2020NitsToPQ(
+                MapLinear709ToRec2020Nits(clamp(sdr_ref_lin709, 0.0, 1.0), pw, pw));
+        }
+    }
+
+    return EncodeRec2020NitsToPQ(MapLinear709ToRec2020Nits(hdr_lin709, pw, pk));
 }
 
 #ifdef FUSE_GAMMA_LUT
@@ -197,7 +293,7 @@ vec3 Rcas(vec3 e) {
 
 #ifdef NATIVE_HDR_INPUT
 // Perceptual-space RCAS strictly on the UI-free `pre_hud_sdr_tex` (used only for Native HDR10
-// without a temporal upscaler; full 0..2 range matching taa_sharpen.comp, never touches HUD).
+// without post-tonemap AA/upscaling; full 0..2 range matching taa_sharpen.comp, never touches HUD).
 vec3 RcasPerceptualPreHud(vec3 e) {
     const float amount = clamp(settings.sharpen, 0.0, 2.0);
     const vec2 texel_size = 1.0 / vec2(textureSize(pre_hud_sdr_tex, 0));
@@ -214,6 +310,21 @@ vec3 RcasPerceptualPreHud(vec3 e) {
                        min(amount, 1.0);
     const vec3 rcas1 = clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 0.0, 1.0);
     return clamp(mix(e, rcas1, max(amount, 1.0)), 0.0, 1.0);
+}
+
+// Transfers smooth FXAA/SMAA/RCAS antialiasing from `pre_lin` onto `hdr_scene` so post-tonemap
+// AA works seamlessly with True 16-bit Pre-Tonemap FP16 HDR (zero jaggies, zero highlight loss).
+vec3 BlendPostAaIntoNativeHdr(vec3 hdr_scene, vec3 pre_lin) {
+    const float m_hdr = max(hdr_scene.r, max(hdr_scene.g, hdr_scene.b));
+    if (m_hdr <= 0.35) {
+        return pre_lin;
+    }
+    const float l_pre = dot(pre_lin, vec3(0.2126, 0.7152, 0.0722));
+    const float l_raw = dot(min(hdr_scene, vec3(1.0)), vec3(0.2126, 0.7152, 0.0722));
+    const float aa_cov = clamp((l_pre + 1e-3) / (l_raw + 1e-3), 0.25, 1.60);
+    const float cov_w = 1.0 - smoothstep(1.2, 3.0, m_hdr);
+    const vec3 hdr_aa = hdr_scene * mix(1.0, aa_cov, cov_w);
+    return mix(pre_lin, hdr_aa, smoothstep(0.35, 0.72, m_hdr));
 }
 #endif
 
@@ -232,13 +343,24 @@ void main() {
         const vec3 pre_hud_srgb = clamp(texture(pre_hud_sdr_tex, uv).rgb, 0.0, 1.0);
         vec3 hdr_scene = max(texture(native_hdr_tex, uv).rgb, vec3(0.0));
 
-        // Pixelwise Scaleform HUD / menu separation: pure 3D scene matches pre_hud bit-for-bit.
+        // Pixelwise Scaleform HUD / menu separation: pure 3D scene matches pre_hud bit-for-bit
+        // (even after FXAA/SMAA/RCAS/blit, because pre_hud_sdr_tex is snapshotted right before HUD).
         const vec3 hud_diff = abs(post_hud_srgb - pre_hud_srgb);
         const float max_diff = max(hud_diff.r, max(hud_diff.g, hud_diff.b));
-        const float ui_mask = smoothstep(1.5 / 255.0, 6.0 / 255.0, max_diff);
+        const float ui_mask = smoothstep(1.5 / 255.0, 5.0 / 255.0, max_diff);
 
-        // Sharpen strictly from pre_hud_sdr_tex onto hdr_scene; Scaleform HUD stays untouched.
-        if (settings.sharpen > 0.0) {
+        const vec3 post_lut_srgb = ApplyGammaLut(post_hud_srgb);
+        const vec3 hud_lin = DecodeGamma22(post_lut_srgb);
+
+        const vec3 pre_lut_srgb = ApplyGammaLut(pre_hud_srgb);
+        const vec3 pre_lin = DecodeGamma22(pre_hud_srgb);
+        const vec3 pre_lut_lin = DecodeGamma22(pre_lut_srgb);
+
+        // If FXAA/SMAA/RCAS ran downstream into pre_hud_sdr_tex, transfer exact AA coverage cleanly.
+        if ((settings.hdr_flags & 4u) != 0u) {
+            hdr_scene = BlendPostAaIntoNativeHdr(hdr_scene, pre_lin);
+        } else if (settings.sharpen > 0.0) {
+            // Sharpen strictly from pre_hud_sdr_tex onto hdr_scene; Scaleform HUD stays untouched.
             const vec3 pre_sharp_srgb = RcasPerceptualPreHud(pre_hud_srgb);
             const float l_orig = max(dot(pre_hud_srgb, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
             const float l_sharp = max(dot(pre_sharp_srgb, vec3(0.2126, 0.7152, 0.0722)), 0.0);
@@ -247,26 +369,26 @@ void main() {
             hdr_scene *= mix(rcas_gain, 1.0, smoothstep(1.5, 4.5, m_hdr_rcas));
         }
 
-        // Apply Bloodborne's 1D Display Gamma LUT (in-game Brightness slider) to HUD and midtones
-        // without clipping > 1.0 FP16 HDR highlights.
-        const vec3 post_lut_srgb = ApplyGammaLut(post_hud_srgb);
-        const vec3 hud_lin = (settings.srgb_input != 0u) ? Decode(post_lut_srgb) : post_lut_srgb;
-
-        const vec3 pre_lut_srgb = ApplyGammaLut(pre_hud_srgb);
-        const vec3 pre_lin = (settings.srgb_input != 0u) ? Decode(pre_hud_srgb) : pre_hud_srgb;
-        const vec3 pre_lut_lin = (settings.srgb_input != 0u) ? Decode(pre_lut_srgb) : pre_lut_srgb;
+        // Apply Bloodborne's 1D Display Gamma LUT (in-game Brightness 0..10) to shadows & midtones,
+        // while protecting emissive HDR highlights (>0.55) from being crushed when Brightness < 5
+        // (e.g. OLED players using Brightness = 0 for deep blacks still get full 1000-nit Moon/fire!).
         const float l_pre = max(dot(pre_lin, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
         const float l_lut = max(dot(pre_lut_lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
         const float m_hdr = max(hdr_scene.r, max(hdr_scene.g, hdr_scene.b));
         const vec3 ch_ratio = clamp(pre_lut_lin / max(pre_lin, vec3(1e-4)), vec3(0.25), vec3(4.0));
-        const float lum_ratio = clamp(l_lut / l_pre, 0.5, 2.0);
-        const float hi_t = smoothstep(0.65, 1.35, m_hdr);
-        const vec3 lut_scale = mix(ch_ratio, vec3(mix(lum_ratio, 1.0, smoothstep(1.5, 4.0, m_hdr))), hi_t);
+        const float lum_ratio = clamp(l_lut / l_pre, 0.40, 2.0);
+        const float hi_t = smoothstep(0.50, 1.10, m_hdr);
+        const float hi_lum_scale = mix(lum_ratio, max(lum_ratio, 1.0), smoothstep(0.55, 1.15, m_hdr));
+        const vec3 lut_scale = mix(ch_ratio, vec3(mix(hi_lum_scale, 1.0, smoothstep(1.5, 3.5, m_hdr))), hi_t);
         const float nz = smoothstep(0.0, 0.002, m_hdr);
         hdr_scene = mix(pre_lut_lin, hdr_scene * lut_scale, nz);
 
+        // Expand true 16-bit FP16 highlights cleanly into display headroom via HDR Highlight Boost.
+        hdr_scene = ExpandNativeHdrHighlights(hdr_scene, settings.hdr_highlight_boost,
+                                              settings.hdr_paper_white, settings.hdr_peak_nits);
+
         const vec3 final_lin709 = mix(hdr_scene, hud_lin, ui_mask);
-        color = vec4(EncodeBT2390PQ(final_lin709), 1.0);
+        color = vec4(FinalizeHdr10PQ(final_lin709, hud_lin, ui_mask, 3u), 1.0);
         return;
     }
 #endif
@@ -275,13 +397,15 @@ void main() {
     }
     texel.rgb = ApplyGammaLut(texel.rgb);
     if (settings.hdr == 2u) {
-        const vec3 lin = (settings.srgb_input != 0u) ? Decode(texel.rgb) : texel.rgb;
-        color = vec4(EncodeHdr10ItmoPQ(lin), 1.0);
+        const vec3 lin22 = DecodeGamma22(texel.rgb);
+        const vec3 expanded = ExpandItmoHighlights(lin22, settings.hdr_highlight_boost,
+                                                   settings.hdr_paper_white, settings.hdr_peak_nits);
+        color = vec4(FinalizeHdr10PQ(expanded, lin22, 0.0, 2u), 1.0);
         return;
     }
     if (settings.hdr == 4u) {
-        const vec3 lin = (settings.srgb_input != 0u) ? Decode(texel.rgb) : texel.rgb;
-        color = vec4(EncodeBT2390PQ(lin), 1.0);
+        const vec3 lin22 = DecodeGamma22(texel.rgb);
+        color = vec4(FinalizeHdr10PQ(lin22, lin22, 1.0, 4u), 1.0);
         return;
     }
     // SDR fast-path: when input is already sRGB-encoded (cb0 Unorm) and user gamma == 1.0,
@@ -299,18 +423,21 @@ void main() {
     }
 #ifdef NATIVE_HDR_INPUT
     if (settings.hdr == 3u) {
-        const vec3 post_lin = Linear(texel.rgb);
         const vec3 post_hud_srgb =
-            (settings.srgb_input != 0u) ? clamp(texel.rgb, 0.0, 1.0) : EncodeSrgbExact(post_lin);
+            (settings.srgb_input != 0u) ? clamp(texel.rgb, 0.0, 1.0) : EncodeSrgbExact(texel.rgb);
         const vec3 pre_hud_srgb = clamp(texture(pre_hud_sdr_tex, uv).rgb, 0.0, 1.0);
         vec3 hdr_scene = max(texture(native_hdr_tex, uv).rgb, vec3(0.0));
 
         const vec3 hud_diff = abs(post_hud_srgb - pre_hud_srgb);
         const float max_diff = max(hud_diff.r, max(hud_diff.g, hud_diff.b));
-        const float ui_mask = smoothstep(1.5 / 255.0, 6.0 / 255.0, max_diff);
+        const float ui_mask = smoothstep(1.5 / 255.0, 5.0 / 255.0, max_diff);
 
-        const vec3 hud_lin = post_lin;
-        if (settings.sharpen > 0.0) {
+        const vec3 hud_lin = DecodeGamma22(post_hud_srgb);
+        const vec3 pre_lin = DecodeGamma22(pre_hud_srgb);
+
+        if ((settings.hdr_flags & 4u) != 0u) {
+            hdr_scene = BlendPostAaIntoNativeHdr(hdr_scene, pre_lin);
+        } else if (settings.sharpen > 0.0) {
             const vec3 pre_sharp_srgb = RcasPerceptualPreHud(pre_hud_srgb);
             const float l_orig = max(dot(pre_hud_srgb, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
             const float l_sharp = max(dot(pre_sharp_srgb, vec3(0.2126, 0.7152, 0.0722)), 0.0);
@@ -319,22 +446,32 @@ void main() {
             hdr_scene *= mix(rcas_gain, 1.0, smoothstep(1.5, 4.5, m_hdr_rcas));
         }
 
+        hdr_scene = ExpandNativeHdrHighlights(hdr_scene, settings.hdr_highlight_boost,
+                                              settings.hdr_paper_white, settings.hdr_peak_nits);
+
         const vec3 final_lin709 = mix(hdr_scene, hud_lin, ui_mask);
-        color = vec4(EncodeBT2390PQ(final_lin709), 1.0);
+        color = vec4(FinalizeHdr10PQ(final_lin709, hud_lin, ui_mask, 3u), 1.0);
         return;
     }
 #endif
-    texel.rgb = Linear(texel.rgb);
-    if (settings.sharpen > 0.0) {
-        texel.rgb = Rcas(clamp(texel.rgb, 0.0, 1.0));
-    }
     if (settings.hdr == 2u) {
-        color = vec4(EncodeHdr10ItmoPQ(texel.rgb), texel.a);
+        vec3 lin22 = ToHdrLinear22(texel.rgb);
+        if (settings.sharpen > 0.0) {
+            lin22 = clamp(Rcas(clamp(lin22, 0.0, 1.0)), 0.0, 1.0);
+        }
+        const vec3 expanded = ExpandItmoHighlights(lin22, settings.hdr_highlight_boost,
+                                                   settings.hdr_paper_white, settings.hdr_peak_nits);
+        color = vec4(FinalizeHdr10PQ(expanded, lin22, 0.0, 2u), texel.a);
         return;
     }
     if (settings.hdr == 4u) {
-        color = vec4(EncodeBT2390PQ(texel.rgb), texel.a);
+        const vec3 lin22 = ToHdrLinear22(texel.rgb);
+        color = vec4(FinalizeHdr10PQ(lin22, lin22, 1.0, 4u), texel.a);
         return;
+    }
+    texel.rgb = Linear(texel.rgb);
+    if (settings.sharpen > 0.0) {
+        texel.rgb = Rcas(clamp(texel.rgb, 0.0, 1.0));
     }
     color = vec4(Encode(texel.rgb), texel.a);
 #endif

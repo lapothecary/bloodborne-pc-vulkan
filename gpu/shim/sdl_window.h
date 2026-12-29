@@ -54,6 +54,9 @@ public:
     /// From any thread: the window thread takes the mouse at its next poll (unless a menu or a
     /// text prompt wants the cursor).
     void RequestMouseCapture() { capture_requested.store(true, std::memory_order_relaxed); }
+    /// Re-queries OS / DXGI display HDR capabilities and applies auto peak/paper-white if not
+    /// overridden by the user (safe to call from any thread).
+    static void RefreshHdrLevels();
 
 private:
     std::atomic<s32> width, height;

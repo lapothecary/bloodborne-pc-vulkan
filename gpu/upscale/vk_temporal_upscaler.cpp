@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "upscale/vk_temporal_upscaler.h"
 #include "render/vk_gpu_profiler.h"
+#include "render/vk_native_postfx.h"
 #include "upscale/motion_history.h"
 #include "upscale/vk_scene_resolution.h"
 #include "upscale/ui_composition.h"
@@ -3064,6 +3065,14 @@ void TemporalUpscaler::ApplyPreUiPostLdr(VideoCore::ImageId color_id) {
                           vk::ImageLayout::eTransferDstOptimal, region);
         });
     }
+    if (native_postfx && native_postfx->HasPendingNativeHdr()) {
+        runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal,
+                        vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferRead);
+        runtime.FlushBarriers();
+        native_postfx->CapturePreHudSnapshot(image.GetImage(),
+                                             vk::ImageLayout::eTransferSrcOptimal, w, h,
+                                             image.info.pixel_format, /*post_aa_or_rcas=*/true);
+    }
     GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Ui_ScaleformHud);
 }
 
@@ -3595,6 +3604,11 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
             ExtraSharpen(vk::Image(ui_image), true, ui_width, ui_height, /*full_strength=*/true);
             GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Ui_ScaleformHud);
         }
+    }
+    if (native_postfx && native_postfx->HasPendingNativeHdr()) {
+        native_postfx->CapturePreHudSnapshot(
+            vk::Image(ui_image), vk::ImageLayout::eGeneral, ui_width, ui_height, ui_format,
+            /*post_aa_or_rcas=*/bool(smoothed) || sharpen_active);
     }
     if (!hdr_prepost_done && !(smaa_temporal && smoothed)) {
         reset = true; // returning to 3D must not reuse history from before a menu/loading screen
@@ -4199,6 +4213,10 @@ void TemporalUpscaler::RunScaled() {
             }
         }
         if (ok4) {
+            if (native_postfx && native_postfx->HasPendingNativeHdr()) {
+                native_postfx->CapturePreHudSnapshot(vk::Image(ui_image), vk::ImageLayout::eGeneral,
+                                                     ow, oh, ui_format, /*post_aa_or_rcas=*/true);
+            }
             CaptureFrameGenScene(depth_image, depth_format, depth_layout, vk::Image(motion_image),
                                  *motion_view, w, h, ow, oh, frame_ms, frame_reset);
         }
@@ -4292,6 +4310,10 @@ void TemporalUpscaler::RunScaled() {
             color_access);
 
     if (ok) {
+        if (native_postfx && native_postfx->HasPendingNativeHdr()) {
+            native_postfx->CapturePreHudSnapshot(vk::Image(ui_image), vk::ImageLayout::eGeneral, ow,
+                                                 oh, ui_format, /*post_aa_or_rcas=*/true);
+        }
         CaptureFrameGenScene(depth_image, depth_format, depth_layout, vk::Image(motion_image),
                              *motion_view, w, h, ow, oh, frame_ms, frame_reset);
     }

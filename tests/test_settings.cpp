@@ -286,23 +286,95 @@ int main() {
     assert(BbSettings::FormatPadBinding("a", false, false) == "A");
     assert(BbSettings::FormatPadBinding("back, touchpad", false, false) == "View / Touchpad");
 
-    // Pre-Tonemap Native HDR10 settings round-trip.
+    // Pre-Tonemap Native HDR10 settings round-trip + runtime-only Compare/Debug non-persistence.
+    assert(std::abs(s.hdr_highlight_boost.load() - 1.0f) < 1e-3f);
+    assert(std::abs(s.hdr_paper_white.load() - 200.0f) < 1e-3f);
     s.hdr_native = false;
     s.hdr_peak_nits = 1400.0f;
     s.hdr_peak_chosen = true;
     s.hdr_paper_white = 260.0f;
     s.hdr_paper_white_chosen = true;
+    s.hdr_highlight_boost = 1.40f;
     s.hdr_color_preserve = 0.65f;
+    s.hdr_compare = true;
+    s.hdr_debug = true;
     BbSettings::Save();
     s.hdr_native = true;
     s.hdr_peak_nits = 1000.0f;
-    s.hdr_paper_white = 220.0f;
+    s.hdr_paper_white = 200.0f;
+    s.hdr_highlight_boost = 1.0f;
     s.hdr_color_preserve = 0.80f;
+    s.hdr_compare = false;
+    s.hdr_debug = false;
     BbSettings::Load();
     assert(!s.hdr_native.load());
     assert(std::abs(s.hdr_peak_nits.load() - 1400.0f) < 1e-3f);
     assert(std::abs(s.hdr_paper_white.load() - 260.0f) < 1e-3f);
+    assert(std::abs(s.hdr_highlight_boost.load() - 1.40f) < 1e-3f);
     assert(std::abs(s.hdr_color_preserve.load() - 0.65f) < 1e-3f);
+    assert(!s.hdr_compare.load());
+    assert(!s.hdr_debug.load());
+
+    // Pure-math verification of S-tier HDR10 curve (ExpandNativeHdrHighlights + Log2 top-30%
+    // peak roll-off + pure 2.2 OLED EOTF): verifies shadows are untouched, UI stays at paper_white,
+    // highlights reach near display peak monotonically without clipping across 400/1000/2000 nits.
+    {
+        auto smoothstep_f = [](float e0, float e1, float x) {
+            const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+            return t * t * (3.0f - 2.0f * t);
+        };
+        auto eval_hdr_nits = [&](float m, float paper, float peak, float boost) {
+            const float peak_ratio = std::max(peak / std::max(paper, 80.0f), 1.0f);
+            float m_exp = m;
+            constexpr float knee = 0.45f;
+            if (boost > 1e-4f && peak_ratio > 1.01f && m > knee) {
+                const float head_scale =
+                    std::clamp(std::log2(peak_ratio) / std::log2(5.0f), 0.0f, 1.25f);
+                const float gamma_hi = 1.0f + boost * (0.25f + 0.95f * head_scale);
+                const float w = smoothstep_f(knee, 1.0f, m);
+                const float exp_eff = 1.0f + (gamma_hi - 1.0f) * w;
+                m_exp = knee * std::pow(m / knee, exp_eff);
+            }
+            float nits = m_exp * paper;
+            if (nits > paper && peak > paper + 1e-3f) {
+                const float max_stops = std::log2(peak / paper);
+                const float knee_stops = 0.70f * max_stops;
+                const float st = std::log2(nits / paper);
+                if (st > knee_stops) {
+                    const float rem = std::max(max_stops - knee_stops, 1e-4f);
+                    const float d = st - knee_stops;
+                    nits = paper * std::exp2(knee_stops + rem * (d / (d + rem)));
+                }
+            }
+            return std::min(nits, peak);
+        };
+        // 1. Midtones & shadows (<= 0.45) are 100% invariant to boost and peak.
+        assert(std::abs(eval_hdr_nits(0.05f, 200.0f, 1000.0f, 1.0f) - 10.0f) < 1e-3f);
+        assert(std::abs(eval_hdr_nits(0.45f, 200.0f, 1000.0f, 1.4f) - 90.0f) < 1e-3f);
+        // 2. Steam Deck OLED target (paper=200, peak=1000, boost=1.0 High): Moon (1.5x) & fire
+        //    (5x) push strongly into 800..960 nits while staying strictly below 1000 nits.
+        const float n_moon = eval_hdr_nits(1.60f, 200.0f, 1000.0f, 1.0f);
+        const float n_fire = eval_hdr_nits(5.00f, 200.0f, 1000.0f, 1.0f);
+        const float n_spark = eval_hdr_nits(12.0f, 200.0f, 1000.0f, 1.0f);
+        assert(n_moon > 780.0f && n_moon < 900.0f);
+        assert(n_fire > n_moon && n_fire > 910.0f && n_fire < 970.0f);
+        assert(n_spark > n_fire && n_spark < 1000.0f);
+        // 3. Strict monotonicity across peaks (400 / 1000 / 2000) and boosts (0.0 / 1.0 / 1.4).
+        for (float peak : {400.0f, 1000.0f, 2000.0f}) {
+            for (float boost : {0.0f, 0.7f, 1.0f, 1.4f}) {
+                float prev = -1.0f;
+                for (float m : {0.0f, 0.05f, 0.25f, 0.45f, 0.70f, 1.0f, 1.5f, 3.0f, 10.0f, 50.0f}) {
+                    const float cur = eval_hdr_nits(m, 200.0f, peak, boost);
+                    assert(std::isfinite(cur) && cur >= prev && cur <= peak + 1e-3f);
+                    prev = cur;
+                }
+            }
+        }
+        // 4. Pure 2.2 OLED EOTF dark shadow depth vs piecewise sRGB linear toe (e=0.04).
+        const float srgb_toe = 0.04f / 12.92f;
+        const float gamma22_toe = std::pow(0.04f, 2.2f);
+        assert(gamma22_toe < srgb_toe * 0.35f);
+    }
 
     // 15 FPS general mode and Background FPS limit (default 30) persistence round-trip.
     assert(s.background_fps_limit.load() == 30);

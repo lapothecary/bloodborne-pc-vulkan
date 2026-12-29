@@ -37,6 +37,7 @@ namespace Vulkan {
 class FrameGeneration;
 
 class Instance;
+class NativePostFx;
 class Scheduler;
 class Runtime;
 class CameraMotion;
@@ -64,6 +65,12 @@ public:
 
     [[nodiscard]] bool Enabled() const noexcept {
         return enabled;
+    }
+
+    /// Attaches NativePostFx so post-tonemap AA/RCAS/blit passes snapshot the exact pre-HUD SDR
+    /// frame right before Scaleform HUD draws (for pixel-exact HDR10 paper-white HUD isolation).
+    void SetNativePostFx(NativePostFx* postfx) noexcept {
+        native_postfx = postfx;
     }
 
     /// A draw into a full-size RGBA16F target with the scene depth: the scene color.
@@ -548,6 +555,7 @@ private:
     vk::Format live_depth_fmt = vk::Format::eUndefined;
     void EnsureLiveInputResources(u32 w, u32 h, vk::Format color_fmt, vk::Format depth_fmt);
 
+    NativePostFx* native_postfx = nullptr;
     std::atomic<u64> mt_jitter_state{0};
     std::atomic<u32> mt_scene_mip_bias_bits{0};
     std::atomic<u32> mt_redirected_sampled_id{0};

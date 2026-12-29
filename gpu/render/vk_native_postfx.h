@@ -68,11 +68,22 @@ public:
 
     /// True Pre-Tonemap FP16 Native HDR10 output handoff from NativePostFX Pass 3 to Presenter.
     struct NativeHdrOutput {
-        vk::ImageView hdr_view{};     ///< R16G16B16A16Sfloat linear Rec.709 HDR (1.0 = paper white)
-        vk::ImageView pre_hud_view{}; ///< R8G8B8A8Unorm canonical RGB before Scaleform HUD
-        vk::Extent2D extent{};
+        vk::ImageView hdr_view{};          ///< R16G16B16A16Sfloat linear Rec.709 HDR (1.0 = paper white)
+        vk::ImageView pre_hud_view{};      ///< Unorm canonical RGB strictly before Scaleform HUD
+        vk::Extent2D extent{};             ///< Extent of native_hdr_img
+        vk::Extent2D pre_hud_extent{};     ///< Extent of pre_hud_view (matches Presenter source_size)
         bool valid = false;
+        bool had_3d_scene = false;         ///< True whenever NativePostFX rendered a 3D frame this flip
+        bool pre_hud_post_processed = false; ///< True when FXAA/SMAA/RCAS/blit ran on pre_hud_view
     };
+    /// Lock-free fast check (1 relaxed atomic load, 0.000 ms in SDR) for TemporalUpscaler pre-HUD hook.
+    [[nodiscard]] bool HasPendingNativeHdr() const noexcept {
+        return pending_native_hdr_fast.load(std::memory_order_relaxed);
+    }
+    /// Snapshots the finished pre-HUD SDR frame (after FXAA/SMAA/RCAS/blit, right before Scaleform
+    /// HUD draws) so pixel-exact HUD isolation works across all AA modes and output resolutions.
+    void CapturePreHudSnapshot(vk::Image src_img, vk::ImageLayout src_layout, u32 width, u32 height,
+                               vk::Format src_format, bool post_aa_or_rcas);
     /// Consumes and invalidates the current frame's True Pre-Tonemap Native HDR10 output (if any).
     [[nodiscard]] NativeHdrOutput ConsumeNativeHdrOutput();
     /// Clears any pending Native HDR10 output (e.g. on SDR / menu / legacy frames).
@@ -86,6 +97,7 @@ private:
     bool EnsureDofTargets(u32 hdr_w, u32 hdr_h, bool need_full_color = true);
     bool EnsureFireHazeTarget(u32 hdr_w, u32 hdr_h);
     bool EnsureNativeHdrTargets(u32 out_w, u32 out_h);
+    bool EnsurePreHudCopyTarget(u32 out_w, u32 out_h, vk::Format unorm_fmt);
     vk::Pipeline GetOrCreateTonemapPipeline(vk::Format color_format);
     vk::Pipeline GetOrCreateTonemapHdrPipeline(vk::Format color_format);
     vk::Pipeline GetOrCreateTonemapFusedPipeline(vk::Format color_format);
@@ -245,8 +257,12 @@ private:
     vk::UniqueImageView native_hdr_view;
     VideoCore::HostImage pre_hud_sdr_img;
     vk::UniqueImageView pre_hud_sdr_view;
+    VideoCore::HostImage pre_hud_copy_img;
+    vk::UniqueImageView pre_hud_copy_view;
+    vk::Format pre_hud_copy_format = vk::Format::eUndefined;
     vk::Extent2D native_hdr_extent{};
     std::mutex native_hdr_mutex;
+    std::atomic<bool> pending_native_hdr_fast{false};
     NativeHdrOutput pending_native_hdr{};
     bool logged_native_hdr = false;
 

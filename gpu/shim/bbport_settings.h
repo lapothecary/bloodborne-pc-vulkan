@@ -510,16 +510,20 @@ struct Values {
     std::atomic<bool> hdr_output{false};
     /// True Pre-Tonemap FP16 Native HDR10 capture inside NativePostFX (with paper-white HUD isolation).
     std::atomic<bool> hdr_native{true};
-    /// Display peak luminance (nits) for ITU-R BT.2390 PQ roll-off & VK_EXT_hdr_metadata.
+    /// Display peak luminance (nits) for logarithmic PQ roll-off & VK_EXT_hdr_metadata.
     std::atomic<float> hdr_peak_nits{1000.0f};
     std::atomic<bool> hdr_peak_chosen{false};
     /// Reference diffuse white / HUD luminance (nits) in HDR10 mode.
-    std::atomic<float> hdr_paper_white{220.0f};
+    std::atomic<float> hdr_paper_white{200.0f};
     std::atomic<bool> hdr_paper_white_chosen{false};
+    /// Highlight boost into [paper_white..peak_nits] headroom (0.0 = Off/Ref, 1.0 = High, 1.5 = Max).
+    std::atomic<float> hdr_highlight_boost{1.0f};
     /// True pre-tonemap highlight chromaticity preservation (0.0 = filmic white-core, 1.0 = full hue).
     std::atomic<float> hdr_color_preserve{0.80f};
-    /// Runtime-only HDR state reported by Presenter & SDL3 (not persisted to bbport.ini).
+    /// Runtime-only HDR state & diagnostics (not persisted to bbport.ini).
     std::atomic<bool> hdr_swapchain_active{false};
+    std::atomic<bool> hdr_compare{false};
+    std::atomic<bool> hdr_debug{false};
     std::atomic<bool> display_hdr_enabled{false};
     std::atomic<float> display_hdr_peak_nits{0.0f};
     std::atomic<float> display_sdr_white_nits{0.0f};
