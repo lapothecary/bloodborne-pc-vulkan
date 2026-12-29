@@ -1693,6 +1693,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     rt_accel = std::make_unique<VkRtAccelManager>(
         instance, scheduler, runtime, static_mesh_registry.get(), gpu_skinning_pass.get(),
         bindless_registry.get(), &pipeline_cache);
+    rt_shadows = std::make_unique<VkRtShadowsPass>(
+        instance, scheduler, *rt_accel, bindless_registry.get(), &pipeline_cache);
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         // work_semaphore.NextTick() has already advanced CurrentTick() to (submitted + 1).
         // Pin BufferCache's active recording tick to `submitted` while pre-submit buffer copies
@@ -3727,6 +3729,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         if (volumetric_fog) {
             volumetric_fog->ReleaseDisabledTargets();
+        }
+        if (rt_shadows) {
+            rt_shadows->ProcessFrameMaintenance();
         }
         if (rt_accel) {
             rt_accel->ProcessFrameMaintenance();
@@ -5954,6 +5959,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 
     bool csm_norm_flushed = false;
     const bool use_csm_norm = PrepareCsmNormalShadow(pipeline, state, csm_norm_flushed);
+    (void)PrepareClusteredRtLocalShadows(pipeline, state, csm_norm_flushed);
     EmitVertexBuffers(pipeline->Handle());
     if (is_indexed) {
         BB_SECTION(BDrawEmit);
@@ -9149,6 +9155,12 @@ void Rasterizer::NoteFrameStart() {
     }
     if (gpu_skinning_pass) {
         gpu_skinning_pass->OnFrameStart();
+    }
+    if (rt_accel) {
+        rt_accel->OnFrameStart();
+    }
+    if (rt_shadows) {
+        rt_shadows->OnFrameStart();
     }
     clustered_ssao_captured_this_frame_ = false;
     clustered_ssao_prepared_this_frame_ = false;

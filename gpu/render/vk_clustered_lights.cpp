@@ -511,7 +511,7 @@ bool VkClusteredLightPass::EnsureShadeResources() {
         return false;
     }
 
-    const std::array<vk::DescriptorSetLayoutBinding, 12> bindings{{
+    const std::array<vk::DescriptorSetLayoutBinding, 14> bindings{{
         {0u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eFragment},
         {1u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eFragment},
         {2u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eFragment},
@@ -524,6 +524,8 @@ bool VkClusteredLightPass::EnsureShadeResources() {
         {9u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eFragment},
         {10u, vk::DescriptorType::eSampler, 1u, vk::ShaderStageFlagBits::eFragment},
         {11u, vk::DescriptorType::eSampler, 1u, vk::ShaderStageFlagBits::eFragment},
+        {12u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eFragment},
+        {13u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eFragment},
     }};
     shade_dsl_ = Check(dev.createDescriptorSetLayoutUnique({
         .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
@@ -1160,6 +1162,8 @@ bool VkClusteredLightPass::ExecuteCull(u32 target_w, u32 target_h) {
     active_light_count_ = upload_count;
     active_unsh_light_count_ = clamped_unsh;
     active_spot_proj_count_ = upload_spots;
+    active_rt_shadow_light_count_ = snap.rt_shadow_light_count;
+    active_rt_cubemaps_bypassed_ = snap.rt_cubemaps_bypassed;
     active_snap_valid_ = fresh_snap;
     active_truncated_ = (total_trunc > 0u) || (total_spot_trunc > 0u);
     active_cpu1_compacted_ = snap.cpu1_compacted;
@@ -1254,6 +1258,9 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
         return false;
     }
 
+    const bool use_rt_local = in.use_rt_local_shadows && bool(in.rt_local_diff_view);
+    const vk::ImageView safe_dummy_view = white_1x1_cleared_ ? *white_1x1_view_ : eff_ao_view;
+
     GpuClusterShadePushConstants pc{};
     pc.tiles_x = kClusterTilesX;
     pc.tiles_y = kClusterTilesY;
@@ -1261,7 +1268,8 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
     pc.unsh_light_count = active_unsh_light_count_;
     pc.d0_dword_offset = in.d0_dword_offset;
     pc.flags = (in.viewport_y_flip ? kClusterShadeFlagYFlip : 0u) |
-               (active_z_neg_forward_ ? kClusterShadeFlagZNegForward : 0u);
+               (active_z_neg_forward_ ? kClusterShadeFlagZNegForward : 0u) |
+               (use_rt_local ? kClusterShadeFlagUseRtLocalShadows : 0u);
     pc.spot_proj_count = active_spot_proj_count_;
     pc.z_near = active_depth_params_.z_near;
     pc.inv_log_far_over_near = (active_depth_params_.log_far_over_near > 1e-6f)
@@ -1301,7 +1309,7 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
         {slot.spot_proj_buf->Handle(), 0u, VK_WHOLE_SIZE},
         in.ssbo1_info,
     }};
-    const std::array<vk::DescriptorImageInfo, 7> img_infos{{
+    const std::array<vk::DescriptorImageInfo, 9> img_infos{{
         {.imageView = in.depth_view, .imageLayout = in.depth_layout},
         {.imageView = in.normal_view, .imageLayout = in.normal_layout},
         {.imageView = in.mat_view, .imageLayout = in.mat_layout},
@@ -1309,10 +1317,14 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
         {.imageView = eff_ao_view, .imageLayout = eff_ao_layout},
         {.sampler = *point_sampler_},
         {.sampler = *linear_sampler_},
+        {.imageView = use_rt_local ? in.rt_local_diff_view : safe_dummy_view,
+         .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal},
+        {.imageView = use_rt_local ? in.rt_local_spec_view : safe_dummy_view,
+         .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal},
     }};
 
     scheduler.RecordCrumb({.name = "ClusteredLights:Shade"}, [=](vk::CommandBuffer cmdbuf) {
-        std::array<vk::WriteDescriptorSet, 12> writes{};
+        std::array<vk::WriteDescriptorSet, 14> writes{};
         for (u32 b = 0u; b < 5u; ++b) {
             writes[b] = {
                 .dstBinding = b,
@@ -1340,6 +1352,18 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
             .descriptorCount = 1u,
             .descriptorType = vk::DescriptorType::eSampler,
             .pImageInfo = &img_infos[6],
+        };
+        writes[12] = {
+            .dstBinding = 12u,
+            .descriptorCount = 1u,
+            .descriptorType = vk::DescriptorType::eSampledImage,
+            .pImageInfo = &img_infos[7],
+        };
+        writes[13] = {
+            .dstBinding = 13u,
+            .descriptorCount = 1u,
+            .descriptorType = vk::DescriptorType::eSampledImage,
+            .pImageInfo = &img_infos[8],
         };
 
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe);

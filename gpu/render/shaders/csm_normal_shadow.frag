@@ -39,6 +39,7 @@ layout(set = 0, binding = 4) uniform sampler fs_samp0;       // SS_ClampPoint
 layout(set = 0, binding = 5) uniform samplerShadow fs_samp1; // SS_Shadow
 layout(set = 0, binding = 6) uniform texture2D fs_gbuf_norm; // g_GBuffer2 (smooth world-space normal)
 layout(set = 0, binding = 7) uniform texture2D fs_csm_dyn;   // CsmDynamicAtlas (2048x2048, Q2/Q3)
+layout(set = 0, binding = 8) uniform texture2D fs_rt_moon_vis; // Stage 3A denoised Moon RT vis (RG16F)
 
 // Precomputed 16-tap Vogel disk unit pattern (r_i = sqrt((i + 0.5) / 16), theta_i = i * 2.39996323).
 const vec2 kVogel16[16] = vec2[16](
@@ -296,6 +297,7 @@ void main() {
     }
 
     const uint fx_bits = push_data.buf_offsets2.y >> 24u;
+    const uint rt_moon_bits = (push_data.buf_offsets2.y >> 8u) & 0xFFu;
     const uint dbg_mode = push_data.buf_offsets2.y & 0xFFu;
     const uint csm_dyn_mask = push_data.buf_offsets2.x & 0x0Cu;
     const uint world_mm_raw = (push_data.buf_offsets2.x >> 16u) & 0xFFu;
@@ -304,6 +306,8 @@ void main() {
     const float k_texel_scale = (texel_sc_raw == 0u) ? 2.2 : (float(texel_sc_raw - 1u) * 0.1);
 
     const bool shadows_off = (fx_bits & 0x40u) != 0u;
+    const bool rt_moon_active = !shadows_off && ((rt_moon_bits & 0x01u) != 0u);
+    const bool rt_moon_full_only = rt_moon_active && (dbg_mode < 2u) && (dist <= 172.0);
     const bool enhanced_shadows = !shadows_off && ((fx_bits & 0x02u) != 0u);
     const bool pcss_shadows = !shadows_off && ((fx_bits & 0x10u) != 0u);
 
@@ -325,7 +329,7 @@ void main() {
     float vis_cos = 1.0;
     vec3 N_vs = vec3(0.0, 0.0, 1.0);
     mat4 M_proj_rows = mat4(1.0);
-    if (!csm_outside && !shadows_off && dbg_mode != 1u && d < 0.9999) {
+    if (!csm_outside && !shadows_off && !rt_moon_full_only && dbg_mode != 1u && d < 0.9999) {
         const vec3 n_raw = textureLod(sampler2D(fs_gbuf_norm, fs_samp0), fs_in_attr1.xy, 0.0).rgb;
         const vec3 n_ws_u = n_raw * 2.0 - 1.0;
         const float n_len2 = dot(n_ws_u, n_ws_u);
@@ -348,7 +352,7 @@ void main() {
         }
     }
 
-    if (!csm_outside && !shadows_off) {
+    if (!csm_outside && !shadows_off && !rt_moon_full_only) {
         const vec2 tex_size = csm_tex_size;
         const float texel = csm_texel;
         const float da_s = da * pcf_res_scale;
@@ -554,7 +558,7 @@ void main() {
         }
     }
 
-    if (dbg_mode < 2u && enhanced_shadows && d < 0.9999) {
+    if (dbg_mode < 2u && enhanced_shadows && !rt_moon_active && d < 0.9999) {
         float contact_fade = 1.0 - smoothstep(10.0, 22.0, dist);
         if (has_smooth_n) {
             contact_fade *= smoothstep(0.06, 0.20, vis_cos);
@@ -616,6 +620,16 @@ void main() {
                     pcf_avg *= (1.0 - contact_occ * contact_fade);
                 }
             }
+        }
+    }
+
+    if (rt_moon_active && dbg_mode < 2u && d < 0.9999) {
+        const float rt_vis =
+            clamp(textureLod(sampler2D(fs_rt_moon_vis, fs_samp0), fs_in_attr1.xy, 0.0).r, 0.0, 1.0);
+        if (dist <= 172.0) {
+            pcf_avg = rt_vis;
+        } else if (dist < 190.0) {
+            pcf_avg = mix(rt_vis, pcf_avg, smoothstep(172.0, 190.0, dist));
         }
     }
 

@@ -7,7 +7,7 @@ at its start (`Environment:` in the log) and warns about `BB_*` names it does no
 `=1: ...` / `=0: ...` / `=N: ...` say what that value does; `set: ...` means any value
 turns it on (even `0`).
 
-## Settings (111)
+## Settings (113)
 
 What players and the launchers set. The menu, bbport.ini and the launcher write most of them; set one by hand to override them.
 
@@ -101,6 +101,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_REACTIVE_SCALE` | reactive mask scale (the menu's) |
 | `BB_REACTIVE_THRESHOLD` | reactive mask threshold (the menu's) |
 | `BB_RENDER_RES` | =WxH: render resolution through the startup patch (compatibility) |
+| `BB_RT_SHADOWS` | =0 / off / medium / high (or 0..2): Hardware Ray-Traced Shadows for Moon and unlimited local lights (default 0; =0 acts as hard kill-switch) |
 | `BB_SAVE_LOG` | =1: the log and frame statistics also kept in logs/ |
 | `BB_SHADNET_NPID` | the shadNet account name (the launcher's) |
 | `BB_SHADNET_PASSWORD` | the shadNet account password (the launcher's) |
@@ -126,7 +127,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_VOLUMETRIC_FOG` | =0 / off / subtle / atmospheric (or 0..2): Native Vulkan 1.3 Volumetric Froxel Fog (default 0; =0 acts as hard kill-switch) |
 | `BB_WINDOW_MODE` | =fullscreen / borderless / windowed: startup window mode |
 
-## Tuning (288)
+## Tuning (290)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -226,6 +227,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_FRAME_HOOKS` | =0: the community's frame rate patches instead of the port's hooks |
 | `BB_FSR3_FP32` | =1: FSR 3.1 without its FP16 shader variants (#85) |
 | `BB_FSR3_WAVE32` | =1: FSR 3.1 without its wave64 shader variants (#85) |
+| `BB_FSR4_FORCE` | =1: allow FSR 4 on GPUs without hardware INT8 dot4 acceleration (e.g. RDNA 1, debug only) |
 | `BB_FSR4_LINEAR` | =0: FSR 4 gets the encoded frame as before |
 | `BB_FSR4_OPT` | =0: FSR 4 v07 passes without the optimized set (opt/) |
 | `BB_FX_INIT_CLEAR` | =0: the effect buffers' initialization clears through the game's path |
@@ -271,9 +273,10 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GX_WORKERS_GPU_CCD` | =1: pin GXWorker threads to the secondary GPU L3 domain on Multi-CCD CPUs |
 | `BB_HDR_COLOR_PRESERVE` | =F (default 0.80): Pre-tonemap highlight chromaticity preservation (0.00..1.00) |
 | `BB_HDR_HIGHLIGHT_BOOST` | =F (default 1.00): HDR10 highlight boost into display headroom (0.00=Off .. 1.50=Max) |
-| `BB_HDR_PAPER_WHITE` | =N (default 200): HDR10 SDR/UI paper-white luminance in nits (80..500) |
+| `BB_HDR_PAPER_WHITE` | =N (default 200): HDR10 3D scene paper-white luminance in nits (80..500) |
 | `BB_HDR_PEAK_NITS` | =N (default auto / 1000): Peak HDR10 display luminance in nits (300..4000) |
 | `BB_HDR_PREPOST_AA` | =0: run DLAA/DLSS/FSR/TAA on post-tonemap LDR instead of Linear HDR before NativePostFX (default 1) |
+| `BB_HDR_UI_NITS` | =N (default 200): HDR10 HUD & menu UI luminance in nits (80..500) |
 | `BB_HEAP_GROW` | =0: the graphics heap whole from the start instead of growing on demand |
 | `BB_HIT_COLLECTOR_CAP` | =N (default 65536): hits per call before the overflow fix takes over |
 | `BB_HONEST_DRAIN_FLUSH` | =0: no flush when the GPU is on its last submission |
@@ -421,7 +424,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_WINDOW_POLL_DELAY` | =1: fall back to legacy 2 ms SDL_Delay window polling instead of event-driven SDL_WaitEventTimeout (default 0) |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (266)
+## Diagnostics (272)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -637,6 +640,12 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_RE_WATCH_VIRTUAL` | =1: watchpoint on the virtual right stick X |
 | `BB_RE_ZERO_VIRTUAL` | =1: virtual inputs fed from the right stick's X get 0 |
 | `BB_RING_REASONS` | set: why small read-only bindings were not copied, per 5 s |
+| `BB_RT_CUTOUT_OPAQUE` | =1: treat alpha-cutout candidates as opaque in RT shadow passes (bisects any-hit bindless cost) |
+| `BB_RT_LOCAL_MAX_RAYS` | =1..2: override max local RT shadow rays per active pixel at runtime |
+| `BB_RT_LOCAL_TRACE` | =0: run rt_shadows_local.comp cluster loop without firing rayQueryEXT (bisects shading vs BVH cost) |
+| `BB_RT_MOON_HYBRID` | =0/1 (default 1): enable Hybrid CSM Moon pre-classification before Moon RT rays |
+| `BB_RT_MOON_TRACE` | =0: run rt_shadows_moon.comp without firing rayQueryEXT |
+| `BB_RT_PIPELINE_STATS` | =1: log VK_KHR_pipeline_executable_properties register/spill statistics for RT shadow compute pipelines |
 | `BB_SAMPLE_ALL` | =1: every sampled address as module+offset |
 | `BB_SAMPLE_RANGE` | =lo-hi: guest offsets the sampler reports |
 | `BB_SAMPLE_REPORT_SECONDS` | =N: thread samples every N seconds |

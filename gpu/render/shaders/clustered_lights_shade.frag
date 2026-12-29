@@ -20,9 +20,11 @@ const uint kLightTypePointPhysical = 0u;
 const uint kLightTypePointLegacy = 1u;
 const uint kLightTypeSpotPhysical = 2u;
 const uint kLightTypeSpotLegacy = 3u;
+const uint kLightFlagRtShadow = 1u << 6u;
 
 const uint kShadeFlagYFlip = 1u << 0u;
 const uint kShadeFlagZNegForward = 1u << 1u;
+const uint kShadeFlagUseRtLocalShadows = 1u << 2u;
 
 struct GpuClusteredLight {
     vec4 pos_view_radius;      // .xyz = View-space pos, .w = radius
@@ -88,6 +90,8 @@ layout(set = 0, binding = 8) uniform texture2D tex_spec;
 layout(set = 0, binding = 9) uniform texture2D tex_ao;
 layout(set = 0, binding = 10) uniform sampler samp_point;
 layout(set = 0, binding = 11) uniform sampler samp_linear;
+layout(set = 0, binding = 12) uniform texture2D tex_rt_local_vis;
+layout(set = 0, binding = 13) uniform texture2D tex_rt_local_reserved;
 
 float safe_rsq(float x) {
     return (x > 0.0) ? inversesqrt(max(x, 1.17549435e-38)) : 0.0;
@@ -174,8 +178,11 @@ void main() {
     float trans_denom = fma(2.0, trans, 1.0);
     vec4 pos4 = vec4(pos_v, 1.0);
 
+    const bool use_rt_local = (pc.flags & kShadeFlagUseRtLocalShadows) != 0u;
     vec3 acc_diff = vec3(0.0);
     vec3 acc_spec = vec3(0.0);
+    vec3 rt_diff = vec3(0.0);
+    vec3 rt_spec = vec3(0.0);
 
     uint packed_word = first_word;
     for (uint k = 0u; k < cluster.y; ++k) {
@@ -190,7 +197,10 @@ void main() {
         // B4-2: Avoid copying the entire 96 B `GpuClusteredLight` before distance/cone rejection.
         // Load only the 4 B header + 20 B sphere bounds up front; fetch colors/rim only on hit!
         uint m0 = lights_buf.lights[lidx].meta.x;
+        const bool is_rt_light = use_rt_local && ((m0 & kLightFlagRtShadow) != 0u);
         uint ltype = m0 & kLightTypeMask;
+        vec3 ldiff = vec3(0.0);
+        vec3 lspec = vec3(0.0);
 
         if (ltype == kLightTypePointPhysical) {
             vec3 lpos = lights_buf.lights[lidx].pos_view_radius.xyz;
@@ -214,7 +224,7 @@ void main() {
             vec3 d_col = diff_exp.rgb;
 
             if (trans == 0.0) {
-                acc_diff += atten_d * (d_col * NdotL_c);
+                ldiff = atten_d * (d_col * NdotL_c);
             } else {
                 float rim_scale = lights_buf.lights[lidx].spec_color_rim_scale.w;
                 float rim_pow = uintBitsToFloat(lights_buf.lights[lidx].meta.y);
@@ -222,7 +232,7 @@ void main() {
                 float back_pow = (LdotNegV_c > 0.0) ? exp2((rim_pow * 32.0) * log2(LdotNegV_c)) : 0.0;
                 float wrap = atten_d * (max(0.0, trans + NdotL) / trans_denom) +
                              trans * (atten_d * (back_pow * (rim_scale * rim_base)));
-                acc_diff += d_col * wrap;
+                ldiff = d_col * wrap;
             }
 
             if (NdotL_c > 0.0) {
@@ -237,7 +247,7 @@ void main() {
                     float spec_pow = exp2(spec_exp * log2(nh));
                     float nl_pow = exp2(0.0999755859 * log2(NdotL_c));
                     float spec_norm = 0.125 * spec_exp + 0.25;
-                    acc_spec += spec_norm * (atten_s * ((s_col * spec_pow) * nl_pow));
+                    lspec = spec_norm * (atten_s * ((s_col * spec_pow) * nl_pow));
                 }
             }
         } else if (ltype == kLightTypePointLegacy) {
@@ -262,7 +272,7 @@ void main() {
             vec3 d_col = diff_exp.rgb;
 
             if (trans == 0.0) {
-                acc_diff += d_col * (atten * NdotL_c);
+                ldiff = d_col * (atten * NdotL_c);
             } else {
                 float rim_scale = lights_buf.lights[lidx].spec_color_rim_scale.w;
                 float rim_pow = uintBitsToFloat(lights_buf.lights[lidx].meta.y);
@@ -270,7 +280,7 @@ void main() {
                 float back_pow = (LdotNegV_c > 0.0) ? exp2((rim_pow * 32.0) * log2(LdotNegV_c)) : 0.0;
                 float wrap = atten * (max(0.0, trans + NdotL) / trans_denom) +
                              trans * (atten * (back_pow * (rim_scale * rim_base)));
-                acc_diff += d_col * wrap;
+                ldiff = d_col * wrap;
             }
 
             if (RdotL_c > 0.0) {
@@ -278,7 +288,7 @@ void main() {
                 vec3 s_col = lights_buf.lights[lidx].spec_color_rim_scale.rgb;
                 float spec_exp = max(1.0, (l_exp * exp_g) / (exp_g_scaled + l_exp));
                 float spec_pow = exp2((0.25 * spec_exp) * log2(RdotL_c)) * (0.125 * spec_exp + 0.25);
-                acc_spec += atten * (s_col * spec_pow);
+                lspec = atten * (s_col * spec_pow);
             }
         } else if (pc.spot_proj_count > 0u &&
                    (ltype == kLightTypeSpotPhysical || ltype == kLightTypeSpotLegacy)) {
@@ -333,7 +343,7 @@ void main() {
                     if (nh > 0.0) {
                         float spec_pow = exp2(spec_exp * log2(nh));
                         float nl_pow = exp2(0.0999755859 * log2(NdotL_c));
-                        acc_spec += spec_norm * (atten_s * (nl_pow * (s_col * spec_pow)));
+                        lspec = spec_norm * (atten_s * (nl_pow * (s_col * spec_pow)));
                     }
                 }
             } else {
@@ -343,13 +353,13 @@ void main() {
                     float RdotL_c = clamp(dot(L_dir, R_v), 0.0, 1.0);
                     if (RdotL_c > 0.0) {
                         float spec_pow = exp2((0.25 * spec_exp) * log2(RdotL_c)) * spec_norm;
-                        acc_spec += atten_d * (s_col * spec_pow);
+                        lspec = atten_d * (s_col * spec_pow);
                     }
                 }
             }
 
             if (trans == 0.0) {
-                acc_diff += atten_d * (d_col * NdotL_c);
+                ldiff = atten_d * (d_col * NdotL_c);
             } else {
                 float rim_scale = spec_rim.w;
                 float rim_pow = uintBitsToFloat(lights_buf.lights[lidx].meta.y);
@@ -357,9 +367,24 @@ void main() {
                 float back_pow = (LdotNegV_c > 0.0) ? exp2((rim_pow * 32.0) * log2(LdotNegV_c)) : 0.0;
                 float wrap = atten_d * (max(0.0, trans + NdotL) / trans_denom) +
                              trans * (atten_d * (rim_scale * rim_base * back_pow));
-                acc_diff += d_col * wrap;
+                ldiff = d_col * wrap;
             }
         }
+
+        if (is_rt_light) {
+            rt_diff += ldiff;
+            rt_spec += lspec;
+        } else {
+            acc_diff += ldiff;
+            acc_spec += lspec;
+        }
+    }
+
+    if (use_rt_local) {
+        const float rt_vis =
+            clamp(textureLod(sampler2D(tex_rt_local_vis, samp_point), uv, 0.0).r, 0.0, 1.0);
+        acc_diff += rt_diff * rt_vis;
+        acc_spec += rt_spec * rt_vis;
     }
 
     if (dot(acc_diff, acc_diff) + dot(acc_spec, acc_spec) <= 0.0) {

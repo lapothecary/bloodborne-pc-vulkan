@@ -68,6 +68,8 @@ struct ClusteredLightCpuSnapshot {
     u32 spot_truncated{0u};
     bool cpu1_compacted{false};
     u32 cpu1_compacted_lights{0u};
+    u32 rt_shadow_light_count{0u};
+    u32 rt_cubemaps_bypassed{0u};
 
     std::vector<GpuClusteredLight> lights;
     std::vector<GpuClusteredSpotProj> spot_projs;
@@ -109,6 +111,9 @@ struct ClusteredLightShadeInputs {
     vk::ImageLayout spec_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
     vk::ImageView ao_view{};
     vk::ImageLayout ao_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::ImageView rt_local_diff_view{};
+    vk::ImageView rt_local_spec_view{};
+    bool use_rt_local_shadows{false};
     u32 ao_img_index{0u};
     vk::Format ao_format{vk::Format::eUndefined};
     u32 ao_width{0u};
@@ -236,6 +241,12 @@ public:
     }
     [[nodiscard]] u32 ActiveSpotProjCount() const noexcept {
         return active_spot_proj_count_;
+    }
+    [[nodiscard]] u32 ActiveRtShadowLightCount() const noexcept {
+        return active_rt_shadow_light_count_;
+    }
+    [[nodiscard]] u32 ActiveRtCubemapsBypassed() const noexcept {
+        return active_rt_cubemaps_bypassed_;
     }
     [[nodiscard]] bool ActiveZNegForward() const noexcept {
         return active_z_neg_forward_;
@@ -388,6 +399,8 @@ private:
     u32 active_light_count_{0u};
     u32 active_unsh_light_count_{0u};
     u32 active_spot_proj_count_{0u};
+    u32 active_rt_shadow_light_count_{0u};
+    u32 active_rt_cubemaps_bypassed_{0u};
     bool active_snap_valid_{false};
     bool active_truncated_{false};
     bool active_cpu1_compacted_{false};

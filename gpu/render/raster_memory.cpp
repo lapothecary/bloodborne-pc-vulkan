@@ -2286,6 +2286,7 @@ bool Rasterizer::PrepareCsmNormalShadow(const GraphicsPipeline* pipeline,
     out_flushed_barrier = false;
     csm_normal_view = vk::ImageView{};
     csm_normal_layout = vk::ImageLayout::eUndefined;
+    csm_rt_moon_view = vk::ImageView{};
     if (!pipeline || active_state.num_color_attachments == 0u || !cb_descs[0].first) {
         return false;
     }
@@ -2321,14 +2322,145 @@ bool Rasterizer::PrepareCsmNormalShadow(const GraphicsPipeline* pipeline,
     }
     if (nrm_img->backing->state.layout != vk::ImageLayout::eShaderReadOnlyOptimal) {
         runtime.Transit(nrm_img, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        vk::PipelineStageFlagBits2::eFragmentShader,
+                        vk::PipelineStageFlagBits2::eFragmentShader |
+                            vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead);
         runtime.FlushBarriers();
         out_flushed_barrier = true;
     }
     csm_normal_view = csm_gbuf_normal_view;
     csm_normal_layout = nrm_img->backing->state.layout;
+
+    // Stage 3A (RT Shadows): trace Moon soft RT shadows + SVGF denoiser cleanly outside any
+    // RenderPass on the main scene right before `DrawCsmNormalShadow` opens its pass.
+    if (rt_shadows && rt_accel && rt_accel->IsHardwareSupported() &&
+        BbSettings::EffectiveRtShadowsMode() > 0 && camera_motion) {
+        const auto base_sz = scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
+        const bool is_main_scene =
+            (base_sz.width == 0u || base_sz.height == 0u) ||
+            SceneTargets::MatchesGnmSceneDim(cb0_img.info.size.width, cb0_img.info.size.height,
+                                             base_sz.width, base_sz.height);
+        if (is_main_scene) {
+            RtShadowsMoonInputs min{};
+            u32 fmask = 0u;
+            for (u32 i = 0u; i < set_write_index; ++i) {
+                const auto& w = set_writes[i];
+                if (w.dstBinding == 0u && w.descriptorType == vk::DescriptorType::eStorageBuffer &&
+                    w.pBufferInfo) {
+                    min.ssbo1_info = *w.pBufferInfo;
+                    fmask |= 1u;
+                } else if (w.dstBinding == 1u &&
+                           w.descriptorType == vk::DescriptorType::eStorageBuffer &&
+                           w.pBufferInfo) {
+                    min.ssbo2_info = *w.pBufferInfo;
+                    fmask |= 2u;
+                } else if (w.dstBinding == 2u &&
+                           w.descriptorType == vk::DescriptorType::eSampledImage &&
+                           w.pImageInfo) {
+                    min.depth_view = w.pImageInfo->imageView;
+                    fmask |= 4u;
+                } else if (w.dstBinding == 3u &&
+                           w.descriptorType == vk::DescriptorType::eSampledImage &&
+                           w.pImageInfo) {
+                    min.csm_atlas_view = w.pImageInfo->imageView;
+                    min.csm_atlas_layout = w.pImageInfo->imageLayout;
+                }
+            }
+            const auto cam = camera_motion->SnapshotForSsr();
+            if (fmask == 7u && cam.valid && rt_accel->BuildFrame(cam)) {
+                const auto& vps = scheduler.GetDynamicState().CurrentViewports();
+                min.b0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
+                min.b1_dword_offset = static_cast<u32>(push_data.buf_offsets[1]) >> 2u;
+                min.normal_view = csm_normal_view;
+                min.csm_atlas_width = 4096u;
+                if (shadow_mdi_csm_atlas_id_ &&
+                    texture_cache.IsImageLive(shadow_mdi_csm_atlas_id_,
+                                              shadow_mdi_csm_atlas_uid_)) {
+                    const u32 cw = texture_cache.GetImage(shadow_mdi_csm_atlas_id_).info.size.width;
+                    if (cw >= 512u && cw <= 16384u) {
+                        min.csm_atlas_width = cw;
+                    }
+                }
+                min.csm_dyn_mask =
+                    runtime.CsmDynamicOverlayReady() ? (runtime.CsmDynamicActiveQuadMask() & 0x0Cu) : 0u;
+                min.csm_dyn_view =
+                    (min.csm_dyn_mask != 0u) ? runtime.CsmDynamicAtlasView() : vk::ImageView{};
+                min.width = cb0_img.info.size.width;
+                min.height = cb0_img.info.size.height;
+                min.y_flip = (!vps.empty() && vps[0].height < 0.0f);
+                min.cam = cam;
+                if (rt_shadows->ExecuteMoonShadows(min)) {
+                    csm_rt_moon_view = rt_shadows->MoonVisView();
+                    out_flushed_barrier = true;
+                }
+            }
+        }
+    }
     return true;
+}
+
+bool Rasterizer::PrepareClusteredRtLocalShadows(const GraphicsPipeline* pipeline,
+                                                const RenderState& active_state,
+                                                bool& out_flushed_barrier) {
+    if (!rt_shadows || !rt_accel || !rt_accel->IsHardwareSupported() ||
+        !clustered_light_pass_enabled_ || !clustered_light_pass || !pipeline || !camera_motion ||
+        BbSettings::EffectiveRtShadowsMode() <= 0 ||
+        BbUnifiedBisect::IsAllEverythingActive(BbSettings::Get()) ||
+        active_state.num_color_attachments < 2u || !cb_descs[0].first || buffer_infos.empty())
+        [[likely]] {
+        return false;
+    }
+    const auto* ps_stage = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    if (!ps_stage || ps_stage->pgm_hash != 0x000000003fe9e964ULL) [[likely]] {
+        return false;
+    }
+    if (!clustered_light_pass->DispatchedThisFrame() ||
+        clustered_light_pass->ActiveRtShadowLightCount() == 0u ||
+        rt_shadows->LocalReadyThisFrame()) {
+        return false;
+    }
+    const auto& cb0_img = texture_cache.GetImage(cb_descs[0].first);
+    if (!cb0_img.backing) {
+        return false;
+    }
+    const auto base_sz = scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
+    if (base_sz.width > 0u && base_sz.height > 0u &&
+        !SceneTargets::MatchesGnmSceneDim(cb0_img.info.size.width, cb0_img.info.size.height,
+                                          base_sz.width, base_sz.height)) {
+        return false;
+    }
+
+    vk::ImageView ps_imgs[4]{};
+    u32 img_count = 0u;
+    for (u32 wi = 0u; wi < set_write_index && img_count < 4u; ++wi) {
+        const auto& w = set_writes[wi];
+        if (w.descriptorType == vk::DescriptorType::eSampledImage && w.pImageInfo) {
+            ps_imgs[img_count++] = w.pImageInfo->imageView;
+        }
+    }
+    if (img_count < 3u || !ps_imgs[0] || !ps_imgs[1] || !ps_imgs[2]) {
+        return false;
+    }
+    const auto cam = camera_motion->SnapshotForSsr();
+    if (!cam.valid || !rt_accel->BuildFrame(cam)) {
+        return false;
+    }
+    const auto& vps = scheduler.GetDynamicState().CurrentViewports();
+    RtShadowsLocalInputs lin{};
+    lin.ssbo1_info = buffer_infos[0];
+    lin.d0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
+    lin.mat_view = ps_imgs[0];
+    lin.depth_view = ps_imgs[1];
+    lin.normal_view = ps_imgs[2];
+    lin.width = cb0_img.info.size.width;
+    lin.height = cb0_img.info.size.height;
+    lin.y_flip = (!vps.empty() && vps[0].height < 0.0f);
+    lin.cam = cam;
+    if (rt_shadows->ExecuteLocalShadows(lin, *clustered_light_pass)) {
+        out_flushed_barrier = true;
+        return true;
+    }
+    return false;
 }
 
 bool Rasterizer::DrawCsmNormalShadow(const GraphicsPipeline* pipeline,
@@ -2365,7 +2497,7 @@ bool Rasterizer::DrawCsmNormalShadow(const GraphicsPipeline* pipeline,
     }
 
     std::array<vk::DescriptorBufferInfo, 2> bufs{};
-    std::array<vk::DescriptorImageInfo, 6> imgs{};
+    std::array<vk::DescriptorImageInfo, 7> imgs{};
     u32 found_mask = 0u;
     for (u32 i = 0; i < set_write_index; ++i) {
         const auto& w = set_writes[i];
@@ -2405,6 +2537,11 @@ bool Rasterizer::DrawCsmNormalShadow(const GraphicsPipeline* pipeline,
                   ? vk::DescriptorImageInfo{VK_NULL_HANDLE, runtime.CsmDynamicAtlasView(),
                                             vk::ImageLayout::eShaderReadOnlyOptimal}
                   : imgs[1];
+    const bool rt_moon_ok = bool(csm_rt_moon_view);
+    imgs[6] = rt_moon_ok
+                  ? vk::DescriptorImageInfo{VK_NULL_HANDLE, csm_rt_moon_view,
+                                            vk::ImageLayout::eShaderReadOnlyOptimal}
+                  : imgs[1];
 
     const auto& vps = scheduler.GetDynamicState().CurrentViewports();
     const u32 y_flip = (!vps.empty() && vps[0].height < 0.0f) ? 1u : 0u;
@@ -2418,9 +2555,10 @@ bool Rasterizer::DrawCsmNormalShadow(const GraphicsPipeline* pipeline,
     csm_push.buf_offsets[34] = static_cast<u8>(1 + kWorldMm);
     csm_push.buf_offsets[35] = static_cast<u8>(1 + kTexelX10);
     csm_push.buf_offsets[36] = static_cast<u8>(kMode);
+    csm_push.buf_offsets[37] = rt_moon_ok ? 1u : 0u;
 
     scheduler.Record([normal_pipe, normal_layout, csm_push, bufs, imgs](vk::CommandBuffer cmdbuf) {
-        std::array<vk::WriteDescriptorSet, 8> writes{{
+        std::array<vk::WriteDescriptorSet, 9> writes{{
             {.dstBinding = 0u,
              .descriptorCount = 1u,
              .descriptorType = vk::DescriptorType::eStorageBuffer,
@@ -2453,6 +2591,10 @@ bool Rasterizer::DrawCsmNormalShadow(const GraphicsPipeline* pipeline,
              .descriptorCount = 1u,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .pImageInfo = &imgs[5]},
+            {.dstBinding = 8u,
+             .descriptorCount = 1u,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .pImageInfo = &imgs[6]},
         }};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, normal_pipe);
         cmdbuf.pushConstants(normal_layout,
@@ -2614,7 +2756,7 @@ void Rasterizer::DirectNativePostProcess(const BbCp::DirectVk::NativePostProcess
     }
     if (native_postfx->Execute(args, upscaler.get(), last_scene_depth_id, last_scene_depth_uid,
                                camera_motion.get(), FrameMbFpsQ4(), volumetric_fog.get(),
-                               rt_accel.get())) {
+                               rt_accel.get(), rt_shadows.get())) {
         InvalidateBoundGraphicsState();
     }
 }
@@ -4223,6 +4365,12 @@ void Rasterizer::TryExecuteClusteredLightShadeAfterIbl(const vk::ImageView ps_im
     in.ao_width = clustered_ssao_w_;
     in.ao_height = clustered_ssao_h_;
     in.ao_from_slot33 = bool(clustered_ssao_view_);
+    if (rt_shadows && rt_shadows->LocalReadyThisFrame() &&
+        BbSettings::EffectiveRtShadowsMode() > 0) {
+        in.rt_local_diff_view = rt_shadows->LocalVisView();
+        in.rt_local_spec_view = vk::ImageView{};
+        in.use_rt_local_shadows = true;
+    }
     in.ssbo1_info = buffer_infos[0];
     in.d0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
     in.rt0_format = rt0_fmt;

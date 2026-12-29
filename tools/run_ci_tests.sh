@@ -64,6 +64,7 @@ GPU_TESTS=(
     clustered-lights-test
     volumetric-fog-test
     rt-accel-test
+    rt-shadows-test
     gpu-skinning-test
 )
 

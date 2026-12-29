@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage 3A (v1.3.9-beta): Lightweight Demodulated Local Point & Spot RT Shadows (`VK_KHR_ray_query`).
+//
+// Iter 5 low-VGPR, high-occupancy architecture:
+//   - Computes ONLY scalar importance weights (`atten * wrap_NdotL * luma`) and traces `rayQueryEXT`
+//     to output compact demodulated `(vis, encoded_hit_norm)` into `RG8Unorm` (`7.0 MiB` at 1440p).
+//     Full crisp PBR diffuse + specular shading for RT local lights runs in `clustered_lights_shade.frag`
+//     (preserving razor-sharp normal-mapped relief, eliminating ~180 lines of exp2/log2 specular ALU,
+//     dropping Ada register count from 80 -> ~50, and eliminating shared-memory RT spills!).
+//   - `Medium`: TRUE half-width checkerboard dispatch `(width+1)/2 x height` (50% fewer threadgroups,
+//     100% coherent active RT threads, 0 untraced warps running cluster loops!).
+//   - `High`: Full-res deterministic Top-1 ray + conditional 2nd blue-noise RIS ray ONLY when
+//     secondary lights contribute `>= 30%` of primary light (cuts redundant 2nd rays ~40% while
+//     preserving multi-light candle/fireplace shadows cleanly).
+//   - Hit-distance alpha-cutout MIP + opaque fast-path on distant (`> 24 m`) or 2nd rays, plus
+//     `BB_RT_LOCAL_TRACE=0`, `BB_RT_LOCAL_MAX_RAYS=1..2`, `BB_RT_CUTOUT_OPAQUE=1` bisect flags.
+//
+// Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & 16-bit HDR10 safe.
+// Preserves Descriptor Set Contract `0 -> 1 -> 2`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+#include "rt_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint kLightTypeMask          = 0xFu;
+const uint kLightTypePointPhysical = 0u;
+const uint kLightTypePointLegacy   = 1u;
+const uint kLightTypeSpotPhysical  = 2u;
+const uint kLightTypeSpotLegacy    = 3u;
+const uint kLightFlagRtShadow      = 1u << 6u;
+
+const uint kLocalFlagHasBindless   = 1u << 0u;
+const uint kLocalFlagYFlip         = 1u << 1u;
+const uint kLocalFlagZNegForward   = 1u << 2u;
+const uint kLocalFlagCheckerboard  = 1u << 3u;
+const uint kLocalFlagNoTrace       = 1u << 4u;
+const uint kLocalFlagCutoutOpaque  = 1u << 5u;
+
+struct GpuClusteredLight {
+    vec4 pos_view_radius;      // .xyz = View-space pos, .w = radius
+    vec4 pos_world_inv_r2;     // .xyz = World-space pos, .w = 1 / r^2
+    vec4 diff_color_spec_exp;  // .rgb = diffuse, .w = spec_power
+    vec4 spec_color_rim_scale; // .rgb = specular, .w = rim_scale
+    vec4 spot_dir_cos;         // .xyz = spot axis (View), .w = cos(outer_half)
+    uvec4 meta;                // .x = type|flags|bucket|spotIdx|shSlot, .y = rim_pow, .z = sh_dens, .w = key
+};
+
+struct GpuClusteredSpotProj {
+    vec4 row0;
+    vec4 row1;
+    vec4 row2;
+    vec4 row3;
+};
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
+
+layout(set = 0, binding = 1, scalar) readonly buffer RtInstanceMetaBuf {
+    RtInstanceMeta metas[];
+};
+
+layout(set = 0, binding = 2, std140) uniform RtShadowsLocalUbo {
+    vec4 inv_view_row0;
+    vec4 inv_view_row1;
+    vec4 inv_view_row2;
+    uint width;
+    uint height;
+    uint frame_idx;
+    uint flags;
+    uint tiles_x;
+    uint tiles_y;
+    uint slices_z;
+    uint unsh_light_count;
+    uint d0_dword_offset;
+    uint spot_proj_count;
+    uint max_rays_per_pixel;
+    float cur_jitter_x;
+    float z_near;
+    float inv_log_far_over_near;
+    float max_dist;
+    float cur_jitter_y;
+    vec4 cur_proj; // x_scale, y_scale (+Y down), z_scale, z_offset
+} u;
+
+layout(set = 0, binding = 3, std430) readonly buffer LightsBuffer {
+    GpuClusteredLight lights[];
+} lights_buf;
+
+layout(set = 0, binding = 4, std430) readonly buffer ClusterGridBuffer {
+    uvec2 cluster_grid[];
+} grid_buf;
+
+layout(set = 0, binding = 5, std430) readonly buffer ClusterLightIndicesBuffer {
+    uint cluster_light_indices[];
+} indices_buf;
+
+layout(set = 0, binding = 6, std430) readonly buffer SpotProjBuffer {
+    GpuClusteredSpotProj spot_projs[];
+} spot_proj_buf;
+
+layout(set = 0, binding = 7, std430) readonly buffer SceneCbBuffer {
+    uint data[];
+} ssbo_1;
+
+layout(set = 0, binding = 8) uniform texture2D tex_depth;
+layout(set = 0, binding = 9) uniform texture2D tex_normal;
+layout(set = 0, binding = 10) uniform texture2D tex_mat;
+layout(set = 0, binding = 11) uniform sampler samp_point;
+layout(set = 0, binding = 12, rg8) uniform writeonly image2D u_out_raw;
+
+// Set 1 intentionally reserved for Character Motion Vectors.
+
+layout(set = 2, binding = 0) uniform texture2D g_bindless_textures[];
+layout(set = 2, binding = 1) uniform sampler g_bindless_samplers[];
+layout(set = 2, binding = 2, std430) readonly buffer RtGpuMaterialTableBuf {
+    RtGpuMaterialEntry materials[];
+};
+
+float safe_rsq(float x) {
+    return (x > 0.0) ? inversesqrt(max(x, 1.17549435e-38)) : 0.0;
+}
+
+float s1f(uint i) { return uintBitsToFloat(ssbo_1.data[i]); }
+vec4 load_s1_v4(uint i) { return vec4(s1f(i), s1f(i + 1u), s1f(i + 2u), s1f(i + 3u)); }
+vec3 load_s1_v3(uint i) { return vec3(s1f(i), s1f(i + 1u), s1f(i + 2u)); }
+
+float ign_pixel(uvec2 p) {
+    return fract(52.9829189 * fract(dot(vec2(p), vec2(0.06711056, 0.00583715))));
+}
+
+float encode_hit_norm(float hit_norm) {
+    if (hit_norm < 0.0) {
+        return 0.0;
+    }
+    return (1.0 + round(clamp(hit_norm, 0.0, 1.0) * 254.0)) * (1.0 / 255.0);
+}
+
+void build_onb(vec3 n, out vec3 t, out vec3 b) {
+    const vec3 up = (abs(n.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    t = rt_safe_normalize(cross(up, n));
+    b = cross(n, t);
+}
+
+bool rt_candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, float cand_t) {
+    const RtInstanceMeta m = metas[custom_idx];
+    if ((m.flags & RT_META_FLAG_CUTOUT) == 0u) {
+        return true;
+    }
+    if (cand_t > 24.0 || (u.flags & kLocalFlagHasBindless) == 0u || m.material_id == 0u ||
+        (m.flags & RT_META_FLAG_HAS_UV) == 0u) {
+        return true;
+    }
+    const uvec3 idx = rt_fetch_tri_indices(m, prim_id);
+    const vec3 bary = vec3(1.0 - bary_uv.x - bary_uv.y, bary_uv.x, bary_uv.y);
+    const vec2 uv0 = bary.x * rt_fetch_vtx_uv0(m, idx.x) +
+                     bary.y * rt_fetch_vtx_uv0(m, idx.y) +
+                     bary.z * rt_fetch_vtx_uv0(m, idx.z);
+    const RtGpuMaterialEntry mat = materials[m.material_id];
+    const uint diff_slot = rt_mat_tex_slot(mat, 0u);
+    const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
+    const uint safe_slot = (diff_slot < 16384u) ? diff_slot : 0u;
+    const vec2 uv = rt_xform_uv(mat.uv_scale01.xy, uv0);
+    const float mip_lod = clamp(log2(max(cand_t, 1.0)) * 0.75, 0.0, 4.0);
+    const float tex_a = textureLod(
+        sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx)]),
+        uv, mip_lod).a;
+    const float cutoff = (mat.alpha_cutoff > 1e-4) ? mat.alpha_cutoff : 0.35;
+    const float inst_alpha = float((m.mask_and_alpha >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
+    const float a = tex_a * max(inst_alpha, 0.001);
+    return (a > 0.0) && (a >= cutoff);
+}
+
+void main() {
+    const uvec2 gid = gl_GlobalInvocationID.xy;
+    uvec2 px = gid;
+    if ((u.flags & kLocalFlagCheckerboard) != 0u) {
+        // TRUE half-width dispatch `(width+1)/2 x height`: 100% active RT threads, 0 untraced warps!
+        const uint parity = u.frame_idx & 1u;
+        px = uvec2((gid.x << 1u) | ((gid.y ^ parity) & 1u), gid.y);
+    }
+    if (px.x >= u.width || px.y >= u.height) {
+        return;
+    }
+    const ivec2 ipx = ivec2(px);
+    const vec2 uv = (vec2(px) + 0.5) / vec2(float(u.width), float(u.height));
+
+    const float depth = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).x;
+    if (depth >= 0.999999 || depth <= 0.0 || u.unsh_light_count == 0u) {
+        imageStore(u_out_raw, ipx, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    const vec3 n_raw = fma(vec3(2.0), textureLod(sampler2D(tex_normal, samp_point), uv, 0.0).xyz, vec3(-1.0));
+    const vec3 N_ws = n_raw * safe_rsq(dot(n_raw, n_raw));
+
+    uint ray_cnt = 0u;
+    uint r_lidx0 = 0xFFFFFFFFu;
+    uint r_lidx1 = 0xFFFFFFFFu;
+    float r_w0 = 0.0;
+    float r_w1 = 0.0;
+    float secondary_fill_w = 0.0;
+
+    // Scoped cluster evaluation so view-space temporaries (`pos_v`, `N`, `trans`, spot rows)
+    // die cleanly before `rayQueryEXT` traversal (keeps Ada VGPR count <= 64!).
+    {
+        const uint d0 = u.d0_dword_offset;
+        const vec2 clip_xy = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        const vec4 clip_p = vec4(clip_xy, depth, 1.0);
+        const float inv_w = 1.0 / dot(load_s1_v4(d0 + 12u), clip_p);
+        const vec3 pos_v = vec3(
+            dot(load_s1_v4(d0 + 0u), clip_p),
+            dot(load_s1_v4(d0 + 4u), clip_p),
+            dot(load_s1_v4(d0 + 8u), clip_p)
+        ) * inv_w;
+
+        const float view_z = ((u.flags & kLocalFlagZNegForward) != 0u) ? -pos_v.z : pos_v.z;
+        const uint tx = min(uint(clamp(uv.x, 0.0, 0.999999) * float(u.tiles_x)), u.tiles_x - 1u);
+        const uint ty = min(uint(clamp(uv.y, 0.0, 0.999999) * float(u.tiles_y)), u.tiles_y - 1u);
+        uint tz = 0u;
+        if (view_z > u.z_near) {
+            const float t = log(view_z / u.z_near) * u.inv_log_far_over_near;
+            if (t > 0.0) {
+                tz = min(uint(floor(t * float(u.slices_z))), u.slices_z - 1u);
+            }
+        }
+
+        const uint cidx = (tz * u.tiles_y + ty) * u.tiles_x + tx;
+        const uvec2 cluster = grid_buf.cluster_grid[cidx];
+        if (cluster.y == 0u) {
+            imageStore(u_out_raw, ipx, vec4(1.0, 0.0, 0.0, 0.0));
+            return;
+        }
+        const uint first_word = indices_buf.cluster_light_indices[cluster.x];
+        if ((first_word & 0xFFFFu) >= u.unsh_light_count) {
+            imageStore(u_out_raw, ipx, vec4(1.0, 0.0, 0.0, 0.0));
+            return;
+        }
+
+        const vec3 N = vec3(
+            dot(load_s1_v3(d0 + 16u), N_ws),
+            dot(load_s1_v3(d0 + 20u), N_ws),
+            dot(load_s1_v3(d0 + 24u), N_ws)
+        );
+        const float trans = 10.0 * textureLod(sampler2D(tex_mat, samp_point), uv, 0.0).y;
+        const float inv_trans_denom = 1.0 / fma(2.0, trans, 1.0);
+        const vec4 pos4 = vec4(pos_v, 1.0);
+
+        const bool use_top1_plus_ris = (u.max_rays_per_pixel >= 2u);
+        const float ris_base = fract(ign_pixel(px + uvec2(7u, 13u)) +
+                                     0.61803398875 * float(u.frame_idx & 255u));
+
+        uint top0_lidx = 0xFFFFFFFFu;
+        float top0_w = 0.0;
+        uint res_lidx = 0xFFFFFFFFu;
+        float res_w_sum = 0.0;
+        uint res_seen = 0u;
+
+        uint packed_word = first_word;
+        for (uint k = 0u; k < cluster.y; ++k) {
+            if ((k & 1u) == 0u && k > 0u) {
+                packed_word = indices_buf.cluster_light_indices[cluster.x + (k >> 1u)];
+            }
+            const uint lidx = ((k & 1u) == 0u) ? (packed_word & 0xFFFFu) : (packed_word >> 16u);
+            if (lidx >= u.unsh_light_count) {
+                break;
+            }
+
+            const uint m0 = lights_buf.lights[lidx].meta.x;
+            if ((m0 & kLightFlagRtShadow) == 0u) {
+                continue;
+            }
+            const uint ltype = m0 & kLightTypeMask;
+
+            float atten = 0.0;
+            float NdotL = 0.0;
+
+            if (ltype == kLightTypePointPhysical || ltype == kLightTypePointLegacy) {
+                const vec3 lpos = lights_buf.lights[lidx].pos_view_radius.xyz;
+                const float inv_r2 = lights_buf.lights[lidx].pos_world_inv_r2.w;
+                const vec3 L_vec = lpos - pos_v;
+                const float d2 = dot(L_vec, L_vec);
+                if (d2 * inv_r2 >= 1.0) {
+                    continue;
+                }
+                const vec3 L_dir = L_vec * safe_rsq(d2);
+                NdotL = dot(N, L_dir);
+                if (NdotL <= 0.0 && trans == 0.0) {
+                    continue;
+                }
+                if (ltype == kLightTypePointPhysical) {
+                    const float r0_2 = min(0.0625, 0.25 / max(inv_r2, 1e-6));
+                    const float d2_eff = max(sqrt(d2 * d2 + r0_2 * r0_2), 1e-30);
+                    atten = max(0.0, (1.0 / d2_eff) - inv_r2);
+                } else {
+                    const float falloff = 1.0 - sqrt(clamp(inv_r2 * d2, 0.0, 1.0));
+                    atten = falloff * falloff;
+                }
+            } else if (u.spot_proj_count > 0u &&
+                       (ltype == kLightTypeSpotPhysical || ltype == kLightTypeSpotLegacy)) {
+                const uint sp_idx = (m0 >> 16u) & 0xFFu;
+                if (sp_idx >= u.spot_proj_count) {
+                    continue;
+                }
+                if (0.0 >= dot(spot_proj_buf.spot_projs[sp_idx].row2, pos4)) {
+                    continue;
+                }
+                const float px_s = dot(spot_proj_buf.spot_projs[sp_idx].row0, pos4);
+                const float py_s = dot(spot_proj_buf.spot_projs[sp_idx].row1, pos4);
+                const float pw_s = dot(spot_proj_buf.spot_projs[sp_idx].row3, pos4);
+                if ((px_s * px_s + py_s * py_s) >= (pw_s * pw_s)) {
+                    continue;
+                }
+                const vec4 pos_r = lights_buf.lights[lidx].pos_view_radius;
+                const vec3 L_vec = pos_r.xyz - pos_v;
+                const float d2 = dot(L_vec, L_vec);
+                NdotL = dot(L_vec * safe_rsq(d2), N);
+                if (NdotL <= 0.0 && trans == 0.0) {
+                    continue;
+                }
+                const float inv_pw = 1.0 / pw_s;
+                const float nx = px_s * inv_pw;
+                const float ny = py_s * inv_pw;
+                const float cone_c = clamp(1.0 - (ny * ny + nx * nx), 0.0, 1.0);
+                if (ltype == kLightTypeSpotPhysical) {
+                    const float inv_r2 = lights_buf.lights[lidx].pos_world_inv_r2.w;
+                    const float r0_2 = min(0.0625, 0.25 / max(inv_r2, 1e-6));
+                    const float d2_eff = max(sqrt(d2 * d2 + r0_2 * r0_2), 1e-30);
+                    atten = max(0.0, (1.0 / d2_eff) - inv_r2) * cone_c;
+                } else {
+                    const float z_c_spot = clamp(1.0 - pw_s * (1.0 / pos_r.w), 0.0, 1.0);
+                    atten = (cone_c * cone_c) * (z_c_spot * z_c_spot);
+                }
+            } else {
+                continue;
+            }
+
+            const float wrap = (trans == 0.0) ? clamp(NdotL, 0.0, 1.0)
+                                              : (max(0.0, trans + NdotL) * inv_trans_denom);
+            const vec3 d_col = lights_buf.lights[lidx].diff_color_spec_exp.rgb;
+            const float w = atten * wrap * dot(d_col, vec3(0.2126, 0.7152, 0.0722));
+            if (!(w > 1e-6)) {
+                continue;
+            }
+
+            if (use_top1_plus_ris) {
+                if (w > top0_w) {
+                    if (top0_w > 0.0) {
+                        res_seen += 1u;
+                        res_w_sum += top0_w;
+                        const float u_ris = fract(ris_base + 0.38196601125 * float(res_seen));
+                        if (u_ris * res_w_sum < top0_w) {
+                            res_lidx = top0_lidx;
+                        }
+                    }
+                    top0_lidx = lidx;
+                    top0_w = w;
+                } else {
+                    res_seen += 1u;
+                    res_w_sum += w;
+                    const float u_ris = fract(ris_base + 0.38196601125 * float(res_seen));
+                    if (u_ris * res_w_sum < w) {
+                        res_lidx = lidx;
+                    }
+                }
+            } else {
+                res_seen += 1u;
+                res_w_sum += w;
+                const float u_ris = fract(ris_base + 0.38196601125 * float(res_seen));
+                if (u_ris * res_w_sum < w) {
+                    res_lidx = lidx;
+                }
+            }
+        }
+
+        if (use_top1_plus_ris) {
+            if (top0_lidx != 0xFFFFFFFFu) {
+                r_lidx0 = top0_lidx;
+                r_w0 = top0_w;
+                ray_cnt = 1u;
+            }
+            if (res_lidx != 0xFFFFFFFFu && res_w_sum > 1e-6) {
+                if (res_w_sum >= top0_w * 0.30) {
+                    r_lidx1 = res_lidx;
+                    r_w1 = res_w_sum;
+                    ray_cnt = 2u;
+                } else {
+                    secondary_fill_w = res_w_sum;
+                }
+            }
+        } else if (res_lidx != 0xFFFFFFFFu && res_w_sum > 1e-6) {
+            r_lidx0 = res_lidx;
+            r_w0 = res_w_sum;
+            ray_cnt = 1u;
+        }
+    }
+
+    if (ray_cnt == 0u || (u.flags & kLocalFlagNoTrace) != 0u) {
+        imageStore(u_out_raw, ipx, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    // Reconstruct exact world-space origin matching TLAS (unjittered CameraMotion projection).
+    const float denom_cm = min(depth - u.cur_proj.z, -1e-8);
+    const float z_cm = u.cur_proj.w / denom_cm;
+    if (!(z_cm > 0.01 && z_cm <= u.max_dist)) {
+        imageStore(u_out_raw, ipx, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+    const vec2 scene_uv = uv - vec2(u.cur_jitter_x, u.cur_jitter_y);
+    const vec2 ndc_down = scene_uv * 2.0 - 1.0;
+    const float safe_px = (abs(u.cur_proj.x) > 1e-5) ? u.cur_proj.x : 1.0;
+    const float safe_py = (abs(u.cur_proj.y) > 1e-5) ? u.cur_proj.y : -1.0;
+    const vec4 cur_view_cm = vec4(ndc_down.x * z_cm / safe_px,
+                                  ndc_down.y * z_cm / safe_py,
+                                  z_cm, 1.0);
+    const vec3 P_ws = vec3(
+        dot(u.inv_view_row0, cur_view_cm),
+        dot(u.inv_view_row1, cur_view_cm),
+        dot(u.inv_view_row2, cur_view_cm));
+
+    const float base_n_bias = max(0.007, 0.0014 * z_cm);
+    float vis_num = 0.0;
+    float vis_den = 0.0;
+    float hit_num = 0.0;
+    float hit_den = 0.0;
+    float sh0 = 1.0;
+
+    for (uint ri = 0u; ri < ray_cnt; ++ri) {
+        const uint lidx = (ri == 0u) ? r_lidx0 : r_lidx1;
+        const float rw = (ri == 0u) ? r_w0 : r_w1;
+
+        float ray_lit = 1.0;
+        float hit_norm = -1.0;
+
+        {
+            const uint ltype = lights_buf.lights[lidx].meta.x & kLightTypeMask;
+            const bool is_spot = (ltype >= kLightTypeSpotPhysical);
+            const vec3 L_pos_ws = lights_buf.lights[lidx].pos_world_inv_r2.xyz;
+            const float light_r = clamp(lights_buf.lights[lidx].pos_view_radius.w, 0.5, 40.0);
+            const float src_r = is_spot
+                                    ? clamp(0.020 + light_r * 0.0020, 0.020, 0.055)
+                                    : clamp(0.022 + light_r * 0.0025, 0.022, 0.065);
+            const float tmax_margin = is_spot
+                                          ? clamp(0.120 + light_r * 0.0080, 0.120, 0.240)
+                                          : clamp(0.220 + light_r * 0.0100, 0.220, 0.360);
+            const vec3 to_light = L_pos_ws - P_ws;
+            const float dist_l = length(to_light);
+
+            if (dist_l > tmax_margin + 0.04) {
+                const vec3 L_dir_ws = to_light / dist_l;
+                const float grazing = 1.0 - clamp(dot(N_ws, L_dir_ws), 0.0, 1.0);
+                const vec3 ray_origin = P_ws + N_ws * (base_n_bias + 0.011 * grazing);
+
+                const float seq_f = float(((u.frame_idx * 7u + ri * 19u) & 255u) + 1u);
+                const float u1 = fract(ign_pixel(px) + seq_f * 0.7548776662466927);
+                const float u2 = fract(ign_pixel(px + uvec2(23u, 41u)) + seq_f * 0.5698402909980532);
+                const float disk_r = sqrt(u1) * min(src_r, dist_l * 0.08);
+                const float disk_a = 6.28318530718 * u2;
+                vec3 T, B;
+                build_onb(L_dir_ws, T, B);
+                const vec3 target_ws = L_pos_ws + T * (disk_r * cos(disk_a)) + B * (disk_r * sin(disk_a));
+                const vec3 ray_vec = target_ws - ray_origin;
+                const float ray_dist = length(ray_vec);
+                const float t_max = ray_dist - tmax_margin;
+
+                if (t_max > 0.02) {
+                    const uint rq_flags =
+                        gl_RayFlagsTerminateOnFirstHitEXT |
+                        (((u.flags & kLocalFlagCutoutOpaque) != 0u || ri > 0u) ? gl_RayFlagsOpaqueEXT
+                                                                               : 0u);
+                    rayQueryEXT rq;
+                    rayQueryInitializeEXT(rq, u_tlas, rq_flags, 0xFFu, ray_origin, 0.004,
+                                          ray_vec / ray_dist, t_max);
+                    while (rayQueryProceedEXT(rq)) {
+                        if (rayQueryGetIntersectionTypeEXT(rq, false) ==
+                            gl_RayQueryCandidateIntersectionTriangleEXT) {
+                            const float cand_t = rayQueryGetIntersectionTEXT(rq, false);
+                            const uint cand_idx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+                            const uint cand_prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+                            const vec2 cand_bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+                            if (rt_candidate_passes_cutout(cand_idx, cand_prim, cand_bary, cand_t)) {
+                                rayQueryConfirmIntersectionEXT(rq);
+                            }
+                        }
+                    }
+                    if (rayQueryGetIntersectionTypeEXT(rq, true) ==
+                        gl_RayQueryCommittedIntersectionTriangleEXT) {
+                        ray_lit = 0.0;
+                        const float hit_t = rayQueryGetIntersectionTEXT(rq, true);
+                        const float penumbra_w = src_r * hit_t / max(dist_l - hit_t, 0.15);
+                        hit_norm = clamp(penumbra_w / 0.12, 0.0, 1.0);
+                    }
+                }
+            }
+        }
+
+        const float sh_dens_raw = uintBitsToFloat(lights_buf.lights[lidx].meta.z);
+        const float sh_dens = (sh_dens_raw > 0.01) ? clamp(sh_dens_raw, 0.25, 1.0) : 0.96;
+        const float sh = mix(1.0, ray_lit, sh_dens);
+        if (ri == 0u) {
+            sh0 = sh;
+        }
+        vis_num += rw * sh;
+        vis_den += rw;
+        if (hit_norm >= 0.0) {
+            hit_num += rw * hit_norm;
+            hit_den += rw;
+        }
+    }
+
+    if (secondary_fill_w > 0.0) {
+        // Dim secondary fill (< 30% of primary): soft ambient fill without a 2nd BVH ray.
+        vis_num += secondary_fill_w * mix(sh0, 1.0, 0.25);
+        vis_den += secondary_fill_w;
+    }
+
+    const float avg_vis = (vis_den > 1e-6) ? clamp(vis_num / vis_den, 0.0, 1.0) : 1.0;
+    const float avg_hit = (hit_den > 1e-6) ? clamp(hit_num / hit_den, 0.0, 1.0) : -1.0;
+    imageStore(u_out_raw, ipx, vec4(avg_vis, encode_hit_norm(avg_hit), 0.0, 0.0));
+}

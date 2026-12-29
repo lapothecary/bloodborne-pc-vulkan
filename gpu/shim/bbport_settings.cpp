@@ -797,6 +797,16 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         }
     } else if (key == "volumetric_fog_intensity") {
         v.volumetric_fog_intensity = std::clamp(f, 0.00f, 3.00f);
+    } else if (key == "rt_shadows") {
+        if (value == "0" || value == "off" || value == "false") {
+            v.rt_shadows = 0;
+        } else if (value == "2" || value == "high") {
+            v.rt_shadows = 2;
+        } else if (value == "1" || value == "medium" || value == "on" || value == "true") {
+            v.rt_shadows = 1;
+        } else {
+            v.rt_shadows = BbSettings::ClampRtShadowsMode(i);
+        }
     } else if (key == "native_postfx") {
         v.native_postfx = (value != "0" && value != "false" && value != "off");
     } else if (key == "fire_heat_haze") {
@@ -1479,6 +1489,7 @@ void Load() {
         {"BB_HDR_DEBUG", "hdr_debug"},
         {"BB_PCSS_SHADOWS", "pcss_shadows"},
         {"BB_SSGI", "ssgi_enabled"},                {"BB_VOLUMETRIC_FOG", "volumetric_fog"},
+        {"BB_RT_SHADOWS", "rt_shadows"},
         {"BB_NATIVE_POSTFX", "native_postfx"},
         {"BB_FIRE_HEAT_HAZE", "fire_heat_haze"},
         {"BB_REALISTIC_FIRE_FLICKER", "realistic_fire_flicker"},
@@ -2030,6 +2041,7 @@ void Save() {
                       double(std::clamp(v.volumetric_fog_intensity.load(), 0.00f, 3.00f)));
         put("volumetric_fog_intensity", vf_buf);
     }
+    put("rt_shadows", std::to_string(BbSettings::ClampRtShadowsMode(v.rt_shadows.load())));
     put("fire_heat_haze", flag(v.fire_heat_haze.load()));
     put("realistic_fire_flicker", flag(v.realistic_fire_flicker.load()));
     auto put_light_scale = [&](const char* k, float val) {

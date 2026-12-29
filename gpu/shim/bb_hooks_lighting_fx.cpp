@@ -431,6 +431,26 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
         // and shadowed lights SECOND (`unsh_light_count .. total - 1`) so clustered shading can
         // early-break as soon as `light_idx >= pc.unsh_light_count`. Also track `keep_ptrs` for
         // safe in-place CPU-1 compaction when clustered shading is active & healthy.
+        std::vector<RtShadowSidecarEntry> rt_sidecar_entries;
+        u32 rt_cubemaps_bypassed = 0u;
+        const bool has_rt_sidecar =
+            ConsumeRtShadowPreLoopSidecar(r->rbp, rt_sidecar_entries, rt_cubemaps_bypassed);
+        if (has_rt_sidecar) {
+            snap.rt_cubemaps_bypassed = rt_cubemaps_bypassed;
+        }
+        auto lookup_rt_shadow = [&](u64 addr, float& out_dens) noexcept -> bool {
+            if (!has_rt_sidecar || rt_sidecar_entries.empty()) {
+                return false;
+            }
+            for (const auto& e : rt_sidecar_entries) {
+                if (e.packed_addr == addr) {
+                    out_dens = e.shadow_dens;
+                    return true;
+                }
+            }
+            return false;
+        };
+
         std::vector<Vulkan::GpuClusteredLight> unsh_lights;
         std::vector<Vulkan::GpuClusteredLight> sh_lights;
         std::vector<u64> keep_ptrs;
@@ -562,7 +582,13 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
                     shadowed, muted, static_cast<u8>(bucket & 0xFFu),
                     static_cast<u8>(Vulkan::kClusterNoSpotProj));
                 const float safe_rim_pow = std::isfinite(rim_pow) ? rim_pow : 0.0f;
-                const float safe_sh_dens = std::isfinite(shadow_dens) ? shadow_dens : 0.0f;
+                float safe_sh_dens = std::isfinite(shadow_dens) ? shadow_dens : 0.0f;
+                float rt_dens = 0.0f;
+                if (!shadowed && !muted && lookup_rt_shadow(packed_addr, rt_dens)) {
+                    gl.meta[0] |= Vulkan::kClusterLightFlagRtShadow;
+                    safe_sh_dens = rt_dens;
+                    ++snap.rt_shadow_light_count;
+                }
                 std::memcpy(&gl.meta[1], &safe_rim_pow, sizeof(u32));
                 std::memcpy(&gl.meta[2], &safe_sh_dens, sizeof(u32));
                 gl.meta[3] = static_cast<u32>(packed_addr & 0xFFFFFFFFull);
@@ -669,7 +695,13 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
                               : Vulkan::ClusteredLightType::SpotPhysical,
                     shadowed, muted, static_cast<u8>(bucket & 0xFFu), spot_proj_idx);
                 const float safe_rim_pow = std::isfinite(rim_pow) ? rim_pow : 0.0f;
-                const float safe_sh_dens = std::isfinite(shadow_dens) ? shadow_dens : 0.0f;
+                float safe_sh_dens = std::isfinite(shadow_dens) ? shadow_dens : 0.0f;
+                float rt_dens = 0.0f;
+                if (!shadowed && !muted && lookup_rt_shadow(packed_addr, rt_dens)) {
+                    gl.meta[0] |= Vulkan::kClusterLightFlagRtShadow;
+                    safe_sh_dens = rt_dens;
+                    ++snap.rt_shadow_light_count;
+                }
                 std::memcpy(&gl.meta[1], &safe_rim_pow, sizeof(u32));
                 std::memcpy(&gl.meta[2], &safe_sh_dens, sizeof(u32));
                 gl.meta[3] = static_cast<u32>(packed_addr & 0xFFFFFFFFull);

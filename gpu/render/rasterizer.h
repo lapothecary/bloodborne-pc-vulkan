@@ -38,6 +38,7 @@ class CommandProcessor;
 #include "render/scheduler.h"
 #include "render/vk_native_ssr.h"
 #include "render/vk_rt_accel.h"
+#include "render/vk_rt_shadows.h"
 #include "render/vk_volumetric_fog.h"
 #include "textures/texture_cache.h"
 
@@ -531,6 +532,11 @@ public:
     /// Draws the Smooth Normal-Offset CSM shadow pass in place of ps_f55643de using binding 6
     /// (g_GBuffer2 smooth world-space normal). Returns false if fallback to ps_f55643de is needed.
     bool DrawCsmNormalShadow(const GraphicsPipeline* pipeline, const RenderState& active_state);
+    /// Stage 3A (RT Shadows): executes unlimited local point/spot RT shadows + SVGF denoiser
+    /// cleanly outside any RenderPass right before `ps_3fe9e964` opens its 2-MRT HDR LightAcc pass.
+    bool PrepareClusteredRtLocalShadows(const GraphicsPipeline* pipeline,
+                                        const RenderState& active_state,
+                                        bool& out_flushed_barrier);
 
     /// bbport: GPU command thread: waits until the draw recording thread has recorded every
     /// draw handed to it (vk_draw_pipe.h); no-op on other threads.
@@ -1458,6 +1464,7 @@ private:
     bool frame_fx_mask_valid = false;
     vk::ImageView csm_normal_view{};
     vk::ImageLayout csm_normal_layout = vk::ImageLayout::eUndefined;
+    vk::ImageView csm_rt_moon_view{};
     // Persistent G-Buffer RT2 (world-space normal) handle captured from ps_3fe9e964 across frames
     // so Smooth Normal-Offset CSM (ps_f55643de, which executes before ps_3fe9e964 each frame) can
     // sample the current frame's already-rendered G-Buffer normals; cleared only on image deletion.
@@ -2013,6 +2020,7 @@ private:
     std::unique_ptr<class VkGpuSkinningPass> gpu_skinning_pass;       ///< Stage 3 GPU Compute Skinning (Phase A)
     bool gpu_skinning_pass_enabled_{false};
     std::unique_ptr<VkRtAccelManager> rt_accel;                       ///< Stage 2 (v1.3.9) Hardware RT BLAS/TLAS & BVH Debug View
+    std::unique_ptr<VkRtShadowsPass> rt_shadows;                      ///< Stage 3A (v1.3.9) Hardware RT Moon & Unlimited Local Shadows
     VideoCore::ImageId clustered_ssao_target_id_{};
     u64 clustered_ssao_target_uid_{0u};
     VideoCore::SubresourceRange clustered_ssao_target_range_{};

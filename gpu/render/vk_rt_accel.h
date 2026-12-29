@@ -65,6 +65,9 @@ public:
     /// RT VRAM back to 0 B when disabled). Strictly 0.00 ms when Off & nothing pending.
     void ProcessFrameMaintenance();
 
+    /// Resets per-frame `BuildFrame` latch so Moon RT, Local RT, and Debug View share 1 TLAS build.
+    void OnFrameStart() noexcept { built_this_frame_ = false; }
+
     /// Releases all RT BLAS/TLAS/Scratch/Meta/Debug targets cleanly via `gpu_timeline`.
     /// Pass `wait_idle = true` strictly on shutdown or standalone unit tests that verify `0 B`
     /// immediately; normal gameplay calls use `wait_idle = false` (zero `vkDeviceWaitIdle` stalls).
@@ -82,6 +85,15 @@ public:
                                         vk::Format hdr_format, vk::ImageView hdr_rt_view,
                                         vk::Image proxy_img, vk::ImageLayout proxy_restore_layout,
                                         u32 width, u32 height);
+
+    /// Blits an external RT debug visualization view (e.g., Moon/Local RT shadow visibility)
+    /// onto `hdr_rt_view` using the proxy-res & HDR10 safe `rt_bvh_debug_blit.frag` pipeline
+    /// (`channel_mode`: 0=RGBA, 1=Moon Vis `.r`, 2=Local Vis `.a`).
+    [[nodiscard]] bool ExecuteExternalDebugBlit(vk::ImageView src_view, u32 channel_mode,
+                                                vk::Format hdr_format, vk::ImageView hdr_rt_view,
+                                                vk::Image proxy_img,
+                                                vk::ImageLayout proxy_restore_layout, u32 width,
+                                                u32 height);
 
     /// Current frame's live TLAS & `RtInstanceMeta[]` descriptors for Stage 3A-3D consumers.
     [[nodiscard]] vk::AccelerationStructureKHR ActiveTlas() const noexcept { return active_tlas_; }
@@ -242,6 +254,7 @@ private:
     bool debug_pipes_ready_{false};
     bool debug_pipes_failed_{false};
     bool was_active_{false};
+    bool built_this_frame_{false};
 
     // Static BLAS cache, Dynamic Skinned/Cloth BLAS pool & Rigid `<Obj>` BLAS cache
     std::unordered_map<u64, StaticBlasEntry> static_blases_;

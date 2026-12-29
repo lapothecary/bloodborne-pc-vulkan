@@ -46,6 +46,7 @@
 #include "render/vk_fire_heat_haze.h"
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_rt_accel.h"
+#include "render/vk_rt_shadows.h"
 #include "render/vk_volumetric_fog.h"
 #include "shader/info.h"
 #include "shim/bbport_frame_rate.h"
@@ -2882,7 +2883,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                            TemporalUpscaler* upscaler, VideoCore::ImageId live_scene_depth_id,
                            u64 live_scene_depth_uid, const CameraMotion* camera_motion,
                            u8 pass2e_fps_q4, VkVolumetricFog* volumetric_fog,
-                           VkRtAccelManager* rt_accel) {
+                           VkRtAccelManager* rt_accel, VkRtShadowsPass* rt_shadows) {
     if (!EnsureInit()) {
         return false;
     }
@@ -3267,9 +3268,15 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     // `Insert -> Developer Debug`, builds/compacts Static BLAS, refits Dynamic Skinned BLAS,
     // builds 360-degree TLAS, and composites `rt_bvh_debug.comp` cleanly onto `src_hdr_view`
     // (100% compatible with DLSS/FSR/XeSS proxy-res and 16-bit HDR10).
+    if (rt_shadows) {
+        rt_shadows->ProcessFrameMaintenance();
+    }
     if (rt_accel && rt_accel->IsHardwareSupported()) {
         rt_accel->ProcessFrameMaintenance();
         const int rt_dbg_mode = BbSettings::EffectiveRtBvhDebugMode();
+        const int rt_sh_dbg = (BbSettings::EffectiveRtShadowsMode() > 0)
+                                  ? BbSettings::EffectiveRtShadowsDebugMode()
+                                  : 0;
         if (rt_dbg_mode > 0 && camera_motion) {
             const auto cam = camera_motion->SnapshotForSsr();
             if (cam.valid && rt_accel->BuildFrame(cam)) {
@@ -3292,6 +3299,38 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                         static_cast<u32>(rt_dbg_mode), cam, hdr_image.info.pixel_format,
                         hdr_rt_view, VK_NULL_HANDLE, vk::ImageLayout::eColorAttachmentOptimal,
                         render_extent.width, render_extent.height);
+
+                    runtime.Transit(&hdr_image, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                    vk::PipelineStageFlagBits2::eComputeShader |
+                                        vk::PipelineStageFlagBits2::eFragmentShader,
+                                    vk::AccessFlagBits2::eShaderRead);
+                    runtime.FlushBarriers();
+                    src_hdr_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+                }
+            }
+        } else if (rt_sh_dbg > 0 && rt_shadows) {
+            const vk::ImageView dbg_src = (rt_sh_dbg == 1) ? rt_shadows->MoonVisView()
+                                                           : rt_shadows->LocalVisView();
+            const u32 ch_mode = 1u;
+            if (dbg_src) {
+                if (reduced_proxy) {
+                    (void)rt_accel->ExecuteExternalDebugBlit(
+                        dbg_src, ch_mode, hdr_image.info.pixel_format, src_hdr_view, src_hdr_img,
+                        src_hdr_layout, render_extent.width, render_extent.height);
+                } else {
+                    runtime.Transit(&hdr_image, vk::ImageLayout::eColorAttachmentOptimal,
+                                    vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                    vk::AccessFlagBits2::eColorAttachmentWrite);
+                    runtime.FlushBarriers();
+
+                    VideoCore::TextureCache::ImageDesc rt_desc = hdr_desc;
+                    rt_desc.view_info.mapping = vk::ComponentMapping{};
+                    const vk::ImageView hdr_rt_view =
+                        *texture_cache.FindTexture(hdr_id, rt_desc).image_view;
+                    (void)rt_accel->ExecuteExternalDebugBlit(
+                        dbg_src, ch_mode, hdr_image.info.pixel_format, hdr_rt_view, VK_NULL_HANDLE,
+                        vk::ImageLayout::eColorAttachmentOptimal, render_extent.width,
+                        render_extent.height);
 
                     runtime.Transit(&hdr_image, vk::ImageLayout::eShaderReadOnlyOptimal,
                                     vk::PipelineStageFlagBits2::eComputeShader |
@@ -3355,7 +3394,9 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
             BbStats::mb_idle_skip_dilate.store(false, std::memory_order_relaxed);
         }
     }
-    const bool rt_bvh_debug_on = (BbSettings::EffectiveRtBvhDebugMode() != 0);
+    const bool rt_bvh_debug_on =
+        (BbSettings::EffectiveRtBvhDebugMode() != 0) ||
+        (BbSettings::EffectiveRtShadowsMode() > 0 && BbSettings::EffectiveRtShadowsDebugMode() != 0);
     const bool dof_active =
         !rt_bvh_debug_on && dof_wanted && has_depth &&
         EnsureDofTargets(render_extent.width, render_extent.height, !can_fuse_postfx);

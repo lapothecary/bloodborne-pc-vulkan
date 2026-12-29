@@ -454,6 +454,9 @@ public:
     [[nodiscard]] bool IsRayTracingDisabledByEnv() const noexcept {
         return ray_tracing_disabled_by_env;
     }
+    [[nodiscard]] bool IsPipelineExecutablePropertiesSupported() const noexcept {
+        return ext.pipeline_executable_properties;
+    }
     [[nodiscard]] const vk::PhysicalDeviceAccelerationStructurePropertiesKHR&
     GetAccelerationStructureProperties() const noexcept {
         return accel_struct_props;
@@ -600,7 +603,7 @@ private:
             float8, shader_clock, guest_uncached, hdr_metadata, nv_low_latency2, amd_anti_lag,
             device_fault, pipeline_shading_rate, present_timing, fifo_latest_ready,
             google_display_timing, full_screen_exclusive, deferred_host_operations,
-            acceleration_structure, ray_query;
+            acceleration_structure, ray_query, pipeline_executable_properties;
     };
 
     vk::UniqueInstance instance;

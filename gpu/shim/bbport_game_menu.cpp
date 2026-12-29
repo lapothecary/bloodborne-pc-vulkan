@@ -547,7 +547,8 @@ enum EffectsItemId : int {
     FxTorchLight = 17,    ///< Torch & Hunter's Torch light intensity & reach (FXR 21051, 0..400%)
     FxFireFlicker = 18,   ///< Organic multi-octave fire flicker replacing robotic triangle pulse
     FxVolumetricFog = 19, ///< Native Vulkan 1.3 Compute Froxel Volumetric Fog (Off/Subtle/Atmospheric)
-    TotalEffectsItems = 20,
+    FxRtShadows = 20,     ///< Hardware Ray-Traced Shadows (Off / Medium / High)
+    TotalEffectsItems = 21,
 };
 inline bool IsEffectsLightSlider(int item_idx) noexcept {
     return item_idx >= FxPlayerLight && item_idx <= FxTorchLight;
@@ -557,6 +558,7 @@ inline int BuildVisibleEffectsList(int (&out)[TotalEffectsItems]) {
     // 1) Lighting & Shadows
     out[n++] = FxSsao;
     out[n++] = FxDynShadows;
+    out[n++] = FxRtShadows;
     out[n++] = FxPcss;
     out[n++] = FxContactShadows;
     out[n++] = FxSsr;
@@ -4455,6 +4457,10 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
      "Vulkan 1.3 froxel moonlight shafts and fire/lantern halos (Off / Subtle / Atmospheric)",
      "Нативный объёмный туман Vulkan 1.3: лунные лучи и мягкое свечение костров и фонарей (Выкл / Лёгкий / Атмосферный)",
      false},
+    {"RT Shadows", "RT Тени",
+     "Hardware ray-traced soft shadows for Moonlight and unlimited torches, bonfires, and lanterns (Off / Medium / High)",
+     "Аппаратные мягкие трассированные тени от Луны и всех факелов, костров и фонарей без лимита источников (Выкл / Средние / Высокие)",
+     false},
 };
 
 inline int GetEffectsLightPercent(int item_idx) noexcept {
@@ -4513,6 +4519,7 @@ bool GetEffectsItemActive(int item_idx) {
     case 10: return s.pcss_shadows.load();
     case 11: return BbSettings::EffectiveSsgiPercent() > 0;
     case FxVolumetricFog: return BbSettings::EffectiveVolumetricFogMode() > 0;
+    case FxRtShadows: return BbSettings::EffectiveRtShadowsMode() > 0;
     case FxHeatHaze: return s.fire_heat_haze.load();
     case FxFireFlicker: return s.realistic_fire_flicker.load();
     case FxCaStyle: return s.native_ca_mode.load() != 0;
@@ -4615,6 +4622,9 @@ void SetEffectsItemActive(int item_idx, bool active, bool commit = true) {
             break;
         case FxVolumetricFog:
             BbSettings::SetVolumetricFogMode(active ? 1 : 0);
+            break;
+        case FxRtShadows:
+            BbSettings::SetRtShadowsMode(active ? 1 : 0);
             break;
         case FxHeatHaze: s.fire_heat_haze = active; break;
         case FxFireFlicker: s.realistic_fire_flicker = active; break;
@@ -4719,6 +4729,28 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         out_selected_idx = BbSettings::EffectiveVolumetricFogMode();
         return;
     }
+    if (item_idx == FxRtShadows) {
+        if (!BbSettings::Get().hw_rt_available.load(std::memory_order_acquire)) {
+            SetDynamic(base_id + 0, "Off (No HW RT)", "Выкл (Нет HW RT)");
+            out_choices.push_back(base_id + 0);
+            out_selected_idx = 0;
+            return;
+        }
+        if (BbSettings::Get().shadow_quality.load(std::memory_order_relaxed) == 0) {
+            SetDynamic(base_id + 0, "Off (Shadows Off)", "Выкл (Тени выкл)");
+            out_choices.push_back(base_id + 0);
+            out_selected_idx = 0;
+            return;
+        }
+        SetDynamic(base_id + 0, "Off", "Выкл");
+        SetDynamic(base_id + 1, "Medium", "Средние");
+        SetDynamic(base_id + 2, "High", "Высокие");
+        out_choices.push_back(base_id + 0);
+        out_choices.push_back(base_id + 1);
+        out_choices.push_back(base_id + 2);
+        out_selected_idx = BbSettings::EffectiveRtShadowsMode();
+        return;
+    }
     if (item_idx == FxCa || item_idx == FxBloom || item_idx == FxSsgi ||
         IsEffectsLightSlider(item_idx)) {
         // Rendered via native Scaleform `Widgets/Slider`.
@@ -4789,6 +4821,27 @@ void RefreshEffectsSlotTexts(int slot) {
         const int idx = std::clamp(BbSettings::EffectiveVolumetricFogMode(), 0, 2);
         static constexpr const char* kEn[3] = {"Off", "Subtle", "Atmospheric"};
         static constexpr const char* kRu[3] = {"Выкл", "Лёгкий", "Атмосферный"};
+        SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
+        return;
+    }
+    if (item_idx == FxRtShadows) {
+        if (!BbSettings::Get().hw_rt_available.load(std::memory_order_acquire)) {
+            SetDynamic(EffectsSlotHelp + u32(slot),
+                       "Requires a GPU with Vulkan hardware ray tracing (VK_KHR_ray_query)",
+                       "Требуется видеокарта с аппаратной трассировкой лучей (VK_KHR_ray_query)");
+            SetDynamic(EffectsSlotVal + u32(slot), "Off (No HW RT)", "Выкл (Нет HW RT)");
+            return;
+        }
+        if (BbSettings::Get().shadow_quality.load(std::memory_order_relaxed) == 0) {
+            SetDynamic(EffectsSlotHelp + u32(slot),
+                       "Disabled while Shadow Quality is Off (raise Shadow Quality in Graphics to re-enable)",
+                       "Отключено, пока «Качество теней» = Выкл (повысьте «Качество теней» в разделе «Графика»)");
+            SetDynamic(EffectsSlotVal + u32(slot), "Off (Shadows Off)", "Выкл (Тени выкл)");
+            return;
+        }
+        const int idx = std::clamp(BbSettings::EffectiveRtShadowsMode(), 0, 2);
+        static constexpr const char* kEn[3] = {"Off", "Medium", "High"};
+        static constexpr const char* kRu[3] = {"Выкл", "Средние", "Высокие"};
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
@@ -5034,6 +5087,23 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         UpdateEffectsSlotRowDisplay(row, slot);
         return;
     }
+    if (item_idx == FxRtShadows) {
+        if (!BbSettings::Get().hw_rt_available.load(std::memory_order_acquire) ||
+            BbSettings::Get().shadow_quality.load(std::memory_order_relaxed) == 0) {
+            RefreshEffectsSlotTexts(slot);
+            UpdateEffectsSlotRowDisplay(row, slot);
+            return;
+        }
+        const int clamped = std::clamp(choice_idx, 0, 2);
+        if (clamped != BbSettings::EffectiveRtShadowsMode()) {
+            BbSettings::SetRtShadowsMode(clamped);
+            BbSettings::Save();
+            BbSysInfo::LogSettingsIfChanged();
+        }
+        RefreshEffectsSlotTexts(slot);
+        UpdateEffectsSlotRowDisplay(row, slot);
+        return;
+    }
     if (item_idx == FxCa) {
         const int prev_pct = BbSettings::EffectiveCaPercent();
         const int target_pct =
@@ -5184,6 +5254,17 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
     }
     if (item_idx == FxVolumetricFog) {
         const int cur = BbSettings::EffectiveVolumetricFogMode();
+        const int next = (cur + (delta > 0 ? 1 : 2)) % 3;
+        PlayMenuStepSound();
+        ApplyEffectsSlotChoiceIndex(row, slot, next);
+        return;
+    }
+    if (item_idx == FxRtShadows) {
+        if (!BbSettings::Get().hw_rt_available.load(std::memory_order_acquire) ||
+            BbSettings::Get().shadow_quality.load(std::memory_order_relaxed) == 0) {
+            return;
+        }
+        const int cur = BbSettings::EffectiveRtShadowsMode();
         const int next = (cur + (delta > 0 ? 1 : 2)) % 3;
         PlayMenuStepSound();
         ApplyEffectsSlotChoiceIndex(row, slot, next);
@@ -5876,6 +5957,7 @@ void ResetEffectsPageToDefaults() {
     s.ssgi_intensity = 1.00f;
     s.volumetric_fog.store(0, std::memory_order_relaxed);
     s.volumetric_fog_intensity.store(1.00f, std::memory_order_relaxed);
+    s.rt_shadows.store(0, std::memory_order_relaxed);
     s.player_light_intensity = 1.00f;
     s.coop_light_intensity = 1.00f;
     s.hand_lantern_intensity = 1.00f;

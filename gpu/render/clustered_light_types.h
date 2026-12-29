@@ -93,6 +93,7 @@ enum class ClusteredLightType : uint32_t {
 inline constexpr uint32_t kClusterLightTypeMask = 0xFu;
 inline constexpr uint32_t kClusterLightFlagShadowed = 1u << 4u;
 inline constexpr uint32_t kClusterLightFlagMuted = 1u << 5u;
+inline constexpr uint32_t kClusterLightFlagRtShadow = 1u << 6u; ///< Stage 3A: Casts Hardware RT shadow in `VkRtShadowsPass`
 
 /// Push-constant flags (`GpuClusterCullPushConstants::flags`).
 inline constexpr uint32_t kClusterCullFlagYTopPosNdc = 1u << 0u; ///< Bloodborne D3D: `ty=0` -> `ndc.y=+1`
@@ -101,8 +102,9 @@ inline constexpr uint32_t kClusterCullFlagSkipShadowed = 1u << 2u; ///< Skip `kC
 inline constexpr uint32_t kClusterCullFlagWriteStats = 1u << 3u;   ///< Reduce & write `stats_buf` (readback frames only)
 
 /// Push-constant flags (`GpuClusterShadePushConstants::flags`).
-inline constexpr uint32_t kClusterShadeFlagYFlip = 1u << 0u;       ///< Active Vulkan viewport has `height < 0`
-inline constexpr uint32_t kClusterShadeFlagZNegForward = 1u << 1u; ///< `0` for Bloodborne `+Z` forward
+inline constexpr uint32_t kClusterShadeFlagYFlip = 1u << 0u;              ///< Active Vulkan viewport has `height < 0`
+inline constexpr uint32_t kClusterShadeFlagZNegForward = 1u << 1u;        ///< `0` for Bloodborne `+Z` forward
+inline constexpr uint32_t kClusterShadeFlagUseRtLocalShadows = 1u << 2u;  ///< Stage 3A: Composite denoised RT local light diff/spec & skip `kClusterLightFlagRtShadow` lights in loop
 
 [[nodiscard]] inline uint32_t PackClusterLightMeta0(
     ClusteredLightType type, bool shadowed, bool muted, uint8_t raw_bucket,

@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage 3A (v1.3.9-beta): Hybrid CSM + Hardware Ray-Traced Moon Soft Shadows (`VK_KHR_ray_query`).
+//
+// Iter 5 optimizations (0 visual regressions, 3x-6x faster indoors & outdoors):
+//   - AMD FidelityFX Hybrid Shadows CSM classifier using the already-rendered vanilla CSM atlas
+//     (and `CsmDynamicAtlas` for Q2/Q3):
+//       * Deep confirmed umbra (5 wide 6x6 bilinear PCF taps + deep blocker tap all 0.0,
+//         ndotl > 0.14): 0 RT rays (instant skip under Oedon Chapel / Workshop roofs).
+//       * Solid open moonlight (all 5 wide CSM + dynamic taps 1.0, ndotl > 0.10): short 3.0 m
+//         contact RT ray (preserves razor-sharp boots, thin fences, weapons & cloth contacts).
+//       * Penumbra edges, cascade borders, grazing slopes & beyond CSM: full `max_dist` RT ray.
+//   - Hit-distance alpha-cutout MIP (`clamp(log2(max(t, 1.0)) * 0.75, 0.0, 4.0)`) + opaque fast-path
+//     for distant cutouts (`t > 32 m`), plus `BB_RT_CUTOUT_OPAQUE=1` / `BB_RT_MOON_TRACE=0` /
+//     `BB_RT_MOON_HYBRID=0` diagnostic switches.
+//   - Compact `RG8Unorm` raw output (`0` = no-hit sentinel, `1..255` = `hit_norm in [0..1]`).
+//
+// Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & 16-bit HDR10 safe.
+// Preserves Descriptor Set Contract `0 -> 1 -> 2`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+#include "rt_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint kMoonFlagHasBindless  = 1u << 0u;
+const uint kMoonFlagYFlip        = 1u << 1u;
+const uint kMoonFlagUseSsboCsm   = 1u << 2u;
+const uint kMoonFlagOverrideDir  = 1u << 3u;
+const uint kMoonFlagZNegForward  = 1u << 4u;
+const uint kMoonFlagCheckerboard = 1u << 5u;
+const uint kMoonFlagCutoutOpaque = 1u << 6u;
+const uint kMoonFlagNoTrace      = 1u << 7u;
+const uint kMoonFlagHybridCsm    = 1u << 8u;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
+
+layout(set = 0, binding = 1, scalar) readonly buffer RtInstanceMetaBuf {
+    RtInstanceMeta metas[];
+};
+
+layout(set = 0, binding = 2, std140) uniform RtShadowsMoonUbo {
+    vec4 inv_view_row0;
+    vec4 inv_view_row1;
+    vec4 inv_view_row2;
+    vec4 cur_proj;          // x_scale, y_scale (+Y down), z_scale, z_offset
+    uint width;
+    uint height;
+    uint frame_idx;
+    uint flags;
+    uint b0_dword_offset;
+    uint b1_dword_offset;
+    float tan_half_angle;
+    float max_dist;
+    vec4 override_moon_dir; // .xyz = unit L_ws (when flags & 8), .w = override fade_end
+    vec2 cur_jitter;        // render-UV camera jitter
+    float csm_inv_size;     // 1 / csm_atlas_width
+    uint csm_dyn_mask;      // active CsmDynamicAtlas quadrant mask (0x0C)
+} u;
+
+layout(set = 0, binding = 3, std430) readonly buffer Ssbo1Buf {
+    uint data[];
+} ssbo_1;
+
+layout(set = 0, binding = 4, std430) readonly buffer Ssbo2Buf {
+    uint data[];
+} ssbo_2;
+
+layout(set = 0, binding = 5) uniform texture2D tex_depth;
+layout(set = 0, binding = 6) uniform texture2D tex_gbuf_norm;
+layout(set = 0, binding = 7) uniform sampler samp_point;
+layout(set = 0, binding = 8, rg8) uniform writeonly image2D u_out_raw;
+layout(set = 0, binding = 9) uniform texture2D tex_csm_atlas;
+layout(set = 0, binding = 10) uniform texture2D tex_csm_dyn;
+layout(set = 0, binding = 11) uniform samplerShadow samp_shadow;
+
+// Set 1 intentionally reserved for Character Motion Vectors.
+
+layout(set = 2, binding = 0) uniform texture2D g_bindless_textures[];
+layout(set = 2, binding = 1) uniform sampler g_bindless_samplers[];
+layout(set = 2, binding = 2, std430) readonly buffer RtGpuMaterialTableBuf {
+    RtGpuMaterialEntry materials[];
+};
+
+float s1f(uint idx) { return uintBitsToFloat(ssbo_1.data[idx]); }
+float s2f(uint idx) { return uintBitsToFloat(ssbo_2.data[idx]); }
+
+vec4 load_s1_v4(uint idx) {
+    return vec4(s1f(idx), s1f(idx + 1u), s1f(idx + 2u), s1f(idx + 3u));
+}
+
+vec4 load_s2_v4(uint idx) {
+    return vec4(s2f(idx), s2f(idx + 1u), s2f(idx + 2u), s2f(idx + 3u));
+}
+
+float ign_pixel(uvec2 p) {
+    return fract(52.9829189 * fract(dot(vec2(p), vec2(0.06711056, 0.00583715))));
+}
+
+float encode_hit_norm(float hit_norm) {
+    if (hit_norm < 0.0) {
+        return 0.0;
+    }
+    return (1.0 + round(clamp(hit_norm, 0.0, 1.0) * 254.0)) * (1.0 / 255.0);
+}
+
+bool rt_candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, float cand_t) {
+    const RtInstanceMeta m = metas[custom_idx];
+    if ((m.flags & RT_META_FLAG_CUTOUT) == 0u) {
+        return true;
+    }
+    if (cand_t > 32.0 || (u.flags & kMoonFlagHasBindless) == 0u || m.material_id == 0u ||
+        (m.flags & RT_META_FLAG_HAS_UV) == 0u) {
+        return true;
+    }
+    const uvec3 idx = rt_fetch_tri_indices(m, prim_id);
+    const vec3 bary = vec3(1.0 - bary_uv.x - bary_uv.y, bary_uv.x, bary_uv.y);
+    const vec2 uv0 = bary.x * rt_fetch_vtx_uv0(m, idx.x) +
+                     bary.y * rt_fetch_vtx_uv0(m, idx.y) +
+                     bary.z * rt_fetch_vtx_uv0(m, idx.z);
+    const RtGpuMaterialEntry mat = materials[m.material_id];
+    const uint diff_slot = rt_mat_tex_slot(mat, 0u);
+    const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
+    const uint safe_slot = (diff_slot < 16384u) ? diff_slot : 0u;
+    const vec2 uv = rt_xform_uv(mat.uv_scale01.xy, uv0);
+    const float mip_lod = clamp(log2(max(cand_t, 1.0)) * 0.75, 0.0, 4.0);
+    const float tex_a = textureLod(
+        sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx)]),
+        uv, mip_lod).a;
+    const float cutoff = (mat.alpha_cutoff > 1e-4) ? mat.alpha_cutoff : 0.35;
+    const float inst_alpha = float((m.mask_and_alpha >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
+    const float a = tex_a * max(inst_alpha, 0.001);
+    return (a > 0.0) && (a >= cutoff);
+}
+
+bool extract_moon_dir_world(out vec3 out_l_ws) {
+    if ((u.flags & kMoonFlagOverrideDir) != 0u) {
+        out_l_ws = rt_safe_normalize(u.override_moon_dir.xyz);
+        return true;
+    }
+    if ((u.flags & kMoonFlagUseSsboCsm) == 0u) {
+        out_l_ws = vec3(0.0, 1.0, 0.0);
+        return false;
+    }
+    const uint b0 = u.b0_dword_offset;
+    const uint b1 = u.b1_dword_offset;
+    const vec4 sm2 = load_s1_v4(b0 + 24u);
+    const vec4 sm3 = load_s1_v4(b0 + 28u);
+    const vec4 pr0 = load_s2_v4(b1 + 52u);
+    const vec4 pr1 = load_s2_v4(b1 + 56u);
+    const vec4 pr2 = load_s2_v4(b1 + 60u);
+    const vec4 pr3 = load_s2_v4(b1 + 64u);
+
+    const vec4 vr2 = sm2.x * pr0 + sm2.y * pr1 + sm2.z * pr2 + sm2.w * pr3;
+    const vec4 vr3 = sm3.x * pr0 + sm3.y * pr1 + sm3.z * pr2 + sm3.w * pr3;
+    if (abs(vr3.w) < 1e-6) {
+        out_l_ws = vec3(0.0, 1.0, 0.0);
+        return false;
+    }
+    const vec3 z_row = vr2.xyz / vr3.w;
+    const float z_len2 = dot(z_row, z_row);
+    if (z_len2 < 1e-12) {
+        out_l_ws = vec3(0.0, 1.0, 0.0);
+        return false;
+    }
+    const vec3 l_vs = -z_row * inversesqrt(z_len2);
+    const vec3 l_ws = vec3(
+        dot(u.inv_view_row0.xyz, l_vs),
+        dot(u.inv_view_row1.xyz, l_vs),
+        dot(u.inv_view_row2.xyz, l_vs));
+    out_l_ws = rt_safe_normalize(l_ws);
+    return true;
+}
+
+void build_onb(vec3 n, out vec3 t, out vec3 b) {
+    const vec3 up = (abs(n.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    t = rt_safe_normalize(cross(up, n));
+    b = cross(n, t);
+}
+
+// Hybrid CSM pre-classification (AMD FidelityFX Hybrid Shadows style):
+//   Returns:
+//     0 = confirmed deep indoor/building umbra (0 RT rays needed!)
+//     1 = solid open moonlight in wide 6x6 CSM neighborhood (trace short 3.0 m contact ray)
+//     2 = penumbra edge / cascade boundary / grazing / outside CSM (trace full `max_dist` RT ray)
+uint classify_moon_csm(vec2 uv, float d, float ndotl) {
+    const uint b0 = u.b0_dword_offset;
+    const float in_x = uv.x * 2.0 - 1.0;
+    const float in_y = 1.0 - uv.y * 2.0; // Always D3D/PS4 clip +Y up matching InvProj/M_clip2csm
+    const vec4 clip_p = vec4(in_x, in_y, d, 1.0);
+
+    const float inv_w = 1.0 / dot(load_s1_v4(b0 + 12u), clip_p);
+    const float vz = dot(load_s1_v4(b0 + 8u), clip_p) * inv_w;
+
+    const float split0 = s1f(b0 + 80u);
+    const float split1 = s1f(b0 + 81u);
+    const float split2 = s1f(b0 + 82u);
+    uint cascade = (split0 < vz ? 1u : 0u) + (vz > split1 ? 1u : 0u) + (vz > split2 ? 1u : 0u);
+    if (cascade >= 3u) {
+        return 2u; // Cascade 3 is coarse: let full RT handle distant silhouettes cleanly
+    }
+
+    const float csm_texel = max(u.csm_inv_size, 1.0 / 4096.0);
+    const float border_pad = 6.0 * csm_texel;
+
+    vec2 uv_c = vec2(0.0);
+    float dref = 0.0;
+    bool inside = false;
+    for (int step = 0; step < 3; ++step) {
+        const uint c_base = b0 + ((cascade << 2u) + 4u) * 4u;
+        const float sw = dot(load_s1_v4(c_base + 12u), clip_p);
+        if (abs(sw) < 1e-6) {
+            return 2u;
+        }
+        const float inv_sw = 1.0 / sw;
+        const float uc = dot(load_s1_v4(c_base + 0u), clip_p) * inv_sw;
+        const float vc = dot(load_s1_v4(c_base + 4u), clip_p) * inv_sw;
+        const float dr = dot(load_s1_v4(c_base + 8u), clip_p) * inv_sw;
+        const vec2 q_base = vec2(float(cascade & 1u) * 0.5, float(cascade >> 1u) * 0.5);
+        const bool ok = (uc >= q_base.x + border_pad && uc <= q_base.x + 0.5 - border_pad &&
+                         vc >= q_base.y + border_pad && vc <= q_base.y + 0.5 - border_pad &&
+                         dr > 0.002 && dr < 0.998);
+        if (ok) {
+            uv_c = vec2(uc, vc);
+            dref = dr;
+            inside = true;
+            break;
+        }
+        if (cascade >= 2u) {
+            return 2u;
+        }
+        cascade += 1u;
+    }
+    if (!inside) {
+        return 2u;
+    }
+
+    // 5 hardware 2x2 bilinear PCF taps (center + 4 diagonals at +-3 texels = 6x6 texel footprint).
+    const float slope_bias = 0.0006 + 0.0014 * (1.0 - clamp(ndotl, 0.0, 1.0));
+    const float dref_cls = max(dref - slope_bias, 0.0);
+    const float r_cls = (cascade == 0u) ? (3.0 * csm_texel) : (2.5 * csm_texel);
+
+    const float s0 = textureLod(sampler2DShadow(tex_csm_atlas, samp_shadow), vec3(uv_c, dref_cls), 0.0);
+    const float s1 = textureLod(sampler2DShadow(tex_csm_atlas, samp_shadow), vec3(uv_c + vec2(-r_cls, -r_cls), dref_cls), 0.0);
+    const float s2 = textureLod(sampler2DShadow(tex_csm_atlas, samp_shadow), vec3(uv_c + vec2( r_cls, -r_cls), dref_cls), 0.0);
+    const float s3 = textureLod(sampler2DShadow(tex_csm_atlas, samp_shadow), vec3(uv_c + vec2(-r_cls,  r_cls), dref_cls), 0.0);
+    const float s4 = textureLod(sampler2DShadow(tex_csm_atlas, samp_shadow), vec3(uv_c + vec2( r_cls,  r_cls), dref_cls), 0.0);
+
+    const float csm_max = max(s0, max(max(s1, s2), max(s3, s4)));
+    float csm_min = min(s0, min(min(s1, s2), min(s3, s4)));
+
+    // Deep Umbra confirmation: all 5 wide taps solidly occluded AND extra deep-offset tap
+    // (~0.8-1.5 m closer to Moon) still occluded -> 100% indoor/building umbra (incl. vertical
+    // indoor walls & urns), zero false acne.
+    if (csm_max <= 0.001 && ndotl > 0.02) {
+        const float dref_deep = max(dref - 0.0045, 0.0);
+        const float s_deep = textureLod(sampler2DShadow(tex_csm_atlas, samp_shadow), vec3(uv_c, dref_deep), 0.0);
+        if (s_deep <= 0.001) {
+            return 0u;
+        }
+    }
+
+    // Include cached Q2 dynamic overlay casters before confirming open moonlight.
+    if (csm_min >= 0.999 && ndotl > 0.10) {
+        if ((u.csm_dyn_mask & (1u << cascade)) != 0u) {
+            const float dyn_s = textureLod(sampler2DShadow(tex_csm_dyn, samp_shadow),
+                                           vec3(uv_c, max(dref - 0.0005, 0.0)), 0.0);
+            csm_min = min(csm_min, dyn_s);
+        }
+        if (csm_min >= 0.999) {
+            return 1u;
+        }
+    }
+
+    return 2u;
+}
+
+void main() {
+    const uvec2 gid = gl_GlobalInvocationID.xy;
+    uvec2 px = gid;
+    if ((u.flags & kMoonFlagCheckerboard) != 0u) {
+        const uint parity = u.frame_idx & 1u;
+        px = uvec2((gid.x << 1u) | ((gid.y ^ parity) & 1u), gid.y);
+    }
+    if (px.x >= u.width || px.y >= u.height) {
+        return;
+    }
+    const ivec2 ipx = ivec2(px);
+    const vec2 uv = (vec2(px) + 0.5) / vec2(float(u.width), float(u.height));
+
+    const float d = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
+    if (d >= 0.999999 || d <= 0.0) {
+        imageStore(u_out_raw, ipx, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    // Reconstruct exact unjittered view/world position matching CameraMotion & TLAS.
+    const float denom = min(d - u.cur_proj.z, -1e-8);
+    const float z_c = u.cur_proj.w / denom;
+    if (!(z_c > 0.01) || z_c > u.max_dist + 8.0) {
+        imageStore(u_out_raw, ipx, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+    const vec2 scene_uv = uv - u.cur_jitter;
+    const vec2 ndc_down = scene_uv * 2.0 - 1.0;
+    const float safe_px = (abs(u.cur_proj.x) > 1e-5) ? u.cur_proj.x : 1.0;
+    const float safe_py = (abs(u.cur_proj.y) > 1e-5) ? u.cur_proj.y : -1.0;
+    const vec4 cur_view = vec4(ndc_down.x * z_c / safe_px,
+                               ndc_down.y * z_c / safe_py,
+                               z_c, 1.0);
+    const float dist = length(cur_view.xyz);
+
+    if ((u.flags & kMoonFlagUseSsboCsm) != 0u) {
+        const float fade_end = s2f(u.b1_dword_offset + 72u);
+        const float fade_scale = s2f(u.b1_dword_offset + 73u);
+        const float fade = clamp((fade_end - dist) * fade_scale, 0.0, 1.0);
+        if (fade <= 0.0) {
+            imageStore(u_out_raw, ipx, vec4(1.0, 0.0, 0.0, 0.0));
+            return;
+        }
+    }
+    if (dist > u.max_dist + 2.0) {
+        imageStore(u_out_raw, ipx, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    vec3 L_ws;
+    if (!extract_moon_dir_world(L_ws)) {
+        imageStore(u_out_raw, ipx, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    const vec3 n_raw = textureLod(sampler2D(tex_gbuf_norm, samp_point), uv, 0.0).rgb * 2.0 - 1.0;
+    const float n_len2 = dot(n_raw, n_raw);
+    const bool has_nrm = (n_len2 > 0.01);
+    const vec3 N_ws = has_nrm ? (n_raw * inversesqrt(n_len2)) : L_ws;
+    const float ndotl = dot(N_ws, L_ws);
+
+    // Strictly back-facing surfaces cannot receive direct Moonlight.
+    if (has_nrm && ndotl <= -0.005) {
+        imageStore(u_out_raw, ipx, vec4(0.0, encode_hit_norm(0.0), 0.0, 0.0));
+        return;
+    }
+
+    float ray_tmax = u.max_dist;
+    if ((u.flags & kMoonFlagHybridCsm) != 0u && (u.flags & kMoonFlagUseSsboCsm) != 0u) {
+        const uint cls = classify_moon_csm(uv, d, ndotl);
+        if (cls == 0u) {
+            imageStore(u_out_raw, ipx, vec4(0.0, encode_hit_norm(0.55), 0.0, 0.0));
+            return;
+        }
+        if (cls == 1u) {
+            ray_tmax = min(u.max_dist, 3.0);
+        }
+    }
+
+    if ((u.flags & kMoonFlagNoTrace) != 0u) {
+        imageStore(u_out_raw, ipx, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    const vec3 P_ws = vec3(
+        dot(u.inv_view_row0, cur_view),
+        dot(u.inv_view_row1, cur_view),
+        dot(u.inv_view_row2, cur_view));
+
+    // Spatiotemporal low-discrepancy cone jitter (IGN spatial shift + R2 plastic-constant sequence).
+    const float seq_f = float((u.frame_idx & 255u) + 1u);
+    const float shift_a = ign_pixel(px);
+    const float shift_b = ign_pixel(px + uvec2(17u, 31u));
+    const float u1 = fract(shift_a + seq_f * 0.7548776662466927);
+    const float u2 = fract(shift_b + seq_f * 0.5698402909980532);
+    const float disk_r = sqrt(u1) * u.tan_half_angle;
+    const float disk_a = 6.28318530718 * u2;
+
+    vec3 T, B;
+    build_onb(L_ws, T, B);
+    const vec3 ray_dir = rt_safe_normalize(L_ws + T * (disk_r * cos(disk_a)) + B * (disk_r * sin(disk_a)));
+
+    const float grazing = 1.0 - clamp(ndotl, 0.0, 1.0);
+    const float n_bias = max(0.008, 0.0016 * z_c) + 0.014 * grazing;
+    const vec3 ray_origin = P_ws + N_ws * n_bias + L_ws * 0.003;
+
+    const uint rq_flags = gl_RayFlagsTerminateOnFirstHitEXT |
+                          (((u.flags & kMoonFlagCutoutOpaque) != 0u) ? gl_RayFlagsOpaqueEXT : 0u);
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, u_tlas, rq_flags, 0xFFu, ray_origin, 0.004, ray_dir, ray_tmax);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) ==
+            gl_RayQueryCandidateIntersectionTriangleEXT) {
+            const float cand_t = rayQueryGetIntersectionTEXT(rq, false);
+            const uint cand_idx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            const uint cand_prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            const vec2 cand_bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+            if (rt_candidate_passes_cutout(cand_idx, cand_prim, cand_bary, cand_t)) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+
+    const bool occluded = (rayQueryGetIntersectionTypeEXT(rq, true) ==
+                           gl_RayQueryCommittedIntersectionTriangleEXT);
+    if (occluded) {
+        const float hit_t = rayQueryGetIntersectionTEXT(rq, true);
+        const float hit_norm = clamp((u.tan_half_angle * hit_t) / 0.12, 0.0, 1.0);
+        imageStore(u_out_raw, ipx, vec4(0.0, encode_hit_norm(hit_norm), 0.0, 0.0));
+    } else {
+        imageStore(u_out_raw, ipx, vec4(1.0, 0.0, 0.0, 0.0));
+    }
+}

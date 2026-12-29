@@ -99,6 +99,7 @@ VkRtAccelManager::VkRtAccelManager(const Instance& instance, Scheduler& schedule
     : instance_{instance}, scheduler_{scheduler}, runtime_{runtime},
       static_registry_{static_registry}, gpu_skinning_{gpu_skinning}, bindless_{bindless},
       pipeline_cache_{pipeline_cache}, hw_supported_{instance.IsRayTracingSupported()} {
+    BbSettings::Get().hw_rt_available.store(hw_supported_, std::memory_order_release);
     timestamp_period_ns_ =
         static_cast<double>(instance_.GetPhysicalDevice().getProperties().limits.timestampPeriod);
     if (timestamp_period_ns_ <= 0.0) {
@@ -124,7 +125,7 @@ bool VkRtAccelManager::IsActiveThisFrame() const noexcept {
     if (!hw_supported_) {
         return false;
     }
-    return BbSettings::EffectiveRtBvhDebugMode() != 0;
+    return BbSettings::EffectiveRtBvhDebugMode() != 0 || BbSettings::EffectiveRtShadowsMode() != 0;
 }
 
 RtStatsSnapshot VkRtAccelManager::SnapshotStatsGlobal() noexcept {
@@ -163,10 +164,24 @@ VkRtAccelManager::OwnedBuffer VkRtAccelManager::CreateOwnedBuffer(u64 size_bytes
     VmaAllocationCreateInfo aci{};
     aci.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
     if (host_visible) {
-        aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
-        aci.flags |= VMA_ALLOCATION_CREATE_MAPPED_BIT |
-                     VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
-        aci.preferredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const bool is_readback =
+            (usage & vk::BufferUsageFlagBits::eTransferDst) == vk::BufferUsageFlagBits::eTransferDst;
+        if (is_readback) {
+            aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+            aci.flags |= VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                         VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+            aci.preferredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        } else {
+            // Prefer ReBAR / BAR device-local host-visible VRAM for GPU-read RT upload buffers
+            // (`RtTlasInstances`, `RtInstanceMetaSSBO`, `RtClothVb`) to eliminate PCIe stalls
+            // during TLAS build and alpha-cutout metadata fetches; VMA falls back cleanly to
+            // host-visible system memory on non-ReBAR GPUs.
+            aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+            aci.flags |= VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                         VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
+            aci.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        }
     } else {
         aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     }
@@ -280,22 +295,24 @@ void VkRtAccelManager::PollCompletedTimings() {
         if (ts.submit_tick != 0u && !scheduler_.IsFree(ts.submit_tick)) {
             continue;
         }
-        std::array<u64, 8> q{};
-        const vk::Result r = dev.getQueryPoolResults(
-            *ts.pool, 0u, 8u, sizeof(q), q.data(), sizeof(u64), vk::QueryResultFlagBits::e64);
-        if (r == vk::Result::eSuccess) {
-            auto delta_ms = [&](bool valid, u32 a, u32 b) noexcept -> float {
-                if (!valid || q[b] < q[a]) {
-                    return 0.0f;
-                }
-                return static_cast<float>(static_cast<double>(q[b] - q[a]) * timestamp_period_ns_ *
-                                          1e-6);
-            };
-            stats_.ms_static_build = delta_ms(ts.has_static, 0u, 1u);
-            stats_.ms_dynamic_refit = delta_ms(ts.has_dynamic, 2u, 3u);
-            stats_.ms_tlas_build = delta_ms(ts.has_tlas, 4u, 5u);
-            stats_.ms_debug_view = delta_ms(ts.has_debug, 6u, 7u);
-        }
+        auto read_pair_ms = [&](bool valid, u32 first_q) noexcept -> float {
+            if (!valid) {
+                return 0.0f;
+            }
+            std::array<u64, 2> q{};
+            const vk::Result r = dev.getQueryPoolResults(
+                *ts.pool, first_q, 2u, sizeof(q), q.data(), sizeof(u64),
+                vk::QueryResultFlagBits::e64);
+            if (r != vk::Result::eSuccess || q[1] < q[0]) {
+                return 0.0f;
+            }
+            return static_cast<float>(static_cast<double>(q[1] - q[0]) * timestamp_period_ns_ *
+                                      1e-6);
+        };
+        stats_.ms_static_build = read_pair_ms(ts.has_static, 0u);
+        stats_.ms_dynamic_refit = read_pair_ms(ts.has_dynamic, 2u);
+        stats_.ms_tlas_build = read_pair_ms(ts.has_tlas, 4u);
+        stats_.ms_debug_view = read_pair_ms(ts.has_debug, 6u);
         ts.pending = false;
     }
 }
@@ -653,9 +670,16 @@ bool VkRtAccelManager::EnsureDebugPipelines() {
         .pBindings = blit_bindings.data(),
     }));
     const vk::DescriptorSetLayout blit_dsl_h = *blit_dsl_;
+    const vk::PushConstantRange blit_pc{
+        .stageFlags = vk::ShaderStageFlagBits::eFragment,
+        .offset = 0u,
+        .size = sizeof(u32),
+    };
     blit_pipe_layout_ = Check<"create RT debug blit layout">(dev.createPipelineLayoutUnique({
         .setLayoutCount = 1u,
         .pSetLayouts = &blit_dsl_h,
+        .pushConstantRangeCount = 1u,
+        .pPushConstantRanges = &blit_pc,
     }));
     blit_vs_mod_ = vk::UniqueShaderModule(CompileSPV(FULLSCREEN_VERT, dev), dev);
     blit_fs_mod_ = vk::UniqueShaderModule(CompileSPV(RT_BVH_DEBUG_BLIT_FRAG, dev), dev);
@@ -908,6 +932,7 @@ void VkRtAccelManager::ReleaseDisabledTargets(bool wait_idle) {
     active_meta_buf_ = VK_NULL_HANDLE;
     active_instance_count_ = 0u;
     was_active_ = false;
+    built_this_frame_ = false;
 
     stats_.active = false;
     stats_.debug_mode = 0u;
@@ -1069,6 +1094,9 @@ void VkRtAccelManager::DrainCompletedCompactionQueries(vk::CommandBuffer cmdbuf,
 bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     if (!hw_supported_ || !cam.valid) {
         return false;
+    }
+    if (built_this_frame_ && active_tlas_ && active_meta_buf_) {
+        return true;
     }
     if (!EnsureInitialized()) {
         return false;
@@ -2045,7 +2073,7 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     };
     vk::AccelerationStructureBuildGeometryInfoKHR tlas_binfo{
         .type = vk::AccelerationStructureTypeKHR::eTopLevel,
-        .flags = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace,
+        .flags = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastBuild,
         .mode = vk::BuildAccelerationStructureModeKHR::eBuild,
         .geometryCount = 1u,
         .pGeometries = &tlas_geom,
@@ -2127,6 +2155,10 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
 
     // 5. Record GPU Acceleration Structure commands strictly outside RenderPass.
     scheduler_.EndRendering();
+    GpuProfiler::HudMarkPass(&scheduler_, BbStats::GpuSub_Shadow_CascadeAtlas);
+    if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler_)) {
+        prof->Mark(0x9A730E01ULL, [] { return std::string{"RT:AccelBuild (BLAS+TLAS) [VULKAN-NATIVE]"}; });
+    }
     frame_cursor_ = (ring_idx + 1u) % kRtFramesInFlight;
     const u64 submit_tick = scheduler_.CurrentTick();
     last_rt_submit_tick_ = submit_tick;
@@ -2289,7 +2321,7 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
         };
         const vk::AccelerationStructureBuildGeometryInfoKHR tb{
             .type = vk::AccelerationStructureTypeKHR::eTopLevel,
-            .flags = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace,
+            .flags = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastBuild,
             .mode = vk::BuildAccelerationStructureModeKHR::eBuild,
             .dstAccelerationStructure = tlas_h,
             .geometryCount = 1u,
@@ -2325,6 +2357,7 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     active_tlas_ = slot.tlas;
     active_meta_buf_ = vk::Buffer{slot.meta_buf.handle};
     active_instance_count_ = inst_count;
+    built_this_frame_ = true;
 
     // Update live stats & publish for F9 HUD / Developer Debug.
     u32 compacted_cnt = 0u;
@@ -2519,6 +2552,9 @@ bool VkRtAccelManager::ExecuteDebugView(u32 debug_mode, const CameraMotion::SsrC
             {.dstBinding = 1u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &s_info},
         }};
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, b_layout, 0u, bw);
+        const u32 ch_mode = 0u;
+        cmdbuf.pushConstants(b_layout, vk::ShaderStageFlagBits::eFragment, 0u, sizeof(u32),
+                             &ch_mode);
         cmdbuf.draw(3u, 1u, 0u, 0u);
         cmdbuf.endRendering();
 
@@ -2541,6 +2577,92 @@ bool VkRtAccelManager::ExecuteDebugView(u32 debug_mode, const CameraMotion::SsrC
     });
 
     // Vulkan §10.1 invariant: helper pass bound a graphics pipeline on `draw_scheduler`.
+    scheduler_.GetDynamicState().Invalidate();
+    return true;
+}
+
+bool VkRtAccelManager::ExecuteExternalDebugBlit(vk::ImageView src_view, u32 channel_mode,
+                                                vk::Format hdr_format, vk::ImageView hdr_rt_view,
+                                                vk::Image proxy_img,
+                                                vk::ImageLayout proxy_restore_layout, u32 width,
+                                                u32 height) {
+    if (!hw_supported_ || !src_view || !hdr_rt_view || width == 0u || height == 0u) {
+        return false;
+    }
+    if (!EnsureDebugPipelines()) {
+        return false;
+    }
+    const vk::Pipeline blit_pipe = GetOrCreateBlitPipeline(hdr_format);
+    if (!blit_pipe) {
+        return false;
+    }
+    const vk::Sampler samp = *blit_sampler_;
+    const vk::PipelineLayout b_layout = *blit_pipe_layout_;
+
+    scheduler_.EndRendering();
+    scheduler_.Record([blit_pipe, b_layout, src_view, samp, channel_mode, hdr_rt_view, proxy_img,
+                       proxy_restore_layout, width, height](vk::CommandBuffer cmdbuf) {
+        const vk::ImageSubresourceRange color_rng{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
+        if (proxy_img) {
+            const vk::ImageMemoryBarrier2 pre_proxy{
+                .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite |
+                                 vk::AccessFlagBits2::eMemoryRead,
+                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .oldLayout = proxy_restore_layout,
+                .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .image = proxy_img,
+                .subresourceRange = color_rng,
+            };
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1u,
+                                     .pImageMemoryBarriers = &pre_proxy});
+        }
+        const vk::RenderingAttachmentInfo color_att{
+            .imageView = hdr_rt_view,
+            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eDontCare,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+        };
+        const vk::RenderingInfo ri{
+            .renderArea = {{0, 0}, {width, height}},
+            .layerCount = 1u,
+            .colorAttachmentCount = 1u,
+            .pColorAttachments = &color_att,
+        };
+        cmdbuf.beginRendering(ri);
+        cmdbuf.setViewport(0u, vk::Viewport{0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f});
+        cmdbuf.setScissor(0u, vk::Rect2D{{0, 0}, {width, height}});
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, blit_pipe);
+        const vk::DescriptorImageInfo t_info{VK_NULL_HANDLE, src_view,
+                                             vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo s_info{samp, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
+        const std::array<vk::WriteDescriptorSet, 2> bw{{
+            {.dstBinding = 0u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &t_info},
+            {.dstBinding = 1u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &s_info},
+        }};
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, b_layout, 0u, bw);
+        cmdbuf.pushConstants(b_layout, vk::ShaderStageFlagBits::eFragment, 0u, sizeof(u32),
+                             &channel_mode);
+        cmdbuf.draw(3u, 1u, 0u, 0u);
+        cmdbuf.endRendering();
+        if (proxy_img) {
+            const vk::ImageMemoryBarrier2 restore_proxy{
+                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                                 vk::AccessFlagBits2::eColorAttachmentRead |
+                                 vk::AccessFlagBits2::eColorAttachmentWrite,
+                .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .newLayout = proxy_restore_layout,
+                .image = proxy_img,
+                .subresourceRange = color_rng,
+            };
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1u,
+                                     .pImageMemoryBarriers = &restore_proxy});
+        }
+    });
     scheduler_.GetDynamicState().Invalidate();
     return true;
 }
@@ -3012,7 +3134,7 @@ VkRtAccelManager::SelfTestReport VkRtAccelManager::RunGpuSelfTest() {
         };
         const vk::AccelerationStructureBuildGeometryInfoKHR tbi{
             .type = vk::AccelerationStructureTypeKHR::eTopLevel,
-            .flags = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace,
+            .flags = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastBuild,
             .mode = vk::BuildAccelerationStructureModeKHR::eBuild,
             .geometryCount = 1u,
             .pGeometries = &tg,

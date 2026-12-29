@@ -522,6 +522,17 @@ void Instance::CreateDevice() {
             ext.ray_query = enable(VK_KHR_RAY_QUERY_EXTENSION_NAME);
         }
     }
+    if (has(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+        const auto pe_feat =
+            physical_device
+                .getFeatures2<vk::PhysicalDeviceFeatures2,
+                              vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
+        if (pe_feat.get<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>()
+                .pipelineExecutableInfo) {
+            ext.pipeline_executable_properties =
+                enable(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+        }
+    }
 
     // Queues: the first graphics family (2 queues when >= 2 available on non-NVIDIA GPUs or
     // BB_PRESENT_OWN_QUEUE=1 so present_scheduler + vkQueuePresentKHR never queue behind
@@ -729,6 +740,8 @@ void Instance::CreateDevice() {
     vk::PhysicalDeviceAccelerationStructureFeaturesKHR accel_struct_enable{
         .accelerationStructure = true};
     vk::PhysicalDeviceRayQueryFeaturesKHR ray_query_enable{.rayQuery = true};
+    vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR pipe_exec_enable{
+        .pipelineExecutableInfo = true};
     vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives_enable{
         .computeDerivativeGroupQuads = derivatives.computeDerivativeGroupQuads,
         .computeDerivativeGroupLinear = derivatives_linear};
@@ -802,6 +815,7 @@ void Instance::CreateDevice() {
     link_if(ext.shader_clock, clock);
     link_if(ext.acceleration_structure, accel_struct_enable);
     link_if(ext.ray_query, ray_query_enable);
+    link_if(ext.pipeline_executable_properties, pipe_exec_enable);
     link_if(ext.compute_derivatives, derivatives_enable);
     link_if(ext.mixed_float_dot, mixed_dot);
     link_if(ext.cooperative_matrix, matrix);

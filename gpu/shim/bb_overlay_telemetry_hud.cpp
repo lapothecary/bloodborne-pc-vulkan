@@ -35,6 +35,7 @@
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_gpu_skinning.h"
 #include "render/vk_rt_accel.h"
+#include "render/vk_rt_shadows.h"
 #include "render/vk_shadow_mdi.h"
 #include "render/vk_static_mesh_registry.h"
 #include "vulkan/instance.h"
@@ -2197,6 +2198,38 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             h.hw_gpu_cat_ms[8], h.hw_gpu_subcat_ms[BbStats::GpuSub_Aa_Upscaler],
             h.hw_gpu_cat_ms[9], h.hw_gpu_subcat_ms[BbStats::GpuSub_Ui_ScaleformHud], h.hw_gpu_subcat_ms[BbStats::GpuSub_Ui_RcasPresent],
             h.bottleneck_en, h.bottleneck_ms, h.avg_bottleneck_ms);
+        std::string hud_text(hud_buf);
+        {
+            const auto rt = Vulkan::VkRtAccelManager::SnapshotStatsGlobal();
+            if (rt.active || rt.TotalVramBytes() > 0u) {
+                char rt_line[256];
+                std::snprintf(
+                    rt_line, sizeof(rt_line),
+                    "RT BVH: %.2f ms (St %.2f / Refit %.2f / TLAS %.2f / Dbg %.2f) | "
+                    "BLAS St %u/%u Dyn %u | TLAS %u (O:%u C:%u S:%u P:%u) | %.1f MiB\n",
+                    rt.TotalMs(), rt.ms_static_build, rt.ms_dynamic_refit, rt.ms_tlas_build,
+                    rt.ms_debug_view, rt.static_blas_compacted, rt.static_blas_total,
+                    rt.dynamic_blas_active, rt.tlas_total, rt.tlas_static_opaque,
+                    rt.tlas_static_cutout, rt.tlas_skinned, rt.tlas_dynamic_prop,
+                    static_cast<double>(rt.TotalVramBytes()) / (1024.0 * 1024.0));
+                hud_text += rt_line;
+            }
+            const auto rt_sh = Vulkan::VkRtShadowsPass::SnapshotStatsGlobal();
+            if (rt_sh.active || rt_sh.vram_bytes > 0u) {
+                const char* mode_s = (rt_sh.mode >= 2u) ? "High" : (rt_sh.mode == 1u ? "Medium" : "Off");
+                char sh_line[320];
+                std::snprintf(
+                    sh_line, sizeof(sh_line),
+                    "RT Shadows [%s]: %.2f ms (Moon Tr/Tp/AT %.2f/%.2f/%.2f [bar %.2f] | "
+                    "Local Tr/Tp/AT %.2f/%.2f/%.2f [bar %.2f]) | LocLights %u (Cubes bypassed %u) | %.1f MiB\n",
+                    mode_s, rt_sh.TotalMs(), rt_sh.ms_moon_trace, rt_sh.ms_moon_temporal,
+                    rt_sh.MoonAtrousMs(), rt_sh.ms_moon_prebar, rt_sh.ms_local_trace,
+                    rt_sh.ms_local_temporal, rt_sh.LocalAtrousMs(), rt_sh.ms_local_prebar,
+                    rt_sh.rt_local_lights_frame, rt_sh.cubemaps_bypassed_frame,
+                    static_cast<double>(rt_sh.vram_bytes) / (1024.0 * 1024.0));
+                hud_text += sh_line;
+            }
+        }
         static const bool explicit_hud_file = [] {
             const char* e = std::getenv("BB_HUD_FILE");
             return e && e[0] != '\0' && e[0] != '0';
@@ -2206,7 +2239,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             (s.show_fps.load(std::memory_order_relaxed) &&
              s.show_additional_debug.load(std::memory_order_relaxed));
         if (write_hud_file) {
-            AsyncTelemetryWorker::Get().EnqueueHudFileWrite(std::string(hud_buf));
+            AsyncTelemetryWorker::Get().EnqueueHudFileWrite(std::move(hud_text));
         }
         static Clock::time_point last_log_print = now;
         static std::uint64_t last_log_frames = cur_frames;
@@ -4562,6 +4595,44 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             static_cast<unsigned long long>(d64(sb.ring_waits, sa.ring_waits)));
     }
 
+    {
+        const auto rt = Vulkan::VkRtAccelManager::SnapshotStatsGlobal();
+        const auto rt_sh = Vulkan::VkRtShadowsPass::SnapshotStatsGlobal();
+        if (rt.hw_supported || rt.disabled_by_env) {
+            if (rt.active || rt.TotalVramBytes() > 0u) {
+                AppendLogFmt(
+                    out,
+                    "[RTBVH] %.2f ms (St=%.2f Refit=%.2f TLAS=%.2f Dbg=%.2f) | "
+                    "BLAS St=%u/%u Dyn=%u | TLAS=%u (O=%u C=%u S=%u P=%u) | VRAM=%.1f MiB\n",
+                    rt.TotalMs(), rt.ms_static_build, rt.ms_dynamic_refit, rt.ms_tlas_build,
+                    rt.ms_debug_view, rt.static_blas_compacted, rt.static_blas_total,
+                    rt.dynamic_blas_active, rt.tlas_total, rt.tlas_static_opaque,
+                    rt.tlas_static_cutout, rt.tlas_skinned, rt.tlas_dynamic_prop,
+                    static_cast<double>(rt.TotalVramBytes()) / (1024.0 * 1024.0));
+            } else {
+                AppendLogFmt(out, "[RTBVH] mode=OFF (0.00 ms | 0.0 MiB | %s)\n",
+                             rt.hw_supported ? "HW_RT_READY" : "BB_HW_RT=0");
+            }
+            if (rt_sh.active || rt_sh.vram_bytes > 0u) {
+                const char* mode_s = (rt_sh.mode >= 2u) ? "High" : (rt_sh.mode == 1u ? "Medium" : "Off");
+                AppendLogFmt(
+                    out,
+                    "[RTShadows] mode=%s | %.2f ms (Moon Tr/Tp/AT=%.2f/%.2f/%.2f [bar %.2f, at0/1/2=%.2f/%.2f/%.2f] | "
+                    "Local Tr/Tp/AT=%.2f/%.2f/%.2f [bar %.2f, at0/1/2=%.2f/%.2f/%.2f]) | "
+                    "LocLights=%u (CubesBypassed=%u) | VRAM=%.1f MiB\n",
+                    mode_s, rt_sh.TotalMs(), rt_sh.ms_moon_trace, rt_sh.ms_moon_temporal,
+                    rt_sh.MoonAtrousMs(), rt_sh.ms_moon_prebar, rt_sh.ms_moon_at0,
+                    rt_sh.ms_moon_at1, rt_sh.ms_moon_at2, rt_sh.ms_local_trace,
+                    rt_sh.ms_local_temporal, rt_sh.LocalAtrousMs(), rt_sh.ms_local_prebar,
+                    rt_sh.ms_local_at0, rt_sh.ms_local_at1, rt_sh.ms_local_at2,
+                    rt_sh.rt_local_lights_frame, rt_sh.cubemaps_bypassed_frame,
+                    static_cast<double>(rt_sh.vram_bytes) / (1024.0 * 1024.0));
+            } else {
+                AppendLogFmt(out, "[RTShadows] mode=OFF (0.00 ms | 0.0 MiB)\n");
+            }
+        }
+    }
+
     AppendLogFmt(out, "=== [AB-SNAPSHOT #%u END] ===\n", snap_id);
     return out;
 }
@@ -5324,6 +5395,19 @@ void FpsCounter() {
                 ImGui::TextDisabled(
                     "RT BVH: Off (0.00 ms | 0.0 MiB | %s)",
                     rt.hw_supported ? "HW RT Ready" : "BB_HW_RT=0");
+            }
+            const auto rt_sh = Vulkan::VkRtShadowsPass::SnapshotStatsGlobal();
+            if (rt_sh.active || rt_sh.vram_bytes > 0u) {
+                const double sh_mib =
+                    static_cast<double>(rt_sh.vram_bytes) / (1024.0 * 1024.0);
+                ImGui::TextColored(
+                    ImVec4(0.62f, 0.94f, 0.72f, 1.0f),
+                    "RT Shadows: %.2f ms (Moon %.2f/%.2f/%.2f | Local %.2f/%.2f/%.2f) | "
+                    "LocLights %u (Cubes %u) | %.1f MiB",
+                    rt_sh.TotalMs(), rt_sh.ms_moon_trace, rt_sh.ms_moon_temporal,
+                    rt_sh.MoonAtrousMs(), rt_sh.ms_local_trace, rt_sh.ms_local_temporal,
+                    rt_sh.LocalAtrousMs(), rt_sh.rt_local_lights_frame,
+                    rt_sh.cubemaps_bypassed_frame, sh_mib);
             }
         }
     }

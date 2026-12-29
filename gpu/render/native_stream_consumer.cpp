@@ -1422,6 +1422,9 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
             const bool use_csm_norm =
                 (active_state != nullptr) &&
                 r.PrepareCsmNormalShadow(pipeline, *active_state, csm_norm_flushed);
+            if (active_state != nullptr && !use_csm_norm) {
+                (void)r.PrepareClusteredRtLocalShadows(pipeline, *active_state, csm_norm_flushed);
+            }
             if (csm_norm_flushed) {
                 will_begin_now = true;
             }
@@ -2834,6 +2837,9 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     const bool use_csm_norm =
         (active_state != nullptr) &&
         r.PrepareCsmNormalShadow(pipeline, *active_state, csm_norm_flushed);
+    if (active_state != nullptr && !use_csm_norm) {
+        (void)r.PrepareClusteredRtLocalShadows(pipeline, *active_state, csm_norm_flushed);
+    }
     if (csm_norm_flushed) {
         will_begin_now = true;
     }

@@ -39,6 +39,7 @@
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_gpu_skinning.h"
 #include "render/vk_rt_accel.h"
+#include "render/vk_rt_shadows.h"
 #include "render/vk_shadow_mdi.h"
 #include "render/vk_static_mesh_registry.h"
 #include "shader/backend/spirv/native_shaders.h"
@@ -1127,6 +1128,44 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
                 "огней мира (лампы, свечи, камины, фонари, костры) без нагрузки от факелов мобов. "
                 "Улучшенные (Полные): дополнительно включает динамические тени от факелов в руках врагов."));
         }
+    }
+    {
+        const auto rt_stats = Vulkan::VkRtAccelManager::SnapshotStatsGlobal();
+        const bool shadows_off = (s.shadow_quality.load(std::memory_order_relaxed) == 0);
+        const bool rt_disabled = !rt_stats.hw_supported || shadows_off;
+        const char* rt_sh_labels[3] = {
+            BbSettings::MenuText("Off", "Выкл"),
+            BbSettings::MenuText("Medium (Half-Res Fast RT)",
+                                 "Средние (Half-Res Быстрый RT)"),
+            BbSettings::MenuText("High (Full-Res Precision RT)",
+                                 "Высокие (Full-Res Точный RT)"),
+        };
+        const int cur = BbSettings::EffectiveRtShadowsMode();
+        const char* preview = !rt_stats.hw_supported
+                                  ? BbSettings::MenuText("Off (No HW RT)", "Выкл (Нет HW RT)")
+                                  : (shadows_off
+                                         ? BbSettings::MenuText("Off (Shadows Off)",
+                                                                "Выкл (Тени выкл)")
+                                         : rt_sh_labels[cur]);
+        ImGui::BeginDisabled(rt_disabled);
+        if (ImGui::BeginCombo(
+                BbSettings::MenuText("RT Shadows (Hardware Ray Tracing)",
+                                     "RT Тени (Аппаратная трассировка)"),
+                preview)) {
+            for (int k = 0; k < 3; ++k) {
+                if (ImGui::Selectable(rt_sh_labels[k], cur == k)) {
+                    BbSettings::SetRtShadowsMode(k);
+                    BbSettings::Save();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        Hint(BbSettings::MenuText(
+            "Hardware ray-traced soft contact-hardening shadows for Moonlight and unlimited "
+            "torches, bonfires, lamps, and spotlights with SVGF denoising (0.00 ms / 0 B VRAM when Off).",
+            "Аппаратные мягкие трассированные тени от Луны и всех факелов, костров, фонарей и "
+            "прожекторов без лимита источников со сглаживанием SVGF (0.00 мс и 0 Б VRAM при Выкл)."));
     }
     Checkbox(BbSettings::MenuText("PCSS Soft Shadows (Contact-Hardening)",
                                   "Мягкие тени PCSS (контактное размытие)"),
@@ -2457,6 +2496,18 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                              &rt_dbg, rt_dbg_items, 6)) {
                 BbSettings::SetRtBvhDebugMode(rt_dbg);
             }
+            int rt_sh_dbg = BbSettings::EffectiveRtShadowsDebugMode();
+            const char* rt_sh_dbg_items[] = {
+                BbSettings::MenuText("Final Composite", "Итоговый рендер (Final)"),
+                BbSettings::MenuText("Moon RT Visibility", "Маска лунных RT-теней (Moon Vis)"),
+                BbSettings::MenuText("Local Lights RT Visibility",
+                                     "Маска локальных RT-теней (Local Vis)"),
+            };
+            if (ImGui::Combo(
+                    BbSettings::MenuText("RT Shadows Debug View", "Отладка RT-теней (Маски)"),
+                    &rt_sh_dbg, rt_sh_dbg_items, 3)) {
+                BbSettings::SetRtShadowsDebugMode(rt_sh_dbg);
+            }
             ImGui::EndDisabled();
             Hint(BbSettings::MenuText(
                 "Developer RT BVH X-Ray (0.00 ms / 0 B VRAM when Off). Inspects Static World BLAS, "
@@ -2475,6 +2526,17 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     rt_stats.dynamic_blas_refit_this_frame, rt_stats.tlas_total,
                     rt_stats.tlas_static_opaque, rt_stats.tlas_static_cutout,
                     rt_stats.tlas_skinned, rt_stats.tlas_dynamic_prop, vram_mib);
+            }
+            const auto rt_sh = Vulkan::VkRtShadowsPass::SnapshotStatsGlobal();
+            if (rt_sh.active || rt_sh.vram_bytes > 0u) {
+                const double sh_mib = static_cast<double>(rt_sh.vram_bytes) / (1024.0 * 1024.0);
+                ImGui::TextDisabled(
+                    "RT Shadows: %.2f ms (Moon %.2f/%.2f/%.2f | Local %.2f/%.2f/%.2f) | "
+                    "LocLights %u (Cubes %u) | VRAM: %.1f MiB",
+                    rt_sh.TotalMs(), rt_sh.ms_moon_trace, rt_sh.ms_moon_temporal,
+                    rt_sh.MoonAtrousMs(), rt_sh.ms_local_trace, rt_sh.ms_local_temporal,
+                    rt_sh.LocalAtrousMs(), rt_sh.rt_local_lights_frame,
+                    rt_sh.cubemaps_bypassed_frame, sh_mib);
             }
         }
         ImGui::Spacing();
@@ -3086,6 +3148,13 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                                              "Скрыть Volumetric Fog"),
                                         &skip_vf)) {
                         s.dbg_bisect_skip_volumetric_fog.store(skip_vf, std::memory_order_relaxed);
+                    }
+                    ImGui::SameLine();
+                    bool skip_rt_sh = s.dbg_bisect_skip_rt_shadows.load(std::memory_order_relaxed);
+                    if (ImGui::Checkbox(BbSettings::MenuText("Skip RT Shadows",
+                                                             "Скрыть RT Тени"),
+                                        &skip_rt_sh)) {
+                        s.dbg_bisect_skip_rt_shadows.store(skip_rt_sh, std::memory_order_relaxed);
                     }
                     ImGui::SameLine();
                     bool skip_svel = s.dbg_bisect_skip_skin_vel.load(std::memory_order_relaxed);

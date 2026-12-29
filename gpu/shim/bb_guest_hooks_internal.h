@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 extern "C" int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
 extern "C" int runtime_pad_prompt_device(void);
@@ -104,6 +105,16 @@ bool InstallCameraProbe();
 
 // ---- Dynamic shadows module (bb_hooks_dyn_shadows.cpp) ----
 extern std::atomic<bool> g_dyn_preloop_installed;
+
+struct RtShadowSidecarEntry {
+    u64 packed_addr{0u};
+    float shadow_dens{0.88f};
+};
+
+/// Thread-local 0x22a5c9a -> 0x22a5ccd handoff for Stage 3A RT Local Shadows cubemap bypass.
+void ClearRtShadowPreLoopSidecar() noexcept;
+bool ConsumeRtShadowPreLoopSidecar(u64 rbp, std::vector<RtShadowSidecarEntry>& out_entries,
+                                   u32& out_cubemaps_bypassed) noexcept;
 
 bool ComputeAdaptiveLightGridImpl(u32& out_w, u32& out_h) noexcept;
 bool InstallDynamicShadowHooks();

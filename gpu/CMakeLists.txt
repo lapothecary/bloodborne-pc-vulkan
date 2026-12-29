@@ -263,6 +263,28 @@ add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_bvh_debug_comp.h
             ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_common.glsl VERBATIM)
 list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_bvh_debug_comp.h)
 add_own_shader(render/shaders/rt_bvh_debug_blit.frag rt_bvh_debug_blit_frag)
+add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_shadows_moon_comp.h
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
+    COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0 -o ${OWN_SHADER_DIR}/rt_shadows_moon_comp.h
+            --vn RT_SHADOWS_MOON_COMP -I${CMAKE_CURRENT_SOURCE_DIR}/render/shaders
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_shadows_moon.comp
+    COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OWN_SHADER_DIR}/rt_shadows_moon_comp.h"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_shadows_moon.comp
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_common.glsl VERBATIM)
+list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_shadows_moon_comp.h)
+add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_shadows_local_comp.h
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
+    COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0 -o ${OWN_SHADER_DIR}/rt_shadows_local_comp.h
+            --vn RT_SHADOWS_LOCAL_COMP -I${CMAKE_CURRENT_SOURCE_DIR}/render/shaders
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_shadows_local.comp
+    COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OWN_SHADER_DIR}/rt_shadows_local_comp.h"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_shadows_local.comp
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_common.glsl VERBATIM)
+list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_shadows_local_comp.h)
+add_own_shader(render/shaders/rt_shadows_temporal.comp rt_shadows_temporal_comp)
+add_own_shader(render/shaders/rt_shadows_atrous.comp rt_shadows_atrous_comp)
 add_own_shader(render/shaders/portrait_studio_aa.comp portrait_studio_aa_comp)
 add_own_shader(render/shaders/portrait_studio_mip.comp portrait_studio_mip_comp)
 add_own_shader(render/shaders/portrait_studio_taa.comp portrait_studio_taa_comp)
@@ -865,6 +887,13 @@ target_include_directories(rt-accel-test PRIVATE . shim ${SHADER_INCLUDE} third_
 target_compile_options(rt-accel-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
 target_link_libraries(rt-accel-test PRIVATE bbgpu)
 add_dependencies(rt-accel-test host_shaders)
+
+add_executable(rt-shadows-test EXCLUDE_FROM_ALL ../tests/test_rt_shadows.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(rt-shadows-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_compile_options(rt-shadows-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
+target_link_libraries(rt-shadows-test PRIVATE bbgpu)
+add_dependencies(rt-shadows-test host_shaders)
 
 add_executable(gpu-skinning-test EXCLUDE_FROM_ALL ../tests/test_gpu_skinning.cpp
     ../tests/test_gpu_runtime_stubs.cpp)

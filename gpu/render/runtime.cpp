@@ -2634,7 +2634,7 @@ vk::Pipeline Runtime::GetCsmNormalShadowPipeline(vk::Format color_format,
     }
     const vk::Device dev = instance.GetDevice();
     if (!csm_dyn_atlas.normal_dsl) {
-        static constexpr std::array<vk::DescriptorSetLayoutBinding, 8> bindings{{
+        static constexpr std::array<vk::DescriptorSetLayoutBinding, 9> bindings{{
             {.binding = 0u,
              .descriptorType = vk::DescriptorType::eStorageBuffer,
              .descriptorCount = 1u,
@@ -2664,6 +2664,10 @@ vk::Pipeline Runtime::GetCsmNormalShadowPipeline(vk::Format color_format,
              .descriptorCount = 1u,
              .stageFlags = vk::ShaderStageFlagBits::eFragment},
             {.binding = 7u,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1u,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 8u,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .descriptorCount = 1u,
              .stageFlags = vk::ShaderStageFlagBits::eFragment},

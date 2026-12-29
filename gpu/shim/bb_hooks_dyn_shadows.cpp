@@ -7,6 +7,7 @@
 #include "bbport_frame_rate.h"
 #include "bbport_settings.h"
 #include "render/runtime.h"
+#include "render/vk_clustered_lights.h"
 #include "render/vk_static_mesh_registry.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
@@ -791,11 +792,45 @@ void SyncAdaptiveLightGridRuntime() noexcept {
     }
 }
 
+struct ThreadLocalRtShadowSidecar {
+    u64 rbp{0u};
+    u32 cubemaps_bypassed{0u};
+    std::vector<RtShadowSidecarEntry> entries;
+};
+
+thread_local ThreadLocalRtShadowSidecar g_tls_rt_shadow_sidecar{};
+
+void ClearRtShadowPreLoopSidecar() noexcept {
+    g_tls_rt_shadow_sidecar.rbp = 0u;
+    g_tls_rt_shadow_sidecar.cubemaps_bypassed = 0u;
+    g_tls_rt_shadow_sidecar.entries.clear();
+}
+
+bool ConsumeRtShadowPreLoopSidecar(u64 rbp, std::vector<RtShadowSidecarEntry>& out_entries,
+                                   u32& out_cubemaps_bypassed) noexcept {
+    out_entries.clear();
+    out_cubemaps_bypassed = 0u;
+    if (rbp == 0u || g_tls_rt_shadow_sidecar.rbp != rbp) {
+        return false;
+    }
+    out_entries = g_tls_rt_shadow_sidecar.entries;
+    out_cubemaps_bypassed = g_tls_rt_shadow_sidecar.cubemaps_bypassed;
+    g_tls_rt_shadow_sidecar.rbp = 0u;
+    g_tls_rt_shadow_sidecar.cubemaps_bypassed = 0u;
+    g_tls_rt_shadow_sidecar.entries.clear();
+    return true;
+}
+
 void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    ClearRtShadowPreLoopSidecar();
     SyncAdaptiveLightGridRuntime();
     if (!r || r->rbp < 0x10d00ull) {
         return;
     }
+    const bool rt_shadows_bypass =
+        (BbSettings::EffectiveRtShadowsMode() > 0) &&
+        Vulkan::ClusteredLightsCpu1CompactAllowedGlobal() &&
+        !BbSettings::Get().dbg_clustered_lights_force_legacy.load(std::memory_order_relaxed);
     const int mode = BbSettings::EffectiveDynamicShadowsMode();
     const bool inspect_on = BbSettings::Get().dbg_light_inspect.load(std::memory_order_relaxed);
     const bool mute_all =
@@ -805,7 +840,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         (inspect_on && !mute_all && BbGuestHooks::GetMutedLightKeyCount() > 0u)
             ? BbGuestHooks::SnapshotMutedLightKeys(muted_keys.data(), muted_keys.size())
             : 0u;
-    if (mode < 1 && !inspect_on) {
+    if (!rt_shadows_bypass && mode < 1 && !inspect_on) {
         SyncLightQueueMaxFaces(48u);
         PublishLocalShadowTimeSliceInfo({});
         return;
@@ -844,6 +879,126 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         }
     }
     if (!have_ref) {
+        return;
+    }
+
+    // Stage 3A (RT Shadows): bypass 100% of raster local cubemap & spot shadow allocation by
+    // clearing `wants_shadow` (+0xa0 point / +0x178 spot) and handing every shadowed/warm physical
+    // light to `0x22a5ccd` (`ClusteredLightsPostShadowHook`) via our thread-local sidecar.
+    if (rt_shadows_bypass) {
+        constexpr u64 kPointLightAllocFnRt = ImageBase + 0xea0a20ull;
+        constexpr u64 kSpotLightAllocFnRt = ImageBase + 0xea17c0ull;
+        const auto* const lptrs = reinterpret_cast<const u64*>(ptrs_addr);
+        g_tls_rt_shadow_sidecar.rbp = r->rbp;
+        g_tls_rt_shadow_sidecar.cubemaps_bypassed = 0u;
+        g_tls_rt_shadow_sidecar.entries.clear();
+        g_tls_rt_shadow_sidecar.entries.reserve(std::min<u32>(count, 256u));
+
+        for (u32 i = 0u; i < count; ++i) {
+            const u64 p_addr = lptrs[i];
+            if (p_addr < 0x10000ull) {
+                continue;
+            }
+            auto* packed = reinterpret_cast<u8*>(p_addr);
+            const u64 vtbl = *reinterpret_cast<const u64*>(packed);
+            if (vtbl < 0x10000ull) {
+                continue;
+            }
+            const u64 alloc_fn = *reinterpret_cast<const u64*>(vtbl + 0x18ull);
+            if (alloc_fn == kSpotLightAllocFnRt) {
+                if (packed[0x178] != 0u) {
+                    float sh_dens = 0.0f;
+                    std::memcpy(&sh_dens, packed + 0x90, sizeof(sh_dens));
+                    const float eff_dens =
+                        (std::isfinite(sh_dens) && sh_dens > 0.01f)
+                            ? std::clamp(sh_dens, 0.25f, 1.0f)
+                            : 0.96f;
+                    g_tls_rt_shadow_sidecar.entries.push_back({p_addr, eff_dens});
+                    ++g_tls_rt_shadow_sidecar.cubemaps_bypassed;
+                    packed[0x178] = 0u;
+                }
+                continue;
+            }
+            if (alloc_fn != kPointLightAllocFnRt) {
+                continue;
+            }
+            const u32 bucket = *reinterpret_cast<const u32*>(packed + 0x14);
+            if (bucket != 0x65u && bucket != 0x6au) {
+                continue;
+            }
+
+            float orig_world[4]{};
+            float radius = 0.0f;
+            float diff_rgb[3]{};
+            std::memcpy(orig_world, packed + 0x80, sizeof(orig_world));
+            std::memcpy(&radius, packed + 0x7c, sizeof(radius));
+            std::memcpy(diff_rgb, packed + 0x30, sizeof(diff_rgb));
+            if (!std::isfinite(orig_world[0]) || !std::isfinite(orig_world[1]) ||
+                !std::isfinite(orig_world[2]) || !std::isfinite(radius) || radius <= 0.01f) {
+                continue;
+            }
+
+            bool is_muted = mute_all;
+            if (!is_muted && muted_key_count > 0u) {
+                const u64 lkey = ComputePointLightInspectKey(orig_world, radius);
+                for (size_t mi = 0u; mi < muted_key_count; ++mi) {
+                    if (muted_keys[mi] == lkey) {
+                        is_muted = true;
+                        break;
+                    }
+                }
+            }
+            if (is_muted) {
+                const float z3[3]{0.0f, 0.0f, 0.0f};
+                std::memcpy(packed + 0x30, z3, sizeof(z3));
+                std::memcpy(packed + 0x40, z3, sizeof(z3));
+                packed[0xa0] = 0u;
+                continue;
+            }
+
+            const float dx = orig_world[0] - ref_pos[0];
+            const float dy = orig_world[1] - ref_pos[1];
+            const float dz = orig_world[2] - ref_pos[2];
+            const float horiz_d = std::sqrt(dx * dx + dz * dz);
+            const float d_ref = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+            if (packed[0xa0] != 0u) {
+                // Vanilla shadowed point light: unlimited RT shadows (no 8-cubemap score cap!),
+                // 100% cubemap allocation bypassed.
+                float sh_dens = 0.0f;
+                std::memcpy(&sh_dens, packed + 0x9c, sizeof(sh_dens));
+                const float eff_dens =
+                    (std::isfinite(sh_dens) && sh_dens > 0.01f)
+                        ? std::clamp(sh_dens, 0.25f, 1.0f)
+                        : 0.96f;
+                if (d_ref <= 185.0f) {
+                    g_tls_rt_shadow_sidecar.entries.push_back({p_addr, eff_dens});
+                }
+                ++g_tls_rt_shadow_sidecar.cubemaps_bypassed;
+                packed[0xa0] = 0u;
+                continue;
+            }
+
+            // Unshadowed point light: promote all warm physical fire/torch/lantern/brazier lights
+            // while excluding invisible cool ambient/route fill lights and player center aura.
+            const float diff_luma = 0.2126f * std::max(0.0f, diff_rgb[0]) +
+                                    0.7152f * std::max(0.0f, diff_rgb[1]) +
+                                    0.0722f * std::max(0.0f, diff_rgb[2]);
+            const float max_rgb = std::max({0.0f, diff_rgb[0], diff_rgb[1], diff_rgb[2]});
+            const float light_energy = std::max(diff_luma, max_rgb * 0.60f);
+            const bool is_warm =
+                (diff_rgb[0] > diff_rgb[2] * 1.18f) && (diff_rgb[0] >= diff_rgb[1] * 0.85f);
+            const bool is_player_center_aura =
+                have_player_pos && horiz_d < 0.10f && dy > 0.25f && dy < 1.95f &&
+                light_energy < 0.35f;
+            if (is_warm && !is_player_center_aura && radius >= 1.2f && radius <= 36.0f &&
+                light_energy >= 0.015f && d_ref <= 185.0f) {
+                g_tls_rt_shadow_sidecar.entries.push_back({p_addr, 0.96f});
+            }
+        }
+
+        SyncLightQueueMaxFaces(48u);
+        PublishLocalShadowTimeSliceInfo({});
         return;
     }
 
