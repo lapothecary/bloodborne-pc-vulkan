@@ -127,7 +127,8 @@ bool VkRtAccelManager::IsActiveThisFrame() const noexcept {
     }
     return BbSettings::EffectiveRtBvhDebugMode() != 0 ||
            BbSettings::EffectiveRtShadowsMode() != 0 ||
-           BbSettings::EffectiveRtReflectionsMode() != 0;
+           BbSettings::EffectiveRtReflectionsMode() != 0 ||
+           BbSettings::EffectiveRtGiMode() != 0;
 }
 
 RtStatsSnapshot VkRtAccelManager::SnapshotStatsGlobal() noexcept {

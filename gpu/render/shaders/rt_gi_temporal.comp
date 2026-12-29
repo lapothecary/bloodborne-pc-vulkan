@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage 3C + 3D (v1.3.9-beta): Half-Res Checkerboard Bilateral Fill + 16-bit FP16 Temporal
+// Accumulation + Luminance Variance Moments (`RG16F`) for Hardware RT-GI & RTAO.
+//
+// Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & 16-bit HDR10 safe.
+#version 460
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint kFlagHistValid   = 1u << 0u;
+const uint kFlagFullHalfRes = 1u << 1u;
+
+layout(set = 0, binding = 0, std140) uniform RtGiDenoiseUbo {
+    vec4 reproject_row0;
+    vec4 reproject_row1;
+    vec4 reproject_row2;
+    vec4 cur_proj;
+    vec4 prev_proj;
+    vec4 jitter_params; // xy = cur_ju/v, zw = prev_ju/v
+    uvec4 dims;         // x=half_w, y=half_h, z=full_w, w=full_h
+    uvec4 ctrl;         // x=flags, y=parity, z=cam_speed_bits, w=max_history_bits
+    vec4 atrous;        // phi_luma, phi_normal, phi_depth, phi_ao
+    vec4 inv_dims;      // x=1/half_w, y=1/half_h, z=1/full_w, w=1/full_h
+} u;
+
+layout(set = 0, binding = 1) uniform texture2D tex_raw_gi;      // RGBA16F (rgb=GI, a=RTAO)
+layout(set = 0, binding = 2) uniform texture2D tex_prev_hist;   // RGBA16F
+layout(set = 0, binding = 3) uniform texture2D tex_prev_mom;    // RG16F (m1, m2)
+layout(set = 0, binding = 4) uniform utexture2D tex_curr_gbuf;  // R32Uint (z15 | oct12)
+layout(set = 0, binding = 5) uniform utexture2D tex_prev_gbuf;  // R32Uint (z15 | oct12 | len5)
+layout(set = 0, binding = 6) uniform sampler samp_point;
+layout(set = 0, binding = 7) uniform sampler samp_linear;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D dst_hist;
+layout(set = 0, binding = 9, rg16f) uniform writeonly image2D dst_mom;
+layout(set = 0, binding = 10, r32ui) uniform writeonly uimage2D dst_gbuf_len;
+
+vec3 oct_decode(vec2 f) {
+    vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    if (n.z < 0.0) {
+        const vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    const float l2 = dot(n, n);
+    return (l2 > 1e-12) ? (n * inversesqrt(l2)) : vec3(0.0, 1.0, 0.0);
+}
+
+bool unpack_gbuf(uint packed, out float out_z, out vec3 out_n, out float out_len) {
+    const uint z15 = packed & 0x7FFFu;
+    if (z15 == 0u) {
+        out_z = 0.0;
+        out_n = vec3(0.0, 1.0, 0.0);
+        out_len = 0.0;
+        return false;
+    }
+    const float t = float(z15 - 1u) * (1.0 / 32766.0);
+    out_z = 0.05 * exp2(t * 13.3219280949);
+    const vec2 oct = vec2(float((packed >> 15u) & 63u), float((packed >> 21u) & 63u)) * (2.0 / 63.0) - 1.0;
+    out_n = oct_decode(oct);
+    out_len = float((packed >> 27u) & 31u);
+    return (out_z > 0.01);
+}
+
+float luma3(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 tm_fwd(vec3 c) {
+    return c / (1.0 + luma3(max(c, vec3(0.0))));
+}
+
+vec3 tm_inv(vec3 c) {
+    const float l = luma3(max(c, vec3(0.0)));
+    return c / max(1.0 - l, 0.035);
+}
+
+void main() {
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x >= u.dims.x || px.y >= u.dims.y) {
+        return;
+    }
+
+    const vec2 uv = (vec2(px) + 0.5) * u.inv_dims.xy;
+    const uint raw_gbuf = textureLod(usampler2D(tex_curr_gbuf, samp_point), uv, 0.0).r;
+    float z_c, dummy_len;
+    vec3 N_c;
+    if (!unpack_gbuf(raw_gbuf, z_c, N_c, dummy_len)) {
+        imageStore(dst_hist, ivec2(px), vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(dst_mom, ivec2(px), vec4(0.0));
+        imageStore(dst_gbuf_len, ivec2(px), uvec4(0u));
+        return;
+    }
+
+    const bool full_half = (u.ctrl.x & kFlagFullHalfRes) != 0u;
+    const uint parity = u.ctrl.y & 1u;
+    const bool center_traced = full_half || (((px.x + px.y) & 1u) == parity);
+
+    // 1. Gather current sample (+ bilateral 4-tap checkerboard fill when Medium skipped center)
+    //    and 3x3 neighborhood stats in tone-mapped space for firefly-proof Salvi variance clamp.
+    vec4 curr_val = vec4(0.0, 0.0, 0.0, 1.0);
+    vec3 m1_tm = vec3(0.0);
+    vec3 m2_tm = vec3(0.0);
+    float ao_m1 = 0.0;
+    float ao_m2 = 0.0;
+    float n_stat = 0.0;
+
+    if (center_traced) {
+        curr_val = max(textureLod(sampler2D(tex_raw_gi, samp_point), uv, 0.0), vec4(0.0));
+        const vec3 c_tm = tm_fwd(curr_val.rgb);
+        m1_tm += c_tm;
+        m2_tm += c_tm * c_tm;
+        ao_m1 += curr_val.a;
+        ao_m2 += curr_val.a * curr_val.a;
+        n_stat += 1.0;
+    }
+
+    vec4 recon_acc = vec4(0.0);
+    float recon_w = 0.0;
+    const ivec2 offs[8] = ivec2[8](
+        ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1),
+        ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1)
+    );
+    const int n_taps = full_half ? 8 : 4;
+    for (int i = 0; i < n_taps; ++i) {
+        const ivec2 np = clamp(ivec2(px) + offs[i], ivec2(0), ivec2(u.dims.xy) - ivec2(1));
+        if (!full_half && (((uint(np.x) + uint(np.y)) & 1u) != parity)) {
+            continue;
+        }
+        const vec2 nuv = (vec2(np) + 0.5) * u.inv_dims.xy;
+        const uint ng = textureLod(usampler2D(tex_curr_gbuf, samp_point), nuv, 0.0).r;
+        float z_n, nl_dummy;
+        vec3 N_n;
+        if (!unpack_gbuf(ng, z_n, N_n, nl_dummy)) {
+            continue;
+        }
+        const float rel_dz = abs(z_n - z_c) / max(z_c, 0.25);
+        const float nd = max(dot(N_c, N_n), 0.0);
+        if (rel_dz > 0.14 || nd < 0.65) {
+            continue;
+        }
+        const vec4 sv = max(textureLod(sampler2D(tex_raw_gi, samp_point), nuv, 0.0), vec4(0.0));
+        const float w = exp(-rel_dz * rel_dz * 64.0) * (nd * nd * nd * nd);
+        if (!center_traced) {
+            recon_acc += vec4(tm_fwd(sv.rgb), sv.a) * w;
+            recon_w += w;
+        }
+        const vec3 s_tm = tm_fwd(sv.rgb);
+        m1_tm += s_tm;
+        m2_tm += s_tm * s_tm;
+        ao_m1 += sv.a;
+        ao_m2 += sv.a * sv.a;
+        n_stat += 1.0;
+    }
+
+    if (!center_traced) {
+        if (recon_w > 1e-5) {
+            const vec4 avg = recon_acc / recon_w;
+            curr_val = vec4(tm_inv(avg.rgb), clamp(avg.a, 0.0, 1.0));
+        } else {
+            curr_val = vec4(0.0, 0.0, 0.0, 1.0);
+        }
+    }
+
+    // 2. Camera Reprojection into Previous Frame Half-Res History (100% 16-bit FP16!)
+    vec4 out_hist = curr_val;
+    float out_m1 = luma3(curr_val.rgb);
+    float out_m2 = out_m1 * out_m1;
+    float out_len = 1.0;
+
+    if ((u.ctrl.x & kFlagHistValid) != 0u) {
+        const vec2 scene_uv = uv - u.jitter_params.xy;
+        const vec2 ndc_down = scene_uv * 2.0 - 1.0;
+        const vec3 pos_v = vec3(ndc_down.x * z_c / u.cur_proj.x,
+                                ndc_down.y * z_c / u.cur_proj.y, z_c);
+        const vec4 pv4 = vec4(pos_v, 1.0);
+        const vec3 prev_v = vec3(dot(u.reproject_row0, pv4),
+                                 dot(u.reproject_row1, pv4),
+                                 dot(u.reproject_row2, pv4));
+        if (prev_v.z > 0.05) {
+            const vec2 prev_ndc = vec2(prev_v.x * u.prev_proj.x, prev_v.y * u.prev_proj.y) / prev_v.z;
+            const vec2 prev_uv = prev_ndc * 0.5 + 0.5 + u.jitter_params.zw;
+            if (prev_uv.x > 0.002 && prev_uv.x < 0.998 &&
+                prev_uv.y > 0.002 && prev_uv.y < 0.998) {
+                // 2x2 bilinear geometry-validated history gather (zero temporal smearing across edges!)
+                const vec2 pcoord = prev_uv * vec2(u.dims.xy) - 0.5;
+                const ivec2 p0 = ivec2(floor(pcoord));
+                const vec2 pf = clamp(pcoord - vec2(p0), vec2(0.0), vec2(1.0));
+                const ivec2 pts[4] = ivec2[4](
+                    clamp(p0 + ivec2(0, 0), ivec2(0), ivec2(u.dims.xy) - ivec2(1)),
+                    clamp(p0 + ivec2(1, 0), ivec2(0), ivec2(u.dims.xy) - ivec2(1)),
+                    clamp(p0 + ivec2(0, 1), ivec2(0), ivec2(u.dims.xy) - ivec2(1)),
+                    clamp(p0 + ivec2(1, 1), ivec2(0), ivec2(u.dims.xy) - ivec2(1))
+                );
+                const float bw[4] = float[4](
+                    (1.0 - pf.x) * (1.0 - pf.y), pf.x * (1.0 - pf.y),
+                    (1.0 - pf.x) * pf.y,         pf.x * pf.y
+                );
+
+                vec4 h_acc = vec4(0.0);
+                vec2 mom_acc = vec2(0.0);
+                float len_acc = 0.0;
+                float w_acc = 0.0;
+                for (int i = 0; i < 4; ++i) {
+                    const vec2 puv = (vec2(pts[i]) + 0.5) * u.inv_dims.xy;
+                    const uint pg = textureLod(usampler2D(tex_prev_gbuf, samp_point), puv, 0.0).r;
+                    float z_p, l_p;
+                    vec3 N_p;
+                    if (!unpack_gbuf(pg, z_p, N_p, l_p) || l_p < 0.5) {
+                        continue;
+                    }
+                    const float rel_dz = abs(z_p - prev_v.z) / max(prev_v.z, 0.25);
+                    const float nd = max(dot(N_c, N_p), 0.0);
+                    if (rel_dz > 0.10 || nd < 0.80) {
+                        continue;
+                    }
+                    const float w = bw[i] * exp(-rel_dz * rel_dz * 80.0) * (nd * nd);
+                    const vec4 hv = max(textureLod(sampler2D(tex_prev_hist, samp_point), puv, 0.0), vec4(0.0));
+                    const vec2 mv = max(textureLod(sampler2D(tex_prev_mom, samp_point), puv, 0.0).rg, vec2(0.0));
+                    h_acc += hv * w;
+                    mom_acc += mv * w;
+                    len_acc += l_p * w;
+                    w_acc += w;
+                }
+
+                if (w_acc > 0.05) {
+                    vec4 prev_hist = h_acc / w_acc;
+                    const vec2 prev_mom = mom_acc / w_acc;
+                    const float prev_len = len_acc / w_acc;
+
+                    // Soft Salvi neighborhood clamp (wider on GI than reflections so 1-spp bounce
+                    // converges smoothly without dark bias, tighter during camera motion).
+                    if (n_stat >= 2.0) {
+                        const vec3 mean_tm = m1_tm / n_stat;
+                        const vec3 var_tm = max(m2_tm / n_stat - mean_tm * mean_tm, vec3(0.0));
+                        const vec3 sig_tm = sqrt(var_tm) + vec3(0.035);
+                        const float cam_spd = uintBitsToFloat(u.ctrl.z);
+                        const float k_box = mix(3.2, 1.8, clamp(cam_spd * 3.0, 0.0, 1.0));
+                        const vec3 ph_tm = clamp(tm_fwd(prev_hist.rgb),
+                                                 max(mean_tm - sig_tm * k_box, vec3(0.0)),
+                                                 min(mean_tm + sig_tm * k_box, vec3(0.965)));
+                        prev_hist.rgb = tm_inv(ph_tm);
+
+                        const float ao_mean = ao_m1 / n_stat;
+                        const float ao_sig = sqrt(max(ao_m2 / n_stat - ao_mean * ao_mean, 0.0)) + 0.06;
+                        prev_hist.a = clamp(prev_hist.a,
+                                            clamp(ao_mean - ao_sig * k_box, 0.0, 1.0),
+                                            clamp(ao_mean + ao_sig * k_box, 0.0, 1.0));
+                    }
+
+                    const float max_hist = uintBitsToFloat(u.ctrl.w);
+                    out_len = min(prev_len + 1.0, max_hist);
+                    const float alpha = max(1.0 / out_len, 1.0 / max_hist);
+                    // On untraced Medium checkerboard pixels, weight history higher so jitter stays 0!
+                    const float eff_alpha = center_traced ? alpha : (alpha * 0.35);
+                    out_hist = mix(prev_hist, curr_val, eff_alpha);
+
+                    const float cur_l = luma3(curr_val.rgb);
+                    out_m1 = mix(prev_mom.x, cur_l, eff_alpha);
+                    out_m2 = mix(prev_mom.y, cur_l * cur_l, eff_alpha);
+                }
+            }
+        }
+    }
+
+    const uint len5 = clamp(uint(floor(out_len + 0.5)), 1u, 31u);
+    const uint out_gbuf = (raw_gbuf & 0x07FFFFFFu) | (len5 << 27u);
+
+    imageStore(dst_hist, ivec2(px), vec4(max(out_hist.rgb, vec3(0.0)), clamp(out_hist.a, 0.0, 1.0)));
+    imageStore(dst_mom, ivec2(px), vec4(out_m1, out_m2, 0.0, 0.0));
+    imageStore(dst_gbuf_len, ivec2(px), uvec4(out_gbuf));
+}

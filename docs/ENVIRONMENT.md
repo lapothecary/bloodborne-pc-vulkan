@@ -100,6 +100,8 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_REACTIVE_SCALE` | reactive mask scale (the menu's) |
 | `BB_REACTIVE_THRESHOLD` | reactive mask threshold (the menu's) |
 | `BB_RENDER_RES` | =WxH: render resolution through the startup patch (compatibility) |
+| `BB_RT_GI` | =0 / off / medium / high (or 0..2): Hardware RTAO + Hardware RT-GI (default 0; =0 acts as hard kill-switch) |
+| `BB_RT_GI_INTENSITY` | =0.20..2.00: Hardware RT-GI indirect bounce intensity multiplier (default 1.00) |
 | `BB_RT_REFLECTIONS` | =0 / off / medium / high (or 0..2): Hardware Ray-Traced Reflections (default 0; =0 acts as hard kill-switch) |
 | `BB_RT_SHADOWS` | =0 / off / medium / high (or 0..2): Hardware Ray-Traced Shadows for Moon and unlimited local lights (default 0; =0 acts as hard kill-switch) |
 | `BB_SAVE_LOG` | =1: the log and frame statistics also kept in logs/ |
@@ -641,6 +643,11 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_RE_ZERO_VIRTUAL` | =1: virtual inputs fed from the right stick's X get 0 |
 | `BB_RING_REASONS` | set: why small read-only bindings were not copied, per 5 s |
 | `BB_RT_CUTOUT_OPAQUE` | =1: treat alpha-cutout candidates as opaque in RT shadow passes (bisects any-hit bindless cost) |
+| `BB_RT_GI_AO_DARKEN` | =0: disable multiplicative RTAO crevice darkening in rt_gi_composite.frag |
+| `BB_RT_GI_ATROUS` | =0: bypass spatial A-Trous filtering in RT-GI denoiser |
+| `BB_RT_GI_PIPELINE_STATS` | =1: log VK_KHR_pipeline_executable_properties register/spill statistics for RT-GI compute pipelines |
+| `BB_RT_GI_TEMPORAL` | =0: disable temporal accumulation in RT-GI denoiser |
+| `BB_RT_GI_TRACE` | =0: run rt_gi_trace.comp without firing rayQueryEXT (bisects shading vs BVH cost) |
 | `BB_RT_LOCAL_MAX_RAYS` | =1..2: override max local RT shadow rays per active pixel at runtime |
 | `BB_RT_LOCAL_TRACE` | =0: run rt_shadows_local.comp cluster loop without firing rayQueryEXT (bisects shading vs BVH cost) |
 | `BB_RT_MOON_HYBRID` | =0/1 (default 1): enable Hybrid CSM Moon pre-classification before Moon RT rays |

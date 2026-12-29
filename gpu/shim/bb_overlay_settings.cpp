@@ -39,6 +39,7 @@
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_gpu_skinning.h"
 #include "render/vk_rt_accel.h"
+#include "render/vk_rt_gi.h"
 #include "render/vk_rt_reflections.h"
 #include "render/vk_rt_shadows.h"
 #include "render/vk_shadow_mdi.h"
@@ -1253,10 +1254,15 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
             "0.00 мс и 0 Б VRAM при Выкл)."));
     }
     {
+        const auto rt_stats = Vulkan::VkRtAccelManager::SnapshotStatsGlobal();
+        const int rt_gi_cur = BbSettings::EffectiveRtGiMode();
+        const bool ssgi_overridden = (rt_gi_cur > 0);
         int ssgi_pct = BbSettings::EffectiveSsgiPercent();
-        const char* ssgi_fmt = (ssgi_pct == 0)
-                                   ? BbSettings::MenuText("%d%% (Off)", "%d%% (Выкл)")
-                                   : "%d%%";
+        const char* ssgi_fmt =
+            ssgi_overridden
+                ? BbSettings::MenuText("Superseded by RT GI", "Заменено на RT GI")
+                : ((ssgi_pct == 0) ? BbSettings::MenuText("%d%% (Off)", "%d%% (Выкл)") : "%d%%");
+        ImGui::BeginDisabled(ssgi_overridden);
         if (ImGui::SliderInt(
                 BbSettings::MenuText("Screen-Space GI (SSGI)", "Отражённый свет (SSGI)"),
                 &ssgi_pct, BbSettings::SsgiPercentMin, BbSettings::SsgiPercentMax, ssgi_fmt)) {
@@ -1267,11 +1273,58 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
             BbSettings::SetSsgiPercent(snapped);
             MarkDirty();
         }
+        ImGui::EndDisabled();
         Hint(BbSettings::MenuText(
-            "Horizon-based indirect bounce lighting (SSGI v3.5, 0% = Off, default 100%, up to 200%, step 10%): "
-            "warm fire, lanterns, and moonlit sky softly bounce onto cobblestones, arches, and cloaks.",
-            "Горизонтно-окклюзионный отражённый свет (SSGI v3.5, 0% — выкл, станд. 100%, до 200%, шаг 10%): "
-            "тёплый свет костров, фонарей и неба мягко отражается на камнях, стенах и плаще."));
+            "Horizon-based indirect bounce lighting (SSGI v3.5, 0% = Off, default 100%, up to 200%, step 10%; "
+            "automatically replaced when RT GI & AO is active).",
+            "Горизонтно-окклюзионный отражённый свет (SSGI v3.5, 0% — выкл, станд. 100%, до 200%, шаг 10%; "
+            "автоматически заменяется при включённом RT GI & AO)."));
+
+        const char* rt_gi_labels[3] = {
+            BbSettings::MenuText("Off", "Выкл"),
+            BbSettings::MenuText("Medium (Half-Res Fast RT)", "Средние (Half-Res Быстрый RT)"),
+            BbSettings::MenuText("High (Full RT + 2-spp RTAO)", "Высокие (Полный RT + 2-spp RTAO)"),
+        };
+        const bool rt_gi_disabled = !rt_stats.hw_supported;
+        const char* rt_gi_preview =
+            rt_gi_disabled ? BbSettings::MenuText("Off (No HW RT)", "Выкл (Нет HW RT)")
+                           : rt_gi_labels[rt_gi_cur];
+        ImGui::BeginDisabled(rt_gi_disabled);
+        if (ImGui::BeginCombo(
+                BbSettings::MenuText("RT GI & AO (Hardware Ray Tracing)",
+                                     "RT Глобальное освещение и AO"),
+                rt_gi_preview)) {
+            for (int k = 0; k < 3; ++k) {
+                if (ImGui::Selectable(rt_gi_labels[k], rt_gi_cur == k)) {
+                    BbSettings::SetRtGiMode(k);
+                    BbSettings::Save();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        if (rt_gi_cur > 0) {
+            int gi_pct = BbSettings::EffectiveRtGiIntensityPercent();
+            if (ImGui::SliderInt(
+                    BbSettings::MenuText("RT GI bounce intensity", "Интенсивность отскока RT GI"),
+                    &gi_pct, BbSettings::RtGiIntensityPercentMin,
+                    BbSettings::RtGiIntensityPercentMax, "%d%%")) {
+                const int snapped = std::clamp(
+                    ((gi_pct + BbSettings::RtGiIntensityPercentStep / 2) /
+                     BbSettings::RtGiIntensityPercentStep) *
+                        BbSettings::RtGiIntensityPercentStep,
+                    BbSettings::RtGiIntensityPercentMin, BbSettings::RtGiIntensityPercentMax);
+                BbSettings::SetRtGiIntensityPercent(snapped);
+                MarkDirty();
+            }
+        }
+        ImGui::EndDisabled();
+        Hint(BbSettings::MenuText(
+            "360-degree hardware ray-traced diffuse Global Illumination + world-space RTAO "
+            "(bounces Moonlight, clockface, bonfires, torches & lanterns around corners and behind camera, "
+            "deepens crevices with zero screen-edge fade, preserves Hunter readability; 0.00 ms / 0 B VRAM when Off).",
+            "Аппаратное 360° глобальное освещение (RT-GI) + мировое затенение (RTAO): физический отскок света "
+            "Луны, циферблата, костров, факелов и фонарей даже за спиной камеры и за углами, глубокие тени в щелях "
+            "без пропадания у краёв экрана (0.00 мс и 0 Б VRAM при Выкл)."));
     }
     {
         const char* vf_labels[3] = {
@@ -2567,6 +2620,20 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     &rt_rf_dbg, rt_rf_dbg_items, 4)) {
                 BbSettings::SetRtReflectionsDebugMode(rt_rf_dbg);
             }
+            int rt_gi_dbg = BbSettings::EffectiveRtGiDebugMode();
+            const char* rt_gi_dbg_items[] = {
+                BbSettings::MenuText("Off", "Выкл"),
+                BbSettings::MenuText("Final (No DoF)", "Итоговый рендер (Без DoF)"),
+                BbSettings::MenuText("RT-GI Irradiance Only", "Только отскок RT-GI"),
+                BbSettings::MenuText("Hardware RTAO Only", "Только аппаратное RTAO"),
+                BbSettings::MenuText("Split (Left: RTAO | Right: RT-GI)",
+                                     "Сплит (Слева: RTAO | Справа: RT-GI)"),
+            };
+            if (ImGui::Combo(
+                    BbSettings::MenuText("RT GI & AO Debug View", "Отладка RT-GI и RTAO"),
+                    &rt_gi_dbg, rt_gi_dbg_items, 5)) {
+                BbSettings::SetRtGiDebugMode(rt_gi_dbg);
+            }
             ImGui::EndDisabled();
             Hint(BbSettings::MenuText(
                 "Developer RT BVH X-Ray (0.00 ms / 0 B VRAM when Off). Inspects Static World BLAS, "
@@ -2611,6 +2678,17 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     rt_rf.shade_off_ms, rt_rf.temporal_ms, rt_rf.atrous_ms, rt_rf.composite_ms,
                     rt_rf.rt_fallback_pct, rt_rf.ssr_hits, rt_rf.rt_screen_reuse,
                     rt_rf.rt_offscreen_hits, rt_rf.sky_misses, rf_mib);
+            }
+            const auto rt_gi = Vulkan::VkRtGiPass::SnapshotStatsGlobal();
+            if (rt_gi.active || rt_gi.vram_bytes > 0u) {
+                const double gi_mib = static_cast<double>(rt_gi.vram_bytes) / (1024.0 * 1024.0);
+                const char* gi_tag = (rt_gi.mode >= 2u) ? "High" : "Med";
+                ImGui::TextDisabled(
+                    "RT GI+AO [%s]: %.2f ms (Pre %.2f / Tr %.2f / Tp %.2f / AT %.2f / Cp %.2f) | "
+                    "Rays %u (Scr %u / Off %u / Sky %u) | AO %.0f%% | VRAM: %.1f MiB",
+                    gi_tag, rt_gi.total_ms, rt_gi.pre_ms, rt_gi.trace_ms, rt_gi.temporal_ms,
+                    rt_gi.atrous_ms, rt_gi.composite_ms, rt_gi.traced_rays, rt_gi.screen_hits,
+                    rt_gi.offscreen_hits, rt_gi.sky_misses, rt_gi.ao_occluded_pct, gi_mib);
             }
         }
         ImGui::Spacing();

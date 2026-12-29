@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage 3C + 3D (v1.3.9-beta): Variance-Guided 3x3 Edge-Stopping A-Trous Wavelet Denoiser
+// for Half-Res Hardware RT-GI (.rgb) & World-Space RTAO (.a).
+//
+// Reads compact L1-resident `R32Uint` packed G-Buffer (`z15 | oct_n12 | len5`) + `RG16F` moments.
+// Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & 16-bit HDR10 safe.
+#version 460
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint kFlagSkipAtrous = 1u << 2u;
+
+layout(set = 0, binding = 0, std140) uniform RtGiDenoiseUbo {
+    vec4 reproject_row0;
+    vec4 reproject_row1;
+    vec4 reproject_row2;
+    vec4 cur_proj;
+    vec4 prev_proj;
+    vec4 jitter_params;
+    uvec4 dims;         // x=half_w, y=half_h, z=full_w, w=full_h
+    uvec4 ctrl;         // x=flags, y=parity, z=cam_speed_bits, w=max_history_bits
+    vec4 atrous;        // phi_luma, phi_normal, phi_depth, phi_ao
+    vec4 inv_dims;      // x=1/half_w, y=1/half_h, z=1/full_w, w=1/full_h
+} u;
+
+layout(set = 0, binding = 1) uniform texture2D tex_src_gi;    // RGBA16F
+layout(set = 0, binding = 2) uniform texture2D tex_mom;       // RG16F
+layout(set = 0, binding = 3) uniform utexture2D tex_gbuf_len; // R32Uint
+layout(set = 0, binding = 4) uniform sampler samp_point;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D dst_gi;
+
+layout(push_constant) uniform RtGiAtrousPush {
+    int step_size;
+    uint pass_idx;
+    uint pad0;
+    uint pad1;
+} pc;
+
+vec3 oct_decode(vec2 f) {
+    vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    if (n.z < 0.0) {
+        const vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    const float l2 = dot(n, n);
+    return (l2 > 1e-12) ? (n * inversesqrt(l2)) : vec3(0.0, 1.0, 0.0);
+}
+
+bool unpack_gbuf(uint packed, out float out_z, out vec3 out_n, out float out_len) {
+    const uint z15 = packed & 0x7FFFu;
+    if (z15 == 0u) {
+        out_z = 0.0;
+        out_n = vec3(0.0, 1.0, 0.0);
+        out_len = 0.0;
+        return false;
+    }
+    const float t = float(z15 - 1u) * (1.0 / 32766.0);
+    out_z = 0.05 * exp2(t * 13.3219280949);
+    const vec2 oct = vec2(float((packed >> 15u) & 63u), float((packed >> 21u) & 63u)) * (2.0 / 63.0) - 1.0;
+    out_n = oct_decode(oct);
+    out_len = float((packed >> 27u) & 31u);
+    return (out_z > 0.01);
+}
+
+float luma3(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x >= u.dims.x || px.y >= u.dims.y) {
+        return;
+    }
+
+    const vec2 uv = (vec2(px) + 0.5) * u.inv_dims.xy;
+    const vec4 c_val = max(textureLod(sampler2D(tex_src_gi, samp_point), uv, 0.0), vec4(0.0));
+    if ((u.ctrl.x & kFlagSkipAtrous) != 0u) {
+        imageStore(dst_gi, ivec2(px), c_val);
+        return;
+    }
+
+    const uint g_c = textureLod(usampler2D(tex_gbuf_len, samp_point), uv, 0.0).r;
+    float z_c, h_len;
+    vec3 N_c;
+    if (!unpack_gbuf(g_c, z_c, N_c, h_len)) {
+        imageStore(dst_gi, ivec2(px), vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    const vec2 mom = max(textureLod(sampler2D(tex_mom, samp_point), uv, 0.0).rg, vec2(0.0));
+    const float var_l = max(mom.y - mom.x * mom.x, 0.0);
+    // Boost spatial blur gracefully on freshly disoccluded pixels (`h_len <= 4`), then tighten!
+    const float hist_boost = mix(2.2, 1.0, clamp((h_len - 1.0) * 0.25, 0.0, 1.0));
+    const float sigma_l = max(u.atrous.x * sqrt(var_l + 1e-4) * hist_boost, 0.06);
+    const float phi_n = u.atrous.y;
+    const float inv_phi_z = 1.0 / max(u.atrous.z * float(pc.step_size), 1e-4);
+    const float c_lum = luma3(c_val.rgb);
+
+    // 3x3 Gaussian-B-spline kernel (`[1/4, 1/8, 1/16]`) at stride `pc.step_size` (`1, 2, 4`).
+    const float kw[3] = float[3](0.25, 0.125, 0.0625);
+    vec4 acc = c_val * kw[0];
+    float w_sum = kw[0];
+    const ivec2 max_p = ivec2(u.dims.xy) - ivec2(1);
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            const ivec2 np = clamp(ivec2(px) + ivec2(dx, dy) * pc.step_size, ivec2(0), max_p);
+            const vec2 nuv = (vec2(np) + 0.5) * u.inv_dims.xy;
+            const uint g_n = textureLod(usampler2D(tex_gbuf_len, samp_point), nuv, 0.0).r;
+            float z_n, nl_dummy;
+            vec3 N_n;
+            if (!unpack_gbuf(g_n, z_n, N_n, nl_dummy)) {
+                continue;
+            }
+            const float rel_dz = abs(z_n - z_c) / max(z_c, 0.25);
+            const float nd = max(dot(N_c, N_n), 0.0);
+            if (rel_dz > 0.18 || nd < 0.45) {
+                continue;
+            }
+            const vec4 sv = max(textureLod(sampler2D(tex_src_gi, samp_point), nuv, 0.0), vec4(0.0));
+            const float dl = abs(luma3(sv.rgb) - c_lum);
+            const float w_z = exp(-rel_dz * inv_phi_z);
+            const float w_n = pow(nd, phi_n);
+            const float w_l = exp(-dl / sigma_l);
+            const float k = kw[abs(dx) + abs(dy)];
+            const float w = k * w_z * w_n * w_l;
+            acc += sv * w;
+            w_sum += w;
+        }
+    }
+
+    const vec4 out_val = acc / max(w_sum, 1e-5);
+    imageStore(dst_gi, ivec2(px), vec4(max(out_val.rgb, vec3(0.0)), clamp(out_val.a, 0.0, 1.0)));
+}

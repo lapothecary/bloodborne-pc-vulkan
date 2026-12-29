@@ -66,6 +66,7 @@ GPU_TESTS=(
     rt-accel-test
     rt-shadows-test
     rt-reflections-test
+    rt-gi-test
     gpu-skinning-test
 )
 

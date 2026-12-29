@@ -818,6 +818,18 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         } else {
             v.rt_reflections = BbSettings::ClampRtReflectionsMode(i);
         }
+    } else if (key == "rt_gi") {
+        if (value == "0" || value == "off" || value == "false") {
+            v.rt_gi = 0;
+        } else if (value == "2" || value == "high" || value == "full") {
+            v.rt_gi = 2;
+        } else if (value == "1" || value == "medium" || value == "on" || value == "true") {
+            v.rt_gi = 1;
+        } else {
+            v.rt_gi = BbSettings::ClampRtGiMode(i);
+        }
+    } else if (key == "rt_gi_intensity") {
+        v.rt_gi_intensity = std::clamp(f, 0.20f, 2.00f);
     } else if (key == "native_postfx") {
         v.native_postfx = (value != "0" && value != "false" && value != "off");
     } else if (key == "fire_heat_haze") {
@@ -1502,6 +1514,8 @@ void Load() {
         {"BB_SSGI", "ssgi_enabled"},                {"BB_VOLUMETRIC_FOG", "volumetric_fog"},
         {"BB_RT_SHADOWS", "rt_shadows"},
         {"BB_RT_REFLECTIONS", "rt_reflections"},
+        {"BB_RT_GI", "rt_gi"},
+        {"BB_RT_GI_INTENSITY", "rt_gi_intensity"},
         {"BB_NATIVE_POSTFX", "native_postfx"},
         {"BB_FIRE_HEAT_HAZE", "fire_heat_haze"},
         {"BB_REALISTIC_FIRE_FLICKER", "realistic_fire_flicker"},
@@ -2056,6 +2070,13 @@ void Save() {
     put("rt_shadows", std::to_string(BbSettings::ClampRtShadowsMode(v.rt_shadows.load())));
     put("rt_reflections",
         std::to_string(BbSettings::ClampRtReflectionsMode(v.rt_reflections.load())));
+    put("rt_gi", std::to_string(BbSettings::ClampRtGiMode(v.rt_gi.load())));
+    {
+        char gi_buf[16];
+        std::snprintf(gi_buf, sizeof(gi_buf), "%.2f",
+                      double(std::clamp(v.rt_gi_intensity.load(), 0.20f, 2.00f)));
+        put("rt_gi_intensity", gi_buf);
+    }
     put("fire_heat_haze", flag(v.fire_heat_haze.load()));
     put("realistic_fire_flicker", flag(v.realistic_fire_flicker.load()));
     auto put_light_scale = [&](const char* k, float val) {

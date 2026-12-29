@@ -38,6 +38,7 @@ class CommandProcessor;
 #include "render/scheduler.h"
 #include "render/vk_native_ssr.h"
 #include "render/vk_rt_accel.h"
+#include "render/vk_rt_gi.h"
 #include "render/vk_rt_reflections.h"
 #include "render/vk_rt_shadows.h"
 #include "render/vk_volumetric_fog.h"
@@ -2022,7 +2023,8 @@ private:
     bool gpu_skinning_pass_enabled_{false};
     std::unique_ptr<VkRtAccelManager> rt_accel;                       ///< Stage 2 (v1.3.9) Hardware RT BLAS/TLAS & BVH Debug View
     std::unique_ptr<VkRtShadowsPass> rt_shadows;                      ///< Stage 3A (v1.3.9) Hardware RT Moon & Unlimited Local Shadows
-    std::unique_ptr<VkRtReflectionsPass> rt_reflections;              ///< Stage 3B (v1.3.9) Hardware RT Reflections (Hybrid SSR+RT / Full RT)
+    std::unique_ptr<VkRtReflectionsPass> rt_reflections;              ///< Stage 3B (v1.3.9) Hardware RT Reflections (Adaptive RT / Full RT)
+    std::unique_ptr<VkRtGiPass> rt_gi;                                ///< Stage 3C+3D (v1.3.9) Hardware RTAO + Hardware RT-GI
     VideoCore::ImageId clustered_ssao_target_id_{};
     u64 clustered_ssao_target_uid_{0u};
     VideoCore::SubresourceRange clustered_ssao_target_range_{};

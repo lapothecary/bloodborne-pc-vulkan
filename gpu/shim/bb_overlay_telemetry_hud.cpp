@@ -35,6 +35,7 @@
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_gpu_skinning.h"
 #include "render/vk_rt_accel.h"
+#include "render/vk_rt_gi.h"
 #include "render/vk_rt_reflections.h"
 #include "render/vk_rt_shadows.h"
 #include "render/vk_shadow_mdi.h"
@@ -2245,6 +2246,21 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                     rt_rf.rt_offscreen_hits, rt_rf.sky_misses,
                     static_cast<double>(rt_rf.vram_bytes) / (1024.0 * 1024.0));
                 hud_text += rf_line;
+            }
+            const auto rt_gi = Vulkan::VkRtGiPass::SnapshotStatsGlobal();
+            if (rt_gi.active || rt_gi.vram_bytes > 0u) {
+                const char* mode_s =
+                    (rt_gi.mode >= 2u) ? "High" : (rt_gi.mode == 1u ? "Medium" : "Off");
+                char gi_line[320];
+                std::snprintf(
+                    gi_line, sizeof(gi_line),
+                    "RT GI+AO [%s]: %.2f ms (Pre/Tr/Tp/AT/Cmp %.2f/%.2f/%.2f/%.2f/%.2f) | "
+                    "Rays %u [Scr %u Off %u Sky %u] | AO %.0f%% | %.1f MiB\n",
+                    mode_s, rt_gi.total_ms, rt_gi.pre_ms, rt_gi.trace_ms, rt_gi.temporal_ms,
+                    rt_gi.atrous_ms, rt_gi.composite_ms, rt_gi.traced_rays, rt_gi.screen_hits,
+                    rt_gi.offscreen_hits, rt_gi.sky_misses, rt_gi.ao_occluded_pct,
+                    static_cast<double>(rt_gi.vram_bytes) / (1024.0 * 1024.0));
+                hud_text += gi_line;
             }
         }
         static const bool explicit_hud_file = [] {
@@ -4666,6 +4682,22 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
                     static_cast<double>(rt_rf.vram_bytes) / (1024.0 * 1024.0));
             } else {
                 AppendLogFmt(out, "[RTRefl] mode=OFF (0.00 ms | 0.0 MiB)\n");
+            }
+            const auto rt_gi = Vulkan::VkRtGiPass::SnapshotStatsGlobal();
+            if (rt_gi.active || rt_gi.vram_bytes > 0u) {
+                const char* mode_s =
+                    (rt_gi.mode >= 2u) ? "High" : (rt_gi.mode == 1u ? "Medium" : "Off");
+                AppendLogFmt(
+                    out,
+                    "[RTGI] mode=%s | %.2f ms (Pre=%.2f Trace=%.2f Temp=%.2f AT=%.2f Comp=%.2f | cpu=%.2f) | "
+                    "Rays=%u [Scr=%u Off=%u Sky=%u] | AO=%.1f%% | VRAM=%.1f MiB\n",
+                    mode_s, rt_gi.total_ms, rt_gi.pre_ms, rt_gi.trace_ms, rt_gi.temporal_ms,
+                    rt_gi.atrous_ms, rt_gi.composite_ms, rt_gi.cpu_ms, rt_gi.traced_rays,
+                    rt_gi.screen_hits, rt_gi.offscreen_hits, rt_gi.sky_misses,
+                    rt_gi.ao_occluded_pct,
+                    static_cast<double>(rt_gi.vram_bytes) / (1024.0 * 1024.0));
+            } else {
+                AppendLogFmt(out, "[RTGI] mode=OFF (0.00 ms | 0.0 MiB)\n");
             }
         }
     }

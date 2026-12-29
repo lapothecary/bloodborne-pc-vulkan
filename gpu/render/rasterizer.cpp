@@ -1697,6 +1697,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         instance, scheduler, *rt_accel, bindless_registry.get(), &pipeline_cache);
     rt_reflections = std::make_unique<VkRtReflectionsPass>(
         instance, scheduler, runtime, *rt_accel, bindless_registry.get(), &pipeline_cache);
+    rt_gi = std::make_unique<VkRtGiPass>(
+        instance, scheduler, runtime, *rt_accel, bindless_registry.get(), &pipeline_cache);
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         // work_semaphore.NextTick() has already advanced CurrentTick() to (submitted + 1).
         // Pin BufferCache's active recording tick to `submitted` while pre-submit buffer copies
@@ -3737,6 +3739,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         if (rt_reflections) {
             rt_reflections->ProcessFrameMaintenance();
+        }
+        if (rt_gi) {
+            rt_gi->ProcessFrameMaintenance();
         }
         if (rt_accel) {
             rt_accel->ProcessFrameMaintenance();
@@ -6261,7 +6266,52 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     }
                 }
             };
-            if (s.ssgi_enabled.load(std::memory_order_relaxed) &&
+            const int rt_gi_mode =
+                (rt_gi && rt_accel && rt_accel->IsHardwareSupported())
+                    ? BbSettings::EffectiveRtGiMode()
+                    : 0;
+            if (rt_gi_mode > 0 && state.color_attachments[0].image_view &&
+                comp_img_count == 6u && native_ssr_inputs.valid &&
+                native_ssr_inputs.normal_view) {
+                ensure_color_ro(comp_ps_imgs[0], comp_ps_layouts[0]);
+                ensure_color_ro(comp_ps_imgs[2], comp_ps_layouts[2]);
+                for (u32 ci = 0u; ci < comp_img_count; ++ci) {
+                    if (comp_ps_imgs[ci] == native_ssr_inputs.normal_view) {
+                        native_ssr_inputs.normal_layout = comp_ps_layouts[ci];
+                    }
+                }
+                ensure_color_ro(native_ssr_inputs.normal_view, native_ssr_inputs.normal_layout,
+                                native_ssr_inputs.img_ids[2], native_ssr_inputs.img_uids[2]);
+                RtGiFrameInputs gi_in{};
+                gi_in.g0_view = comp_ps_imgs[0];
+                gi_in.g0_layout = comp_ps_layouts[0];
+                gi_in.depth_view = comp_ps_imgs[1];
+                gi_in.depth_layout = comp_ps_layouts[1];
+                gi_in.g2_view = comp_ps_imgs[2];
+                gi_in.g2_layout = comp_ps_layouts[2];
+                gi_in.normal_view = native_ssr_inputs.normal_view;
+                gi_in.normal_layout = native_ssr_inputs.normal_layout;
+                if (volfog_dir_capture_.valid && volfog_dir_capture_.ssbo1_info.buffer) {
+                    gi_in.dir_ssbo_info = volfog_dir_capture_.ssbo1_info;
+                    gi_in.dir_d0_dword_offset = volfog_dir_capture_.d0_dword_offset;
+                    gi_in.dir_valid = true;
+                }
+                if (ps_info_sort->buffers.size() >= 1u && !buffer_infos.empty() &&
+                    buffer_infos[0].buffer) {
+                    gi_in.fog_ssbo_info = buffer_infos[0];
+                    gi_in.fog_d0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
+                    gi_in.fog_valid = true;
+                }
+                gi_in.clustered_lights = clustered_light_pass.get();
+                gi_in.cam = camera_motion ? camera_motion->SnapshotForSsr()
+                                          : CameraMotion::SsrCameraSnapshot{};
+                gi_in.intensity = BbSettings::EffectiveRtGiIntensity();
+                (void)rt_gi->Execute(cb0_img, state.color_attachments[0].image_view, gi_in,
+                                     rt_gi_mode, proxy_img, proxy_w, proxy_h);
+                InvalidateBoundGraphicsState();
+                last_begin_memo_hit = false;
+                begin_memo.valid = false;
+            } else if (s.ssgi_enabled.load(std::memory_order_relaxed) &&
                 state.color_attachments[0].image_view && ps_info_sort->buffers.size() >= 2u &&
                 buffer_infos.size() >= 2u && comp_img_count == 6u) {
                 ensure_color_ro(comp_ps_imgs[0], comp_ps_layouts[0]);
@@ -7246,7 +7296,8 @@ void Rasterizer::MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline,
         (native_ssr && BbSettings::EffectiveSsrMode() > 0) ||
         (rt_reflections && BbSettings::EffectiveRtReflectionsMode() > 0);
     const bool need_ssgi =
-        native_postfx && BbSettings::Get().ssgi_enabled.load(std::memory_order_relaxed);
+        (native_postfx && BbSettings::Get().ssgi_enabled.load(std::memory_order_relaxed)) ||
+        (rt_gi && BbSettings::EffectiveRtGiMode() > 0);
     const bool need_csm_nrm = Shader::Backend::SPIRV::NativeShadersEnabled();
     const bool need_clustered = clustered_light_pass_enabled_;
     if (!pipeline || (!need_ssr && !need_ssgi && !need_csm_nrm && !need_clustered) ||
@@ -7419,7 +7470,8 @@ void Rasterizer::MaybeCaptureVolFogDirLightInputs(const GraphicsPipeline* pipeli
                                                   const RenderState& state) {
     const bool want_dir =
         (volumetric_fog && BbSettings::EffectiveVolumetricFogMode() > 0) ||
-        (rt_reflections && BbSettings::EffectiveRtReflectionsMode() > 0);
+        (rt_reflections && BbSettings::EffectiveRtReflectionsMode() > 0) ||
+        (rt_gi && BbSettings::EffectiveRtGiMode() > 0);
     if (!want_dir || !pipeline || state.num_color_attachments == 0u || !cb_descs[0].first) {
         return;
     }
@@ -9209,6 +9261,9 @@ void Rasterizer::NoteFrameStart() {
     }
     if (rt_reflections) {
         rt_reflections->OnFrameStart();
+    }
+    if (rt_gi) {
+        rt_gi->OnFrameStart();
     }
     clustered_ssao_captured_this_frame_ = false;
     clustered_ssao_prepared_this_frame_ = false;

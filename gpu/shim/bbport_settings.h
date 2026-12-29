@@ -547,8 +547,13 @@ struct Values {
     /// 0 = Off [default, 0.00 ms / 0 B VRAM], 1 = Medium (Half-Res Fast RT), 2 = High (Full-Res Precision RT).
     std::atomic<int> rt_shadows{0};
     /// Stage 3B Hardware Ray-Traced Reflections (supersedes standard SSR when active):
-    /// 0 = Off [default, 0.00 ms / 0 B VRAM], 1 = Medium (Hybrid SSR+RT), 2 = High (Full RT).
+    /// 0 = Off [default, 0.00 ms / 0 B VRAM], 1 = Medium (Adaptive Fast RT), 2 = High (Full RT).
     std::atomic<int> rt_reflections{0};
+    /// Stage 3C+3D Hardware RTAO + Hardware RT-GI (supersedes screen-space SSGI when active):
+    /// 0 = Off [default, 0.00 ms / 0 B VRAM], 1 = Medium (Half-Res Fast RT), 2 = High (Full Half-Res + 2-spp RTAO).
+    std::atomic<int> rt_gi{0};
+    /// Stage 3C+3D Hardware RT-GI indirect bounce intensity multiplier (0.20..2.00, 1.00 = 100% default).
+    std::atomic<float> rt_gi_intensity{1.00f};
     /// Runtime flag set once at Vulkan init when `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`
     /// are active (false on non-RT GPUs or when `BB_HW_RT=0`).
     std::atomic<bool> hw_rt_available{false};
@@ -636,6 +641,7 @@ struct Values {
     std::atomic<bool> dbg_bisect_skip_volumetric_fog{false};
     std::atomic<bool> dbg_bisect_skip_rt_shadows{false};
     std::atomic<bool> dbg_bisect_skip_rt_reflections{false};
+    std::atomic<bool> dbg_bisect_skip_rt_gi{false};
     std::atomic<bool> dbg_bisect_skip_skin_vel{false};
     // Live Point-Light Inspector (Insert -> Developer Debug only; 0 overhead when OFF).
     std::atomic<bool> dbg_light_inspect{false};
@@ -667,6 +673,8 @@ struct Values {
     std::atomic<int> dbg_rt_shadows_debug_mode{0};
     // Stage 3B RT Reflections Debug View (Insert -> Developer Debug only; 0 = Off, 1 = Final, 2 = Reflections Only, 3 = Hit Dist & Mask).
     std::atomic<int> dbg_rt_reflections_debug_mode{0};
+    // Stage 3C+3D RT-GI & RTAO Debug View (Insert -> Developer Debug only; 0 = Off, 1 = Final, 2 = GI Irradiance, 3 = RTAO Only, 4 = Split AO|GI).
+    std::atomic<int> dbg_rt_gi_debug_mode{0};
     // Bitmask bits: 0=Bloom, 1=DoF, 2=MotionBlur, 3=AutoExp, 4=Lut3D, 5=FusedPostFX,
     //               6=Vignette, 7=CA, 8=TrueBlack, 9=FireHeatHaze, 10=ForceSyncBloomRawHdr,
     //               11=DisableBloomLdsBlur.
@@ -1073,6 +1081,68 @@ inline void SetRtReflectionsMode(int mode) noexcept {
 inline void SetRtReflectionsDebugMode(int mode) noexcept {
     Get().dbg_rt_reflections_debug_mode.store(ClampRtReflectionsDebugMode(mode),
                                               std::memory_order_relaxed);
+}
+[[nodiscard]] constexpr int ClampRtGiMode(int mode) noexcept {
+    return mode <= 0 ? 0 : (mode >= 2 ? 2 : 1);
+}
+[[nodiscard]] constexpr int ClampRtGiDebugMode(int mode) noexcept {
+    return mode < 0 ? 0 : (mode > 4 ? 4 : mode);
+}
+inline constexpr int RtGiIntensityPercentMin = 20;
+inline constexpr int RtGiIntensityPercentMax = 200;
+inline constexpr int RtGiIntensityPercentStep = 10;
+inline bool RtGiKillSwitchActive() noexcept {
+    static const bool killed = [] {
+        const char* env = std::getenv("BB_RT_GI");
+        if (!env || env[0] == '\0') {
+            return false;
+        }
+        return (env[0] == '0' && env[1] == '\0') ||
+               ((env[0] == 'o' || env[0] == 'O') && (env[1] == 'f' || env[1] == 'F')) ||
+               (env[0] == 'f' || env[0] == 'F');
+    }();
+    return killed;
+}
+[[nodiscard]] inline int EffectiveRtGiMode() noexcept {
+    if (RtGiKillSwitchActive()) {
+        return 0;
+    }
+    const auto& s = Get();
+    if (!s.hw_rt_available.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    if (s.dbg_bisect_skip_rt_gi.load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    return ClampRtGiMode(s.rt_gi.load(std::memory_order_relaxed));
+}
+inline void SetRtGiMode(int mode) noexcept {
+    Get().rt_gi.store(ClampRtGiMode(mode), std::memory_order_relaxed);
+}
+[[nodiscard]] inline float EffectiveRtGiIntensity() noexcept {
+    const float f = Get().rt_gi_intensity.load(std::memory_order_relaxed);
+    if (!(f >= 0.20f)) {
+        return 0.20f;
+    }
+    return (f > 2.00f) ? 2.00f : f;
+}
+[[nodiscard]] inline int EffectiveRtGiIntensityPercent() noexcept {
+    const int pct = static_cast<int>(EffectiveRtGiIntensity() * 100.0f + 0.5f);
+    return (pct < RtGiIntensityPercentMin)
+               ? RtGiIntensityPercentMin
+               : (pct > RtGiIntensityPercentMax ? RtGiIntensityPercentMax : pct);
+}
+inline void SetRtGiIntensityPercent(int pct) noexcept {
+    const int clamped = (pct < RtGiIntensityPercentMin)
+                            ? RtGiIntensityPercentMin
+                            : (pct > RtGiIntensityPercentMax ? RtGiIntensityPercentMax : pct);
+    Get().rt_gi_intensity.store(static_cast<float>(clamped) * 0.01f, std::memory_order_relaxed);
+}
+[[nodiscard]] inline int EffectiveRtGiDebugMode() noexcept {
+    return ClampRtGiDebugMode(Get().dbg_rt_gi_debug_mode.load(std::memory_order_relaxed));
+}
+inline void SetRtGiDebugMode(int mode) noexcept {
+    Get().dbg_rt_gi_debug_mode.store(ClampRtGiDebugMode(mode), std::memory_order_relaxed);
 }
 inline float EffectiveVolumetricFogIntensity() noexcept {
     const float f = Get().volumetric_fog_intensity.load(std::memory_order_relaxed);

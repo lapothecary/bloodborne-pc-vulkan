@@ -326,6 +326,22 @@ add_own_shader(render/shaders/rt_refl_atrous.comp rt_refl_atrous_comp)
 add_own_shader(render/shaders/rt_refl_composite.frag rt_refl_composite_frag)
 add_own_shader(render/shaders/rt_refl_debug_blit.frag rt_refl_debug_blit_frag)
 add_own_shader(render/shaders/rt_refl_sky_capture.comp rt_refl_sky_capture_comp)
+add_own_shader(render/shaders/rt_gi_rad_spd.comp rt_gi_rad_spd_comp)
+add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_gi_trace_comp.h
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
+    COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0
+            -o ${OWN_SHADER_DIR}/rt_gi_trace_comp.h
+            --vn RT_GI_TRACE_COMP -I${CMAKE_CURRENT_SOURCE_DIR}/render/shaders
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_gi_trace.comp
+    COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OWN_SHADER_DIR}/rt_gi_trace_comp.h"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_gi_trace.comp
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_common.glsl VERBATIM)
+list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_gi_trace_comp.h)
+add_own_shader(render/shaders/rt_gi_temporal.comp rt_gi_temporal_comp)
+add_own_shader(render/shaders/rt_gi_atrous.comp rt_gi_atrous_comp)
+add_own_shader(render/shaders/rt_gi_composite.frag rt_gi_composite_frag)
+add_own_shader(render/shaders/rt_gi_debug_blit.frag rt_gi_debug_blit_frag)
 add_own_shader(render/shaders/portrait_studio_aa.comp portrait_studio_aa_comp)
 add_own_shader(render/shaders/portrait_studio_mip.comp portrait_studio_mip_comp)
 add_own_shader(render/shaders/portrait_studio_taa.comp portrait_studio_taa_comp)
@@ -942,6 +958,13 @@ target_include_directories(rt-reflections-test PRIVATE . shim ${SHADER_INCLUDE} 
 target_compile_options(rt-reflections-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
 target_link_libraries(rt-reflections-test PRIVATE bbgpu)
 add_dependencies(rt-reflections-test host_shaders)
+
+add_executable(rt-gi-test EXCLUDE_FROM_ALL ../tests/test_rt_gi.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(rt-gi-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_compile_options(rt-gi-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
+target_link_libraries(rt-gi-test PRIVATE bbgpu)
+add_dependencies(rt-gi-test host_shaders)
 
 add_executable(gpu-skinning-test EXCLUDE_FROM_ALL ../tests/test_gpu_skinning.cpp
     ../tests/test_gpu_runtime_stubs.cpp)
