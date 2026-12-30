@@ -2331,8 +2331,13 @@ void ReconcileNativeOptionsOnLoad(BbMenuEngine::CSOptionsData* opt) {
         BbSettings::SetNetworkPassword(PasswordToUtf8(opt->password));
     }
 
-    if ((mask & BbSettings::Values::NativeGameTextLanguage) && s.game_text_language.load() >= 0) {
-        const s32 wanted = RemapUnlockedTextLang(s.game_text_language.load());
+    const int explicit_text = ((mask & BbSettings::Values::NativeGameTextLanguage) &&
+                               s.game_text_language.load() >= 0)
+                                  ? s.game_text_language.load()
+                                  : -1;
+    const int desired_text = (explicit_text >= 0) ? explicit_text : s.launcher_game_lang.load();
+    if (desired_text >= 0) {
+        const s32 wanted = RemapUnlockedTextLang(desired_text);
         if (opt->text_language != wanted) {
             opt->text_language = wanted;
             modified_opt = true;
@@ -6360,8 +6365,11 @@ void PS4_SYSV_ABI LocalizeLangInitHook() {
     auto* active_voice = reinterpret_cast<s32*>(image_base + BbMenuEngine::Vma::ActiveVoiceLangGlobal);
     auto* loaded_text = reinterpret_cast<s32*>(image_base + BbMenuEngine::Vma::LoadedTextLangGlobal);
     auto* loaded_voice = reinterpret_cast<s32*>(image_base + BbMenuEngine::Vma::LoadedVoiceLangGlobal);
-    if (s.game_text_language.load(std::memory_order_relaxed) >= 0) {
-        *active_text = RemapUnlockedTextLang(s.game_text_language.load(std::memory_order_relaxed));
+    const int text_override = s.game_text_language.load(std::memory_order_relaxed) >= 0
+                                  ? s.game_text_language.load(std::memory_order_relaxed)
+                                  : s.launcher_game_lang.load(std::memory_order_relaxed);
+    if (text_override >= 0) {
+        *active_text = RemapUnlockedTextLang(text_override);
     } else {
         *active_text = RemapUnlockedTextLang(*active_text);
     }

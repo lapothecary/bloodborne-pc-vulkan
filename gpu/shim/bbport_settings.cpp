@@ -893,6 +893,23 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     } else if (key == "game_voice_language") {
         v.game_voice_language = ParseGameLanguageCode(value, GameVoiceLanguageCount);
         v.native_chosen_mask.fetch_or(Values::NativeGameVoiceLanguage, std::memory_order_relaxed);
+    } else if (key == "launcher_lang") {
+        int mapped = -1;
+        if (value == "en") mapped = BbMenuI18n::kLangEnUs;
+        else if (value == "ru") mapped = BbMenuI18n::kLangRuRu;
+        else if (value == "de") mapped = BbMenuI18n::kLangDeDe;
+        else if (value == "fr") mapped = BbMenuI18n::kLangFrFr;
+        else if (value == "es") mapped = BbMenuI18n::kLangEsEs;
+        else if (value == "it") mapped = BbMenuI18n::kLangItIt;
+        else if (value == "pt-BR" || value == "pt-br") mapped = BbMenuI18n::kLangPtBr;
+        else if (value == "pt-PT" || value == "pt-pt") mapped = BbMenuI18n::kLangPtPt;
+        else if (value == "pl") mapped = BbMenuI18n::kLangPlPl;
+        else if (value == "tr") mapped = BbMenuI18n::kLangTrTr;
+        else if (value == "ja") mapped = BbMenuI18n::kLangJaJp;
+        else if (value == "ko") mapped = BbMenuI18n::kLangKoKr;
+        else if (value == "zh-CN" || value == "zh-cn") mapped = BbMenuI18n::kLangZhCn;
+        else if (value == "zh-TW" || value == "zh-tw") mapped = BbMenuI18n::kLangZhTw;
+        v.launcher_game_lang.store(mapped, std::memory_order_relaxed);
     } else if (key == "compass") {
         v.compass = value != "0" && value != "false" && value != "off";
     } else if (key == "compass_position") {

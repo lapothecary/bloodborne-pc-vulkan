@@ -511,7 +511,16 @@ def _load_saved_launcher_and_ini(env, data):
         'nono': '15', 'plpl': '16', 'ptbr': '17', 'engb': '18', 'trtr': '19',
         'esar': '20',
     }
+    _launcher_lang_to_game = {
+        'en': 'enus', 'ru': 'ruru', 'de': 'dede', 'fr': 'frfr',
+        'es': 'eses', 'it': 'itit', 'pt-br': 'ptbr', 'pt-pt': 'ptpt',
+        'pl': 'plpl', 'tr': 'trtr', 'ja': 'jajp', 'ko': 'kokr',
+        'zh-cn': 'zhcn', 'zh-tw': 'zhtw',
+    }
     _gtl = (ini.get('game_text_language') or '').strip().lower()
+    if not _gtl or _gtl == 'auto':
+        _ll = (ini.get('launcher_lang') or '').strip().lower()
+        _gtl = _launcher_lang_to_game.get(_ll, '')
     lang = _game_lang_to_orbis.get(_gtl) or ini.get('language') or str(s.get('language', '1'))
     setdefault(env, 'BB_LANGUAGE', lang)
     setdefault(env, 'BB_MENU_LANGUAGE', 'en')

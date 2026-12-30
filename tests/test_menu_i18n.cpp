@@ -108,8 +108,12 @@ int main() {
     //    mutating BbSettings::game_text_language mid-run MUST NOT cause mixed-language UI drift
     //    until Bloodborne actually hot-reloads menu.msgbnd.
     BbMenuI18n::ResetLoadedGameLang();
+    BbSettings::Get().game_text_language.store(-1);
+    BbSettings::Get().launcher_game_lang.store(BbMenuI18n::kLangPtBr);
+    assert(BbMenuI18n::ActiveGameLang() == BbMenuI18n::kLangPtBr);
     BbSettings::Get().game_text_language.store(BbMenuI18n::kLangRuRu);
     assert(BbMenuI18n::ActiveGameLang() == BbMenuI18n::kLangRuRu);
+    BbSettings::Get().launcher_game_lang.store(-1);
 
     const std::uint32_t gen0 = BbMenuI18n::LoadedLangGeneration();
     BbMenuI18n::SetLoadedGameLang(BbMenuI18n::kLangEnUs);
