@@ -1240,3 +1240,16 @@ extern "C" int bbcoop_team_travel_view(bbcoop_team_travel* travel) {
 extern "C" void bbcoop_team_travel_answer(int yes) {
     Core::Bloodborne::Coop::AnswerTeamTravel(yes != 0);
 }
+
+extern "C" void bbcoop_on_wcm_step_active(uint64_t wcm_ptr) {
+    if (!Core::Bloodborne::Coop::OwnershipStepHookInstalled() || wcm_ptr < 0x10000ULL) {
+        return;
+    }
+    Core::GuestRegisterSnapshot regs{};
+    regs.rdi = wcm_ptr;
+    Core::Bloodborne::Coop::KeepAwakeEnemies(0, &regs);
+}
+
+extern "C" int bbcoop_should_skip_entity_in_area(int32_t entity_id) {
+    return Core::Bloodborne::Coop::ShouldSkipEntityInArea(entity_id) ? 1 : 0;
+}

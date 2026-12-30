@@ -117,6 +117,10 @@ private:
     std::string BuildUpdateJson() const;
     std::string BuildThdJson() const;
     std::string BuildCoopServerJson() const;
+    std::filesystem::path ResolveDebugEnvPath() const;
+    std::string ReadDebugEnvRaw() const;
+    void WriteDebugEnvRaw(const std::string& raw) const;
+    std::string BuildDebugEnvCatalogJson() const;
     std::filesystem::path FindCoopServerBinary() const;
     std::filesystem::path StageCoopServerData(const std::filesystem::path& server_dir,
                                               const std::filesystem::path& user_dir) const;

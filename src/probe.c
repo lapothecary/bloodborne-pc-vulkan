@@ -881,10 +881,14 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     patch_guest_tls(segments, ns);
 #endif
-    if (!cpu_only) bbgpu_patch_image(image, size);
+    /* Install optional co-op hooks before bbgpu_patch_image() so bbcoop sees pristine eboot
+     * prologues (0x019173b0 WorldChrMan::StepActive & 0x013189a0 EmevdHelper_IsEntityInRegion)
+     * and BbGameEngine::PatchImage chains cleanly over its 5-byte JMPs for Mode 0 fallback while
+     * Mode 1/2 invokes the co-op callbacks natively via BbCoopApi. */
     for (uint64_t i = 0; i < ns; ++i)
         runtime_coop_note_segment((uint64_t)(uintptr_t)(image + segments[i].address), segments[i].size, (unsigned)segments[i].flags);
     runtime_coop_install(image, module_count ? modules[0].base : size, app0);
+    if (!cpu_only) bbgpu_patch_image(image, size);
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);
     int executable_entry = 0;

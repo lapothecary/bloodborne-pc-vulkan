@@ -109,6 +109,11 @@
       bgm_track_dream: "Hunter's Dream",
       bgm_track_omen: "Omen (Main Theme)",
       lang_title: "Language",
+      game_lang_title: "Game Language",
+      game_lang_sub: "Choose any of Bloodborne's 21 official text languages and 8 voice dubs regardless of game region",
+      game_lang_text_lbl: "Text",
+      game_lang_voice_lbl: "Voice",
+      game_lang_auto: "Auto (Default)",
       folders_title: "Quick Folders",
       folders_sub: "Open save data, crash logs, or change your game folder",
       btn_saves: "Saves",
@@ -145,6 +150,26 @@
       toast_thd_signed_out: "Signed out of The Hunter's Dream",
       toast_thd_code_copied: "Device code copied",
       toast_need_thd_signin: "Please sign in with Discord for The Hunter's Dream first",
+      debug_env_nav: "Debug Launch Env",
+      debug_env_eyebrow: "DEBUG ENV",
+      debug_env_title: "Launch Environment Variables",
+      debug_env_apply: "Apply on Play",
+      debug_env_hint: "Type BB_* overrides (one per line or space-separated, e.g. BB_GPU_SKIN_GBUF=0). Valid variables show a green check; unrecognized typos are highlighted in red and ignored on Play.",
+      debug_env_empty: "No launch overrides configured. Type a BB_* variable above to test.",
+      debug_env_unrecognized: "Unrecognized variable — ignored on Play",
+      debug_env_syntax: "Expected KEY=VALUE — ignored on Play",
+      debug_env_dup: "Overrides earlier value",
+      debug_env_fix: "Fix:",
+      debug_env_clear: "Clear",
+      debug_env_done: "Done",
+      debug_env_sum_none: "No active launch variables",
+      debug_env_sum_disabled: "Paused (won't be applied on Play)",
+      debug_env_sum_valid: "active",
+      debug_env_sum_invalid: "ignored",
+      debug_env_pill_active: "debug env active",
+      debug_env_pill_paused: "debug env paused",
+      debug_env_pill_ignored: "ignored",
+      toast_debug_env_cleared: "Debug launch variables cleared",
     },
     ru: {
       nav_home: "Главная",
@@ -255,6 +280,11 @@
       bgm_track_dream: "Сон Охотника",
       bgm_track_omen: "Omen (Главная тема)",
       lang_title: "Язык",
+      game_lang_title: "Язык игры",
+      game_lang_sub: "Любой из 21 официального языка текста и 8 озвучек Bloodborne независимо от региона копии",
+      game_lang_text_lbl: "Текст",
+      game_lang_voice_lbl: "Озвучка",
+      game_lang_auto: "Авто (по умолчанию)",
       folders_title: "Служебные папки",
       folders_sub: "Быстрый доступ к сохранениям, логам крашей и папке игры",
       btn_saves: "Сейвы",
@@ -291,6 +321,26 @@
       toast_thd_signed_out: "Выход из The Hunter's Dream выполнен",
       toast_thd_code_copied: "Код скопирован в буфер обмена",
       toast_need_thd_signin: "Сначала войдите через Discord для The Hunter's Dream",
+      debug_env_nav: "Debug-переменные запуска",
+      debug_env_eyebrow: "DEBUG ENV",
+      debug_env_title: "Переменные окружения запуска",
+      debug_env_apply: "Применять при запуске",
+      debug_env_hint: "Впишите команды BB_* (по одной в строке или через пробел, напр. BB_GPU_SKIN_GBUF=0). Распознанные отмечаются зелёной галочкой, опечатки подсвечиваются красным и игнорируются при запуске.",
+      debug_env_empty: "Переменные запуска не заданы. Введите команду BB_* выше для проверки.",
+      debug_env_unrecognized: "Не распознано — будет проигнорировано при запуске",
+      debug_env_syntax: "Ожидается формат КЛЮЧ=ЗНАЧЕНИЕ — будет проигнорировано",
+      debug_env_dup: "Переопределяет значение выше",
+      debug_env_fix: "Исправить:",
+      debug_env_clear: "Очистить",
+      debug_env_done: "Готово",
+      debug_env_sum_none: "Нет активных переменных запуска",
+      debug_env_sum_disabled: "На паузе (не применяются при запуске)",
+      debug_env_sum_valid: "активно",
+      debug_env_sum_invalid: "проигнорировано",
+      debug_env_pill_active: "debug env активно",
+      debug_env_pill_paused: "debug env на паузе",
+      debug_env_pill_ignored: "ошибки",
+      toast_debug_env_cleared: "Debug-переменные очищены",
     }
   };
 
@@ -1108,8 +1158,513 @@
     if (ddUpdEl) {
       ddUpdEl.classList.toggle("hidden", !!state.managedByRecompLauncher);
     }
+    const syncLangDd = (menuId, labelId, val) => {
+      const code = val || "auto";
+      let matchedText = tr("game_lang_auto");
+      document.querySelectorAll(`#${menuId} .bb-dd-item`).forEach((item) => {
+        const isSel = item.dataset.val === code;
+        item.classList.toggle("selected", isSel);
+        if (isSel) matchedText = item.textContent;
+      });
+      const lbl = document.getElementById(labelId);
+      if (lbl) lbl.textContent = matchedText;
+    };
+    syncLangDd("dd-game-text-lang-menu", "dd-game-text-lang-label", state.gameTextLang);
+    syncLangDd("dd-game-voice-lang-menu", "dd-game-voice-lang-label", state.gameVoiceLang);
     updateBgmRailVisual();
     renderModsSection();
+    renderDebugEnvIndicators();
+  }
+
+  // ---- Debug Launch Environment Variables (Modal + Live Validation against bb_env_vars.def) ----
+  let debugCatalog = null;
+  let debugCatalogMap = null;
+  let debugSaveTimer = null;
+  let debugDirty = false;
+  let debugAcItems = [];
+  let debugAcIndex = -1;
+
+  const CYR_TO_LAT = {
+    "А": "A", "В": "B", "С": "C", "Е": "E", "Н": "H", "К": "K", "М": "M",
+    "О": "O", "Р": "P", "Т": "T", "Х": "X", "У": "Y", "І": "I", "П": "D",
+    "Д": "D", "Г": "G", "Л": "L", "З": "Z", "Ф": "F", "Б": "B", "И": "I",
+    "Й": "I"
+  };
+
+  function normalizeEnvForFuzzy(s) {
+    let out = "";
+    for (const ch of String(s || "").toUpperCase()) {
+      out += CYR_TO_LAT[ch] || ch;
+    }
+    return out;
+  }
+
+  function levenshtein(a, b) {
+    const m = a.length, n = b.length;
+    if (m === 0) return n;
+    if (n === 0) return m;
+    const prev = new Array(n + 1);
+    const curr = new Array(n + 1);
+    for (let j = 0; j <= n; j++) prev[j] = j;
+    for (let i = 1; i <= m; i++) {
+      curr[0] = i;
+      const ai = a.charCodeAt(i - 1);
+      for (let j = 1; j <= n; j++) {
+        const cost = ai === b.charCodeAt(j - 1) ? 0 : 1;
+        curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      }
+      for (let j = 0; j <= n; j++) prev[j] = curr[j];
+    }
+    return prev[n];
+  }
+
+  function suggestClosestEnvVar(rawKey) {
+    if (!debugCatalog || !debugCatalog.length || !rawKey) return null;
+    const norm = normalizeEnvForFuzzy(rawKey);
+    if (debugCatalogMap && debugCatalogMap.has(norm)) return norm;
+    const normTokens = norm.split("_").filter((t) => t && t !== "BB");
+    let bestName = null;
+    let bestScore = Infinity;
+    for (const item of debugCatalog) {
+      const cand = item.name;
+      const dist = levenshtein(norm, cand);
+      const candTokens = cand.split("_").filter((t) => t && t !== "BB");
+      let shared = 0;
+      for (const t of normTokens) {
+        if (candTokens.includes(t)) shared++;
+      }
+      const tokenBonus = shared * 1.6;
+      const score = dist - tokenBonus;
+      const maxDist = Math.max(3, Math.floor(Math.max(norm.length, cand.length) * 0.42));
+      if ((dist <= maxDist || shared >= 2) && score < bestScore) {
+        bestScore = score;
+        bestName = cand;
+      }
+    }
+    return bestName;
+  }
+
+  function parseDebugEnvTokens(rawText) {
+    const entries = [];
+    const text = String(rawText || "");
+    const lines = text.split(/\r?\n/);
+    let offset = 0;
+    const seenValid = new Map();
+
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li];
+      const lineStart = offset;
+      offset += line.length + 1;
+
+      let i = 0;
+      while (i < line.length && /\s/.test(line[i])) i++;
+      if (i >= line.length || line[i] === "#") continue;
+
+      if (line.slice(i, i + 7) === "export ") {
+        i += 7;
+        while (i < line.length && /\s/.test(line[i])) i++;
+        if (i >= line.length || line[i] === "#") continue;
+      }
+
+      while (i < line.length) {
+        while (i < line.length && /\s/.test(line[i])) i++;
+        if (i >= line.length || line[i] === "#") break;
+
+        const tokStart = i;
+        let quote = "";
+        let tok = "";
+        while (i < line.length) {
+          const c = line[i];
+          if (quote) {
+            if (c === quote) {
+              quote = "";
+              tok += c;
+            } else if (c === "\\" && quote === '"' && i + 1 < line.length) {
+              tok += line[i + 1];
+              i++;
+            } else {
+              tok += c;
+            }
+            i++;
+          } else {
+            if (/\s/.test(c)) break;
+            if (c === "#" && !tok) {
+              i = line.length;
+              break;
+            }
+            if (c === '"' || c === "'") quote = c;
+            tok += c;
+            i++;
+          }
+        }
+        const tokEnd = i;
+        if (!tok) continue;
+
+        const eq = tok.indexOf("=");
+        if (eq <= 0 || eq >= tok.length - 1) {
+          const keyGuess = eq > 0 ? tok.slice(0, eq) : tok;
+          entries.push({
+            raw: tok,
+            key: keyGuess,
+            value: "",
+            status: "syntax",
+            suggestion: suggestClosestEnvVar(keyGuess),
+            start: lineStart + tokStart,
+            end: lineStart + tokEnd,
+          });
+          continue;
+        }
+        const key = tok.slice(0, eq);
+        let val = tok.slice(eq + 1);
+        if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
+          val = val.slice(1, -1);
+        }
+        const meta = debugCatalogMap ? debugCatalogMap.get(key) : null;
+        if (meta && val.length > 0) {
+          const dup = seenValid.has(key);
+          seenValid.set(key, true);
+          entries.push({
+            raw: tok,
+            key,
+            value: val,
+            status: "valid",
+            desc: meta.desc,
+            kind: meta.kind,
+            duplicate: dup,
+            start: lineStart + tokStart,
+            end: lineStart + tokEnd,
+          });
+        } else {
+          entries.push({
+            raw: tok,
+            key,
+            value: val,
+            status: val.length === 0 ? "syntax" : "unrecognized",
+            suggestion: suggestClosestEnvVar(key),
+            start: lineStart + tokStart,
+            end: lineStart + tokEnd,
+          });
+        }
+      }
+    }
+    return entries;
+  }
+
+  async function ensureDebugCatalog() {
+    if (debugCatalog) return;
+    try {
+      const res = await window.bbInvoke("getDebugEnvCatalog", {});
+      debugCatalog = Array.isArray(res && res.vars) ? res.vars : [];
+      debugCatalogMap = new Map();
+      for (const v of debugCatalog) {
+        debugCatalogMap.set(v.name, v);
+      }
+    } catch (_) {
+      debugCatalog = [];
+      debugCatalogMap = new Map();
+    }
+  }
+
+  function renderDebugEnvIndicators(overrideCounts = null) {
+    const enabled = state.debugEnvEnabled !== false;
+    const vCount = overrideCounts ? overrideCounts.valid : (state.debugEnvValidCount || 0);
+    const iCount = overrideCounts ? overrideCounts.invalid : (state.debugEnvInvalidCount || 0);
+
+    const railBtn = document.getElementById("btn-debug-env");
+    const railDot = document.getElementById("rail-debug-dot");
+    const railTip = document.getElementById("rail-debug-tip");
+    if (railBtn && railDot) {
+      railBtn.classList.toggle("has-valid", enabled && vCount > 0);
+      railBtn.classList.toggle("has-invalid", enabled && iCount > 0);
+      railDot.classList.toggle("hidden", !(enabled && (vCount > 0 || iCount > 0)));
+      railDot.classList.toggle("warn", enabled && iCount > 0 && vCount === 0);
+    }
+    if (railTip) {
+      if (vCount > 0 || iCount > 0) {
+        const parts = [];
+        if (vCount > 0) parts.push(`✓ ${vCount} ${tr("debug_env_sum_valid")}`);
+        if (iCount > 0) parts.push(`✗ ${iCount} ${tr("debug_env_sum_invalid")}`);
+        railTip.textContent = `${tr("debug_env_nav")} (${enabled ? parts.join(" · ") : tr("debug_env_pill_paused")})`;
+      } else {
+        railTip.textContent = tr("debug_env_nav");
+      }
+    }
+
+    const homePill = document.getElementById("btn-home-debug-pill");
+    if (homePill) {
+      const showPill = vCount > 0 || iCount > 0;
+      homePill.classList.toggle("hidden", !showPill);
+      homePill.classList.toggle("has-warn", enabled && iCount > 0);
+      homePill.classList.toggle("disabled-state", !enabled);
+      if (showPill) {
+        if (!enabled) {
+          homePill.textContent = `>_  ${tr("debug_env_pill_paused")} (${vCount})`;
+        } else {
+          const bits = [];
+          if (vCount > 0) bits.push(`✓ ${vCount} ${tr("debug_env_pill_active")}`);
+          if (iCount > 0) bits.push(`✗ ${iCount} ${tr("debug_env_pill_ignored")}`);
+          homePill.textContent = `>_  ${bits.join("  ·  ")}`;
+        }
+      }
+    }
+  }
+
+  function renderDebugEnvModalContent() {
+    const ta = document.getElementById("txt-debug-env");
+    const chk = document.getElementById("chk-debug-env-on");
+    const listEl = document.getElementById("debug-env-list");
+    const sumEl = document.getElementById("debug-env-summary");
+    if (!ta || !listEl || !sumEl) return;
+
+    const enabled = chk ? chk.checked : true;
+    const entries = parseDebugEnvTokens(ta.value);
+    const uniqueValid = new Set();
+    let invalidCount = 0;
+
+    listEl.innerHTML = "";
+    if (entries.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "debug-parsed-empty";
+      empty.textContent = tr("debug_env_empty");
+      listEl.appendChild(empty);
+    } else {
+      for (const item of entries) {
+        if (item.status === "valid") uniqueValid.add(item.key);
+        else invalidCount++;
+
+        const row = document.createElement("div");
+        row.className = "debug-row " + (item.status === "valid" ? "valid" : "invalid") + (!enabled ? " is-disabled" : "");
+
+        const main = document.createElement("div");
+        main.className = "debug-row-main";
+
+        const badge = document.createElement("span");
+        badge.className = "debug-badge";
+        badge.textContent = item.status === "valid" ? "✓" : "✗";
+        main.appendChild(badge);
+
+        const body = document.createElement("div");
+        body.className = "debug-row-body";
+
+        const expr = document.createElement("div");
+        expr.className = "debug-row-expr";
+        expr.textContent = item.status === "valid" ? `${item.key}=${item.value}` : item.raw;
+        body.appendChild(expr);
+
+        const sub = document.createElement("div");
+        sub.className = "debug-row-sub";
+        if (item.status === "valid") {
+          sub.textContent = item.duplicate
+            ? `${tr("debug_env_dup")} · ${item.desc || ""}`
+            : (item.desc || "");
+        } else if (item.status === "syntax") {
+          sub.textContent = tr("debug_env_syntax");
+        } else {
+          sub.textContent = tr("debug_env_unrecognized");
+        }
+        body.appendChild(sub);
+        main.appendChild(body);
+        row.appendChild(main);
+
+        const actions = document.createElement("div");
+        actions.className = "debug-row-actions";
+
+        if (item.status !== "valid" && item.suggestion) {
+          const fixBtn = document.createElement("button");
+          fixBtn.type = "button";
+          fixBtn.className = "debug-fix-btn";
+          const fixedVal = item.value || "0";
+          const replacement = `${item.suggestion}=${fixedVal}`;
+          fixBtn.textContent = `${tr("debug_env_fix")} ${item.suggestion}`;
+          fixBtn.title = replacement;
+          fixBtn.addEventListener("click", () => {
+            playSfx("select");
+            const cur = ta.value;
+            ta.value = cur.slice(0, item.start) + replacement + cur.slice(item.end);
+            scheduleDebugEnvSave();
+            renderDebugEnvModalContent();
+            ta.focus();
+          });
+          actions.appendChild(fixBtn);
+        }
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "debug-del-btn";
+        delBtn.textContent = "×";
+        delBtn.addEventListener("click", () => {
+          playSfx("click");
+          const cur = ta.value;
+          let s = item.start;
+          let e = item.end;
+          while (e < cur.length && (cur[e] === " " || cur[e] === "\t")) e++;
+          if (e < cur.length && cur[e] === "\n" && (s === 0 || cur[s - 1] === "\n")) e++;
+          ta.value = (cur.slice(0, s) + cur.slice(e)).replace(/\n{3,}/g, "\n\n").trim();
+          scheduleDebugEnvSave();
+          renderDebugEnvModalContent();
+        });
+        actions.appendChild(delBtn);
+
+        row.appendChild(actions);
+        listEl.appendChild(row);
+      }
+    }
+
+    const validCount = uniqueValid.size;
+    sumEl.innerHTML = "";
+    if (!enabled && (validCount > 0 || invalidCount > 0)) {
+      const sp = document.createElement("span");
+      sp.className = "muted";
+      sp.textContent = tr("debug_env_sum_disabled");
+      sumEl.appendChild(sp);
+    } else if (validCount === 0 && invalidCount === 0) {
+      const sp = document.createElement("span");
+      sp.className = "muted";
+      sp.textContent = tr("debug_env_sum_none");
+      sumEl.appendChild(sp);
+    } else {
+      if (validCount > 0) {
+        const ok = document.createElement("span");
+        ok.className = "ok";
+        ok.textContent = `✓ ${validCount} ${tr("debug_env_sum_valid")}`;
+        sumEl.appendChild(ok);
+      }
+      if (invalidCount > 0) {
+        const bad = document.createElement("span");
+        bad.className = "bad";
+        bad.textContent = `✗ ${invalidCount} ${tr("debug_env_sum_invalid")}`;
+        sumEl.appendChild(bad);
+      }
+    }
+    renderDebugEnvIndicators({ valid: validCount, invalid: invalidCount });
+  }
+
+  function hideDebugAutocomplete() {
+    const ac = document.getElementById("debug-env-ac");
+    if (ac) ac.classList.add("hidden");
+    debugAcItems = [];
+    debugAcIndex = -1;
+  }
+
+  function getActiveTokenRange(ta) {
+    const pos = ta.selectionStart || 0;
+    const text = ta.value;
+    let start = pos;
+    while (start > 0 && !/[\s]/.test(text[start - 1])) start--;
+    let end = pos;
+    while (end < text.length && !/[\s]/.test(text[end])) end++;
+    return { start, end, token: text.slice(start, end) };
+  }
+
+  function applyAutocompleteItem(item) {
+    const ta = document.getElementById("txt-debug-env");
+    if (!ta || !item) return;
+    const { start, end, token } = getActiveTokenRange(ta);
+    const eq = token.indexOf("=");
+    const suffix = eq >= 0 ? token.slice(eq) : "=";
+    const inserted = item.name + suffix;
+    ta.value = ta.value.slice(0, start) + inserted + ta.value.slice(end);
+    const caret = start + inserted.length;
+    ta.setSelectionRange(caret, caret);
+    hideDebugAutocomplete();
+    scheduleDebugEnvSave();
+    renderDebugEnvModalContent();
+    ta.focus();
+  }
+
+  function updateDebugAutocomplete() {
+    const ta = document.getElementById("txt-debug-env");
+    const ac = document.getElementById("debug-env-ac");
+    if (!ta || !ac || !debugCatalog || !debugCatalog.length) return;
+    const { token } = getActiveTokenRange(ta);
+    if (!token || token.startsWith("#") || token.includes("=")) {
+      hideDebugAutocomplete();
+      return;
+    }
+    const q = normalizeEnvForFuzzy(token);
+    if (q.length < 2) {
+      hideDebugAutocomplete();
+      return;
+    }
+    const prefixHits = [];
+    const subHits = [];
+    for (const v of debugCatalog) {
+      if (v.name.startsWith(q)) prefixHits.push(v);
+      else if (v.name.includes(q)) subHits.push(v);
+    }
+    const matches = prefixHits.concat(subHits).slice(0, 8);
+    if (matches.length === 0 || (matches.length === 1 && matches[0].name === q)) {
+      hideDebugAutocomplete();
+      return;
+    }
+    debugAcItems = matches;
+    debugAcIndex = 0;
+    ac.innerHTML = "";
+    matches.forEach((m, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "debug-ac-item" + (idx === 0 ? " active" : "");
+      const nm = document.createElement("span");
+      nm.className = "debug-ac-name";
+      nm.textContent = m.name;
+      const ds = document.createElement("span");
+      ds.className = "debug-ac-desc";
+      ds.textContent = m.desc || "";
+      btn.appendChild(nm);
+      btn.appendChild(ds);
+      btn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        playSfx("select");
+        applyAutocompleteItem(m);
+      });
+      ac.appendChild(btn);
+    });
+    ac.classList.remove("hidden");
+  }
+
+  function scheduleDebugEnvSave() {
+    debugDirty = true;
+    if (debugSaveTimer) clearTimeout(debugSaveTimer);
+    debugSaveTimer = setTimeout(() => { flushDebugEnvSave(); }, 220);
+  }
+
+  async function flushDebugEnvSave() {
+    if (debugSaveTimer) {
+      clearTimeout(debugSaveTimer);
+      debugSaveTimer = null;
+    }
+    if (!debugDirty) return;
+    debugDirty = false;
+    const ta = document.getElementById("txt-debug-env");
+    const chk = document.getElementById("chk-debug-env-on");
+    if (!ta) return;
+    state = await window.bbInvoke("setDebugEnv", {
+      raw: ta.value,
+      enabled: chk ? !!chk.checked : true,
+    });
+    renderDebugEnvIndicators();
+  }
+
+  async function openDebugEnvModal() {
+    playSfx("click");
+    const modal = document.getElementById("debug-env-modal");
+    const ta = document.getElementById("txt-debug-env");
+    const chk = document.getElementById("chk-debug-env-on");
+    if (!modal || !ta) return;
+    await ensureDebugCatalog();
+    ta.value = state.debugEnvRaw || "";
+    if (chk) chk.checked = state.debugEnvEnabled !== false;
+    modal.classList.remove("hidden");
+    renderDebugEnvModalContent();
+    setTimeout(() => ta.focus(), 20);
+  }
+
+  async function closeDebugEnvModal() {
+    const modal = document.getElementById("debug-env-modal");
+    if (!modal || modal.classList.contains("hidden")) return;
+    hideDebugAutocomplete();
+    await flushDebugEnvSave();
+    modal.classList.add("hidden");
   }
 
   function renderModsSection() {
@@ -1710,8 +2265,11 @@
     document.addEventListener("click", () => closeAllDropdowns());
 
     let launching = false;
-    document.getElementById("btn-play").addEventListener("click", () => {
+    document.getElementById("btn-play").addEventListener("click", async () => {
       if (launching) return;
+      if (debugDirty) {
+        await flushDebugEnvSave();
+      }
       if (!state.gameValid) {
         playSfx("cancel");
         showToast(tr("toast_need_game"));
@@ -1771,6 +2329,27 @@
       state = await window.bbInvoke("setUiPref", { lang: next });
       renderState();
     });
+
+    const wireGameLangDd = (ddId, trigId, menuId, field) => {
+      const ddEl = document.getElementById(ddId);
+      const trigEl = document.getElementById(trigId);
+      if (!ddEl || !trigEl) return;
+      trigEl.addEventListener("click", (e) => {
+        e.stopPropagation();
+        playSfx("click");
+        toggleDropdown(ddEl);
+      });
+      document.querySelectorAll(`#${menuId} .bb-dd-item`).forEach((item) => {
+        item.addEventListener("click", async () => {
+          closeAllDropdowns();
+          playSfx("select");
+          state = await window.bbInvoke("setGameLanguage", { [field]: item.dataset.val });
+          renderState();
+        });
+      });
+    };
+    wireGameLangDd("dd-game-text-lang", "dd-game-text-lang-trigger", "dd-game-text-lang-menu", "text");
+    wireGameLangDd("dd-game-voice-lang", "dd-game-voice-lang-trigger", "dd-game-voice-lang-menu", "voice");
 
     const toggleBgm = async (enabled) => {
       state = await window.bbInvoke("setUiPref", { bgmEnabled: enabled });
@@ -1943,6 +2522,97 @@
     }
     document.getElementById("btn-open-saves").addEventListener("click", () => { playSfx("click"); window.bbInvoke("openFolder", { which: "saves" }); });
     document.getElementById("btn-open-logs").addEventListener("click", () => { playSfx("click"); window.bbInvoke("openFolder", { which: "logs" }); });
+
+    // Debug Launch Env modal wiring
+    const btnDebugRail = document.getElementById("btn-debug-env");
+    if (btnDebugRail) btnDebugRail.addEventListener("click", () => { openDebugEnvModal(); });
+    const btnHomeDebugPill = document.getElementById("btn-home-debug-pill");
+    if (btnHomeDebugPill) btnHomeDebugPill.addEventListener("click", () => { openDebugEnvModal(); });
+    const btnDebugClose = document.getElementById("btn-debug-env-close");
+    if (btnDebugClose) btnDebugClose.addEventListener("click", () => { playSfx("cancel"); closeDebugEnvModal(); });
+    const btnDebugDone = document.getElementById("btn-debug-env-done");
+    if (btnDebugDone) btnDebugDone.addEventListener("click", () => { playSfx("select"); closeDebugEnvModal(); });
+    const btnDebugClear = document.getElementById("btn-debug-env-clear");
+    if (btnDebugClear) {
+      btnDebugClear.addEventListener("click", async () => {
+        playSfx("click");
+        const ta = document.getElementById("txt-debug-env");
+        if (ta) ta.value = "";
+        hideDebugAutocomplete();
+        debugDirty = true;
+        await flushDebugEnvSave();
+        renderDebugEnvModalContent();
+        showToast(tr("toast_debug_env_cleared"));
+      });
+    }
+    const chkDebugOn = document.getElementById("chk-debug-env-on");
+    if (chkDebugOn) {
+      chkDebugOn.addEventListener("change", async () => {
+        playSfx("select");
+        debugDirty = true;
+        await flushDebugEnvSave();
+        renderDebugEnvModalContent();
+      });
+    }
+    const txtDebugEnv = document.getElementById("txt-debug-env");
+    if (txtDebugEnv) {
+      txtDebugEnv.addEventListener("input", () => {
+        scheduleDebugEnvSave();
+        renderDebugEnvModalContent();
+        updateDebugAutocomplete();
+      });
+      txtDebugEnv.addEventListener("keydown", (e) => {
+        const ac = document.getElementById("debug-env-ac");
+        const acOpen = ac && !ac.classList.contains("hidden") && debugAcItems.length > 0;
+        if (acOpen) {
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            debugAcIndex = (debugAcIndex + 1) % debugAcItems.length;
+            ac.querySelectorAll(".debug-ac-item").forEach((el, idx) => el.classList.toggle("active", idx === debugAcIndex));
+            return;
+          }
+          if (e.key === "ArrowUp") {
+            e.preventDefault();
+            debugAcIndex = (debugAcIndex - 1 + debugAcItems.length) % debugAcItems.length;
+            ac.querySelectorAll(".debug-ac-item").forEach((el, idx) => el.classList.toggle("active", idx === debugAcIndex));
+            return;
+          }
+          if (e.key === "Tab" || e.key === "Enter") {
+            e.preventDefault();
+            playSfx("select");
+            applyAutocompleteItem(debugAcItems[Math.max(0, debugAcIndex)]);
+            return;
+          }
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            hideDebugAutocomplete();
+            return;
+          }
+        }
+      });
+      txtDebugEnv.addEventListener("blur", () => {
+        setTimeout(() => hideDebugAutocomplete(), 120);
+      });
+    }
+    const debugModalEl = document.getElementById("debug-env-modal");
+    if (debugModalEl) {
+      debugModalEl.addEventListener("mousedown", (e) => {
+        if (e.target === debugModalEl) {
+          playSfx("cancel");
+          closeDebugEnvModal();
+        }
+      });
+    }
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        const m = document.getElementById("debug-env-modal");
+        if (m && !m.classList.contains("hidden")) {
+          playSfx("cancel");
+          closeDebugEnvModal();
+        }
+      }
+    });
 
     // Auto-detect mods added/removed on disk when returning focus or while Mods tab is open.
     window.addEventListener("focus", () => {

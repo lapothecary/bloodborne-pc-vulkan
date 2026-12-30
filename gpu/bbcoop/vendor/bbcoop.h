@@ -633,6 +633,10 @@ void bbcoop_note_save_edit(void);
 /* Items' names for the boxes (the save editor's, from the game's text): by full item id (goods
  * 0x40000000 | id), 1 when it knows the item. */
 void bbcoop_trade_set_namer(int (*namer)(uint32_t item_id, char *text, size_t size));
+/* Native C++20 BbGameEngine chaining callbacks for WorldChrMan::StepActive (0x019173b0) and
+ * EmevdHelper_IsEntityInRegion (0x013189a0) so co-op ownership/downed guards stay active in Mode 1/2. */
+void bbcoop_on_wcm_step_active(uint64_t wcm_ptr);
+int bbcoop_should_skip_entity_in_area(int32_t entity_id);
 
 #ifdef __cplusplus
 }

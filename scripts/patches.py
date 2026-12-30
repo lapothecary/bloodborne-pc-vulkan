@@ -259,10 +259,22 @@ def language_writes(settings, elf):
     if voice!='auto' and (voice not in GAME_LANGUAGES or GAME_LANGUAGES.index(voice)>=VOICE_COUNT):
         print(f'Patches: game_voice_language={voice} is not one of the game\'s voice languages')
         voice='auto'
-    # Unlock all 21 text languages and 8 voice languages across all sell regions so both
-    # bbport.ini (CSOptionsData sync) and the in-game System -> Language menu switch freely.
-    text_map=list(range(21))
-    voice_map=[i if i<VOICE_COUNT else ENGLISH for i in range(21)]
+    # Unlock all 21 text languages and 8 voice languages across all sell regions when set to auto.
+    # When the user explicitly selects a language in the launcher or bbport.ini, remap every sell
+    # region entry to that language so it takes effect immediately on any regional copy (EU/US/JP)
+    # even when loading an existing save created in another language (#94).
+    if text != 'auto':
+        text_idx = GAME_LANGUAGES.index(text)
+        text_map = [text_idx] * 21
+    else:
+        text_idx = -1
+        text_map = list(range(21))
+    if voice != 'auto':
+        voice_map = [GAME_LANGUAGES.index(voice)] * 21
+    elif text_idx >= 0:
+        voice_map = [text_idx if text_idx < VOICE_COUNT else ENGLISH] * 21
+    else:
+        voice_map = [i if i < VOICE_COUNT else ENGLISH for i in range(21)]
     writes=[(site,struct.pack('<21i',*text_map)) for site in TEXT_TABLES]
     writes+=[(site,struct.pack('<21i',*voice_map)) for site in VOICE_TABLES]
     print(f'Patches: game languages: text {text}, voice {voice} (any sell region)')

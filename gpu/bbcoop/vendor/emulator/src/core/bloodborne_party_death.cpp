@@ -1196,6 +1196,7 @@ void PS4_SYSV_ABI KeepPartyMemberUp(u64, GuestRegisterSnapshot* registers) {
 // plane, a pit) is caught at its entry: in a boss fight with a teammate in it, or while
 // spectating, the local player's kill is skipped and spectates (our own kills go through).
 bool kill_hook_installed = false;
+std::atomic<bool> entity_in_area_hook_installed{false};
 bool PS4_SYSV_ABI SkipBossFightKill(u64, const GuestRegisterSnapshot* registers) {
     const u64 player = registers->rdi;
     if (party_death_data.load(std::memory_order_relaxed) == 0 ||
@@ -1233,6 +1234,14 @@ const s32 downed_animation = DownedAnimation(std::getenv("SHADPS4_BLOODBORNE_DOW
 } // namespace
 
 namespace Coop {
+
+bool ShouldSkipEntityInArea(s32 entity) {
+    if (!entity_in_area_hook_installed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const bool down = party_death_down.load(std::memory_order_relaxed);
+    return AreaMissesDownedPlayer(entity, down, down && CharacterInTheVoid(GetLocalPlayer()));
+}
 
 u32 ForgetCharacterTargets(std::span<const u32> handles) {
     return ForgetDownedTargets(handles, true);
@@ -2886,6 +2895,7 @@ void InstallPartyDeath(u64 base, u64 image_size) {
     if (EntityInAreaOffset + EntityInAreaStart.size() <= image_size &&
         InstallCoopHook(reinterpret_cast<void*>(base + EntityInAreaOffset), EntityInAreaStart, 0,
                         GuestFunctionOverride{SkipDownedPlayerInArea})) {
+        entity_in_area_hook_installed.store(true, std::memory_order_release);
         coop_features.On("no area events while down");
     } else {
         coop_features.Skipped("no area events while down",

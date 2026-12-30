@@ -992,6 +992,18 @@ std::vector<u32> OwnBossClaims() {
     return boss_claims.Current(SteadyMilliseconds());
 }
 
+namespace {
+std::atomic<bool> g_ownership_step_hook_installed{false};
+} // namespace
+
+void SetOwnershipStepHookInstalled(bool installed) {
+    g_ownership_step_hook_installed.store(installed, std::memory_order_release);
+}
+
+bool OwnershipStepHookInstalled() {
+    return g_ownership_step_hook_installed.load(std::memory_order_acquire);
+}
+
 void PS4_SYSV_ABI KeepAwakeEnemies(u64, const GuestRegisterSnapshot* registers) {
     const EnemyRole role = CurrentEnemyRole();
     const u64 world = registers->rdi;

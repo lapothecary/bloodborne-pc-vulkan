@@ -33,6 +33,7 @@
 #include <time.h>
 #endif
 
+#include "bbcoop_api.h"
 #include "common/atomic_wait.h"
 #include "game_engine/game_engine_registry.h"
 #include "game_engine/game_engine_runtime.h"
@@ -5032,6 +5033,9 @@ void PS4_SYSV_ABI GameEngine_EmevdCond_DamageOrAct_Eval(void* cond_ptr, void* /*
 std::uint8_t PS4_SYSV_ABI GameEngine_EmevdHelper_IsEntityInRegion(void* mgr_ptr,
                                                                   std::int32_t entity_id,
                                                                   std::int32_t region_id) noexcept {
+    if (bbcoop_active() && bbcoop_should_skip_entity_in_area(entity_id)) [[unlikely]] {
+        return 0u;
+    }
     if (!mgr_ptr || *reinterpret_cast<void* const*>(mgr_ptr) == nullptr) {
         return 0u;
     }
@@ -5856,6 +5860,9 @@ void PS4_SYSV_ABI GameEngine_ChrIns_vtf8(void* chr_ptr) noexcept {
 //     `ChrIns_vte0`, and `ChrIns_vtf8`.
 // ============================================================================
 void PS4_SYSV_ABI GameEngine_WorldChrMan_StepActive(void* wcm_ptr, float dt) noexcept {
+    if (bbcoop_active()) [[unlikely]] {
+        bbcoop_on_wcm_step_active(reinterpret_cast<std::uintptr_t>(wcm_ptr));
+    }
     auto* self = static_cast<std::uint8_t*>(wcm_ptr);
     const bool opt = NativeOptActive();
     const bool sample =
