@@ -2537,6 +2537,35 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
         }
     }
 
+    // Experimental developer toggle: upstream Sun/Moon alignment to visual 3D skybox disc.
+    // Runs on the live CSM lightDir before cascade matrix construction and Static CSM cache
+    // checks; strictly 0-cost no-op when OFF.
+    {
+        alignas(16) float csmDir[4];
+        _mm_store_ps(csmDir, lightDir);
+        const bool alignedNow = gx_direct_vk::AlignCsmSunDir(csmDir);
+        if (alignedNow) {
+            lightDir = _mm_load_ps(csmDir);
+        }
+        if (viewIdx == 0u) {
+            static bool s_prevAlignedActive = false;
+            alignas(16) static float s_prevAlignedDir[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (alignedNow != s_prevAlignedActive) {
+                invalidateAllCsmStaticSlots();
+                s_prevAlignedActive = alignedNow;
+                std::memcpy(s_prevAlignedDir, csmDir, sizeof(s_prevAlignedDir));
+            } else if (alignedNow) {
+                const float d = csmDir[0] * s_prevAlignedDir[0] +
+                                csmDir[1] * s_prevAlignedDir[1] +
+                                csmDir[2] * s_prevAlignedDir[2];
+                if (d < 0.9999f) {
+                    invalidateAllCsmStaticSlots();
+                    std::memcpy(s_prevAlignedDir, csmDir, sizeof(s_prevAlignedDir));
+                }
+            }
+        }
+    }
+
     void* pCsmMgr = viewBytes + 0x1320;
     auto* csm = reinterpret_cast<gx_csm::GXCsmManagerLayout*>(pCsmMgr);
     const uint32_t oldAtlasW = csm->atlasWidth;

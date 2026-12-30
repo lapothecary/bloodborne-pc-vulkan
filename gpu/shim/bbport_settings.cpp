@@ -608,6 +608,16 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         } else if (value == "locked" || value == "rigid" || value == "2") {
             v.camera_follow_mode = CameraFollowLocked;
         }
+    } else if (key == "kb_turn_mode" || key == "kb_turn_smoothness") {
+        if (value == "snappy" || value == "fast" || value == "0") {
+            v.kb_turn_mode = KbTurnSnappy;
+        } else if (value == "balanced" || value == "default" || value == "1") {
+            v.kb_turn_mode = KbTurnBalanced;
+        } else if (value == "smooth" || value == "cinematic" || value == "2") {
+            v.kb_turn_mode = KbTurnSmooth;
+        }
+    } else if (key == "instant_sprint") {
+        v.instant_sprint = i != 0;
     } else if (key == "camera_fov" || key == "fov") {
         if (std::isfinite(f) && f >= 1.0f) {
             v.camera_fov = std::clamp(int(std::lround(f)), Values::CameraFovMin, Values::CameraFovMax);
@@ -1527,6 +1537,7 @@ void Load() {
         {"BB_TORCH_LIGHT_INTENSITY", "torch_light_intensity"},
         {"BB_MOTION_BLUR_CAMERA", "motion_blur_camera"},
         {"BB_MOTION_BLUR_OBJECT", "motion_blur_object"}, {"BB_CAMERA_FOLLOW", "camera_follow_mode"},
+        {"BB_KB_TURN_MODE", "kb_turn_mode"},             {"BB_INSTANT_SPRINT", "instant_sprint"},
         {"BB_CAMERA_FOV", "camera_fov"},                 {"BB_CAMERA_DISTANCE", "camera_distance"},
         {"BB_LAMP_BONFIRE", "lamp_bonfire_mode"},
         {"BB_URN_INCENSE_FIX", "urn_incense_fix"},
@@ -1995,6 +2006,8 @@ void Save() {
     put("mouse_invert_y", flag(v.mouse_invert_y));
     put("mouse_sensitivity", fixed(v.mouse_sensitivity, 2));
     put("camera_follow_mode", CameraFollowModeName(v.camera_follow_mode.load()));
+    put("kb_turn_mode", KbTurnModeName(v.kb_turn_mode.load()));
+    put("instant_sprint", flag(v.instant_sprint));
     put("camera_fov", std::to_string(std::clamp(v.camera_fov.load(), Values::CameraFovMin, Values::CameraFovMax)));
     put("camera_distance",
         std::to_string(std::clamp(v.camera_distance.load(), Values::CameraDistanceMin, Values::CameraDistanceMax)));
@@ -2304,6 +2317,11 @@ const char* WindowModeName(int mode) {
 const char* CameraFollowModeName(int mode) {
     static constexpr const char* names[CameraFollowCount] = {"original", "balanced", "locked"};
     return names[std::clamp(mode, 0, CameraFollowCount - 1)];
+}
+
+const char* KbTurnModeName(int mode) {
+    static constexpr const char* names[KbTurnCount] = {"snappy", "balanced", "smooth"};
+    return names[std::clamp(mode, 0, KbTurnCount - 1)];
 }
 
 const char* MoonPhaseOverrideIniValue(int mode) noexcept {

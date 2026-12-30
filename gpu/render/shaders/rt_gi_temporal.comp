@@ -97,16 +97,12 @@ void main() {
     const bool center_traced = full_half || (((px.x + px.y) & 1u) == parity);
 
     vec3 curr_rgb = vec3(0.0);
-    vec3 m1_tm = vec3(0.0);
-    vec3 m2_tm = vec3(0.0);
-    float n_stat = 0.0;
+    vec3 m1_nb = vec3(0.0);
+    vec3 m2_nb = vec3(0.0);
+    float n_nb = 0.0;
 
     if (center_traced) {
         curr_rgb = max(textureLod(sampler2D(tex_raw_gi, samp_point), uv, 0.0).rgb, vec3(0.0));
-        const vec3 c_tm = tm_fwd(curr_rgb);
-        m1_tm += c_tm;
-        m2_tm += c_tm * c_tm;
-        n_stat += 1.0;
     }
 
     vec3 recon_acc = vec3(0.0);
@@ -130,22 +126,43 @@ void main() {
         }
         const float rel_dz = abs(z_n - z_c) / max(z_c, 0.25);
         const float nd = max(dot(N_c, N_n), 0.0);
-        if (rel_dz > 0.14 || nd < 0.65) {
+        if (rel_dz > 0.14 || nd < 0.45) {
             continue;
         }
         const vec3 sv = max(textureLod(sampler2D(tex_raw_gi, samp_point), nuv, 0.0).rgb, vec3(0.0));
-        const float w = exp(-rel_dz * rel_dz * 64.0) * (nd * nd * nd * nd);
+        const float w = exp(-rel_dz * rel_dz * 64.0) * (nd * nd);
         const vec3 s_tm = tm_fwd(sv);
         if (!center_traced) {
             recon_acc += s_tm * w;
             recon_w += w;
         }
-        m1_tm += s_tm;
-        m2_tm += s_tm * s_tm;
-        n_stat += 1.0;
+        m1_nb += s_tm;
+        m2_nb += s_tm * s_tm;
+        n_nb += 1.0;
     }
 
-    if (!center_traced) {
+    // Suppress isolated 1-pixel current-frame fireflies against geometry-valid neighbors (excluding
+    // the center pixel so a bright spike cannot widen its own clamp box on animated/bumpy meshes).
+    if (center_traced && n_nb >= 2.0) {
+        const vec3 nb_mean = m1_nb / n_nb;
+        const vec3 nb_var = max(m2_nb / n_nb - nb_mean * nb_mean, vec3(0.0));
+        const vec3 nb_sig = sqrt(nb_var) + vec3(0.04);
+        const vec3 c_tm = tm_fwd(curr_rgb);
+        const vec3 c_hi = min(nb_mean + nb_sig * 2.2, vec3(0.95));
+        if (any(greaterThan(c_tm, c_hi))) {
+            curr_rgb = tm_inv(min(c_tm, c_hi));
+        }
+    }
+
+    vec3 m1_tm = m1_nb;
+    vec3 m2_tm = m2_nb;
+    float n_stat = n_nb;
+    if (center_traced) {
+        const vec3 c_tm = tm_fwd(curr_rgb);
+        m1_tm += c_tm;
+        m2_tm += c_tm * c_tm;
+        n_stat += 1.0;
+    } else {
         curr_rgb = (recon_w > 1e-5) ? tm_inv(recon_acc / recon_w) : vec3(0.0);
     }
 
@@ -196,7 +213,7 @@ void main() {
                     }
                     const float rel_dz = abs(z_p - prev_v.z) / max(prev_v.z, 0.25);
                     const float nd = max(dot(N_c, N_p), 0.0);
-                    if (rel_dz > 0.10 || nd < 0.80) {
+                    if (rel_dz > 0.12 || nd < 0.65) {
                         continue;
                     }
                     const float w = bw[i] * exp(-rel_dz * rel_dz * 80.0) * (nd * nd);

@@ -2068,6 +2068,10 @@ void Install(RangeCallback on_gpu_range_allocated) {
                     InstallVisualMoonPhaseHook()
                         ? "on (0x013CFD80, 8 visual sites + SetEntityDisp 0x013CA580 + SetObjEnable 0x013CABD0 + MapSfx 0x01315E50/FA0)"
                         : "not installed");
+        std::printf("Guest hooks: Sun/Moon directional alignment (test toggle) %s\n",
+                    InstallSunMoonAlignHooks()
+                        ? "ready (0x22e0b03 LightSet + 0x229cf4d CSM, default Off)"
+                        : "not installed");
         std::printf("Guest hooks: XeGTAO full-res bilateral upscale %s\n",
                     InstallXeGtaoUpscaleHook() ? "on (all zones, 0xe68639 + 0xe669a0)"
                                                : "not installed");

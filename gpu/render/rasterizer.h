@@ -1462,6 +1462,7 @@ private:
     } texture_task;
     u8 frame_fx_mask = 0;
     u8 frame_mb_mask = 0x0Au; // default: cam=2 (Default), obj=2 (Default)
+    u8 frame_baked_atten = 0u; // 0 = 100% vanilla baked lightmaps; 255 = 0% pure RT test
     std::atomic<u8> frame_mb_fps_q4{16u}; // Q4.4 FPS normalization scale (16 = 1.0x at 30 FPS)
     bool frame_fx_mask_valid = false;
     vk::ImageView csm_normal_view{};

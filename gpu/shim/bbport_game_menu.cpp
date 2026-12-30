@@ -367,6 +367,8 @@ enum class ControlsRowKind {
     CameraFov,
     CameraDistance,
     CameraFollow,
+    KbTurnSpeed,
+    InstantSprint,
     CameraX,
     CameraY,
     AutoTarget,
@@ -407,8 +409,8 @@ int ActiveControlsCount() {
         return keybinds_gamepad_layout ? int(BbSettings::PadActionCount)
                                        : int(BbSettings::KeyActionCount);
     }
-    // System -> Controls: 14 settings (scrolls smoothly across the 11-row viewport).
-    return 14;
+    // System -> Controls: 16 settings (scrolls smoothly across the 11-row viewport).
+    return 16;
 }
 int ActiveMaxControlsScroll() {
     return std::max(0, ActiveControlsCount() - ControlsSlotCount);
@@ -429,11 +431,13 @@ ControlsRowDesc ResolveControlsItem(int item_idx) {
     case 5: return {ControlsRowKind::CameraFov, -1};
     case 6: return {ControlsRowKind::CameraDistance, -1};
     case 7: return {ControlsRowKind::CameraFollow, -1};
-    case 8: return {ControlsRowKind::CameraX, -1};
-    case 9: return {ControlsRowKind::CameraY, -1};
-    case 10: return {ControlsRowKind::AutoTarget, -1};
-    case 11: return {ControlsRowKind::CameraAdjust, -1};
-    case 12: return {ControlsRowKind::LoadingTipsTimer, -1};
+    case 8: return {ControlsRowKind::KbTurnSpeed, -1};
+    case 9: return {ControlsRowKind::InstantSprint, -1};
+    case 10: return {ControlsRowKind::CameraX, -1};
+    case 11: return {ControlsRowKind::CameraY, -1};
+    case 12: return {ControlsRowKind::AutoTarget, -1};
+    case 13: return {ControlsRowKind::CameraAdjust, -1};
+    case 14: return {ControlsRowKind::LoadingTipsTimer, -1};
     default: return {ControlsRowKind::ItemHotkeyMode, -1};
     }
 }
@@ -447,7 +451,8 @@ bool IsControlsSlider(ControlsRowKind k) {
 }
 bool IsControlsSelectChoice(ControlsRowKind k) {
     return k == ControlsRowKind::ControlType || k == ControlsRowKind::MenuMouseCursor ||
-           k == ControlsRowKind::CameraFollow ||
+           k == ControlsRowKind::CameraFollow || k == ControlsRowKind::KbTurnSpeed ||
+           k == ControlsRowKind::InstantSprint ||
            k == ControlsRowKind::CameraX || k == ControlsRowKind::CameraY ||
            k == ControlsRowKind::AutoTarget || k == ControlsRowKind::CameraAdjust ||
            k == ControlsRowKind::LoadingTipsTimer || k == ControlsRowKind::ItemHotkeyMode;
@@ -456,8 +461,8 @@ bool IsControlsInlineToggle(ControlsRowKind k) {
     // Strictly pure 2-state Off / On toggles use inline `< Off / On >` ComboBox arrows;
     // all multi-choice rows and named 2-choice modes (Normal/Inverted, Select Only/Select & Use)
     // open the native pop-up selection box on Confirm (while also supporting quick Left/Right).
-    return k == ControlsRowKind::AutoTarget || k == ControlsRowKind::CameraAdjust ||
-           k == ControlsRowKind::LoadingTipsTimer;
+    return k == ControlsRowKind::InstantSprint || k == ControlsRowKind::AutoTarget ||
+           k == ControlsRowKind::CameraAdjust || k == ControlsRowKind::LoadingTipsTimer;
 }
 constexpr int DisplaySlotCount = 11; ///< 11 visible rows shared by Display (15, scrollable) and Graphics (12-13, scrollable)
 enum DisplayItem : int {
@@ -1808,6 +1813,34 @@ void RefreshSlotTexts(int slot) {
         return;
     }
 
+    if (desc.kind == ControlsRowKind::KbTurnSpeed) {
+        SetDynamic(name_id, "Keyboard Turn Speed", "Скорость поворота WASD");
+        SetDynamic(help_id,
+                   "WASD turn curve: Snappy (instant), Balanced (smooth + 0 ms dodge/attack snap), or Smooth",
+                   "Кривая поворота WASD: Резкая, Баланс (плавно + 0 мс снап на уклонении/атаке) или Плавная");
+        const int mode = std::clamp(
+            BbSettings::Get().kb_turn_mode.load(std::memory_order_relaxed),
+            0, BbSettings::KbTurnCount - 1);
+        const char* en = mode == BbSettings::KbTurnSnappy     ? "Snappy"
+                         : mode == BbSettings::KbTurnBalanced ? "Balanced"
+                                                              : "Smooth";
+        const char* ru = mode == BbSettings::KbTurnSnappy     ? "Резкая"
+                         : mode == BbSettings::KbTurnBalanced ? "Баланс"
+                                                              : "Плавная";
+        SetDynamic(val_id, en, ru);
+        return;
+    }
+
+    if (desc.kind == ControlsRowKind::InstantSprint) {
+        SetDynamic(name_id, "Instant Sprint", "Мгновенный бег");
+        SetDynamic(help_id,
+                   "Remove the 400 ms sprint hold delay (0 ms on keyboard Shift, 200 ms on gamepad Circle)",
+                   "Убрать задержку 400 мс на старт бега (0 мс на Shift клавиатуры, 200 мс на Круге геймпада)");
+        const bool on = BbSettings::Get().instant_sprint.load(std::memory_order_relaxed);
+        SetDynamic(val_id, on ? "On" : "Off", on ? "Вкл" : "Выкл");
+        return;
+    }
+
     if (desc.kind == ControlsRowKind::CameraX) {
         SetDynamic(name_id, "Camera X-Axis", "Камера по оси X");
         SetDynamic(help_id, "Horizontal camera rotation direction (Left/Right to toggle)",
@@ -2059,6 +2092,18 @@ void BuildControlsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_
         out_selected_idx = std::clamp(
             BbSettings::Get().camera_follow_mode.load(std::memory_order_relaxed),
             0, BbSettings::CameraFollowCount - 1);
+    } else if (desc.kind == ControlsRowKind::KbTurnSpeed) {
+        add_choice("Snappy", "Резкая");
+        add_choice("Balanced", "Баланс");
+        add_choice("Smooth", "Плавная");
+        out_selected_idx = std::clamp(
+            BbSettings::Get().kb_turn_mode.load(std::memory_order_relaxed),
+            0, BbSettings::KbTurnCount - 1);
+    } else if (desc.kind == ControlsRowKind::InstantSprint) {
+        add_choice("Off", "Выкл");
+        add_choice("On", "Вкл");
+        out_selected_idx =
+            BbSettings::Get().instant_sprint.load(std::memory_order_relaxed) ? 1 : 0;
     } else if (desc.kind == ControlsRowKind::CameraX) {
         add_choice("Normal", "Обычная");
         add_choice("Inverted", "Инверсия");
@@ -2446,6 +2491,37 @@ void ApplyControlsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         UpdateSlotRowDisplay(row, slot);
         return;
     }
+    if (desc.kind == ControlsRowKind::KbTurnSpeed) {
+        const int m = std::clamp(choice_idx, 0, BbSettings::KbTurnCount - 1);
+        BbSettings::Get().kb_turn_mode.store(m, std::memory_order_relaxed);
+        BbSettings::Save();
+        RefreshSlotTexts(slot);
+        UpdateSlotRowDisplay(row, slot);
+        return;
+    }
+    if (desc.kind == ControlsRowKind::InstantSprint) {
+        BbSettings::Get().instant_sprint.store(choice_idx != 0, std::memory_order_relaxed);
+        BbSettings::Save();
+        RefreshSlotTexts(slot);
+        UpdateSlotRowDisplay(row, slot);
+        return;
+    }
+    if (desc.kind == ControlsRowKind::LoadingTipsTimer) {
+        const bool on = choice_idx != 0;
+        BbSettings::Get().loading_tips_timer.store(on, std::memory_order_relaxed);
+        BbFastLoad::SyncLoadingTipsTimer(on);
+        BbSettings::Save();
+        RefreshSlotTexts(slot);
+        UpdateSlotRowDisplay(row, slot);
+        return;
+    }
+    if (desc.kind == ControlsRowKind::ItemHotkeyMode) {
+        BbSettings::Get().item_hotkey_use.store(choice_idx != 0, std::memory_order_relaxed);
+        BbSettings::Save();
+        RefreshSlotTexts(slot);
+        UpdateSlotRowDisplay(row, slot);
+        return;
+    }
     const int idx = std::clamp(choice_idx, 0, 1);
     bool native_changed = false;
     if (desc.kind == ControlsRowKind::CameraX && active_game_settings) {
@@ -2569,6 +2645,24 @@ void StepSlotSetting(u8* row, int slot, int delta, bool wrap) {
             BbSettings::Save();
             changed = true;
         }
+    } else if (desc.kind == ControlsRowKind::KbTurnSpeed) {
+        auto& s = BbSettings::Get();
+        const int cur = std::clamp(s.kb_turn_mode.load(std::memory_order_relaxed),
+                                   0, BbSettings::KbTurnCount - 1);
+        int next = cur + delta;
+        next = wrap ? (next + BbSettings::KbTurnCount) % BbSettings::KbTurnCount
+                    : std::clamp(next, 0, BbSettings::KbTurnCount - 1);
+        if (next != cur) {
+            s.kb_turn_mode.store(next, std::memory_order_relaxed);
+            BbSettings::Save();
+            changed = true;
+        }
+    } else if (desc.kind == ControlsRowKind::InstantSprint) {
+        auto& s = BbSettings::Get();
+        const bool next = !s.instant_sprint.load(std::memory_order_relaxed);
+        s.instant_sprint.store(next, std::memory_order_relaxed);
+        BbSettings::Save();
+        changed = true;
     } else if (desc.kind == ControlsRowKind::CameraX && active_game_settings) {
         active_game_settings[0x9] = active_game_settings[0x9] ? 0 : 1;
         changed = true;
@@ -6151,6 +6245,9 @@ void ResetControlsPageToDefaults() {
                                             std::memory_order_relaxed);
     BbSettings::Get().camera_follow_mode.store(BbSettings::CameraFollowBalanced,
                                                std::memory_order_relaxed);
+    BbSettings::Get().kb_turn_mode.store(BbSettings::KbTurnBalanced,
+                                         std::memory_order_relaxed);
+    BbSettings::Get().instant_sprint.store(false, std::memory_order_relaxed);
     BbSettings::Get().loading_tips_timer.store(false, std::memory_order_relaxed);
     BbSettings::Get().item_hotkey_use.store(false, std::memory_order_relaxed);
     BbFastLoad::SyncLoadingTipsTimer(false);

@@ -25,6 +25,7 @@
 #include "gpu/shim/bbport_engine_fixes.h"
 #include "gpu/shim/bbport_fast_load.h"
 #include "gpu/shim/bbport_lamp_bonfire.h"
+#include "gpu/shim/bbport_moon_align.h"
 #include "gpu/shim/bbport_moon_phase.h"
 #include "gpu/shim/bbport_settings.h"
 
@@ -2409,6 +2410,77 @@ int main() {
     assert(BbSettings::ClampRtGiDebugMode(-1) == 0);
     assert(BbSettings::ClampRtGiDebugMode(4) == 4);
     assert(BbSettings::ClampRtGiDebugMode(5) == 4);
+
+    // Keyboard Turn Speed & Instant Sprint round-trip persistence
+    s.kb_turn_mode = BbSettings::KbTurnSmooth;
+    s.instant_sprint = true;
+    BbSettings::Save();
+    s.kb_turn_mode = BbSettings::KbTurnSnappy;
+    s.instant_sprint = false;
+    BbSettings::Load();
+    assert(s.kb_turn_mode.load() == BbSettings::KbTurnSmooth);
+    assert(s.instant_sprint.load() == true);
+
+    // Upstream Sun/Moon alignment math & table verification (developer test toggle)
+    {
+        assert(BbMoonAlign::PackedMapToAreaId(0x18000000u) == 2400u); // m24_00 Cathedral Ward
+        assert(BbMoonAlign::PackedMapToAreaId(0x18010000u) == 2401u); // m24_01 Central Yharnam
+        assert(BbMoonAlign::PackedMapToAreaId(0x22000000u) == 3400u); // m34_00 Hunter's Nightmare
+
+        float v[3]{};
+        float az = 0.0f, el = 0.0f;
+        BbMoonAlign::AnglesToVector(-35.0f, 41.0f, v);
+        BbMoonAlign::VectorToAngles(v, az, el);
+        assert(std::fabs(az - (-35.0f)) < 1e-3f && std::fabs(el - 41.0f) < 1e-3f);
+
+        // Cathedral Ward Night (m24_00): both id0 (-35,+41) & id30/phase2 (-45,+41) align with 3D parallax
+        const float eye_cw[3] = {-19.60f, -11.12f, 123.10f};
+        const auto res_cw = BbMoonAlign::ResolveAlignedDirection(2400u, v, true, eye_cw);
+        assert(res_cw.matched && res_cw.used_parallax);
+        assert(res_cw.aligned_az_deg < -55.0f && res_cw.aligned_az_deg > -72.0f);
+        assert(res_cw.aligned_el_deg > 18.0f && res_cw.aligned_el_deg < 30.0f);
+
+        float v_cw2[3]{};
+        BbMoonAlign::AnglesToVector(-45.0f, 41.0f, v_cw2);
+        const auto res_cw2 = BbMoonAlign::ResolveAlignedDirection(2400u, v_cw2, true, eye_cw);
+        assert(res_cw2.matched && res_cw2.used_parallax);
+        assert(std::fabs(res_cw2.aligned_az_deg - (-62.9f)) < 1.0f);
+        assert(std::fabs(res_cw2.aligned_el_deg - 24.1f) < 1.0f);
+
+        // Cathedral Ward courtyard sub-zone blended (-54.4,+28.6) near id11 (-53,+26) also aligns!
+        float v_cw3[3]{};
+        BbMoonAlign::AnglesToVector(-54.4f, 28.6f, v_cw3);
+        const auto res_cw3 = BbMoonAlign::ResolveAlignedDirection(2400u, v_cw3, true, eye_cw);
+        assert(res_cw3.matched && res_cw3.used_parallax);
+        assert(std::fabs(res_cw3.aligned_az_deg - (-62.9f)) < 1.0f);
+        assert(std::fabs(res_cw3.aligned_el_deg - 24.1f) < 1.0f);
+
+        // Cathedral Ward without eye falls back to fixed visual azimuth/elevation
+        const auto res_cw_fixed = BbMoonAlign::ResolveAlignedDirection(2400u, v, false, nullptr);
+        assert(res_cw_fixed.matched && !res_cw_fixed.used_parallax);
+        assert(std::fabs(res_cw_fixed.aligned_az_deg - (-70.2831f)) < 0.05f);
+        assert(std::fabs(res_cw_fixed.aligned_el_deg - 19.9803f) < 0.05f);
+
+        // Central Yharnam Sunset (m24_01): vanilla (+107, +32) aligns toward Sun disc
+        BbMoonAlign::AnglesToVector(107.0f, 32.0f, v);
+        const float eye_cy[3] = {-204.0f, -42.0f, 83.0f};
+        const auto res_cy_sun = BbMoonAlign::ResolveAlignedDirection(2401u, v, true, eye_cy);
+        assert(res_cy_sun.matched && res_cy_sun.used_parallax);
+        assert(std::fabs(res_cy_sun.aligned_az_deg - 74.0f) < 4.0f);
+        assert(res_cy_sun.aligned_el_deg > 10.0f && res_cy_sun.aligned_el_deg < 22.0f);
+
+        // Custom indoor LightSet vector (straight down / unrelated angle) must stay untouched
+        BbMoonAlign::AnglesToVector(12.0f, 82.0f, v);
+        const auto res_indoor = BbMoonAlign::ResolveAlignedDirection(2400u, v, true, eye_cw);
+        assert(!res_indoor.matched);
+
+        // Toggle defaults OFF and switches cleanly without persisting
+        assert(!BbSettings::EffectiveAlignSunMoon());
+        BbSettings::SetAlignSunMoon(true);
+        assert(BbSettings::EffectiveAlignSunMoon());
+        BbSettings::SetAlignSunMoon(false);
+        assert(!BbSettings::EffectiveAlignSunMoon());
+    }
 
     unlink(path);
     std::puts("PASS: settings save keeps other keys, menu position, menu language, controls, HDR10, camera FOV/distance, and native CSOptionsData");

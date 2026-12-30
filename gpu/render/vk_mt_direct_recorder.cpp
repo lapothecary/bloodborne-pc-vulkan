@@ -3370,8 +3370,11 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
             std::clamp(settings.motion_blur_object.load(std::memory_order_relaxed), 0, 3));
         const u8 native_bit =
             BbSettings::NativePostFxActive() ? 0x10u : 0x00u;
-        return static_cast<u8>((cam & 0x3u) | ((obj & 0x3u) << 2u) | native_bit);
+        const u8 align_sun_bit =
+            BbSettings::EffectiveAlignSunMoon() ? 0x20u : 0x00u;
+        return static_cast<u8>((cam & 0x3u) | ((obj & 0x3u) << 2u) | native_bit | align_sun_bit);
     }();
+    const u8 baked_atten = BbSettings::EffectiveBakedLightmapAttenU8();
     const u8 mb_fps_q4 = rasterizer.FrameMbFpsQ4();
     static const bool all_motion = [] {
         const char* value = std::getenv("BB_OBJECT_MOTION_ALL");
@@ -4198,6 +4201,11 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                         push_data.yscale =
                             (ctl.yscale_enable ? vp0.yscale : 1.f) * cur_ts.target_scale[1];
                         push_data.scene_size = cur_ts.scene_size;
+                        if (baked_atten != 0u && ps_stage != nullptr &&
+                            (ps_stage->pgm_hash == 0x000000003fe9e964ULL ||
+                             ps_stage->pgm_hash == 0x00000000d92266b9ULL)) [[unlikely]] {
+                            push_data.buf_offsets[36] = baked_atten;
+                        }
                         push_data.buf_offsets[37] = mb_fps_q4;
                         push_data.buf_offsets[38] = mb_mask;
                         push_data.buf_offsets[39] = fx_mask;

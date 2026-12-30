@@ -502,5 +502,41 @@ int main(void) {
         unsetenv("BB_CONFIG");
         bind_defaults();
     }
-    puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, controls, mouse, coop touchpad, WASD SOCD, radial stick, dedicated jump & item hotkeys");
+    /* Keyboard Turn Smoothness (Snappy / Balanced / Smooth + 0 ms Combat Snap) & Instant Sprint flag. */
+    {
+        KeyStick ks_snappy={0}, ks_bal={0}, ks_smooth={0};
+        uint8_t x0=128, y0=128, x1=128, y1=128, x2=128, y2=128;
+        uint64_t t=2000000;
+        for (int i=0;i<10;++i, t+=16000) {
+            key_stick_ex(&ks_snappy,t,0,0,1,0,0,0,&x0,&y0);
+            key_stick_ex(&ks_bal,t,0,0,1,0,1,0,&x1,&y1);
+            key_stick_ex(&ks_smooth,t,0,0,1,0,2,0,&x2,&y2);
+        }
+        /* After one 16 ms tick turning W -> D: Snappy turns fastest, Balanced middle, Smooth gentlest. */
+        t+=16000;
+        key_stick_ex(&ks_snappy,t,0,1,0,0,0,0,&x0,&y0);
+        key_stick_ex(&ks_bal,t,0,1,0,0,1,0,&x1,&y1);
+        key_stick_ex(&ks_smooth,t,0,1,0,0,2,0,&x2,&y2);
+        assert(x0>x1 && x1>x2 && x2>128);
+        /* Combat Snap (Dodge / Attack): snaps immediately to exact D (255, 128) in 1 tick. */
+        t+=16000;
+        key_stick_ex(&ks_smooth,t,0,1,0,0,2,1,&x2,&y2);
+        assert(x2==255 && y2==128);
+
+        /* Instant Sprint flag bit 1 (`kFlagKbSprintHeld`) tracks Shift outside menus & jump macro. */
+        bool keys[SDL_SCANCODE_COUNT]={0};
+        PadData d={0};
+        d.timestamp=3000000;
+        last_hotkey_edges=0; last_hotkey_flags=0;
+        reset_gameplay_hotkeys();
+        keys[SDL_SCANCODE_LSHIFT]=true;
+        apply_keyboard(&d,keys,NULL);
+        assert((last_hotkey_flags & (1u<<1))!=0u);
+        /* Releasing Shift immediately clears kFlagKbSprintHeld. */
+        keys[SDL_SCANCODE_LSHIFT]=false;
+        d.timestamp+=16000;
+        apply_keyboard(&d,keys,NULL);
+        assert((last_hotkey_flags & (1u<<1))==0u);
+    }
+    puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, controls, mouse, coop touchpad, WASD SOCD, radial stick, dedicated jump, item hotkeys, turn smoothness & instant sprint");
 }

@@ -91,7 +91,8 @@ void main() {
     const vec2 mom = max(textureLod(sampler2D(tex_mom, samp_point), uv, 0.0).rg, vec2(0.0));
     const float var_l = max(mom.y - mom.x * mom.x, 0.0);
     const float hist_boost = mix(2.2, 1.0, clamp((h_len - 1.0) * 0.25, 0.0, 1.0));
-    const float sigma_l = max(u.atrous.x * sqrt(var_l + 1e-4) * hist_boost, 0.06);
+    const float sigma_floor = (pc.pass_idx == 0u) ? 0.14 : 0.07;
+    const float sigma_l = max(u.atrous.x * sqrt(var_l + 1e-4) * hist_boost, sigma_floor);
     const float phi_n = u.atrous.y;
     const float inv_phi_z = 1.0 / max(u.atrous.z * float(pc.step_size), 1e-4);
     const float c_lum = luma3(c_val);
@@ -99,6 +100,9 @@ void main() {
     const float kw[3] = float[3](0.25, 0.125, 0.0625);
     vec3 acc = c_val * kw[0];
     float w_sum = kw[0];
+    vec3 geo_acc = vec3(0.0);
+    float geo_w = 0.0;
+    float nb_max_lum = 0.0;
     const ivec2 max_p = ivec2(u.dims.xy) - ivec2(1);
 
     for (int dy = -1; dy <= 1; ++dy) {
@@ -116,20 +120,32 @@ void main() {
             }
             const float rel_dz = abs(z_n - z_c) / max(z_c, 0.25);
             const float nd = max(dot(N_c, N_n), 0.0);
-            if (rel_dz > 0.18 || nd < 0.45) {
+            if (rel_dz > 0.18 || nd < 0.35) {
                 continue;
             }
             const vec3 sv = max(textureLod(sampler2D(tex_src_gi, samp_point), nuv, 0.0).rgb, vec3(0.0));
-            const float dl = abs(luma3(sv) - c_lum);
+            const float sl = luma3(sv);
+            const float dl = abs(sl - c_lum);
             const float w_z = exp(-rel_dz * inv_phi_z);
             const float w_n = pow(nd, phi_n);
             const float w_l = exp(-dl / sigma_l);
             const float k = kw[abs(dx) + abs(dy)];
-            const float w = k * w_z * w_n * w_l;
+            const float wg = k * w_z * w_n;
+            const float w = wg * w_l;
             acc += sv * w;
             w_sum += w;
+            geo_acc += sv * wg;
+            geo_w += wg;
+            nb_max_lum = max(nb_max_lum, sl);
         }
     }
 
-    imageStore(dst_gi, ivec2(px), vec4(max(acc / max(w_sum, 1e-5), vec3(0.0)), 1.0));
+    vec3 out_val = acc / max(w_sum, 1e-5);
+    // Break SVGF 1-px firefly lock-in on pass 0: if the center pixel is an isolated bright outlier
+    // (> 2x brightest geometry-valid neighbor), blend cleanly to the geometry-weighted neighborhood.
+    if (pc.pass_idx == 0u && geo_w > 0.08 && c_lum > max(nb_max_lum * 2.0, 0.25)) {
+        out_val = geo_acc / geo_w;
+    }
+
+    imageStore(dst_gi, ivec2(px), vec4(max(out_val, vec3(0.0)), 1.0));
 }

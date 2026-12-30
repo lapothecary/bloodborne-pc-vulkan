@@ -23996,6 +23996,7 @@ __attribute__((weak, visibility("hidden"))) void bb_direct_vk_retire_shader_rang
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_is_effect_enabled(uint32_t) noexcept { return 1; }
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_shadow_quality() noexcept { return 2; }
 __attribute__((weak, visibility("hidden"))) float bb_direct_vk_camera_distance_scale() noexcept { return 1.0f; }
+__attribute__((weak, visibility("hidden"))) int bb_direct_vk_align_csm_sun_dir(float*) noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_csm_cadence_allowed() noexcept { return 1; }
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_csm_static_cache_allowed() noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_log_csm_static_stats(const uint64_t*) noexcept {}

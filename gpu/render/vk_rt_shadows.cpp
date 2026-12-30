@@ -1266,9 +1266,11 @@ bool VkRtShadowsPass::ExecuteMoonShadows(const RtShadowsMoonInputs& in) {
     mubo.width = in.width;
     mubo.height = in.height;
     mubo.frame_idx = frame_idx_;
+    const bool no_csm_lit_skip = BbSettings::EffectiveAlignSunMoon();
     mubo.flags = (has_bindless ? 1u : 0u) | (in.y_flip ? 2u : 0u) | 4u |
                  (checkerboard ? 32u : 0u) | (diag.cutout_opaque ? 64u : 0u) |
-                 (!diag.moon_trace ? 128u : 0u) | (use_hybrid_csm ? 256u : 0u);
+                 (!diag.moon_trace ? 128u : 0u) | (use_hybrid_csm ? 256u : 0u) |
+                 (no_csm_lit_skip ? 512u : 0u);
     mubo.b0_dword_offset = in.b0_dword_offset;
     mubo.b1_dword_offset = in.b1_dword_offset;
     mubo.tan_half_angle = kRtShadowMoonTanHalfAngle;

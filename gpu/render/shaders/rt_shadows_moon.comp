@@ -38,6 +38,7 @@ const uint kMoonFlagCheckerboard = 1u << 5u;
 const uint kMoonFlagCutoutOpaque = 1u << 6u;
 const uint kMoonFlagNoTrace      = 1u << 7u;
 const uint kMoonFlagHybridCsm    = 1u << 8u;
+const uint kMoonFlagNoCsmLitSkip = 1u << 9u;
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
 
@@ -356,7 +357,7 @@ void main() {
             imageStore(u_out_raw, ipx, vec4(0.0, encode_hit_norm(0.55), 0.0, 0.0));
             return;
         }
-        if (cls == 1u) {
+        if (cls == 1u && (u.flags & kMoonFlagNoCsmLitSkip) == 0u) {
             ray_tmax = min(u.max_dist, 3.0);
         }
     }

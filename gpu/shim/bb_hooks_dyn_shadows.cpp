@@ -894,6 +894,33 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         g_tls_rt_shadow_sidecar.entries.clear();
         g_tls_rt_shadow_sidecar.entries.reserve(std::min<u32>(count, 256u));
 
+        std::array<BbGuestHooks::PointLightInspectEntry, 64u> rt_inspect_buf{};
+        size_t rt_inspect_n = 0u;
+        auto push_rt_inspect = [&](const float pos[3], float d_p, float hd, float dy_v, float rad,
+                                   const float rgb[3], float luma, bool warm, u8 kind, bool muted,
+                                   const char* status_str) {
+            if (!inspect_on || rt_inspect_n >= rt_inspect_buf.size() || d_p > 35.0f) {
+                return;
+            }
+            auto& e = rt_inspect_buf[rt_inspect_n++];
+            e.key = ComputePointLightInspectKey(pos, rad);
+            e.pos[0] = pos[0];
+            e.pos[1] = pos[1];
+            e.pos[2] = pos[2];
+            e.d_player = d_p;
+            e.horiz_d = hd;
+            e.dy = dy_v;
+            e.radius = rad;
+            e.rgb[0] = rgb[0];
+            e.rgb[1] = rgb[1];
+            e.rgb[2] = rgb[2];
+            e.luma = luma;
+            e.is_warm = warm ? 1u : 0u;
+            e.kind = kind;
+            e.muted = muted ? 1u : 0u;
+            std::snprintf(e.status, sizeof(e.status), "%s", status_str ? status_str : "");
+        };
+
         for (u32 i = 0u; i < count; ++i) {
             const u64 p_addr = lptrs[i];
             if (p_addr < 0x10000ull) {
@@ -938,6 +965,19 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                 continue;
             }
 
+            const float dx = orig_world[0] - ref_pos[0];
+            const float dy = orig_world[1] - ref_pos[1];
+            const float dz = orig_world[2] - ref_pos[2];
+            const float horiz_d = std::sqrt(dx * dx + dz * dz);
+            const float d_ref = std::sqrt(dx * dx + dy * dy + dz * dz);
+            const float diff_luma = 0.2126f * std::max(0.0f, diff_rgb[0]) +
+                                    0.7152f * std::max(0.0f, diff_rgb[1]) +
+                                    0.0722f * std::max(0.0f, diff_rgb[2]);
+            const float max_rgb = std::max({0.0f, diff_rgb[0], diff_rgb[1], diff_rgb[2]});
+            const float light_energy = std::max(diff_luma, max_rgb * 0.60f);
+            const bool is_warm =
+                (diff_rgb[0] > diff_rgb[2] * 1.18f) && (diff_rgb[0] >= diff_rgb[1] * 0.85f);
+
             bool is_muted = mute_all;
             if (!is_muted && muted_key_count > 0u) {
                 const u64 lkey = ComputePointLightInspectKey(orig_world, radius);
@@ -949,18 +989,14 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                 }
             }
             if (is_muted) {
+                push_rt_inspect(orig_world, d_ref, horiz_d, dy, radius, diff_rgb, diff_luma,
+                                is_warm, 0u, true, "muted");
                 const float z3[3]{0.0f, 0.0f, 0.0f};
                 std::memcpy(packed + 0x30, z3, sizeof(z3));
                 std::memcpy(packed + 0x40, z3, sizeof(z3));
                 packed[0xa0] = 0u;
                 continue;
             }
-
-            const float dx = orig_world[0] - ref_pos[0];
-            const float dy = orig_world[1] - ref_pos[1];
-            const float dz = orig_world[2] - ref_pos[2];
-            const float horiz_d = std::sqrt(dx * dx + dz * dz);
-            const float d_ref = std::sqrt(dx * dx + dy * dy + dz * dz);
 
             if (packed[0xa0] != 0u) {
                 // Vanilla shadowed point light: unlimited RT shadows (no 8-cubemap score cap!),
@@ -974,6 +1010,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                 if (d_ref <= 185.0f) {
                     g_tls_rt_shadow_sidecar.entries.push_back({p_addr, eff_dens});
                 }
+                push_rt_inspect(orig_world, d_ref, horiz_d, dy, radius, diff_rgb, diff_luma,
+                                is_warm, 0u, false, "rt-van");
                 ++g_tls_rt_shadow_sidecar.cubemaps_bypassed;
                 packed[0xa0] = 0u;
                 continue;
@@ -981,20 +1019,32 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
 
             // Unshadowed point light: promote all warm physical fire/torch/lantern/brazier lights
             // while excluding invisible cool ambient/route fill lights and player center aura.
-            const float diff_luma = 0.2126f * std::max(0.0f, diff_rgb[0]) +
-                                    0.7152f * std::max(0.0f, diff_rgb[1]) +
-                                    0.0722f * std::max(0.0f, diff_rgb[2]);
-            const float max_rgb = std::max({0.0f, diff_rgb[0], diff_rgb[1], diff_rgb[2]});
-            const float light_energy = std::max(diff_luma, max_rgb * 0.60f);
-            const bool is_warm =
-                (diff_rgb[0] > diff_rgb[2] * 1.18f) && (diff_rgb[0] >= diff_rgb[1] * 0.85f);
             const bool is_player_center_aura =
                 have_player_pos && horiz_d < 0.10f && dy > 0.25f && dy < 1.95f &&
                 light_energy < 0.35f;
             if (is_warm && !is_player_center_aura && radius >= 1.2f && radius <= 36.0f &&
                 light_energy >= 0.015f && d_ref <= 185.0f) {
                 g_tls_rt_shadow_sidecar.entries.push_back({p_addr, 0.96f});
+                push_rt_inspect(orig_world, d_ref, horiz_d, dy, radius, diff_rgb, diff_luma,
+                                is_warm, 1u, false, "rt-warm");
+            } else {
+                push_rt_inspect(orig_world, d_ref, horiz_d, dy, radius, diff_rgb, diff_luma,
+                                is_warm, 2u, false, is_player_center_aura ? "aura" : "rt-unsh");
             }
+        }
+
+        if (inspect_on) {
+            std::sort(rt_inspect_buf.begin(), rt_inspect_buf.begin() + ptrdiff_t(rt_inspect_n),
+                      [](const BbGuestHooks::PointLightInspectEntry& a,
+                         const BbGuestHooks::PointLightInspectEntry& b) noexcept {
+                          return a.d_player < b.d_player;
+                      });
+            const size_t keep = std::min(rt_inspect_n, kLightInspectCap);
+            std::lock_guard<std::mutex> lk(g_light_inspect_mutex);
+            for (size_t k = 0u; k < keep; ++k) {
+                g_light_inspect_snap[k] = rt_inspect_buf[k];
+            }
+            g_light_inspect_count = keep;
         }
 
         SyncLightQueueMaxFaces(48u);

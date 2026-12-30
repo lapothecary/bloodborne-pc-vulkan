@@ -2282,14 +2282,19 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     tubo.params1[1] = kPyramidMips - 1u;
     tubo.params1[2] = (gmode == RtGiMode::High) ? 96u : 64u;
     tubo.params1[3] = frame_idx_ & 1u;
+    const float baked_scale = BbSettings::EffectiveBakedLightmapScale();
+    const float rt_replace_w = std::clamp(1.0f - baked_scale, 0.0f, 1.0f);
     tubo.tunings[0] = kRtGiDefaultAoRadiusM;
     tubo.tunings[1] = (gmode == RtGiMode::High) ? kRtGiDefaultMaxDistHighM : kRtGiDefaultMaxDistMedM;
-    tubo.tunings[2] = 0.72f;
-    tubo.tunings[3] = 12.0f;
+    // Hybrid mode (baked_scale = 1.0): zero sky-dome wash on top of Bloodborne's native IBL/DOL.
+    // As baked_scale drops toward 0.0 (Pure RT lighting test), RT-GI smoothly takes over true
+    // ray-traced Gothic midnight sky visibility (strictly decoupled from surface bounce_scale!).
+    tubo.tunings[2] = 0.34f * rt_replace_w;
+    tubo.tunings[3] = 4.0f + 2.0f * rt_replace_w;
     tubo.prev_inv_dims[0] = 1.0f / float(w);
     tubo.prev_inv_dims[1] = 1.0f / float(h);
-    tubo.prev_inv_dims[2] = 1.25f;
-    tubo.prev_inv_dims[3] = 0.0f;
+    tubo.prev_inv_dims[2] = 1.45f + 0.95f * rt_replace_w;
+    tubo.prev_inv_dims[3] = baked_scale;
     std::memcpy(slot.trace_ubo.mapped, &tubo, sizeof(tubo));
     if (!slot.trace_ubo.is_coherent) {
         vmaFlushAllocation(instance_.GetAllocator(), slot.trace_ubo.alloc, 0u, sizeof(tubo));
@@ -2330,7 +2335,7 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     std::memcpy(&dubo.ctrl[2], &cam_speed, sizeof(float));
     std::memcpy(&dubo.ctrl[3], &max_hist, sizeof(float));
     dubo.atrous[0] = 2.4f;
-    dubo.atrous[1] = 24.0f;
+    dubo.atrous[1] = 8.0f;
     dubo.atrous[2] = 0.08f;
     dubo.atrous[3] = 0.35f;
     dubo.inv_dims[0] = 1.0f / float(half_w_);
@@ -2536,7 +2541,7 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     gi_targets_primed_ = true;
     gbuf_targets_primed_ = true;
 
-    const RtGiPrePush pre_pc{half_w_, half_h_, in.cam.proj[2], in.cam.proj[3], 14.0f, 0u, 0u, 0u};
+    const RtGiPrePush pre_pc{half_w_, half_h_, in.cam.proj[2], in.cam.proj[3], 4.5f, 0u, 0u, 0u};
     const int gi_dbg_mode = BbSettings::EffectiveRtGiDebugMode();
     const u32 comp_flags = (gi_dbg_mode == 2) ? kRtGiCompFlagSplitRight : 0u;
     const RtGiCompPush comp_pc{
@@ -3717,7 +3722,7 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
         tubo.tunings[0] = kRtGiDefaultAoRadiusM;
         tubo.tunings[1] = kRtGiDefaultMaxDistHighM;
         tubo.tunings[2] = 0.72f;
-        tubo.tunings[3] = 12.0f;
+        tubo.tunings[3] = 4.0f;
         tubo.prev_inv_dims[0] = 1.0f / float(kW);
         tubo.prev_inv_dims[1] = 1.0f / float(kH);
         tubo.prev_inv_dims[2] = 1.25f;
@@ -3738,7 +3743,7 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
         dubo.ctrl[1] = frame_idx_ & 1u;
         const float mh = 16.0f;
         std::memcpy(&dubo.ctrl[3], &mh, sizeof(float));
-        dubo.atrous[0] = 2.4f; dubo.atrous[1] = 24.0f; dubo.atrous[2] = 0.08f; dubo.atrous[3] = 0.35f;
+        dubo.atrous[0] = 2.4f; dubo.atrous[1] = 8.0f; dubo.atrous[2] = 0.08f; dubo.atrous[3] = 0.35f;
         dubo.inv_dims[0] = 1.0f / float(half_w_);
         dubo.inv_dims[1] = 1.0f / float(half_h_);
         dubo.inv_dims[2] = 1.0f / float(kW);

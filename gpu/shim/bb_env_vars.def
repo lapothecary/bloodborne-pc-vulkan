@@ -53,6 +53,8 @@ BB_ENV(BB_CPU2_OPT, TUNING, "=0: disable Stage-A CPU-2 optimizations (SmpL1 / Pa
 BB_ENV(BB_ADHOC_OPT, TUNING, "=0: disable Track #2 CPU-1 AdhocDraw optimizations (AVX2 Frustum/Skin, FastDeque, TLSF; default 1)")
 BB_ENV(BB_CAMERA_FOLLOW_HOOK, TUNING, "=0: disable 3-mode camera follow smoothing hook (Original PS4 / Balanced / Locked; default 1)")
 BB_ENV(BB_CAMERA_FOLLOW, SETTING, "=original|balanced|locked: gameplay camera follow physics mode")
+BB_ENV(BB_KB_TURN_MODE, SETTING, "=snappy|balanced|smooth: keyboard WASD turn curve smoothness (with 0 ms dodge/attack snap)")
+BB_ENV(BB_INSTANT_SPRINT, SETTING, "=0 / 1: remove 400 ms sprint hold delay (0 ms on keyboard Shift, 200 ms on gamepad Circle; default 0)")
 BB_ENV(BB_CAMERA_FOV, SETTING, "=30..90: live gameplay vertical field of view in degrees (default 43)")
 BB_ENV(BB_CAMERA_DISTANCE, SETTING, "=25..250: live gameplay camera arm distance in percent (default 100)")
 BB_ENV(BB_LAMP_BONFIRE, SETTING, "=0 / 1: Rest at Lamps (Bonfire Mode) — lit lamps refresh area, refill from storage, and open native travel/workshop menu (default 0)")
@@ -159,6 +161,7 @@ BB_ENV(BB_USER_NAME, SETTING, "the PS4 user name (default Hunter)")
 
 // Tuning: defaults to change on a machine where they misbehave, workarounds, A/B switches of fixes.
 BB_ENV(BB_ADB, TUNING, "path of adb for BB_APP0_ADB (default: adb)")
+BB_ENV(BB_ALIGN_SUN_MOON, DEBUG, "=1/0: force-enable/disable experimental upstream Sun/Moon directional light alignment to visual skybox disc (default follows Insert debug toggle)")
 BB_ENV(BB_APP0_ADB, TUNING, "=serial: the game's files fetched from a phone over adb on first open")
 BB_ENV(BB_ASYNC_PIPELINE_THREADS, TUNING, "=N: threads compiling pipelines in the background")
 BB_ENV(BB_ASYNC_SUBMIT, TUNING, "=0: the presenter submits the frame itself instead of a submit thread")

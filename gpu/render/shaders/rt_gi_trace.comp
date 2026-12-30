@@ -321,7 +321,7 @@ vec3 soft_compress_firefly(vec3 c, float max_lum) {
         const float comp = max_lum * (1.0 + log2(1.0 + (lum - max_lum) / max_lum) * 0.20);
         c *= (comp / lum);
     }
-    return min(c, vec3(24.0));
+    return min(c, vec3(max_lum * 2.0));
 }
 
 void main() {
@@ -494,11 +494,14 @@ void main() {
                     if (hit) {
                         const vec3 P_hit = ray_orig + ray_dir * hit_t;
 
-                        // 1. Smart Screen-Space HDR Reuse (Astral Clockface, window moonlight pools, flames, emissives)
+                        // 1. Smart Screen-Space HDR Reuse (Astral Clockface, window moonlight pools, flames, emissives).
+                        // Skip ultra-near self-bounces (< 0.22 m) so wet/specular bumpy meshes (e.g. Milkweed
+                        // head, wet cobblestones) fall through to clean diffuse Bindless shading instead of
+                        // sampling their own raw specular glints, and enforce min MIP 1.75 to kill 1-px spikes.
                         bool used_screen = false;
                         vec2 hit_uv;
                         float hit_z;
-                        if (hit_t >= 0.07 && project_world_to_uvz(P_hit, hit_uv, hit_z) &&
+                        if (hit_t >= 0.22 && project_world_to_uvz(P_hit, hit_uv, hit_z) &&
                             hit_uv.x > 0.015 && hit_uv.x < 0.985 &&
                             hit_uv.y > 0.015 && hit_uv.y < 0.985) {
                             const float d_scr = textureLod(sampler2D(tex_depth, samp_point), hit_uv, 0.0).r;
@@ -510,10 +513,18 @@ void main() {
                                         textureLod(sampler2D(tex_normal, samp_point), hit_uv, 0.0).rgb * 2.0 - 1.0;
                                     const vec3 n_scr = rt_safe_normalize(n_scr_raw);
                                     if (dot(n_scr, -ray_dir) > -0.15) {
-                                        const float mip = clamp(log2(max(hit_t * 0.45, 1.0)),
-                                                                0.0, float(u.params1.y));
-                                        gi_rad = textureLod(sampler2D(tex_rad_pyramid, samp_linear),
-                                                            hit_uv, mip).rgb;
+                                        const float mip = clamp(1.75 + log2(max(hit_t * 0.55, 1.0)),
+                                                                1.75, float(u.params1.y));
+                                        const vec3 scr_rad = textureLod(
+                                            sampler2D(tex_rad_pyramid, samp_linear), hit_uv, mip).rgb;
+                                        // Hybrid mode (u.prev_inv_dims.w == baked_scale -> 1.0):
+                                        // suppress flat dim ambient floor from dark shadowed walls so
+                                        // RT-GI only bounces genuine direct light / fires / moonlight
+                                        // pools without washing out Gothic blacks. At baked_scale=0,
+                                        // full multi-bounce runs unconstrained.
+                                        const float hybrid_floor =
+                                            0.035 * clamp(u.prev_inv_dims.w, 0.0, 1.0);
+                                        gi_rad = max(scr_rad - vec3(hybrid_floor), vec3(0.0));
                                         used_screen = true;
                                         src_tag = 1u;
                                         atomicAdd(sh_cnt[1], 1u);
@@ -528,9 +539,13 @@ void main() {
                             atomicAdd(sh_cnt[2], 1u);
                             const vec3 N_hit = cached_N_hit;
                             const float ndl1 = max(dot(N_hit, L1_dir), 0.0);
-                            // Keep flat ambient floor low (Bloodborne's native IBL already fills ambient)
-                            // so real directional moonlight pools & warm candle/bonfire bounce pop cleanly!
-                            vec3 hit_lit = fog_sky_col * 0.16 + D1_col * (0.08 + 0.30 * ndl1);
+                            const float rt_replace_w = clamp(1.0 - u.prev_inv_dims.w, 0.0, 1.0);
+                            // Hybrid mode (rt_replace_w = 0): zero flat sky/fill ambient floor —
+                            // pure real direct light bounces so dark Gothic walls never turn grey!
+                            // Full RT mode (rt_replace_w -> 1): restrained Gothic night ambient floor
+                            // so shadows stay deep midnight-black while real Moon & fire bounces pop.
+                            vec3 hit_lit = (fog_sky_col * 0.07 + D1_col * (0.03 + 0.12 * ndl1)) *
+                                           rt_replace_w;
                             const float ndl0 = max(dot(N_hit, L0_dir), 0.0);
                             const float d0_l2 = dot(D0_col, D0_col);
                             if (ndl0 > 0.05 && d0_l2 > 0.0025) {
@@ -549,7 +564,7 @@ void main() {
                                         moon_vis = 0.0;
                                     }
                                 }
-                                hit_lit += D0_col * (ndl0 * moon_vis * 1.65);
+                                hit_lit += D0_col * (ndl0 * moon_vis * 2.10);
                             }
 
                             const uint lc = sh_lcnt;
@@ -568,22 +583,28 @@ void main() {
                                 }
                                 const float win = max(1.0 - r_ratio, 0.0);
                                 const float atten = (win * win) / (d2 + 0.25);
-                                hit_lit += sh_lcol[li] * (ndl * atten * 1.85);
+                                hit_lit += sh_lcol[li] * (ndl * atten * 2.25);
                             }
 
                             gi_rad = cached_albedo * hit_lit;
                         }
+                        // Apply surface bounce gain strictly to geometry bounce hits, NEVER to sky misses!
+                        gi_rad *= u.prev_inv_dims.z;
                     } else {
                         src_tag = 3u;
                         atomicAdd(sh_cnt[3], 1u);
-                        const float up = clamp(ray_dir.y * 0.5 + 0.5, 0.0, 1.0);
-                        const float moon_lobe = max(dot(ray_dir, L0_dir), 0.0);
-                        const vec3 sky_dome = fog_sky_col * mix(0.45, 1.20, up) +
-                                              D0_col * (0.18 + 0.48 * moon_lobe * moon_lobe);
-                        gi_rad = sky_dome * sky_scale;
+                        if (sky_scale > 1e-4) {
+                            const float up = clamp(ray_dir.y * 0.5 + 0.5, 0.0, 1.0);
+                            const float moon_lobe = max(dot(ray_dir, L0_dir), 0.0);
+                            const vec3 sky_dome = fog_sky_col * mix(0.35, 1.00, up) +
+                                                  D0_col * (0.10 + 0.32 * moon_lobe * moon_lobe);
+                            gi_rad = sky_dome * sky_scale;
+                        } else {
+                            gi_rad = vec3(0.0);
+                        }
                     }
 
-                    gi_rad = soft_compress_firefly(gi_rad * u.prev_inv_dims.z, firefly_clamp);
+                    gi_rad = soft_compress_firefly(gi_rad, firefly_clamp);
                 }
             }
 

@@ -1672,6 +1672,12 @@ void DrawAudioAndControlsSection(BbSettings::Values& s) {
                 "Оригинал (PS4): классическая плавная инерция Bloodborne с коррекцией под любой FPS. "
                 "Баланс: отзывчивая пружина следования с лёгким отдалением на спринте. "
                 "Жёсткая (1:1): жёсткая привязка 1:1 без отставания. Горячая клавиша: F4."));
+            Checkbox(BbSettings::MenuText("Instant sprint", "Мгновенный бег"), s.instant_sprint);
+            Hint(BbSettings::MenuText(
+                "Removes Bloodborne's 400 ms hold delay before sprinting (0 ms on keyboard Shift; "
+                "cuts shared gamepad Circle hold from 400 ms to 200 ms while keeping tap-to-dodge intact).",
+                "Убирает задержку 400 мс перед началом бега (0 мс на Shift клавиатуры; "
+                "на геймпаде сокращает удержание Круга с 400 мс до 200 мс без влияния на уклонение)."));
             ImGui::Spacing();
 
             if (rebinding_action.load(std::memory_order_relaxed) >= 0 && rebinding_is_pad) {
@@ -1826,6 +1832,30 @@ void DrawAudioAndControlsSection(BbSettings::Values& s) {
                 "Оригинал (PS4): классическая плавная инерция Bloodborne с коррекцией под любой FPS. "
                 "Баланс: отзывчивая пружина следования с лёгким отдалением на спринте и 1:1 обзором мыши. "
                 "Жёсткая (1:1): жёсткая привязка 1:1 без отставания. Горячая клавиша: F4."));
+            const char* turn_modes[BbSettings::KbTurnCount] = {
+                BbSettings::MenuText("Snappy (1100 deg/s)", "Резкая (1100 град/с)"),
+                BbSettings::MenuText("Balanced (Smooth + Combat Snap)", "Баланс (плавно + 0 мс в бою)"),
+                BbSettings::MenuText("Smooth (Analog Curve)", "Плавная (дуга как на стике)"),
+            };
+            int turn_mode = std::clamp(s.kb_turn_mode.load(std::memory_order_relaxed),
+                                       0, BbSettings::KbTurnCount - 1);
+            if (ImGui::Combo(BbSettings::MenuText("Keyboard turn speed", "Скорость поворота WASD"),
+                             &turn_mode, turn_modes, BbSettings::KbTurnCount)) {
+                Store(s.kb_turn_mode, turn_mode, true);
+            }
+            Hint(BbSettings::MenuText(
+                "Controls how smoothly WASD turns your character. Balanced & Smooth ease turns like an analog stick "
+                "while snapping instantaneously (0 ms latency) on Dodge, Jump, or Attacks.",
+                "Плавность поворота персонажа с WASD. В режимах Баланс и Плавная повороты на бегу мягкие как на стике, "
+                "а при уклонении, прыжке или атаке направление переключается мгновенно (0 мс)."));
+            Checkbox(BbSettings::MenuText("Instant sprint (no 400 ms delay)",
+                                          "Мгновенный бег (без задержки 400 мс)"),
+                     s.instant_sprint);
+            Hint(BbSettings::MenuText(
+                "Starts sprinting immediately (0 ms) when holding Shift without triggering accidental rolls "
+                "on short taps; on gamepad halves Circle sprint hold from 400 ms to 200 ms.",
+                "Включает бег мгновенно (0 мс) по Shift без случайного переката при коротком нажатии; "
+                "на геймпаде сокращает задержку удержания Круга с 400 мс до 200 мс."));
             ImGui::Spacing();
 
             if (const int cur_rebind = rebinding_action.load(std::memory_order_relaxed);
@@ -2593,6 +2623,103 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                 BbSettings::SetRtGiDebugMode(rt_gi_dbg);
             }
             ImGui::EndDisabled();
+            {
+                bool align_sun_moon = BbSettings::EffectiveAlignSunMoon();
+                if (ImGui::Checkbox(
+                        BbSettings::MenuText(
+                            "Align Sun/Moon Light to Sky Disc (Test)",
+                            "Выровнять свет Луны/Солнца по диску в небе (Тест)"),
+                        &align_sun_moon)) {
+                    BbSettings::SetAlignSunMoon(align_sun_moon);
+                }
+                Hint(BbSettings::MenuText(
+                    "Experimental 0.00 ms upstream hook: aligns the game's primary directional light "
+                    "(both Sun and Moon across all phases/maps) to the actual 3D skybox disc. "
+                    "Automatically updates CSM, RT Shadows, RT-GI bounces, RT Reflections, and "
+                    "Volumetric Fog god rays together. Toggles cleanly live (not saved to ini).",
+                    "Экспериментальный хук за 0.00 мс: направляет основной свет игры (и Солнце, и "
+                    "Луну во всех фазах/локациях) строго от реального 3D-диска в небе. Сразу "
+                    "синхронно перестраивает CSM, RT-тени, отскоки RT-GI, RT-отражения и лучи "
+                    "объёмного тумана. Переключается на лету (не сохраняется в ini)."));
+                if (align_sun_moon) {
+                    bool hooks_ok = false, active = false, matched = false, parallax = false;
+                    std::uint32_t map_id = 0u;
+                    float vaz = 0.0f, vel = 0.0f, aaz = 0.0f, ael = 0.0f;
+                    std::uint64_t calls = 0ull;
+                    BbGuestHooks::GetSunMoonAlignTelemetry(hooks_ok, active, matched, parallax,
+                                                           map_id, vaz, vel, aaz, ael, calls);
+                    if (!hooks_ok) {
+                        ImGui::TextColored(
+                            ImVec4(1.0f, 0.55f, 0.35f, 1.0f), "%s",
+                            BbSettings::MenuText("Sun/Moon Align: hooks not installed",
+                                                 "Выравнивание Луны/Солнца: хуки не установлены"));
+                    } else if (matched) {
+                        ImGui::TextColored(
+                            ImVec4(0.45f, 0.95f, 0.55f, 1.0f),
+                            "CSM [m%02u_%02u]: (%.1f,%+.1f) -> (%.1f,%+.1f)%s",
+                            map_id / 100u, map_id % 100u, vaz, vel, aaz, ael,
+                            parallax ? " [3D]" : "");
+                    } else {
+                        ImGui::TextColored(
+                            ImVec4(1.0f, 0.82f, 0.35f, 1.0f),
+                            "CSM [m%02u_%02u]: Unmatched (%.1f,%+.1f) [vanilla]",
+                            map_id / 100u, map_id % 100u, vaz, vel);
+                    }
+                    float az_off = BbSettings::Get().dbg_rt_align_sun_az_offset.load(
+                        std::memory_order_relaxed);
+                    float el_off = BbSettings::Get().dbg_rt_align_sun_el_offset.load(
+                        std::memory_order_relaxed);
+                    ImGui::SetNextItemWidth(160.0f);
+                    if (ImGui::SliderFloat(
+                            BbSettings::MenuText("Test Azimuth Offset##sun",
+                                                 "Сдвиг азимута (Тест)##sun"),
+                            &az_off, -180.0f, 180.0f, "%+.0f deg")) {
+                        BbSettings::Get().dbg_rt_align_sun_az_offset.store(
+                            az_off, std::memory_order_relaxed);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton(BbSettings::MenuText("Reset##sunoff", "Сброс##sunoff"))) {
+                        BbSettings::Get().dbg_rt_align_sun_az_offset.store(
+                            0.0f, std::memory_order_relaxed);
+                        BbSettings::Get().dbg_rt_align_sun_el_offset.store(
+                            0.0f, std::memory_order_relaxed);
+                    }
+                    ImGui::SetNextItemWidth(160.0f);
+                    if (ImGui::SliderFloat(
+                            BbSettings::MenuText("Test Elevation Offset##sun",
+                                                 "Сдвиг высоты (Тест)##sun"),
+                            &el_off, -30.0f, 50.0f, "%+.0f deg")) {
+                        BbSettings::Get().dbg_rt_align_sun_el_offset.store(
+                            el_off, std::memory_order_relaxed);
+                    }
+                }
+                {
+                    float baked_pct = BbSettings::EffectiveBakedLightmapScale() * 100.0f;
+                    ImGui::SetNextItemWidth(160.0f);
+                    if (ImGui::SliderFloat(
+                            BbSettings::MenuText("Test Baked Lightmap Scale##rt",
+                                                 "Масштаб запечки 2015 (Тест)##rt"),
+                            &baked_pct, 0.0f, 100.0f, "%.0f%%")) {
+                        BbSettings::SetBakedLightmapScale(baked_pct * 0.01f);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton(BbSettings::MenuText("0% RT##baked0", "0% RT##baked0"))) {
+                        BbSettings::SetBakedLightmapScale(0.0f);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton(BbSettings::MenuText("100%##baked100", "100%##baked100"))) {
+                        BbSettings::SetBakedLightmapScale(1.0f);
+                    }
+                    Hint(BbSettings::MenuText(
+                        "Developer lighting test (0.00 ms, not saved to ini): fades Bloodborne's "
+                        "2015 baked DOL1/DOL2 lightmaps, flat diffuse IBL, and unshadowed L1..L3 "
+                        "fill lights from 100% (vanilla) down to 0% while smoothly handing sky "
+                        "visibility & multi-bounce indirect light over to Hardware RT-GI.",
+                        "Тест освещения (0.00 мс, не сохраняется в ini): плавно приглушает старую "
+                        "запечку DOL1/DOL2 2015 года, плоский IBL и фейковые fill-лампы L1..L3 от "
+                        "100% (оригинал) до 0%, одновременно передавая небо и отскоки света в RT-GI."));
+                }
+            }
             Hint(BbSettings::MenuText(
                 "Developer RT BVH X-Ray (0.00 ms / 0 B VRAM when Off). Inspects Static World BLAS, "
                 "Dynamic Skinned BLAS, Bindless Set 2 UV0/Albedo, Alpha-Cutout pass-through, "

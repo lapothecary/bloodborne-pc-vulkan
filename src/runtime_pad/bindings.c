@@ -134,12 +134,26 @@ static int prompt_forced=-1;
 static int gamepad_only_mode(void) { return prompt_forced==0 || prompt_forced==1; }
 static int mouse_look=1, mouse_invert_y, mouse_invert_x;
 static float mouse_sensitivity=1.0f;
+/* Keyboard WASD turn curve mode (bbport.ini kb_turn_mode): 0 = snappy (1100 deg/s linear),
+ * 1 = balanced (default, smooth exponential easing + 0 ms combat snap), 2 = smooth (wide arc). */
+static int kb_turn_mode=1;
+static int parse_kb_turn_mode(const char *value) {
+    if (!value) return 1;
+    if (!strncmp(value,"snappy",6) || !strncmp(value,"fast",4) || value[0]=='0') return 0;
+    if (!strncmp(value,"smooth",6) || !strncmp(value,"cinematic",9) || value[0]=='2') return 2;
+    return 1;
+}
 /* key.<input>= / pad.<input>= lines of the settings file. */
 /* Motion emulation (apply_motion): -1 unknown yet, from bbport.ini pad_motion; BB_PAD_MOTION wins. */
 static int motion_enabled = -1;
 static void load_bindings(void) {
     bind_defaults();
     mouse_look=1; mouse_invert_y=0; mouse_invert_x=0; mouse_sensitivity=1.0f; prompt_forced=-1;
+    kb_turn_mode=1;
+    {
+        const char *env_tm=bb_env("BB_KB_TURN_MODE");
+        if (env_tm && *env_tm) kb_turn_mode=parse_kb_turn_mode(env_tm);
+    }
     const char *path=bb_env("BB_CONFIG");
     FILE *f=path ? fopen(path,"r") : NULL;
     if (!f) return;
@@ -166,6 +180,8 @@ static void load_bindings(void) {
                 const float v=strtof(value,NULL);
                 if (v>=0.05f && v<=20.0f) mouse_sensitivity=v;
             }
+            else if (!strncmp(line,"kb_turn_mode=",13)) kb_turn_mode=parse_kb_turn_mode(value);
+            else if (!strncmp(line,"kb_turn_smoothness=",19)) kb_turn_mode=parse_kb_turn_mode(value);
             continue;
         }
         if ((!keyboard && !pad) || !eq) continue;
@@ -332,12 +348,16 @@ static float key_tunable(const char *name, float def) {
     const float v=(float)atof(env);
     return v>0 ? v : def;
 }
-static int key_stick(KeyStick *st, uint64_t now, int left, int right, int up, int down, uint8_t *x, uint8_t *y) {
-    static float rise_ms, fall_ms, turn_dps;
-    static int socd=-1;
+static int key_stick_ex(KeyStick *st, uint64_t now, int left, int right, int up, int down,
+                        int turn_mode, int combat_snap, uint8_t *x, uint8_t *y) {
+    static float rise_ms, fall_ms, turn_dps_env;
+    static int has_turn_dps_env=-1, socd=-1;
     if (rise_ms==0) {
         rise_ms=key_tunable("BB_KEY_RISE_MS",70.0f); fall_ms=key_tunable("BB_KEY_FALL_MS",45.0f);
-        turn_dps=key_tunable("BB_KEY_TURN_DPS",1100.0f);
+        const char *td=bb_env("BB_KEY_TURN_DPS");
+        const float tdv=(td && *td) ? (float)atof(td) : 0.0f;
+        has_turn_dps_env=(tdv>0.0f) ? 1 : 0;
+        turn_dps_env=has_turn_dps_env ? tdv : 1100.0f;
     }
     if (socd<0) socd=!bb_env_off("BB_KEY_SOCD");
     const int l_press=left && !st->prev_left;
@@ -380,8 +400,14 @@ static int key_stick(KeyStick *st, uint64_t now, int left, int right, int up, in
     const float target_mag=(tx || ty) ? 1.0f : 0.0f;
     if (tx || ty) {
         const float target=atan2f((float)ty,(float)tx);
-        if (st->mag<0.12f) st->angle=target;
-        else {
+        if (combat_snap) {
+            /* Zero-latency combat snap on Dodge / Jump / Attack so rolls and strikes
+             * always fire along the exact pressed WASD vector with 0 ms delay. */
+            st->angle=target;
+            st->mag=1.0f;
+        } else if (st->mag<0.12f) {
+            st->angle=target;
+        } else {
             float diff=target-st->angle;
             while (diff>(float)M_PI) diff-=2.0f*(float)M_PI;
             while (diff<-(float)M_PI) diff+=2.0f*(float)M_PI;
@@ -390,8 +416,23 @@ static int key_stick(KeyStick *st, uint64_t now, int left, int right, int up, in
                  * instead of sweeping sideways around the unit circle. */
                 st->angle=target;
                 st->mag=0.0f;
+            } else if (has_turn_dps_env || turn_mode<=0) {
+                const float dps=has_turn_dps_env ? turn_dps_env : 1100.0f;
+                const float step=dps*(float)M_PI/180.0f*dt;
+                st->angle += diff>step ? step : diff<-step ? -step : diff;
             } else {
-                const float step=turn_dps*(float)M_PI/180.0f*dt;
+                /* Smooth exponential angular easing capped by a max turn speed, with a small
+                 * finish floor under 4 deg so diagonals lock in cleanly without tail drift. */
+                const float tau=(turn_mode==2) ? 0.075f : 0.045f;
+                const float max_dps=(turn_mode==2) ? 360.0f : 560.0f;
+                const float min_dps=(turn_mode==2) ? 90.0f : 120.0f;
+                const float abs_diff=fabsf(diff);
+                const float k=1.0f-expf(-dt/tau);
+                float step=abs_diff*k;
+                const float max_step=max_dps*(float)M_PI/180.0f*dt;
+                const float min_step=min_dps*(float)M_PI/180.0f*dt;
+                if (step>max_step) step=max_step;
+                if (step<min_step) step=min_step;
                 st->angle += diff>step ? step : diff<-step ? -step : diff;
             }
         }
@@ -407,6 +448,9 @@ static int key_stick(KeyStick *st, uint64_t now, int left, int right, int up, in
     *y=(uint8_t)(vy<0 ? 0 : vy>255 ? 255 : vy);
     return 1;
 }
+static int key_stick(KeyStick *st, uint64_t now, int left, int right, int up, int down, uint8_t *x, uint8_t *y) {
+    return key_stick_ex(st,now,left,right,up,down,0,0,x,y);
+}
 static KeyStick move_stick, look_stick;
 /* Circle from the keyboard. Dodge (Space) is a short press whatever the key does: held, it would
  * be the run (the game tells a tap from a hold by the time). Sprint (Left Shift) holds Circle: the
@@ -420,7 +464,7 @@ static KeyStick move_stick, look_stick;
  * each pause, BB_JUMP_TAP_MS (70) the press between them. */
 static uint64_t dodge_pulse_until, jump_start_us;
 static uint32_t jump_gap_us, jump_tap_us;
-static int dodge_was_down, roll_out_of_sprint_edge;
+static int dodge_was_down, roll_out_of_sprint_edge, kb_sprint_held_now;
 static int keyboard_circle(const bool *k, uint64_t now, int menu) {
     if (!jump_gap_us) {
         jump_gap_us=(uint32_t)(key_tunable("BB_JUMP_GAP_MS",70.0f)*1000.0f);
@@ -428,6 +472,7 @@ static int keyboard_circle(const bool *k, uint64_t now, int menu) {
     }
     const int dodge=key_down(k,IN_DODGE), sprint=key_down(k,IN_SPRINT);
     roll_out_of_sprint_edge=0;
+    kb_sprint_held_now=0;
     if (menu) { dodge_was_down=dodge; dodge_pulse_until=jump_start_us=0; return 0; }
     const int dedicated_kb_jump=bindings[IN_JUMP].key_count>0;
     const int jumping=jump_start_us && now<jump_start_us+2u*jump_gap_us+jump_tap_us;
@@ -444,6 +489,7 @@ static int keyboard_circle(const bool *k, uint64_t now, int menu) {
         const uint64_t t=now-jump_start_us;
         return t>=jump_gap_us && t<jump_gap_us+jump_tap_us; /* low, the press, low */
     }
+    if (sprint) kb_sprint_held_now=1;
     return sprint || now<dodge_pulse_until;
 }
 
@@ -452,6 +498,7 @@ static const bool *raw_keyboard_state;
 static void reset_gameplay_hotkeys(void) {
     gameplay_hotkey_prev=0;
     roll_out_of_sprint_edge=0;
+    kb_sprint_held_now=0;
     const uint32_t flags=(bindings[IN_JUMP].key_count>0 || bindings[IN_JUMP].pad_count>0) ? 1u : 0u;
     bbgpu_submit_gameplay_hotkeys(0u,flags);
 }
@@ -472,7 +519,8 @@ static void apply_gameplay_hotkeys(SDL_Gamepad *g, const bool *k, int menu) {
         roll_out_of_sprint_edge=0;
     }
     if (menu) edges = 0u;
-    const uint32_t flags=(bindings[IN_JUMP].key_count>0 || bindings[IN_JUMP].pad_count>0) ? 1u : 0u;
+    uint32_t flags=(bindings[IN_JUMP].key_count>0 || bindings[IN_JUMP].pad_count>0) ? 1u : 0u;
+    if (kb_sprint_held_now && !menu) flags |= (1u << 1);
     bbgpu_submit_gameplay_hotkeys(edges,flags);
 }
 
@@ -525,9 +573,15 @@ static void apply_keyboard(PadData *d, const bool *k, SDL_Gamepad *g) {
     if (key_down(k,IN_TOUCHPAD_RIGHT)) touch_click(d,1);
     if (key_down(k,IN_L2)) d->l2=255;
     if (key_down(k,IN_R2)) d->r2=255;
-    /* A gamepad's stick is kept while no key moves it. */
-    key_stick(&move_stick,d->timestamp,key_down(k,IN_MOVE_LEFT),key_down(k,IN_MOVE_RIGHT),
-              key_down(k,IN_MOVE_UP),key_down(k,IN_MOVE_DOWN),&d->left_x,&d->left_y);
+    /* A gamepad's stick is kept while no key moves it.
+     * On Dodge / Jump / Attack presses outside menus, immediately snap WASD direction to the
+     * pressed vector (0 ms combat latency) while keeping smooth analog turn curves during movement. */
+    const int combat_snap=!menu && (key_down(k,IN_DODGE) || key_down(k,IN_JUMP) ||
+                                    key_down(k,IN_R1) || key_down(k,IN_R2) ||
+                                    key_down(k,IN_L1) || key_down(k,IN_L2));
+    key_stick_ex(&move_stick,d->timestamp,key_down(k,IN_MOVE_LEFT),key_down(k,IN_MOVE_RIGHT),
+                 key_down(k,IN_MOVE_UP),key_down(k,IN_MOVE_DOWN),kb_turn_mode,combat_snap,
+                 &d->left_x,&d->left_y);
     /* Walk (default Left Alt, held): the left stick at 40%, the game's walking pace, from the move
      * keys or a gamepad's stick (FromSoftware's PC ports bind it the same way). */
     if (key_down(k,IN_WALK)) {

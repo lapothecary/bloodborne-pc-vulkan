@@ -53,7 +53,9 @@ namespace {
 namespace XpbdConfig {
 constexpr double kWeaveStencilCompliance = 0.24;       // wide 2D garment sheets (`StandardLink`)
 constexpr double kStrapWeaveStencilCompliance = 0.0005;// belts, straps, proxies & no-LRA layers
+constexpr double kRigidPlateWeaveStencilCompliance = 0.50; // Havok-proportional shell compliance (`StandardLink` + `BendLink`)
 constexpr double kBendQuadStencilCompliance = 1.15;    // dihedral & `BendLink` fold floor
+constexpr double kRigidPlateBendQuadStencilCompliance = 0.30; // Havok-proportional dihedral hinges (`BendStiffness`, 0.60x weave)
 constexpr double kTetherStencilCompliance = 0.002;     // LRA `StretchLink` unilateral tethers
 constexpr double kWeaveRayleighZeta = 0.50;            // dimensionless critical damping ratio
 constexpr double kStrapRayleighZeta = 0.65;
@@ -207,6 +209,7 @@ struct XpbdInstanceState {
     bool mode_resumed = true;
     bool has_move_pins = false;
     bool is_strap_or_proxy = false;
+    bool is_rigid_plate = false;
     std::uint64_t last_world_seq = 0;
     std::int64_t last_sim_ns = 0;
     std::uint32_t steady_frames = 0;
@@ -349,6 +352,8 @@ void EnsureParticlesAllocatedLocked(XpbdInstanceState& st, const u8* sim_data, s
     st.initialized = false;
     st.topology_compiled = false;
     st.has_move_pins = false;
+    st.is_strap_or_proxy = false;
+    st.is_rigid_plate = false;
     st.ref_xform_valid = false;
 
     const std::size_t n3 = static_cast<std::size_t>(n_part) * 3u;
@@ -596,10 +601,6 @@ void CompileXpbdTopologyLocked(XpbdInstanceState& st, const u8* op, u8* sim, con
     }
     st.is_strap_or_proxy = IsXpbdStrapOrProxyTopology(n_part, mesh_n_tris, boundary_edges,
                                                       total_edges, has_stretch_cset);
-    const double weave_stencil =
-        st.is_strap_or_proxy ? kStrapWeaveStencilCompliance : kWeaveStencilCompliance;
-    const double weave_rayleigh_zeta =
-        st.is_strap_or_proxy ? XpbdConfig::kStrapRayleighZeta : XpbdConfig::kWeaveRayleighZeta;
 
     auto eff_inv_mass = [&](std::uint16_t pid) noexcept -> double {
         return (pid < n_part && st.pin_mask[pid] == 0u) ? st.inv_mass[pid] : 0.0;
@@ -611,6 +612,190 @@ void CompileXpbdTopologyLocked(XpbdInstanceState& st, const u8* op, u8* sim, con
         }
         return 1.0 - std::pow(std::max(0.0, 1.0 - k_single), static_cast<double>(reps));
     };
+
+    // Pre-scan mean authored unit stiffness across StandardLink, BendLink, and BendStiffness to
+    // classify rigid articulated plate-armor assemblies (e.g. Cainhurst `BD_M_3200_back`, where
+    // 16 single-triangle steel tiles have `k >= 1.0` across all three constraint families and
+    // must never receive soft-cloth `0.24 / 1.15` stencil compliance or silk-curtain aero lift).
+    double sum_std_k = 0.0;
+    std::int32_t cnt_std_k = 0;
+    double sum_blk_k = 0.0;
+    std::int32_t cnt_blk_k = 0;
+    double sum_bq_k = 0.0;
+    std::int32_t cnt_bq_k = 0;
+    for (std::int32_t ci = 0; ci < n_csets; ++ci) {
+        if (exec_counts[static_cast<std::size_t>(ci)] <= 0 || csets[ci] == nullptr) {
+            continue;
+        }
+        const int cset_reps = n_cset_iters * exec_counts[static_cast<std::size_t>(ci)];
+        const u8* cset = csets[ci];
+        void* const* vtbl = *reinterpret_cast<void* const* const*>(cset);
+        const auto fn_addr = reinterpret_cast<std::uintptr_t>(vtbl[0x50 / 8]);
+        if (fn_addr == vma_std) {
+            const std::int32_t cnt = *reinterpret_cast<const std::int32_t*>(cset + 0x28);
+            const u8* link = *reinterpret_cast<const u8* const*>(cset + 0x20);
+            for (std::int32_t i = 0; i < cnt; ++i, link += 0x0cu) {
+                const std::uint16_t pa = *reinterpret_cast<const std::uint16_t*>(link + 0x00);
+                const std::uint16_t pb = *reinterpret_cast<const std::uint16_t*>(link + 0x02);
+                const float stiff = *reinterpret_cast<const float*>(link + 0x08);
+                const double w_sum = eff_inv_mass(pa) + eff_inv_mass(pb);
+                if (w_sum > 1e-12 && stiff > 1e-6f) {
+                    sum_std_k += fold_multi_exec(double(stiff) * w_sum * elastic_game_base, cset_reps);
+                    ++cnt_std_k;
+                }
+            }
+        } else if (fn_addr == vma_std_mx) {
+            const std::int32_t n_b = *reinterpret_cast<const std::int32_t*>(cset + 0x28);
+            const u8* b_ptr = *reinterpret_cast<const u8* const*>(cset + 0x20);
+            for (std::int32_t b = 0; b < n_b; ++b, b_ptr += 0x100u) {
+                const auto* s_a = reinterpret_cast<const float*>(b_ptr + 0x40);
+                const auto* s_b = reinterpret_cast<const float*>(b_ptr + 0x80);
+                const auto* p_a = reinterpret_cast<const std::uint16_t*>(b_ptr + 0xc0);
+                const auto* p_b = reinterpret_cast<const std::uint16_t*>(b_ptr + 0xe0);
+                for (int lane = 0; lane < 16; ++lane) {
+                    const double k_u = double(s_a[lane]) - double(s_b[lane]);
+                    if (k_u > 1e-6 && (eff_inv_mass(p_a[lane]) + eff_inv_mass(p_b[lane])) > 1e-12) {
+                        sum_std_k += fold_multi_exec(k_u * elastic_game_base, cset_reps);
+                        ++cnt_std_k;
+                    }
+                }
+            }
+            const std::int32_t n_s = *reinterpret_cast<const std::int32_t*>(cset + 0x38);
+            const u8* s_ptr = *reinterpret_cast<const u8* const*>(cset + 0x30);
+            for (std::int32_t i = 0; i < n_s; ++i, s_ptr += 0x10u) {
+                const double k_u = double(*reinterpret_cast<const float*>(s_ptr + 0x04)) -
+                                   double(*reinterpret_cast<const float*>(s_ptr + 0x08));
+                const std::uint16_t pa = *reinterpret_cast<const std::uint16_t*>(s_ptr + 0x0c);
+                const std::uint16_t pb = *reinterpret_cast<const std::uint16_t*>(s_ptr + 0x0e);
+                if (k_u > 1e-6 && (eff_inv_mass(pa) + eff_inv_mass(pb)) > 1e-12) {
+                    sum_std_k += fold_multi_exec(k_u * elastic_game_base, cset_reps);
+                    ++cnt_std_k;
+                }
+            }
+        } else if (fn_addr == vma_bend_link) {
+            const std::int32_t cnt = *reinterpret_cast<const std::int32_t*>(cset + 0x28);
+            const u8* link = *reinterpret_cast<const u8* const*>(cset + 0x20);
+            for (std::int32_t i = 0; i < cnt; ++i, link += 0x14u) {
+                const std::uint16_t pa = *reinterpret_cast<const std::uint16_t*>(link + 0x00);
+                const std::uint16_t pb = *reinterpret_cast<const std::uint16_t*>(link + 0x02);
+                const float b_stiff = *reinterpret_cast<const float*>(link + 0x0c);
+                const double w_sum = eff_inv_mass(pa) + eff_inv_mass(pb);
+                if (w_sum > 1e-12 && b_stiff > 1e-6f) {
+                    sum_blk_k +=
+                        fold_multi_exec(double(b_stiff) * w_sum * elastic_game_base, cset_reps);
+                    ++cnt_blk_k;
+                }
+            }
+        } else if (fn_addr == vma_bend_link_mx) {
+            const std::int32_t n_b = *reinterpret_cast<const std::int32_t*>(cset + 0x28);
+            const u8* b_ptr = *reinterpret_cast<const u8* const*>(cset + 0x20);
+            for (std::int32_t b = 0; b < n_b; ++b, b_ptr += 0x1c0u) {
+                const auto* b_stiffs = reinterpret_cast<const float*>(b_ptr + 0xc0);
+                const auto* p_a = reinterpret_cast<const std::uint16_t*>(b_ptr + 0x180);
+                const auto* p_b = reinterpret_cast<const std::uint16_t*>(b_ptr + 0x1a0);
+                for (int lane = 0; lane < 16; ++lane) {
+                    const double w_sum = eff_inv_mass(p_a[lane]) + eff_inv_mass(p_b[lane]);
+                    if (w_sum > 1e-12 && b_stiffs[lane] > 1e-6f) {
+                        sum_blk_k += fold_multi_exec(
+                            double(b_stiffs[lane]) * w_sum * elastic_game_base, cset_reps);
+                        ++cnt_blk_k;
+                    }
+                }
+            }
+            const std::int32_t n_s = *reinterpret_cast<const std::int32_t*>(cset + 0x38);
+            const u8* s_ptr = *reinterpret_cast<const u8* const*>(cset + 0x30);
+            for (std::int32_t i = 0; i < n_s; ++i, s_ptr += 0x1cu) {
+                const float b_stiff = *reinterpret_cast<const float*>(s_ptr + 0x0c);
+                const std::uint16_t pa = *reinterpret_cast<const std::uint16_t*>(s_ptr + 0x18);
+                const std::uint16_t pb = *reinterpret_cast<const std::uint16_t*>(s_ptr + 0x1a);
+                const double w_sum = eff_inv_mass(pa) + eff_inv_mass(pb);
+                if (w_sum > 1e-12 && b_stiff > 1e-6f) {
+                    sum_blk_k +=
+                        fold_multi_exec(double(b_stiff) * w_sum * elastic_game_base, cset_reps);
+                    ++cnt_blk_k;
+                }
+            }
+        } else if (fn_addr == vma_bend_stiff || fn_addr == vma_bend_stiff_mx) {
+            auto accum_quad = [&](std::uint16_t pa, std::uint16_t pb, std::uint16_t pc,
+                                  std::uint16_t pd, float wa_c, float wb_c, float wc_c, float wd_c,
+                                  float bend_stiff) {
+                const double wq = eff_inv_mass(pa) * double(wa_c) * double(wa_c) +
+                                  eff_inv_mass(pb) * double(wb_c) * double(wb_c) +
+                                  eff_inv_mass(pc) * double(wc_c) * double(wc_c) +
+                                  eff_inv_mass(pd) * double(wd_c) * double(wd_c);
+                if (wq > 1e-12 && std::fabs(bend_stiff) > 1e-8f) {
+                    sum_bq_k += fold_multi_exec(
+                        std::fabs(double(bend_stiff)) * wq * elastic_game_base, cset_reps);
+                    ++cnt_bq_k;
+                }
+            };
+            if (fn_addr == vma_bend_stiff) {
+                const std::int32_t cnt = *reinterpret_cast<const std::int32_t*>(cset + 0x28);
+                const u8* link = *reinterpret_cast<const u8* const*>(cset + 0x20);
+                for (std::int32_t i = 0; i < cnt; ++i, link += 0x20u) {
+                    accum_quad(*reinterpret_cast<const std::uint16_t*>(link + 0x18),
+                               *reinterpret_cast<const std::uint16_t*>(link + 0x1a),
+                               *reinterpret_cast<const std::uint16_t*>(link + 0x1c),
+                               *reinterpret_cast<const std::uint16_t*>(link + 0x1e),
+                               *reinterpret_cast<const float*>(link + 0x00),
+                               *reinterpret_cast<const float*>(link + 0x04),
+                               *reinterpret_cast<const float*>(link + 0x08),
+                               *reinterpret_cast<const float*>(link + 0x0c),
+                               *reinterpret_cast<const float*>(link + 0x10));
+                }
+            } else {
+                const std::int32_t n_b = *reinterpret_cast<const std::int32_t*>(cset + 0x28);
+                const u8* b_ptr = *reinterpret_cast<const u8* const*>(cset + 0x20);
+                for (std::int32_t b = 0; b < n_b; ++b, b_ptr += 0x300u) {
+                    const auto* wa = reinterpret_cast<const float*>(b_ptr + 0x000);
+                    const auto* wb = reinterpret_cast<const float*>(b_ptr + 0x040);
+                    const auto* wc = reinterpret_cast<const float*>(b_ptr + 0x080);
+                    const auto* wd = reinterpret_cast<const float*>(b_ptr + 0x0c0);
+                    const auto* bs = reinterpret_cast<const float*>(b_ptr + 0x100);
+                    const auto* pa = reinterpret_cast<const std::uint16_t*>(b_ptr + 0x280);
+                    const auto* pb = reinterpret_cast<const std::uint16_t*>(b_ptr + 0x2a0);
+                    const auto* pc = reinterpret_cast<const std::uint16_t*>(b_ptr + 0x2c0);
+                    const auto* pd = reinterpret_cast<const std::uint16_t*>(b_ptr + 0x2e0);
+                    for (int lane = 0; lane < 16; ++lane) {
+                        accum_quad(pa[lane], pb[lane], pc[lane], pd[lane], wa[lane], wb[lane],
+                                   wc[lane], wd[lane], bs[lane]);
+                    }
+                }
+                const std::int32_t n_s = *reinterpret_cast<const std::int32_t*>(cset + 0x38);
+                const u8* s_ptr = *reinterpret_cast<const u8* const*>(cset + 0x30);
+                for (std::int32_t i = 0; i < n_s; ++i, s_ptr += 0x30u) {
+                    accum_quad(*reinterpret_cast<const std::uint16_t*>(s_ptr + 0x28),
+                               *reinterpret_cast<const std::uint16_t*>(s_ptr + 0x2a),
+                               *reinterpret_cast<const std::uint16_t*>(s_ptr + 0x2c),
+                               *reinterpret_cast<const std::uint16_t*>(s_ptr + 0x2e),
+                               *reinterpret_cast<const float*>(s_ptr + 0x00),
+                               *reinterpret_cast<const float*>(s_ptr + 0x04),
+                               *reinterpret_cast<const float*>(s_ptr + 0x08),
+                               *reinterpret_cast<const float*>(s_ptr + 0x0c),
+                               *reinterpret_cast<const float*>(s_ptr + 0x10));
+                }
+            }
+        }
+    }
+
+    const double avg_std_k = (cnt_std_k > 0) ? (sum_std_k / double(cnt_std_k)) : 0.0;
+    const double avg_blk_k = (cnt_blk_k > 0) ? (sum_blk_k / double(cnt_blk_k)) : 0.0;
+    const double avg_bq_k = (cnt_bq_k > 0) ? (sum_bq_k / double(cnt_bq_k)) : 0.0;
+    st.is_rigid_plate = IsXpbdRigidPlateTopology(avg_std_k, cnt_std_k, avg_blk_k, cnt_blk_k,
+                                                 avg_bq_k, cnt_bq_k);
+
+    const double weave_stencil =
+        st.is_rigid_plate
+            ? XpbdConfig::kRigidPlateWeaveStencilCompliance
+            : (st.is_strap_or_proxy ? kStrapWeaveStencilCompliance : kWeaveStencilCompliance);
+    const double bend_link_stencil =
+        st.is_rigid_plate ? XpbdConfig::kRigidPlateWeaveStencilCompliance
+                          : kBendQuadStencilCompliance;
+    const double bend_quad_stencil =
+        st.is_rigid_plate ? XpbdConfig::kRigidPlateBendQuadStencilCompliance
+                          : kBendQuadStencilCompliance;
+    const double weave_rayleigh_zeta =
+        st.is_strap_or_proxy ? XpbdConfig::kStrapRayleighZeta : XpbdConfig::kWeaveRayleighZeta;
 
     for (std::int32_t ci = 0; ci < n_csets; ++ci) {
         if (exec_counts[static_cast<std::size_t>(ci)] <= 0) {
@@ -863,7 +1048,7 @@ void CompileXpbdTopologyLocked(XpbdInstanceState& st, const u8* op, u8* sim, con
                         .w_b = wb,
                         .target_len = double(b_min),
                         .base_alpha = ComputeXpbdMeshCalibratedCompliance(
-                            k_b, w_sum, ps4_sdt, kBendQuadStencilCompliance, 1.0),
+                            k_b, w_sum, ps4_sdt, bend_link_stencil, 1.0),
                         .rayleigh_zeta = kBendLinkRayleighZeta,
                     });
                 }
@@ -912,7 +1097,7 @@ void CompileXpbdTopologyLocked(XpbdInstanceState& st, const u8* op, u8* sim, con
                         .w_b = wb,
                         .target_len = double(b_min),
                         .base_alpha = ComputeXpbdMeshCalibratedCompliance(
-                            k_b, w_sum, ps4_sdt, kBendQuadStencilCompliance, 1.0),
+                            k_b, w_sum, ps4_sdt, bend_link_stencil, 1.0),
                         .rayleigh_zeta = kBendLinkRayleighZeta,
                     });
                 }
@@ -1038,7 +1223,7 @@ void CompileXpbdTopologyLocked(XpbdInstanceState& st, const u8* op, u8* sim, con
                     std::fabs(double(bend_stiff)) * q.w_quad_sum * elastic_game_base, cset_reps);
                 q.rest_curvature = rest_curv;
                 q.base_alpha = ComputeXpbdMeshCalibratedCompliance(
-                    k_raw, q.w_quad_sum, ps4_sdt, kBendQuadStencilCompliance, 1.0);
+                    k_raw, q.w_quad_sum, ps4_sdt, bend_quad_stencil, 1.0);
                 st.bend_quads.push_back(q);
             };
 
@@ -3622,9 +3807,11 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
     const double vel_damp = ComputeXpbdVelocityDampFactor(damp_cfg, damp_scale, sdt_d);
     const double zeta_scale = std::clamp(std::sqrt(damp_scale), 0.35, 1.80);
     const double bend_zeta = std::min(1.0, XpbdConfig::kBendRayleighZeta * zeta_scale);
-    const double bend_comp_scale = ComputeXpbdEffectiveBendScale(compliance_scale);
+    const double bend_comp_scale =
+        ComputeXpbdEffectiveBendScale(compliance_scale, st->is_rigid_plate);
     const double weave_comp_scale =
-        ComputeXpbdEffectiveWeaveScale(compliance_scale, st->is_strap_or_proxy);
+        ComputeXpbdEffectiveWeaveScale(compliance_scale, st->is_strap_or_proxy, st->is_rigid_plate);
+    const double eff_aero_scale = st->is_rigid_plate ? 0.0 : aero_scale;
 
     const float* grav_f = reinterpret_cast<const float*>(cfg1 + 0x00);
     const double grav_d[3] = {grav_f[0], grav_f[1], grav_f[2]};
@@ -3692,8 +3879,8 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
             }
         }
 
-        // 4c. Passive thin-plate triangle aerodynamics (O(1) idle early-out):
-        if (ApplyTriangleAerodynamicsFp64(sim_data, *st, aero_scale, sdt_d)) {
+        // 4c. Passive thin-plate triangle aerodynamics (O(1) idle early-out; skipped for rigid plate armor):
+        if (ApplyTriangleAerodynamicsFp64(sim_data, *st, eff_aero_scale, sdt_d)) {
             ++aero_ran_cnt;
         }
 

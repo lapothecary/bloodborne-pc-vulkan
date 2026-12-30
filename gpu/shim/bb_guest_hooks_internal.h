@@ -129,5 +129,6 @@ bool InstallXeGtaoUpscaleHook();
 
 // ---- Visual Moon Phase & Hunter's Dream Fire module (bb_hooks_moon_phase.cpp) ----
 bool InstallVisualMoonPhaseHook();
+bool InstallSunMoonAlignHooks();
 
 } // namespace BbGuestHooks::Detail

@@ -204,6 +204,7 @@ GX_HOST_IMPORT uint32_t bb_direct_vk_static_mesh_drain_retired_tex_entities(
     uint32_t* out_eslots, uint32_t* out_gens, uint32_t max_count) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_static_mesh_consume_retired_tex_entity(
     uint32_t entity_slot, uint32_t expected_gen) noexcept;
+GX_HOST_IMPORT int bb_direct_vk_align_csm_sun_dir(float dir4[4]) noexcept;
 }
 
 namespace gx_direct_vk {
@@ -779,6 +780,13 @@ inline float GetCameraDistanceScale() noexcept {
         return 1.0f;
     }
     return bb_direct_vk_camera_distance_scale();
+}
+
+inline bool AlignCsmSunDir(float dir4[4]) noexcept {
+    if (!bb_direct_vk_align_csm_sun_dir || !dir4) {
+        return false;
+    }
+    return bb_direct_vk_align_csm_sun_dir(dir4) != 0;
 }
 
 inline bool CsmCadenceAllowed() noexcept {

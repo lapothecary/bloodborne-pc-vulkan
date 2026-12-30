@@ -2402,7 +2402,17 @@ int main() {
         assert(std::fabs(BbClothExp::ComputeXpbdEffectiveBendScale(0.10) - 0.30) < 1e-6);
         assert(std::fabs(BbClothExp::ComputeXpbdEffectiveBendScale(1.00) - 1.00) < 1e-6);
         assert(std::fabs(BbClothExp::ComputeXpbdEffectiveBendScale(3.00) - 3.00) < 1e-6);
+        assert(std::fabs(BbClothExp::ComputeXpbdEffectiveBendScale(0.10, true) - 0.70) < 1e-6);
+        assert(std::fabs(BbClothExp::ComputeXpbdEffectiveBendScale(1.00, true) - 1.00) < 1e-6);
+        assert(std::fabs(BbClothExp::ComputeXpbdEffectiveBendScale(3.00, true) - 1.00) < 1e-6);
+        assert(std::fabs(BbClothExp::ComputeXpbdEffectiveWeaveScale(0.10, false, true) - 0.70) < 1e-6);
+        assert(std::fabs(BbClothExp::ComputeXpbdEffectiveWeaveScale(1.00, false, true) - 1.00) < 1e-6);
+        assert(std::fabs(BbClothExp::ComputeXpbdEffectiveWeaveScale(3.00, false, true) - 1.00) < 1e-6);
+        assert(BbClothExp::IsXpbdRigidPlateTopology(1.0, 74, 1.0, 62, 1.461, 62));   // Cainhurst back plates
+        assert(!BbClothExp::IsXpbdRigidPlateTopology(1.0, 156, 1.0, 116, 0.197, 116)); // Legarmor (soft bend)
+        assert(!BbClothExp::IsXpbdRigidPlateTopology(0.08, 172, 0.0, 0, 0.35, 110));   // Mantle (soft cloth)
         assert(BbClothExp::ComputeXpbdConstraintPassCount(false, 200, 150, 180) == 1);
+        assert(BbClothExp::ComputeXpbdConstraintPassCount(false, 136, 62, 26) == 1);
         assert(BbClothExp::ComputeXpbdConstraintPassCount(true, 2, 0, 0) == 2);
         assert(BbClothExp::ComputeXpbdConstraintPassCount(false, 400, 200, 0) == 2);
         // Time-based `stale_gap` & LOD-throttled NPC `dt` preservation at 170 FPS:

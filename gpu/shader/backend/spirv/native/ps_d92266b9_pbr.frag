@@ -111,13 +111,23 @@ void main() {
     mediump vec3 D1 = load_s1_v4((lbase + 5u) * 4u + d0).xyz;
     mediump vec4 sh_w = load_s1_v4((lbase + 17u) * 4u + d0);
 
+    // Byte 0 of buf_offsets2.y (`buf_offsets[36]`): dev test baked/fill light attenuation
+    // (0 = 100% vanilla default; 255 = 0% unshadowed L1..L3 fill lights while keeping real L0 Moon/Sun).
+    const mediump float baked_scale =
+        1.0 - float(push_data.buf_offsets2.y & 0xFFu) * (1.0 / 255.0);
     mediump float sh0 = fma(sh_w.x, -1.0 + tex_sh.x, 1.0);
-    mediump float sh1 = fma(sh_w.y, -1.0 + sh0, 1.0);
-    mediump float sh2 = fma(sh_w.z, -1.0 + sh0, 1.0);
-    mediump float sh3 = fma(sh_w.w, -1.0 + sh0, 1.0);
+    mediump float sh1 = fma(sh_w.y, -1.0 + sh0, 1.0) * baked_scale;
+    mediump float sh2 = fma(sh_w.z, -1.0 + sh0, 1.0) * baked_scale;
+    mediump float sh3 = fma(sh_w.w, -1.0 + sh0, 1.0) * baked_scale;
 
     mediump vec3 c_mod = vec3(s3f(d2 + 76u), s3f(d2 + 77u), s3f(d2 + 78u));
-    mediump vec3 sh_mod = tex_sh.z * (tex_sh.w * c_mod + (vec3(1.0) - c_mod));
+    // Bit 5 of buf_offsets[38] (bit 21 of buf_offsets2.y): upstream Sun/Moon alignment active.
+    // Release stale 2015 baked DOL1.w static sun shadow (`tex_sh.z`) wherever live aligned CSM /
+    // RT Moon Shadow (`tex_sh.w`) is lit, while keeping `tex_sh.z` intact inside shadowed regions
+    // (preserves deep dark indoor roofs with zero light leak and keeps SSAO/RTAO + Baked AO intact).
+    const bool align_sun_moon = ((push_data.buf_offsets2.y >> 21u) & 1u) != 0u;
+    const mediump float eff_baked_z = align_sun_moon ? mix(tex_sh.z, 1.0, tex_sh.w) : tex_sh.z;
+    mediump vec3 sh_mod = eff_baked_z * (tex_sh.w * c_mod + (vec3(1.0) - c_mod));
 
     mediump vec3 spec_rgb = tex_spec.xyz;
     mediump vec3 spec_sq = spec_rgb * spec_rgb;
@@ -232,7 +242,7 @@ void main() {
 
     if (dot(spec_acc, spec_acc) > 0.0 && ((push_data.buf_offsets2.y >> 24u) & 0x01u) != 0u) {
         // Lagarde / Frostbite Specular Micro-Occlusion for directional sun/moon lighting
-        float raw_ao = clamp(float(tex_sh.z), 0.0, 1.0);
+        float raw_ao = clamp(float(eff_baked_z), 0.0, 1.0);
         float ndotv = clamp(dot(V, N), 0.0, 1.0);
         float spec_ao = clamp(exp2(log2(max(ndotv + raw_ao, 1e-6)) * exp2(fma(16.0, tex_mat.x, -17.0))) - 1.0 + raw_ao, 0.0, 1.0);
         mediump float ao_scale = mix(1.0, spec_ao / max(raw_ao, 1e-4), 0.80);

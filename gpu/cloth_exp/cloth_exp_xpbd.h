@@ -404,12 +404,21 @@ inline bool IsXpbdStrapOrProxyTopology(std::int32_t n_part, std::int32_t n_tris,
 
 /// Maps `XPBD Fabric Softness (Compliance)` (`compliance_scale`) onto in-plane `StandardLink`
 /// fiber compliance:
+///   - Rigid articulated plate-armor shells (`is_rigid_plate == true`) clamp to `[0.70, 1.00]`
+///     (matching `ComputeXpbdEffectiveBendScale`) so lowering softness to `0.10x` never membrane-
+///     locks curved steel plates into a T-pose wing and raising it to `3.00x` never softens plates.
 ///   - Narrow belts/straps/proxies (`is_strap_or_proxy == true`) never soften `StandardLink` above
 ///     `1.0`, eliminating belt size growth & rubber-banding at high `Compliance`.
 ///   - Wide garment sheets floor in-plane stiffening at `0.35` (preventing curved-shell membrane
 ///     locking at `0.10x`) and allow at most a small `4%` shear cushion above `1.0`.
-inline double ComputeXpbdEffectiveWeaveScale(double compliance_scale,
-                                             bool is_strap_or_proxy) noexcept {
+inline double ComputeXpbdEffectiveWeaveScale(double compliance_scale, bool is_strap_or_proxy,
+                                             bool is_rigid_plate = false) noexcept {
+    if (is_rigid_plate) {
+        if (compliance_scale < 0.70) {
+            return 0.70;
+        }
+        return (compliance_scale > 1.0) ? 1.0 : compliance_scale;
+    }
     const double c = (compliance_scale > 0.05) ? compliance_scale : 0.05;
     if (is_strap_or_proxy) {
         return (c < 1.0) ? c : 1.0;
@@ -420,12 +429,41 @@ inline double ComputeXpbdEffectiveWeaveScale(double compliance_scale,
     return 1.0 + 0.04 * (c - 1.0);
 }
 
+/// Classifies rigid articulated plate-armor shells (such as Cainhurst Armor's 16-tile upper back
+/// `BD_M_3200_back` / `BD_F_3200_back` / `BD_A_3209_back` and armored enemy rig `c1080`):
+///   - FromSoftware explicitly authored ALL THREE constraint families (`StandardLink`, 2-particle
+///     anti-folding `BendLink`, and 4-vertex dihedral `BendStiffness`) at near-rigid unit stiffness
+///     (`>= 0.90` mean, with `BendStiffness` `~1.46x` stiffer than `StandardLink`).
+///   - Soft-cloth XPBD stencils (`0.24 / 1.15`) invert that ratio by `7x`, buckling the curved
+///     plate shell into a staircase step; conversely ultra-stiff stencils (`0.01 / 0.02`) cause
+///     Gauss-curvature membrane locking that lifts the shoulder corner into a horizontal T-pose wing.
+///   - Using Havok-proportional rigid-plate compliance (`0.50` weave/bend-link, `0.30` bend-quad,
+///     `1` pass, `0` aero) matches `Classic` idle droop within `~7-8 mm` across `30..240 FPS` while
+///     eliminating the staircase step completely.
+inline bool IsXpbdRigidPlateTopology(double avg_std_k, std::int32_t std_cnt,
+                                     double avg_bend_link_k, std::int32_t bend_link_cnt,
+                                     double avg_bend_quad_k,
+                                     std::int32_t bend_quad_cnt) noexcept {
+    return std_cnt > 0 && bend_link_cnt > 0 && bend_quad_cnt > 0 && avg_std_k >= 0.90 &&
+           avg_bend_link_k >= 0.90 && avg_bend_quad_k >= 0.90;
+}
+
 /// Maps `XPBD Fabric Softness (Compliance)` (`compliance_scale`) onto bending compliance:
+///   - Rigid articulated plate-armor shells (`is_rigid_plate == true`) clamp to `[0.70, 1.00]`,
+///     locking the calibrated `0.50 : 0.30` weave-to-dihedral ratio across the full `0.10..3.00`
+///     slider range so steel plates neither wing up at `0.10x` nor staircase-buckle at `3.00x`.
 ///   - At `1.00x`: exact calibrated `1.00` drape parity.
 ///   - Below `1.00x` (`0.10..1.00`): smoothly ramps down to a `0.30` firm-leather floor so
 ///     shoulder capelets stay supple instead of freezing into rigid T-pose cones at `0.10x`.
 ///   - Above `1.00x` (`1.00..3.00`): linear softening for flowing silk/capes.
-inline double ComputeXpbdEffectiveBendScale(double compliance_scale) noexcept {
+inline double ComputeXpbdEffectiveBendScale(double compliance_scale,
+                                            bool is_rigid_plate = false) noexcept {
+    if (is_rigid_plate) {
+        if (compliance_scale < 0.70) {
+            return 0.70;
+        }
+        return (compliance_scale > 1.0) ? 1.0 : compliance_scale;
+    }
     if (compliance_scale < 1.0) {
         const double t = (compliance_scale - 0.10) / 0.90;
         return 0.30 + 0.70 * ((t > 0.0) ? t : 0.0);
@@ -451,8 +489,9 @@ inline double ComputeXpbdVelocityDampFactor(float damp_cfg, double damp_scale,
 }
 
 /// Selects Gauss-Seidel constraint pass count for `dist_constraints` & `bend_quads`:
-///   - Normal garments with LRA `StretchLink` tethers (`96.9%` of game layers): `1` pass
-///     (Small-Steps XPBD; 1-hop LRA bounds global stretch in O(1) passes across 30..170 FPS).
+///   - Normal garments & rigid plate-armor shells with LRA `StretchLink` tethers (`96.9%` of game
+///     layers): `1` pass (Small-Steps XPBD; 1-hop LRA bounds global stretch in O(1) passes across
+///     30..240 FPS without over-stiffening doubly-curved shells).
 ///   - Micro-straps/belt proxies (`is_strap_or_proxy && n_dist <= 48 && n_bend <= 16`, e.g.
 ///     `bd_m_2200` `Sim[3]` V-link belt) or rare layers without `StretchLink` (`n_tether == 0`):
 ///     `2` passes for tight V-link/chain convergence at negligible CPU cost.

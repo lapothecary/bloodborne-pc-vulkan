@@ -44,7 +44,7 @@ vec3 clamp_rad(vec3 c, float max_lum) {
         const float comp = max_lum * (1.0 + log2(1.0 + (lum - max_lum) / max_lum) * 0.25);
         c *= (comp / lum);
     }
-    return min(c, vec3(28.0));
+    return min(c, vec3(max_lum * 2.0));
 }
 
 float safe_linear_z(float d_raw) {
@@ -89,7 +89,14 @@ void main() {
         uint packed = 0u;
         if (d_c > 0.0 && d_c < 0.99995) {
             const float z_c = safe_linear_z(d_c);
-            const vec3 nr = textureLod(sampler2D(tex_normal, samp_point), uv, 0.0).rgb * 2.0 - 1.0;
+            // `uv = (hpx + 0.5) / half_sz` sits at the exact center of the 2x2 full-res quad:
+            // one bilinear tap extracts the macro surface normal across all 4 sub-pixels (smoothing
+            // micro-bump chatter on bumpy meshes like Milkweed), falling back to point on silhouettes.
+            const vec3 nr_lin = textureLod(sampler2D(tex_normal, samp_linear), uv, 0.0).rgb * 2.0 - 1.0;
+            const float lin_l2 = dot(nr_lin, nr_lin);
+            const vec3 nr = (lin_l2 > 0.20)
+                                ? nr_lin
+                                : (textureLod(sampler2D(tex_normal, samp_point), uv, 0.0).rgb * 2.0 - 1.0);
             const float nl2 = dot(nr, nr);
             const vec3 N_ws = (nl2 > 1e-8) ? (nr * inversesqrt(nl2)) : vec3(0.0, 1.0, 0.0);
             packed = pack_gbuf_z_oct(z_c, N_ws);

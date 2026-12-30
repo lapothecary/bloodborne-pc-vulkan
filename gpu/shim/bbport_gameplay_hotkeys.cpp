@@ -270,7 +270,10 @@ void BB_GAME_ABI OnPadManipulatorUpdate(u64, const Core::GuestRegisterSnapshot* 
     const u32 flags = g_active_flags.load(std::memory_order_relaxed);
     const bool has_pending = g_pending_edges.load(std::memory_order_acquire) != 0u;
     const u32 prev_force = g_force_jump_ticks.load(std::memory_order_relaxed);
-    if (!has_pending && (flags & kFlagDedicatedJumpBound) == 0u && prev_force == 0u) {
+    const bool instant_sprint_on =
+        BbSettings::Get().instant_sprint.load(std::memory_order_relaxed);
+    if (!has_pending && (flags & kFlagDedicatedJumpBound) == 0u && prev_force == 0u &&
+        !instant_sprint_on) {
         return;
     }
     const u64 base = g_image_base.load(std::memory_order_acquire);
@@ -284,7 +287,7 @@ void BB_GAME_ABI OnPadManipulatorUpdate(u64, const Core::GuestRegisterSnapshot* 
         return;
     }
     if (!Mapped(reinterpret_cast<std::uintptr_t>(pad_manip), 0x198) ||
-        !Mapped(reinterpret_cast<std::uintptr_t>(act_req), 0x20)) {
+        !Mapped(reinterpret_cast<std::uintptr_t>(act_req), 0xa0)) {
         return;
     }
     const u8* player = *reinterpret_cast<const u8* const*>(pad_manip + 0x88);
@@ -303,6 +306,45 @@ void BB_GAME_ABI OnPadManipulatorUpdate(u64, const Core::GuestRegisterSnapshot* 
     // instead of accidentally jumping (Dark Souls 3 / PC dedicated-jump behavior).
     if ((flags & kFlagDedicatedJumpBound) != 0u) {
         *reinterpret_cast<float*>(pad_manip + 0x190) = -1.0f;
+    }
+
+    // Instant Sprint (optional): bypass ALL 3 Bloodborne sprint hold gates that exist only because
+    // DS4 shares Circle for Dodge and Sprint (verified byte-for-byte in eboot.bin & c0000.hks):
+    //   1. PadManipulator::Update @ 0x01528810: `pad_manip->DashInputTimer (+0xd0) > 0.40f` (400 ms)
+    //      -> sets `act_req[0x9c] |= 0x02` (`MoveSpeedLevel = 2.0f` @ 0x01a18f7f).
+    //   2. c0000.hks `Run_onUpdate` (@ 0x2da84..0x2db18): gates `"Run to DashStart"` on
+    //      `env("アクション継続時間", 5 /* Arm_SpMove */) >= 300` (300 ms), read by 0x01a1389b from
+    //      `int(act_req->button_hold_sec[5] * 1000.0f)` (`float` @ `act_req + 0x64`).
+    //   3. c0000.hks `DashStart_onUpdate` (@ 0x2f880..0x2f950): aborts `"DashStart to Run"` if
+    //      `hold_ms <= 0` and transitions `"DashStart to Dash"` at `hold_ms >= 1000` (1000 ms).
+    //   4. ActionRequest::Update @ 0x01a0f910 runs right AFTER 0x01527b52 and zeroes `act_req + 0x64`
+    //      whenever bit 5 (`0x20`, `Arm_SpMove`) is a rising edge (`act_req[0x10] & ~act_req[0x18]`).
+    //      Setting `act_req[0x18] |= 0x20u` suppresses that Frame-1 reset so priming `act_req + 0x64`
+    //      to `0.75f` triggers `"Run to DashStart"` immediately on Frame 1 (0 ms) with a smooth
+    //      250 ms lean-in into the full `"Dash"` loop, while keeping `Arm_Rolling` (bit 17) and
+    //      `Arm_Backstep` (bit 16) completely unaffected!
+    //   - Keyboard dedicated Sprint (`Left Shift`, `kFlagKbSprintHeld`): true 0 ms Frame-1 sprint;
+    //     clears pending roll/backstep flags (`0x18c/0x18d`) so brief Shift taps never roll.
+    //   - Gamepad shared Circle hold (`!kb_sprint`): halves hold gate from 400 ms to 200 ms
+    //     (safely above 60-140 ms dodge taps and keyboard's 90 ms Space pulse).
+    if (instant_sprint_on && CanDispatchGameplayHotkey(base, menu_man, player)) {
+        const bool kb_sprint = (flags & kFlagKbSprintHeld) != 0u;
+        float* const hold_sec = reinterpret_cast<float*>(pad_manip + 0xd0);
+        float* const sp_hold  = reinterpret_cast<float*>(act_req + 0x64);
+        const bool sp_down    = (act_req[0x10] & 0x20u) != 0u;
+        if (kb_sprint || (sp_down && *hold_sec >= 0.20f)) {
+            act_req[0x9c] |= 0x02u;
+            if (*hold_sec < 0.50f) {
+                *hold_sec = 0.50f;
+            }
+            act_req[0x10] |= 0x20u;
+            act_req[0x18] |= 0x20u;
+            if (*sp_hold < 0.75f) {
+                *sp_hold = 0.75f;
+            }
+            pad_manip[0x18c] = 0u;
+            pad_manip[0x18d] = 0u;
+        }
     }
 
     if (!has_pending) {

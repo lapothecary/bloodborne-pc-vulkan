@@ -416,6 +416,10 @@ float GX_SYSV_ABI bb_direct_vk_camera_distance_scale() noexcept {
     return std::max(1.0f, static_cast<float>(pct) * 0.01f);
 }
 
+int GX_SYSV_ABI bb_direct_vk_align_csm_sun_dir(float dir4[4]) noexcept {
+    return BbGuestHooks::AlignCsmSunDirOnCpu1(dir4) ? 1 : 0;
+}
+
 int GX_SYSV_ABI bb_direct_vk_csm_cadence_allowed() noexcept {
     // Disable temporal far-cascade cadence below ~55 FPS so 30/40/45 FPS players never see
     // 100 ms moving-mob shadow blinking on Default/Low.

@@ -6823,10 +6823,21 @@ void Rasterizer::ScaleToTarget(const GraphicsPipeline* pipeline) {
             std::clamp(settings.motion_blur_object.load(std::memory_order_relaxed), 0, 3));
         const u8 mb_native_bit =
             BbSettings::NativePostFxActive() ? 0x10u : 0x00u;
-        frame_mb_mask = static_cast<u8>((mb_cam & 0x3u) | ((mb_obj & 0x3u) << 2u) | mb_native_bit);
+        const u8 align_sun_bit =
+            BbSettings::EffectiveAlignSunMoon() ? 0x20u : 0x00u;
+        frame_mb_mask = static_cast<u8>((mb_cam & 0x3u) | ((mb_obj & 0x3u) << 2u) |
+                                        mb_native_bit | align_sun_bit);
+        frame_baked_atten = BbSettings::EffectiveBakedLightmapAttenU8();
         frame_fx_mask_valid = true;
     }
-    push_data.buf_offsets[36] = 0u;
+    u8 b36 = 0u;
+    if (frame_baked_atten != 0u && pipeline != nullptr) [[unlikely]] {
+        const u64 ps_h = pipeline->GetNativeStreamMeta().ps_hash;
+        if (ps_h == 0x000000003fe9e964ULL || ps_h == 0x00000000d92266b9ULL) {
+            b36 = frame_baked_atten;
+        }
+    }
+    push_data.buf_offsets[36] = b36;
     push_data.buf_offsets[37] = frame_mb_fps_q4.load(std::memory_order_relaxed);
     push_data.buf_offsets[38] = frame_mb_mask;
     push_data.buf_offsets[39] = frame_fx_mask;

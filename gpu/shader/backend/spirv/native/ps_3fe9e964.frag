@@ -78,8 +78,13 @@ void main() {
 
     bool has_ssr = (tex_ssr.w > 0.0);
     bool spec_ao_on = (((push_data.buf_offsets2.y >> 24u) & 0x01u) != 0u) && (raw_ao_prod > 0.0);
+    // Byte 0 of buf_offsets2.y (`buf_offsets[36]`): dev test baked DOL1/DOL2 + flat IBL attenuation
+    // (0 = 100% vanilla default; 255 = 0% baked diffuse lightmap/IBL for pure RT-GI lighting tests).
+    const mediump float baked_scale =
+        1.0 - float(push_data.buf_offsets2.y & 0xFFu) * (1.0 / 255.0);
+    const mediump float env_spec_scale = mix(0.25, 1.0, baked_scale);
 
-    mediump vec3 env_ssr = tex_env.xyz;
+    mediump vec3 env_ssr = tex_env.xyz * env_spec_scale;
     mediump vec3 spec_ao_factor = ao_factor;
     if (has_ssr || (spec_ao_on && dot(env_ssr, env_ssr) > 0.0)) {
         vec3 tex_nrm = textureLod(sampler2D(fs_img2, fs_samp1), uv, 0.0).xyz;
@@ -109,7 +114,7 @@ void main() {
             mediump vec3 spec_sq = tex_spec * tex_spec;
             mediump float gloss_sq = gloss_x * gloss_x;
             mediump vec3 spec_fresnel = spec_sq + ((-spec_sq * fresnel + fresnel) * gloss_sq);
-            env_ssr = tex_ssr.w * (spec_fresnel * tex_ssr.xyz - tex_env.xyz) + tex_env.xyz;
+            env_ssr = tex_ssr.w * (spec_fresnel * tex_ssr.xyz - env_ssr) + env_ssr;
         }
 
         if (spec_ao_on && dot(env_ssr, env_ssr) > 0.0) {
@@ -122,5 +127,5 @@ void main() {
     }
 
     frag_color1 = vec4(spec_ao_factor * env_ssr, 1.0);
-    frag_color0 = vec4(tex_diff * ao_factor, 1.0);
+    frag_color0 = vec4(tex_diff * (ao_factor * baked_scale), 1.0);
 }

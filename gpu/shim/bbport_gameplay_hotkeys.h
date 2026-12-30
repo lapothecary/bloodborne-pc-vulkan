@@ -20,6 +20,7 @@ inline constexpr std::uint32_t kEdgeQuickMask       = 0x3fu << kEdgeQuickSlotBas
 inline constexpr std::uint32_t kEdgePersonalMask    = 0x3fu << kEdgePersonalBase;
 
 inline constexpr std::uint32_t kFlagDedicatedJumpBound = 1u << 0;
+inline constexpr std::uint32_t kFlagKbSprintHeld       = 1u << 1;
 
 /// Installs the PadManipulator::Update (0x01527b52) gameplay hotkey hook on the loaded guest image.
 void PatchImage(std::uint8_t* image, std::uint64_t size) noexcept;

@@ -147,4 +147,14 @@ bool ReadDynShadowHizResult(DynShadowHizResult& out) noexcept;
 /// ([CurrentMapListPtr + 0x81] = 1) and apply verified visual-only skybox MapPieces.
 bool NeedsVisualMoonPhaseTick() noexcept;
 void TickVisualMoonPhaseOnGameThread() noexcept;
+
+/// Snapshot live telemetry for the experimental Sun/Moon directional light alignment toggle.
+void GetSunMoonAlignTelemetry(bool& hooks_installed, bool& active, bool& matched,
+                              bool& used_parallax, std::uint32_t& map_id,
+                              float& vanilla_az, float& vanilla_el,
+                              float& aligned_az, float& aligned_el,
+                              std::uint64_t& aligned_calls) noexcept;
+
+/// Called directly from native C++20 `dantelion_gx` `sub_229cb70` (CSM) to align `lightDir`.
+bool AlignCsmSunDirOnCpu1(float dir4[4]) noexcept;
 } // namespace BbGuestHooks

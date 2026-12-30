@@ -58,6 +58,12 @@ enum CameraFollowMode : int {
     CameraFollowLocked = 2,
     CameraFollowCount
 };
+enum KbTurnMode : int {
+    KbTurnSnappy = 0,
+    KbTurnBalanced = 1,
+    KbTurnSmooth = 2,
+    KbTurnCount
+};
 enum DebugView : int { DebugNone = 0, DebugReactive = 1, DebugMotion = 2, DebugViewCount };
 enum CompassPosition : int { CompassTop = 0, CompassBottom = 1, CompassReticle = 2, CompassPositionCount };
 inline constexpr const char* CompassPositionNames[] = {"top", "bottom", "reticle"};
@@ -424,6 +430,13 @@ struct Values {
     std::atomic<float> mouse_sensitivity{1.0f};
     /// Camera follow physics mode: 0 = Original (PS4), 1 = Balanced (default), 2 = Locked (Rigid 1:1).
     std::atomic<int> camera_follow_mode{CameraFollowBalanced};
+    /// Keyboard WASD turn curve mode: 0 = Snappy (1100 deg/s linear), 1 = Balanced (default, smooth
+    /// easing + 0 ms combat snap on dodge/attack), 2 = Smooth (wide analog arc + 0 ms combat snap).
+    std::atomic<int> kb_turn_mode{KbTurnBalanced};
+    /// Remove Bloodborne's 400 ms Circle hold delay before sprinting:
+    ///   - Keyboard dedicated Sprint (Left Shift): 0 ms instant activation with zero accidental roll/backstep on short taps.
+    ///   - Gamepad shared Circle hold: halves threshold from 400 ms to 200 ms while keeping tap-to-dodge intact.
+    std::atomic<bool> instant_sprint{false};
     /// Live gameplay follow-camera vertical FOV in degrees (30..90; default 45; PS4 base 43).
     /// Boss-arena +5 deg widenings are preserved additively; cutscenes & Monocular stay untouched.
     static constexpr int CameraFovDefault = 45;
@@ -684,6 +697,15 @@ struct Values {
     //   0 = Off, 1 = Final (No DoF), 2 = Split (Left Direct | Right +RT-GI),
     //   3 = RT-GI Irradiance Only, 4 = GI Hit Source Mask.
     std::atomic<int> dbg_rt_gi_debug_mode{0};
+    // Developer test toggle: align GPARAM primary directional light (Sun & Moon) upstream to
+    // Bloodborne's visual 3D skybox disc (0.00 ms GPU cost; default Off, not persisted to ini).
+    std::atomic<bool> dbg_rt_align_sun_moon{false};
+    std::atomic<float> dbg_rt_align_sun_az_offset{0.0f}; ///< Dev test azimuth offset (-180..+180 deg)
+    std::atomic<float> dbg_rt_align_sun_el_offset{0.0f}; ///< Dev test elevation offset (-30..+50 deg)
+    // Developer test slider: scales Bloodborne's 2015 baked DOL1/DOL2 lightmaps + flat IBL +
+    // unshadowed L1..L3 fill lights (`1.0` = 100% vanilla default; `0.0` = Pure RT lighting test).
+    // Not persisted to bbport.ini.
+    std::atomic<float> dbg_rt_baked_lightmap_scale{1.0f};
     // Bitmask bits: 0=Bloom, 1=DoF, 2=MotionBlur, 3=AutoExp, 4=Lut3D, 5=FusedPostFX,
     //               6=Vignette, 7=CA, 8=TrueBlack, 9=FireHeatHaze, 10=ForceSyncBloomRawHdr,
     //               11=DisableBloomLdsBlur.
@@ -1186,6 +1208,36 @@ inline void SetRtGiIntensityPercent(int pct) noexcept {
 inline void SetRtGiDebugMode(int mode) noexcept {
     Get().dbg_rt_gi_debug_mode.store(ClampRtGiDebugMode(mode), std::memory_order_relaxed);
 }
+[[nodiscard]] inline bool EffectiveAlignSunMoon() noexcept {
+    static const int env_override = []() -> int {
+        if (const char* e = std::getenv("BB_ALIGN_SUN_MOON"); e && e[0] != '\0') {
+            if (e[0] == '1') return 1;
+            if (e[0] == '0') return 0;
+        }
+        return -1;
+    }();
+    if (env_override >= 0) {
+        return env_override != 0;
+    }
+    return Get().dbg_rt_align_sun_moon.load(std::memory_order_relaxed);
+}
+inline void SetAlignSunMoon(bool enabled) noexcept {
+    Get().dbg_rt_align_sun_moon.store(enabled, std::memory_order_relaxed);
+}
+[[nodiscard]] inline float EffectiveBakedLightmapScale() noexcept {
+    const float v = Get().dbg_rt_baked_lightmap_scale.load(std::memory_order_relaxed);
+    if (!(v >= 0.0f)) return 0.0f;
+    return (v > 1.0f) ? 1.0f : v;
+}
+inline void SetBakedLightmapScale(float scale) noexcept {
+    const float clamped = !(scale >= 0.0f) ? 0.0f : (scale > 1.0f ? 1.0f : scale);
+    Get().dbg_rt_baked_lightmap_scale.store(clamped, std::memory_order_relaxed);
+}
+[[nodiscard]] inline std::uint8_t EffectiveBakedLightmapAttenU8() noexcept {
+    const float atten = 1.0f - EffectiveBakedLightmapScale();
+    const int q = static_cast<int>(atten * 255.0f + 0.5f);
+    return static_cast<std::uint8_t>((q < 0) ? 0 : (q > 255 ? 255 : q));
+}
 inline float EffectiveVolumetricFogIntensity() noexcept {
     const float f = Get().volumetric_fog_intensity.load(std::memory_order_relaxed);
     if (!(f >= 0.00f)) return 0.00f;
@@ -1388,6 +1440,7 @@ const char* UpscalerName(int upscaler);
 const char* AaModeName(int aa);
 const char* WindowModeName(int mode);
 const char* CameraFollowModeName(int mode);
+const char* KbTurnModeName(int mode);
 
 } // namespace BbSettings
 
