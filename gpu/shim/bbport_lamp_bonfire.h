@@ -1338,6 +1338,6 @@ float GetFadeAlpha() noexcept;
 //  - After lookup_original (original_text != nullptr): relabels lit-lamp world prompt
 //    ("Return to the Hunter's Dream" -> "Rest at lamp") outside our lamp menu & Dream.
 const char16_t* OverrideLampPromptText(std::uint32_t text_id, const char16_t* original_text,
-                                       bool is_russian) noexcept;
+                                       int lang_idx) noexcept;
 
 } // namespace BbLampBonfire

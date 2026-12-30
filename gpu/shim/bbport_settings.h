@@ -175,6 +175,7 @@ const KeyActionDef& GetKeyActionDef(int action);
 std::string GetKeyBinding(int action);
 void SetKeyBinding(int action, const std::string& value);
 std::string FormatKeyBinding(const std::string& raw, bool russian = false);
+std::string FormatKeyBindingForLang(const std::string& raw, int lang_idx);
 void ResetKeyBindingsToDefault();
 
 /// Control input mode & HUD button prompt style (live-reloaded in src/runtime_pad.c).
@@ -271,6 +272,7 @@ const PadActionDef& GetPadActionDef(int action);
 std::string GetPadBinding(int action);
 void SetPadBinding(int action, const std::string& value);
 std::string FormatPadBinding(const std::string& raw, bool playstation_style, bool russian = false);
+std::string FormatPadBindingForLang(const std::string& raw, bool playstation_style, int lang_idx);
 void ResetPadBindingsToDefault();
 /// Output aspect ratios, and the output resolutions of each: the upscaler's output and the UI's
 /// targets, changed live. The game keeps its 1920x1080 frame; for another aspect ratio its camera,
@@ -1008,6 +1010,7 @@ int FrameGenMultiplier(int mode);
 bool IsDlssFrameGen(int mode);
 const char* FrameGenName(int mode);
 const char* FrameGenLabel(int mode, bool russian = false);
+const char* FrameGenLabelForLang(int mode, int lang_idx);
 int RenderPreset();
 bool ResolutionNeedsRestart();
 /// Writes the file (menu changes).
@@ -1035,6 +1038,9 @@ inline constexpr int GameLanguageCount = 21;
 inline constexpr int GameVoiceLanguageCount = 8;
 const char* GameLanguageCode(int index);
 int ParseGameLanguageCode(const std::string& code, int max_count = GameLanguageCount);
+/// Maps GAME_LANGUAGES index (0..20) <-> PS4 SceSystemServiceParamLang (0..20, matching eboot 0x4736630).
+int GameLanguageToOrbis(int index) noexcept;
+int OrbisToGameLanguage(int orbis_lang) noexcept;
 
 /// Render resolution divisor of a preset (1.0 native, 1.5 quality, ...).
 float PresetScale(int preset);

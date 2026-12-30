@@ -187,7 +187,19 @@ if [[ -z ${BB_ONLINE:-} ]]; then
     esac
 fi
 export BB_SKIP_NETWORK_CHOICE="${BB_SKIP_NETWORK_CHOICE:-$(ini_val skip_network_choice 1)}"
-export BB_LANGUAGE="${BB_LANGUAGE:-$(ini_val language 1)}"
+if [[ -z ${BB_LANGUAGE:-} ]]; then
+    _gtl="$(ini_val game_text_language auto)"
+    case "$_gtl" in
+        jajp) _bb_lang=0 ;;  enus) _bb_lang=1 ;;  frfr) _bb_lang=2 ;;  eses) _bb_lang=3 ;;
+        dede) _bb_lang=4 ;;  itit) _bb_lang=5 ;;  nlnl) _bb_lang=6 ;;  ptpt) _bb_lang=7 ;;
+        ruru) _bb_lang=8 ;;  kokr) _bb_lang=9 ;;  zhtw) _bb_lang=10 ;; zhcn) _bb_lang=11 ;;
+        fifi) _bb_lang=12 ;; svse) _bb_lang=13 ;; dadk) _bb_lang=14 ;; nono) _bb_lang=15 ;;
+        plpl) _bb_lang=16 ;; ptbr) _bb_lang=17 ;; engb) _bb_lang=18 ;; trtr) _bb_lang=19 ;;
+        esar) _bb_lang=20 ;;
+        *)    _bb_lang="$(ini_val language 1)" ;;
+    esac
+    export BB_LANGUAGE="$_bb_lang"
+fi
 
 if [[ -f ./scripts/run.sh ]]; then
     exec bash ./scripts/run.sh "${_bb_fwd_args[@]}"

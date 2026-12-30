@@ -1615,6 +1615,17 @@ std::string NormalizeGameVoiceLang(const std::string& raw) {
     return "auto";
 }
 
+bool IsSupportedLauncherLang(const std::string& lang) {
+    static constexpr const char* kLangs[] = {
+        "en", "ru", "de", "fr", "es", "it", "pt-BR", "pt-PT",
+        "pl", "tr", "ja", "ko", "zh-CN", "zh-TW",
+    };
+    for (const char* code : kLangs) {
+        if (lang == code) return true;
+    }
+    return false;
+}
+
 int GameLangCodeToOrbis(const std::string& code) {
     struct MapEntry { const char* code; int orbis; };
     static constexpr MapEntry kMap[] = {
@@ -2626,7 +2637,7 @@ std::string LauncherBridge::BuildStateJson() const {
     const ShaderRecipeStats recipes = ReadRecipeCatalogStats();
 
     std::string lang = ReadIniValue("launcher_lang", "en");
-    if (lang != "ru" && lang != "en") lang = "en";
+    if (!IsSupportedLauncherLang(lang)) lang = "en";
     const std::string game_text_lang = NormalizeGameTextLang(ReadIniValue("game_text_language", "auto"));
     const std::string game_voice_lang = NormalizeGameVoiceLang(ReadIniValue("game_voice_language", "auto"));
     const bool sfx_on = ReadIniValue("launcher_sfx", "1") != "0";
@@ -2799,7 +2810,11 @@ std::string LauncherBridge::HandleCommand(const std::string& action, const std::
         if (HasJsonKey(payload, "text")) {
             const std::string text = NormalizeGameTextLang(ExtractJsonField(payload, "text"));
             WriteIniValue("game_text_language", text);
-            WriteIniValue("language", std::to_string(GameLangCodeToOrbis(text)));
+            if (text == "auto") {
+                WriteIniValue("language", "");
+            } else {
+                WriteIniValue("language", std::to_string(GameLangCodeToOrbis(text)));
+            }
         }
         if (HasJsonKey(payload, "voice")) {
             const std::string voice = NormalizeGameVoiceLang(ExtractJsonField(payload, "voice"));
@@ -2809,7 +2824,7 @@ std::string LauncherBridge::HandleCommand(const std::string& action, const std::
     }
     if (action == "setUiPref") {
         const std::string lang = ExtractJsonField(payload, "lang");
-        if (lang == "ru" || lang == "en") WriteIniValue("launcher_lang", lang);
+        if (IsSupportedLauncherLang(lang)) WriteIniValue("launcher_lang", lang);
         const std::string sfx = ExtractJsonField(payload, "sfxEnabled");
         if (sfx == "true" || sfx == "false") WriteIniValue("launcher_sfx", sfx == "true" ? "1" : "0");
         const std::string vol = ExtractJsonField(payload, "sfxVolume");
