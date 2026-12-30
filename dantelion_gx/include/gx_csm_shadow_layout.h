@@ -461,6 +461,8 @@ constexpr uint8_t kEntityGbufFlagPureStep32    = 1u << 4; // Entity is 100% cove
 constexpr uint8_t kEntityGbufFlagPureAll       = kEntityGbufFlagPureStep32;
 constexpr uint8_t kEntityGbufFlagInRtGbufTable = 1u << 5; // Entity is registered in Render-Thread g_rt_gbuf_skip_table
 
+constexpr uint32_t kInstFlagNoRealDol          = 1u << 7; // Matches Vulkan::kInstFlagNoRealDol: missing/1x1 placeholder DOL1 or DOL2 -> draw after real-DOL meshes
+
 constexpr uint8_t kLsetSrcDirect = 0u; // Direct per-frame hit from workerTbl[wid][hi]+0x04
 constexpr uint8_t kLsetSrcExact  = 1u; // Exact 6-tuple fallback match in uniqueArr[]
 constexpr uint8_t kLsetSrcScored = 2u; // Deterministic scored partial fallback (k0..k3, closest f0/f1)

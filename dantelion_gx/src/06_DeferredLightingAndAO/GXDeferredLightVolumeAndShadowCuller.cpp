@@ -201,6 +201,7 @@ struct GxMdiEntityRecord {
     uint64_t  dispMaskHi;
     uintptr_t texOvr01Ptr;         // Active ModelIns ovr pointer for LOD 0/1 (0 if none)
     uintptr_t texOvr2Ptr;          // Active ModelIns ovr pointer for LOD 2 (0 if none)
+    uintptr_t placeholderModelResPtr; // ModelRes that triggered `hasPlaceholderTex` (handles multi-ModelIns)
     uint64_t  placeholderTexVa;    // VA of detected TPF placeholder texture (0 if none)
     uint64_t  regTexVaHash;        // Hash of (subIdx, Diff0/Norm0/Diff1 VA) for in-place TPF hi-res swap detection
     uint64_t  regDolStateHash;     // Hash of d30 (flagD0, flagD1, DOL1/DOL2 VA, lmUv, lmTint) for async .btab DOL swap detection
@@ -220,6 +221,8 @@ struct GxMdiEntityRecord {
     uint32_t  lastTouchFrame;      // Last frame RT skip tables were touched (avoids repeat re-locks)
     uint16_t  placeholderSubIdx;   // First submesh index that hit placeholder texture
     uint8_t   hasPlaceholderTex;   // 1 iff any G-Buffer-eligible submesh hit placeholder tex
+    uint8_t   placeholderUsesLod2; // 1 iff placeholder came from `ovrLod2` instead of `ovrLod01`
+    uint8_t   placeholderModelIdx; // ModelIns index [0..3] that hit placeholder tex
     uint8_t   hasPlaceholderDol;   // 1 iff d30 had placeholder/zero DOL1 or DOL2 at registration (never disables MDI)
     uint8_t   hasLightEnvKey;      // 1 iff leK0..leF1 valid
     uint8_t   entityClass; // 1=PureOpaqueMdi, 2=MixedMdi, 3=Fallback
@@ -2557,8 +2560,7 @@ static inline const uint8_t* resolveEntityD30Ptr(const uint8_t* ent,
             continue;
         }
         if (*reinterpret_cast<void* const*>(m + gx_csm::kModelInsClothOffset) != nullptr ||
-            *reinterpret_cast<void* const*>(m + gx_csm::kModelInsExtraDeformOffset) != nullptr ||
-            *reinterpret_cast<const uint64_t*>(m + gx_csm::kModelInsWindHandleOffset) != 0xFFFFFFFFFFFFFFFFULL) {
+            *reinterpret_cast<void* const*>(m + gx_csm::kModelInsExtraDeformOffset) != nullptr) {
             continue;
         }
         const auto* pMatArr = *reinterpret_cast<const uint8_t* const*>(m + gx_csm::kModelInsMatArrayOffset);
@@ -2578,6 +2580,53 @@ static inline const uint8_t* resolveEntityD30Ptr(const uint8_t* ent,
         return m + gx_csm::kModelInsLightEnvObjOffset;
     }
     return nullptr;
+}
+
+// Resolves the exact live `(modelRes, ovr)` pair for a placeholder-textured submesh re-probe:
+// avoids false-positive 15-frame infinite resync loops when the placeholder belongs to `ovrLod2`
+// (different from `ovrLod01`) or to a secondary `ModelIns` on a multi-ModelIns entity.
+static inline void resolveEntityPlaceholderTarget(const uint8_t* ent,
+                                                  uint8_t nodeKind,
+                                                  uint8_t modelIdx,
+                                                  uint8_t usesLod2,
+                                                  uintptr_t fallbackModelRes,
+                                                  uintptr_t liveOvr01,
+                                                  uintptr_t liveOvr2,
+                                                  uintptr_t& outModelRes,
+                                                  void*& outOvr) noexcept {
+    outModelRes = fallbackModelRes;
+    outOvr = reinterpret_cast<void*>(usesLod2 != 0u ? liveOvr2 : liveOvr01);
+    if (nodeKind != 1u || modelIdx == 0u || !isSaneGuestPtr(ent)) {
+        return;
+    }
+    const void* pHead = *reinterpret_cast<void* const*>(ent + gx_csm::kModelDispListHeadOffset);
+    if (!isSaneGuestPtr(pHead)) {
+        return;
+    }
+    const void* pCur = *reinterpret_cast<void* const*>(pHead);
+    const uintptr_t modelInsVtbl = GX_VMA(gx_csm::kVmaVtblModelIns);
+    uint32_t curIdx = 0u;
+    while (isSaneGuestPtr(pCur) && pCur != pHead && curIdx < 4u) {
+        const auto* entryBytes = static_cast<const uint8_t*>(pCur);
+        const auto* m = *reinterpret_cast<const uint8_t* const*>(entryBytes + 0x10u);
+        pCur = *reinterpret_cast<void* const*>(entryBytes);
+        if (curIdx == modelIdx) {
+            if (isSaneGuestPtr(m) && *reinterpret_cast<const uintptr_t*>(m) == modelInsVtbl &&
+                m[gx_csm::kModelInsVisibleOffset] != 0u) {
+                const auto* mr = *reinterpret_cast<const uint8_t* const*>(
+                    m + gx_csm::kModelInsModelResOffset);
+                if (isSaneGuestPtr(mr)) {
+                    void* ovr01 = nullptr;
+                    void* ovr2 = nullptr;
+                    readModelInsTexOvr(m, mr, ovr01, ovr2);
+                    outModelRes = reinterpret_cast<uintptr_t>(mr);
+                    outOvr = (usesLod2 != 0u) ? ovr2 : ovr01;
+                }
+            }
+            return;
+        }
+        ++curIdx;
+    }
 }
 
 // Replicates `extractEntityGbufColdData`'s safe d30 reads to detect async `.btab` DOL1/DOL2 swaps
@@ -2680,8 +2729,10 @@ static bool extractSubmeshesFromModelRes(
     bool& outHasPlaceholderTex,
     uint16_t& outPlaceholderSubIdx,
     uint64_t& outPlaceholderTexVa,
+    bool& outPlaceholderUsesLod2,
     GxExtractFailCounts& outFails,
-    bool forceRtOnly = false) noexcept {
+    bool forceRtOnly = false,
+    bool forceGbufOnly = false) noexcept {
     if (!isSaneGuestPtr(model)) {
         return false;
     }
@@ -3082,6 +3133,11 @@ static bool extractSubmeshesFromModelRes(
             outHasPlaceholderTex = true;
             outPlaceholderSubIdx = static_cast<uint16_t>(m);
             outPlaceholderTexVa = matPlaceholderVa;
+            outPlaceholderUsesLod2 = false;
+        }
+        const bool noShadow = isCutoutGbufOnly || isRtOnlySubmesh || forceGbufOnly;
+        if (forceGbufOnly && !isRtOnlySubmesh && !isCutoutGbufOnly) {
+            ++outFallbackCount;
         }
         if (isRtOnlySubmesh) {
             gbufBucket = 0u;
@@ -3089,6 +3145,9 @@ static bool extractSubmeshesFromModelRes(
                 continue;
             }
         } else if (isCutoutGbufOnly && gbufBucket != 4u) {
+            ++outGbufFallbackCount;
+            continue;
+        } else if (forceGbufOnly && (gbufBucket < 1u || gbufBucket > 4u)) {
             ++outGbufFallbackCount;
             continue;
         }
@@ -3100,7 +3159,7 @@ static bool extractSubmeshesFromModelRes(
                                      static_cast<uint64_t>(vbBaseVtx) * static_cast<uint64_t>(vbStride);
         if (vbGpuBase == 0ULL || vbFoldedOff + vbStride > vbReqSize) {
             if (!isRtOnlySubmesh) {
-                if (!isCutoutGbufOnly) {
+                if (!noShadow) {
                     ++outFallbackCount;
                     ++outFails.other;
                 }
@@ -3181,7 +3240,7 @@ static bool extractSubmeshesFromModelRes(
             }
 
             auto& dst = outSubs[outSubCount++];
-            if (!isCutoutGbufOnly && !isRtOnlySubmesh) {
+            if (!noShadow) {
                 ++outShadowOpaqueCount;
             }
             dst = {};
@@ -3209,7 +3268,7 @@ static bool extractSubmeshesFromModelRes(
             dst.cull_mode = static_cast<uint8_t>(cull);
             const bool isAlphaCutoutMat = ((matFlags & 4u) != 0u) || (info8c != 0u);
             dst.is_alpha_test = (isCutoutGbufOnly || (isRtOnlySubmesh && isAlphaCutoutMat)) ? 1u : 0u;
-            dst.is_shadow_caster = (isCutoutGbufOnly || isRtOnlySubmesh) ? 0u : 1u;
+            dst.is_shadow_caster = noShadow ? 0u : 1u;
             dst.has_custom_world = useCustomWorld ? 1u : 0u;
             const bool useLod2Ovr = (entryLod >= 2u && ovrLod2 != ovrLod01);
             if (useLod2Ovr && !lod2MatReady) {
@@ -3235,6 +3294,7 @@ static bool extractSubmeshesFromModelRes(
                     outHasPlaceholderTex = true;
                     outPlaceholderSubIdx = static_cast<uint16_t>(m);
                     outPlaceholderTexVa = lod2PhVa;
+                    outPlaceholderUsesLod2 = true;
                 }
                 lod2MatReady = true;
             }
@@ -3271,7 +3331,7 @@ static bool extractSubmeshesFromModelRes(
             outShadowOpaqueCount = prevShadowCount;
             if (!isRtOnlySubmesh) {
                 ++outGbufFallbackCount;
-                if (!isCutoutGbufOnly) {
+                if (!noShadow) {
                     ++outFallbackCount;
                     if (subCullFail) {
                         ++outFails.cull;
@@ -3283,13 +3343,13 @@ static bool extractSubmeshesFromModelRes(
         } else if (!subOk) {
             if (hadCandidateIb && !isRtOnlySubmesh) {
                 ++outGbufFallbackCount;
-                if (!isCutoutGbufOnly) {
+                if (!noShadow) {
                     ++outFallbackCount;
                     ++outFails.other;
                 }
             }
         } else if (!isRtOnlySubmesh) {
-            if (!isCutoutGbufOnly) {
+            if (!noShadow) {
                 if (m < 64) {
                     outOpaqueMeshMaskLo |= (1ULL << static_cast<uint32_t>(m));
                 } else {
@@ -3313,6 +3373,10 @@ static bool extractSubmeshesFromModelRes(
                 }
                 ++outGbufCoveredSubCount;
             } else {
+                if (forceGbufOnly) {
+                    outSubCount = prevSubCount;
+                    outShadowOpaqueCount = prevShadowCount;
+                }
                 ++outGbufFallbackCount;
             }
         }
@@ -3424,11 +3488,11 @@ static GxMdiSyncResult syncStaticEntityForMdi(
         // Unlocked read-only guest inspection: detect runtime ModelDispMask / ModelIns visibility
         // or custom materialResolver mutations (breaking props / hidden map parts).
         uintptr_t liveOvr01 = 0u;
+        uintptr_t liveOvr2 = 0u;
         if (snap.nodeKind == 1u) {
             uint64_t liveDispLo = ~0ULL;
             uint64_t liveDispHi = ~0ULL;
             uint8_t liveVisMask = 0u;
-            uintptr_t liveOvr2 = 0u;
             bool liveBad = false;
             const bool liveOk = inspectDispEntityLiveState(ent, liveDispLo, liveDispHi, liveVisMask,
                                                            liveOvr01, liveOvr2, liveBad);
@@ -3672,8 +3736,14 @@ static GxMdiSyncResult syncStaticEntityForMdi(
         bool wantResync = false;
         bool resyncViaDol = false;
         if (needTexReprobe) {
-            wantResync = probeModelSubmeshTexturesReady(mres, reprobeSubIdx, reprobePhVa,
-                                                        reinterpret_cast<void*>(liveOvr01));
+            uintptr_t reprobeModelRes =
+                (snap.placeholderModelResPtr != 0u) ? snap.placeholderModelResPtr : mres;
+            void* reprobeOvr = nullptr;
+            resolveEntityPlaceholderTarget(ent, recNodeKind, snap.placeholderModelIdx,
+                                           snap.placeholderUsesLod2, reprobeModelRes, liveOvr01,
+                                           liveOvr2, reprobeModelRes, reprobeOvr);
+            wantResync = probeModelSubmeshTexturesReady(reprobeModelRes, reprobeSubIdx, reprobePhVa,
+                                                        reprobeOvr);
         } else if (needTexSwapProbe) {
             const uint64_t liveHash = computeModelGbufTexVaHash(
                 mres, savedGbufLo, savedGbufHi, reinterpret_cast<void*>(liveOvr01));
@@ -3834,6 +3904,9 @@ static GxMdiSyncResult syncStaticEntityForMdi(
     bool entityHasPlaceholderTex = false;
     uint16_t entityPlaceholderSubIdx = 0u;
     uint64_t entityPlaceholderTexVa = 0ULL;
+    bool entityPlaceholderUsesLod2 = false;
+    uintptr_t entityPlaceholderModelRes = 0u;
+    uint8_t entityPlaceholderModelIdx = 0u;
     uint32_t dispModelCnt = 0u;
     uintptr_t modelResAddr = 0u;
     uint32_t lodBitmask = 1u;
@@ -3883,7 +3956,18 @@ static GxMdiSyncResult syncStaticEntityForMdi(
             return {};
         }
         const uint64_t windH = *reinterpret_cast<const uint64_t*>(ent + gx_csm::kMapClusterBWindHandleOffset);
-        const bool isWindCluster = (windH != 0xFFFFFFFFFFFFFFFFULL);
+        const bool hasWindB = (windH != 0xFFFFFFFFFFFFFFFFULL);
+        const bool windGbufOnlyB = (hasWindB && gbufMode != 0u);
+        const bool windRtOnlyB = (hasWindB && !windGbufOnlyB);
+        if (hasWindB) {
+            // Mixed wind+solid `<Map` piece (642 map FLVERs mix grass + rigid `ColDifSpcBump`):
+            // keep ShadowMDI 100% Legacy and force `gbufPureAll = false` so CPU 1 still updates
+            // wind timers (`sub_2313870`) & draws Legacy grass, while rigid terrain submeshes draw
+            // in G-Buffer MDI (and RT BLAS, refs #45).
+            ++fallbackCnt;
+            ++gbufFallbackCnt;
+            ++windOrSkinCnt;
+        }
         if (!extractSubmeshesFromModelRes(modelRes, nullptr, 1u, 0u, ~0ULL, ~0ULL, nullptr, nullptr,
                                           subs, kMaxRegSubs, totalSubsOut, opaqueCnt, fallbackCnt,
                                           windOrSkinCnt, totalShadowCnt, opaqueMaskLo, opaqueMaskHi,
@@ -3891,14 +3975,20 @@ static GxMdiSyncResult syncStaticEntityForMdi(
                                           gbufCoveredSubCount, gbufFallbackCnt,
                                           entityHasPlaceholderTex,
                                           entityPlaceholderSubIdx, entityPlaceholderTexVa,
-                                          failCounts, /*forceRtOnly=*/isWindCluster)) {
+                                          entityPlaceholderUsesLod2, failCounts,
+                                          /*forceRtOnly=*/windRtOnlyB,
+                                          /*forceGbufOnly=*/windGbufOnlyB)) {
             return {}; // GPU buffers not ready yet -> retry next frame
         }
-        if (isWindCluster && totalSubsOut == 0u) {
-            const uintptr_t mresAddr = reinterpret_cast<uintptr_t>(modelRes);
+        modelResAddr = reinterpret_cast<uintptr_t>(modelRes);
+        if (entityHasPlaceholderTex) {
+            entityPlaceholderModelRes = modelResAddr;
+            entityPlaceholderModelIdx = 0u;
+        }
+        if (hasWindB && totalSubsOut == 0u) {
             GxMdiEntityRecord fbRec{};
             fbRec.nodePtr = key;
-            fbRec.modelResPtr = mresAddr;
+            fbRec.modelResPtr = modelResAddr;
             fbRec.dispMaskLo = ~0ULL;
             fbRec.dispMaskHi = ~0ULL;
             fbRec.entitySlot = 0xFFFFFFFFu;
@@ -3906,8 +3996,8 @@ static GxMdiSyncResult syncStaticEntityForMdi(
             fbRec.entityClass = 3u;
             fbRec.nodeKind = 2u;
             lockMdiTable();
-            rtMixedSkipPoisonIfPresentLocked(mresAddr);
-            rtGbufSkipPoisonIfPresentLocked(mresAddr);
+            rtMixedSkipPoisonIfPresentLocked(modelResAddr);
+            rtGbufSkipPoisonIfPresentLocked(modelResAddr);
             const bool inserted = insertMdiTableRecordLocked(key, hidx, fbRec);
             unlockMdiTable();
             if (inserted) {
@@ -3915,7 +4005,6 @@ static GxMdiSyncResult syncStaticEntityForMdi(
             }
             return {};
         }
-        modelResAddr = reinterpret_cast<uintptr_t>(modelRes);
         lodBitmask = *reinterpret_cast<const uint32_t*>(modelRes + gx_csm::kModelResLodBitmaskOffset);
         initLod = queryMapClusterBLod(ent, lodBitmask, &initRawLod);
         const uint32_t matBank = (ent[gx_csm::kMapClusterBFlagsOffset] >> 4u) & 1u;
@@ -3989,6 +4078,9 @@ static GxMdiSyncResult syncStaticEntityForMdi(
                 continue;
             }
             regVisModelMask |= static_cast<uint8_t>(1u << curIdx);
+            const bool hasWind =
+                (*reinterpret_cast<const uint64_t*>(m + gx_csm::kModelInsWindHandleOffset) !=
+                 0xFFFFFFFFFFFFFFFFULL);
             if (*reinterpret_cast<void* const*>(m + gx_csm::kModelInsClothOffset) != nullptr ||
                 *reinterpret_cast<void* const*>(m + gx_csm::kModelInsExtraDeformOffset) != nullptr) {
                 ++fallbackCnt;
@@ -3996,9 +4088,17 @@ static GxMdiSyncResult syncStaticEntityForMdi(
                 ++windOrSkinCnt;
                 continue;
             }
-            const bool modelHasWind =
-                (*reinterpret_cast<const uint64_t*>(m + gx_csm::kModelInsWindHandleOffset) !=
-                 0xFFFFFFFFFFFFFFFFULL);
+            const bool windGbufOnly = (hasWind && !isObj && gbufMode != 0u);
+            const bool windRtOnly = (hasWind && !windGbufOnly);
+            if (hasWind) {
+                // Static `<Map` entity mixing grass (`GXFlver_Grass*`) with rigid `ColDifSpcBump`
+                // geometry (e.g. `m002561` in Iosefka's Clinic + 641 map FLVERs): keep ShadowMDI
+                // Legacy and force `gbufPureAll = false` so CPU 1 runs wind timers & Legacy grass
+                // while rigid terrain submeshes join G-Buffer MDI & RT BLAS (refs #45).
+                ++fallbackCnt;
+                ++gbufFallbackCnt;
+                ++windOrSkinCnt;
+            }
             const auto* pMatArr = *reinterpret_cast<const uint8_t* const*>(m + gx_csm::kModelInsMatArrayOffset);
             if (!isSaneGuestPtr(pMatArr) || *reinterpret_cast<const uintptr_t*>(pMatArr) != matArrayVtbl) {
                 ++fallbackCnt;
@@ -4035,6 +4135,7 @@ static GxMdiSyncResult syncStaticEntityForMdi(
                 ++gbufFallbackCnt;
                 continue;
             }
+            const bool hadPhBefore = entityHasPlaceholderTex;
             if (!extractSubmeshesFromModelRes(modelRes, pMatData, matCount, rootSlot,
                                               curDispLo, curDispHi, curOvr01, curOvr2, subs,
                                               kMaxRegSubs,
@@ -4044,13 +4145,14 @@ static GxMdiSyncResult syncStaticEntityForMdi(
                                               gbufCoveredSubCount, gbufFallbackCnt,
                                               entityHasPlaceholderTex,
                                               entityPlaceholderSubIdx, entityPlaceholderTexVa,
-                                              failCounts, /*forceRtOnly=*/modelHasWind)) {
+                                              entityPlaceholderUsesLod2, failCounts,
+                                              /*forceRtOnly=*/windRtOnly,
+                                              /*forceGbufOnly=*/windGbufOnly)) {
                 return {}; // GPU buffers not ready yet
             }
-            if (modelHasWind) {
-                ++fallbackCnt;
-                ++gbufFallbackCnt;
-                ++windOrSkinCnt;
+            if (!hadPhBefore && entityHasPlaceholderTex) {
+                entityPlaceholderModelRes = reinterpret_cast<uintptr_t>(modelRes);
+                entityPlaceholderModelIdx = static_cast<uint8_t>(curIdx);
             }
             if (chosenMat == nullptr) {
                 chosenMat = curMat;
@@ -4226,6 +4328,14 @@ static GxMdiSyncResult syncStaticEntityForMdi(
     if (cls == 2u) {
         hdr.entity_flags |= (1u << 3); // kInstFlagMixedEntity
     }
+    if (gbufMode != 0u &&
+        (regHasPlaceholderDol || hdr.entity_dol_addrs[0] == 0ULL ||
+         hdr.entity_dol_addrs[1] == 0ULL)) {
+        // Missing or 1x1 placeholder DOL lightmap (e.g. unbaked duplicate floor meshes on
+        // grass-carrier FLVERs like `m002561`): draw strictly AFTER real-DOL meshes so `eLess`
+        // depth testing preserves real baked night lighting with 0 Z-fighting (refs #45).
+        hdr.entity_flags |= gx_csm::kInstFlagNoRealDol;
+    }
     if (gbufPureAll) {
         hdr.entity_gbuf_flags |= gx_csm::kEntityGbufFlagPureAll;
     }
@@ -4269,6 +4379,7 @@ static GxMdiSyncResult syncStaticEntityForMdi(
     liveRec.dispMaskHi = regDispMaskHi;
     liveRec.texOvr01Ptr = regTexOvr01;
     liveRec.texOvr2Ptr = regTexOvr2;
+    liveRec.placeholderModelResPtr = entityPlaceholderModelRes;
     liveRec.placeholderTexVa = entityPlaceholderTexVa;
     liveRec.regTexVaHash = regTexVaHash;
     liveRec.regDolStateHash = trackDolState ? regDolStateHash : 0ULL;
@@ -4285,6 +4396,8 @@ static GxMdiSyncResult syncStaticEntityForMdi(
     liveRec.lastDolReprobeFrame = curFrame;
     liveRec.placeholderSubIdx = entityPlaceholderSubIdx;
     liveRec.hasPlaceholderTex = entityHasPlaceholderTex ? 1u : 0u;
+    liveRec.placeholderUsesLod2 = entityPlaceholderUsesLod2 ? 1u : 0u;
+    liveRec.placeholderModelIdx = entityPlaceholderModelIdx;
     liveRec.hasPlaceholderDol = (trackDolState && regHasPlaceholderDol) ? 1u : 0u;
     liveRec.entityClass = cls;
     liveRec.lastLod = initLod;

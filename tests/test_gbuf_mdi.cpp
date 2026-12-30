@@ -2108,6 +2108,55 @@ static void TestGbufDolStateHashAndPlaceholder() {
     assert(hFlagD0Diff != hFlagD1Diff);
 }
 
+static void TestNoRealDolSortOrderAndBucketRouting() {
+    static_assert(kInstFlagNoRealDol == (1u << 7));
+    static_assert(gx_csm::kInstFlagNoRealDol == kInstFlagNoRealDol);
+
+    // 1. Unbaked / placeholder-DOL opaque u16 draws ALWAYS route to Band 5 (buckets 0..5),
+    //    strictly after real-DOL Bands 0..4 (buckets 16..45), regardless of close distance.
+    for (uint8_t pso = 1u; pso <= 3u; ++pso) {
+        for (int cn = 0; cn <= 1; ++cn) {
+            const uint8_t sub = static_cast<uint8_t>((pso - 1u) * 2u + cn);
+            for (uint8_t band = 0u; band < 5u; ++band) {
+                assert(ComputeGbufMdiBucketBanded(false, pso, cn != 0, band, false) ==
+                       static_cast<uint8_t>(16u + band * 6u + sub));
+                assert(ComputeGbufMdiBucketBanded(false, pso, cn != 0, band, true) == sub);
+            }
+            assert(ComputeGbufMdiBucketBanded(false, pso, cn != 0, 5u, true) == sub);
+        }
+    }
+
+    // 2. Sort key strictly orders ALL real-DOL draws ahead of ANY no-real-DOL draw (even if the
+    //    real-DOL draw is at far distance/Inf/NaN and the no-real-DOL draw is at d2 == 0.0),
+    //    remains monotonic within each partition, and stays strictly < 0xFFFFFFFFu (bitonic pad).
+    const float samples[] = {-5.0f, 0.0f, 0.25f, 1.0f, 100.0f, 8100.0f, 1e10f, 1e38f,
+                             INFINITY, NAN};
+    uint32_t max_real = 0u;
+    uint32_t min_no_dol = 0xFFFFFFFFu;
+    uint32_t prev_real = 0u;
+    uint32_t prev_no_dol = 0u;
+    for (size_t i = 0; i < sizeof(samples) / sizeof(samples[0]); ++i) {
+        const uint32_t kr = ComputeGbufSortDistKey(samples[i], false);
+        const uint32_t kn = ComputeGbufSortDistKey(samples[i], true);
+        assert((kr & 0x80000000u) == 0u);
+        assert((kn & 0x80000000u) != 0u);
+        assert(kr < 0xFFFFFFFFu && kn < 0xFFFFFFFFu);
+        assert(kr < kn);
+        if (i > 0u && !std::isnan(samples[i])) {
+            assert(kr >= prev_real);
+            assert(kn >= prev_no_dol);
+        }
+        prev_real = kr;
+        prev_no_dol = kn;
+        if (kr > max_real) max_real = kr;
+        if (kn < min_no_dol) min_no_dol = kn;
+    }
+    assert(max_real < min_no_dol);
+    assert(max_real == 0x3FBFFFFFu);
+    assert(min_no_dol == 0x80000000u);
+    assert(ComputeGbufSortDistKey(NAN, true) == 0xBFBFFFFFu);
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -2138,6 +2187,7 @@ int main() {
     TestStep32dSkinVelMdiParityAndSkip();
     TestGbufDepthPrepassContracts();
     TestGbufDolStateHashAndPlaceholder();
+    TestNoRealDolSortOrderAndBucketRouting();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }
