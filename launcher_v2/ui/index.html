@@ -65,6 +65,15 @@
         </nav>
 
         <div class="rail-footer">
+          <div class="rail-item rail-debug-wrap">
+            <button id="btn-debug-env" class="rail-mini rail-debug" data-i18n-aria="debug_env_nav" aria-label="Debug Launch Env">
+              <svg viewBox="0 0 24 24" class="ico-mini" aria-hidden="true">
+                <path d="M5 7.5l5 4.5-5 4.5M12.5 16.5H19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span id="rail-debug-dot" class="rail-debug-dot hidden"></span>
+            </button>
+            <div id="rail-debug-tip" class="rail-tooltip" role="tooltip" data-i18n="debug_env_nav">Debug Launch Env</div>
+          </div>
           <div class="rail-item rail-update-wrap">
             <button id="btn-rail-update" class="rail-mini rail-update checking" aria-label="Check Updates">
               <svg viewBox="0 0 24 24" class="upd-ico upd-ico-sync" aria-hidden="true">
@@ -109,6 +118,8 @@
             <button id="btn-play" class="bb-btn-primary">
               <span class="btn-label" data-i18n="btn_play">Play</span>
             </button>
+
+            <button id="btn-home-debug-pill" class="home-debug-pill hidden" type="button"></button>
 
             <div class="menu-stack">
               <button class="bb-menu-row" data-goto="mods">
@@ -445,6 +456,71 @@
               </div>
             </div>
 
+            <!-- Game Text & Voice Language (All 21 Official Languages + 8 Dubs, Region-Free) -->
+            <div class="bb-setting-row column-row">
+              <div class="row-top-line">
+                <div>
+                  <div class="row-title" data-i18n="game_lang_title">Game Language</div>
+                  <div class="row-sub" data-i18n="game_lang_sub">Choose any of Bloodborne's 21 official text languages and 8 voice dubs regardless of game region</div>
+                </div>
+                <div class="lang-controls">
+                  <div class="lang-pair">
+                    <span class="lang-pair-lbl" data-i18n="game_lang_text_lbl">Text</span>
+                    <div id="dd-game-text-lang" class="bb-dropdown compact lang-dd">
+                      <button type="button" class="bb-dd-trigger" id="dd-game-text-lang-trigger">
+                        <span id="dd-game-text-lang-label">Auto</span>
+                        <span class="bb-dd-caret">▾</span>
+                      </button>
+                      <div class="bb-dd-menu scrollable" id="dd-game-text-lang-menu">
+                        <button type="button" class="bb-dd-item" data-val="auto" data-i18n="game_lang_auto">Auto (Default)</button>
+                        <button type="button" class="bb-dd-item" data-val="enus">English (US)</button>
+                        <button type="button" class="bb-dd-item" data-val="engb">English (UK)</button>
+                        <button type="button" class="bb-dd-item" data-val="ptbr">Português (Brasil)</button>
+                        <button type="button" class="bb-dd-item" data-val="ptpt">Português (Portugal)</button>
+                        <button type="button" class="bb-dd-item" data-val="eses">Español (España)</button>
+                        <button type="button" class="bb-dd-item" data-val="esar">Español (Latinoamérica)</button>
+                        <button type="button" class="bb-dd-item" data-val="frfr">Français</button>
+                        <button type="button" class="bb-dd-item" data-val="dede">Deutsch</button>
+                        <button type="button" class="bb-dd-item" data-val="itit">Italiano</button>
+                        <button type="button" class="bb-dd-item" data-val="ruru">Русский</button>
+                        <button type="button" class="bb-dd-item" data-val="plpl">Polski</button>
+                        <button type="button" class="bb-dd-item" data-val="jajp">日本語 (Japanese)</button>
+                        <button type="button" class="bb-dd-item" data-val="kokr">한국어 (Korean)</button>
+                        <button type="button" class="bb-dd-item" data-val="zhcn">中文 (简体)</button>
+                        <button type="button" class="bb-dd-item" data-val="zhtw">中文 (繁體)</button>
+                        <button type="button" class="bb-dd-item" data-val="nlnl">Nederlands</button>
+                        <button type="button" class="bb-dd-item" data-val="trtr">Türkçe</button>
+                        <button type="button" class="bb-dd-item" data-val="svse">Svenska</button>
+                        <button type="button" class="bb-dd-item" data-val="dadk">Dansk</button>
+                        <button type="button" class="bb-dd-item" data-val="nono">Norsk</button>
+                        <button type="button" class="bb-dd-item" data-val="fifi">Suomi</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="lang-pair">
+                    <span class="lang-pair-lbl" data-i18n="game_lang_voice_lbl">Voice</span>
+                    <div id="dd-game-voice-lang" class="bb-dropdown compact lang-dd">
+                      <button type="button" class="bb-dd-trigger" id="dd-game-voice-lang-trigger">
+                        <span id="dd-game-voice-lang-label">Auto</span>
+                        <span class="bb-dd-caret">▾</span>
+                      </button>
+                      <div class="bb-dd-menu scrollable" id="dd-game-voice-lang-menu">
+                        <button type="button" class="bb-dd-item" data-val="auto" data-i18n="game_lang_auto">Auto (Default)</button>
+                        <button type="button" class="bb-dd-item" data-val="engb">English</button>
+                        <button type="button" class="bb-dd-item" data-val="ptbr">Português (Brasil)</button>
+                        <button type="button" class="bb-dd-item" data-val="eses">Español (España)</button>
+                        <button type="button" class="bb-dd-item" data-val="esar">Español (Latinoamérica)</button>
+                        <button type="button" class="bb-dd-item" data-val="frfr">Français</button>
+                        <button type="button" class="bb-dd-item" data-val="dede">Deutsch</button>
+                        <button type="button" class="bb-dd-item" data-val="itit">Italiano</button>
+                        <button type="button" class="bb-dd-item" data-val="jajp">日本語 (Japanese)</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
             <!-- Safe-Mode Graphics Reset -->
             <div class="bb-setting-row">
               <div>
@@ -537,6 +613,45 @@
           <div class="wiz-actions">
             <button id="btn-wiz-pick" class="bb-btn-primary wiz-btn" data-i18n="wiz_choose">Choose Game Folder</button>
             <button id="btn-wiz-skip" class="bb-btn-secondary" data-i18n="wiz_skip">Skip for now</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Debug Launch Environment Modal -->
+      <div id="debug-env-modal" class="debug-modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="debug-env-title">
+        <div class="debug-modal-card">
+          <div class="debug-modal-head">
+            <div>
+              <div class="eyebrow">BLOODBORNE <span class="sep">/</span> <span data-i18n="debug_env_eyebrow">DEBUG ENV</span></div>
+              <h2 id="debug-env-title" class="debug-modal-title" data-i18n="debug_env_title">Launch Environment Variables</h2>
+            </div>
+            <div class="debug-modal-head-right">
+              <label class="debug-apply-toggle">
+                <span class="debug-apply-label" data-i18n="debug_env_apply">Apply on Play</span>
+                <span class="bb-switch">
+                  <input id="chk-debug-env-on" type="checkbox" checked />
+                  <span class="slider"></span>
+                </span>
+              </label>
+              <button id="btn-debug-env-close" class="debug-close-btn" type="button" aria-label="Close">×</button>
+            </div>
+          </div>
+          <div class="ornament-rule debug-rule"><span></span><i></i><span></span></div>
+          <p class="debug-hint" data-i18n="debug_env_hint">Type BB_* overrides (one per line or space-separated, e.g. BB_GPU_SKIN_GBUF=0). Valid variables show a green check; typos are highlighted in red and ignored on Play.</p>
+
+          <div class="debug-editor-wrap">
+            <textarea id="txt-debug-env" class="debug-textarea" rows="5" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="BB_GPU_SKIN_GBUF=0&#10;BB_GPU_GBUF_HIZ=0"></textarea>
+            <div id="debug-env-ac" class="debug-ac-menu hidden"></div>
+          </div>
+
+          <div id="debug-env-list" class="debug-parsed-list"></div>
+
+          <div class="debug-modal-footer">
+            <div id="debug-env-summary" class="debug-summary"></div>
+            <div class="btn-group">
+              <button id="btn-debug-env-clear" class="bb-btn-secondary danger" type="button" data-i18n="debug_env_clear">Clear</button>
+              <button id="btn-debug-env-done" class="bb-btn-secondary accent" type="button" data-i18n="debug_env_done">Done</button>
+            </div>
           </div>
         </div>
       </div>

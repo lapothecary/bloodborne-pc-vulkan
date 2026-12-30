@@ -203,9 +203,12 @@ def main() -> None:
         p for p in (root / "launcher_v2").rglob("*")
         if p.is_file() and "build" not in p.parts and "ui" not in p.parts
     ]
-    shm_hdr = root / "gpu" / "shim" / "bbport_crash_shm.h"
-    if shm_hdr.is_file():
-        launcher_inputs.append(shm_hdr)
+    for extra_hdr in (
+        root / "gpu" / "shim" / "bbport_crash_shm.h",
+        root / "gpu" / "shim" / "bb_env_vars.def",
+    ):
+        if extra_hdr.is_file():
+            launcher_inputs.append(extra_hdr)
     launcher_hash = hash_inputs(launcher_inputs, extra="wv2-1.0.2903.40") if fast_cache else ""
     launcher_cached = (
         fast_cache

@@ -201,11 +201,39 @@ std::u16string Utf16(const char* utf8) {
     return out;
 }
 int ActiveOrbisLanguage() {
-    static const int lang = [] {
+    // Map BbSettings::kGameLanguages (0..20) to PS4 SceSystemServiceParamLang (0..20).
+    static constexpr int kGameLangToOrbis[BbSettings::GameLanguageCount] = {
+        0,  // 0: jajp
+        18, // 1: engb
+        2,  // 2: frfr
+        5,  // 3: itit
+        4,  // 4: dede
+        3,  // 5: eses
+        20, // 6: esar
+        17, // 7: ptbr
+        1,  // 8: enus
+        6,  // 9: nlnl
+        16, // 10: plpl
+        8,  // 11: ruru
+        14, // 12: dadk
+        15, // 13: nono
+        12, // 14: fifi
+        13, // 15: svse
+        19, // 16: trtr
+        7,  // 17: ptpt
+        10, // 18: zhtw
+        9,  // 19: kokr
+        11, // 20: zhcn
+    };
+    const int idx = BbSettings::Get().game_text_language.load(std::memory_order_relaxed);
+    if (idx >= 0 && idx < BbSettings::GameLanguageCount) {
+        return kGameLangToOrbis[idx];
+    }
+    static const int env_lang = [] {
         const char* env = std::getenv("BB_LANGUAGE");
-        return (env && *env) ? std::atoi(env) : 1; // 1 = English by default
+        return (env && *env) ? std::atoi(env) : 1; // 1 = English US by default
     }();
-    return lang;
+    return env_lang;
 }
 
 const char* TranslateForCurrentGameLang(const char* en) {
@@ -2294,9 +2322,6 @@ void ReconcileNativeOptionsOnLoad(BbMenuEngine::CSOptionsData* opt) {
             opt->text_language = wanted;
             modified_opt = true;
         }
-    } else if (!(mask & BbSettings::Values::NativeGameTextLanguage) &&
-               opt->text_language >= 0 && opt->text_language < BbSettings::GameLanguageCount) {
-        s.game_text_language.store(opt->text_language, std::memory_order_relaxed);
     }
 
     if ((mask & BbSettings::Values::NativeGameVoiceLanguage) && s.game_voice_language.load() >= 0) {
@@ -2305,14 +2330,9 @@ void ReconcileNativeOptionsOnLoad(BbMenuEngine::CSOptionsData* opt) {
             opt->voice_language = wanted;
             modified_opt = true;
         }
-    } else if (!(mask & BbSettings::Values::NativeGameVoiceLanguage) &&
-               opt->voice_language >= 0 && opt->voice_language < BbSettings::GameVoiceLanguageCount) {
-        s.game_voice_language.store(opt->voice_language, std::memory_order_relaxed);
     }
 
-    const u32 all_bits = kAllNonLangNativeBits |
-                         BbSettings::Values::NativeGameTextLanguage |
-                         BbSettings::Values::NativeGameVoiceLanguage;
+    const u32 all_bits = kAllNonLangNativeBits;
     const bool adopted_new_keys = (mask & all_bits) != all_bits;
     s.native_chosen_mask.fetch_or(all_bits, std::memory_order_relaxed);
     native_options_bootstrapped.store(true, std::memory_order_release);

@@ -1078,6 +1078,7 @@ void InstallEnemyOwner(u64 base, u64 image_size) {
                 coop_features.Skipped("whole-map runs",
                                       SiteFailure(base, image_size, OwnershipStepEndOffset));
             } else {
+                SetOwnershipStepHookInstalled(true);
                 coop_features.On("whole-map runs");
             }
         } else {

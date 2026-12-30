@@ -727,6 +727,8 @@ typedef struct BbCoopApi {
     void (*trade_set_ui_tick)(void (*tick)(void));
     void (*note_save_edit)(void);
     void (*trade_set_namer)(int (*namer)(uint32_t item_id, char *text, size_t size));
+    void (*on_wcm_step_active)(uint64_t wcm_ptr);
+    int (*should_skip_entity_in_area)(int32_t entity_id);
 } BbCoopApi;
 
 typedef int (*BbCoopInitHostFn)(const BbCoopHost *host);
@@ -821,6 +823,8 @@ int bbcoop_give_own_item(uint32_t item_id, uint32_t count);
 void bbcoop_trade_set_ui_tick(void (*tick)(void));
 void bbcoop_note_save_edit(void);
 void bbcoop_trade_set_namer(int (*namer)(uint32_t item_id, char *text, size_t size));
+void bbcoop_on_wcm_step_active(uint64_t wcm_ptr);
+int bbcoop_should_skip_entity_in_area(int32_t entity_id);
 #else
 #ifdef BBCOOP_IN_GPU
 const BbCoopApi *bbgpu_coop_api(void);
@@ -1181,6 +1185,23 @@ static inline void bbcoop_note_save_edit(void) {
 static inline void bbcoop_trade_set_namer(int (*namer)(uint32_t item_id, char *text, size_t size)) {
     const BbCoopApi *_api = bbcoop_current_api();
     if (_api && _api->trade_set_namer) _api->trade_set_namer(namer);
+}
+static inline void bbcoop_on_wcm_step_active(uint64_t wcm_ptr) {
+    const BbCoopApi *_api = bbcoop_current_api();
+    if (_api && _api->size >= offsetof(BbCoopApi, on_wcm_step_active) + sizeof(_api->on_wcm_step_active) &&
+        _api->on_wcm_step_active) {
+        _api->on_wcm_step_active(wcm_ptr);
+    }
+}
+static inline int bbcoop_should_skip_entity_in_area(int32_t entity_id) {
+    const BbCoopApi *_api = bbcoop_current_api();
+    if (_api &&
+        _api->size >= offsetof(BbCoopApi, should_skip_entity_in_area) +
+                          sizeof(_api->should_skip_entity_in_area) &&
+        _api->should_skip_entity_in_area) {
+        return _api->should_skip_entity_in_area(entity_id);
+    }
+    return 0;
 }
 #endif /* BBCOOP_IMPLEMENTATION */
 

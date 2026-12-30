@@ -137,6 +137,8 @@ const BbCoopApi g_api = {
     &bbcoop_trade_set_ui_tick,
     &bbcoop_note_save_edit,
     &bbcoop_trade_set_namer,
+    &bbcoop_on_wcm_step_active,
+    &bbcoop_should_skip_entity_in_area,
 };
 
 } // namespace

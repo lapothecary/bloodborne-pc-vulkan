@@ -54,6 +54,117 @@ std::string Trim(std::string s) {
     return s;
 }
 
+struct KnownBbEnvVar {
+    const char* name;
+    const char* kind;
+    const char* desc;
+};
+
+constexpr KnownBbEnvVar kKnownBbEnvVars[] = {
+#define BB_ENV(NAME, KIND, DESC) {#NAME, #KIND, DESC},
+#include "../gpu/shim/bb_env_vars.def"
+#undef BB_ENV
+};
+
+const std::unordered_map<std::string, const KnownBbEnvVar*>& KnownBbEnvMap() {
+    static const std::unordered_map<std::string, const KnownBbEnvVar*> kMap = [] {
+        std::unordered_map<std::string, const KnownBbEnvVar*> m;
+        m.reserve(std::size(kKnownBbEnvVars) * 2);
+        for (const auto& entry : kKnownBbEnvVars) {
+            m.emplace(entry.name, &entry);
+        }
+        return m;
+    }();
+    return kMap;
+}
+
+struct ParsedDebugEnvResult {
+    std::vector<std::pair<std::string, std::string>> valid_overrides;
+    int valid_count = 0;
+    int invalid_count = 0;
+};
+
+ParsedDebugEnvResult ParseDebugEnvText(const std::string& raw) {
+    ParsedDebugEnvResult res;
+    const auto& known = KnownBbEnvMap();
+    std::unordered_map<std::string, size_t> valid_index;
+
+    std::istringstream lines(raw);
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string trimmed = Trim(line);
+        if (trimmed.empty() || trimmed[0] == '#') continue;
+
+        // Strip optional bash `export ` prefix when pasting snippets.
+        if (trimmed.size() > 7 && trimmed.compare(0, 7, "export ") == 0) {
+            trimmed = Trim(trimmed.substr(7));
+            if (trimmed.empty() || trimmed[0] == '#') continue;
+        }
+
+        // Tokenize whitespace-separated KEY=VALUE entries while respecting quotes and `#` comments.
+        size_t i = 0;
+        while (i < trimmed.size()) {
+            while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
+            if (i >= trimmed.size() || trimmed[i] == '#') break;
+
+            std::string tok;
+            char quote = 0;
+            while (i < trimmed.size()) {
+                const char c = trimmed[i];
+                if (quote != 0) {
+                    if (c == quote) {
+                        quote = 0;
+                        tok.push_back(c);
+                    } else if (c == '\\' && quote == '"' && i + 1 < trimmed.size()) {
+                        tok.push_back(trimmed[i + 1]);
+                        ++i;
+                    } else {
+                        tok.push_back(c);
+                    }
+                    ++i;
+                } else {
+                    if (std::isspace(static_cast<unsigned char>(c))) break;
+                    if (c == '#' && tok.empty()) {
+                        i = trimmed.size();
+                        break;
+                    }
+                    if (c == '"' || c == '\'') quote = c;
+                    tok.push_back(c);
+                    ++i;
+                }
+            }
+            if (tok.empty()) continue;
+
+            const size_t eq = tok.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= tok.size()) {
+                ++res.invalid_count;
+                continue;
+            }
+            const std::string key = tok.substr(0, eq);
+            std::string val = tok.substr(eq + 1);
+            if (val.size() >= 2 &&
+                ((val.front() == '"' && val.back() == '"') ||
+                 (val.front() == '\'' && val.back() == '\''))) {
+                val = val.substr(1, val.size() - 2);
+            }
+            if (val.empty() || !known.contains(key)) {
+                ++res.invalid_count;
+                continue;
+            }
+            auto it = valid_index.find(key);
+            if (it != valid_index.end()) {
+                res.valid_overrides[it->second].second = val;
+            } else {
+                valid_index.emplace(key, res.valid_overrides.size());
+                res.valid_overrides.emplace_back(key, val);
+            }
+        }
+    }
+    res.valid_count = static_cast<int>(res.valid_overrides.size());
+    return res;
+}
+
 bool HasJsonKey(const std::string& json, const std::string& key) {
     const std::string needle = "\"" + key + "\"";
     size_t pos = json.find(needle);
@@ -1451,6 +1562,92 @@ bool LauncherBridge::OpenExternalUrl(const std::string& url) const {
     return true;
 }
 
+fs::path LauncherBridge::ResolveDebugEnvPath() const {
+    return ResolveUserDir() / "debug_env.txt";
+}
+
+std::string LauncherBridge::ReadDebugEnvRaw() const {
+    const fs::path p = ResolveDebugEnvPath();
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec)) return {};
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return {};
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+void LauncherBridge::WriteDebugEnvRaw(const std::string& raw) const {
+    const fs::path p = ResolveDebugEnvPath();
+    std::error_code ec;
+    if (Trim(raw).empty()) {
+        fs::remove(p, ec);
+        return;
+    }
+    fs::create_directories(p.parent_path(), ec);
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    if (f) {
+        f.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+    }
+}
+
+namespace {
+
+std::string NormalizeGameTextLang(const std::string& raw) {
+    static constexpr const char* kValid[] = {
+        "auto", "jajp", "engb", "frfr", "itit", "dede", "eses", "esar",
+        "ptbr", "enus", "nlnl", "plpl", "ruru", "dadk", "nono", "fifi",
+        "svse", "trtr", "ptpt", "zhtw", "kokr", "zhcn",
+    };
+    for (const char* v : kValid) {
+        if (raw == v) return raw;
+    }
+    return "auto";
+}
+
+std::string NormalizeGameVoiceLang(const std::string& raw) {
+    static constexpr const char* kValid[] = {
+        "auto", "jajp", "engb", "frfr", "itit", "dede", "eses", "esar", "ptbr",
+    };
+    for (const char* v : kValid) {
+        if (raw == v) return raw;
+    }
+    return "auto";
+}
+
+int GameLangCodeToOrbis(const std::string& code) {
+    struct MapEntry { const char* code; int orbis; };
+    static constexpr MapEntry kMap[] = {
+        {"jajp", 0},  {"enus", 1},  {"frfr", 2},  {"eses", 3},  {"dede", 4},
+        {"itit", 5},  {"nlnl", 6},  {"ptpt", 7},  {"ruru", 8},  {"kokr", 9},
+        {"zhtw", 10}, {"zhcn", 11}, {"fifi", 12}, {"svse", 13}, {"dadk", 14},
+        {"nono", 15}, {"plpl", 16}, {"ptbr", 17}, {"engb", 18}, {"trtr", 19},
+        {"esar", 20},
+    };
+    for (const auto& e : kMap) {
+        if (code == e.code) return e.orbis;
+    }
+    return 1; // Default English (US)
+}
+
+} // namespace
+
+std::string LauncherBridge::BuildDebugEnvCatalogJson() const {
+    static const std::string kCatalogJson = [] {
+        std::ostringstream os;
+        os << "{\"vars\":[";
+        for (size_t i = 0; i < std::size(kKnownBbEnvVars); ++i) {
+            if (i > 0) os << ",";
+            os << "{\"name\":\"" << JsonEscape(kKnownBbEnvVars[i].name)
+               << "\",\"kind\":\"" << JsonEscape(kKnownBbEnvVars[i].kind)
+               << "\",\"desc\":\"" << JsonEscape(kKnownBbEnvVars[i].desc) << "\"}";
+        }
+        os << "]}";
+        return os.str();
+    }();
+    return kCatalogJson;
+}
+
 bool LauncherBridge::LaunchGameProcess() const {
     const fs::path game_dir = ResolveGameDir();
     const bool has_valid = IsValidGameDir(game_dir);
@@ -1462,19 +1659,59 @@ bool LauncherBridge::LaunchGameProcess() const {
         }
         ResolveAndSyncDlc(game_dir, ResolveUserDir());
     }
+
+    // Collect strictly validated BB_* debug overrides (unrecognized / typo entries are ignored).
+    std::vector<std::pair<std::string, std::string>> debug_env;
+    if (ReadIniValue("launcher_debug_env_enabled", "1") != "0") {
+        debug_env = ParseDebugEnvText(ReadDebugEnvRaw()).valid_overrides;
+    }
+
 #ifdef _WIN32
+    struct SavedWinEnv {
+        std::wstring key;
+        std::wstring prev;
+        bool had_prev = false;
+    };
+    std::vector<SavedWinEnv> saved_env;
+    saved_env.reserve(debug_env.size());
     if (has_valid) {
         SetEnvironmentVariableW(L"BB_GAME_DIR", game_dir.wstring().c_str());
+    }
+    for (const auto& [k, v] : debug_env) {
+        SavedWinEnv s;
+        s.key = Utf8ToWide(k);
+        DWORD needed = GetEnvironmentVariableW(s.key.c_str(), nullptr, 0);
+        if (needed > 0) {
+            s.prev.resize(needed);
+            DWORD got = GetEnvironmentVariableW(s.key.c_str(), s.prev.data(), needed);
+            s.prev.resize(got);
+            s.had_prev = true;
+        }
+        saved_env.push_back(std::move(s));
+        SetEnvironmentVariableW(saved_env.back().key.c_str(), Utf8ToWide(v).c_str());
     }
     const fs::path exe = ctx_.package_dir / "Bloodborne.exe";
     auto u8 = exe.u8string();
     std::string exe_utf8(reinterpret_cast<const char*>(u8.data()), u8.size());
     SpawnDetached({exe_utf8}, ctx_.package_dir);
+    for (const auto& s : saved_env) {
+        SetEnvironmentVariableW(s.key.c_str(), s.had_prev ? s.prev.c_str() : nullptr);
+    }
 #else
     const fs::path sh = ctx_.package_dir / "play.sh";
-    if (has_valid) {
-        SpawnDetached({"/usr/bin/env", "BB_GAME_DIR=" + game_dir.string(), "/bin/bash", sh.string()},
-                      ctx_.package_dir);
+    if (has_valid || !debug_env.empty()) {
+        std::vector<std::string> argv;
+        argv.reserve(4 + debug_env.size());
+        argv.emplace_back("/usr/bin/env");
+        if (has_valid) {
+            argv.emplace_back("BB_GAME_DIR=" + game_dir.string());
+        }
+        for (const auto& [k, v] : debug_env) {
+            argv.emplace_back(k + "=" + v);
+        }
+        argv.emplace_back("/bin/bash");
+        argv.emplace_back(sh.string());
+        SpawnDetached(argv, ctx_.package_dir);
     } else {
         SpawnDetached({"/bin/bash", sh.string()}, ctx_.package_dir);
     }
@@ -2390,6 +2627,8 @@ std::string LauncherBridge::BuildStateJson() const {
 
     std::string lang = ReadIniValue("launcher_lang", "en");
     if (lang != "ru" && lang != "en") lang = "en";
+    const std::string game_text_lang = NormalizeGameTextLang(ReadIniValue("game_text_language", "auto"));
+    const std::string game_voice_lang = NormalizeGameVoiceLang(ReadIniValue("game_voice_language", "auto"));
     const bool sfx_on = ReadIniValue("launcher_sfx", "1") != "0";
     std::string sfx_vol = ReadIniValue("launcher_sfx_vol", "0.30");
     const bool bgm_on = ReadIniValue("launcher_bgm", "1") != "0";
@@ -2430,6 +2669,10 @@ std::string LauncherBridge::BuildStateJson() const {
     const fs::path mods_dir = ResolveModsDir(&mods_dir_custom, &mods_dir_missing);
     const std::string mods_dir_configured = ReadIniValue("mods_dir");
 
+    const std::string debug_env_raw = ReadDebugEnvRaw();
+    const bool debug_env_enabled = ReadIniValue("launcher_debug_env_enabled", "1") != "0";
+    const ParsedDebugEnvResult debug_env_parsed = ParseDebugEnvText(debug_env_raw);
+
     std::ostringstream os;
     os << "{"
        << "\"gameDir\":\"" << JsonEscape(PathToUtf8(game_dir)) << "\","
@@ -2445,6 +2688,8 @@ std::string LauncherBridge::BuildStateJson() const {
        << "\"updateChannel\":\"" << JsonEscape(ResolveUpdateChannel()) << "\","
        << "\"managedByRecompLauncher\":" << (IsManagedByRecompLauncher() ? "true" : "false") << ","
        << "\"lang\":\"" << JsonEscape(lang) << "\","
+       << "\"gameTextLang\":\"" << JsonEscape(game_text_lang) << "\","
+       << "\"gameVoiceLang\":\"" << JsonEscape(game_voice_lang) << "\","
        << "\"sfxEnabled\":" << (sfx_on ? "true" : "false") << ","
        << "\"sfxVolume\":" << (sfx_vol.empty() ? "0.30" : sfx_vol) << ","
        << "\"bgmEnabled\":" << (bgm_on ? "true" : "false") << ","
@@ -2469,6 +2714,10 @@ std::string LauncherBridge::BuildStateJson() const {
        << "\"coopServerAvailable\":" << (coop_srv_avail ? "true" : "false") << ","
        << "\"coopServerRunning\":" << (coop_srv_running ? "true" : "false") << ","
        << "\"thd\":" << BuildThdJson() << ","
+       << "\"debugEnvRaw\":\"" << JsonEscape(debug_env_raw) << "\","
+       << "\"debugEnvEnabled\":" << (debug_env_enabled ? "true" : "false") << ","
+       << "\"debugEnvValidCount\":" << debug_env_parsed.valid_count << ","
+       << "\"debugEnvInvalidCount\":" << debug_env_parsed.invalid_count << ","
        << "\"mods\":" << BuildModsJson()
        << "}";
     return os.str();
@@ -2529,10 +2778,35 @@ std::string LauncherBridge::BuildBgmJson(const std::string& payload) const {
 
 std::string LauncherBridge::HandleCommand(const std::string& action, const std::string& payload) {
     if (action == "getState") return BuildStateJson();
+    if (action == "getDebugEnvCatalog") return BuildDebugEnvCatalogJson();
+    if (action == "setDebugEnv") {
+        if (HasJsonKey(payload, "raw")) {
+            WriteDebugEnvRaw(ExtractJsonField(payload, "raw"));
+        }
+        if (HasJsonKey(payload, "enabled")) {
+            const std::string en = ExtractJsonField(payload, "enabled");
+            if (en == "true" || en == "false") {
+                WriteIniValue("launcher_debug_env_enabled", en == "true" ? "1" : "0");
+            }
+        }
+        return BuildStateJson();
+    }
     if (action == "getUiSfx") return BuildSfxJson();
     if (action == "getHeroArt") return BuildHeroArtJson();
     if (action == "getGameFont") return BuildGameFontJson();
     if (action == "getBgm") return BuildBgmJson(payload);
+    if (action == "setGameLanguage") {
+        if (HasJsonKey(payload, "text")) {
+            const std::string text = NormalizeGameTextLang(ExtractJsonField(payload, "text"));
+            WriteIniValue("game_text_language", text);
+            WriteIniValue("language", std::to_string(GameLangCodeToOrbis(text)));
+        }
+        if (HasJsonKey(payload, "voice")) {
+            const std::string voice = NormalizeGameVoiceLang(ExtractJsonField(payload, "voice"));
+            WriteIniValue("game_voice_language", voice);
+        }
+        return BuildStateJson();
+    }
     if (action == "setUiPref") {
         const std::string lang = ExtractJsonField(payload, "lang");
         if (lang == "ru" || lang == "en") WriteIniValue("launcher_lang", lang);
