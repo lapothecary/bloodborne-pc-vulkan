@@ -842,3 +842,10 @@ target_include_directories(gpu-skinning-test PRIVATE . shim ${SHADER_INCLUDE} th
 target_compile_options(gpu-skinning-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
 target_link_libraries(gpu-skinning-test PRIVATE bbgpu)
 add_dependencies(gpu-skinning-test host_shaders)
+
+add_executable(pipeline-store-integrity-test EXCLUDE_FROM_ALL ../tests/test_pipeline_store_integrity.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(pipeline-store-integrity-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_compile_options(pipeline-store-integrity-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra)
+target_link_libraries(pipeline-store-integrity-test PRIVATE bbgpu)
+add_dependencies(pipeline-store-integrity-test host_shaders)

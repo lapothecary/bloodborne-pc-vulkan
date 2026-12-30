@@ -6,6 +6,7 @@
 // another GPU, or damaged, make the whole cache be rebuilt.
 #pragma once
 
+#include <array>
 #include <span>
 #include <vector>
 
@@ -14,29 +15,41 @@
 
 namespace Shader {
 struct Info;
+struct Profile;
 struct StageSpecialization;
 } // namespace Shader
 
 namespace Vulkan::PipelineStore {
 
 /// Increment the one whose layout changes.
-constexpr u32 ShaderBinaryVersion = 26u; // Subgroup GDS append/consume + EarlyFragmentTests + VS Invariant + RADV NMin legacy mul
+constexpr u32 ShaderBinaryVersion = 27u; // Spec-digest bound SPIR-V blobs + monotonic perm_idx cache hardening
 /// RecipeCatalog (`.bbrc`) only stores `StageSpecialization` (not `InfoPersistent`/`SamplerResource`),
-/// so `ShaderMetaVersion` remains 7u to keep all shipped `.bbrc` recipes valid while
-/// `ShaderMetaDiskVersion` bumps 7u -> 8u to rebuild cached `.meta` blobs with `SamplerResource::no_lod_bias`.
+/// so `ShaderMetaVersion` remains 7u and `PipelineKeyVersion` remains 5u to keep all shipped `.bbrc`
+/// recipes valid, while disk-only versions rebuild local cache blobs with exact `spec_digest` checks.
 constexpr u32 ShaderMetaVersion = 7u;     // ImageResource::needs_native (`.bbrc` compatibility)
-constexpr u32 ShaderMetaDiskVersion = 8u; // SamplerResource::no_lod_bias (disk `.meta` cache)
+constexpr u32 ShaderMetaDiskVersion = 9u; // Embedded exact disk spec_digest + SamplerResource::no_lod_bias
 static_assert(ShaderMetaDiskVersion > ShaderMetaVersion);
-constexpr u32 PipelineKeyVersion = 5u;    // Info layout (ImageResource::needs_native)
+constexpr u32 PipelineKeyVersion = 5u;     // Info layout (`.bbrc` compatibility)
+constexpr u32 PipelineKeyDiskVersion = 6u; // Per-stage spec_digest verification in disk `.key` blobs
+static_assert(PipelineKeyDiskVersion > PipelineKeyVersion);
+constexpr u32 ShaderOptDiskRevision = 104u; // Bumped when native shader / optimizer pass revisions change
+
+/// Computes an exact 64-bit FNV-1a digest over `(pgm_hash, hw_stage, sw_stage, uses_paged_buffers,
+/// normalized StageSpecialization)` including `paged` buffer bits. Never returns 0 (0 = unset).
+[[nodiscard]] u64 ComputeDiskStageDigest(const Shader::Info& info,
+                                         const Shader::StageSpecialization& spec,
+                                         const Shader::Profile& profile);
 
 void SaveCompute(const ComputePipelineKey& key, const ComputePipeline::SerializationSupport& sdata,
-                 bool capture_recipe = true);
+                 u64 stage_spec_digest, bool capture_recipe = true);
 void SaveGraphics(const GraphicsPipelineKey& key, u64 hash,
-                  const GraphicsPipeline::SerializationSupport& sdata, bool capture_recipe = true);
+                  const GraphicsPipeline::SerializationSupport& sdata,
+                  const std::array<u64, MaxShaderStages>& stage_spec_digests,
+                  bool capture_recipe = true);
 void SaveShaderMeta(const Shader::Info& info, const Shader::StageSpecialization& spec,
-                    u64 perm_hash, size_t perm_idx, bool capture_recipe = true);
-void SaveShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx);
-void SaveOptShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx);
+                    u64 perm_hash, size_t perm_idx, u64 spec_digest, bool capture_recipe = true);
+void SaveShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx, u64 spec_digest);
+void SaveOptShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx, u64 spec_digest);
 
 /// Scans SPIR-V header/entry-point declarations to extract exact user-defined Input/Output
 /// Location bitmasks (plus optional `cldist_attr*` and `DescriptorSet 1` motion UBO markers).

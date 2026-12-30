@@ -64,6 +64,7 @@ struct Program {
         vk::ShaderModule module;
         Shader::StageSpecialization spec;
         SpirvIoInfo spv_io{};
+        u64 spec_digest = 0;
     };
     static constexpr size_t MaxPermutations = 8;
     using ModuleList = boost::container::small_vector<Module, MaxPermutations>;
@@ -71,6 +72,10 @@ struct Program {
     Shader::Info info;
     ModuleList modules{};
     size_t last_used = 0; ///< permutation of the previous lookup, compared first
+    /// Monotonic floor for allocating new permutation indices so runtime compiles and
+    /// incremental pre-bakes can never overwrite an existing on-disk `perm_idx` slot that
+    /// was skipped during `WarmUp()`.
+    size_t min_next_perm_idx = 0;
     /// `info` as translated, for draw-preparation workers (they must not read `info`, whose user
     /// data the GPU thread rewrites every draw). Guarded by PipelineCache::programs_mutex.
     std::unique_ptr<Shader::Info> info_template;
@@ -79,16 +84,26 @@ struct Program {
     Program(Shader::HwStage stage, Shader::SwStage l_stage, Shader::ShaderParams params)
         : info{stage, l_stage, params} {}
 
+    [[nodiscard]] size_t NextFreePermIdx() const noexcept {
+        return std::max(modules.size(), min_next_perm_idx);
+    }
+
+    void ReserveDiskPermIdx(size_t perm_idx) noexcept {
+        min_next_perm_idx = std::max(min_next_perm_idx, perm_idx + 1);
+    }
+
     void AddPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
-                   SpirvIoInfo spv_io = {}) {
-        modules.push_back(Module{module, std::move(spec), spv_io});
+                   SpirvIoInfo spv_io = {}, u64 spec_digest = 0) {
+        modules.push_back(Module{module, std::move(spec), spv_io, spec_digest});
+        min_next_perm_idx = std::max(min_next_perm_idx, modules.size());
     }
 
     /// At its index as cached: permutation hashes include the index.
     void InsertPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
-                      size_t perm_idx, SpirvIoInfo spv_io = {}) {
+                      size_t perm_idx, SpirvIoInfo spv_io = {}, u64 spec_digest = 0) {
         modules.resize(std::max(modules.size(), perm_idx + 1));
-        modules[perm_idx] = Module{module, std::move(spec), spv_io};
+        modules[perm_idx] = Module{module, std::move(spec), spv_io, spec_digest};
+        min_next_perm_idx = std::max(min_next_perm_idx, perm_idx + 1);
     }
 };
 
@@ -105,6 +120,7 @@ struct PipelineSelection {
     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
     std::array<const Shader::Info*, MaxShaderStages> infos{};
     std::array<vk::ShaderModule, MaxShaderStages> modules{};
+    std::array<u64, MaxShaderStages> stage_spec_digests{};
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
@@ -272,7 +288,7 @@ public:
 
     /// A stage's translation: its Info, module, fetch shader and permutation hash.
     using Result = std::tuple<const Shader::Info*, vk::ShaderModule,
-                              std::optional<Shader::Gcn::FetchShaderData>, u64>;
+                              std::optional<Shader::Gcn::FetchShaderData>, u64, u64>;
     Result GetProgram(PipelineSelection& sel, Shader::HwStage stage, Shader::SwStage l_stage,
                       const Shader::ShaderParams& params, Shader::Backend::Bindings& binding,
                       Program* direct_program = nullptr);
@@ -315,13 +331,17 @@ private:
                     std::string_view ext);
     vk::ShaderModule CompileModule(Shader::Info& info, const Shader::RuntimeInfo& runtime_info,
                                    std::span<const u32> code, size_t perm_idx,
-                                   Shader::Backend::Bindings& binding);
+                                   Shader::Backend::Bindings& binding,
+                                   Shader::StageSpecialization* out_spec = nullptr,
+                                   u64* out_spec_digest = nullptr);
     vk::ShaderModule CompileModuleRaw(Shader::Pools& use_pools, Shader::Info& info,
                                       const Shader::RuntimeInfo& runtime_info,
                                       std::span<const u32> code, size_t perm_idx,
                                       Shader::Backend::Bindings& binding,
                                       std::vector<u32>* out_raw_spv, std::vector<u32>* out_opt_spv,
-                                      bool runtime_fast_opt = false);
+                                      bool runtime_fast_opt = false,
+                                      Shader::StageSpecialization* out_spec = nullptr,
+                                      u64* out_spec_digest = nullptr);
     const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& sel, Shader::HwStage stage,
                                                 Shader::SwStage l_stage);
 

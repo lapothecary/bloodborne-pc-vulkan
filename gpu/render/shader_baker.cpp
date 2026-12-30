@@ -2636,35 +2636,45 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             new_prog->info.last_flat_inv_epoch = 0;
                             spec.info = &new_prog->info;
                             spec.NormalizeUnboundDefaults(profile);
+                            const u64 spec_digest0 = PipelineStore::ComputeDiskStageDigest(
+                                new_prog->info, spec, profile);
                             const auto spv_io = make_spv_io(raw_spv, opt_spv);
                             if (!raw_spv.empty()) {
-                                PipelineStore::SaveShaderBinary(std::move(raw_spv), sh.hash, 0);
+                                PipelineStore::SaveShaderBinary(std::move(raw_spv), sh.hash, 0,
+                                                                spec_digest0);
                             }
                             if (!opt_spv.empty()) {
-                                PipelineStore::SaveOptShaderBinary(std::move(opt_spv), sh.hash, 0);
+                                PipelineStore::SaveOptShaderBinary(std::move(opt_spv), sh.hash, 0,
+                                                                   spec_digest0);
                             }
                             const u64 perm_hash = HashCombine(sh.hash, 0);
-                            PipelineStore::SaveShaderMeta(new_prog->info, spec, perm_hash, 0, false);
-                            new_prog->AddPermut(mod, std::move(spec), spv_io);
+                            PipelineStore::SaveShaderMeta(new_prog->info, spec, perm_hash, 0,
+                                                          spec_digest0, false);
+                            new_prog->AddPermut(mod, std::move(spec), spv_io, spec_digest0);
                             if (mod1) {
                                 spec1.info = &new_prog->info;
                                 spec1.NormalizeUnboundDefaults(profile);
                                 if (spec1 == new_prog->modules[0].spec) {
                                     instance.GetDevice().destroyShaderModule(mod1);
                                 } else {
+                                    const u64 spec_digest1 =
+                                        PipelineStore::ComputeDiskStageDigest(info1, spec1,
+                                                                              profile);
                                     const auto spv_io1 = make_spv_io(raw_spv1, opt_spv1);
                                     if (!raw_spv1.empty()) {
                                         PipelineStore::SaveShaderBinary(std::move(raw_spv1), sh.hash,
-                                                                        1);
+                                                                        1, spec_digest1);
                                     }
                                     if (!opt_spv1.empty()) {
                                         PipelineStore::SaveOptShaderBinary(std::move(opt_spv1),
-                                                                           sh.hash, 1);
+                                                                           sh.hash, 1,
+                                                                           spec_digest1);
                                     }
                                     const u64 perm_hash1 = HashCombine(sh.hash, 1);
                                     PipelineStore::SaveShaderMeta(info1, spec1, perm_hash1, 1,
-                                                                  false);
-                                    new_prog->AddPermut(mod1, std::move(spec1), spv_io1);
+                                                                  spec_digest1, false);
+                                    new_prog->AddPermut(mod1, std::move(spec1), spv_io1,
+                                                        spec_digest1);
                                 }
                             }
                             new_prog->info_template = std::make_unique<Shader::Info>(new_prog->info);
@@ -2683,7 +2693,11 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             // Rebind from moved-from stack `info` to permanent `committed_prog->info`.
                             built_cs->SetStageInfo(static_cast<u32>(SwStage::Compute),
                                                    &committed_prog->info);
-                            PipelineStore::SaveCompute(cs_key, cs_sdata, false);
+                            const u64 cs_digest =
+                                !committed_prog->modules.empty()
+                                    ? committed_prog->modules[0].spec_digest
+                                    : 0ULL;
+                            PipelineStore::SaveCompute(cs_key, cs_sdata, cs_digest, false);
                             compute_pipelines.emplace(cs_key, std::move(built_cs));
                             cs_pso_built.fetch_add(1, std::memory_order_relaxed);
                         }
@@ -2902,18 +2916,20 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             built_spec.info = &new_prog->info;
                             built_spec.NormalizeUnboundDefaults(profile);
                             const size_t actual_idx = 0;
+                            const u64 sd = PipelineStore::ComputeDiskStageDigest(
+                                new_prog->info, built_spec, profile);
                             if (!raw_spv.empty()) {
                                 PipelineStore::SaveShaderBinary(std::move(raw_spv), rec.pgm_hash,
-                                                                actual_idx);
+                                                                actual_idx, sd);
                             }
                             if (!opt_spv.empty()) {
                                 PipelineStore::SaveOptShaderBinary(std::move(opt_spv), rec.pgm_hash,
-                                                                   actual_idx);
+                                                                   actual_idx, sd);
                             }
                             const u64 actual_ph = HashCombine(rec.pgm_hash, actual_idx);
                             PipelineStore::SaveShaderMeta(new_prog->info, built_spec, actual_ph,
-                                                          actual_idx, false);
-                            new_prog->AddPermut(mod, std::move(built_spec), spv_io);
+                                                          actual_idx, sd, false);
+                            new_prog->AddPermut(mod, std::move(built_spec), spv_io, sd);
                             new_prog->info_template = std::make_unique<Shader::Info>(new_prog->info);
                             Program* raw_ptr = new_prog.get();
                             program_cache.emplace(rec.pgm_hash, std::move(new_prog));
@@ -2945,20 +2961,22 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             continue;
                         }
 
-                        const size_t actual_idx = prog.modules.size();
+                        const size_t actual_idx = prog.NextFreePermIdx();
                         built_spec.info = &prog.info;
+                        const u64 sd =
+                            PipelineStore::ComputeDiskStageDigest(info, built_spec, profile);
                         if (!raw_spv.empty()) {
                             PipelineStore::SaveShaderBinary(std::move(raw_spv), rec.pgm_hash,
-                                                            actual_idx);
+                                                            actual_idx, sd);
                         }
                         if (!opt_spv.empty()) {
                             PipelineStore::SaveOptShaderBinary(std::move(opt_spv), rec.pgm_hash,
-                                                               actual_idx);
+                                                               actual_idx, sd);
                         }
                         const u64 actual_ph = HashCombine(rec.pgm_hash, actual_idx);
-                        PipelineStore::SaveShaderMeta(info, built_spec, actual_ph, actual_idx,
+                        PipelineStore::SaveShaderMeta(info, built_spec, actual_ph, actual_idx, sd,
                                                       false);
-                        prog.AddPermut(mod, std::move(built_spec), spv_io);
+                        prog.InsertPermut(mod, std::move(built_spec), actual_idx, spv_io, sd);
                         if (actual_ph != rec.perm_hash) {
                             perm_hash_remap[rec.perm_hash] = actual_ph;
                         }
@@ -3144,12 +3162,15 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                 std::array<const Shader::Info*, MaxShaderStages> infos{};
                 std::array<Shader::RuntimeInfo, MaxShaderStages> rts{};
                 std::array<vk::ShaderModule, MaxShaderStages> mods{};
+                std::array<u64, MaxShaderStages> stage_digests{};
                 infos[static_cast<u32>(SwStage::Fragment)] = &pp->info;
                 infos[static_cast<u32>(SwStage::Vertex)] = &vp->info;
                 rts[static_cast<u32>(SwStage::Fragment)] = pp->modules[0].spec.runtime_info;
                 rts[static_cast<u32>(SwStage::Vertex)] = vp->modules[0].spec.runtime_info;
                 mods[static_cast<u32>(SwStage::Fragment)] = pp->modules[0].module;
                 mods[static_cast<u32>(SwStage::Vertex)] = vp->modules[0].module;
+                stage_digests[static_cast<u32>(SwStage::Fragment)] = pp->modules[0].spec_digest;
+                stage_digests[static_cast<u32>(SwStage::Vertex)] = vp->modules[0].spec_digest;
 
                 GraphicsPipeline::SerializationSupport sdata{};
                 std::unique_ptr<GraphicsPipeline> built;
@@ -3191,7 +3212,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                     std::scoped_lock lk{commit_mutex};
                     std::unique_lock gr_lk{graphics_pipelines_mutex};
                     if (baked_gfx_keys.insert(key).second) {
-                        PipelineStore::SaveGraphics(key, pso_hash, sdata, false);
+                        PipelineStore::SaveGraphics(key, pso_hash, sdata, stage_digests, false);
                         if (!close_store) {
                             graphics_pipelines.emplace(key, std::move(built));
                         }
@@ -3277,6 +3298,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                     std::array<Shader::RuntimeInfo, MaxShaderStages> rts{};
                     std::array<vk::ShaderModule, MaxShaderStages> mods{};
                     std::array<Program::SpirvIoInfo, MaxShaderStages> spv_ios{};
+                    std::array<u64, MaxShaderStages> stage_digests{};
                     std::optional<Shader::Gcn::FetchShaderData> fetch_data{};
                     bool all_stages_ready = true;
                     bool has_any_stage = false;
@@ -3316,6 +3338,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         rts[s] = p->modules[pidx].spec.runtime_info;
                         mods[s] = p->modules[pidx].module;
                         spv_ios[s] = p->modules[pidx].spv_io;
+                        stage_digests[s] = p->modules[pidx].spec_digest;
                         if (s == static_cast<u32>(SwStage::Vertex)) {
                             fetch_data = p->modules[pidx].spec.fetch_shader_data;
                         }
@@ -3476,7 +3499,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         std::scoped_lock lk{commit_mutex};
                         std::unique_lock gr_lk{graphics_pipelines_mutex};
                         if (baked_gfx_keys.insert(key).second) {
-                            PipelineStore::SaveGraphics(key, pso_hash, sdata, false);
+                            PipelineStore::SaveGraphics(key, pso_hash, sdata, stage_digests, false);
                             if (!close_store) {
                                 graphics_pipelines.emplace(key, std::move(built));
                             }
@@ -3614,7 +3637,8 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                     {
                         std::scoped_lock lk{commit_mutex};
                         if (!compute_pipelines.contains(key)) {
-                            PipelineStore::SaveCompute(key, cs_sdata, false);
+                            PipelineStore::SaveCompute(key, cs_sdata, p->modules[pidx].spec_digest,
+                                                       false);
                             compute_pipelines.emplace(key, std::move(built));
                             recipe_pso_built.fetch_add(1, std::memory_order_relaxed);
                             cs_pso_built.fetch_add(1, std::memory_order_relaxed);
@@ -3674,6 +3698,7 @@ struct PipelineCache::AutoBakeReadyStage {
     bool is_extra_perm = false;
     Shader::Info info{};
     Shader::StageSpecialization spec{};
+    u64 spec_digest = 0;
     vk::ShaderModule mod{};
     std::vector<u32> raw_spv;
     std::vector<u32> opt_spv;
@@ -4006,6 +4031,8 @@ void PipelineCache::StartBackgroundAutoBake() {
                         item->info = std::move(info);
                         item->spec = std::move(spec);
                         item->spec.info = &item->info;
+                        item->spec_digest = PipelineStore::ComputeDiskStageDigest(
+                            item->info, item->spec, profile);
                         item->mod = mod;
 
                         if (sh.container_stage == 4) {
@@ -4023,15 +4050,19 @@ void PipelineCache::StartBackgroundAutoBake() {
                         }
 
                         if (!raw_spv.empty()) {
-                            PipelineStore::SaveShaderBinary(std::move(raw_spv), sh.hash, 0);
+                            PipelineStore::SaveShaderBinary(std::move(raw_spv), sh.hash, 0,
+                                                            item->spec_digest);
                         }
                         if (!opt_spv.empty()) {
-                            PipelineStore::SaveOptShaderBinary(std::move(opt_spv), sh.hash, 0);
+                            PipelineStore::SaveOptShaderBinary(std::move(opt_spv), sh.hash, 0,
+                                                               item->spec_digest);
                         }
                         const u64 perm_hash = HashCombine(sh.hash, 0);
-                        PipelineStore::SaveShaderMeta(item->info, item->spec, perm_hash, 0, false);
+                        PipelineStore::SaveShaderMeta(item->info, item->spec, perm_hash, 0,
+                                                      item->spec_digest, false);
                         if (item->has_cs && item->built_cs) {
-                            PipelineStore::SaveCompute(item->cs_key, item->cs_sdata, false);
+                            PipelineStore::SaveCompute(item->cs_key, item->cs_sdata,
+                                                       item->spec_digest, false);
                         }
 
                         {
@@ -4119,6 +4150,8 @@ void PipelineCache::StartBackgroundAutoBake() {
                             item->spec =
                                 Shader::StageSpecialization(item->info, rt_info, profile, rec.spec.start);
                             item->spec.NormalizeUnboundDefaults(profile);
+                            item->spec_digest = PipelineStore::ComputeDiskStageDigest(
+                                item->info, item->spec, profile);
                             if (rec.sw_stage == SwStage::Compute) {
                                 // Pre-warm the driver VkPipelineCache for heavy perm>=1 compute PSOs
                                 // on the idle worker thread so gameplay never stalls synchronously.
@@ -4230,30 +4263,36 @@ void PipelineCache::DrainAutoBakeReadyStages() {
                     item->mod = nullptr;
                     continue;
                 }
-                const size_t actual_idx = prog.modules.size();
+                const size_t actual_idx = prog.NextFreePermIdx();
+                if (item->spec_digest == 0ULL) {
+                    item->spec_digest = PipelineStore::ComputeDiskStageDigest(
+                        item->info, item->spec, profile);
+                }
                 if (!item->raw_spv.empty()) {
                     PipelineStore::SaveShaderBinary(std::move(item->raw_spv), item->hash,
-                                                    actual_idx);
+                                                    actual_idx, item->spec_digest);
                 }
                 if (!item->opt_spv.empty()) {
                     PipelineStore::SaveOptShaderBinary(std::move(item->opt_spv), item->hash,
-                                                       actual_idx);
+                                                       actual_idx, item->spec_digest);
                 }
                 item->spec.info = &prog.info;
                 item->spec.NormalizeUnboundDefaults(profile);
                 PipelineStore::SaveShaderMeta(item->info, item->spec,
                                               HashCombine(item->hash, actual_idx), actual_idx,
-                                              false);
+                                              item->spec_digest, false);
                 {
                     std::unique_lock lk{programs_mutex};
-                    prog.AddPermut(item->mod, std::move(item->spec));
+                    prog.InsertPermut(item->mod, std::move(item->spec), actual_idx, {},
+                                      item->spec_digest);
                 }
                 if (item->has_cs && item->built_cs) {
                     const ComputePipelineKey actual_cs_key{HashCombine(item->hash, actual_idx)};
                     if (actual_cs_key == item->cs_key && !compute_pipelines.contains(actual_cs_key)) {
                         item->built_cs->SetStageInfo(static_cast<u32>(SwStage::Compute),
                                                      &prog.info);
-                        PipelineStore::SaveCompute(actual_cs_key, item->cs_sdata, false);
+                        PipelineStore::SaveCompute(actual_cs_key, item->cs_sdata,
+                                                   item->spec_digest, false);
                         compute_pipelines.emplace(actual_cs_key, std::move(item->built_cs));
                     }
                 }
@@ -4261,14 +4300,20 @@ void PipelineCache::DrainAutoBakeReadyStages() {
                 continue;
             }
             // Program didn't exist yet: save as perm 0 and fall through to create it.
+            if (item->spec_digest == 0ULL) {
+                item->spec_digest =
+                    PipelineStore::ComputeDiskStageDigest(item->info, item->spec, profile);
+            }
             if (!item->raw_spv.empty()) {
-                PipelineStore::SaveShaderBinary(std::move(item->raw_spv), item->hash, 0);
+                PipelineStore::SaveShaderBinary(std::move(item->raw_spv), item->hash, 0,
+                                                item->spec_digest);
             }
             if (!item->opt_spv.empty()) {
-                PipelineStore::SaveOptShaderBinary(std::move(item->opt_spv), item->hash, 0);
+                PipelineStore::SaveOptShaderBinary(std::move(item->opt_spv), item->hash, 0,
+                                                   item->spec_digest);
             }
             PipelineStore::SaveShaderMeta(item->info, item->spec, HashCombine(item->hash, 0), 0,
-                                          false);
+                                          item->spec_digest, false);
         }
         if (program_cache.contains(item->hash)) {
             instance.GetDevice().destroyShaderModule(item->mod);
@@ -4281,7 +4326,7 @@ void PipelineCache::DrainAutoBakeReadyStages() {
         new_prog->info.last_flat_ud_epoch = 0;
         new_prog->info.last_flat_inv_epoch = 0;
         item->spec.info = &new_prog->info;
-        new_prog->AddPermut(item->mod, std::move(item->spec));
+        new_prog->AddPermut(item->mod, std::move(item->spec), {}, item->spec_digest);
         new_prog->info_template = std::make_unique<Shader::Info>(new_prog->info);
         Program* raw_ptr = new_prog.get();
         {

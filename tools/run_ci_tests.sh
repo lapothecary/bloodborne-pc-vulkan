@@ -63,6 +63,7 @@ GPU_TESTS=(
     gbuf-mdi-test
     clustered-lights-test
     gpu-skinning-test
+    pipeline-store-integrity-test
 )
 
 echo "[ci-tests] Building ${#GPU_TESTS[@]} GPU unit tests..."
