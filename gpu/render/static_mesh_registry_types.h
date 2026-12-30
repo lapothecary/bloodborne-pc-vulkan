@@ -602,15 +602,32 @@ inline constexpr uint32_t kGbufCullFlagSkipPhase2 = 1u << 5; // Stationary Hi-Z:
 /// Returns `0xFFu` if `pso_bucket_id` is out of `[1..4]`.
 [[nodiscard]] constexpr uint8_t ComputeGbufMdiBucketBanded(bool is_u32_index, uint8_t pso_bucket_id,
                                                            bool is_cull_none,
-                                                           uint8_t dist_band) noexcept {
+                                                           uint8_t dist_band,
+                                                           bool no_real_dol = false) noexcept {
     if (pso_bucket_id < 1u || pso_bucket_id > 4u) {
         return 0xFFu;
     }
     const uint32_t sub = static_cast<uint32_t>(pso_bucket_id - 1u) * 2u + (is_cull_none ? 1u : 0u);
-    if (!is_u32_index && pso_bucket_id <= 3u && dist_band < (kNumGbufMdiOpaqueBands - 1u)) {
+    if (!no_real_dol && !is_u32_index && pso_bucket_id <= 3u &&
+        dist_band < (kNumGbufMdiOpaqueBands - 1u)) {
         return static_cast<uint8_t>(16u + static_cast<uint32_t>(dist_band) * 6u + sub);
     }
     return static_cast<uint8_t>((is_u32_index ? 8u : 0u) + sub);
+}
+
+/// Exact 1:1 CPU mirror of `gbuf_cull.comp::EmitPhase1SortPair`'s ascending bitonic sort key.
+/// Bit 31 partitions real-DOL meshes (`0x00000000..0x3FBFFFFF`) strictly ahead of unbaked /
+/// placeholder-DOL meshes (`0x80000000..0xBFBFFFFF`), while keeping every finite/NaN key strictly
+/// `< 0xFFFFFFFFu` (the `gbuf_sort.comp` bitonic padding sentinel).
+[[nodiscard]] inline uint32_t ComputeGbufSortDistKey(float d2, bool no_real_dol) noexcept {
+    uint32_t base_key = 0x7F7FFFFEu;
+    if (!std::isnan(d2)) {
+        const float d2_safe = (d2 > 0.0f) ? d2 : 0.0f;
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &d2_safe, sizeof(bits));
+        base_key = (bits < 0x7F7FFFFEu) ? bits : 0x7F7FFFFEu;
+    }
+    return (base_key >> 1u) | (no_real_dol ? 0x80000000u : 0u);
 }
 
 [[nodiscard]] constexpr uint8_t ComputeGbufMdiBucket(bool is_u32_index, uint8_t pso_bucket_id,
@@ -672,6 +689,7 @@ inline constexpr uint32_t kInstFlagMixedEntity = 1u << 3;
 inline constexpr uint32_t kInstFlagMapClusterA = 1u << 4;
 inline constexpr uint32_t kInstFlagMapClusterB = 1u << 5;
 inline constexpr uint32_t kInstFlagDispEntity = 1u << 6;
+inline constexpr uint32_t kInstFlagNoRealDol = 1u << 7; // Missing/1x1 placeholder DOL -> draw after real-DOL meshes (Issue #45)
 
 // `GpuShadowCullView::view_flags` bits.
 inline constexpr uint32_t kCullViewFlagCsmOrtho = 1u << 0;

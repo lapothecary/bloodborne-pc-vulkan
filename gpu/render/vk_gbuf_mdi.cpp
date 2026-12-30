@@ -1393,9 +1393,10 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
     const vk::PipelineDepthStencilStateCreateInfo ds_cutout{
         .depthTestEnable = VK_TRUE,
         .depthWriteEnable = VK_TRUE,
-        // Bloodborne Main Scene Forward-Z (`depthFunc = 3` LessEqual, clear = 1.0, sky >= 0.99999;
-        // sealed from `GXStatePresetCacheAndDebugProps.cpp:649-652` preset +0x1d0 -> DSS +0x6598).
-        .depthCompareOp = vk::CompareOp::eLessOrEqual,
+        // Bloodborne Main Scene Forward-Z (clear = 1.0, sky >= 0.99999). Strictly `eLess` ensures
+        // first-drawn real-DOL geometry wins bit-exact coplanar overlaps against later unbaked
+        // grass-carrier floor duplicates (with `invariant gl_Position` in `gbuf_mdi.vert`, refs #45).
+        .depthCompareOp = vk::CompareOp::eLess,
         .depthBoundsTestEnable = VK_FALSE,
         .stencilTestEnable = has_stencil ? VK_TRUE : VK_FALSE,
         .front = stencil_op,
@@ -1403,13 +1404,13 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
     };
     // When `GbufMdi:DepthPrePass` is enabled, opaque buckets (`1L`, `2LAlb`, `2LFull`) shade strictly
     // on winning pre-pass depth (`eEqual`, `depthWrite = VK_FALSE`) with zero fragment overdraw,
-    // while `Cutout1L` stays `eLessOrEqual` + `depthWrite = VK_TRUE` because alpha-tested cutout
+    // while `Cutout1L` stays `eLess` + `depthWrite = VK_TRUE` because alpha-tested cutout
     // meshes do not participate in the opaque depth pre-pass.
     const vk::PipelineDepthStencilStateCreateInfo ds_opaque{
         .depthTestEnable = VK_TRUE,
         .depthWriteEnable = use_depth_prepass ? VK_FALSE : VK_TRUE,
         .depthCompareOp =
-            use_depth_prepass ? vk::CompareOp::eEqual : vk::CompareOp::eLessOrEqual,
+            use_depth_prepass ? vk::CompareOp::eEqual : vk::CompareOp::eLess,
         .depthBoundsTestEnable = VK_FALSE,
         .stencilTestEnable = has_stencil ? VK_TRUE : VK_FALSE,
         .front = stencil_op,
@@ -1519,7 +1520,7 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
         const vk::PipelineDepthStencilStateCreateInfo depth_ds{
             .depthTestEnable = VK_TRUE,
             .depthWriteEnable = VK_TRUE,
-            .depthCompareOp = vk::CompareOp::eLessOrEqual,
+            .depthCompareOp = vk::CompareOp::eLess,
             .depthBoundsTestEnable = VK_FALSE,
             .stencilTestEnable = VK_FALSE,
         };
@@ -1642,7 +1643,7 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
                  use_depth_prepass ? 10u : 8u,
                  motion_mrt ? "7-MRT Motion (0xBF)" : "6-MRT (0x3F)",
                  static_cast<unsigned>(depth_format), has_stencil ? 1u : 0u,
-                 use_depth_prepass ? "ON(eEqual)" : "OFF(eLessOrEqual)");
+                 use_depth_prepass ? "ON(eEqual)" : "OFF(eLess)");
     std::fflush(stderr);
     return true;
 }

@@ -188,6 +188,7 @@ layout(set = 0, binding = 13, scalar) writeonly buffer SortPairsBuf {
 };
 
 const uint kInstFlagActive        = 1u << 0;
+const uint kInstFlagNoRealDol     = 1u << 7;
 const uint kMeshFlagIndexU32      = 1u << 0;
 const uint kMeshFlagCullNone      = 1u << 1;
 const uint kMeshFlagGBufEligible  = 1u << 5;
@@ -293,11 +294,11 @@ float ComputeClosestAabbDistSq(vec3 bmin, vec3 bmax) {
     return dot(cd, cd);
 }
 
-uint ComputeGbufBucket(uint mflags, uint pso_bkt, float d2) {
+uint ComputeGbufBucket(uint mflags, uint pso_bkt, float d2, bool no_real_dol) {
     const bool is_u32 = (mflags & kMeshFlagIndexU32) != 0u;
     const bool is_cull_none = (mflags & kMeshFlagCullNone) != 0u;
     const uint sub = (pso_bkt - 1u) * 2u + (is_cull_none ? 1u : 0u);
-    if (!is_u32 && pso_bkt <= 3u &&
+    if (!no_real_dol && !is_u32 && pso_bkt <= 3u &&
         (view.view_flags & kGbufCullFlagNearEarlyZ) != 0u && view.eye_xyz_near_sq.w > 0.0) {
         if (d2 < kBand0MaxDistSq) {
             return 16u + sub; // Band 0: < 10 m
@@ -315,7 +316,7 @@ uint ComputeGbufBucket(uint mflags, uint pso_bkt, float d2) {
             return 40u + sub; // Band 4: 50..90 m
         }
     }
-    return (is_u32 ? 8u : 0u) + sub; // Band 5 Far (>= 90 m), Cutout1L (6..7), or u32 (8..15)
+    return (is_u32 ? 8u : 0u) + sub; // Band 5 Far (>= 90 m) / NoRealDol, Cutout1L (6..7), or u32 (8..15)
 }
 
 bool IsAabbOccludedByHiZ(vec3 bmin, vec3 bmax) {
@@ -405,17 +406,20 @@ bool IsAabbOccludedByHiZ(vec3 bmin, vec3 bmax) {
     return true;
 }
 
-void EmitPhase1SortPair(uint bucket, float d2, uint packed_vis, uint index_count, uint lod_level,
-                        bool write_stats) {
+void EmitPhase1SortPair(uint bucket, float d2, bool no_real_dol, uint packed_vis, uint index_count,
+                        uint lod_level, bool write_stats) {
     const uint draw_idx = atomicAdd(draw_counts[kOffP1Draws + bucket], 1u);
     if (draw_idx >= view.max_draws_per_bucket) {
         return;
     }
     const uint out_slot = bucket * pc.max_draws_per_bucket + draw_idx;
     const float d2_safe = max(d2, 0.0);
-    // Non-negative finite IEEE-754 float bits are strictly monotonic as u32 and < 0xFFFFFFFFu
-    // (the bitonic sort padding sentinel in `gbuf_sort.comp`).
-    const uint dist_key = isnan(d2_safe) ? 0x7F7FFFFEu : min(floatBitsToUint(d2_safe), 0x7F7FFFFEu);
+    // Non-negative finite IEEE-754 float bits are strictly monotonic as u32. Shifting right by 1
+    // frees bit 31 so real-DOL draws (`0x00000000..0x3FBFFFFF`) always sort strictly ahead of
+    // unbaked/placeholder-DOL draws (`0x80000000..0xBFBFFFFF`), while keeping every key strictly
+    // `< 0xFFFFFFFFu` (the bitonic sort padding sentinel in `gbuf_sort.comp`, refs #45).
+    const uint base_key = isnan(d2) ? 0x7F7FFFFEu : min(floatBitsToUint(d2_safe), 0x7F7FFFFEu);
+    const uint dist_key = (base_key >> 1u) | (no_real_dol ? 0x80000000u : 0u);
     sort_pairs[out_slot] = uvec2(dist_key, packed_vis);
     if (write_stats) {
         atomicAdd(draw_counts[kOffP1Indices + bucket], index_count);
@@ -463,13 +467,14 @@ void main() {
         }
         const uint mesh_id = instances[inst_id].mesh_id;
         const uint lod_level = instances[inst_id].lod_level;
+        const bool no_real_dol = (instances[inst_id].flags & kInstFlagNoRealDol) != 0u;
         const uint mflags = meshes_hot[mesh_id].flags_lod_bucket & 0xFFFFu;
         const uint index_count = meshes_hot[mesh_id].index_count;
         const uint first_index = meshes_hot[mesh_id].mega_ib_first_idx;
         const int vertex_offset = meshes_hot[mesh_id].vertex_offset;
         const uint pso_bkt = meshes_cold[mesh_id].pso_bucket_id;
         const float d2 = ComputeClosestAabbDistSq(bmin, bmax);
-        const uint bucket = ComputeGbufBucket(mflags, pso_bkt, d2);
+        const uint bucket = ComputeGbufBucket(mflags, pso_bkt, d2, no_real_dol);
         EmitDraw(bucket, kOffP2Draws, kOffP2Indices, index_count, first_index, vertex_offset,
                  packed_vis, lod_level, write_stats);
         if (write_stats) {
@@ -610,6 +615,7 @@ void main() {
     }
 
     const float d2 = ComputeClosestAabbDistSq(bmin, bmax);
-    const uint bucket = ComputeGbufBucket(mflags, pso_bkt, d2);
-    EmitPhase1SortPair(bucket, d2, packed_vis, index_count, lod_level, write_stats);
+    const bool no_real_dol = (inst_flags & kInstFlagNoRealDol) != 0u;
+    const uint bucket = ComputeGbufBucket(mflags, pso_bkt, d2, no_real_dol);
+    EmitPhase1SortPair(bucket, d2, no_real_dol, packed_vis, index_count, lod_level, write_stats);
 }

@@ -1175,6 +1175,55 @@ void StaticMeshRegistry::TombstoneEntityOnCpu3(u32 entity_slot, u32 expected_gen
     }
 }
 
+void StaticMeshRegistry::UpdateEntityNoRealDolFlag(u32 eslot, BindlessRegistry* bindless) {
+    if (!gbuf_resources_initialized_ || !bindless || !bindless->IsAvailable() ||
+        eslot >= cpu_entity_gbuf_cold_.size() || eslot >= entity_to_instances_.size()) {
+        return;
+    }
+    const auto& insts = entity_to_instances_[eslot];
+    if (insts.empty()) {
+        return;
+    }
+    const auto& ec = cpu_entity_gbuf_cold_[eslot];
+    auto classify_slot = [bindless](u16 slot) noexcept -> int {
+        // -1 = unresolved/pending, 0 = 1x1 placeholder/default white, 1 = real baked >1x1 DOL
+        if (slot == 0xFFFFu) {
+            return -1;
+        }
+        if (slot <= 2u) {
+            return 0;
+        }
+        const BindlessTexSlotMeta m = bindless->InspectTextureSlot(slot);
+        if (m.live == 0u || m.is_gpu_rt != 0u) {
+            return -1;
+        }
+        return (m.width > 1u && m.height > 1u) ? 1 : 0;
+    };
+    const int s1 = classify_slot(ec.dol1_slot);
+    const int s2 = classify_slot(ec.dol2_slot);
+    int desired = -1; // -1 = preserve existing CPU 1 flag while pending
+    if (s1 == 0 || s2 == 0) {
+        desired = 1; // Explicit 1x1 placeholder / default white DOL -> set kInstFlagNoRealDol
+    } else if (s1 == 1 && s2 == 1) {
+        desired = 0; // Both DOL1 & DOL2 confirmed real >1x1 lightmaps -> clear kInstFlagNoRealDol
+    }
+    if (desired < 0) {
+        return;
+    }
+    for (const u32 cid : insts) {
+        if (cid >= cpu_instances_.size()) {
+            continue;
+        }
+        const u32 old_flags = cpu_instances_[cid].flags;
+        const u32 new_flags =
+            (desired != 0) ? (old_flags | kInstFlagNoRealDol) : (old_flags & ~kInstFlagNoRealDol);
+        if (new_flags != old_flags) {
+            cpu_instances_[cid].flags = new_flags;
+            dirty_inst_pages_.MarkElement(cid);
+        }
+    }
+}
+
 void StaticMeshRegistry::SyncEntityDolSlots(BindlessRegistry* bindless, bool flush_dirty_ssbo) {
     if (!gbuf_resources_initialized_ || !bindless || !bindless->IsAvailable()) {
         return;
@@ -1293,8 +1342,10 @@ void StaticMeshRegistry::SyncEntityDolSlots(BindlessRegistry* bindless, bool flu
     }
     for (const u32 eslot : scratch_dirty_eslots_) {
         dirty_entity_gbuf_pages_.MarkElement(eslot);
+        UpdateEntityNoRealDolFlag(eslot, bindless);
     }
-    if (flush_dirty_ssbo && resources_initialized_ && dirty_entity_gbuf_pages_.HasAny()) {
+    if (flush_dirty_ssbo && resources_initialized_ &&
+        (dirty_entity_gbuf_pages_.HasAny() || dirty_inst_pages_.HasAny())) {
         (void)UploadDirtySsboRanges(scheduler.CurrentTick());
     }
 }
@@ -2219,6 +2270,9 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
                     }
                     cpu_entity_gbuf_cold_[eslot] = ec;
                     dirty_entity_gbuf_pages_.MarkElement(eslot);
+                    if (bindless_on) {
+                        UpdateEntityNoRealDolFlag(eslot, bindless);
+                    }
                 }
                 if (bindless_on) {
                     // Audit exactly 1 count per logical FLVER submesh (ignore duplicate LOD FaceSets)

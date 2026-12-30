@@ -636,6 +636,7 @@ private:
     void TombstoneEntityOnCpu3(u32 entity_slot, u32 expected_gen, u64 retire_tick,
                                bool recycle_slot, BindlessRegistry* bindless);
     u32 InternDrawGroup(const u32 (&words)[8], bool& out_dirty);
+    void UpdateEntityNoRealDolFlag(u32 eslot, BindlessRegistry* bindless);
     bool UploadDirtySsboRanges(u64 submit_tick);
     void MaybeLogPeriodicAudit();
 
