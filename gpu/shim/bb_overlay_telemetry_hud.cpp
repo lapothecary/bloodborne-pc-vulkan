@@ -2218,7 +2218,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             }
             const auto rt_sh = Vulkan::VkRtShadowsPass::SnapshotStatsGlobal();
             if (rt_sh.active || rt_sh.vram_bytes > 0u) {
-                const char* mode_s = (rt_sh.mode >= 2u) ? "High" : (rt_sh.mode == 1u ? "Medium" : "Off");
+                const char* mode_s = BbSettings::RtTierLogName(int(rt_sh.mode));
                 char sh_line[320];
                 std::snprintf(
                     sh_line, sizeof(sh_line),
@@ -2233,14 +2233,17 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             }
             const auto rt_rf = Vulkan::VkRtReflectionsPass::SnapshotStatsGlobal();
             if (rt_rf.active || rt_rf.vram_bytes > 0u) {
-                const char* mode_s =
-                    (rt_rf.mode >= 2u) ? "High" : (rt_rf.mode == 1u ? "Medium" : "Off");
+                const char* mode_s = BbSettings::RtTierLogName(int(rt_rf.mode));
                 char rf_line[320];
                 std::snprintf(
                     rf_line, sizeof(rf_line),
                     "RT Refl [%s/%s]: %.2f ms (Pre/Tr/Tp/AT/Cmp %.2f/%.2f/%.2f/%.2f/%.2f) | "
                     "RT=%.0f%% (SSR %u / RT %u [Scr %u Off %u Sky %u]) | %.1f MiB\n",
-                    mode_s, rt_rf.hybrid_ssr ? "Hybrid" : "FullRT", rt_rf.total_ms, rt_rf.pre_ms,
+                    mode_s,
+                    rt_rf.hybrid_ssr
+                        ? "Hybrid"
+                        : (rt_rf.mode == 1u ? "LowRT" : (rt_rf.mode == 2u ? "AdaptRT" : "FullRT")),
+                    rt_rf.total_ms, rt_rf.pre_ms,
                     rt_rf.trace_ms, rt_rf.temporal_ms, rt_rf.atrous_ms, rt_rf.composite_ms,
                     rt_rf.rt_fallback_pct, rt_rf.ssr_hits, rt_rf.rt_rays, rt_rf.rt_screen_reuse,
                     rt_rf.rt_offscreen_hits, rt_rf.sky_misses,
@@ -2260,8 +2263,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                 hud_text += ao_line;
             }
             if (rt_gi.active || (!rt_gi.rtao_active && rt_gi.vram_bytes > 0u)) {
-                const char* mode_s =
-                    (rt_gi.mode >= 2u) ? "High" : (rt_gi.mode == 1u ? "Medium" : "Off");
+                const char* mode_s = BbSettings::RtTierLogName(int(rt_gi.mode));
                 char gi_line[320];
                 std::snprintf(
                     gi_line, sizeof(gi_line),
@@ -4658,7 +4660,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
                              rt.hw_supported ? "HW_RT_READY" : "BB_HW_RT=0");
             }
             if (rt_sh.active || rt_sh.vram_bytes > 0u) {
-                const char* mode_s = (rt_sh.mode >= 2u) ? "High" : (rt_sh.mode == 1u ? "Medium" : "Off");
+                const char* mode_s = BbSettings::RtTierLogName(int(rt_sh.mode));
                 AppendLogFmt(
                     out,
                     "[RTShadows] mode=%s | %.2f ms (Moon Tr/Tp/AT=%.2f/%.2f/%.2f [bar %.2f, at0/1/2=%.2f/%.2f/%.2f] | "
@@ -4676,10 +4678,11 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             }
             const auto rt_rf = Vulkan::VkRtReflectionsPass::SnapshotStatsGlobal();
             if (rt_rf.active || rt_rf.vram_bytes > 0u) {
-                const char* mode_s =
-                    (rt_rf.mode >= 2u) ? "High" : (rt_rf.mode == 1u ? "Medium" : "Off");
+                const char* mode_s = BbSettings::RtTierLogName(int(rt_rf.mode));
                 const char* path_s =
-                    rt_rf.hybrid_ssr ? "Hybrid" : (rt_rf.mode == 1u ? "AdaptRT" : "FullRT");
+                    rt_rf.hybrid_ssr
+                        ? "Hybrid"
+                        : (rt_rf.mode == 1u ? "LowRT" : (rt_rf.mode == 2u ? "AdaptRT" : "FullRT"));
                 AppendLogFmt(
                     out,
                     "[RTRefl] mode=%s(%s) | %.2f ms (Pre=%.2f Trace=%.2f[SSR=%.2f Op=%.2f Cu=%.2f Sh=%.2f] "
@@ -4708,8 +4711,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
                 AppendLogFmt(out, "[RTAO] mode=OFF (0.00 ms)\n");
             }
             if (rt_gi.active || (!rt_gi.rtao_active && rt_gi.vram_bytes > 0u)) {
-                const char* mode_s =
-                    (rt_gi.mode >= 2u) ? "High" : (rt_gi.mode == 1u ? "Medium" : "Off");
+                const char* mode_s = BbSettings::RtTierLogName(int(rt_gi.mode));
                 AppendLogFmt(
                     out,
                     "[RTGI] mode=%s%s | %.2f ms (Pre=%.2f Trace=%.2f Temp=%.2f AT=%.2f Comp=%.2f | cpu=%.2f) | "

@@ -388,7 +388,7 @@ void NativePostFx::ReleaseDisabledTargets() {
     const bool bloom_enabled =
         native_on && settings.effects[7].load(std::memory_order_relaxed) &&
         (settings.native_bloom_intensity.load(std::memory_order_relaxed) > 1e-4f);
-    const bool ssgi_enabled = settings.ssgi_enabled.load(std::memory_order_relaxed);
+    const bool ssgi_enabled = BbSettings::EffectiveSsgiPercent() > 0;
     const bool mb_debug = settings.native_mb_debug_vis.load(std::memory_order_relaxed);
     const bool mb_enabled =
         native_on &&

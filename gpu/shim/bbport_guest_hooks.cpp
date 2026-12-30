@@ -429,7 +429,9 @@ void ApplyHotEffectsLocked(bool force, u64 fresh = 0) {
         (void)obj_ctx_flags;
         for (const auto& flag : hot_flags) {
             int want = 0;
-            if (flag.effect == 4) {
+            if (flag.effect == 3) {
+                want = BbSettings::EffectiveAoMode() > 0 ? 1 : 0;
+            } else if (flag.effect == 4) {
                 want = BbSettings::GuestGameAaWanted() ? 1 : 0;
             } else if (flag.effect == 5) {
                 want = BbSettings::EffectiveDynamicShadowsMode() > 0 ? 1 : 0;

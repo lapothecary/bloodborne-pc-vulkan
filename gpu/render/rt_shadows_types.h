@@ -22,8 +22,9 @@ namespace Vulkan {
 /// Player-facing RT Shadows quality preset (`Off = 0` default -> 0.00 ms / 0 B VRAM).
 enum class RtShadowsMode : u8 {
     Off = 0,
-    Medium = 1, ///< Half-width checkerboard Hybrid Moon + Local RIS + 2-pass 5-tap SVGF
-    High = 2,   ///< Full-res Hybrid Moon + Local Top-1 (+30% RIS 2nd ray) + 3-pass 5-tap SVGF
+    Low = 1,    ///< Quarter-rate 2x2 Bayer (0.25x) Hybrid Moon + Local RIS + 2-pass 5-tap SVGF
+    Medium = 2, ///< Half-width 2x1 Checkerboard (0.50x) Hybrid Moon + Local RIS + 2-pass 5-tap SVGF
+    High = 3,   ///< Full-res 1x1 (1.00x) Hybrid Moon + Local Top-1 (+30% RIS 2nd ray) + 3-pass 5-tap SVGF
 };
 
 /// Standardized Developer Debug visualization modes for RT Shadows (`Insert -> Developer Debug`).
@@ -53,8 +54,9 @@ inline constexpr u64 kRtShadowTargetBytesPerPixel = 40ULL;
 /// Parses `BB_RT_SHADOWS` environment override:
 ///   - unset / empty -> `-1` (follow user setting / `bbport.ini`, default `Off`)
 ///   - `0` / `off` / `false` -> `0` (hard kill-switch: forces Off)
-///   - `1` / `medium` / `on` -> `1` (`Medium`)
-///   - `2` / `high` -> `2` (`High`)
+///   - `1` / `low` -> `1` (`Low`, 0.25x)
+///   - `2` / `medium` / `on` -> `2` (`Medium`, 0.50x)
+///   - `3` / `high` -> `3` (`High`, 1.00x)
 [[nodiscard]] inline int ParseRtShadowsEnvOverride(const char* raw) noexcept {
     if (!raw || raw[0] == '\0') {
         return -1;
@@ -63,11 +65,14 @@ inline constexpr u64 kRtShadowTargetBytesPerPixel = 40ULL;
         ((raw[0] == 'o' || raw[0] == 'O') && (raw[1] == 'f' || raw[1] == 'F'))) {
         return 0;
     }
-    if (raw[0] == '2' || raw[0] == 'h' || raw[0] == 'H') {
+    if (raw[0] == '3' || raw[0] == 'h' || raw[0] == 'H') {
+        return 3;
+    }
+    if (raw[0] == '2' || raw[0] == 'm' || raw[0] == 'M' || raw[0] == 't' || raw[0] == 'T' ||
+        ((raw[0] == 'o' || raw[0] == 'O') && (raw[1] == 'n' || raw[1] == 'N'))) {
         return 2;
     }
-    if (raw[0] == '1' || raw[0] == 'm' || raw[0] == 'M' || raw[0] == 't' || raw[0] == 'T' ||
-        ((raw[0] == 'o' || raw[0] == 'O') && (raw[1] == 'n' || raw[1] == 'N'))) {
+    if (raw[0] == '1' || raw[0] == 'l' || raw[0] == 'L') {
         return 1;
     }
     return -1;
@@ -127,6 +132,7 @@ inline constexpr u64 kRtShadowTargetBytesPerPixel = 40ULL;
 ///               `>= 30%` of primary light (single `rayQueryEXT` loop, zero SASS spill)
 [[nodiscard]] constexpr u32 RtShadowsMaxLocalRaysPerPixel(RtShadowsMode mode) noexcept {
     switch (mode) {
+    case RtShadowsMode::Low:
     case RtShadowsMode::Medium:
         return 1u;
     case RtShadowsMode::High:

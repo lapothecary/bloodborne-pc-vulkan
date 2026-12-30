@@ -1583,7 +1583,9 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
 
     const auto cpu_t0 = std::chrono::steady_clock::now();
     const auto& diag = GetRtReflDiagEnv();
-    const RtReflectionsMode rmode = (mode >= 2) ? RtReflectionsMode::High : RtReflectionsMode::Medium;
+    const RtReflectionsMode rmode =
+        (mode >= 3) ? RtReflectionsMode::High
+                    : ((mode == 2) ? RtReflectionsMode::Medium : RtReflectionsMode::Low);
     const bool hybrid_ssr = ResolveRtReflHybridEnabled(rmode, diag.hybrid_override);
     const bool full_res = diag.full_res;
 
@@ -1653,7 +1655,8 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
     if (rmode == RtReflectionsMode::High) {
         trace_flags |= kRtReflTraceFlagMoonShadowRay;
     }
-    if (diag.cutout_opaque) {
+    const bool effective_cutout_opaque = diag.cutout_opaque || (rmode == RtReflectionsMode::Low);
+    if (effective_cutout_opaque) {
         trace_flags |= kRtReflTraceFlagCutoutOpaque;
     }
     const bool use_prev_sky = prev_sky_valid_ && sky_cam_.valid;
@@ -1668,12 +1671,22 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
     tubo.params1[0] = in.fog_d0_dword_offset;
     tubo.params1[1] = kPyramidMips - 1u;
     tubo.params1[2] = kPyramidMips - 1u;
-    tubo.params1[3] = (rmode == RtReflectionsMode::High) ? 48u : 32u;
+    tubo.params1[3] = (rmode == RtReflectionsMode::High)
+                          ? 48u
+                          : ((rmode == RtReflectionsMode::Medium) ? 32u : 20u);
     const float gloss_min =
-        (rmode == RtReflectionsMode::High) ? kRtReflDefaultGlossMin : kRtReflMediumGlossMin;
-    tubo.tunings[0] = (rmode == RtReflectionsMode::High) ? 14.0f : 8.0f;
-    tubo.tunings[1] = (rmode == RtReflectionsMode::High) ? 38.0f : 28.0f;
-    tubo.tunings[2] = (rmode == RtReflectionsMode::High) ? 30.0f : 24.0f;
+        (rmode == RtReflectionsMode::High)
+            ? kRtReflDefaultGlossMin
+            : ((rmode == RtReflectionsMode::Medium) ? kRtReflMediumGlossMin : kRtReflLowGlossMin);
+    tubo.tunings[0] = (rmode == RtReflectionsMode::High)
+                          ? 14.0f
+                          : ((rmode == RtReflectionsMode::Medium) ? 8.0f : 6.0f);
+    tubo.tunings[1] = (rmode == RtReflectionsMode::High)
+                          ? 38.0f
+                          : ((rmode == RtReflectionsMode::Medium) ? 28.0f : 20.0f);
+    tubo.tunings[2] = (rmode == RtReflectionsMode::High)
+                          ? 30.0f
+                          : ((rmode == RtReflectionsMode::Medium) ? 24.0f : 16.0f);
     tubo.tunings[3] = gloss_min;
     const auto& sky_ref = use_prev_sky ? sky_cam_ : in.cam;
     std::memcpy(tubo.prev_view_row0, &sky_ref.view[0], 16u);
@@ -1682,6 +1695,7 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
     std::memcpy(tubo.prev_proj, sky_ref.proj.data(), 16u);
     const float cutout_gloss =
         (rmode == RtReflectionsMode::High) ? kRtReflCutoutGlossHigh : kRtReflCutoutGlossMedium;
+    const bool quarter_all = (rmode == RtReflectionsMode::Low && !full_res);
     const bool quarter_rough = (rmode == RtReflectionsMode::Medium && !full_res);
     const float rough_split_gloss = quarter_rough ? kRtReflMediumRoughSplitGloss : 0.0f;
     tubo.wf_caps[0] = ray_list_cap_;
@@ -1722,10 +1736,15 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
     if (quarter_rough) {
         dflags |= kRtReflDenoiseFlagQuarterRough;
     }
+    if (quarter_all) {
+        dflags |= kRtReflDenoiseFlagQuarterAll;
+    }
     if (!diag.atrous_enabled) {
         dflags |= kRtReflDenoiseFlagSkipAtrous;
     }
-    const float max_hist = (rmode == RtReflectionsMode::High) ? 24.0f : 22.0f;
+    const float max_hist = (rmode == RtReflectionsMode::High)
+                               ? 24.0f
+                               : ((rmode == RtReflectionsMode::Medium) ? 22.0f : 26.0f);
     const u32 rough_split_u8 =
         static_cast<u32>(std::clamp(std::lround(rough_split_gloss * 255.0f), 0l, 255l));
     dubo.ctrl[0] = dflags;
@@ -2020,10 +2039,13 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
     GpuProfiler::HudMarkPass(&scheduler_, BbStats::GpuSub_Ssr_HiZAndMips);
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler_)) {
         prof->Mark(MakeGpuProfilerResKey(0x3B003B01ULL, w, h, static_cast<u32>(mode)),
-                   [w, h, hybrid_ssr, quarter_rough] {
+                   [w, h, hybrid_ssr, quarter_all, quarter_rough] {
                        return fmt::format("RT Reflections ({}) {}x{} [VK_KHR_ray_query]",
                                           hybrid_ssr ? "Hybrid SSR+RT"
-                                                     : (quarter_rough ? "Adaptive RT" : "Full RT"),
+                                                     : (quarter_all
+                                                            ? "Low 0.25x RT"
+                                                            : (quarter_rough ? "Adaptive RT"
+                                                                             : "Full RT")),
                                           w, h);
                    });
     }
@@ -2043,11 +2065,14 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
     if (hybrid_ssr) {
         pre_flags |= kRtReflPreFlagHybridSsr;
     }
-    if (diag.cutout_opaque) {
+    if (effective_cutout_opaque) {
         pre_flags |= kRtReflPreFlagCutoutOpaque;
     }
     if (quarter_rough) {
         pre_flags |= kRtReflPreFlagQuarterRough;
+    }
+    if (quarter_all) {
+        pre_flags |= kRtReflPreFlagQuarterAll;
     }
     const RtReflPrePush pre_pc{
         w,

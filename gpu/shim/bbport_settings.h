@@ -557,14 +557,28 @@ struct Values {
     std::atomic<int> volumetric_fog{0};
     /// Native Volumetric Froxel Fog intensity multiplier (0.20..2.00, 1.00 = 100% default).
     std::atomic<float> volumetric_fog_intensity{1.00f};
+    /// Master Ray Tracing preset (unified top-level control in System -> Effects & Insert -> Effects):
+    ///   0 = Off (all RT disabled, 0.00 ms / 0 B VRAM; raster controls unlocked & restored)
+    ///   1 = Hybrid: Low    (0.25x RT Shadows Low, RT Reflections Low, RT-GI Low, XeGTAO, DynSh Auto)
+    ///   2 = Hybrid: Medium (0.50x RT Shadows Med, RT Reflections Med, RT-GI Med, RTAO Fused, DynSh Auto)
+    ///   3 = Hybrid: High   (1.00x RT Shadows High, RT Reflections High, RT-GI High, RTAO Fused, DynSh Auto)
+    ///   4 = Custom         (all individual RT & raster controls unlocked for manual tuning)
+    static constexpr int RtPresetOff = 0;
+    static constexpr int RtPresetHybridLow = 1;
+    static constexpr int RtPresetHybridMedium = 2;
+    static constexpr int RtPresetHybridHigh = 3;
+    static constexpr int RtPresetCustom = 4;
+    static constexpr int RtPresetCount = 5;
+    std::atomic<int> rt_preset{RtPresetOff};
+    std::atomic<bool> rt_preset_explicit{false};
     /// Stage 3A Hardware Ray-Traced Shadows (Moon + Unlimited Local Lights):
-    /// 0 = Off [default, 0.00 ms / 0 B VRAM], 1 = Medium (Half-Res Fast RT), 2 = High (Full-Res Precision RT).
+    /// 0 = Off [default], 1 = Low (0.25x Quarter-Rate), 2 = Medium (0.50x Half-Width), 3 = High (1.00x Full-Res).
     std::atomic<int> rt_shadows{0};
     /// Stage 3B Hardware Ray-Traced Reflections (supersedes standard SSR when active):
-    /// 0 = Off [default, 0.00 ms / 0 B VRAM], 1 = Medium (Adaptive Fast RT), 2 = High (Full RT).
+    /// 0 = Off [default], 1 = Low (0.25x Quarter-Rate), 2 = Medium (0.50x Adaptive RT), 3 = High (1.00x Full RT).
     std::atomic<int> rt_reflections{0};
-    /// Stage 3C+3D Hardware RTAO + Hardware RT-GI (supersedes screen-space SSGI when active):
-    /// 0 = Off [default, 0.00 ms / 0 B VRAM], 1 = Medium (Half-Res Fast RT), 2 = High (Full Half-Res + 2-spp RTAO).
+    /// Stage 3C+3D Hardware RT-GI (supersedes screen-space SSGI when active):
+    /// 0 = Off [default], 1 = Low (0.25x Quarter-Half), 2 = Medium (0.50x Half-Checker), 3 = High (1.00x Full-Half).
     std::atomic<int> rt_gi{0};
     /// Stage 3C+3D Hardware RT-GI indirect bounce intensity multiplier (0.20..2.00, 1.00 = 100% default).
     std::atomic<float> rt_gi_intensity{1.00f};
@@ -810,8 +824,82 @@ bool TemporalMotionNeeded() noexcept;
 /// Returns false under legacy PM4 bisection (`BB_DIRECT_VULKAN=0` or skipped 04_SceneRenderer).
 bool NativePostFxActive() noexcept;
 void SetNativePostFxPipelineAvailable(bool available) noexcept;
+[[nodiscard]] constexpr int ClampRtPreset(int preset) noexcept {
+    return (preset < 0) ? Values::RtPresetOff
+                        : (preset >= Values::RtPresetCount ? Values::RtPresetCustom : preset);
+}
+[[nodiscard]] inline int EffectiveRtPreset() noexcept {
+    const auto& s = Get();
+    if (!s.hw_rt_available.load(std::memory_order_acquire)) {
+        return Values::RtPresetOff;
+    }
+    return ClampRtPreset(s.rt_preset.load(std::memory_order_relaxed));
+}
+/// True when a managed Ray Tracing preset (Hybrid Low/Med/High, and future Path Tracing tiers)
+/// owns and locks the dependent AO, Dynamic Shadows, RT Shadows, Reflections, and GI controls.
+[[nodiscard]] inline bool IsRtPresetManaged() noexcept {
+    const int p = EffectiveRtPreset();
+    return p >= Values::RtPresetHybridLow && p <= Values::RtPresetHybridHigh;
+}
+[[nodiscard]] inline const char* RtPresetName(int preset) noexcept {
+    switch (ClampRtPreset(preset)) {
+    case Values::RtPresetHybridLow: return "hybrid_low";
+    case Values::RtPresetHybridMedium: return "hybrid_medium";
+    case Values::RtPresetHybridHigh: return "hybrid_high";
+    case Values::RtPresetCustom: return "custom";
+    default: return "off";
+    }
+}
+[[nodiscard]] inline const char* RtPresetLabel(int preset, bool russian = false) noexcept {
+    switch (ClampRtPreset(preset)) {
+    case Values::RtPresetHybridLow: return russian ? "Гибрид: Низкий" : "Hybrid: Low";
+    case Values::RtPresetHybridMedium: return russian ? "Гибрид: Средний" : "Hybrid: Medium";
+    case Values::RtPresetHybridHigh: return russian ? "Гибрид: Высокий" : "Hybrid: High";
+    case Values::RtPresetCustom: return russian ? "Пользовательский" : "Custom";
+    default: return russian ? "Выкл" : "Off";
+    }
+}
+[[nodiscard]] inline const char* RtPresetShortTag(int preset, bool russian = false) noexcept {
+    switch (ClampRtPreset(preset)) {
+    case Values::RtPresetHybridLow: return russian ? "RT Низк." : "RT Low";
+    case Values::RtPresetHybridMedium: return russian ? "RT Сред." : "RT Medium";
+    case Values::RtPresetHybridHigh: return russian ? "RT Выс." : "RT High";
+    default: return russian ? "RT" : "RT";
+    }
+}
+/// Uniform aligned locked-row value shown on all preset-managed rows in Effects menus.
+[[nodiscard]] inline const char* RtPresetAutoLabel(int preset, bool russian = false) noexcept {
+    switch (ClampRtPreset(preset)) {
+    case Values::RtPresetHybridLow: return russian ? "Авто: RT (Низк.)" : "Auto: RT (Low)";
+    case Values::RtPresetHybridMedium: return russian ? "Авто: RT (Сред.)" : "Auto: RT (Medium)";
+    case Values::RtPresetHybridHigh: return russian ? "Авто: RT (Выс.)" : "Auto: RT (High)";
+    default: return russian ? "Авто: RT" : "Auto: RT";
+    }
+}
+[[nodiscard]] constexpr int ClampRtTier(int mode) noexcept {
+    return (mode <= 0) ? 0 : (mode >= 3 ? 3 : mode);
+}
+[[nodiscard]] inline const char* RtTierName(int mode) noexcept {
+    switch (ClampRtTier(mode)) {
+    case 1: return "low";
+    case 2: return "medium";
+    case 3: return "high";
+    default: return "off";
+    }
+}
+[[nodiscard]] inline const char* RtTierLogName(int mode) noexcept {
+    switch (ClampRtTier(mode)) {
+    case 1: return "Low";
+    case 2: return "Medium";
+    case 3: return "High";
+    default: return "Off";
+    }
+}
 /// Ambient Occlusion mode: 0 = Off, 1 = Default (classic PS4 SSAO), 2 = Enhanced.
 inline int EffectiveAoMode() noexcept {
+    if (IsRtPresetManaged()) {
+        return 2;
+    }
     const auto& s = Get();
     if (!s.effects[3].load(std::memory_order_relaxed)) {
         return 0;
@@ -824,6 +912,15 @@ inline void SetAoMode(int mode) noexcept {
     s.effects[3].store(clamped > 0, std::memory_order_relaxed);
     if (clamped > 0) {
         s.ssao_quality.store(clamped >= 2, std::memory_order_relaxed);
+    }
+}
+inline void SetAoAlgorithm(int algo) noexcept {
+    auto& s = Get();
+    const int clamped = (algo == 3) ? 3 : ((algo == 2) ? 2 : 1);
+    s.ao_algo.store(clamped, std::memory_order_relaxed);
+    if (clamped == 3 && s.rt_preset.load(std::memory_order_relaxed) == Values::RtPresetOff) {
+        s.rt_preset.store(Values::RtPresetCustom, std::memory_order_relaxed);
+        s.rt_preset_explicit.store(true, std::memory_order_relaxed);
     }
 }
 inline bool RtaoKillSwitchActive() noexcept {
@@ -840,16 +937,24 @@ inline bool RtaoKillSwitchActive() noexcept {
 }
 /// Active Native Vulkan 1.3 Compute / Hardware RT AO algorithm (0=Off/Default, 1=VBAO, 2=XeGTAO, 3=RTAO).
 inline int EffectiveAoAlgorithm() noexcept {
+    const int preset = EffectiveRtPreset();
+    if (preset == Values::RtPresetHybridLow) {
+        return 2; // XeGTAO (fast raster AO; zero RTAO ray cost on Low tier)
+    }
+    if (preset == Values::RtPresetHybridMedium || preset == Values::RtPresetHybridHigh) {
+        return RtaoKillSwitchActive() ? 1 : 3; // Hardware RTAO fused with RT-GI
+    }
     if (EffectiveAoMode() < 2) {
         return 0;
     }
     const auto& s = Get();
     const int a = s.ao_algo.load(std::memory_order_relaxed);
     if (a == 3) {
-        if (s.hw_rt_available.load(std::memory_order_acquire) && !RtaoKillSwitchActive()) {
+        if (preset == Values::RtPresetCustom &&
+            s.hw_rt_available.load(std::memory_order_acquire) && !RtaoKillSwitchActive()) {
             return 3;
         }
-        return 1; // Graceful fallback to VBAO on non-RT GPUs or BB_RTAO=0 / BB_HW_RT=0
+        return 1; // Graceful fallback to VBAO when Ray Tracing is Off, non-RT GPU, or BB_RTAO=0
     }
     return (a == 2) ? 2 : 1;
 }
@@ -864,61 +969,11 @@ inline const char* EffectiveAoLogName() noexcept {
     if (a == 3) return "RTAO";
     return (a == 2) ? "XeGTAO" : "VBAO";
 }
-/// Dynamic Light Shadows mode:
-///   0 = Off
-///   1 = Default (classic 256px VSM local shadows)
-///   2 = Enhanced (Full: 512px Depth-PCSS for player torch, static world lights & enemy torches)
-///   3 = Enhanced (Balanced: 512px Depth-PCSS for player torch & static world lights only; excludes NPC/enemy torches)
-/// Stored as 2 = Full and 3 = Balanced for 100% bbport.ini backwards compatibility with existing `2`/legacy `1` users.
-/// When Shadow Quality is Off (0), local dynamic shadows are also disabled while preserving the saved
-/// Dynamic Shadows preference for when Shadow Quality is raised above Off.
-inline int EffectiveDynamicShadowsMode() noexcept {
-    const auto& s = Get();
-    if (s.shadow_quality.load(std::memory_order_relaxed) == 0) {
-        return 0;
-    }
-    if (!s.effects[5].load(std::memory_order_relaxed)) {
-        return 0;
-    }
-    const int enh = s.dynamic_shadows_enhanced.load(std::memory_order_relaxed);
-    if (enh == 3) {
-        return 3;
-    }
-    if (enh >= 1) {
-        return 2;
-    }
-    return 1;
-}
-inline void SetDynamicShadowsMode(int mode) noexcept {
-    auto& s = Get();
-    const int clamped = (mode <= 0) ? 0 : ((mode == 3) ? 3 : ((mode >= 2) ? 2 : 1));
-    s.effects[5].store(clamped > 0, std::memory_order_relaxed);
-    if (clamped > 0) {
-        s.dynamic_shadows_enhanced.store((clamped >= 2) ? clamped : 0, std::memory_order_relaxed);
-    }
-}
-/// Maps internal mode (`0=Off, 1=Default, 3=Balanced, 2=Full`) to logical UI order (`0..3`).
-inline int DynamicShadowsModeToUiIndex(int mode) noexcept {
-    if (mode <= 0) return 0;
-    if (mode == 1) return 1;
-    if (mode == 3) return 2;
-    return 3;
-}
-/// Maps logical UI order (`0=Off, 1=Default, 2=Enhanced Balanced, 3=Enhanced Full`) to internal mode.
-inline int DynamicShadowsUiIndexToMode(int ui_idx) noexcept {
-    if (ui_idx <= 0) return 0;
-    if (ui_idx == 1) return 1;
-    if (ui_idx == 2) return 3;
-    return 2;
-}
-inline const char* DynamicShadowsModeLogName(int mode) noexcept {
-    if (mode <= 0) return "Off";
-    if (mode == 1) return "Default";
-    if (mode == 3) return "Enhanced (Balanced)";
-    return "Enhanced (Full)";
-}
 /// Native Vulkan 1.3 Compute Hi-Z SSR mode: 0 = Off, 1 = Standard (half-res), 2 = Ultra (full-res).
 inline int EffectiveSsrMode() noexcept {
+    if (IsRtPresetManaged()) {
+        return 0; // Superseded by RT Reflections under managed Ray Tracing presets
+    }
     const auto& s = Get();
     if (!s.effects[6].load(std::memory_order_relaxed)) {
         return 0;
@@ -1053,7 +1108,7 @@ inline void SetRtBvhDebugMode(int mode) noexcept {
     Get().rt_bvh_debug_mode.store(ClampRtBvhDebugMode(mode), std::memory_order_relaxed);
 }
 [[nodiscard]] constexpr int ClampRtShadowsMode(int mode) noexcept {
-    return mode <= 0 ? 0 : (mode >= 2 ? 2 : 1);
+    return ClampRtTier(mode);
 }
 [[nodiscard]] constexpr int ClampRtShadowsDebugMode(int mode) noexcept {
     return mode < 0 ? 0 : (mode > 4 ? 4 : mode);
@@ -1093,10 +1148,23 @@ inline bool RtShadowsKillSwitchActive() noexcept {
     if (s.dbg_bisect_skip_rt_shadows.load(std::memory_order_relaxed)) {
         return 0;
     }
+    const int preset = ClampRtPreset(s.rt_preset.load(std::memory_order_relaxed));
+    if (preset == Values::RtPresetOff) {
+        return 0;
+    }
+    if (preset >= Values::RtPresetHybridLow && preset <= Values::RtPresetHybridHigh) {
+        return preset; // 1=Low (0.25x), 2=Medium (0.50x), 3=High (1.00x)
+    }
     return ClampRtShadowsMode(s.rt_shadows.load(std::memory_order_relaxed));
 }
 inline void SetRtShadowsMode(int mode) noexcept {
-    Get().rt_shadows.store(ClampRtShadowsMode(mode), std::memory_order_relaxed);
+    auto& s = Get();
+    const int clamped = ClampRtShadowsMode(mode);
+    s.rt_shadows.store(clamped, std::memory_order_relaxed);
+    if (clamped > 0 && s.rt_preset.load(std::memory_order_relaxed) == Values::RtPresetOff) {
+        s.rt_preset.store(Values::RtPresetCustom, std::memory_order_relaxed);
+        s.rt_preset_explicit.store(true, std::memory_order_relaxed);
+    }
 }
 [[nodiscard]] inline int EffectiveRtShadowsDebugMode() noexcept {
     return ClampRtShadowsDebugMode(Get().dbg_rt_shadows_debug_mode.load(std::memory_order_relaxed));
@@ -1105,7 +1173,7 @@ inline void SetRtShadowsDebugMode(int mode) noexcept {
     Get().dbg_rt_shadows_debug_mode.store(ClampRtShadowsDebugMode(mode), std::memory_order_relaxed);
 }
 [[nodiscard]] constexpr int ClampRtReflectionsMode(int mode) noexcept {
-    return mode <= 0 ? 0 : (mode >= 2 ? 2 : 1);
+    return ClampRtTier(mode);
 }
 [[nodiscard]] constexpr int ClampRtReflectionsDebugMode(int mode) noexcept {
     return mode < 0 ? 0 : (mode > 4 ? 4 : mode);
@@ -1133,10 +1201,23 @@ inline bool RtReflectionsKillSwitchActive() noexcept {
     if (s.dbg_bisect_skip_rt_reflections.load(std::memory_order_relaxed)) {
         return 0;
     }
+    const int preset = ClampRtPreset(s.rt_preset.load(std::memory_order_relaxed));
+    if (preset == Values::RtPresetOff) {
+        return 0;
+    }
+    if (preset >= Values::RtPresetHybridLow && preset <= Values::RtPresetHybridHigh) {
+        return preset; // 1=Low (0.25x), 2=Medium (0.50x), 3=High (1.00x)
+    }
     return ClampRtReflectionsMode(s.rt_reflections.load(std::memory_order_relaxed));
 }
 inline void SetRtReflectionsMode(int mode) noexcept {
-    Get().rt_reflections.store(ClampRtReflectionsMode(mode), std::memory_order_relaxed);
+    auto& s = Get();
+    const int clamped = ClampRtReflectionsMode(mode);
+    s.rt_reflections.store(clamped, std::memory_order_relaxed);
+    if (clamped > 0 && s.rt_preset.load(std::memory_order_relaxed) == Values::RtPresetOff) {
+        s.rt_preset.store(Values::RtPresetCustom, std::memory_order_relaxed);
+        s.rt_preset_explicit.store(true, std::memory_order_relaxed);
+    }
 }
 [[nodiscard]] inline int EffectiveRtReflectionsDebugMode() noexcept {
     return ClampRtReflectionsDebugMode(
@@ -1147,7 +1228,7 @@ inline void SetRtReflectionsDebugMode(int mode) noexcept {
                                               std::memory_order_relaxed);
 }
 [[nodiscard]] constexpr int ClampRtGiMode(int mode) noexcept {
-    return mode <= 0 ? 0 : (mode >= 2 ? 2 : 1);
+    return ClampRtTier(mode);
 }
 [[nodiscard]] constexpr int ClampRtGiDebugMode(int mode) noexcept {
     return mode < 0 ? 0 : (mode > 4 ? 4 : mode);
@@ -1178,10 +1259,46 @@ inline bool RtGiKillSwitchActive() noexcept {
     if (s.dbg_bisect_skip_rt_gi.load(std::memory_order_relaxed)) {
         return 0;
     }
+    const int preset = ClampRtPreset(s.rt_preset.load(std::memory_order_relaxed));
+    if (preset == Values::RtPresetOff) {
+        return 0;
+    }
+    if (preset >= Values::RtPresetHybridLow && preset <= Values::RtPresetHybridHigh) {
+        return preset; // 1=Low (0.25x), 2=Medium (0.50x), 3=High (1.00x)
+    }
     return ClampRtGiMode(s.rt_gi.load(std::memory_order_relaxed));
 }
 inline void SetRtGiMode(int mode) noexcept {
-    Get().rt_gi.store(ClampRtGiMode(mode), std::memory_order_relaxed);
+    auto& s = Get();
+    const int clamped = ClampRtGiMode(mode);
+    s.rt_gi.store(clamped, std::memory_order_relaxed);
+    if (clamped > 0 && s.rt_preset.load(std::memory_order_relaxed) == Values::RtPresetOff) {
+        s.rt_preset.store(Values::RtPresetCustom, std::memory_order_relaxed);
+        s.rt_preset_explicit.store(true, std::memory_order_relaxed);
+    }
+}
+/// Sets the top-level Ray Tracing preset.
+/// - Switching Off -> Hybrid -> Off preserves the user's saved raster settings untouched.
+/// - Switching from a managed Hybrid preset -> Custom seeds individual RT/AO fields from that
+///   preset so the user can tweak a single knob without every RT feature dropping to Off.
+inline void SetRtPreset(int preset) noexcept {
+    auto& s = Get();
+    const int prev = ClampRtPreset(s.rt_preset.load(std::memory_order_relaxed));
+    const int next = ClampRtPreset(preset);
+    if (next == Values::RtPresetCustom &&
+        prev >= Values::RtPresetHybridLow && prev <= Values::RtPresetHybridHigh) {
+        const int ao_a = (prev == Values::RtPresetHybridLow) ? 2 : 3;
+        s.rt_shadows.store(prev, std::memory_order_relaxed);
+        s.rt_reflections.store(prev, std::memory_order_relaxed);
+        s.rt_gi.store(prev, std::memory_order_relaxed);
+        s.effects[3].store(true, std::memory_order_relaxed);
+        s.ssao_quality.store(true, std::memory_order_relaxed);
+        s.ao_algo.store(ao_a, std::memory_order_relaxed);
+        s.effects[6].store(false, std::memory_order_relaxed);
+        s.ssgi_enabled.store(false, std::memory_order_relaxed);
+    }
+    s.rt_preset.store(next, std::memory_order_relaxed);
+    s.rt_preset_explicit.store(true, std::memory_order_relaxed);
 }
 [[nodiscard]] inline float EffectiveRtGiIntensity() noexcept {
     const float f = Get().rt_gi_intensity.load(std::memory_order_relaxed);
@@ -1262,6 +1379,9 @@ inline constexpr int SsgiPercentMax = 200;
 inline constexpr int SsgiPercentDefault = 100;
 inline constexpr int SsgiPercentStep = 10;
 inline int EffectiveSsgiPercent() noexcept {
+    if (IsRtPresetManaged()) {
+        return 0; // Managed Ray Tracing presets control Global Illumination directly
+    }
     const auto& s = Get();
     if (!s.ssgi_enabled.load(std::memory_order_relaxed)) {
         return 0;
@@ -1284,18 +1404,113 @@ inline void SetSsgiPercent(int pct) noexcept {
         s.ssgi_intensity.store(1.00f, std::memory_order_relaxed);
     }
 }
+/// Dynamic Light Shadows mode (raster local cubemaps):
+///   0 = Off
+///   1 = Default (classic 256px VSM local shadows — also kept active when RT Shadows bypasses cubemaps)
+///   2 = Enhanced (Full: 512px Depth-PCSS for player torch, static world lights & enemy torches)
+///   3 = Enhanced (Balanced: 512px Depth-PCSS for player torch & static world lights only; excludes NPC/enemy torches)
+/// Stored as 2 = Full and 3 = Balanced for 100% bbport.ini backwards compatibility.
+inline int EffectiveDynamicShadowsMode() noexcept {
+    const auto& s = Get();
+    if (s.shadow_quality.load(std::memory_order_relaxed) == 0) {
+        return 0;
+    }
+    if (EffectiveRtShadowsMode() > 0) {
+        // Keep the guest light/shadow loop active (Default = 1) so PreShadowLoopHook hands 100%
+        // of local lights to VkRtShadowsPass while avoiding Enhanced 512px cubemap work.
+        return 1;
+    }
+    if (!s.effects[5].load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    const int enh = s.dynamic_shadows_enhanced.load(std::memory_order_relaxed);
+    if (enh == 3) {
+        return 3;
+    }
+    if (enh >= 1) {
+        return 2;
+    }
+    return 1;
+}
+inline void SetDynamicShadowsMode(int mode) noexcept {
+    auto& s = Get();
+    const int clamped = (mode <= 0) ? 0 : ((mode == 3) ? 3 : ((mode >= 2) ? 2 : 1));
+    s.effects[5].store(clamped > 0, std::memory_order_relaxed);
+    if (clamped > 0) {
+        s.dynamic_shadows_enhanced.store((clamped >= 2) ? clamped : 0, std::memory_order_relaxed);
+    }
+}
+/// Maps internal raster mode (`0=Off, 1=Default, 3=Balanced, 2=Full`) to logical UI order (`0..3`).
+inline int DynamicShadowsModeToUiIndex(int mode) noexcept {
+    if (mode <= 0) return 0;
+    if (mode == 1) return 1;
+    if (mode == 3) return 2;
+    return 3;
+}
+/// Maps logical UI order (`0=Off, 1=Default, 2=Enhanced Balanced, 3=Enhanced Full`) to internal mode.
+inline int DynamicShadowsUiIndexToMode(int ui_idx) noexcept {
+    if (ui_idx <= 0) return 0;
+    if (ui_idx == 1) return 1;
+    if (ui_idx == 2) return 3;
+    return 2;
+}
+inline const char* DynamicShadowsModeLogName(int mode) noexcept {
+    if (mode <= 0) return "Off";
+    if (mode == 1) return "Default";
+    if (mode == 3) return "Enhanced (Balanced)";
+    return "Enhanced (Full)";
+}
+/// Unified Dynamic Shadows UI index:
+///   0 = Off, 1 = Default, 2 = Enhanced (Balanced), 3 = Enhanced (Full),
+///   4 = RT Low (0.25x), 5 = RT Medium (0.50x), 6 = RT High (1.00x).
+[[nodiscard]] inline int EffectiveDynamicShadowsUiIndex() noexcept {
+    if (Get().shadow_quality.load(std::memory_order_relaxed) == 0) {
+        return 0;
+    }
+    const int rt = EffectiveRtShadowsMode();
+    if (rt > 0) {
+        return 3 + ClampRtShadowsMode(rt);
+    }
+    return DynamicShadowsModeToUiIndex(EffectiveDynamicShadowsMode());
+}
+inline void SetDynamicShadowsUiIndex(int ui_idx) noexcept {
+    const int c = (ui_idx < 0) ? 0 : (ui_idx > 6 ? 6 : ui_idx);
+    if (c <= 3) {
+        SetRtShadowsMode(0);
+        SetDynamicShadowsMode(DynamicShadowsUiIndexToMode(c));
+    } else {
+        SetRtShadowsMode(c - 3);
+    }
+}
+/// Raster CSM shadow add-ons: automatically disabled when Shadow Quality < Default or Hardware
+/// RT Shadows is active (RT Shadows natively provides physical penumbra and 3D contact shadows),
+/// while preserving the user's saved checkboxes for when Ray Tracing is turned Off.
+[[nodiscard]] inline bool EffectivePcssShadows() noexcept {
+    const auto& s = Get();
+    if (s.shadow_quality.load(std::memory_order_relaxed) < 2 || EffectiveRtShadowsMode() > 0) {
+        return false;
+    }
+    return s.pcss_shadows.load(std::memory_order_relaxed);
+}
+[[nodiscard]] inline bool EffectiveContactShadows() noexcept {
+    const auto& s = Get();
+    if (s.shadow_quality.load(std::memory_order_relaxed) < 2 || EffectiveRtShadowsMode() > 0) {
+        return false;
+    }
+    return s.contact_shadows.load(std::memory_order_relaxed);
+}
 /// Unified Reflections UI index:
-///   0 = Off, 1 = SSR Standard, 2 = SSR Ultra, 3 = RT Medium, 4 = RT High.
+///   0 = Off, 1 = SSR Standard, 2 = SSR Ultra, 3 = RT Low, 4 = RT Medium, 5 = RT High.
 [[nodiscard]] inline int EffectiveReflectionsUiIndex() noexcept {
     const int rt = EffectiveRtReflectionsMode();
     if (rt > 0) {
-        return (rt >= 2) ? 4 : 3;
+        return 2 + ClampRtReflectionsMode(rt);
     }
     const int ssr = EffectiveSsrMode();
     return (ssr <= 0) ? 0 : ((ssr >= 2) ? 2 : 1);
 }
 inline void SetReflectionsUiIndex(int ui_idx) noexcept {
-    const int c = (ui_idx < 0) ? 0 : (ui_idx > 4 ? 4 : ui_idx);
+    const int c = (ui_idx < 0) ? 0 : (ui_idx > 5 ? 5 : ui_idx);
     if (c == 0) {
         SetRtReflectionsMode(0);
         SetSsrMode(0);
@@ -1308,16 +1523,16 @@ inline void SetReflectionsUiIndex(int ui_idx) noexcept {
     }
 }
 /// Unified Global Illumination UI index:
-///   0 = Off, 1 = SSGI, 2 = RT-GI Medium, 3 = RT-GI High.
+///   0 = Off, 1 = SSGI, 2 = RT-GI Low, 3 = RT-GI Medium, 4 = RT-GI High.
 [[nodiscard]] inline int EffectiveGiUiIndex() noexcept {
     const int rt = EffectiveRtGiMode();
     if (rt > 0) {
-        return (rt >= 2) ? 3 : 2;
+        return 1 + ClampRtGiMode(rt);
     }
     return (EffectiveSsgiPercent() > 0) ? 1 : 0;
 }
 inline void SetGiUiIndex(int ui_idx) noexcept {
-    const int c = (ui_idx < 0) ? 0 : (ui_idx > 3 ? 3 : ui_idx);
+    const int c = (ui_idx < 0) ? 0 : (ui_idx > 4 ? 4 : ui_idx);
     if (c == 0) {
         SetRtGiMode(0);
         SetSsgiPercent(0);

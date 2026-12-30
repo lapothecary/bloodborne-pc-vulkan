@@ -43,6 +43,7 @@ const uint kLocalFlagZNegForward   = 1u << 2u;
 const uint kLocalFlagCheckerboard  = 1u << 3u;
 const uint kLocalFlagNoTrace       = 1u << 4u;
 const uint kLocalFlagCutoutOpaque  = 1u << 5u;
+const uint kLocalFlagQuarterRate   = 1u << 6u;
 
 struct GpuClusteredLight {
     vec4 pos_view_radius;      // .xyz = View-space pos, .w = radius
@@ -245,7 +246,12 @@ bool rt_candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, flo
 void main() {
     const uvec2 gid = gl_GlobalInvocationID.xy;
     uvec2 px = gid;
-    if ((u.flags & kLocalFlagCheckerboard) != 0u) {
+    if ((u.flags & kLocalFlagQuarterRate) != 0u) {
+        // Quarter-rate 2x2 Bayer dispatch `(width+1)/2 x (height+1)/2`: 25% rays, 0 untraced warps!
+        const uint bk = u.frame_idx & 3u;
+        const uvec2 q_off = uvec2((bk == 1u || bk == 2u) ? 1u : 0u, (bk >= 2u) ? 1u : 0u);
+        px = (gid << 1u) + q_off;
+    } else if ((u.flags & kLocalFlagCheckerboard) != 0u) {
         // TRUE half-width dispatch `(width+1)/2 x height`: 100% active RT threads, 0 untraced warps!
         const uint parity = u.frame_idx & 1u;
         px = uvec2((gid.x << 1u) | ((gid.y ^ parity) & 1u), gid.y);

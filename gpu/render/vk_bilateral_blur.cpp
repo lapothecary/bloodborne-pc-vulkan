@@ -238,7 +238,7 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
     //   - Off / Low (0..1): exact PS4 blur radius (1.0x).
     const int sq =
         std::clamp(BbSettings::Get().shadow_quality.load(std::memory_order_relaxed), 0, 4);
-    const bool pcss_on = BbSettings::Get().pcss_shadows.load(std::memory_order_relaxed);
+    const bool pcss_on = BbSettings::EffectivePcssShadows();
     if (sq >= 4 && !pcss_on) {
         return defer_or_elide_identity_copy();
     }

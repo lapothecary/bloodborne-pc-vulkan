@@ -9,8 +9,9 @@ precision highp int;
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-const uint kFlagHistValid   = 1u << 0u;
-const uint kFlagFullHalfRes = 1u << 1u;
+const uint kFlagHistValid      = 1u << 0u;
+const uint kFlagFullHalfRes    = 1u << 1u;
+const uint kFlagQuarterHalfRes = 1u << 3u;
 
 layout(set = 0, binding = 0, std140) uniform RtGiDenoiseUbo {
     vec4 reproject_row0;
@@ -93,8 +94,14 @@ void main() {
     }
 
     const bool full_half = (u.ctrl.x & kFlagFullHalfRes) != 0u;
-    const uint parity = u.ctrl.y & 1u;
-    const bool center_traced = full_half || (((px.x + px.y) & 1u) == parity);
+    const bool quarter_half = (u.ctrl.x & kFlagQuarterHalfRes) != 0u;
+    const uint phase4 = u.ctrl.y & 3u;
+    const uint parity = phase4 & 1u;
+    const uvec2 qp = uvec2((phase4 == 1u || phase4 == 2u) ? 1u : 0u, (phase4 >= 2u) ? 1u : 0u);
+    const bool center_traced =
+        full_half ? true
+                  : (quarter_half ? ((px.x & 1u) == qp.x && (px.y & 1u) == qp.y)
+                                  : (((px.x + px.y) & 1u) == parity));
 
     vec3 curr_rgb = vec3(0.0);
     vec3 m1_nb = vec3(0.0);
@@ -111,10 +118,29 @@ void main() {
         ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1),
         ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1)
     );
+    ivec2 q_taps[4];
+    if (quarter_half) {
+        const ivec2 ipx = ivec2(px);
+        if (center_traced) {
+            q_taps[0] = ipx + ivec2(-2, 0);
+            q_taps[1] = ipx + ivec2(2, 0);
+            q_taps[2] = ipx + ivec2(0, -2);
+            q_taps[3] = ipx + ivec2(0, 2);
+        } else {
+            const ivec2 base = (ipx & ~1) + ivec2(qp);
+            const int sx = (ipx.x >= base.x) ? 2 : -2;
+            const int sy = (ipx.y >= base.y) ? 2 : -2;
+            q_taps[0] = base;
+            q_taps[1] = base + ivec2(sx, 0);
+            q_taps[2] = base + ivec2(0, sy);
+            q_taps[3] = base + ivec2(sx, sy);
+        }
+    }
     const int n_taps = full_half ? 8 : 4;
     for (int i = 0; i < n_taps; ++i) {
-        const ivec2 np = clamp(ivec2(px) + offs[i], ivec2(0), ivec2(u.dims.xy) - ivec2(1));
-        if (!full_half && (((uint(np.x) + uint(np.y)) & 1u) != parity)) {
+        const ivec2 np = clamp(quarter_half ? q_taps[i] : (ivec2(px) + offs[i]),
+                               ivec2(0), ivec2(u.dims.xy) - ivec2(1));
+        if (!full_half && !quarter_half && (((uint(np.x) + uint(np.y)) & 1u) != parity)) {
             continue;
         }
         const vec2 nuv = (vec2(np) + 0.5) * u.inv_dims.xy;

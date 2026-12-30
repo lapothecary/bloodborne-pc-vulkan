@@ -39,6 +39,7 @@ const uint kMoonFlagCutoutOpaque = 1u << 6u;
 const uint kMoonFlagNoTrace      = 1u << 7u;
 const uint kMoonFlagHybridCsm    = 1u << 8u;
 const uint kMoonFlagNoCsmLitSkip = 1u << 9u;
+const uint kMoonFlagQuarterRate  = 1u << 10u;
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
 
@@ -286,7 +287,11 @@ uint classify_moon_csm(vec2 uv, float d, float ndotl) {
 void main() {
     const uvec2 gid = gl_GlobalInvocationID.xy;
     uvec2 px = gid;
-    if ((u.flags & kMoonFlagCheckerboard) != 0u) {
+    if ((u.flags & kMoonFlagQuarterRate) != 0u) {
+        const uint bk = u.frame_idx & 3u;
+        const uvec2 q_off = uvec2((bk == 1u || bk == 2u) ? 1u : 0u, (bk >= 2u) ? 1u : 0u);
+        px = (gid << 1u) + q_off;
+    } else if ((u.flags & kMoonFlagCheckerboard) != 0u) {
         const uint parity = u.frame_idx & 1u;
         px = uvec2((gid.x << 1u) | ((gid.y ^ parity) & 1u), gid.y);
     }

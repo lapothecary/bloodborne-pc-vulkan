@@ -57,7 +57,7 @@ static void TestPureCpuContractsAndBudget() {
     static_assert(sizeof(RtReflDebugPush) == 16u);
     static_assert(sizeof(RtReflGpuCounters) == 32u);
 
-    // 1. `BB_RT_REFLECTIONS` env override parser
+    // 1. `BB_RT_REFLECTIONS` env override parser (0=Off, 1=Low 0.25x, 2=Medium 0.50x, 3=High 1.00x)
     assert(ParseRtReflectionsEnvOverride(nullptr) == -1);
     assert(ParseRtReflectionsEnvOverride("") == -1);
     assert(ParseRtReflectionsEnvOverride("0") == 0);
@@ -65,13 +65,16 @@ static void TestPureCpuContractsAndBudget() {
     assert(ParseRtReflectionsEnvOverride("OFF") == 0);
     assert(ParseRtReflectionsEnvOverride("false") == 0);
     assert(ParseRtReflectionsEnvOverride("1") == 1);
-    assert(ParseRtReflectionsEnvOverride("medium") == 1);
-    assert(ParseRtReflectionsEnvOverride("hybrid") == 1);
+    assert(ParseRtReflectionsEnvOverride("low") == 1);
     assert(ParseRtReflectionsEnvOverride("2") == 2);
-    assert(ParseRtReflectionsEnvOverride("high") == 2);
-    assert(ParseRtReflectionsEnvOverride("full") == 2);
+    assert(ParseRtReflectionsEnvOverride("medium") == 2);
+    assert(ParseRtReflectionsEnvOverride("hybrid") == 2);
+    assert(ParseRtReflectionsEnvOverride("3") == 3);
+    assert(ParseRtReflectionsEnvOverride("high") == 3);
+    assert(ParseRtReflectionsEnvOverride("full") == 3);
 
     // 2. Legacy Hybrid SSR+RT diagnostic override resolution (default pure Adaptive Hardware RT!)
+    assert(ResolveRtReflHybridEnabled(RtReflectionsMode::Low, -1) == false);
     assert(ResolveRtReflHybridEnabled(RtReflectionsMode::Medium, -1) == false);
     assert(ResolveRtReflHybridEnabled(RtReflectionsMode::High, -1) == false);
     assert(ResolveRtReflHybridEnabled(RtReflectionsMode::Medium, 0) == false);

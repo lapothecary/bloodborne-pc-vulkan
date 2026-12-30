@@ -1732,7 +1732,9 @@ bool VkRtGiPass::ExecuteRtaoStage(const RtRtaoFrameInputs& in) {
     tubo.inv_full_ranges[1] = 1.0f / float(h);
     tubo.inv_full_ranges[2] = kRtGiDefaultAoRadiusM;
     tubo.inv_full_ranges[3] =
-        (in.also_rt_gi_mode >= 2) ? kRtGiDefaultMaxDistHighM : kRtGiDefaultMaxDistMedM;
+        (in.also_rt_gi_mode >= 3)
+            ? kRtGiDefaultMaxDistHighM
+            : ((in.also_rt_gi_mode == 2) ? kRtGiDefaultMaxDistMedM : kRtGiDefaultMaxDistLowM);
     tubo.dims[0] = half_w_;
     tubo.dims[1] = half_h_;
     tubo.dims[2] = w;
@@ -1740,8 +1742,10 @@ bool VkRtGiPass::ExecuteRtaoStage(const RtRtaoFrameInputs& in) {
     u32 tflags = 0u;
     if (want_fused_gi) {
         tflags |= kRtRtaoTraceFlagSaveGiHit;
-        if (in.also_rt_gi_mode >= 2) {
+        if (in.also_rt_gi_mode >= 3) {
             tflags |= kRtRtaoTraceFlagGiFullHalfRes;
+        } else if (in.also_rt_gi_mode == 1) {
+            tflags |= kRtRtaoTraceFlagGiQuarterHalfRes;
         }
     }
     if (has_bindless) {
@@ -2201,8 +2205,10 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     const u32 cur_g = gbuf_slot_;
     const u32 prev_g = gbuf_slot_ ^ 1u;
 
-    const RtGiMode gmode = (mode >= 2) ? RtGiMode::High : RtGiMode::Medium;
+    const RtGiMode gmode =
+        (mode >= 3) ? RtGiMode::High : ((mode == 2) ? RtGiMode::Medium : RtGiMode::Low);
     const bool full_half = (gmode == RtGiMode::High);
+    const bool quarter_half = (gmode == RtGiMode::Low);
     const RtGiDiagEnv& diag = GetRtGiDiagEnv();
 
     const bool has_bindless =
@@ -2254,6 +2260,8 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     u32 tflags = kRtGiTraceFlagMoonShadowRay;
     if (full_half) {
         tflags |= kRtGiTraceFlagFullHalfRes;
+    } else if (quarter_half) {
+        tflags |= kRtGiTraceFlagQuarterHalfRes | kRtGiTraceFlagCutoutOpaque;
     }
     if (use_fused_hit) {
         tflags |= kRtGiTraceFlagUseCachedGiHit;
@@ -2280,12 +2288,17 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     tubo.params0[3] = in.dir_d0_dword_offset;
     tubo.params1[0] = in.fog_d0_dword_offset;
     tubo.params1[1] = kPyramidMips - 1u;
-    tubo.params1[2] = (gmode == RtGiMode::High) ? 96u : 64u;
+    tubo.params1[2] = (gmode == RtGiMode::High)
+                          ? 96u
+                          : ((gmode == RtGiMode::Medium) ? 64u : 32u);
     tubo.params1[3] = frame_idx_ & 1u;
     const float baked_scale = BbSettings::EffectiveBakedLightmapScale();
     const float rt_replace_w = std::clamp(1.0f - baked_scale, 0.0f, 1.0f);
     tubo.tunings[0] = kRtGiDefaultAoRadiusM;
-    tubo.tunings[1] = (gmode == RtGiMode::High) ? kRtGiDefaultMaxDistHighM : kRtGiDefaultMaxDistMedM;
+    tubo.tunings[1] =
+        (gmode == RtGiMode::High)
+            ? kRtGiDefaultMaxDistHighM
+            : ((gmode == RtGiMode::Medium) ? kRtGiDefaultMaxDistMedM : kRtGiDefaultMaxDistLowM);
     // Hybrid mode (baked_scale = 1.0): zero sky-dome wash on top of Bloodborne's native IBL/DOL.
     // As baked_scale drops toward 0.0 (Pure RT lighting test), RT-GI smoothly takes over true
     // ray-traced Gothic midnight sky visibility (strictly decoupled from surface bounce_scale!).
@@ -2325,13 +2338,17 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     }
     if (full_half) {
         dflags |= kRtGiDenoiseFlagFullHalfRes;
+    } else if (quarter_half) {
+        dflags |= kRtGiDenoiseFlagQuarterHalfRes;
     }
     if (!diag.atrous_enabled) {
         dflags |= kRtGiDenoiseFlagSkipAtrous;
     }
-    const float max_hist = (gmode == RtGiMode::High) ? 24.0f : 28.0f;
+    const float max_hist = (gmode == RtGiMode::High)
+                               ? 24.0f
+                               : ((gmode == RtGiMode::Medium) ? 28.0f : 32.0f);
     dubo.ctrl[0] = dflags;
-    dubo.ctrl[1] = frame_idx_ & 1u;
+    dubo.ctrl[1] = frame_idx_ & 3u;
     std::memcpy(&dubo.ctrl[2], &cam_speed, sizeof(float));
     std::memcpy(&dubo.ctrl[3], &max_hist, sizeof(float));
     dubo.atrous[0] = 2.4f;
@@ -2529,7 +2546,7 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
                                          static_cast<u32>(mode) | (use_fused_hit ? 8u : 0u)),
                    [w, h, mode, use_fused_hit] {
                        return fmt::format("RT-GI ({}{}) {}x{} [VK_KHR_ray_query]",
-                                          mode >= 2 ? "High" : "Medium",
+                                          mode >= 3 ? "High" : (mode == 2 ? "Medium" : "Low"),
                                           use_fused_hit ? "/Fused" : "", w, h);
                    });
     }

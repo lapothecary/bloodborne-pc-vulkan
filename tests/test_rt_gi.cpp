@@ -59,7 +59,7 @@ static void TestPureCpuContractsAndBudget() {
     static_assert(sizeof(RtGiDebugPush) == 32u);
     static_assert(sizeof(RtGiGpuCounters) == 32u);
 
-    // 1. `BB_RT_GI` env override parser
+    // 1. `BB_RT_GI` env override parser (0=Off, 1=Low 0.25x, 2=Medium 0.50x, 3=High 1.00x)
     assert(ParseRtGiEnvOverride(nullptr) == -1);
     assert(ParseRtGiEnvOverride("") == -1);
     assert(ParseRtGiEnvOverride("0") == 0);
@@ -67,10 +67,12 @@ static void TestPureCpuContractsAndBudget() {
     assert(ParseRtGiEnvOverride("OFF") == 0);
     assert(ParseRtGiEnvOverride("false") == 0);
     assert(ParseRtGiEnvOverride("1") == 1);
-    assert(ParseRtGiEnvOverride("medium") == 1);
+    assert(ParseRtGiEnvOverride("low") == 1);
     assert(ParseRtGiEnvOverride("2") == 2);
-    assert(ParseRtGiEnvOverride("high") == 2);
-    assert(ParseRtGiEnvOverride("full") == 2);
+    assert(ParseRtGiEnvOverride("medium") == 2);
+    assert(ParseRtGiEnvOverride("3") == 3);
+    assert(ParseRtGiEnvOverride("high") == 3);
+    assert(ParseRtGiEnvOverride("full") == 3);
 
     // 2. Intensity clamping
     assert(std::fabs(ClampRtGiIntensity(0.0f) - 0.20f) < 1e-6f);

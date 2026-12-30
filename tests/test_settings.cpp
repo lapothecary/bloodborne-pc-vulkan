@@ -2354,26 +2354,182 @@ int main() {
 
     // Stage 3C+3D (v1.3.9-beta): Separated Hardware RTAO, unified Reflections/GI UI & standardized Debug Views.
     s.hw_rt_available.store(true, std::memory_order_release);
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetOff);
     BbSettings::SetAoMode(2);
-    s.ao_algo.store(3, std::memory_order_relaxed);
+    BbSettings::SetAoAlgorithm(3); // Auto-promotes Off -> Custom
+    assert(BbSettings::EffectiveRtPreset() == BbSettings::Values::RtPresetCustom);
     assert(BbSettings::EffectiveAoAlgorithm() == 3);
     assert(BbSettings::EffectiveRtaoEnabled());
     BbSettings::Save();
     assert(Read(path).find("ao_algo=rtao\n") != std::string::npos);
+    assert(Read(path).find("rt_preset=custom\n") != std::string::npos);
     s.ao_algo.store(1, std::memory_order_relaxed);
     BbSettings::Load();
     assert(s.ao_algo.load() == 3);
-    // Graceful non-RT fallback: RTAO falls back to VBAO when hw_rt_available is false.
+    assert(BbSettings::EffectiveRtPreset() == BbSettings::Values::RtPresetCustom);
+    // Graceful non-RT fallback: RTAO falls back to VBAO and preset falls back to Off when hw_rt_available is false.
     s.hw_rt_available.store(false, std::memory_order_release);
+    assert(BbSettings::EffectiveRtPreset() == BbSettings::Values::RtPresetOff);
+    assert(!BbSettings::IsRtPresetManaged());
     assert(BbSettings::EffectiveAoAlgorithm() == 1);
     assert(!BbSettings::EffectiveRtaoEnabled());
     s.hw_rt_available.store(true, std::memory_order_release);
 
-    // Unified Reflections UI index: 0=Off, 1=SSR Std, 2=SSR Ultra, 3=RT Med, 4=RT High
+    // Master Ray Tracing preset & locking contract (PT-1A):
+    // 1) Start from custom raster preferences; toggling Off -> Hybrid Low/Med/High -> Off MUST restore them untouched.
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetOff);
+    BbSettings::SetAoMode(2);
+    BbSettings::SetAoAlgorithm(2); // XeGTAO saved raster AO
+    BbSettings::SetDynamicShadowsMode(3); // Enhanced (Balanced) saved raster DynSh
+    BbSettings::SetReflectionsUiIndex(1); // SSR Standard saved raster Reflections
+    BbSettings::SetGiUiIndex(1);          // SSGI saved raster GI
+    s.shadow_quality.store(2, std::memory_order_relaxed);
+    assert(BbSettings::EffectiveRtPreset() == BbSettings::Values::RtPresetOff);
+    assert(!BbSettings::IsRtPresetManaged());
+    assert(BbSettings::EffectiveRtShadowsMode() == 0);
+    assert(BbSettings::EffectiveRtReflectionsMode() == 0);
+    assert(BbSettings::EffectiveRtGiMode() == 0);
+    assert(BbSettings::EffectiveAoAlgorithm() == 2);
+    assert(BbSettings::EffectiveDynamicShadowsMode() == 3);
+    assert(BbSettings::EffectiveSsrMode() == 1);
+    assert(BbSettings::EffectiveSsgiPercent() > 0);
+
+    // 2) Hybrid: Low (0.25x) -> RT Shadows Low, RT Reflections Low, RT-GI Low, XeGTAO, DynSh auto
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetHybridLow);
+    assert(BbSettings::EffectiveRtPreset() == BbSettings::Values::RtPresetHybridLow);
+    assert(BbSettings::IsRtPresetManaged());
+    assert(std::strcmp(BbSettings::RtPresetAutoLabel(BbSettings::Values::RtPresetHybridLow), "Auto: RT (Low)") == 0);
+    assert(BbSettings::EffectiveRtShadowsMode() == 1);
+    assert(BbSettings::EffectiveRtReflectionsMode() == 1);
+    assert(BbSettings::EffectiveReflectionsUiIndex() == 3);
+    assert(BbSettings::EffectiveSsrMode() == 0);
+    assert(BbSettings::EffectiveAoMode() == 2);
+    assert(BbSettings::EffectiveAoAlgorithm() == 2);
+    assert(!BbSettings::EffectiveRtaoEnabled());
+    assert(BbSettings::EffectiveRtGiMode() == 1);
+    assert(BbSettings::EffectiveSsgiPercent() == 0);
+    assert(BbSettings::EffectiveGiUiIndex() == 2);
+    assert(BbSettings::EffectiveDynamicShadowsMode() == 1);
+
+    // 3) Hybrid: Medium (0.50x) -> RT Shadows Med, RT Reflections Med, RTAO Fused, RT-GI Med
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetHybridMedium);
+    assert(BbSettings::IsRtPresetManaged());
+    assert(std::strcmp(BbSettings::RtPresetAutoLabel(BbSettings::Values::RtPresetHybridMedium), "Auto: RT (Medium)") == 0);
+    assert(BbSettings::EffectiveRtShadowsMode() == 2);
+    assert(BbSettings::EffectiveRtReflectionsMode() == 2);
+    assert(BbSettings::EffectiveReflectionsUiIndex() == 4);
+    assert(BbSettings::EffectiveAoAlgorithm() == 3);
+    assert(BbSettings::EffectiveRtaoEnabled());
+    assert(BbSettings::EffectiveRtGiMode() == 2);
+    assert(BbSettings::EffectiveGiUiIndex() == 3);
+
+    // 4) Hybrid: High (1.00x) -> RT Shadows High, RT Reflections High, RTAO Fused, RT-GI High
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetHybridHigh);
+    assert(BbSettings::IsRtPresetManaged());
+    assert(std::strcmp(BbSettings::RtPresetAutoLabel(BbSettings::Values::RtPresetHybridHigh), "Auto: RT (High)") == 0);
+    assert(BbSettings::EffectiveRtShadowsMode() == 3);
+    assert(BbSettings::EffectiveRtReflectionsMode() == 3);
+    assert(BbSettings::EffectiveReflectionsUiIndex() == 5);
+    assert(BbSettings::EffectiveAoAlgorithm() == 3);
+    assert(BbSettings::EffectiveRtGiMode() == 3);
+    assert(BbSettings::EffectiveGiUiIndex() == 4);
+    // Shadow Quality = Off must still suppress RT Shadows & Dynamic Shadows cleanly under managed presets.
+    s.shadow_quality.store(0, std::memory_order_relaxed);
+    assert(BbSettings::EffectiveRtShadowsMode() == 0);
+    assert(BbSettings::EffectiveDynamicShadowsMode() == 0);
+    assert(BbSettings::EffectiveRtReflectionsMode() == 3);
+    s.shadow_quality.store(2, std::memory_order_relaxed);
+
+    // 5) Persistence round-trip for Hybrid: High
+    BbSettings::Save();
+    assert(Read(path).find("rt_preset=hybrid_high\n") != std::string::npos);
+    s.rt_preset.store(BbSettings::Values::RtPresetOff, std::memory_order_relaxed);
+    BbSettings::Load();
+    assert(BbSettings::EffectiveRtPreset() == BbSettings::Values::RtPresetHybridHigh);
+
+    // 6) Returning Hybrid: High -> Off restores original saved raster settings untouched!
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetOff);
+    assert(!BbSettings::IsRtPresetManaged());
+    assert(BbSettings::EffectiveRtShadowsMode() == 0);
+    assert(BbSettings::EffectiveRtReflectionsMode() == 0);
+    assert(BbSettings::EffectiveRtGiMode() == 0);
+    assert(BbSettings::EffectiveAoAlgorithm() == 2);
+    assert(BbSettings::EffectiveDynamicShadowsMode() == 3);
+    assert(BbSettings::EffectiveSsrMode() == 1);
+    assert(BbSettings::EffectiveSsgiPercent() > 0);
+
+    // 7) Transitioning Managed (Hybrid: High) -> Custom seeds individual RT fields from Hybrid: High
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetHybridHigh);
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetCustom);
+    assert(!BbSettings::IsRtPresetManaged());
+    assert(BbSettings::EffectiveRtPreset() == BbSettings::Values::RtPresetCustom);
+    assert(BbSettings::EffectiveRtShadowsMode() == 3);
+    assert(BbSettings::EffectiveRtReflectionsMode() == 3);
+    assert(BbSettings::EffectiveAoAlgorithm() == 3);
+    assert(BbSettings::EffectiveRtGiMode() == 3);
+    // Turning Off from Custom guarantees 0 RT (including RTAO falling back cleanly to VBAO)
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetOff);
+    assert(BbSettings::EffectiveRtShadowsMode() == 0);
+    assert(BbSettings::EffectiveRtReflectionsMode() == 0);
+    assert(BbSettings::EffectiveRtGiMode() == 0);
+    assert(!BbSettings::EffectiveRtaoEnabled());
+    assert(BbSettings::EffectiveAoAlgorithm() == 1);
+
+    // 8) Legacy bbport.ini without `rt_preset` key auto-migrates to Custom when any RT key is enabled
+    {
+        std::ofstream legacy_ini(path, std::ios::trunc);
+        legacy_ini << "rt_shadows=high\nrt_reflections=low\nrt_gi=medium\n";
+    }
+    BbSettings::Load();
+    assert(BbSettings::EffectiveRtPreset() == BbSettings::Values::RtPresetCustom);
+    assert(BbSettings::EffectiveRtShadowsMode() == 3);
+    assert(BbSettings::EffectiveRtReflectionsMode() == 1);
+    assert(BbSettings::EffectiveRtGiMode() == 2);
+
+    // Reset back to Off before testing individual Unified Reflections/GI auto-promotion
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetOff);
+    BbSettings::SetRtShadowsMode(0);
+    BbSettings::SetRtReflectionsMode(0);
+    BbSettings::SetRtGiMode(0);
+    BbSettings::SetAoMode(1);
+    BbSettings::SetAoAlgorithm(1);
+
+    // Unified Dynamic Shadows UI index: 0=Off, 1=Default, 2=Enhanced(Bal), 3=Enhanced(Full),
+    // 4=RT Low, 5=RT Medium, 6=RT High; plus PCSS/Contact auto-disable under RT Shadows.
+    s.shadow_quality = 2;
+    s.pcss_shadows = true;
+    s.contact_shadows = true;
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetOff);
+    BbSettings::SetDynamicShadowsUiIndex(2); // Enhanced (Balanced)
+    assert(BbSettings::EffectiveDynamicShadowsUiIndex() == 2);
+    assert(BbSettings::EffectiveDynamicShadowsMode() == 3);
+    assert(BbSettings::EffectiveRtShadowsMode() == 0);
+    assert(BbSettings::EffectivePcssShadows() && BbSettings::EffectiveContactShadows());
+    BbSettings::SetDynamicShadowsUiIndex(4); // RT Low -> auto-promotes Off -> Custom
+    assert(BbSettings::EffectiveRtPreset() == BbSettings::Values::RtPresetCustom);
+    assert(BbSettings::EffectiveDynamicShadowsUiIndex() == 4);
+    assert(BbSettings::EffectiveRtShadowsMode() == 1);
+    assert(BbSettings::EffectiveDynamicShadowsMode() == 1); // Keeps guest light loop active (Default)
+    assert(!BbSettings::EffectivePcssShadows() && !BbSettings::EffectiveContactShadows());
+    BbSettings::SetDynamicShadowsUiIndex(6); // RT High
+    assert(BbSettings::EffectiveDynamicShadowsUiIndex() == 6);
+    assert(BbSettings::EffectiveRtShadowsMode() == 3);
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetOff); // Restores saved raster PCSS/Contact & Enhanced
+    assert(BbSettings::EffectiveDynamicShadowsUiIndex() == 2);
+    assert(BbSettings::EffectivePcssShadows() && BbSettings::EffectiveContactShadows());
+    s.pcss_shadows = false;
+    s.contact_shadows = false;
+    BbSettings::SetDynamicShadowsUiIndex(1);
+
+    // Unified Reflections UI index: 0=Off, 1=SSR Std, 2=SSR Ultra, 3=RT Low, 4=RT Med, 5=RT High
     BbSettings::SetReflectionsUiIndex(3);
+    assert(BbSettings::EffectiveRtPreset() == BbSettings::Values::RtPresetCustom);
     assert(BbSettings::EffectiveReflectionsUiIndex() == 3);
     assert(BbSettings::EffectiveRtReflectionsMode() == 1);
     assert(BbSettings::EffectiveSsrMode() == 0);
+    BbSettings::SetReflectionsUiIndex(5);
+    assert(BbSettings::EffectiveReflectionsUiIndex() == 5);
+    assert(BbSettings::EffectiveRtReflectionsMode() == 3);
     BbSettings::SetReflectionsUiIndex(2);
     assert(BbSettings::EffectiveReflectionsUiIndex() == 2);
     assert(BbSettings::EffectiveRtReflectionsMode() == 0);
@@ -2381,7 +2537,8 @@ int main() {
     BbSettings::SetReflectionsUiIndex(0);
     assert(BbSettings::EffectiveReflectionsUiIndex() == 0);
 
-    // Unified Global Illumination UI index: 0=Off, 1=SSGI, 2=RT-GI Med, 3=RT-GI High
+    // Unified Global Illumination UI index: 0=Off, 1=SSGI, 2=RT-GI Low, 3=RT-GI Med, 4=RT-GI High
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetOff);
     BbSettings::SetGiUiIndex(1);
     assert(BbSettings::EffectiveGiUiIndex() == 1);
     assert(s.ssgi_enabled.load());
@@ -2389,13 +2546,18 @@ int main() {
     BbSettings::SetUnifiedGiIntensityPercent(150);
     assert(BbSettings::EffectiveUnifiedGiIntensityPercent() == 150);
     BbSettings::SetGiUiIndex(2);
+    assert(BbSettings::EffectiveRtPreset() == BbSettings::Values::RtPresetCustom);
     assert(BbSettings::EffectiveGiUiIndex() == 2);
     assert(!s.ssgi_enabled.load());
     assert(BbSettings::EffectiveRtGiMode() == 1);
+    BbSettings::SetGiUiIndex(4);
+    assert(BbSettings::EffectiveGiUiIndex() == 4);
+    assert(BbSettings::EffectiveRtGiMode() == 3);
     BbSettings::SetUnifiedGiIntensityPercent(135);
     assert(BbSettings::EffectiveUnifiedGiIntensityPercent() == 135);
     BbSettings::SetGiUiIndex(0);
     assert(BbSettings::EffectiveGiUiIndex() == 0);
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetOff);
 
     // Standardized Debug View clamps: Shadows 0..4, RTAO 0..3, Reflections 0..4, RT-GI 0..4
     assert(BbSettings::ClampRtShadowsDebugMode(-1) == 0);

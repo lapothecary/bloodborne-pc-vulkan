@@ -26,8 +26,9 @@ namespace Vulkan {
 /// Player-facing Hardware RT-GI & RTAO preset (0 = Off -> strictly 0.00 ms & 0 B VRAM).
 enum class RtGiMode : u8 {
     Off = 0u,
-    Medium = 1u, ///< Half-Res 2x1 Checkerboard RT-GI + World-Space RTAO (1 cosine ray/traced px)
-    High = 2u,   ///< Full Half-Res RT-GI + 2-spp World-Space RTAO + Off-Screen Moon Shadow Ray
+    Low = 1u,    ///< Quarter-rate 2x2 Bayer Half-Res RT-GI (0.25x, fast opaque, 28 m reach)
+    Medium = 2u, ///< Half-Res 2x1 Checkerboard RT-GI (0.50x, 40 m reach)
+    High = 3u,   ///< Full Half-Res RT-GI (1.00x, 48 m reach, 96 LDS lights)
 };
 
 /// Standardized Developer Debug visualization modes (`Insert -> Developer Debug -> RT-GI Debug View`).
@@ -49,10 +50,11 @@ enum class RtaoDebugMode : u8 {
 };
 
 /// Bit flags for `RtRtaoTraceUbo::params[0]`.
-inline constexpr u32 kRtRtaoTraceFlagSaveGiHit = 1u << 0u;     ///< Save 64-bit RG32Uint hit for fused RT-GI
-inline constexpr u32 kRtRtaoTraceFlagGiFullHalfRes = 1u << 1u; ///< RT-GI High: save every half-res px
-inline constexpr u32 kRtRtaoTraceFlagHasBindless = 1u << 2u;   ///< Bindless Set 2 valid
-inline constexpr u32 kRtRtaoTraceFlagSkipRayQuery = 1u << 3u;  ///< `BB_RT_GI_TRACE=0` bisection
+inline constexpr u32 kRtRtaoTraceFlagSaveGiHit = 1u << 0u;        ///< Save 64-bit RG32Uint hit for fused RT-GI
+inline constexpr u32 kRtRtaoTraceFlagGiFullHalfRes = 1u << 1u;    ///< RT-GI High: save every half-res px
+inline constexpr u32 kRtRtaoTraceFlagHasBindless = 1u << 2u;      ///< Bindless Set 2 valid
+inline constexpr u32 kRtRtaoTraceFlagSkipRayQuery = 1u << 3u;     ///< `BB_RT_GI_TRACE=0` bisection
+inline constexpr u32 kRtRtaoTraceFlagGiQuarterHalfRes = 1u << 4u; ///< RT-GI Low: save 2x2 Bayer quarter of half-res
 
 /// Bit flags for `RtGiTraceUbo::params0[0]`.
 inline constexpr u32 kRtGiTraceFlagFullHalfRes = 1u << 0u;      ///< High: trace/shade every half-res pixel
@@ -63,11 +65,14 @@ inline constexpr u32 kRtGiTraceFlagHasClusterLights = 1u << 4u; ///< Live VkClus
 inline constexpr u32 kRtGiTraceFlagSkipRayQuery = 1u << 5u;     ///< `BB_RT_GI_TRACE=0` bisection
 inline constexpr u32 kRtGiTraceFlagMoonShadowRay = 1u << 6u;    ///< Short 36 m opaque Moon shadow ray on P_hit
 inline constexpr u32 kRtGiTraceFlagUseCachedGiHit = 1u << 7u;   ///< Fused RTAO+RT-GI: consume RG32Uint hit cache (0 primary rays!)
+inline constexpr u32 kRtGiTraceFlagQuarterHalfRes = 1u << 8u;   ///< Low: 2x2 Bayer quarter of half-res (0.25x)
+inline constexpr u32 kRtGiTraceFlagCutoutOpaque = 1u << 9u;     ///< Low: fast opaque ray flag (0 any-hit round-trips)
 
 /// Bit flags for `RtGiDenoiseUbo::ctrl[0]`.
 inline constexpr u32 kRtGiDenoiseFlagHistValid = 1u << 0u;
 inline constexpr u32 kRtGiDenoiseFlagFullHalfRes = 1u << 1u;
-inline constexpr u32 kRtGiDenoiseFlagSkipAtrous = 1u << 2u;    ///< `BB_RT_GI_ATROUS=0` bisection
+inline constexpr u32 kRtGiDenoiseFlagSkipAtrous = 1u << 2u;      ///< `BB_RT_GI_ATROUS=0` bisection
+inline constexpr u32 kRtGiDenoiseFlagQuarterHalfRes = 1u << 3u;  ///< Low: 2x2 Bayer quarter-half-res reconstruction
 
 /// Bit flags for `RtGiCompPush::flags`.
 inline constexpr u32 kRtGiCompFlagSplitRight = 1u << 2u; ///< Split debug: discard Left half (`uv.x < 0.5`)
@@ -82,12 +87,14 @@ inline constexpr float kRtGiDefaultAoRadiusM = 1.25f;
 /// Default GI bounce ray max reach in meters (covers full Oedon Chapel, Clocktower & Yharnam plazas).
 inline constexpr float kRtGiDefaultMaxDistHighM = 48.0f;
 inline constexpr float kRtGiDefaultMaxDistMedM = 40.0f;
+inline constexpr float kRtGiDefaultMaxDistLowM = 28.0f;
 
 /// Parses `BB_RT_GI` env var:
 ///   - unset / empty / invalid -> `-1` (use UI/INI setting)
 ///   - `0` / `off` / `false`   -> `0` (kill-switch: force Off)
-///   - `1` / `med` / `medium`  -> `1` (Medium)
-///   - `2` / `high` / `full`   -> `2` (High)
+///   - `1` / `low`             -> `1` (Low, 0.25x)
+///   - `2` / `med` / `medium`  -> `2` (Medium, 0.50x)
+///   - `3` / `high` / `full`   -> `3` (High, 1.00x)
 [[nodiscard]] inline int ParseRtGiEnvOverride(const char* raw) noexcept {
     if (!raw || raw[0] == '\0') {
         return -1;
@@ -96,13 +103,17 @@ inline constexpr float kRtGiDefaultMaxDistMedM = 40.0f;
         std::strcmp(raw, "OFF") == 0 || std::strcmp(raw, "false") == 0) {
         return 0;
     }
-    if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "med") == 0 ||
-        std::strcmp(raw, "medium") == 0 || std::strcmp(raw, "MEDIUM") == 0) {
+    if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "low") == 0 ||
+        std::strcmp(raw, "LOW") == 0) {
         return 1;
     }
-    if (std::strcmp(raw, "2") == 0 || std::strcmp(raw, "high") == 0 ||
-        std::strcmp(raw, "HIGH") == 0 || std::strcmp(raw, "full") == 0) {
+    if (std::strcmp(raw, "2") == 0 || std::strcmp(raw, "med") == 0 ||
+        std::strcmp(raw, "medium") == 0 || std::strcmp(raw, "MEDIUM") == 0) {
         return 2;
+    }
+    if (std::strcmp(raw, "3") == 0 || std::strcmp(raw, "high") == 0 ||
+        std::strcmp(raw, "HIGH") == 0 || std::strcmp(raw, "full") == 0) {
+        return 3;
     }
     char* end = nullptr;
     const long v = std::strtol(raw, &end, 10);
@@ -112,7 +123,7 @@ inline constexpr float kRtGiDefaultMaxDistMedM = 40.0f;
     if (v <= 0) {
         return 0;
     }
-    return (v >= 2) ? 2 : 1;
+    return (v >= 3) ? 3 : static_cast<int>(v);
 }
 
 /// Diagnostic runtime environment toggles for Stage 3C+3D profiling & bisection.

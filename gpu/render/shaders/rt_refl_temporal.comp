@@ -17,6 +17,7 @@ const uint kFlagHistValid      = 1u << 0u;
 const uint kFlagFullRes        = 1u << 1u;
 const uint kFlagParallaxReproj = 1u << 2u;
 const uint kFlagQuarterRough   = 1u << 3u;
+const uint kFlagQuarterAll     = 1u << 5u;
 const float kSpecScoreMin      = 0.24;
 
 layout(set = 0, binding = 0, std140) uniform RtReflDenoiseUbo {
@@ -123,12 +124,12 @@ vec3 tm_inv(vec3 c) {
     return c / max(1.0 - l, 0.035);
 }
 
-bool is_pixel_traced(ivec2 p, float g, bool full_res, bool q_rough, float q_split,
+bool is_pixel_traced(ivec2 p, float g, bool full_res, bool q_all, bool q_rough, float q_split,
                      uvec2 qp, uint parity) {
     if (full_res) {
         return true;
     }
-    if (q_rough && g < q_split) {
+    if (q_all || (q_rough && g < q_split)) {
         return (uint(p.x) & 1u) == qp.x && (uint(p.y) & 1u) == qp.y;
     }
     return ((uint(p.x + p.y)) & 1u) == parity;
@@ -185,6 +186,7 @@ void main() {
     const bool full_res = (u.ctrl.x & kFlagFullRes) != 0u;
     const bool parallax_on = (u.ctrl.x & kFlagParallaxReproj) != 0u;
     const bool q_rough = (u.ctrl.x & kFlagQuarterRough) != 0u;
+    const bool q_all = (u.ctrl.x & kFlagQuarterAll) != 0u;
     const uint phase4 = u.ctrl.y & 3u;
     const uint parity = phase4 & 1u;
     const uvec2 qp = uvec2((phase4 == 1u || phase4 == 2u) ? 1u : 0u, (phase4 >= 2u) ? 1u : 0u);
@@ -192,8 +194,8 @@ void main() {
     const float cam_speed = uintBitsToFloat(u.ctrl.z);
     const float max_hist = max(uintBitsToFloat(u.ctrl.w), 1.0);
 
-    const bool self_quarter = (!full_res && q_rough && gloss_x < q_split);
-    const bool is_traced = is_pixel_traced(ivec2(px), gloss_x, full_res, q_rough, q_split, qp, parity);
+    const bool self_quarter = (!full_res && (q_all || (q_rough && gloss_x < q_split)));
+    const bool is_traced = is_pixel_traced(ivec2(px), gloss_x, full_res, q_all, q_rough, q_split, qp, parity);
     const float inv_z_tol = 1.0 / max(z_c * 0.09, 0.16);
     // Roughness-adaptive normal exponent: prevents bumpy cobblestones (`dot=0.85`) from crushing
     // all neighbor weights to 0 while keeping smooth mirrors (`gloss >= 0.85`) crisp!
@@ -261,7 +263,7 @@ void main() {
         if (!passes_spec_gate(nuv, g_n)) {
             continue;
         }
-        if (!is_pixel_traced(np, g_n, full_res, q_rough, q_split, qp, parity)) {
+        if (!is_pixel_traced(np, g_n, full_res, q_all, q_rough, q_split, qp, parity)) {
             continue;
         }
         const float z_n = safe_linear_z(d_n);

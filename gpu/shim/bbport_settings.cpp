@@ -809,34 +809,57 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         }
     } else if (key == "volumetric_fog_intensity") {
         v.volumetric_fog_intensity = std::clamp(f, 0.00f, 3.00f);
+    } else if (key == "rt_preset") {
+        v.rt_preset_explicit = true;
+        if (value == "0" || value == "off" || value == "false") {
+            v.rt_preset = BbSettings::Values::RtPresetOff;
+        } else if (value == "1" || value == "hybrid_low" || value == "low") {
+            v.rt_preset = BbSettings::Values::RtPresetHybridLow;
+        } else if (value == "2" || value == "hybrid_medium" || value == "medium" || value == "med") {
+            v.rt_preset = BbSettings::Values::RtPresetHybridMedium;
+        } else if (value == "3" || value == "hybrid_high" || value == "high") {
+            v.rt_preset = BbSettings::Values::RtPresetHybridHigh;
+        } else if (value == "4" || value == "custom") {
+            v.rt_preset = BbSettings::Values::RtPresetCustom;
+        } else {
+            v.rt_preset = BbSettings::ClampRtPreset(i);
+        }
     } else if (key == "rt_shadows") {
         if (value == "0" || value == "off" || value == "false") {
             v.rt_shadows = 0;
-        } else if (value == "2" || value == "high") {
-            v.rt_shadows = 2;
-        } else if (value == "1" || value == "medium" || value == "on" || value == "true") {
+        } else if (value == "1" || value == "low") {
             v.rt_shadows = 1;
+        } else if (value == "2" || value == "medium" || value == "med" || value == "on" ||
+                   value == "true") {
+            v.rt_shadows = 2;
+        } else if (value == "3" || value == "high" || value == "full") {
+            v.rt_shadows = 3;
         } else {
             v.rt_shadows = BbSettings::ClampRtShadowsMode(i);
         }
     } else if (key == "rt_reflections") {
         if (value == "0" || value == "off" || value == "false") {
             v.rt_reflections = 0;
-        } else if (value == "2" || value == "high" || value == "full") {
-            v.rt_reflections = 2;
-        } else if (value == "1" || value == "medium" || value == "hybrid" || value == "on" ||
-                   value == "true") {
+        } else if (value == "1" || value == "low") {
             v.rt_reflections = 1;
+        } else if (value == "2" || value == "medium" || value == "med" || value == "hybrid" ||
+                   value == "on" || value == "true") {
+            v.rt_reflections = 2;
+        } else if (value == "3" || value == "high" || value == "full") {
+            v.rt_reflections = 3;
         } else {
             v.rt_reflections = BbSettings::ClampRtReflectionsMode(i);
         }
     } else if (key == "rt_gi") {
         if (value == "0" || value == "off" || value == "false") {
             v.rt_gi = 0;
-        } else if (value == "2" || value == "high" || value == "full") {
-            v.rt_gi = 2;
-        } else if (value == "1" || value == "medium" || value == "on" || value == "true") {
+        } else if (value == "1" || value == "low") {
             v.rt_gi = 1;
+        } else if (value == "2" || value == "medium" || value == "med" || value == "on" ||
+                   value == "true") {
+            v.rt_gi = 2;
+        } else if (value == "3" || value == "high" || value == "full") {
+            v.rt_gi = 3;
         } else {
             v.rt_gi = BbSettings::ClampRtGiMode(i);
         }
@@ -1481,6 +1504,8 @@ void Load() {
     v.menu_language = MenuLanguage::English;
     v.object_motion = true;
     v.object_motion_chosen = false;
+    v.rt_preset = Values::RtPresetOff;
+    v.rt_preset_explicit = false;
     SetFlyHotkey("");
     if (FILE* file = std::fopen(Path(), "r")) {
         char line[256];
@@ -1524,6 +1549,7 @@ void Load() {
         {"BB_HDR_DEBUG", "hdr_debug"},
         {"BB_PCSS_SHADOWS", "pcss_shadows"},
         {"BB_SSGI", "ssgi_enabled"},                {"BB_VOLUMETRIC_FOG", "volumetric_fog"},
+        {"BB_RT_PRESET", "rt_preset"},
         {"BB_RT_SHADOWS", "rt_shadows"},
         {"BB_RT_REFLECTIONS", "rt_reflections"},
         {"BB_RT_GI", "rt_gi"},
@@ -1556,6 +1582,37 @@ void Load() {
     for (const auto& [env, key] : env_keys) {
         if (const char* value = std::getenv(env)) {
             Set(v, key, value);
+        }
+    }
+    if (!v.rt_preset_explicit.load(std::memory_order_relaxed)) {
+        const bool any_rt_legacy =
+            (v.rt_shadows.load(std::memory_order_relaxed) > 0) ||
+            (v.rt_reflections.load(std::memory_order_relaxed) > 0) ||
+            (v.rt_gi.load(std::memory_order_relaxed) > 0) ||
+            (v.effects[3].load(std::memory_order_relaxed) &&
+             v.ssao_quality.load(std::memory_order_relaxed) &&
+             v.ao_algo.load(std::memory_order_relaxed) == 3);
+        if (any_rt_legacy) {
+            v.rt_preset.store(Values::RtPresetCustom, std::memory_order_relaxed);
+        }
+    }
+    {
+        const auto env_nonempty = [](const char* k) {
+            const char* e = std::getenv(k);
+            return e && e[0] != '\0';
+        };
+        if (!env_nonempty("BB_RT_PRESET")) {
+            const bool rt_env_override =
+                (env_nonempty("BB_RT_SHADOWS") &&
+                 v.rt_shadows.load(std::memory_order_relaxed) > 0) ||
+                (env_nonempty("BB_RT_REFLECTIONS") &&
+                 v.rt_reflections.load(std::memory_order_relaxed) > 0) ||
+                (env_nonempty("BB_RT_GI") && v.rt_gi.load(std::memory_order_relaxed) > 0) ||
+                (env_nonempty("BB_AO_ALGO") && v.ao_algo.load(std::memory_order_relaxed) == 3);
+            if (rt_env_override &&
+                v.rt_preset.load(std::memory_order_relaxed) == Values::RtPresetOff) {
+                v.rt_preset.store(Values::RtPresetCustom, std::memory_order_relaxed);
+            }
         }
     }
     const char* om_env = std::getenv("BB_OBJECT_MOTION");
@@ -2082,10 +2139,11 @@ void Save() {
                       double(std::clamp(v.volumetric_fog_intensity.load(), 0.00f, 3.00f)));
         put("volumetric_fog_intensity", vf_buf);
     }
-    put("rt_shadows", std::to_string(BbSettings::ClampRtShadowsMode(v.rt_shadows.load())));
+    put("rt_preset", BbSettings::RtPresetName(BbSettings::ClampRtPreset(v.rt_preset.load())));
+    put("rt_shadows", BbSettings::RtTierName(BbSettings::ClampRtShadowsMode(v.rt_shadows.load())));
     put("rt_reflections",
-        std::to_string(BbSettings::ClampRtReflectionsMode(v.rt_reflections.load())));
-    put("rt_gi", std::to_string(BbSettings::ClampRtGiMode(v.rt_gi.load())));
+        BbSettings::RtTierName(BbSettings::ClampRtReflectionsMode(v.rt_reflections.load())));
+    put("rt_gi", BbSettings::RtTierName(BbSettings::ClampRtGiMode(v.rt_gi.load())));
     {
         char gi_buf[16];
         std::snprintf(gi_buf, sizeof(gi_buf), "%.2f",

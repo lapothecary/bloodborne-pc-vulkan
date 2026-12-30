@@ -3348,7 +3348,7 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
         const int sq = std::clamp(settings.shadow_quality.load(std::memory_order_relaxed), 0, 4);
         u8 m = 0;
         if (BbSettings::EffectiveAoMode() >= 2)                       m |= 0x01u;
-        if (sq >= 2 && settings.contact_shadows.load(std::memory_order_relaxed)) m |= 0x02u;
+        if (BbSettings::EffectiveContactShadows())                    m |= 0x02u;
         static const bool native_sh_on = []() noexcept {
             const char* e = std::getenv("BB_NATIVE_SHADERS");
             return !e || e[0] != '0';
@@ -3356,8 +3356,8 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
         const int dyn_sh_mode = BbSettings::EffectiveDynamicShadowsMode();
         if (dyn_sh_mode >= 1 && native_sh_on)                         m |= 0x04u;
         if (settings.true_black_hdr.load(std::memory_order_relaxed))  m |= 0x08u;
-        if (sq >= 2 && settings.pcss_shadows.load(std::memory_order_relaxed))    m |= 0x10u;
-        if (settings.ssgi_enabled.load(std::memory_order_relaxed))    m |= 0x20u;
+        if (BbSettings::EffectivePcssShadows())                       m |= 0x10u;
+        if (BbSettings::EffectiveSsgiPercent() > 0)                   m |= 0x20u;
         if (sq == 0)                                                  m |= 0x40u;
         if (dyn_sh_mode >= 2)                                         m |= 0x80u;
         return m;

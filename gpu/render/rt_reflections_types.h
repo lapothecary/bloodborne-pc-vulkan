@@ -24,8 +24,9 @@ namespace Vulkan {
 /// Player-facing RT Reflections preset (0 = Off -> strictly 0.00 ms & 0 B VRAM).
 enum class RtReflectionsMode : u8 {
     Off = 0u,
-    Medium = 1u, ///< Hybrid SSR + Hardware RT (Hi-Z SSR first; RT fallback on misses/edges/disocclusion)
-    High = 2u,   ///< Full Hardware RT (`rayQueryEXT` on all glossy surfaces with GGX VNDF)
+    Low = 1u,    ///< Quarter-rate 2x2 Bayer (0.25x) all glossy + fast opaque rays + 20 m reach
+    Medium = 2u, ///< Adaptive RT (~0.50x: 2x1 mirrors + 2x2 rough wet stone) + 28 m reach
+    High = 3u,   ///< Full RT (1.00x: 2x1 all glossy + Moon shadow ray + cutout) + 38 m reach
 };
 
 /// Standardized Developer Debug visualization modes (`Insert -> Developer Debug -> RT Reflections Debug View`).
@@ -50,6 +51,7 @@ inline constexpr u32 kRtReflPreFlagFullRes = 1u << 0u;
 inline constexpr u32 kRtReflPreFlagHybridSsr = 1u << 1u;
 inline constexpr u32 kRtReflPreFlagCutoutOpaque = 1u << 2u;
 inline constexpr u32 kRtReflPreFlagQuarterRough = 1u << 3u;
+inline constexpr u32 kRtReflPreFlagQuarterAll = 1u << 4u; ///< Low: 2x2 Bayer quarter-rate on ALL glossy surfaces
 
 /// Bit flags for `RtReflTraceUbo::params0[0]`.
 inline constexpr u32 kRtReflTraceFlagHybridSsr = 1u << 0u;
@@ -78,6 +80,7 @@ inline constexpr u32 kRtReflDenoiseFlagFullRes = 1u << 1u;
 inline constexpr u32 kRtReflDenoiseFlagParallaxReproj = 1u << 2u;
 inline constexpr u32 kRtReflDenoiseFlagQuarterRough = 1u << 3u;
 inline constexpr u32 kRtReflDenoiseFlagSkipAtrous = 1u << 4u; ///< `BB_RT_REFL_ATROUS=0` bisection
+inline constexpr u32 kRtReflDenoiseFlagQuarterAll = 1u << 5u; ///< Low: 2x2 Bayer quarter-rate on ALL glossy surfaces
 
 /// Bit flags for `RtReflCompPush::flags`.
 inline constexpr u32 kRtReflCompFlagSpecAo = 1u << 0u;
@@ -92,12 +95,14 @@ inline constexpr u64 kRtReflVramBudget1440pBytes = 120ull * 1024ull * 1024ull;
 /// blood, marble, polished wood, leather & armor — cutting Astral Clocktower rays by ~60%!
 inline constexpr float kRtReflDefaultGlossMin = 0.42f;
 inline constexpr float kRtReflMediumGlossMin = 0.46f;
+inline constexpr float kRtReflLowGlossMin = 0.52f;
 
 /// Parses `BB_RT_REFLECTIONS` env var:
 ///   - unset / empty / invalid -> `-1` (use UI/INI setting)
 ///   - `0` / `off` / `false`   -> `0` (kill-switch: force Off)
-///   - `1` / `med` / `medium`  -> `1` (Medium Hybrid SSR+RT)
-///   - `2` / `high` / `full`   -> `2` (High Full RT)
+///   - `1` / `low`             -> `1` (Low, 0.25x quarter-rate)
+///   - `2` / `med` / `medium`  -> `2` (Medium Adaptive RT)
+///   - `3` / `high` / `full`   -> `3` (High Full RT)
 [[nodiscard]] inline int ParseRtReflectionsEnvOverride(const char* raw) noexcept {
     if (!raw || raw[0] == '\0') {
         return -1;
@@ -106,14 +111,18 @@ inline constexpr float kRtReflMediumGlossMin = 0.46f;
         std::strcmp(raw, "OFF") == 0 || std::strcmp(raw, "false") == 0) {
         return 0;
     }
-    if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "med") == 0 ||
-        std::strcmp(raw, "medium") == 0 || std::strcmp(raw, "MEDIUM") == 0 ||
-        std::strcmp(raw, "hybrid") == 0 || std::strcmp(raw, "HYBRID") == 0) {
+    if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "low") == 0 ||
+        std::strcmp(raw, "LOW") == 0) {
         return 1;
     }
-    if (std::strcmp(raw, "2") == 0 || std::strcmp(raw, "high") == 0 ||
-        std::strcmp(raw, "HIGH") == 0 || std::strcmp(raw, "full") == 0) {
+    if (std::strcmp(raw, "2") == 0 || std::strcmp(raw, "med") == 0 ||
+        std::strcmp(raw, "medium") == 0 || std::strcmp(raw, "MEDIUM") == 0 ||
+        std::strcmp(raw, "hybrid") == 0 || std::strcmp(raw, "HYBRID") == 0) {
         return 2;
+    }
+    if (std::strcmp(raw, "3") == 0 || std::strcmp(raw, "high") == 0 ||
+        std::strcmp(raw, "HIGH") == 0 || std::strcmp(raw, "full") == 0) {
+        return 3;
     }
     char* end = nullptr;
     const long v = std::strtol(raw, &end, 10);
@@ -123,7 +132,7 @@ inline constexpr float kRtReflMediumGlossMin = 0.46f;
     if (v <= 0) {
         return 0;
     }
-    return (v >= 2) ? 2 : 1;
+    return (v >= 3) ? 3 : static_cast<int>(v);
 }
 
 /// Parses optional binary diagnostic override (`-1` = preset default, `0` = off, `1` = on).

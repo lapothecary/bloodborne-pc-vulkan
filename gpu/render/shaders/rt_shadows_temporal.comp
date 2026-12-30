@@ -116,10 +116,13 @@ void main() {
     const bool write_gbuf = (u.flags & 4u) != 0u;
     const bool checkerboard = (u.flags & 8u) != 0u;
     const uint cb_parity = (u.flags >> 4u) & 1u;
+    const bool quarter_rate = (u.flags & 32u) != 0u;
+    const uint phase4 = (u.flags >> 6u) & 3u;
+    const uvec2 qp = uvec2((phase4 == 1u || phase4 == 2u) ? 1u : 0u, (phase4 >= 2u) ? 1u : 0u);
 
     uvec2 px;
     bool is_traced = true;
-    if (checkerboard) {
+    if (checkerboard && !quarter_rate) {
         // Zero-divergence 2-warp bijection within each 8x8 workgroup:
         //   - Warp 0 (lid 0..31):  all 32 freshly-traced pixels (diagonal 5-tap gather)
         //   - Warp 1 (lid 32..63): all 32 untraced pixels (bilateral 4-cardinal reconstruction)
@@ -133,6 +136,9 @@ void main() {
         px = gl_WorkGroupID.xy * 8u + uvec2(lx, ly);
     } else {
         px = gl_GlobalInvocationID.xy;
+        if (quarter_rate) {
+            is_traced = ((px.x & 1u) == qp.x) && ((px.y & 1u) == qp.y);
+        }
     }
 
     if (px.x >= u.width || px.y >= u.height) {
@@ -208,7 +214,7 @@ void main() {
     float hit_sum = 0.0;
     float hit_w = 0.0;
 
-    if (!checkerboard || is_traced) {
+    if ((!checkerboard && !quarter_rate) || is_traced) {
         const vec2 raw_c = textureLod(sampler2D(tex_raw, samp_point), uv, 0.0).rg;
         cur_vis = clamp(raw_c.x, 0.0, 1.0);
         cur_hit = decode_hit_norm(raw_c.y);
@@ -219,9 +225,10 @@ void main() {
             hit_sum = cur_hit;
             hit_w = 1.0;
         }
-        // 5-tap cross (full-res) or 5-tap diagonal (traced checkerboard pixel).
+        // 5-tap cross (full-res), diagonal (traced checkerboard), or stride-2 cross (traced quarter-rate).
         for (int k = 0; k < 4; ++k) {
-            const vec2 ofs = checkerboard ? kDiagOffsets[k] : kCardOffsets[k];
+            const vec2 ofs = quarter_rate ? (kCardOffsets[k] * 2.0)
+                                          : (checkerboard ? kDiagOffsets[k] : kCardOffsets[k]);
             const vec2 nuv = clamp(uv + ofs * inv_dim, vec2(0.0001), vec2(0.9999));
             const float nd = textureLod(sampler2D(tex_depth, samp_point), nuv, 0.0).r;
             if (nd >= 0.999999 || nd <= 0.0) {
@@ -243,11 +250,24 @@ void main() {
             }
         }
     } else {
-        // Untraced checkerboard pixel: bilateral reconstruction from 4 freshly-traced cardinals.
+        // Untraced checkerboard (4 cardinals) or quarter-rate (4 exact nearest traced 2x2 grid taps).
         float fb_vis = 0.0;
         float fb_cnt = 0.0;
+        ivec2 q_taps[4];
+        if (quarter_rate) {
+            const ivec2 base = (ipx & ~1) + ivec2(qp);
+            const int sx = (ipx.x >= base.x) ? 2 : -2;
+            const int sy = (ipx.y >= base.y) ? 2 : -2;
+            q_taps[0] = base;
+            q_taps[1] = base + ivec2(sx, 0);
+            q_taps[2] = base + ivec2(0, sy);
+            q_taps[3] = base + ivec2(sx, sy);
+        }
+        const ivec2 dim_max = ivec2(int(u.width) - 1, int(u.height) - 1);
         for (int k = 0; k < 4; ++k) {
-            const vec2 nuv = clamp(uv + kCardOffsets[k] * inv_dim, vec2(0.0001), vec2(0.9999));
+            const vec2 nuv = quarter_rate
+                                 ? ((vec2(clamp(q_taps[k], ivec2(0), dim_max)) + 0.5) * inv_dim)
+                                 : clamp(uv + kCardOffsets[k] * inv_dim, vec2(0.0001), vec2(0.9999));
             const float nd = textureLod(sampler2D(tex_depth, samp_point), nuv, 0.0).r;
             if (nd >= 0.999999 || nd <= 0.0) {
                 continue;
@@ -285,7 +305,7 @@ void main() {
     const float nb_mean = (w_sum > 1e-4) ? (m1 / w_sum) : cur_vis;
     const float nb_var = (w_sum > 1e-4) ? max(m2 / w_sum - nb_mean * nb_mean, 0.0) : 0.0;
     float nb_std = sqrt(nb_var);
-    if (checkerboard && !is_traced && u.mode != 0u) {
+    if ((checkerboard || quarter_rate) && !is_traced && u.mode != 0u) {
         nb_std = max(nb_std, 0.22);
     }
     const float nb_hit = (hit_w > 1e-4) ? clamp(hit_sum / hit_w, 0.0, 1.0) : 1.0;
@@ -299,9 +319,10 @@ void main() {
         const vec2 prev_h = textureLod(sampler2D(tex_prev_hist, samp_linear), prev_uv, 0.0).rg;
         const vec2 prev_m = textureLod(sampler2D(tex_prev_meta, samp_linear), prev_uv, 0.0).rg;
         const float prev_len = clamp(prev_m.y * 32.0, 1.0, u.max_history);
+        const bool subrate = checkerboard || quarter_rate;
         const float pad_v = (u.mode == 0u)
-                                ? (checkerboard ? 0.16 : 0.07)
-                                : (checkerboard ? 0.22 : 0.10);
+                                ? (subrate ? 0.16 : 0.07)
+                                : (subrate ? 0.22 : 0.10);
         const float clamp_lo = clamp(nb_mean - 2.3 * nb_std - pad_v, 0.0, 1.0);
         const float clamp_hi = clamp(nb_mean + 2.3 * nb_std + pad_v, 0.0, 1.0);
         const float prev_vis = clamp(prev_h.x, clamp_lo, clamp_hi);

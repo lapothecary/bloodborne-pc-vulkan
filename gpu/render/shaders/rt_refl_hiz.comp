@@ -21,6 +21,7 @@ const uint kPreFlagFullRes      = 1u << 0u;
 const uint kPreFlagHybridSsr    = 1u << 1u;
 const uint kPreFlagCutoutOpaque = 1u << 2u;
 const uint kPreFlagQuarterRough = 1u << 3u;
+const uint kPreFlagQuarterAll   = 1u << 4u;
 const float kMediumRoughSplitGloss = 0.68;
 const float kSpecScoreMin = 0.24;
 
@@ -93,6 +94,7 @@ void main() {
     const bool hybrid_ssr = (pc.flags & kPreFlagHybridSsr) != 0u;
     const bool cutout_opaque = (pc.flags & kPreFlagCutoutOpaque) != 0u;
     const bool quarter_rough = (pc.flags & kPreFlagQuarterRough) != 0u;
+    const bool quarter_all = (pc.flags & kPreFlagQuarterAll) != 0u;
     const uint phase4 = pc.parity & 3u;
     const uvec2 q_phase = uvec2((phase4 == 1u || phase4 == 2u) ? 1u : 0u, (phase4 >= 2u) ? 1u : 0u);
 
@@ -134,9 +136,11 @@ void main() {
                             max_g = max(max_g, g);
                             if (!hybrid_ssr) {
                                 bool is_traced = full_res || (((fp.x + fp.y) & 1u) == (phase4 & 1u));
-                                // Medium Adaptive RT: puddles/mirrors (`>= 0.68`) stay half-res checkerboard,
+                                // Low (0.25x): rotating 2x2 quarter-res on ALL glossy surfaces.
+                                // Medium (0.50x): puddles/mirrors (`>= 0.68`) stay half-res checkerboard,
                                 // while rough wet stone (`< 0.68`) compacts at rotating 2x2 quarter-res!
-                                if (is_traced && !full_res && quarter_rough && g < kMediumRoughSplitGloss) {
+                                if (is_traced && !full_res &&
+                                    (quarter_all || (quarter_rough && g < kMediumRoughSplitGloss))) {
                                     is_traced = ((fp.x & 1u) == q_phase.x && (fp.y & 1u) == q_phase.y);
                                 }
                                 if (is_traced) {

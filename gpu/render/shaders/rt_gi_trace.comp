@@ -40,6 +40,8 @@ const uint kFlagHasClusterLights = 1u << 4u;
 const uint kFlagSkipRayQuery     = 1u << 5u;
 const uint kFlagMoonShadowRay    = 1u << 6u;
 const uint kFlagUseCachedGiHit   = 1u << 7u;
+const uint kFlagQuarterHalfRes   = 1u << 8u;
+const uint kFlagCutoutOpaque     = 1u << 9u;
 
 struct GpuClusteredLight {
     vec4 pos_view_radius;      // +0x00: .xyz = View-space pos, .w = radius
@@ -351,7 +353,14 @@ void main() {
     const uvec2 hpx = gl_GlobalInvocationID.xy;
     const bool in_bounds = (hpx.x < u.dims.x && hpx.y < u.dims.y);
     const bool full_half = (u.params0.x & kFlagFullHalfRes) != 0u;
-    const bool is_traced = in_bounds && (full_half || (((hpx.x + hpx.y) & 1u) == (u.params1.w & 1u)));
+    const bool quarter_half = (u.params0.x & kFlagQuarterHalfRes) != 0u;
+    const uint q4 = u.params0.y & 3u;
+    const uvec2 qp = uvec2((q4 == 1u || q4 == 2u) ? 1u : 0u, (q4 >= 2u) ? 1u : 0u);
+    const bool is_traced =
+        in_bounds &&
+        (full_half ? true
+                   : (quarter_half ? ((hpx.x & 1u) == qp.x && (hpx.y & 1u) == qp.y)
+                                   : (((hpx.x + hpx.y) & 1u) == (u.params1.w & 1u))));
 
     if (in_bounds && !is_traced) {
         imageStore(dst_gi_src, ivec2(hpx), uvec4(0u));
@@ -445,8 +454,10 @@ void main() {
                     const float origin_bias = clamp(0.024 + z_c * 0.0022, 0.024, 0.16);
                     ray_orig = P_ws + N_geo * origin_bias + V_ws * (origin_bias * 0.22);
 
+                    const uint rq_flags =
+                        ((u.params0.x & kFlagCutoutOpaque) != 0u) ? gl_RayFlagsOpaqueEXT : gl_RayFlagsNoneEXT;
                     rayQueryEXT rq;
-                    rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsNoneEXT, 0xFFu,
+                    rayQueryInitializeEXT(rq, u_tlas, rq_flags, 0xFFu,
                                           ray_orig, 0.004, ray_dir, max_dist);
                     while (rayQueryProceedEXT(rq)) {
                         if (rayQueryGetIntersectionTypeEXT(rq, false) ==

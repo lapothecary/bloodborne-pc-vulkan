@@ -135,7 +135,7 @@ void VkGbufMdiPass::PrewarmPipelines(bool motion_mrt) {
         };
         (void)EnsureGraphicsPipelines(kMainGbufFormats, vk::Format::eD32SfloatS8Uint, motion_mrt,
                                       depth_prepass_env_enabled_);
-        if (BbSettings::Get().dynamic_shadows_enhanced.load(std::memory_order_relaxed) > 0) {
+        if (BbSettings::EffectiveDynamicShadowsMode() >= 2) {
             (void)EnsurePointLightHiZResources();
         }
     }

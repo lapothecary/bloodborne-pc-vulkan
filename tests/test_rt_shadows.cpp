@@ -52,7 +52,7 @@ static void TestPureCpuContractsAndMath() {
     static_assert(sizeof(RtShadowsDenoiseUbo) == 176u);
     static_assert(alignof(RtShadowsDenoiseUbo) == 16u);
 
-    // 1. `BB_RT_SHADOWS` env override parser
+    // 1. `BB_RT_SHADOWS` env override parser (0=Off, 1=Low 0.25x, 2=Medium 0.50x, 3=High 1.00x)
     assert(ParseRtShadowsEnvOverride(nullptr) == -1);
     assert(ParseRtShadowsEnvOverride("") == -1);
     assert(ParseRtShadowsEnvOverride("0") == 0);
@@ -60,13 +60,16 @@ static void TestPureCpuContractsAndMath() {
     assert(ParseRtShadowsEnvOverride("OFF") == 0);
     assert(ParseRtShadowsEnvOverride("false") == 0);
     assert(ParseRtShadowsEnvOverride("1") == 1);
-    assert(ParseRtShadowsEnvOverride("medium") == 1);
-    assert(ParseRtShadowsEnvOverride("on") == 1);
+    assert(ParseRtShadowsEnvOverride("low") == 1);
     assert(ParseRtShadowsEnvOverride("2") == 2);
-    assert(ParseRtShadowsEnvOverride("high") == 2);
+    assert(ParseRtShadowsEnvOverride("medium") == 2);
+    assert(ParseRtShadowsEnvOverride("on") == 2);
+    assert(ParseRtShadowsEnvOverride("3") == 3);
+    assert(ParseRtShadowsEnvOverride("high") == 3);
 
-    // 2. Per-pixel local RT ray budgets (`Medium = 1 RIS checkerboard`, `High = 2 Top-1 + RIS`)
+    // 2. Per-pixel local RT ray budgets (`Low/Medium = 1 RIS`, `High = 2 Top-1 + RIS`)
     assert(RtShadowsMaxLocalRaysPerPixel(RtShadowsMode::Off) == 0u);
+    assert(RtShadowsMaxLocalRaysPerPixel(RtShadowsMode::Low) == 1u);
     assert(RtShadowsMaxLocalRaysPerPixel(RtShadowsMode::Medium) == 1u);
     assert(RtShadowsMaxLocalRaysPerPixel(RtShadowsMode::High) == 2u);
 

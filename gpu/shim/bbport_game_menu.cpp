@@ -583,24 +583,39 @@ enum EffectsItemId : int {
     FxRtShadows = 20,     ///< Hardware Ray-Traced Shadows (Off / Medium / High)
     FxRtReflections = 21, ///< Hardware Ray-Traced Reflections (Off / Medium / High)
     FxRtGi = 22,          ///< Hardware RTAO + Hardware RT-GI (Off / Medium / High)
-    TotalEffectsItems = 23,
+    FxRayTracing = 23,    ///< Unified Ray Tracing master preset (Off / Hybrid Low-Med-High / Custom)
+    TotalEffectsItems = 24,
 };
 inline bool IsEffectsLightSlider(int item_idx) noexcept {
     return item_idx >= FxPlayerLight && item_idx <= FxTorchLight;
 }
+inline bool IsEffectsItemLockedByRtPreset(int item_idx) noexcept {
+    if (!BbSettings::IsRtPresetManaged()) {
+        return false;
+    }
+    return item_idx == FxSsao || item_idx == FxDynShadows || item_idx == FxRtShadows ||
+           item_idx == FxSsr || item_idx == FxRtGi;
+}
+inline bool IsEffectsRasterShadowAddonLocked(int item_idx) noexcept {
+    if (item_idx != FxPcss && item_idx != FxContactShadows) {
+        return false;
+    }
+    return BbSettings::Get().shadow_quality.load(std::memory_order_relaxed) < 2 ||
+           BbSettings::EffectiveRtShadowsMode() > 0;
+}
 inline int BuildVisibleEffectsList(int (&out)[TotalEffectsItems]) {
     int n = 0;
-    // 1) Lighting & Shadows
-    out[n++] = FxSsao;
-    out[n++] = FxDynShadows;
-    out[n++] = FxRtShadows;
-    out[n++] = FxPcss;
-    out[n++] = FxContactShadows;
-    out[n++] = FxSsr;  // Unified Reflections (Off / SSR Standard / SSR Ultra [/ RT Medium / RT High])
-    out[n++] = FxRtGi; // Unified Global Illumination (Off / SSGI [/ RT-GI Medium / RT-GI High])
+    // 1) Ray Tracing & Lighting (all 4 unified lighting pillars grouped contiguously right below Ray Tracing)
+    out[n++] = FxRayTracing; // Unified Ray Tracing preset (Off / Hybrid Low-Med-High / Custom)
+    out[n++] = FxSsao;       // Unified Ambient Occlusion (Off / Default / XeGTAO / VBAO / RTAO)
+    out[n++] = FxDynShadows; // Unified Dynamic Shadows (Off / Default / Enhanced / RT Low-Med-High)
+    out[n++] = FxSsr;        // Unified Reflections (Off / SSR Std-Ultra / RT Low-Med-High)
+    out[n++] = FxRtGi;       // Unified Global Illumination (Off / SSGI / RT-GI Low-Med-High)
     if (BbSettings::EffectiveGiUiIndex() > 0) {
         out[n++] = FxSsgi; // Unified GI Intensity slider (20..200%)
     }
+    out[n++] = FxPcss;
+    out[n++] = FxContactShadows;
     out[n++] = FxVolumetricFog;
     // 2) PostFX & Fire
     out[n++] = FxBloom;
@@ -628,9 +643,11 @@ inline int MaxEffectsScroll() {
     return std::max(0, ActiveEffectsItemCount() - EffectsSlotCount);
 }
 constexpr int MaxChoicesPerSlot = 24;
+constexpr int EffectsSlotChoiceStride = 10;
 constexpr int DefaultResetSentinel = -999;
 std::array<DynamicText, 1 + OutputSlots + 3 * ControlsSlotCount + 3 * DisplaySlotCount + 3 * EffectsSlotCount +
-                        ControlsSlotCount * MaxChoicesPerSlot + DisplaySlotCount * MaxChoicesPerSlot + EffectsSlotCount * 6>
+                        ControlsSlotCount * MaxChoicesPerSlot + DisplaySlotCount * MaxChoicesPerSlot +
+                        EffectsSlotCount * EffectsSlotChoiceStride>
     dynamic_texts{};
 constexpr u32 AutoText = DynamicBase;                                       ///< "Auto (21:9)"
 constexpr u32 OutputTexts = DynamicBase + 1;                                ///< the resolutions (OutputSlots)
@@ -4531,11 +4548,11 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
      "Off / Default (SSAO) / XeGTAO / VBAO / RTAO (hardware ray-traced 3D AO)",
      "Выкл / Стандарт (SSAO) / XeGTAO / VBAO / RTAO (аппаратное 3D затенение)", true},
     {"Dynamic Shadows", "Динамические тени",
-     "Off / Default / Enhanced (Balanced: player torch & static world lights) / Enhanced (Full: includes enemy torches)",
-     "Выкл / Стандарт / Баланс (факел игрока и статичные огни мира) / Полные (включая факелы врагов)", true},
+     "Off / Default / Enhanced (Balanced-Full) / RT Low (0.25x) / RT Medium (0.50x) / RT High (1.00x hardware RT)",
+     "Выкл / Стандарт / Улучшенные (Баланс-Полные) / RT Низкие (0.25x) / RT Средние (0.50x) / RT Высокие (1.00x RT)", true},
     {"Reflections", "Отражения",
-     "Specular reflections on puddles, wet stone, blood, and armor (Off / SSR Standard / SSR Ultra / RT Medium / RT High)",
-     "Отражения в лужах, мокром камне, крови и броне (Выкл / SSR Стандарт / SSR Ультра / RT Средние / RT Высокие)", false},
+     "Specular reflections on puddles, wet stone, blood, and armor (Off / SSR Standard / SSR Ultra / RT Low / RT Medium / RT High)",
+     "Отражения в лужах, мокром камне, крови и броне (Выкл / SSR Стандарт / SSR Ультра / RT Низкие / RT Средние / RT Высокие)", false},
     {"Bloom", "Свечение (Bloom)",
      "Bloom glow intensity (0% = Off, default 100%, range 0..250%, step 10%)",
      "Интенсивность свечения Bloom (0% — выкл, по умолч. 100%, диапазон 0..250%, шаг 10%)", true},
@@ -4577,16 +4594,20 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
      "Нативный объёмный туман Vulkan 1.3: лунные лучи и мягкое свечение костров и фонарей (Выкл / Лёгкий / Атмосферный)",
      false},
     {"RT Shadows", "RT Тени",
-     "Hardware ray-traced soft shadows for Moonlight and unlimited torches, bonfires, and lanterns (Off / Medium / High)",
-     "Аппаратные мягкие трассированные тени от Луны и всех факелов, костров и фонарей без лимита источников (Выкл / Средние / Высокие)",
+     "Hardware ray-traced soft shadows for Moonlight and unlimited torches, bonfires, and lanterns (Off / Low 0.25x / Medium 0.50x / High 1.00x)",
+     "Аппаратные мягкие трассированные тени от Луны и всех огней без лимита источников (Выкл / Низкие 0.25x / Средние 0.50x / Высокие 1.00x)",
      false},
     {"RT Reflections", "RT Отражения",
-     "Hardware ray-traced reflections on wet stone, puddles, blood, and armor with 360-degree off-screen geometry and fires (Off / Medium / High; replaces SSR)",
-     "Аппаратные трассированные отражения на мокром камне, в лужах, крови и броне на 360° за экраном (Выкл / Средние / Высокие; заменяет SSR)",
+     "Hardware ray-traced reflections on wet stone, puddles, blood, and armor with 360-degree off-screen geometry and fires (Off / Low / Medium / High; replaces SSR)",
+     "Аппаратные трассированные отражения на мокром камне, в лужах, крови и броне на 360° за экраном (Выкл / Низкие / Средние / Высокие; заменяет SSR)",
      false},
     {"Global Illumination", "Глобальное освещение",
-     "Indirect diffuse bounce lighting (Off / SSGI / RT-GI Medium / RT-GI High)",
-     "Отражённый рассеянный свет (Выкл / SSGI / RT-GI Среднее / RT-GI Высокое)",
+     "Indirect diffuse bounce lighting (Off / SSGI / RT-GI Low 0.25x / RT-GI Medium 0.50x / RT-GI High 1.00x)",
+     "Отражённый рассеянный свет (Выкл / SSGI / RT-GI Низкое 0.25x / RT-GI Среднее 0.50x / RT-GI Высокое 1.00x)",
+     false},
+    {"Ray Tracing", "Трассировка лучей",
+     "Hardware Ray Tracing preset (Off / Hybrid Low-Medium-High / Custom; auto-manages AO, Shadows, Reflections & GI)",
+     "Пресет аппаратной трассировки лучей (Выкл / Гибрид Низкий-Средний-Высокий / Пользовательский; автоматически настраивает AO, тени, отражения и GI)",
      false},
 };
 
@@ -4638,17 +4659,18 @@ bool GetEffectsItemActive(int item_idx) {
     case 2: return s.motion_blur_camera.load() > 0;
     case 3: return s.motion_blur_object.load() > 0;
     case 4: return BbSettings::EffectiveAoMode() > 0;
-    case 5: return BbSettings::EffectiveDynamicShadowsMode() > 0;
+    case 5: return BbSettings::EffectiveDynamicShadowsUiIndex() > 0;
     case 6: return BbSettings::EffectiveReflectionsUiIndex() > 0;
     case 7: return BbSettings::EffectiveBloomPercent() > 0;
     case 8: return BbSettings::EffectiveAoMode() >= 2;
-    case 9: return s.contact_shadows.load();
-    case 10: return s.pcss_shadows.load();
+    case 9: return BbSettings::EffectiveContactShadows();
+    case 10: return BbSettings::EffectivePcssShadows();
     case 11: return BbSettings::EffectiveGiUiIndex() > 0;
     case FxVolumetricFog: return BbSettings::EffectiveVolumetricFogMode() > 0;
     case FxRtShadows: return BbSettings::EffectiveRtShadowsMode() > 0;
     case FxRtReflections: return BbSettings::EffectiveRtReflectionsMode() > 0;
     case FxRtGi: return BbSettings::EffectiveGiUiIndex() > 0;
+    case FxRayTracing: return BbSettings::EffectiveRtPreset() != BbSettings::Values::RtPresetOff;
     case FxHeatHaze: return s.fire_heat_haze.load();
     case FxFireFlicker: return s.realistic_fire_flicker.load();
     case FxCaStyle: return s.native_ca_mode.load() != 0;
@@ -4761,6 +4783,10 @@ void SetEffectsItemActive(int item_idx, bool active, bool commit = true) {
         case FxRtGi:
             BbSettings::SetRtGiMode(active ? 1 : 0);
             break;
+        case FxRayTracing:
+            BbSettings::SetRtPreset(active ? BbSettings::Values::RtPresetHybridMedium
+                                           : BbSettings::Values::RtPresetOff);
+            break;
         case FxHeatHaze: s.fire_heat_haze = active; break;
         case FxFireFlicker: s.realistic_fire_flicker = active; break;
         case FxCaStyle: s.native_ca_mode = active ? 1 : 0; break;
@@ -4786,10 +4812,41 @@ int GetMotionBlurItemChoiceIdx(int item_idx) {
     return 0;
 }
 
+void SetRtManagedAutoValueDynamic(u32 id) {
+    const int p = BbSettings::EffectiveRtPreset();
+    SetDynamic(id, BbSettings::RtPresetAutoLabel(p, false), BbSettings::RtPresetAutoLabel(p, true));
+}
+
+void SetRtManagedHelpDynamic(u32 id, const char* active_en, const char* active_ru) {
+    const int p = BbSettings::EffectiveRtPreset();
+    const std::string en = fmt::format(
+        "Managed by Ray Tracing ({}): {}. Switch Ray Tracing to Off or Custom to adjust individually.",
+        BbSettings::RtPresetLabel(p, false), active_en);
+    const std::string ru = fmt::format(
+        "Управляется пресетом «Трассировка лучей» ({}): {}. Выберите Выкл или Пользовательский для ручной настройки.",
+        BbSettings::RtPresetLabel(p, true), active_ru);
+    SetDynamic(id, en.c_str(), ru.c_str());
+}
+
 void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_selected_idx) {
     out_choices.clear();
     const int item_idx = ResolveEffectsItem(slot);
-    const u32 base_id = EffectsSlotChoices + u32(slot * 6);
+    const u32 base_id = EffectsSlotChoices + u32(slot * EffectsSlotChoiceStride);
+    if (item_idx == FxRayTracing) {
+        if (!BbSettings::Get().hw_rt_available.load(std::memory_order_acquire)) {
+            SetDynamic(base_id + 0, "Off (No HW RT)", "Выкл (Нет HW RT)");
+            out_choices.push_back(base_id + 0);
+            out_selected_idx = 0;
+            return;
+        }
+        for (int k = 0; k < BbSettings::Values::RtPresetCount; ++k) {
+            SetDynamic(base_id + u32(k), BbSettings::RtPresetLabel(k, false),
+                       BbSettings::RtPresetLabel(k, true));
+            out_choices.push_back(base_id + u32(k));
+        }
+        out_selected_idx = BbSettings::EffectiveRtPreset();
+        return;
+    }
     if (item_idx == FxCaStyle) {
         SetDynamic(base_id + 0, "Default", "Стандарт");
         SetDynamic(base_id + 1, "Optical", "Оптическая");
@@ -4811,6 +4868,12 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         return;
     }
     if (item_idx == 4) {
+        if (IsEffectsItemLockedByRtPreset(item_idx)) {
+            SetRtManagedAutoValueDynamic(base_id + 0);
+            out_choices.push_back(base_id + 0);
+            out_selected_idx = 0;
+            return;
+        }
         const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
         SetDynamic(base_id + 0, "Off", "Выкл");
         SetDynamic(base_id + 1, "Default", "Стандарт");
@@ -4838,6 +4901,13 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
             out_selected_idx = 0;
             return;
         }
+        if (IsEffectsItemLockedByRtPreset(item_idx)) {
+            SetRtManagedAutoValueDynamic(base_id + 0);
+            out_choices.push_back(base_id + 0);
+            out_selected_idx = 0;
+            return;
+        }
+        const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
         SetDynamic(base_id + 0, "Off", "Выкл");
         SetDynamic(base_id + 1, "Default", "Стандарт");
         SetDynamic(base_id + 2, "Enhanced (Balanced)", "Улучшенные (Баланс)");
@@ -4846,11 +4916,25 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         out_choices.push_back(base_id + 1);
         out_choices.push_back(base_id + 2);
         out_choices.push_back(base_id + 3);
-        out_selected_idx =
-            BbSettings::DynamicShadowsModeToUiIndex(BbSettings::EffectiveDynamicShadowsMode());
+        if (hw_rt) {
+            SetDynamic(base_id + 4, "RT Low", "RT Низкие");
+            SetDynamic(base_id + 5, "RT Medium", "RT Средние");
+            SetDynamic(base_id + 6, "RT High", "RT Высокие");
+            out_choices.push_back(base_id + 4);
+            out_choices.push_back(base_id + 5);
+            out_choices.push_back(base_id + 6);
+        }
+        out_selected_idx = std::min(BbSettings::EffectiveDynamicShadowsUiIndex(),
+                                    static_cast<int>(out_choices.size()) - 1);
         return;
     }
     if (item_idx == 6) {
+        if (IsEffectsItemLockedByRtPreset(item_idx)) {
+            SetRtManagedAutoValueDynamic(base_id + 0);
+            out_choices.push_back(base_id + 0);
+            out_selected_idx = 0;
+            return;
+        }
         const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
         SetDynamic(base_id + 0, "Off", "Выкл");
         SetDynamic(base_id + 1, "SSR Standard", "SSR Стандарт");
@@ -4859,10 +4943,12 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         out_choices.push_back(base_id + 1);
         out_choices.push_back(base_id + 2);
         if (hw_rt) {
-            SetDynamic(base_id + 3, "RT Medium", "RT Средние");
-            SetDynamic(base_id + 4, "RT High", "RT Высокие");
+            SetDynamic(base_id + 3, "RT Low", "RT Низкие");
+            SetDynamic(base_id + 4, "RT Medium", "RT Средние");
+            SetDynamic(base_id + 5, "RT High", "RT Высокие");
             out_choices.push_back(base_id + 3);
             out_choices.push_back(base_id + 4);
+            out_choices.push_back(base_id + 5);
         }
         out_selected_idx = std::min(BbSettings::EffectiveReflectionsUiIndex(),
                                     static_cast<int>(out_choices.size()) - 1);
@@ -4891,12 +4977,20 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
             out_selected_idx = 0;
             return;
         }
+        if (IsEffectsItemLockedByRtPreset(item_idx)) {
+            SetRtManagedAutoValueDynamic(base_id + 0);
+            out_choices.push_back(base_id + 0);
+            out_selected_idx = 0;
+            return;
+        }
         SetDynamic(base_id + 0, "Off", "Выкл");
-        SetDynamic(base_id + 1, "Medium", "Средние");
-        SetDynamic(base_id + 2, "High", "Высокие");
+        SetDynamic(base_id + 1, "Low", "Низкие");
+        SetDynamic(base_id + 2, "Medium", "Средние");
+        SetDynamic(base_id + 3, "High", "Высокие");
         out_choices.push_back(base_id + 0);
         out_choices.push_back(base_id + 1);
         out_choices.push_back(base_id + 2);
+        out_choices.push_back(base_id + 3);
         out_selected_idx = BbSettings::EffectiveRtShadowsMode();
         return;
     }
@@ -4908,25 +5002,35 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
             return;
         }
         SetDynamic(base_id + 0, "Off", "Выкл");
-        SetDynamic(base_id + 1, "Medium (Adaptive RT)", "Средние (Быстрый RT)");
-        SetDynamic(base_id + 2, "High (Full RT)", "Высокие (Полный RT)");
+        SetDynamic(base_id + 1, "Low (0.25x RT)", "Низкие (0.25x RT)");
+        SetDynamic(base_id + 2, "Medium (0.50x RT)", "Средние (0.50x RT)");
+        SetDynamic(base_id + 3, "High (Full RT)", "Высокие (Полный RT)");
         out_choices.push_back(base_id + 0);
         out_choices.push_back(base_id + 1);
         out_choices.push_back(base_id + 2);
+        out_choices.push_back(base_id + 3);
         out_selected_idx = BbSettings::EffectiveRtReflectionsMode();
         return;
     }
     if (item_idx == FxRtGi) {
+        if (IsEffectsItemLockedByRtPreset(item_idx)) {
+            SetRtManagedAutoValueDynamic(base_id + 0);
+            out_choices.push_back(base_id + 0);
+            out_selected_idx = 0;
+            return;
+        }
         const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
         SetDynamic(base_id + 0, "Off", "Выкл");
         SetDynamic(base_id + 1, "SSGI", "SSGI");
         out_choices.push_back(base_id + 0);
         out_choices.push_back(base_id + 1);
         if (hw_rt) {
-            SetDynamic(base_id + 2, "RT-GI Medium", "RT-GI Среднее");
-            SetDynamic(base_id + 3, "RT-GI High", "RT-GI Высокое");
+            SetDynamic(base_id + 2, "RT-GI Low", "RT-GI Низкое");
+            SetDynamic(base_id + 3, "RT-GI Medium", "RT-GI Среднее");
+            SetDynamic(base_id + 4, "RT-GI High", "RT-GI Высокое");
             out_choices.push_back(base_id + 2);
             out_choices.push_back(base_id + 3);
+            out_choices.push_back(base_id + 4);
         }
         out_selected_idx = std::min(BbSettings::EffectiveGiUiIndex(),
                                     static_cast<int>(out_choices.size()) - 1);
@@ -4936,6 +5040,14 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         IsEffectsLightSlider(item_idx)) {
         // Rendered via native Scaleform `Widgets/Slider`.
         out_choices.push_back(EffectsSlotVal + u32(slot));
+        out_selected_idx = 0;
+        return;
+    }
+    if (IsEffectsRasterShadowAddonLocked(item_idx)) {
+        const bool by_rt = BbSettings::EffectiveRtShadowsMode() > 0;
+        SetDynamic(base_id + 0, by_rt ? "Off (RT)" : "Off (Shadows Off)",
+                   by_rt ? "Выкл (RT)" : "Выкл (Тени выкл)");
+        out_choices.push_back(base_id + 0);
         out_selected_idx = 0;
         return;
     }
@@ -4951,6 +5063,19 @@ void RefreshEffectsSlotTexts(int slot) {
     const auto& meta = EffectsItems[item_idx];
     SetDynamic(EffectsSlotName + u32(slot), meta.name_en, meta.name_ru);
     SetDynamic(EffectsSlotHelp + u32(slot), meta.help_en, meta.help_ru);
+    if (item_idx == FxRayTracing) {
+        if (!BbSettings::Get().hw_rt_available.load(std::memory_order_acquire)) {
+            SetDynamic(EffectsSlotHelp + u32(slot),
+                       "Requires a GPU with Vulkan hardware ray tracing (VK_KHR_ray_query)",
+                       "Требуется видеокарта с аппаратной трассировкой лучей (VK_KHR_ray_query)");
+            SetDynamic(EffectsSlotVal + u32(slot), "Off (No HW RT)", "Выкл (Нет HW RT)");
+            return;
+        }
+        const int p = BbSettings::EffectiveRtPreset();
+        SetDynamic(EffectsSlotVal + u32(slot), BbSettings::RtPresetLabel(p, false),
+                   BbSettings::RtPresetLabel(p, true));
+        return;
+    }
     if (item_idx == FxCaStyle) {
         const bool opt = BbSettings::Get().native_ca_mode.load(std::memory_order_relaxed) != 0;
         SetDynamic(EffectsSlotVal + u32(slot), opt ? "Optical" : "Default",
@@ -4965,6 +5090,12 @@ void RefreshEffectsSlotTexts(int slot) {
         return;
     }
     if (item_idx == 4) {
+        if (IsEffectsItemLockedByRtPreset(item_idx)) {
+            const char* ao_lbl = BbSettings::EffectiveAoLogName();
+            SetRtManagedHelpDynamic(EffectsSlotHelp + u32(slot), ao_lbl, ao_lbl);
+            SetRtManagedAutoValueDynamic(EffectsSlotVal + u32(slot));
+            return;
+        }
         const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
         const int ao_m = BbSettings::EffectiveAoMode();
         const int ao_a = BbSettings::EffectiveAoAlgorithm();
@@ -4984,19 +5115,32 @@ void RefreshEffectsSlotTexts(int slot) {
             SetDynamic(EffectsSlotVal + u32(slot), "Off (Shadows Off)", "Выкл (Тени выкл)");
             return;
         }
-        const int idx =
-            BbSettings::DynamicShadowsModeToUiIndex(BbSettings::EffectiveDynamicShadowsMode());
-        static constexpr const char* kEn[4] = {
-            "Off", "Default", "Enhanced (Balanced)", "Enhanced (Full)"};
-        static constexpr const char* kRu[4] = {
-            "Выкл", "Стандарт", "Улучшенные (Баланс)", "Улучшенные (Полные)"};
+        const int idx = std::clamp(BbSettings::EffectiveDynamicShadowsUiIndex(), 0, 6);
+        static constexpr const char* kEn[7] = {
+            "Off", "Default", "Enhanced (Balanced)", "Enhanced (Full)",
+            "RT Low", "RT Medium", "RT High"};
+        static constexpr const char* kRu[7] = {
+            "Выкл", "Стандарт", "Улучшенные (Баланс)", "Улучшенные (Полные)",
+            "RT Низкие", "RT Средние", "RT Высокие"};
+        if (IsEffectsItemLockedByRtPreset(item_idx)) {
+            SetRtManagedHelpDynamic(EffectsSlotHelp + u32(slot), kEn[idx], kRu[idx]);
+            SetRtManagedAutoValueDynamic(EffectsSlotVal + u32(slot));
+            return;
+        }
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
     if (item_idx == 6) {
-        const int idx = std::clamp(BbSettings::EffectiveReflectionsUiIndex(), 0, 4);
-        static constexpr const char* kEn[5] = {"Off", "SSR Standard", "SSR Ultra", "RT Medium", "RT High"};
-        static constexpr const char* kRu[5] = {"Выкл", "SSR Стандарт", "SSR Ультра", "RT Средние", "RT Высокие"};
+        const int idx = std::clamp(BbSettings::EffectiveReflectionsUiIndex(), 0, 5);
+        static constexpr const char* kEn[6] = {
+            "Off", "SSR Standard", "SSR Ultra", "RT Low", "RT Medium", "RT High"};
+        static constexpr const char* kRu[6] = {
+            "Выкл", "SSR Стандарт", "SSR Ультра", "RT Низкие", "RT Средние", "RT Высокие"};
+        if (IsEffectsItemLockedByRtPreset(item_idx)) {
+            SetRtManagedHelpDynamic(EffectsSlotHelp + u32(slot), kEn[idx], kRu[idx]);
+            SetRtManagedAutoValueDynamic(EffectsSlotVal + u32(slot));
+            return;
+        }
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
@@ -5022,9 +5166,14 @@ void RefreshEffectsSlotTexts(int slot) {
             SetDynamic(EffectsSlotVal + u32(slot), "Off (Shadows Off)", "Выкл (Тени выкл)");
             return;
         }
-        const int idx = std::clamp(BbSettings::EffectiveRtShadowsMode(), 0, 2);
-        static constexpr const char* kEn[3] = {"Off", "Medium", "High"};
-        static constexpr const char* kRu[3] = {"Выкл", "Средние", "Высокие"};
+        const int idx = std::clamp(BbSettings::EffectiveRtShadowsMode(), 0, 3);
+        static constexpr const char* kEn[4] = {"Off", "Low", "Medium", "High"};
+        static constexpr const char* kRu[4] = {"Выкл", "Низкие", "Средние", "Высокие"};
+        if (IsEffectsItemLockedByRtPreset(item_idx)) {
+            SetRtManagedHelpDynamic(EffectsSlotHelp + u32(slot), kEn[idx], kRu[idx]);
+            SetRtManagedAutoValueDynamic(EffectsSlotVal + u32(slot));
+            return;
+        }
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
@@ -5036,16 +5185,25 @@ void RefreshEffectsSlotTexts(int slot) {
             SetDynamic(EffectsSlotVal + u32(slot), "Off (No HW RT)", "Выкл (Нет HW RT)");
             return;
         }
-        const int idx = std::clamp(BbSettings::EffectiveRtReflectionsMode(), 0, 2);
-        static constexpr const char* kEn[3] = {"Off", "Medium (Adaptive RT)", "High (Full RT)"};
-        static constexpr const char* kRu[3] = {"Выкл", "Средние (Быстрый RT)", "Высокие (RT)"};
+        const int idx = std::clamp(BbSettings::EffectiveRtReflectionsMode(), 0, 3);
+        static constexpr const char* kEn[4] = {
+            "Off", "Low (0.25x RT)", "Medium (0.50x RT)", "High (Full RT)"};
+        static constexpr const char* kRu[4] = {
+            "Выкл", "Низкие (0.25x RT)", "Средние (0.50x RT)", "Высокие (RT)"};
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
     if (item_idx == FxRtGi) {
-        const int idx = std::clamp(BbSettings::EffectiveGiUiIndex(), 0, 3);
-        static constexpr const char* kEn[4] = {"Off", "SSGI", "RT-GI Medium", "RT-GI High"};
-        static constexpr const char* kRu[4] = {"Выкл", "SSGI", "RT-GI Среднее", "RT-GI Высокое"};
+        const int idx = std::clamp(BbSettings::EffectiveGiUiIndex(), 0, 4);
+        static constexpr const char* kEn[5] = {
+            "Off", "SSGI", "RT-GI Low", "RT-GI Medium", "RT-GI High"};
+        static constexpr const char* kRu[5] = {
+            "Выкл", "SSGI", "RT-GI Низкое", "RT-GI Среднее", "RT-GI Высокое"};
+        if (IsEffectsItemLockedByRtPreset(item_idx)) {
+            SetRtManagedHelpDynamic(EffectsSlotHelp + u32(slot), kEn[idx], kRu[idx]);
+            SetRtManagedAutoValueDynamic(EffectsSlotVal + u32(slot));
+            return;
+        }
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
@@ -5093,6 +5251,21 @@ void RefreshEffectsSlotTexts(int slot) {
         SetDynamic(EffectsSlotVal + u32(slot), lbl.c_str(), lbl.c_str());
         return;
     }
+    if (IsEffectsRasterShadowAddonLocked(item_idx)) {
+        const bool by_rt = BbSettings::EffectiveRtShadowsMode() > 0;
+        if (by_rt) {
+            SetDynamic(EffectsSlotHelp + u32(slot),
+                       "Automatically superseded by Hardware RT Shadows (soft penumbra & 3D contact shadows built-in)",
+                       "Автоматически заменено аппаратными RT-тенями (мягкая полутень и 3D контактные тени уже встроены)");
+            SetDynamic(EffectsSlotVal + u32(slot), "Off (RT)", "Выкл (RT)");
+        } else {
+            SetDynamic(EffectsSlotHelp + u32(slot),
+                       "Requires Shadow Quality >= Default (raise Shadow Quality in Graphics to enable)",
+                       "Требуется «Качество теней» не ниже Стандарт (повысьте в разделе «Графика»)");
+            SetDynamic(EffectsSlotVal + u32(slot), "Off (Shadows Off)", "Выкл (Тени выкл)");
+        }
+        return;
+    }
     const bool on = GetEffectsItemActive(item_idx);
     SetDynamic(EffectsSlotVal + u32(slot), on ? "On" : "Off", on ? "Вкл" : "Выкл");
 }
@@ -5101,6 +5274,9 @@ inline bool IsEffectsInlineOnOffToggle(int item_idx) noexcept {
     // Strictly pure 2-state Off / On toggles use inline `< Off / On >` ComboBox arrows;
     // multi-choice rows (Motion Blur, AO, Dynamic Shadows, SSR) and named modes (Aberration Style)
     // open the native pop-up selection box on Confirm (while also supporting quick Left/Right).
+    if (IsEffectsRasterShadowAddonLocked(item_idx)) {
+        return false;
+    }
     return item_idx == FxDof || item_idx == FxContactShadows || item_idx == FxPcss ||
            item_idx == FxHeatHaze || item_idx == FxFireFlicker;
 }
@@ -5201,6 +5377,33 @@ void InitEffectsPage(void* page) {
 
 void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
     const int item_idx = ResolveEffectsItem(slot);
+    if (item_idx == FxRayTracing) {
+        if (!BbSettings::Get().hw_rt_available.load(std::memory_order_acquire)) {
+            RefreshEffectsSlotTexts(slot);
+            UpdateEffectsSlotRowDisplay(row, slot);
+            return;
+        }
+        const int clamped = BbSettings::ClampRtPreset(choice_idx);
+        if (clamped != BbSettings::EffectiveRtPreset()) {
+            BbSettings::SetRtPreset(clamped);
+            SyncSsaoLegacyFlag();
+            SyncDynamicShadowsLegacyFlag();
+            SyncSsrLegacyFlag();
+            BbGuestHooks::ApplyGameEffects();
+            BbSettings::Save();
+            BbSysInfo::LogSettingsIfChanged();
+            RefreshEffectsPage();
+            return;
+        }
+        RefreshEffectsSlotTexts(slot);
+        UpdateEffectsSlotRowDisplay(row, slot);
+        return;
+    }
+    if (IsEffectsItemLockedByRtPreset(item_idx)) {
+        RefreshEffectsSlotTexts(slot);
+        UpdateEffectsSlotRowDisplay(row, slot);
+        return;
+    }
     if (item_idx == FxCaStyle) {
         const int target_mode = (choice_idx != 0) ? 1 : 0;
         auto& s = BbSettings::Get();
@@ -5233,6 +5436,7 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
         const int max_ao = hw_rt ? 4 : 3;
         const int clamped = std::clamp(choice_idx, 0, max_ao);
+        const int prev_preset = BbSettings::EffectiveRtPreset();
         const int prev_m = BbSettings::EffectiveAoMode();
         const int prev_a = BbSettings::EffectiveAoAlgorithm();
         const int prev_idx = (prev_m <= 0) ? 0
@@ -5243,13 +5447,17 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
                 BbSettings::SetAoMode(clamped);
             } else {
                 const int target_algo = (clamped == 4) ? 3 : ((clamped == 2) ? 2 : 1);
-                BbSettings::Get().ao_algo.store(target_algo, std::memory_order_relaxed);
+                BbSettings::SetAoAlgorithm(target_algo);
                 BbSettings::SetAoMode(2);
             }
             SyncSsaoLegacyFlag();
             BbGuestHooks::ApplyGameEffects();
             BbSettings::Save();
             BbSysInfo::LogSettingsIfChanged();
+            if (BbSettings::EffectiveRtPreset() != prev_preset) {
+                RefreshEffectsPage();
+                return;
+            }
         }
         RefreshEffectsSlotTexts(slot);
         UpdateEffectsSlotRowDisplay(row, slot);
@@ -5261,14 +5469,22 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
             UpdateEffectsSlotRowDisplay(row, slot);
             return;
         }
-        const int target_mode =
-            BbSettings::DynamicShadowsUiIndexToMode(std::clamp(choice_idx, 0, 3));
-        if (target_mode != BbSettings::EffectiveDynamicShadowsMode()) {
-            BbSettings::SetDynamicShadowsMode(target_mode);
+        const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
+        const int max_sh = hw_rt ? 6 : 3;
+        const int clamped = std::clamp(choice_idx, 0, max_sh);
+        const int prev_preset = BbSettings::EffectiveRtPreset();
+        const bool prev_rt_on = BbSettings::EffectiveRtShadowsMode() > 0;
+        if (clamped != BbSettings::EffectiveDynamicShadowsUiIndex()) {
+            BbSettings::SetDynamicShadowsUiIndex(clamped);
             SyncDynamicShadowsLegacyFlag();
             BbGuestHooks::ApplyGameEffects();
             BbSettings::Save();
             BbSysInfo::LogSettingsIfChanged();
+            const bool now_rt_on = BbSettings::EffectiveRtShadowsMode() > 0;
+            if (BbSettings::EffectiveRtPreset() != prev_preset || now_rt_on != prev_rt_on) {
+                RefreshEffectsPage();
+                return;
+            }
         }
         RefreshEffectsSlotTexts(slot);
         UpdateEffectsSlotRowDisplay(row, slot);
@@ -5276,13 +5492,18 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
     }
     if (item_idx == 6) {
         const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
-        const int max_r = hw_rt ? 4 : 2;
+        const int max_r = hw_rt ? 5 : 2;
         const int clamped = std::clamp(choice_idx, 0, max_r);
+        const int prev_preset = BbSettings::EffectiveRtPreset();
         if (clamped != BbSettings::EffectiveReflectionsUiIndex()) {
             BbSettings::SetReflectionsUiIndex(clamped);
             SyncSsrLegacyFlag();
             BbSettings::Save();
             BbSysInfo::LogSettingsIfChanged();
+            if (BbSettings::EffectiveRtPreset() != prev_preset) {
+                RefreshEffectsPage();
+                return;
+            }
         }
         RefreshEffectsSlotTexts(slot);
         UpdateEffectsSlotRowDisplay(row, slot);
@@ -5306,11 +5527,17 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
             UpdateEffectsSlotRowDisplay(row, slot);
             return;
         }
-        const int clamped = std::clamp(choice_idx, 0, 2);
+        const int clamped = std::clamp(choice_idx, 0, 3);
+        const int prev_preset = BbSettings::EffectiveRtPreset();
         if (clamped != BbSettings::EffectiveRtShadowsMode()) {
             BbSettings::SetRtShadowsMode(clamped);
+            BbGuestHooks::ApplyGameEffects();
             BbSettings::Save();
             BbSysInfo::LogSettingsIfChanged();
+            if (BbSettings::EffectiveRtPreset() != prev_preset) {
+                RefreshEffectsPage();
+                return;
+            }
         }
         RefreshEffectsSlotTexts(slot);
         UpdateEffectsSlotRowDisplay(row, slot);
@@ -5322,11 +5549,16 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
             UpdateEffectsSlotRowDisplay(row, slot);
             return;
         }
-        const int clamped = std::clamp(choice_idx, 0, 2);
+        const int clamped = std::clamp(choice_idx, 0, 3);
+        const int prev_preset = BbSettings::EffectiveRtPreset();
         if (clamped != BbSettings::EffectiveRtReflectionsMode()) {
             BbSettings::SetRtReflectionsMode(clamped);
             BbSettings::Save();
             BbSysInfo::LogSettingsIfChanged();
+            if (BbSettings::EffectiveRtPreset() != prev_preset) {
+                RefreshEffectsPage();
+                return;
+            }
         }
         RefreshEffectsSlotTexts(slot);
         UpdateEffectsSlotRowDisplay(row, slot);
@@ -5334,7 +5566,8 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
     }
     if (item_idx == FxRtGi) {
         const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
-        const int max_gi = hw_rt ? 3 : 1;
+        const int max_gi = hw_rt ? 4 : 1;
+        const int prev_preset = BbSettings::EffectiveRtPreset();
         const int prev_gi = BbSettings::EffectiveGiUiIndex();
         const int clamped = std::clamp(choice_idx, 0, max_gi);
         const bool vis_changed = (prev_gi > 0) != (clamped > 0);
@@ -5343,7 +5576,7 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
             BbSettings::Save();
             BbSysInfo::LogSettingsIfChanged();
         }
-        if (vis_changed) {
+        if (vis_changed || BbSettings::EffectiveRtPreset() != prev_preset) {
             RefreshEffectsPage();
             return;
         }
@@ -5458,6 +5691,20 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
 void StepEffectsSlotSetting(u8* row, int slot, int delta) {
     if (delta == 0) return;
     const int item_idx = ResolveEffectsItem(slot);
+    if (item_idx == FxRayTracing) {
+        if (!BbSettings::Get().hw_rt_available.load(std::memory_order_acquire)) {
+            return;
+        }
+        const int count = BbSettings::Values::RtPresetCount;
+        const int cur = BbSettings::EffectiveRtPreset();
+        const int next = (cur + (delta > 0 ? 1 : (count - 1))) % count;
+        PlayMenuStepSound();
+        ApplyEffectsSlotChoiceIndex(row, slot, next);
+        return;
+    }
+    if (IsEffectsItemLockedByRtPreset(item_idx) || IsEffectsRasterShadowAddonLocked(item_idx)) {
+        return;
+    }
     if (item_idx == FxCaStyle) {
         const int cur = (BbSettings::Get().native_ca_mode.load(std::memory_order_relaxed) != 0) ? 1 : 0;
         PlayMenuStepSound();
@@ -5488,16 +5735,17 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
         if (BbSettings::Get().shadow_quality.load(std::memory_order_relaxed) == 0) {
             return;
         }
-        const int cur =
-            BbSettings::DynamicShadowsModeToUiIndex(BbSettings::EffectiveDynamicShadowsMode());
-        const int next = (cur + (delta > 0 ? 1 : 3)) % 4;
+        const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
+        const int count = hw_rt ? 7 : 4;
+        const int cur = std::min(BbSettings::EffectiveDynamicShadowsUiIndex(), count - 1);
+        const int next = (cur + (delta > 0 ? 1 : (count - 1))) % count;
         PlayMenuStepSound();
         ApplyEffectsSlotChoiceIndex(row, slot, next);
         return;
     }
     if (item_idx == 6) {
         const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
-        const int count = hw_rt ? 5 : 3;
+        const int count = hw_rt ? 6 : 3;
         const int cur = std::min(BbSettings::EffectiveReflectionsUiIndex(), count - 1);
         const int next = (cur + (delta > 0 ? 1 : (count - 1))) % count;
         PlayMenuStepSound();
@@ -5506,7 +5754,7 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
     }
     if (item_idx == FxRtGi) {
         const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
-        const int count = hw_rt ? 4 : 2;
+        const int count = hw_rt ? 5 : 2;
         const int cur = std::min(BbSettings::EffectiveGiUiIndex(), count - 1);
         const int next = (cur + (delta > 0 ? 1 : (count - 1))) % count;
         PlayMenuStepSound();
@@ -5526,7 +5774,7 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
             return;
         }
         const int cur = BbSettings::EffectiveRtShadowsMode();
-        const int next = (cur + (delta > 0 ? 1 : 2)) % 3;
+        const int next = (cur + (delta > 0 ? 1 : 3)) % 4;
         PlayMenuStepSound();
         ApplyEffectsSlotChoiceIndex(row, slot, next);
         return;
@@ -5536,7 +5784,7 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
             return;
         }
         const int cur = BbSettings::EffectiveRtReflectionsMode();
-        const int next = (cur + (delta > 0 ? 1 : 2)) % 3;
+        const int next = (cur + (delta > 0 ? 1 : 3)) % 4;
         PlayMenuStepSound();
         ApplyEffectsSlotChoiceIndex(row, slot, next);
         return;
@@ -6229,8 +6477,12 @@ void ResetEffectsPageToDefaults() {
     s.ssgi_intensity = 1.00f;
     s.volumetric_fog.store(0, std::memory_order_relaxed);
     s.volumetric_fog_intensity.store(1.00f, std::memory_order_relaxed);
+    s.rt_preset.store(BbSettings::Values::RtPresetOff, std::memory_order_relaxed);
+    s.rt_preset_explicit.store(true, std::memory_order_relaxed);
     s.rt_shadows.store(0, std::memory_order_relaxed);
     s.rt_reflections.store(0, std::memory_order_relaxed);
+    s.rt_gi.store(0, std::memory_order_relaxed);
+    s.rt_gi_intensity.store(1.00f, std::memory_order_relaxed);
     s.player_light_intensity = 1.00f;
     s.coop_light_intensity = 1.00f;
     s.hand_lantern_intensity = 1.00f;
@@ -6636,11 +6888,18 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
             }
             return 0;
         }
-        // Multi-choice or non-On/Off Effects row (Aberration Style, Motion Blur, AO, Dynamic Shadows, SSR):
+        // Multi-choice or non-On/Off Effects row (Ray Tracing, Aberration Style, Motion Blur, AO,
+        // Dynamic Shadows, Reflections, RT Shadows, Global Illumination, Volumetric Fog):
         // opens native pop-up dropdown on Confirm and also supports quick Left/Right stepping.
         SyncEffectsSlotSliderWidget(row, slot, is_focused);
-        if (item_idx == FxDynShadows &&
-            BbSettings::Get().shadow_quality.load(std::memory_order_relaxed) == 0) {
+        const bool hw_rt = BbSettings::Get().hw_rt_available.load(std::memory_order_acquire);
+        const bool shadows_off =
+            BbSettings::Get().shadow_quality.load(std::memory_order_relaxed) == 0;
+        if (IsEffectsItemLockedByRtPreset(item_idx) ||
+            IsEffectsRasterShadowAddonLocked(item_idx) ||
+            (item_idx == FxRayTracing && !hw_rt) ||
+            (item_idx == FxDynShadows && shadows_off) ||
+            (item_idx == FxRtShadows && (!hw_rt || shadows_off))) {
             return 0;
         }
         if (row[0x3c0] != 0) {

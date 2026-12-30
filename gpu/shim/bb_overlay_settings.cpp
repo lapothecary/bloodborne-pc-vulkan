@@ -1040,8 +1040,58 @@ void DrawGraphicsAndQualitySection(BbSettings::Values& s) {
 
 void DrawEffectsAndLightingSection(BbSettings::Values& s) {
     ImGui::SeparatorText(BbSettings::MenuText("Effects & Lighting", "Эффекты и освещение"));
+    const bool hw_rt = s.hw_rt_available.load(std::memory_order_acquire);
+    const int cur_rt_preset = BbSettings::EffectiveRtPreset();
+    const bool rt_locked = BbSettings::IsRtPresetManaged();
+    const char* rt_auto_preview = BbSettings::MenuText(
+        BbSettings::RtPresetAutoLabel(cur_rt_preset, false),
+        BbSettings::RtPresetAutoLabel(cur_rt_preset, true));
+    auto rt_locked_detail = [&](char (&buf)[256], const char* active_en, const char* active_ru) -> const char* {
+        std::snprintf(
+            buf, sizeof(buf),
+            BbSettings::MenuText(
+                "Managed by Ray Tracing (%s): %s. Switch Ray Tracing to Off or Custom to adjust individually.",
+                "Управляется пресетом «Трассировка лучей» (%s): %s. Выберите Выкл или Пользовательский для ручной настройки."),
+            BbSettings::MenuText(BbSettings::RtPresetLabel(cur_rt_preset, false),
+                                 BbSettings::RtPresetLabel(cur_rt_preset, true)),
+            BbSettings::MenuText(active_en, active_ru));
+        return buf;
+    };
     {
-        const bool hw_rt = s.hw_rt_available.load(std::memory_order_acquire);
+        const char* rt_preset_preview =
+            !hw_rt ? BbSettings::MenuText("Off (Unsupported on this GPU)",
+                                          "Выкл (Не поддерживается GPU)")
+                   : BbSettings::MenuText(BbSettings::RtPresetLabel(cur_rt_preset, false),
+                                          BbSettings::RtPresetLabel(cur_rt_preset, true));
+        ImGui::BeginDisabled(!hw_rt);
+        if (ImGui::BeginCombo(
+                BbSettings::MenuText("Ray Tracing", "Трассировка лучей"),
+                rt_preset_preview)) {
+            for (int k = 0; k < BbSettings::Values::RtPresetCount; ++k) {
+                const char* lbl = BbSettings::MenuText(
+                    BbSettings::RtPresetLabel(k, false), BbSettings::RtPresetLabel(k, true));
+                if (ImGui::Selectable(lbl, cur_rt_preset == k)) {
+                    BbSettings::SetRtPreset(k);
+                    BbGuestHooks::ApplyGameEffects();
+                    BbSettings::Save();
+                    BbSysInfo::LogSettingsIfChanged();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        Hint(BbSettings::MenuText(
+            "Unified hardware Ray Tracing preset. Off: 0.00 ms / 0 B RT VRAM and restores your saved "
+            "raster settings. Hybrid Low (0.25x): RT Shadows Low + RT Reflections Low + RT-GI Low + "
+            "XeGTAO. Hybrid Medium (0.50x): RT Shadows Med + RT Reflections Med + RT-GI Med + Fused "
+            "RTAO. Hybrid High (1.00x): Full RT Shadows/Reflections/RT-GI + Fused RTAO. Custom: "
+            "unlocks every individual RT and raster setting.",
+            "Единый пресет аппаратной трассировки лучей. Выкл: 0.00 мс / 0 Б VRAM и возвращает ваши "
+            "обычные настройки. Гибрид Низкий (0.25x): RT Тени + RT Отражения + RT-GI (все Low) + "
+            "XeGTAO. Гибрид Средний (0.50x): RT Тени + RT Отражения + RT-GI (Сред.) + RTAO. Гибрид "
+            "Высокий (1.00x): максимальный Hybrid RT. Пользовательский: разблокирует все настройки."));
+    }
+    {
         const char* ao_labels[5] = {
             BbSettings::MenuText("Off", "Выкл"),
             BbSettings::MenuText("Default", "Стандарт"),
@@ -1058,9 +1108,11 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
         } else if (ao_mode >= 2) {
             cur_ui = (ao_algo == 3 && hw_rt) ? 4 : ((ao_algo == 2) ? 2 : 3);
         }
+        const char* ao_preview = rt_locked ? rt_auto_preview : ao_labels[cur_ui];
+        ImGui::BeginDisabled(rt_locked);
         if (ImGui::BeginCombo(
                 BbSettings::MenuText("Ambient occlusion", "Затенение (AO)"),
-                ao_labels[cur_ui])) {
+                ao_preview)) {
             for (int k = 0; k < ao_count; ++k) {
                 if (ImGui::Selectable(ao_labels[k], cur_ui == k)) {
                     if (k == 0) {
@@ -1069,7 +1121,7 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
                         BbSettings::SetAoMode(1);
                     } else {
                         const int target_algo = (k == 4) ? 3 : ((k == 2) ? 2 : 1);
-                        BbSettings::Get().ao_algo.store(target_algo, std::memory_order_relaxed);
+                        BbSettings::SetAoAlgorithm(target_algo);
                         BbSettings::SetAoMode(2);
                     }
                     BbGuestHooks::ApplyGameEffects();
@@ -1079,37 +1131,45 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
             }
             ImGui::EndCombo();
         }
-        Hint(BbSettings::MenuText(
-            "Off: disables AO. Default: original lightweight SSAO. XeGTAO: fast full-resolution "
-            "horizon AO. VBAO: physically based thickness AO. RTAO: hardware ray-traced 3D ambient "
-            "occlusion writing natively into Bloodborne's PBR AO buffer (deep hood/collar shading, "
-            "zero screen-edge fade; shares rays at 0.00 ms extra BVH cost when RT-GI is also on).",
-            "Выкл: отключает AO. Стандарт: оригинальный лёгкий SSAO. XeGTAO: быстрый полноразмерный "
-            "горизонтный AO. VBAO: физический AO с учётом толщины. RTAO: аппаратный 3D AO с записью "
-            "в родной PBR-буфер движка (глубокая тень под капюшоном и воротником, 0 пропадания у краёв "
-            "экрана; при включённом RT-GI делит один луч за 0.00 мс лишней трассировки)."));
+        ImGui::EndDisabled();
+        char ao_hint_buf[256];
+        Hint(rt_locked
+                 ? rt_locked_detail(ao_hint_buf, BbSettings::EffectiveAoLogName(),
+                                    BbSettings::EffectiveAoLogName())
+                 : BbSettings::MenuText(
+                       "Off: disables AO. Default: original lightweight SSAO. XeGTAO: fast full-resolution "
+                       "horizon AO. VBAO: physically based thickness AO. RTAO: hardware ray-traced 3D ambient "
+                       "occlusion writing natively into Bloodborne's PBR AO buffer (deep hood/collar shading, "
+                       "zero screen-edge fade; shares rays at 0.00 ms extra BVH cost when RT-GI is also on).",
+                       "Выкл: отключает AO. Стандарт: оригинальный лёгкий SSAO. XeGTAO: быстрый полноразмерный "
+                       "горизонтный AO. VBAO: физический AO с учётом толщины. RTAO: аппаратный 3D AO с записью "
+                       "в родной PBR-буфер движка (глубокая тень под капюшоном и воротником, 0 пропадания у краёв "
+                       "экрана; при включённом RT-GI делит один луч за 0.00 мс лишней трассировки)."));
     }
     {
-        const char* dyn_labels[4] = {
+        const char* dyn_labels[7] = {
             BbSettings::MenuText("Off", "Выкл"),
             BbSettings::MenuText("Default", "Стандарт"),
             BbSettings::MenuText("Enhanced (Balanced)", "Улучшенные (Баланс)"),
             BbSettings::MenuText("Enhanced (Full)", "Улучшенные (Полные)"),
+            BbSettings::MenuText("RT Low (0.25x Quarter-Rate RT)", "RT Низкие (0.25x RT)"),
+            BbSettings::MenuText("RT Medium (0.50x Half-Width RT)", "RT Средние (0.50x RT)"),
+            BbSettings::MenuText("RT High (1.00x Full-Res RT)", "RT Высокие (1.00x Полный RT)"),
         };
         const bool shadows_off = (s.shadow_quality.load(std::memory_order_relaxed) == 0);
-        const int cur_mode = BbSettings::EffectiveDynamicShadowsMode();
-        const int cur_ui = BbSettings::DynamicShadowsModeToUiIndex(cur_mode);
+        const int dyn_count = hw_rt ? 7 : 4;
+        const int cur_ui = std::min(BbSettings::EffectiveDynamicShadowsUiIndex(), dyn_count - 1);
         const char* preview_lbl =
             shadows_off
                 ? BbSettings::MenuText("Off (Shadow Quality: Off)", "Выкл (Качество теней: Выкл)")
-                : dyn_labels[cur_ui];
-        ImGui::BeginDisabled(shadows_off);
+                : (rt_locked ? rt_auto_preview : dyn_labels[cur_ui]);
+        ImGui::BeginDisabled(shadows_off || rt_locked);
         if (ImGui::BeginCombo(
-                BbSettings::MenuText("Dynamic light shadows", "Тени от динамических источников"),
+                BbSettings::MenuText("Dynamic shadows", "Динамические тени"),
                 preview_lbl)) {
-            for (int k = 0; k < 4; ++k) {
+            for (int k = 0; k < dyn_count; ++k) {
                 if (ImGui::Selectable(dyn_labels[k], cur_ui == k)) {
-                    BbSettings::SetDynamicShadowsMode(BbSettings::DynamicShadowsUiIndexToMode(k));
+                    BbSettings::SetDynamicShadowsUiIndex(k);
                     BbGuestHooks::ApplyGameEffects();
                     BbSettings::Save();
                     BbSysInfo::LogSettingsIfChanged();
@@ -1118,92 +1178,41 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
             ImGui::EndCombo();
         }
         ImGui::EndDisabled();
+        char dyn_hint_buf[256];
         if (shadows_off) {
             Hint(BbSettings::MenuText(
                 "Disabled while Shadow quality is set to Off. Raise Shadow quality above Off to re-enable "
-                "your saved Dynamic light shadows mode.",
+                "your saved Dynamic shadows mode.",
                 "Отключено, пока «Качество теней» стоит в положении «Выкл». Повысьте «Качество теней», "
                 "чтобы вернуть сохранённый режим динамических теней."));
+        } else if (rt_locked) {
+            Hint(rt_locked_detail(dyn_hint_buf, dyn_labels[cur_ui], dyn_labels[cur_ui]));
         } else {
             Hint(BbSettings::MenuText(
-                "Off: disables local shadows. Default: classic 256px VSM shadows. "
-                "Enhanced (Balanced): 512px Depth-PCSS shadows for Hunter's Torch, Hand Lantern, "
-                "and all static world lights (lamps, candles, fireplaces, bonfires) with zero enemy-torch overhead. "
-                "Enhanced (Full): adds dynamic shadows to moving enemy/NPC torches as well.",
-                "Выкл: отключает локальные тени. Стандарт: классические 256px VSM-тени. "
-                "Улучшенные (Баланс): 512px Depth-PCSS тени от факела и фонаря Охотника и всех статичных "
-                "огней мира (лампы, свечи, камины, фонари, костры) без нагрузки от факелов мобов. "
-                "Улучшенные (Полные): дополнительно включает динамические тени от факелов в руках врагов."));
+                "Raster: Off / Default (256px VSM) / Enhanced Balanced-Full (512px Depth-PCSS). "
+                "Hardware RT: RT Low (0.25x) / RT Medium (0.50x) / RT High (1.00x) soft contact-hardening "
+                "shadows for Moonlight and unlimited torches, bonfires, and lanterns (bypasses local cubemaps).",
+                "Растр: Выкл / Стандарт (256px VSM) / Улучшенные Баланс-Полные (512px Depth-PCSS). "
+                "Аппаратный RT: RT Низкие (0.25x) / Средние (0.50x) / Высокие (1.00x) мягкие трассированные "
+                "тени от Луны и всех огней без лимита источников (полностью заменяют локальные кубмапы)."));
         }
     }
     {
-        const auto rt_stats = Vulkan::VkRtAccelManager::SnapshotStatsGlobal();
-        const bool shadows_off = (s.shadow_quality.load(std::memory_order_relaxed) == 0);
-        const bool rt_disabled = !rt_stats.hw_supported || shadows_off;
-        const char* rt_sh_labels[3] = {
-            BbSettings::MenuText("Off", "Выкл"),
-            BbSettings::MenuText("Medium (Half-Res Fast RT)",
-                                 "Средние (Half-Res Быстрый RT)"),
-            BbSettings::MenuText("High (Full-Res Precision RT)",
-                                 "Высокие (Full-Res Точный RT)"),
-        };
-        const int cur = BbSettings::EffectiveRtShadowsMode();
-        const char* preview = !rt_stats.hw_supported
-                                  ? BbSettings::MenuText("Off (No HW RT)", "Выкл (Нет HW RT)")
-                                  : (shadows_off
-                                         ? BbSettings::MenuText("Off (Shadows Off)",
-                                                                "Выкл (Тени выкл)")
-                                         : rt_sh_labels[cur]);
-        ImGui::BeginDisabled(rt_disabled);
-        if (ImGui::BeginCombo(
-                BbSettings::MenuText("RT Shadows (Hardware Ray Tracing)",
-                                     "RT Тени (Аппаратная трассировка)"),
-                preview)) {
-            for (int k = 0; k < 3; ++k) {
-                if (ImGui::Selectable(rt_sh_labels[k], cur == k)) {
-                    BbSettings::SetRtShadowsMode(k);
-                    BbSettings::Save();
-                }
-            }
-            ImGui::EndCombo();
-        }
-        ImGui::EndDisabled();
-        Hint(BbSettings::MenuText(
-            "Hardware ray-traced soft contact-hardening shadows for Moonlight and unlimited "
-            "torches, bonfires, lamps, and spotlights with SVGF denoising (0.00 ms / 0 B VRAM when Off).",
-            "Аппаратные мягкие трассированные тени от Луны и всех факелов, костров, фонарей и "
-            "прожекторов без лимита источников со сглаживанием SVGF (0.00 мс и 0 Б VRAM при Выкл)."));
-    }
-    Checkbox(BbSettings::MenuText("PCSS Soft Shadows (Contact-Hardening)",
-                                  "Мягкие тени PCSS (контактное размытие)"),
-             s.pcss_shadows);
-    Hint(BbSettings::MenuText(
-        "Physical blocker-distance penumbra for 4K sun/moon CSM shadows and VSM-PCSS tangent-cone "
-        "softening for torches, lanterns, and bonfires: sharp at contact, smoothly soft at distance.",
-        "Физическая полутень по дистанции до препятствия для 4K теней солнца/луны и мягкое "
-        "размытие теней от факелов, фонарей и костров: чёткие у основания, плавно мягкие вдали."));
-    Checkbox(BbSettings::MenuText("Contact Micro-Shadows & 12-Tap Soft Vogel PCF",
-                                  "Контактные микро-тени и мягкий 12-Tap Vogel PCF"),
-             s.contact_shadows);
-    Hint(BbSettings::MenuText(
-        "Upgrades directional shadows from 4-tap PS4 PCF to a 12-tap Golden-Angle Vogel disk and "
-        "raymarches 8 screen-space contact shadow steps along the exact sun/moon vector.",
-        "Обновляет фильтрацию теней с 4 точек PS4 до 12-точечного диска Вогеля и трассирует "
-        "8 шагов контактных микро-теней в экранном пространстве вдоль точного вектора солнца/луны."));
-    {
-        const bool hw_rt = s.hw_rt_available.load(std::memory_order_acquire);
-        const char* refl_labels[5] = {
+        const char* refl_labels[6] = {
             BbSettings::MenuText("Off", "Выкл"),
             BbSettings::MenuText("SSR Standard (Half-Res Hi-Z)", "SSR Стандарт (Half-Res Hi-Z)"),
             BbSettings::MenuText("SSR Ultra (Full-Res Hi-Z)", "SSR Ультра (Full-Res Hi-Z)"),
-            BbSettings::MenuText("RT Medium (Adaptive Fast RT)", "RT Средние (Адаптивный быстрый RT)"),
-            BbSettings::MenuText("RT High (Full RT)", "RT Высокие (Полный RT)"),
+            BbSettings::MenuText("RT Low (0.25x Quarter-Rate RT)", "RT Низкие (0.25x RT)"),
+            BbSettings::MenuText("RT Medium (0.50x Adaptive RT)", "RT Средние (0.50x RT)"),
+            BbSettings::MenuText("RT High (1.00x Full RT)", "RT Высокие (1.00x Полный RT)"),
         };
-        const int refl_count = hw_rt ? 5 : 3;
+        const int refl_count = hw_rt ? 6 : 3;
         const int cur_refl = std::min(BbSettings::EffectiveReflectionsUiIndex(), refl_count - 1);
+        const char* refl_preview = rt_locked ? rt_auto_preview : refl_labels[cur_refl];
+        ImGui::BeginDisabled(rt_locked);
         if (ImGui::BeginCombo(
                 BbSettings::MenuText("Reflections", "Отражения"),
-                refl_labels[cur_refl])) {
+                refl_preview)) {
             for (int k = 0; k < refl_count; ++k) {
                 if (ImGui::Selectable(refl_labels[k], cur_refl == k)) {
                     BbSettings::SetReflectionsUiIndex(k);
@@ -1213,27 +1222,33 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
             }
             ImGui::EndCombo();
         }
-        Hint(BbSettings::MenuText(
-            "Specular reflections on puddles, wet cobblestones, blood, marble, and armor: "
-            "SSR Standard/Ultra (fast screen-space Vulkan 1.3 Hi-Z) or RT Medium/High (360-degree "
-            "hardware ray tracing behind camera & Hunter silhouette; 0.00 ms / 0 B VRAM when Off).",
-            "Отражения в лужах, мокрой брусчатке, крови, мраморе и броне: SSR Стандарт/Ультра "
-            "(экранные Vulkan 1.3 Hi-Z) или RT Средние/Высокие (аппаратная трассировка 360° за "
-            "спиной камеры и силуэтом Охотника; 0.00 мс и 0 Б VRAM при Выкл)."));
+        ImGui::EndDisabled();
+        char refl_hint_buf[256];
+        Hint(rt_locked
+                 ? rt_locked_detail(refl_hint_buf, refl_labels[cur_refl], refl_labels[cur_refl])
+                 : BbSettings::MenuText(
+                       "Specular reflections on puddles, wet cobblestones, blood, marble, and armor: "
+                       "SSR Standard/Ultra (screen-space Hi-Z) or RT Low 0.25x / Medium 0.50x / High 1.00x "
+                       "(360-degree hardware ray tracing behind camera & Hunter silhouette).",
+                       "Отражения в лужах, мокрой брусчатке, крови, мраморе и броне: SSR Стандарт/Ультра "
+                       "(экранные Hi-Z) или RT Низкие 0.25x / Средние 0.50x / Высокие 1.00x "
+                       "(аппаратная трассировка 360° за спиной камеры и силуэтом Охотника)."));
     }
     {
-        const bool hw_rt = s.hw_rt_available.load(std::memory_order_acquire);
-        const char* gi_labels[4] = {
+        const char* gi_labels[5] = {
             BbSettings::MenuText("Off", "Выкл"),
             BbSettings::MenuText("SSGI (Screen-Space)", "SSGI (Экранный)"),
-            BbSettings::MenuText("RT-GI Medium (Half-Res Fast RT)", "RT-GI Среднее (Half-Res RT)"),
-            BbSettings::MenuText("RT-GI High (Full Half-Res RT)", "RT-GI Высокое (Полный RT)"),
+            BbSettings::MenuText("RT-GI Low (0.25x Quarter-Half RT)", "RT-GI Низкое (0.25x RT)"),
+            BbSettings::MenuText("RT-GI Medium (0.50x Half-Res RT)", "RT-GI Среднее (0.50x RT)"),
+            BbSettings::MenuText("RT-GI High (1.00x Full Half-Res RT)", "RT-GI Высокое (1.00x RT)"),
         };
-        const int gi_count = hw_rt ? 4 : 2;
+        const int gi_count = hw_rt ? 5 : 2;
         const int cur_gi = std::min(BbSettings::EffectiveGiUiIndex(), gi_count - 1);
+        const char* gi_preview = rt_locked ? rt_auto_preview : gi_labels[cur_gi];
+        ImGui::BeginDisabled(rt_locked);
         if (ImGui::BeginCombo(
                 BbSettings::MenuText("Global illumination", "Глобальное освещение (GI)"),
-                gi_labels[cur_gi])) {
+                gi_preview)) {
             for (int k = 0; k < gi_count; ++k) {
                 if (ImGui::Selectable(gi_labels[k], cur_gi == k)) {
                     BbSettings::SetGiUiIndex(k);
@@ -1243,6 +1258,7 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
             }
             ImGui::EndCombo();
         }
+        ImGui::EndDisabled();
         if (cur_gi > 0) {
             int gi_pct = BbSettings::EffectiveUnifiedGiIntensityPercent();
             if (ImGui::SliderInt(
@@ -1258,13 +1274,76 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
                 MarkDirty();
             }
         }
-        Hint(BbSettings::MenuText(
-            "Indirect diffuse bounce lighting: SSGI (fast screen-space) or RT-GI Medium/High "
-            "(360-degree hardware ray-traced bounce from Moonlight, bonfires, torches & lanterns; "
-            "pure diffuse bounce with zero double AO, shares BVH rays when Ambient Occlusion = RTAO).",
-            "Отражённый рассеянный свет: SSGI (быстрый экранный) или RT-GI Среднее/Высокое "
-            "(аппаратный 360° отскок Луны, костров, факелов и свечей; чистый отскок без двойного AO, "
-            "при Затенении = RTAO делит один проход трассировки)."));
+        char gi_hint_buf[256];
+        Hint(rt_locked
+                 ? rt_locked_detail(gi_hint_buf, gi_labels[cur_gi], gi_labels[cur_gi])
+                 : BbSettings::MenuText(
+                       "Indirect diffuse bounce lighting: SSGI (fast screen-space) or RT-GI Low 0.25x / "
+                       "Medium 0.50x / High 1.00x (360-degree hardware ray-traced bounce from Moonlight, "
+                       "bonfires, torches & lanterns; shares BVH rays when Ambient Occlusion = RTAO).",
+                       "Отражённый рассеянный свет: SSGI (быстрый экранный) или RT-GI Низкое 0.25x / "
+                       "Среднее 0.50x / Высокое 1.00x (аппаратный 360° отскок Луны, костров, факелов и "
+                       "свечей; при Затенении = RTAO делит один проход трассировки)."));
+    }
+    {
+        const bool rt_sh_active = BbSettings::EffectiveRtShadowsMode() > 0;
+        const bool sq_too_low = s.shadow_quality.load(std::memory_order_relaxed) < 2;
+        const bool addon_locked = rt_sh_active || sq_too_low;
+        ImGui::BeginDisabled(addon_locked);
+        if (addon_locked) {
+            bool fake_off = false;
+            ImGui::Checkbox(
+                rt_sh_active
+                    ? BbSettings::MenuText("PCSS Soft Shadows (Off — handled by RT Shadows)",
+                                           "Мягкие тени PCSS (Выкл — заменено RT-тенями)")
+                    : BbSettings::MenuText("PCSS Soft Shadows (Off — Shadow Quality < Default)",
+                                           "Мягкие тени PCSS (Выкл — Качество теней ниже Стандарт)"),
+                &fake_off);
+        } else {
+            Checkbox(BbSettings::MenuText("PCSS Soft Shadows (Contact-Hardening)",
+                                          "Мягкие тени PCSS (контактное размытие)"),
+                     s.pcss_shadows);
+        }
+        ImGui::EndDisabled();
+        Hint(rt_sh_active
+                 ? BbSettings::MenuText(
+                       "Automatically disabled while RT Shadows is active (hardware RT natively renders "
+                       "physical contact-hardening penumbra). Your saved choice is restored when RT Shadows is Off.",
+                       "Автоматически отключено при активных RT-тенях (аппаратная трассировка сама строит "
+                       "физическую контактную полутень). Сохранённый выбор вернётся при отключении RT-теней.")
+                 : BbSettings::MenuText(
+                       "Physical blocker-distance penumbra for 4K sun/moon CSM shadows and VSM-PCSS tangent-cone "
+                       "softening for torches, lanterns, and bonfires: sharp at contact, smoothly soft at distance.",
+                       "Физическая полутень по дистанции до препятствия для 4K теней солнца/луны и мягкое "
+                       "размытие теней от факелов, фонарей и костров: чёткие у основания, плавно мягкие вдали."));
+
+        ImGui::BeginDisabled(addon_locked);
+        if (addon_locked) {
+            bool fake_off = false;
+            ImGui::Checkbox(
+                rt_sh_active
+                    ? BbSettings::MenuText("Contact Micro-Shadows (Off — handled by RT Shadows)",
+                                           "Контактные микро-тени (Выкл — заменено RT-тенями)")
+                    : BbSettings::MenuText("Contact Micro-Shadows (Off — Shadow Quality < Default)",
+                                           "Контактные микро-тени (Выкл — Качество теней ниже Стандарт)"),
+                &fake_off);
+        } else {
+            Checkbox(BbSettings::MenuText("Contact Micro-Shadows & 12-Tap Soft Vogel PCF",
+                                          "Контактные микро-тени и мягкий 12-Tap Vogel PCF"),
+                     s.contact_shadows);
+        }
+        ImGui::EndDisabled();
+        Hint(rt_sh_active
+                 ? BbSettings::MenuText(
+                       "Automatically disabled while RT Shadows is active (hardware RT provides exact 3D "
+                       "contact shadows). Your saved choice is restored when RT Shadows is Off.",
+                       "Автоматически отключено при активных RT-тенях (аппаратная трассировка даёт точные 3D "
+                       "контактные тени). Сохранённый выбор вернётся при отключении RT-теней.")
+                 : BbSettings::MenuText(
+                       "Upgrades directional shadows from 4-tap PS4 PCF to a 12-tap Golden-Angle Vogel disk and "
+                       "raymarches 8 screen-space contact shadow steps along the exact sun/moon vector.",
+                       "Обновляет фильтрацию теней с 4 точек PS4 до 12-точечного диска Вогеля и трассирует "
+                       "8 шагов контактных микро-теней в экранном пространстве вдоль точного вектора солнца/луны."));
     }
     {
         const char* vf_labels[3] = {
@@ -2752,9 +2831,11 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
             const auto rt_rf = Vulkan::VkRtReflectionsPass::SnapshotStatsGlobal();
             if (rt_rf.active || rt_rf.vram_bytes > 0u) {
                 const double rf_mib = static_cast<double>(rt_rf.vram_bytes) / (1024.0 * 1024.0);
-                const char* rf_tag = rt_rf.hybrid_ssr
-                                         ? "Hybrid"
-                                         : (rt_rf.mode == 1u ? "AdaptRT" : "FullRT");
+                const char* rf_tag =
+                    rt_rf.hybrid_ssr
+                        ? "Hybrid"
+                        : (rt_rf.mode == 1u ? "LowRT"
+                                            : (rt_rf.mode == 2u ? "AdaptRT" : "FullRT"));
                 ImGui::TextDisabled(
                     "RT Refl [%s]: %.2f ms (Pre %.2f / Tr %.2f [S%.2f O%.2f C%.2f H%.2f] / Tp %.2f / AT %.2f / Cp %.2f) | "
                     "RT %.0f%% (SSR %u / Scr %u / Off %u / Sky %u) | VRAM: %.1f MiB",
@@ -2775,7 +2856,8 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
             }
             if (rt_gi.active || (!rt_gi.rtao_active && rt_gi.vram_bytes > 0u)) {
                 const double gi_mib = static_cast<double>(rt_gi.vram_bytes) / (1024.0 * 1024.0);
-                const char* gi_tag = (rt_gi.mode >= 2u) ? "High" : "Med";
+                const char* gi_tag =
+                    (rt_gi.mode >= 3u) ? "High" : (rt_gi.mode == 2u ? "Med" : "Low");
                 ImGui::TextDisabled(
                     "RT-GI [%s%s]: %.2f ms (Pre %.2f / Tr %.2f / Tp %.2f / AT %.2f / Cp %.2f) | "
                     "Rays %u (Scr %u / Off %u / Sky %u) | Pool: %.1f MiB",

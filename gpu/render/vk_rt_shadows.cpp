@@ -1251,8 +1251,10 @@ bool VkRtShadowsPass::ExecuteMoonShadows(const RtShadowsMoonInputs& in) {
     auto& slot = ring_[active_ring_slot_];
     const auto& diag = GetRtShadowDiagEnv();
     const bool has_bindless = (bindless_ != nullptr && bindless_->IsAvailable());
-    const bool checkerboard = (mode == 1);
-    const u32 atrous_passes = checkerboard ? 2u : 3u;
+    const bool quarter_rate = (mode == 1);
+    const bool checkerboard = (mode == 2);
+    const bool subrate = quarter_rate || checkerboard;
+    const u32 atrous_passes = subrate ? 2u : 3u;
     const u32 cur_h = hist_curr_;
     const u32 prev_h = 1u - hist_curr_;
     const bool use_hybrid_csm = diag.moon_hybrid && bool(in.csm_atlas_view);
@@ -1268,13 +1270,13 @@ bool VkRtShadowsPass::ExecuteMoonShadows(const RtShadowsMoonInputs& in) {
     mubo.frame_idx = frame_idx_;
     const bool no_csm_lit_skip = BbSettings::EffectiveAlignSunMoon();
     mubo.flags = (has_bindless ? 1u : 0u) | (in.y_flip ? 2u : 0u) | 4u |
-                 (checkerboard ? 32u : 0u) | (diag.cutout_opaque ? 64u : 0u) |
+                 (checkerboard ? 32u : 0u) | ((diag.cutout_opaque || quarter_rate) ? 64u : 0u) |
                  (!diag.moon_trace ? 128u : 0u) | (use_hybrid_csm ? 256u : 0u) |
-                 (no_csm_lit_skip ? 512u : 0u);
+                 (no_csm_lit_skip ? 512u : 0u) | (quarter_rate ? 1024u : 0u);
     mubo.b0_dword_offset = in.b0_dword_offset;
     mubo.b1_dword_offset = in.b1_dword_offset;
     mubo.tan_half_angle = kRtShadowMoonTanHalfAngle;
-    mubo.max_dist = kRtShadowMoonFadeEndM;
+    mubo.max_dist = quarter_rate ? 120.0f : kRtShadowMoonFadeEndM;
     mubo.cur_jitter[0] = in.cam.jitter[0] / float(in.width);
     mubo.cur_jitter[1] = in.cam.jitter[1] / float(in.height);
     mubo.csm_inv_size = 1.0f / float(std::max(in.csm_atlas_width, 512u));
@@ -1296,13 +1298,15 @@ bool VkRtShadowsPass::ExecuteMoonShadows(const RtShadowsMoonInputs& in) {
     if (write_gbuf) {
         dubo.flags |= 4u;
     }
-    if (checkerboard) {
+    if (quarter_rate) {
+        dubo.flags |= 32u | ((frame_idx_ & 3u) << 6u);
+    } else if (checkerboard) {
         dubo.flags |= 8u | ((frame_idx_ & 1u) << 4u);
     }
     WriteDenoiseUboSlot(slot, 0u, dubo);
 
-    const std::array<u32, 3> steps = checkerboard ? std::array<u32, 3>{1u, 3u, 0u}
-                                                  : std::array<u32, 3>{1u, 2u, 4u};
+    const std::array<u32, 3> steps = subrate ? std::array<u32, 3>{1u, 3u, 0u}
+                                             : std::array<u32, 3>{1u, 2u, 4u};
     for (u32 p = 0u; p < atrous_passes; ++p) {
         dubo.step_size = steps[p];
         dubo.pass_idx = p;
@@ -1410,7 +1414,8 @@ bool VkRtShadowsPass::ExecuteMoonShadows(const RtShadowsMoonInputs& in) {
 
     const u32 gx = (in.width + 7u) / 8u;
     const u32 gy = (in.height + 7u) / 8u;
-    const u32 trace_gx = checkerboard ? ((((in.width + 1u) / 2u) + 7u) / 8u) : gx;
+    const u32 trace_gx = subrate ? ((((in.width + 1u) / 2u) + 7u) / 8u) : gx;
+    const u32 trace_gy = quarter_rate ? ((((in.height + 1u) / 2u) + 7u) / 8u) : gy;
     const std::array<vk::DescriptorSet, 3> moon_sets{{
         slot.moon_set0,
         empty_set1_,
@@ -1426,8 +1431,8 @@ bool VkRtShadowsPass::ExecuteMoonShadows(const RtShadowsMoonInputs& in) {
                    [] { return std::string{"RT:ShadowsMoon (Trace+SVGF) [VULKAN-NATIVE]"}; });
     }
     const u64 exec_tick = scheduler_.CurrentTick();
-    scheduler_.Record([this, gx, gy, trace_gx, atrous_passes, cur_h, write_gbuf, moon_sets, qp,
-                       reset_qp, temp_set = slot.temporal_moon_set0,
+    scheduler_.Record([this, gx, gy, trace_gx, trace_gy, atrous_passes, cur_h, write_gbuf, moon_sets,
+                       qp, reset_qp, temp_set = slot.temporal_moon_set0,
                        atrous_sets = slot.atrous_moon_set0](vk::CommandBuffer cmdbuf) {
         const auto cs_st = vk::PipelineStageFlagBits2::eComputeShader;
         const auto cs_rw = vk::AccessFlagBits2::eShaderStorageWrite;
@@ -1455,7 +1460,7 @@ bool VkRtShadowsPass::ExecuteMoonShadows(const RtShadowsMoonInputs& in) {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *moon_pipeline_);
         cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *moon_pipe_layout_, 0u,
                                   moon_sets, {});
-        cmdbuf.dispatch(trace_gx, gy, 1u);
+        cmdbuf.dispatch(trace_gx, trace_gy, 1u);
         cmdbuf.writeTimestamp2(cs_st, qp, 2u);
 
         // Single batched post-trace -> temporal barrier
@@ -1610,8 +1615,10 @@ bool VkRtShadowsPass::ExecuteLocalShadows(const RtShadowsLocalInputs& in,
     auto& slot = ring_[active_ring_slot_];
     const auto& diag = GetRtShadowDiagEnv();
     const bool has_bindless = (bindless_ != nullptr && bindless_->IsAvailable());
-    const bool checkerboard = (mode == 1);
-    const u32 atrous_passes = checkerboard ? 2u : 3u;
+    const bool quarter_rate = (mode == 1);
+    const bool checkerboard = (mode == 2);
+    const bool subrate = quarter_rate || checkerboard;
+    const u32 atrous_passes = subrate ? 2u : 3u;
     const u32 cur_h = hist_curr_;
     const u32 prev_h = 1u - hist_curr_;
     const ClusterDepthParams dp = clustered.ActiveDepthParams();
@@ -1626,7 +1633,8 @@ bool VkRtShadowsPass::ExecuteLocalShadows(const RtShadowsLocalInputs& in,
     lubo.frame_idx = frame_idx_;
     lubo.flags = (has_bindless ? 1u : 0u) | (in.y_flip ? 2u : 0u) |
                  (clustered.ActiveZNegForward() ? 4u : 0u) | (checkerboard ? 8u : 0u) |
-                 (!diag.local_trace ? 16u : 0u) | (diag.cutout_opaque ? 32u : 0u);
+                 (!diag.local_trace ? 16u : 0u) | ((diag.cutout_opaque || quarter_rate) ? 32u : 0u) |
+                 (quarter_rate ? 64u : 0u);
     lubo.tiles_x = kClusterTilesX;
     lubo.tiles_y = kClusterTilesY;
     lubo.slices_z = kClusterSlicesZ;
@@ -1642,7 +1650,7 @@ bool VkRtShadowsPass::ExecuteLocalShadows(const RtShadowsLocalInputs& in,
     lubo.z_near = dp.z_near;
     lubo.inv_log_far_over_near =
         (dp.log_far_over_near > 1e-6f) ? (1.0f / dp.log_far_over_near) : 0.0f;
-    lubo.max_dist = kRtShadowMoonFadeEndM;
+    lubo.max_dist = quarter_rate ? 120.0f : kRtShadowMoonFadeEndM;
     std::memcpy(lubo.cur_proj, in.cam.proj.data(), 16u);
     std::memcpy(slot.local_ubo.mapped, &lubo, sizeof(lubo));
     if (!slot.local_ubo.is_coherent) {
@@ -1659,12 +1667,14 @@ bool VkRtShadowsPass::ExecuteLocalShadows(const RtShadowsLocalInputs& in,
     if (write_gbuf) {
         dubo.flags |= 4u;
     }
-    if (checkerboard) {
+    if (quarter_rate) {
+        dubo.flags |= 32u | ((frame_idx_ & 3u) << 6u);
+    } else if (checkerboard) {
         dubo.flags |= 8u | ((frame_idx_ & 1u) << 4u);
     }
     WriteDenoiseUboSlot(slot, 4u, dubo);
-    const std::array<u32, 3> steps = checkerboard ? std::array<u32, 3>{1u, 3u, 0u}
-                                                  : std::array<u32, 3>{1u, 2u, 4u};
+    const std::array<u32, 3> steps = subrate ? std::array<u32, 3>{1u, 3u, 0u}
+                                             : std::array<u32, 3>{1u, 2u, 4u};
     for (u32 p = 0u; p < atrous_passes; ++p) {
         dubo.step_size = steps[p];
         dubo.pass_idx = p;
@@ -1770,8 +1780,9 @@ bool VkRtShadowsPass::ExecuteLocalShadows(const RtShadowsLocalInputs& in,
 
     const u32 gx = (in.width + 7u) / 8u;
     const u32 gy = (in.height + 7u) / 8u;
-    // TRUE half-width dispatch on Medium (50% fewer workgroups, 0 untraced warps)!
-    const u32 trace_gx = checkerboard ? ((((in.width + 1u) / 2u) + 7u) / 8u) : gx;
+    // TRUE quarter-rate (Low) / half-width (Medium) dispatch: 0 untraced warps!
+    const u32 trace_gx = subrate ? ((((in.width + 1u) / 2u) + 7u) / 8u) : gx;
+    const u32 trace_gy = quarter_rate ? ((((in.height + 1u) / 2u) + 7u) / 8u) : gy;
     const std::array<vk::DescriptorSet, 3> local_sets{{
         slot.local_set0,
         empty_set1_,
@@ -1787,8 +1798,8 @@ bool VkRtShadowsPass::ExecuteLocalShadows(const RtShadowsLocalInputs& in,
                    [] { return std::string{"RT:ShadowsLocal (Trace+SVGF) [VULKAN-NATIVE]"}; });
     }
     const u64 exec_tick = scheduler_.CurrentTick();
-    scheduler_.Record([this, gx, gy, trace_gx, atrous_passes, cur_h, write_gbuf, local_sets, qp,
-                       reset_qp, temp_set = slot.temporal_local_set0,
+    scheduler_.Record([this, gx, gy, trace_gx, trace_gy, atrous_passes, cur_h, write_gbuf, local_sets,
+                       qp, reset_qp, temp_set = slot.temporal_local_set0,
                        atrous_sets = slot.atrous_local_set0](vk::CommandBuffer cmdbuf) {
         const auto cs_st = vk::PipelineStageFlagBits2::eComputeShader;
         const auto cs_rw = vk::AccessFlagBits2::eShaderStorageWrite;
@@ -1809,12 +1820,12 @@ bool VkRtShadowsPass::ExecuteLocalShadows(const RtShadowsLocalInputs& in,
         BatchTransitionImages(cmdbuf, {{&local_raw_, vk::ImageLayout::eGeneral, cs_st, cs_rw}},
                               &pre_bar);
 
-        // 1. Lightweight Local Point/Spot Ray-Query Trace (true half-width on Medium)
+        // 1. Lightweight Local Point/Spot Ray-Query Trace (quarter-rate on Low, half-width on Med)
         cmdbuf.writeTimestamp2(cs_st, qp, 9u);
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *local_pipeline_);
         cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *local_pipe_layout_, 0u,
                                   local_sets, {});
-        cmdbuf.dispatch(trace_gx, gy, 1u);
+        cmdbuf.dispatch(trace_gx, trace_gy, 1u);
         cmdbuf.writeTimestamp2(cs_st, qp, 10u);
 
         // Single batched post-trace -> temporal barrier

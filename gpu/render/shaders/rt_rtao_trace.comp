@@ -36,8 +36,9 @@ layout(constant_id = 0) const bool kSpecSaveGiHit = false;
 
 const uint kFlagSaveGiHit     = 1u << 0u;
 const uint kFlagGiFullHalfRes = 1u << 1u;
-const uint kFlagHasBindless   = 1u << 2u;
-const uint kFlagSkipRayQuery  = 1u << 3u;
+const uint kFlagHasBindless      = 1u << 2u;
+const uint kFlagSkipRayQuery     = 1u << 3u;
+const uint kFlagGiQuarterHalfRes = 1u << 4u;
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
 layout(set = 0, binding = 1, std430) readonly buffer RtMetaBuf {
@@ -115,11 +116,14 @@ vec2 blue_noise_2d(uvec2 p, uint frame_idx) {
 }
 
 bool rt_candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, float cand_t) {
+    if (cand_t > u.inv_full_ranges.z) {
+        return true;
+    }
     const RtInstanceMeta m = metas[custom_idx];
     if ((m.flags & RT_META_FLAG_CUTOUT) == 0u) {
         return true;
     }
-    if (cand_t > 14.0 || (u.params.x & kFlagHasBindless) == 0u || m.material_id == 0u ||
+    if ((u.params.x & kFlagHasBindless) == 0u || m.material_id == 0u ||
         (m.flags & RT_META_FLAG_HAS_UV) == 0u) {
         return true;
     }
@@ -267,8 +271,14 @@ void main() {
         const uvec2 sub = bayer_2x2_offset(u.params.y);
         const uvec2 px = min(hpx * 2u + sub, u.dims.zw - uvec2(1u));
         const bool gi_full_half = (u.params.x & kFlagGiFullHalfRes) != 0u;
+        const bool gi_quarter_half = (u.params.x & kFlagGiQuarterHalfRes) != 0u;
+        const uint q4 = u.params.y & 3u;
+        const uvec2 qp = uvec2((q4 == 1u || q4 == 2u) ? 1u : 0u, (q4 >= 2u) ? 1u : 0u);
         const bool want_gi_px =
-            kSpecSaveGiHit && (gi_full_half || (((hpx.x + hpx.y) & 1u) == (u.params.z & 1u)));
+            kSpecSaveGiHit &&
+            (gi_full_half ? true
+                          : (gi_quarter_half ? ((hpx.x & 1u) == qp.x && (hpx.y & 1u) == qp.y)
+                                             : (((hpx.x + hpx.y) & 1u) == (u.params.z & 1u))));
 
         if (kSpecSaveGiHit && !want_gi_px) {
             imageStore(dst_gi_hit, ivec2(hpx), uvec4(0u));
@@ -332,12 +342,19 @@ void main() {
                     while (rayQueryProceedEXT(rq1)) {
                         if (rayQueryGetIntersectionTypeEXT(rq1, false) ==
                             gl_RayQueryCandidateIntersectionTriangleEXT) {
-                            const uint ci = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq1, false)) & 0x00FFFFFFu;
-                            const uint pi = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq1, false));
-                            const vec2 bu = rayQueryGetIntersectionBarycentricsEXT(rq1, false);
                             const float ct = rayQueryGetIntersectionTEXT(rq1, false);
-                            if (rt_candidate_passes_cutout(ci, pi, bu, ct)) {
+                            // Beyond `ao_radius` (1.25 m), cutout accuracy does not affect RTAO at
+                            // all; confirm immediately without touching metas/VBs/Bindless so
+                            // overhead drapes in Oedon Chapel don't stall 48 m GI rays.
+                            if (ct > ao_radius) {
                                 rayQueryConfirmIntersectionEXT(rq1);
+                            } else {
+                                const uint ci = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq1, false)) & 0x00FFFFFFu;
+                                const uint pi = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq1, false));
+                                const vec2 bu = rayQueryGetIntersectionBarycentricsEXT(rq1, false);
+                                if (rt_candidate_passes_cutout(ci, pi, bu, ct)) {
+                                    rayQueryConfirmIntersectionEXT(rq1);
+                                }
                             }
                         }
                     }
