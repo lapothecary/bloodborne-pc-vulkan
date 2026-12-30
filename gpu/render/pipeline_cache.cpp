@@ -339,6 +339,7 @@ struct PipelineCache::PendingPipeline {
     bool done = false;
     std::unique_ptr<GraphicsPipeline> pipeline;
     GraphicsPipeline::SerializationSupport sdata{};
+    std::array<u64, MaxShaderStages> stage_spec_digests{};
 };
 
 struct AsyncCompileCtx {
@@ -358,6 +359,7 @@ struct AsyncCompileCtx {
         size_t assumed_perm = 0;
         Shader::Info info;
         Shader::StageSpecialization spec;
+        u64 spec_digest = 0;
         vk::ShaderModule module;
         std::vector<u32> raw_spv;
         std::vector<u32> opt_spv;
@@ -378,6 +380,7 @@ struct PipelineCache::AsyncSpvJob {
     AsyncCompileCtx ctx{};
     GraphicsPipelineKey key{};
     std::array<u64, MaxShaderStages> stage_pgm_hashes{};
+    std::array<u64, MaxShaderStages> stage_spec_digests{};
     std::unique_ptr<GraphicsPipeline> pipeline;
     GraphicsPipeline::SerializationSupport sdata{};
     bool ok = false;
@@ -3238,7 +3241,7 @@ const GraphicsPipeline* PipelineCache::SelectGraphicsPipelineFull(const DrawIndi
                                                     sel.graphics_key, *pipeline_cache, sel.infos,
                                                     sel.runtime_infos, sel.fetch_shader,
                                                     sel.modules, sdata, false);
-    PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata);
+    PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata, sel.stage_spec_digests);
     NoteDriverPipelineCacheDirty();
     const u64 sync_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now() - sync_t0)
@@ -3284,6 +3287,7 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
                     threads);
     }
     auto job = std::make_shared<PendingPipeline>();
+    job->stage_spec_digests = selection.stage_spec_digests;
     pending_graphics.emplace(selection.graphics_key, job);
     ++async_started;
     ++g_bb_compiles;
@@ -3311,7 +3315,8 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
 
 const GraphicsPipeline* PipelineCache::FinishPipeline(const GraphicsPipelineKey& key,
                                                       PendingPipeline& job) {
-    PipelineStore::SaveGraphics(key, std::hash<GraphicsPipelineKey>{}(key), job.sdata);
+    PipelineStore::SaveGraphics(key, std::hash<GraphicsPipelineKey>{}(key), job.sdata,
+                                job.stage_spec_digests);
     NoteDriverPipelineCacheDirty();
     const GraphicsPipeline* result = job.pipeline.get();
     {
@@ -3650,7 +3655,8 @@ const GraphicsPipeline* PipelineCache::SelectGraphicsPipelineMt(const Gcn::Regs&
                     *pipeline_cache, worker_state.sel.infos, worker_state.sel.runtime_infos,
                     worker_state.sel.fetch_shader, worker_state.sel.modules, sdata, false);
                 built->RebindStageInfos(canonical_infos);
-                PipelineStore::SaveGraphics(worker_state.sel.graphics_key, pipeline_hash, sdata);
+                PipelineStore::SaveGraphics(worker_state.sel.graphics_key, pipeline_hash, sdata,
+                                            worker_state.sel.stage_spec_digests);
                 NoteDriverPipelineCacheDirty();
                 resolved_pso = built.get();
                 std::unique_lock gr_lk{graphics_pipelines_mutex};
@@ -3858,7 +3864,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
                                                        *pipeline_cache, compute_key, *sel.infos[0],
                                                        sel.modules[0], sdata, false);
-        PipelineStore::SaveCompute(compute_key, sdata);
+        PipelineStore::SaveCompute(compute_key, sdata, sel.stage_spec_digests[0]);
         NoteDriverPipelineCacheDirty();
         const u64 sync_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                     std::chrono::steady_clock::now() - sync_t0)
@@ -4047,6 +4053,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     sel.fetch_shader = std::nullopt;
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);
+    sel.stage_spec_digests.fill(0ULL);
 
     Shader::Backend::Bindings binding{};
     const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
@@ -4058,6 +4065,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
         const VAddr pgm_base = pgm ? pgm->Address<VAddr>() : 0;
         if (pgm_base == 0) {
             key.stage_hashes[out] = 0;
+            sel.stage_spec_digests[out] = 0;
             sel.infos[out] = nullptr;
             return false;
         }
@@ -4068,6 +4076,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
             if (in >= sel.async_ctx->stages.size() || !sel.async_ctx->stages[in].valid) {
                 not_a_program = true;
                 key.stage_hashes[out] = 0;
+                sel.stage_spec_digests[out] = 0;
                 sel.infos[out] = nullptr;
                 return false;
             }
@@ -4089,6 +4098,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
                 if (!copy_ok) {
                     not_a_program = true;
                     key.stage_hashes[out] = 0;
+                    sel.stage_spec_digests[out] = 0;
                     sel.infos[out] = nullptr;
                     return false;
                 }
@@ -4103,6 +4113,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
                           !LooksLikeProgram(copy->Address<u32*>(), HwStage::Vertex, !sel.worker)))) {
                 not_a_program = true;
                 key.stage_hashes[out] = 0;
+                sel.stage_spec_digests[out] = 0;
                 sel.infos[out] = nullptr;
                 return false;
             }
@@ -4111,16 +4122,19 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
                 !ProgramDecodes(params, stage_in)) {
                 not_a_program = true;
                 key.stage_hashes[out] = 0;
+                sel.stage_spec_digests[out] = 0;
                 sel.infos[out] = nullptr;
                 return false;
             }
         }
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader;
-        std::tie(sel.infos[out], sel.modules[out], fetch_shader, key.stage_hashes[out]) =
+        std::tie(sel.infos[out], sel.modules[out], fetch_shader, key.stage_hashes[out],
+                 sel.stage_spec_digests[out]) =
             GetProgram(sel, stage_in, stage_out, params, binding, direct_pgm);
         if (!sel.infos[out]) {
             not_a_program |= !sel.worker; // its fetch shader does not decode (GetProgram)
             key.stage_hashes[out] = 0;
+            sel.stage_spec_digests[out] = 0;
             return false;
         }
         if (fetch_shader) {
@@ -4265,7 +4279,8 @@ bool PipelineCache::RefreshComputeKey() {
             return false;
         }
     }
-    std::tie(sel.infos[0], sel.modules[0], sel.fetch_shader, compute_key.value) =
+    std::tie(sel.infos[0], sel.modules[0], sel.fetch_shader, compute_key.value,
+             sel.stage_spec_digests[0]) =
         GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding, direct_pgm);
     return true;
 }
@@ -4276,7 +4291,9 @@ vk::ShaderModule PipelineCache::CompileModuleRaw(Shader::Pools& use_pools, Shade
                                                  Shader::Backend::Bindings& binding,
                                                  std::vector<u32>* out_raw_spv,
                                                  std::vector<u32>* out_opt_spv,
-                                                 bool runtime_fast_opt) {
+                                                 bool runtime_fast_opt,
+                                                 Shader::StageSpecialization* out_spec,
+                                                 u64* out_spec_digest) {
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
@@ -4298,11 +4315,23 @@ vk::ShaderModule PipelineCache::CompileModuleRaw(Shader::Pools& use_pools, Shade
         BbShaderCapture::Write(*in_info, runtime_info, profile, in_binding, code, perm_idx, spv,
                                info, binding);
     }
+    u64 disk_spec_digest = 0;
+    if (!out_raw_spv || out_spec || out_spec_digest) {
+        auto disk_spec = Shader::StageSpecialization(info, runtime_info, profile, in_binding);
+        disk_spec_digest = PipelineStore::ComputeDiskStageDigest(info, disk_spec, profile);
+        if (out_spec) {
+            *out_spec = std::move(disk_spec);
+        }
+        if (out_spec_digest) {
+            *out_spec_digest = disk_spec_digest;
+        }
+    }
     if (Shader::Backend::SPIRV::SpirvOptEnabled()) {
         if (out_raw_spv) {
             *out_raw_spv = spv;
         } else {
-            PipelineStore::SaveShaderBinary(std::vector<u32>{spv}, info.pgm_hash, perm_idx);
+            PipelineStore::SaveShaderBinary(std::vector<u32>{spv}, info.pgm_hash, perm_idx,
+                                            disk_spec_digest);
         }
         bool deferred_heavy = false;
         Shader::Backend::SPIRV::OptimizeSPIRV(spv, info.pgm_hash, runtime_fast_opt,
@@ -4319,7 +4348,8 @@ vk::ShaderModule PipelineCache::CompileModuleRaw(Shader::Pools& use_pools, Shade
                 out_opt_spv->clear();
             }
         } else if (!deferred_heavy) {
-            PipelineStore::SaveOptShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
+            PipelineStore::SaveOptShaderBinary(std::move(spv), info.pgm_hash, perm_idx,
+                                               disk_spec_digest);
         }
         SetObjectName(instance.GetDevice(), module,
                       GetShaderName(info.hw_stage, info.pgm_hash, perm_idx));
@@ -4334,7 +4364,7 @@ vk::ShaderModule PipelineCache::CompileModuleRaw(Shader::Pools& use_pools, Shade
     if (out_raw_spv) {
         *out_raw_spv = std::move(spv);
     } else {
-        PipelineStore::SaveShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
+        PipelineStore::SaveShaderBinary(std::move(spv), info.pgm_hash, perm_idx, disk_spec_digest);
     }
     SetObjectName(instance.GetDevice(), module, GetShaderName(info.hw_stage, info.pgm_hash, perm_idx));
     return module;
@@ -4343,7 +4373,9 @@ vk::ShaderModule PipelineCache::CompileModuleRaw(Shader::Pools& use_pools, Shade
 vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info,
                                               const Shader::RuntimeInfo& runtime_info,
                                               std::span<const u32> code, size_t perm_idx,
-                                              Shader::Backend::Bindings& binding) {
+                                              Shader::Backend::Bindings& binding,
+                                              Shader::StageSpecialization* out_spec,
+                                              u64* out_spec_digest) {
     const auto spv_t0 = std::chrono::steady_clock::now();
     struct SpvHitchScope {
         std::chrono::steady_clock::time_point t0;
@@ -4367,7 +4399,7 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info,
     } spv_hitch{spv_t0, info, perm_idx, last_frame_draws};
     CompileTimer timer;
     return CompileModuleRaw(pools, info, runtime_info, code, perm_idx, binding, nullptr, nullptr,
-                            /*runtime_fast_opt=*/true);
+                            /*runtime_fast_opt=*/true, out_spec, out_spec_digest);
 }
 
 PipelineCache::Result PipelineCache::LookUpProgram(PipelineSelection& sel,
@@ -4432,7 +4464,7 @@ PipelineCache::Result PipelineCache::LookUpProgram(PipelineSelection& sel,
     worker.stages.push_back({program, &info, params.hash, hw_stage, info.pgm_base,
                              &info.flattened_ud_buf, info.sw_stage, static_cast<u32>(perm_idx)});
     return {&info, it->module, std::move(spec.fetch_shader_data),
-            HashCombine(params.hash, perm_idx)};
+            HashCombine(params.hash, perm_idx), it->spec_digest};
 }
 
 PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage hw_stage,
@@ -4458,14 +4490,14 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                 return {};
             }
             auto new_program = std::make_unique<Program>(hw_stage, sw_stage, params);
-            const auto start = binding;
-            const auto module =
-                CompileModule(new_program->info, runtime_info, params.code, 0, binding);
-            auto spec =
-                Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
+            Shader::StageSpecialization spec;
+            u64 spec_digest = 0;
+            const auto module = CompileModule(new_program->info, runtime_info, params.code, 0,
+                                              binding, &spec, &spec_digest);
+            spec.info = &new_program->info;
             const u64 perm_hash = HashCombine(params.hash, 0);
-            PipelineStore::SaveShaderMeta(new_program->info, spec, perm_hash, 0);
-            new_program->AddPermut(module, std::move(spec));
+            PipelineStore::SaveShaderMeta(new_program->info, spec, perm_hash, 0, spec_digest);
+            new_program->AddPermut(module, std::move(spec), {}, spec_digest);
             new_program->info_template = std::make_unique<Shader::Info>(new_program->info);
             Program* program = new_program.get();
             {
@@ -4476,7 +4508,8 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             if (&sel == &this->sel) {
                 NoteFastProgram(program, hw_stage, sw_stage, params.Base(), params.hash, 0);
             }
-            return {&program->info, module, program->modules[0].spec.fetch_shader_data, perm_hash};
+            return {&program->info, module, program->modules[0].spec.fetch_shader_data, perm_hash,
+                    spec_digest};
         }
         resolved = found.value().get();
         DirectShaders::AttachProgramToSlot(params.Base(), params.hash, resolved);
@@ -4528,9 +4561,12 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             sel.async_spv_miss = true;
             return {};
         }
-        perm_idx = modules.size();
+        perm_idx = program.NextFreePermIdx();
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
-        const auto module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
+        Shader::StageSpecialization compiled_spec;
+        u64 spec_digest = 0;
+        const auto module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding,
+                                          &compiled_spec, &spec_digest);
         std::unique_lock lk{programs_mutex};
         if (new_info.uses_paged_buffers && !info.uses_paged_buffers) {
             info.uses_paged_buffers = true;
@@ -4540,15 +4576,16 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             }
             program.info_template = std::make_unique<Shader::Info>(info);
         }
-        spec.info = &info;
-        PipelineStore::SaveShaderMeta(new_info, spec, HashCombine(params.hash, perm_idx), perm_idx);
-        program.AddPermut(module, std::move(spec));
+        compiled_spec.info = &info;
+        PipelineStore::SaveShaderMeta(new_info, compiled_spec, HashCombine(params.hash, perm_idx),
+                                      perm_idx, spec_digest);
+        program.InsertPermut(module, std::move(compiled_spec), perm_idx, {}, spec_digest);
     }
     if (&sel == &this->sel) {
         NoteFastProgram(&program, hw_stage, sw_stage, params.Base(), params.hash, perm_idx);
     }
     return {&info, modules[perm_idx].module, modules[perm_idx].spec.fetch_shader_data,
-            HashCombine(params.hash, perm_idx)};
+            HashCombine(params.hash, perm_idx), modules[perm_idx].spec_digest};
 }
 
 std::string PipelineCache::GetShaderName(HwStage stage, u64 hash, std::optional<size_t> perm) {
@@ -4645,7 +4682,7 @@ PipelineCache::Result PipelineCache::GetProgramAsyncWorker(PipelineSelection& se
                 cand_info.AddBindings(binding);
                 auto& stored = ctx.owned_infos.emplace_back(std::move(cand_info));
                 return {&stored, bs.module, std::move(cand_spec.fetch_shader_data),
-                        HashCombine(params.hash, bs.assumed_perm)};
+                        HashCombine(params.hash, bs.assumed_perm), bs.spec_digest};
             }
         }
     }
@@ -4659,7 +4696,7 @@ PipelineCache::Result PipelineCache::GetProgramAsyncWorker(PipelineSelection& se
         if (const auto found = program_cache.find(params.hash);
             found != program_cache.end() && found->second) {
             const Program* prog = found->second.get();
-            existing_mod_count = prog->modules.size();
+            existing_mod_count = prog->NextFreePermIdx();
             cached_tmpl.emplace(prog->info_template ? *prog->info_template : prog->info);
         }
     }
@@ -4674,17 +4711,19 @@ PipelineCache::Result PipelineCache::GetProgramAsyncWorker(PipelineSelection& se
         }
         vk::ShaderModule hit_module{};
         size_t hit_perm = 0;
+        u64 hit_digest = 0;
         bool hit = false;
         {
             std::shared_lock lk{programs_mutex};
             if (const auto found = program_cache.find(params.hash);
                 found != program_cache.end() && found->second) {
                 const Program* prog = found->second.get();
-                existing_mod_count = prog->modules.size();
+                existing_mod_count = prog->NextFreePermIdx();
                 const auto it = std::ranges::find(prog->modules, spec, &Program::Module::spec);
                 if (it != prog->modules.end()) {
                     hit_perm = static_cast<size_t>(std::distance(prog->modules.begin(), it));
                     hit_module = it->module;
+                    hit_digest = it->spec_digest;
                     hit = true;
                 }
             }
@@ -4693,7 +4732,7 @@ PipelineCache::Result PipelineCache::GetProgramAsyncWorker(PipelineSelection& se
             local_info.AddBindings(binding);
             auto& stored = ctx.owned_infos.emplace_back(std::move(local_info));
             return {&stored, hit_module, std::move(spec.fetch_shader_data),
-                    HashCombine(params.hash, hit_perm)};
+                    HashCombine(params.hash, hit_perm), hit_digest};
         }
     }
 
@@ -4730,6 +4769,7 @@ PipelineCache::Result PipelineCache::GetProgramAsyncWorker(PipelineSelection& se
         ctx.failed = true;
         return {};
     }
+    const u64 spec_digest = PipelineStore::ComputeDiskStageDigest(new_info, spec, profile);
     auto fetch_copy = spec.fetch_shader_data;
     auto& built = ctx.built_stages.emplace_back(AsyncCompileCtx::BuiltStage{
         .hw_stage = hw_stage,
@@ -4739,11 +4779,13 @@ PipelineCache::Result PipelineCache::GetProgramAsyncWorker(PipelineSelection& se
         .assumed_perm = assumed_perm,
         .info = std::move(new_info),
         .spec = std::move(spec),
+        .spec_digest = spec_digest,
         .module = mod,
         .raw_spv = std::move(raw_spv),
         .opt_spv = std::move(opt_spv),
     });
-    return {&built.info, mod, std::move(fetch_copy), HashCombine(params.hash, assumed_perm)};
+    return {&built.info, mod, std::move(fetch_copy), HashCombine(params.hash, assumed_perm),
+            spec_digest};
 }
 
 void PipelineCache::DrainCompletedAsyncSpvJobs() {
@@ -4785,6 +4827,7 @@ void PipelineCache::DrainCompletedAsyncSpvJobs() {
         bool added_any = false;
         for (auto& bs : job->ctx.built_stages) {
             size_t actual_perm = 0;
+            u64 actual_digest = bs.spec_digest;
             auto found = program_cache.find(bs.hash);
             if (found == program_cache.end()) {
                 auto new_prog = std::make_unique<Program>();
@@ -4800,14 +4843,21 @@ void PipelineCache::DrainCompletedAsyncSpvJobs() {
                 new_prog->info.last_flat_inv_epoch = 0;
                 bs.spec.info = &new_prog->info;
                 actual_perm = 0;
+                if (actual_digest == 0ULL) {
+                    actual_digest =
+                        PipelineStore::ComputeDiskStageDigest(new_prog->info, bs.spec, profile);
+                }
                 if (!bs.raw_spv.empty()) {
-                    PipelineStore::SaveShaderBinary(std::move(bs.raw_spv), bs.hash, 0);
+                    PipelineStore::SaveShaderBinary(std::move(bs.raw_spv), bs.hash, 0,
+                                                    actual_digest);
                 }
                 if (!bs.opt_spv.empty()) {
-                    PipelineStore::SaveOptShaderBinary(std::move(bs.opt_spv), bs.hash, 0);
+                    PipelineStore::SaveOptShaderBinary(std::move(bs.opt_spv), bs.hash, 0,
+                                                       actual_digest);
                 }
-                PipelineStore::SaveShaderMeta(new_prog->info, bs.spec, HashCombine(bs.hash, 0), 0);
-                new_prog->AddPermut(bs.module, std::move(bs.spec));
+                PipelineStore::SaveShaderMeta(new_prog->info, bs.spec, HashCombine(bs.hash, 0), 0,
+                                              actual_digest);
+                new_prog->AddPermut(bs.module, std::move(bs.spec), {}, actual_digest);
                 bs.module = nullptr;
                 new_prog->info_template = std::make_unique<Shader::Info>(new_prog->info);
                 Program* raw_prog = new_prog.get();
@@ -4828,12 +4878,13 @@ void PipelineCache::DrainCompletedAsyncSpvJobs() {
                     std::ranges::find(prog.modules, bs.spec, &Program::Module::spec);
                 if (existing_it != prog.modules.end()) {
                     actual_perm = static_cast<size_t>(std::distance(prog.modules.begin(), existing_it));
+                    actual_digest = existing_it->spec_digest;
                     if (bs.module) {
                         instance.GetDevice().destroyShaderModule(bs.module);
                         bs.module = nullptr;
                     }
                 } else {
-                    actual_perm = prog.modules.size();
+                    actual_perm = prog.NextFreePermIdx();
                     std::unique_lock lk{programs_mutex};
                     if (bs.info.uses_paged_buffers && !prog.info.uses_paged_buffers) {
                         prog.info.uses_paged_buffers = true;
@@ -4844,29 +4895,38 @@ void PipelineCache::DrainCompletedAsyncSpvJobs() {
                         prog.info_template = std::make_unique<Shader::Info>(prog.info);
                     }
                     bs.spec.info = &prog.info;
-                    if (!bs.raw_spv.empty()) {
-                        PipelineStore::SaveShaderBinary(std::move(bs.raw_spv), bs.hash, actual_perm);
-                    }
-                    if (!bs.opt_spv.empty()) {
-                        PipelineStore::SaveOptShaderBinary(std::move(bs.opt_spv), bs.hash, actual_perm);
-                    }
                     bs.info.user_data = {};
                     bs.info.flattened_ud_buf.assign(bs.info.srt_info.flattened_bufsize_dw, 0u);
                     bs.info.last_flat_ud_epoch = 0;
                     bs.info.last_flat_inv_epoch = 0;
+                    if (actual_digest == 0ULL) {
+                        actual_digest =
+                            PipelineStore::ComputeDiskStageDigest(bs.info, bs.spec, profile);
+                    }
+                    if (!bs.raw_spv.empty()) {
+                        PipelineStore::SaveShaderBinary(std::move(bs.raw_spv), bs.hash, actual_perm,
+                                                        actual_digest);
+                    }
+                    if (!bs.opt_spv.empty()) {
+                        PipelineStore::SaveOptShaderBinary(std::move(bs.opt_spv), bs.hash,
+                                                           actual_perm, actual_digest);
+                    }
                     PipelineStore::SaveShaderMeta(bs.info, bs.spec,
-                                                  HashCombine(bs.hash, actual_perm), actual_perm);
-                    prog.AddPermut(bs.module, std::move(bs.spec));
+                                                  HashCombine(bs.hash, actual_perm), actual_perm,
+                                                  actual_digest);
+                    prog.InsertPermut(bs.module, std::move(bs.spec), actual_perm, {},
+                                      actual_digest);
                     bs.module = nullptr;
                     added_any = true;
                 }
                 DirectShaders::AttachProgramToSlot(bs.pgm_base, bs.hash, &prog);
             }
-            if (actual_perm != bs.assumed_perm) {
-                const u64 expected_stage_hash = HashCombine(bs.hash, bs.assumed_perm);
-                const u32 sw_idx = static_cast<u32>(bs.sw_stage);
-                if (sw_idx < job->key.stage_hashes.size() &&
-                    job->key.stage_hashes[sw_idx] == expected_stage_hash) {
+            const u32 sw_idx = static_cast<u32>(bs.sw_stage);
+            const u64 expected_stage_hash = HashCombine(bs.hash, bs.assumed_perm);
+            if (sw_idx < job->key.stage_hashes.size() &&
+                job->key.stage_hashes[sw_idx] == expected_stage_hash) {
+                job->stage_spec_digests[sw_idx] = actual_digest;
+                if (actual_perm != bs.assumed_perm) {
                     const u64 actual_stage_hash = HashCombine(bs.hash, actual_perm);
                     job->key.stage_hashes[sw_idx] = actual_stage_hash;
                     if (job->pipeline) {
@@ -4897,7 +4957,8 @@ void PipelineCache::DrainCompletedAsyncSpvJobs() {
                 job->pipeline->RebindStageInfos(bound_infos);
                 if (!graphics_pipelines.contains(job->key)) {
                     const u64 pso_hash = std::hash<GraphicsPipelineKey>{}(job->key);
-                    PipelineStore::SaveGraphics(job->key, pso_hash, job->sdata);
+                    PipelineStore::SaveGraphics(job->key, pso_hash, job->sdata,
+                                                job->stage_spec_digests);
                     NoteDriverPipelineCacheDirty();
                     std::unique_lock gr_lk{graphics_pipelines_mutex};
                     graphics_pipelines.insert_or_assign(job->key, std::move(job->pipeline));
@@ -5272,6 +5333,7 @@ bool PipelineCache::QueueAsyncSpvJob(DrawIndirectParams params, bool indirect) {
         const bool key_ok = RefreshGraphicsKey(wsel) && !job->ctx.failed;
         if (key_ok) {
             job->key = wsel.graphics_key;
+            job->stage_spec_digests = wsel.stage_spec_digests;
             for (u32 s = 0; s < MaxShaderStages; ++s) {
                 job->stage_pgm_hashes[s] = wsel.infos[s] ? wsel.infos[s]->pgm_hash : 0;
             }

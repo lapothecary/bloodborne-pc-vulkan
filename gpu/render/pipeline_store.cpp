@@ -43,11 +43,11 @@ std::string MetaName(u64 perm_hash) {
     return fmt::format("{:#018x}", perm_hash);
 }
 
-std::string BinaryName(u64 pgm_hash, size_t perm_idx) {
+std::string BinaryName(u64 pgm_hash, size_t perm_idx, u64 spec_digest) {
     if (Shader::Backend::SPIRV::IsSpvPatchedLightAccPsHash(pgm_hash)) {
-        return fmt::format("ltb2_{:#018x}_{}", pgm_hash, perm_idx);
+        return fmt::format("ltb2_{:#018x}_{}_{:016x}", pgm_hash, perm_idx, spec_digest);
     }
-    return fmt::format("{:#018x}_{}", pgm_hash, perm_idx);
+    return fmt::format("{:#018x}_{}_{:016x}", pgm_hash, perm_idx, spec_digest);
 }
 
 bool IsOpt33Phase2ShaderHash(u64 pgm_hash) noexcept {
@@ -456,7 +456,7 @@ bool IsOpt100GpuQuickWinsShaderHash(u64 pgm_hash) noexcept {
     }
 }
 
-std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
+std::string OptBinaryName(u64 pgm_hash, size_t perm_idx, u64 spec_digest) {
     const bool hw_interp = Shader::Backend::SPIRV::HwInterpEnabled();
     const bool fast_fp = Shader::Backend::SPIRV::FastFpEnabled();
     const bool native_sh = Shader::Backend::SPIRV::NativeShadersEnabled();
@@ -624,7 +624,7 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
     } else if (ltb_patched) {
         prefix = "opt1_ltb2";
     }
-    return fmt::format("{}_{:#018x}_{}", prefix, pgm_hash, perm_idx);
+    return fmt::format("{}_{:#018x}_{}_{:016x}", prefix, pgm_hash, perm_idx, spec_digest);
 }
 
 void OptimizeSpirvInWarmUp(std::vector<u32>& spv, u64 pgm_hash) {
@@ -655,25 +655,47 @@ const char* DriverCacheBlobName() noexcept {
     return fast_fp ? "vk_driver_cache_opt2_r2" : "vk_driver_cache_opt1";
 }
 
-/// Pipeline entries: the version, graphics (0) or compute (1), the key, the support data.
-template <typename Key, typename Support>
-void SavePipeline(const Key& key, const Support& sdata, u32 is_compute, const std::string& name) {
+/// Pipeline entries: the disk key version, graphics (0) or compute (1), the key, support data,
+/// and the exact per-stage disk `spec_digest` values bound when the PSO was compiled.
+void SaveComputePipelineBlob(const ComputePipelineKey& key,
+                             const ComputePipeline::SerializationSupport& sdata,
+                             u64 stage_spec_digest, const std::string& name) {
     if (!Store().IsOpened()) {
         return;
     }
     Serialization::Archive ar{};
     Serialization::Writer writer{ar};
-    writer.Write(PipelineStore::PipelineKeyVersion);
-    writer.Write(is_compute);
+    writer.Write(PipelineStore::PipelineKeyDiskVersion);
+    writer.Write(u32{1});
     key.Serialize(ar);
     sdata.Serialize(ar);
+    writer.Write(stage_spec_digest);
     Store().Save(BbCache::BlobType::PipelineKey, name, ar.TakeOff());
 }
 
-/// A permutation's metadata. False when it is from another build, or a motion vertex shader:
-/// those embed session-local buffer device addresses and are translated again.
+void SaveGraphicsPipelineBlob(const GraphicsPipelineKey& key,
+                              const GraphicsPipeline::SerializationSupport& sdata,
+                              const std::array<u64, MaxShaderStages>& stage_spec_digests,
+                              const std::string& name) {
+    if (!Store().IsOpened()) {
+        return;
+    }
+    Serialization::Archive ar{};
+    Serialization::Writer writer{ar};
+    writer.Write(PipelineStore::PipelineKeyDiskVersion);
+    writer.Write(u32{0});
+    key.Serialize(ar);
+    sdata.Serialize(ar);
+    for (u32 s = 0; s < MaxShaderStages; ++s) {
+        writer.Write(stage_spec_digests[s]);
+    }
+    Store().Save(BbCache::BlobType::PipelineKey, name, ar.TakeOff());
+}
+
+/// A permutation's metadata. False when it is from another build or its embedded disk
+/// `spec_digest` disagrees with the deserialized `(info, spec)` payload.
 bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
-                    Shader::StageSpecialization& spec, size_t& perm_idx,
+                    Shader::StageSpecialization& spec, size_t& perm_idx, u64& spec_digest,
                     const Shader::Profile& profile) {
     Serialization::Reader reader{ar};
     u32 meta_version{}, binary_version{};
@@ -688,10 +710,17 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
     u64 perm_hash{};
     reader.Read(perm_hash);
     reader.Read(perm_idx);
+    u64 stored_digest{};
+    reader.Read(stored_digest);
     spec.Deserialize(ar);
     info.Deserialize(ar);
     spec.info = &info;
     spec.NormalizeUnboundDefaults(profile);
+    const u64 computed_digest = PipelineStore::ComputeDiskStageDigest(info, spec, profile);
+    if (stored_digest == 0ULL || stored_digest != computed_digest) {
+        return false;
+    }
+    spec_digest = computed_digest;
     return true;
 }
 
@@ -777,30 +806,52 @@ bool IsMotionFsRg32uiSpv(std::span<const u32> spv) noexcept {
 
 namespace PipelineStore {
 
+u64 ComputeDiskStageDigest(const Shader::Info& info, const Shader::StageSpecialization& spec,
+                           const Shader::Profile& profile) {
+    Shader::StageSpecialization norm = spec;
+    norm.info = &info;
+    norm.NormalizeUnboundDefaults(profile);
+    Serialization::Archive ar{};
+    Serialization::Writer writer{ar};
+    writer.Write(info.pgm_hash);
+    writer.Write(static_cast<u8>(info.hw_stage));
+    writer.Write(static_cast<u8>(info.sw_stage));
+    writer.Write(static_cast<u8>(info.uses_paged_buffers ? 1u : 0u));
+    norm.Serialize(ar);
+    const auto bytes = ar.TakeOff();
+    u64 h = 14695981039346656037ULL;
+    for (const u8 b : bytes) {
+        h ^= b;
+        h *= 1099511628211ULL;
+    }
+    return (h != 0ULL) ? h : 1ULL;
+}
+
 void SaveCompute(const ComputePipelineKey& key, const ComputePipeline::SerializationSupport& sdata,
-                 bool capture_recipe) {
+                 u64 stage_spec_digest, bool capture_recipe) {
     if (Shader::Backend::SPIRV::NativeShaderBisectEpoch() != 0u) {
         return;
     }
-    SavePipeline(key, sdata, 1, fmt::format("c_{:#018x}", key.value));
+    SaveComputePipelineBlob(key, sdata, stage_spec_digest, fmt::format("c_{:#018x}", key.value));
     if (capture_recipe) {
         RecipeCatalog::Get().CaptureComputePsoIfUnknown(key);
     }
 }
 
 void SaveGraphics(const GraphicsPipelineKey& key, u64 hash,
-                  const GraphicsPipeline::SerializationSupport& sdata, bool capture_recipe) {
+                  const GraphicsPipeline::SerializationSupport& sdata,
+                  const std::array<u64, MaxShaderStages>& stage_spec_digests, bool capture_recipe) {
     if (Shader::Backend::SPIRV::NativeShaderBisectEpoch() != 0u) {
         return;
     }
-    SavePipeline(key, sdata, 0, fmt::format("g_{:#018x}", hash));
+    SaveGraphicsPipelineBlob(key, sdata, stage_spec_digests, fmt::format("g_{:#018x}", hash));
     if (capture_recipe) {
         RecipeCatalog::Get().CaptureGraphicsPsoIfUnknown(key, hash, sdata);
     }
 }
 
 void SaveShaderMeta(const Shader::Info& info, const Shader::StageSpecialization& spec,
-                    u64 perm_hash, size_t perm_idx, bool capture_recipe) {
+                    u64 perm_hash, size_t perm_idx, u64 spec_digest, bool capture_recipe) {
     if (!Store().IsOpened() || Shader::Backend::SPIRV::NativeShaderBisectEpoch() != 0u) {
         return;
     }
@@ -810,6 +861,7 @@ void SaveShaderMeta(const Shader::Info& info, const Shader::StageSpecialization&
     writer.Write(ShaderBinaryVersion);
     writer.Write(perm_hash);
     writer.Write(perm_idx);
+    writer.Write(spec_digest);
     spec.Serialize(ar);
     info.Serialize(ar);
     Store().Save(BbCache::BlobType::ShaderMeta, MetaName(perm_hash), ar.TakeOff());
@@ -818,21 +870,22 @@ void SaveShaderMeta(const Shader::Info& info, const Shader::StageSpecialization&
     }
 }
 
-void SaveShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx) {
+void SaveShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx, u64 spec_digest) {
     if (!Store().IsOpened() || Shader::Backend::SPIRV::NativeShaderBisectEpoch() != 0u) {
         return;
     }
-    Store().Save(BbCache::BlobType::ShaderBinary, BinaryName(pgm_hash, perm_idx), std::move(spv));
+    Store().Save(BbCache::BlobType::ShaderBinary, BinaryName(pgm_hash, perm_idx, spec_digest),
+                 std::move(spv));
 }
 
-void SaveOptShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx) {
+void SaveOptShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx, u64 spec_digest) {
     if (!Store().IsOpened() || Shader::Backend::SPIRV::NativeShaderBisectEpoch() != 0u ||
         ((!Shader::Backend::SPIRV::NativeShadersEnabled() ||
           Shader::Backend::SPIRV::NativeShadersCustomRange()) &&
          Shader::Backend::SPIRV::HasNativeShader(pgm_hash))) {
         return;
     }
-    Store().Save(BbCache::BlobType::ShaderBinary, OptBinaryName(pgm_hash, perm_idx),
+    Store().Save(BbCache::BlobType::ShaderBinary, OptBinaryName(pgm_hash, perm_idx, spec_digest),
                  std::move(spv));
 }
 
@@ -1109,12 +1162,13 @@ namespace {
 /// The cache's header: a tag and the versions; the device profile follows.
 constexpr std::array<u32, 4> CacheVersions{0x42425043u, PipelineStore::ShaderBinaryVersion,
                                            PipelineStore::ShaderMetaDiskVersion,
-                                           PipelineStore::PipelineKeyVersion};
+                                           PipelineStore::PipelineKeyDiskVersion};
 constexpr size_t HeaderSize = sizeof(CacheVersions);
 
 struct PreloadComputeItem {
     ComputePipelineKey key{};
     ComputePipeline::SerializationSupport sdata{};
+    u64 stage_spec_digest = 0;
     const Shader::Info* info = nullptr;
     vk::ShaderModule module{};
     std::unique_ptr<ComputePipeline> built;
@@ -1123,6 +1177,7 @@ struct PreloadComputeItem {
 struct PreloadGraphicsItem {
     GraphicsPipelineKey key{};
     GraphicsPipeline::SerializationSupport sdata{};
+    std::array<u64, MaxShaderStages> stage_spec_digests{};
     std::array<const Shader::Info*, MaxShaderStages> infos{};
     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
@@ -1165,7 +1220,7 @@ void PipelineCache::SaveProfile() {
 namespace {
 
 constexpr u32 BootBakeStampMagic = 0x42424B53u; // "BBKS"
-constexpr u32 BootBakeStampVersion = 1u;
+constexpr u32 BootBakeStampVersion = 2u;
 constexpr u32 BootBakeMinPrograms = 5500u;
 
 struct BootBakeStamp {
@@ -1181,7 +1236,7 @@ struct BootBakeStamp {
     u32 recipe_cs_psos = 0;
     u32 baked_programs = 0;
     u32 baked_gfx_psos = 0;
-    u32 reserved = 0;
+    u32 shader_opt_revision = PipelineStore::ShaderOptDiskRevision;
     u64 recipe_catalog_size = 0;
 };
 static_assert(std::is_trivially_copyable_v<BootBakeStamp>);
@@ -1220,6 +1275,7 @@ BootBakeStamp BuildExpectedBootBakeStamp(const Instance& instance, u32 baked_pro
     stamp.recipe_cs_psos = static_cast<u32>(cat.GetComputePsoRecipes().size());
     stamp.baked_programs = baked_programs;
     stamp.baked_gfx_psos = baked_gfx_psos;
+    stamp.shader_opt_revision = PipelineStore::ShaderOptDiskRevision;
     stamp.recipe_catalog_size = RecipeCatalogFileSize();
     return stamp;
 }
@@ -1285,6 +1341,7 @@ bool PipelineCache::HasValidBootBakeStamp() const {
            on_disk.recipe_stages == expected.recipe_stages &&
            on_disk.recipe_gfx_psos == expected.recipe_gfx_psos &&
            on_disk.recipe_cs_psos == expected.recipe_cs_psos &&
+           on_disk.shader_opt_revision == expected.shader_opt_revision &&
            on_disk.recipe_catalog_size == expected.recipe_catalog_size &&
            on_disk.baked_programs >= BootBakeMinPrograms;
 }
@@ -1418,8 +1475,10 @@ void PipelineCache::WarmUp() {
         bool is_compute = false;
         ComputePipelineKey cs_key{};
         ComputePipeline::SerializationSupport cs_sdata{};
+        u64 cs_stage_digest = 0;
         GraphicsPipelineKey gfx_key{};
         GraphicsPipeline::SerializationSupport gfx_sdata{};
+        std::array<u64, MaxShaderStages> gfx_stage_digests{};
     };
     std::vector<ParsedKeyEntry> parsed_keys(key_files.size());
     std::atomic<u32> num_total_atomic{0};
@@ -1443,16 +1502,20 @@ void PipelineCache::WarmUp() {
                     Serialization::Reader reader{ar};
                     u32 version{}, is_compute{};
                     reader.Read(version);
-                    if (version == PipelineStore::PipelineKeyVersion) {
+                    if (version == PipelineStore::PipelineKeyDiskVersion) {
                         reader.Read(is_compute);
                         auto& out = parsed_keys[idx];
                         out.is_compute = (is_compute != 0);
                         if (is_compute) {
                             out.cs_key.Deserialize(ar);
                             out.cs_sdata.Deserialize(ar);
+                            reader.Read(out.cs_stage_digest);
                         } else {
                             out.gfx_key.Deserialize(ar);
                             out.gfx_sdata.Deserialize(ar);
+                            for (u32 s = 0; s < MaxShaderStages; ++s) {
+                                reader.Read(out.gfx_stage_digests[s]);
+                            }
                         }
                         out.valid = true;
                     }
@@ -1512,6 +1575,7 @@ void PipelineCache::WarmUp() {
                 PreloadComputeItem item{};
                 item.key = entry.cs_key;
                 item.sdata = std::move(entry.cs_sdata);
+                item.stage_spec_digest = entry.cs_stage_digest;
                 raw_compute_items.push_back(std::move(item));
             }
         } else {
@@ -1532,6 +1596,7 @@ void PipelineCache::WarmUp() {
                 PreloadGraphicsItem item{};
                 item.key = entry.gfx_key;
                 item.sdata = std::move(entry.gfx_sdata);
+                item.stage_spec_digests = entry.gfx_stage_digests;
                 raw_graphics_items.push_back(std::move(item));
             }
         }
@@ -1564,6 +1629,8 @@ void PipelineCache::WarmUp() {
 
     struct LoadedStageEntry {
         u64 perm_hash = 0;
+        u64 spec_digest = 0;
+        u64 disk_pgm_hash = 0;
         std::unique_ptr<Program> program;
         Shader::StageSpecialization spec{};
         size_t perm_idx = 0;
@@ -1571,6 +1638,7 @@ void PipelineCache::WarmUp() {
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
         vk::ShaderModule module{};
         Program::SpirvIoInfo spv_io{};
+        bool has_disk_meta = false;
         bool ok = false;
     };
     std::vector<LoadedStageEntry> loaded_stages(unique_stage_hashes.size());
@@ -1604,9 +1672,11 @@ void PipelineCache::WarmUp() {
                     item.program = std::make_unique<Program>();
                     item.spec.info = &item.program->info;
                     if (!LoadShaderMeta(ar, item.program->info, item.spec, item.perm_idx,
-                                        profile)) {
+                                        item.spec_digest, profile)) {
                         continue;
                     }
+                    item.disk_pgm_hash = item.program->info.pgm_hash;
+                    item.has_disk_meta = true;
                     if (profile.paged_buffers &&
                         item.program->info.pgm_hash == profile.buffer_copy_shader_hash &&
                         (!item.program->info.uses_paged_buffers || item.perm_idx != 0 ||
@@ -1627,14 +1697,16 @@ void PipelineCache::WarmUp() {
                     if (spirv_opt_on) {
                         if (!bypass_opt_cache) {
                             Store().Load(BbCache::BlobType::ShaderBinary,
-                                         OptBinaryName(pgm_hash, item.perm_idx), spv);
+                                         OptBinaryName(pgm_hash, item.perm_idx, item.spec_digest),
+                                         spv);
                             if (!spv.empty() && (spv.size() < 5 || spv[0] != 0x07230203u)) {
                                 spv.clear();
                             }
                         }
                         if (spv.empty()) {
                             Store().Load(BbCache::BlobType::ShaderBinary,
-                                         BinaryName(pgm_hash, item.perm_idx), spv);
+                                         BinaryName(pgm_hash, item.perm_idx, item.spec_digest),
+                                         spv);
                             if (spv.size() < 5 || spv[0] != 0x07230203u) {
                                 if (!spv.empty()) {
                                     throw Serialization::CorruptData{
@@ -1647,7 +1719,7 @@ void PipelineCache::WarmUp() {
                         }
                     } else {
                         Store().Load(BbCache::BlobType::ShaderBinary,
-                                     BinaryName(pgm_hash, item.perm_idx), spv);
+                                     BinaryName(pgm_hash, item.perm_idx, item.spec_digest), spv);
                         if (spv.size() < 5 || spv[0] != 0x07230203u) {
                             if (!spv.empty()) {
                                 throw Serialization::CorruptData{
@@ -1682,7 +1754,8 @@ void PipelineCache::WarmUp() {
                         &item.spv_io.has_cldist, &item.spv_io.uses_motion_set1);
                     item.spv_io.valid = true;
                     if (upgraded_from_raw) {
-                        PipelineStore::SaveOptShaderBinary(std::move(spv), pgm_hash, item.perm_idx);
+                        PipelineStore::SaveOptShaderBinary(std::move(spv), pgm_hash, item.perm_idx,
+                                                           item.spec_digest);
                         driver_cache_dirty.store(true, std::memory_order_relaxed);
                     }
                     item.module = created;
@@ -1726,9 +1799,15 @@ void PipelineCache::WarmUp() {
     // Merge unique stages into `program_cache` in deterministic `(pgm_hash, perm_idx)` order so
     // `perm 0` always takes precedence over higher perms regardless of OS directory order and
     // `Program::info` pointers are final & immutable before Phase 2 parallel PSO creation.
+    std::unordered_map<u64, size_t> disk_perm_hi;
+    disk_perm_hi.reserve(loaded_stages.size() + 64);
     std::vector<size_t> valid_stage_indices;
     valid_stage_indices.reserve(loaded_stages.size());
     for (size_t i = 0; i < loaded_stages.size(); ++i) {
+        if (loaded_stages[i].has_disk_meta) {
+            auto& hi = disk_perm_hi[loaded_stages[i].disk_pgm_hash];
+            hi = std::max(hi, loaded_stages[i].perm_idx + 1);
+        }
         if (loaded_stages[i].ok && loaded_stages[i].program && loaded_stages[i].module) {
             valid_stage_indices.push_back(i);
         }
@@ -1746,6 +1825,7 @@ void PipelineCache::WarmUp() {
     struct ResolvedStage {
         const Shader::Info* info = nullptr;
         vk::ShaderModule module{};
+        u64 spec_digest = 0;
         Shader::RuntimeInfo runtime_info{};
         Shader::Backend::Bindings start{};
         Program::SpirvIoInfo spv_io{};
@@ -1767,7 +1847,7 @@ void PipelineCache::WarmUp() {
             it_pgm.value()->info_template = std::make_unique<Shader::Info>(it_pgm.value()->info);
             DirectShaders::NoteProgramCreated(it_pgm.value()->info.pgm_hash, it_pgm.value().get());
             it_pgm.value()->InsertPermut(chosen_mod, std::move(entry.spec), entry.perm_idx,
-                                         entry.spv_io);
+                                         entry.spv_io, entry.spec_digest);
         } else {
             auto& existing = *it_pgm.value();
             if (entry.program->info.uses_paged_buffers && !existing.info.uses_paged_buffers) {
@@ -1779,10 +1859,14 @@ void PipelineCache::WarmUp() {
             auto& modules = existing.modules;
             if (entry.perm_idx < modules.size() && modules[entry.perm_idx].module) {
                 instance.GetDevice().destroyShaderModule(entry.module);
+                if (modules[entry.perm_idx].spec_digest != entry.spec_digest) {
+                    ++perm_conflicts;
+                    continue;
+                }
                 chosen_mod = modules[entry.perm_idx].module;
             } else {
                 const auto dup =
-                    std::ranges::find(modules, entry.spec, &Program::Module::spec);
+                    std::ranges::find(modules, entry.spec_digest, &Program::Module::spec_digest);
                 if (dup != modules.end()) {
                     const size_t existing_idx = std::distance(modules.begin(), dup);
                     instance.GetDevice().destroyShaderModule(entry.module);
@@ -1798,7 +1882,7 @@ void PipelineCache::WarmUp() {
                     chosen_mod = dup->module;
                 } else {
                     existing.InsertPermut(chosen_mod, std::move(entry.spec), entry.perm_idx,
-                                          entry.spv_io);
+                                          entry.spv_io, entry.spec_digest);
                 }
             }
         }
@@ -1806,6 +1890,7 @@ void PipelineCache::WarmUp() {
                                 ResolvedStage{
                                     .info = &it_pgm.value()->info,
                                     .module = chosen_mod,
+                                    .spec_digest = entry.spec_digest,
                                     .runtime_info = entry.runtime_info,
                                     .start = stage_start,
                                     .spv_io = entry.spv_io,
@@ -1819,7 +1904,8 @@ void PipelineCache::WarmUp() {
     compute_items.reserve(raw_compute_items.size());
     for (auto& item : raw_compute_items) {
         const auto it = resolved_stages.find(item.key.value);
-        if (it == resolved_stages.end()) {
+        if (it == resolved_stages.end() || item.stage_spec_digest == 0ULL ||
+            it->second.spec_digest != item.stage_spec_digest) {
             continue;
         }
         item.info = it->second.info;
@@ -1843,6 +1929,11 @@ void PipelineCache::WarmUp() {
             }
             const auto it = resolved_stages.find(hash);
             if (it == resolved_stages.end()) {
+                all_stages_ok = false;
+                break;
+            }
+            if (item.stage_spec_digests[stage] == 0ULL ||
+                it->second.spec_digest != item.stage_spec_digests[stage]) {
                 all_stages_ok = false;
                 break;
             }
@@ -2083,8 +2174,11 @@ void PipelineCache::WarmUp() {
         std::unique_ptr<Program> program;
         Shader::StageSpecialization spec{};
         size_t perm_idx = 0;
+        u64 spec_digest = 0;
+        u64 disk_pgm_hash = 0;
         vk::ShaderModule module{};
         Program::SpirvIoInfo spv_io{};
+        bool has_disk_meta = false;
         bool ok = false;
     };
     std::unordered_set<u64> resident_perm_hashes;
@@ -2150,9 +2244,11 @@ void PipelineCache::WarmUp() {
                     item.program = std::make_unique<Program>();
                     item.spec.info = &item.program->info;
                     if (!LoadShaderMeta(ar, item.program->info, item.spec, item.perm_idx,
-                                        profile)) {
+                                        item.spec_digest, profile)) {
                         continue;
                     }
+                    item.disk_pgm_hash = item.program->info.pgm_hash;
+                    item.has_disk_meta = true;
                     const u64 pgm_hash = item.program->info.pgm_hash;
                     const bool bypass_opt_cache =
                         custom_native_range && Shader::Backend::SPIRV::HasNativeShader(pgm_hash);
@@ -2161,7 +2257,8 @@ void PipelineCache::WarmUp() {
                     if (spirv_opt_on) {
                         if (!bypass_opt_cache) {
                             Store().Load(BbCache::BlobType::ShaderBinary,
-                                         OptBinaryName(pgm_hash, item.perm_idx), spv);
+                                         OptBinaryName(pgm_hash, item.perm_idx, item.spec_digest),
+                                         spv);
                             if (!spv.empty() && (spv.size() < 5 || spv[0] != 0x07230203u)) {
                                 spv.clear();
                             }
@@ -2175,7 +2272,8 @@ void PipelineCache::WarmUp() {
                                 continue;
                             }
                             Store().Load(BbCache::BlobType::ShaderBinary,
-                                         BinaryName(pgm_hash, item.perm_idx), spv);
+                                         BinaryName(pgm_hash, item.perm_idx, item.spec_digest),
+                                         spv);
                             if (spv.size() < 5 || spv[0] != 0x07230203u) {
                                 continue;
                             }
@@ -2183,7 +2281,7 @@ void PipelineCache::WarmUp() {
                         }
                     } else {
                         Store().Load(BbCache::BlobType::ShaderBinary,
-                                     BinaryName(pgm_hash, item.perm_idx), spv);
+                                     BinaryName(pgm_hash, item.perm_idx, item.spec_digest), spv);
                         if (spv.size() < 5 || spv[0] != 0x07230203u) {
                             continue;
                         }
@@ -2214,7 +2312,8 @@ void PipelineCache::WarmUp() {
                         &item.spv_io.has_cldist, &item.spv_io.uses_motion_set1);
                     item.spv_io.valid = true;
                     if (upgraded) {
-                        PipelineStore::SaveOptShaderBinary(std::move(spv), pgm_hash, item.perm_idx);
+                        PipelineStore::SaveOptShaderBinary(std::move(spv), pgm_hash, item.perm_idx,
+                                                           item.spec_digest);
                         driver_cache_dirty.store(true, std::memory_order_relaxed);
                     }
                     item.module = created;
@@ -2238,11 +2337,29 @@ void PipelineCache::WarmUp() {
                 w.join();
             }
         }
-        program_cache.reserve(program_cache.size() + standalone_metas.size());
-        for (auto& item : standalone_metas) {
-            if (!item.ok || !item.program || !item.module) {
-                continue;
+        std::vector<size_t> valid_standalone;
+        valid_standalone.reserve(standalone_metas.size());
+        for (size_t i = 0; i < standalone_metas.size(); ++i) {
+            if (standalone_metas[i].has_disk_meta) {
+                auto& hi = disk_perm_hi[standalone_metas[i].disk_pgm_hash];
+                hi = std::max(hi, standalone_metas[i].perm_idx + 1);
             }
+            if (standalone_metas[i].ok && standalone_metas[i].program &&
+                standalone_metas[i].module) {
+                valid_standalone.push_back(i);
+            }
+        }
+        std::sort(valid_standalone.begin(), valid_standalone.end(), [&](size_t a, size_t b) {
+            const auto& sa = standalone_metas[a];
+            const auto& sb = standalone_metas[b];
+            if (sa.program->info.pgm_hash != sb.program->info.pgm_hash) {
+                return sa.program->info.pgm_hash < sb.program->info.pgm_hash;
+            }
+            return sa.perm_idx < sb.perm_idx;
+        });
+        program_cache.reserve(program_cache.size() + valid_standalone.size());
+        for (const size_t sidx : valid_standalone) {
+            auto& item = standalone_metas[sidx];
             const u64 pgm_hash = item.program->info.pgm_hash;
             auto [it_pgm, is_new] = program_cache.try_emplace(pgm_hash);
             if (is_new) {
@@ -2252,24 +2369,41 @@ void PipelineCache::WarmUp() {
                     std::make_unique<Shader::Info>(it_pgm.value()->info);
                 DirectShaders::NoteProgramCreated(pgm_hash, it_pgm.value().get());
                 it_pgm.value()->InsertPermut(item.module, std::move(item.spec), item.perm_idx,
-                                             item.spv_io);
+                                             item.spv_io, item.spec_digest);
             } else {
                 auto& existing = *it_pgm.value();
+                if (item.program->info.uses_paged_buffers && !existing.info.uses_paged_buffers) {
+                    existing.info.uses_paged_buffers = true;
+                    existing.info.buffers = item.program->info.buffers;
+                    existing.info_template = std::make_unique<Shader::Info>(existing.info);
+                }
                 item.spec.info = &existing.info;
                 if (item.perm_idx < existing.modules.size() &&
                     existing.modules[item.perm_idx].module) {
                     instance.GetDevice().destroyShaderModule(item.module);
                 } else {
-                    const auto dup =
-                        std::ranges::find(existing.modules, item.spec, &Program::Module::spec);
+                    const auto dup = std::ranges::find(existing.modules, item.spec_digest,
+                                                       &Program::Module::spec_digest);
                     if (dup != existing.modules.end()) {
                         instance.GetDevice().destroyShaderModule(item.module);
                     } else {
                         existing.InsertPermut(item.module, std::move(item.spec), item.perm_idx,
-                                              item.spv_io);
+                                              item.spv_io, item.spec_digest);
                     }
                 }
             }
+        }
+    }
+    // Preserve monotonic `min_next_perm_idx` across every on-disk `.meta` slot seen during WarmUp
+    // (including standalone entries skipped due to deferred optimization) so runtime compiles and
+    // incremental pre-bakes can never reuse/overwrite an existing on-disk `perm_idx`.
+    for (const auto& [pgm_hash, hi] : disk_perm_hi) {
+        if (hi == 0) {
+            continue;
+        }
+        if (const auto pit = program_cache.find(pgm_hash);
+            pit != program_cache.end() && pit->second) {
+            pit->second->ReserveDiskPermIdx(hi - 1);
         }
     }
     const double meta_ms =
@@ -2357,9 +2491,12 @@ void PipelineCache::WarmUp() {
         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
                     stale_pipelines);
     }
-    if (perm_conflicts >= 80u || stale_pipelines >= 400u) {
+    const bool allow_auto_heal =
+        Shader::Backend::SPIRV::NativeShaderBisectEpoch() == 0u &&
+        !Shader::Backend::SPIRV::NativeShadersCustomRange();
+    if (allow_auto_heal && (perm_conflicts >= 1u || stale_pipelines >= 32u)) {
         std::printf("[bb_vulkan] Detected corrupted shader cache (perm_conflicts=%u, stale=%u); "
-                    "auto-clearing cache so next boot stays clean\n",
+                    "auto-clearing cache so next boot/pre-bake rebuilds cleanly\n",
                     perm_conflicts, stale_pipelines);
         std::fflush(stdout);
         DropPreloaded();

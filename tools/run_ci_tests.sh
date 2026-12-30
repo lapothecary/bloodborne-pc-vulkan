@@ -68,6 +68,7 @@ GPU_TESTS=(
     rt-reflections-test
     rt-gi-test
     gpu-skinning-test
+    pipeline-store-integrity-test
 )
 
 echo "[ci-tests] Building ${#GPU_TESTS[@]} GPU unit tests..."
