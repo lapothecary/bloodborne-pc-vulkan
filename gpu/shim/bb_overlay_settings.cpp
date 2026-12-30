@@ -2641,7 +2641,7 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
             if (rt_gi.rtao_active) {
                 const double gi_mib = static_cast<double>(rt_gi.vram_bytes) / (1024.0 * 1024.0);
                 ImGui::TextDisabled(
-                    "RTAO%s: %.2f ms (Tr %.2f / Dn %.2f / Up %.2f) | Rays %u | Occ %.0f%% | Pool: %.1f MiB",
+                    "RTAO%s: %.2f ms (Tr %.2f / Tp %.2f / At %.2f) | Rays %u | Occ %.0f%% | Pool: %.1f MiB",
                     rt_gi.rtao_fused ? " [Fused+GI]" : "", rt_gi.rtao_total_ms,
                     rt_gi.rtao_trace_ms, rt_gi.rtao_denoise_ms, rt_gi.rtao_upsample_ms,
                     rt_gi.rtao_rays, rt_gi.ao_occluded_pct, gi_mib);

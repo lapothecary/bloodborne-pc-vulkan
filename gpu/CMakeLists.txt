@@ -339,7 +339,6 @@ add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_rtao_trace_comp.h
 list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_rtao_trace_comp.h)
 add_own_shader(render/shaders/rt_rtao_temporal.comp rt_rtao_temporal_comp)
 add_own_shader(render/shaders/rt_rtao_atrous.comp rt_rtao_atrous_comp)
-add_own_shader(render/shaders/rt_rtao_upsample.comp rt_rtao_upsample_comp)
 add_own_shader(render/shaders/rt_gi_rad_spd.comp rt_gi_rad_spd_comp)
 add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_gi_trace_comp.h
     COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}

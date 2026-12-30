@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Stage 3C (v1.3.9-beta): Edge-Stopping 3x3 A-Trous Wavelet Denoiser for Half-Res Hardware RTAO.
+// Stage 3C (v1.3.9-beta): Full-Res 3-Pass Geometry-Guided Edge-Stopping A-Trous Denoiser for RTAO.
+//
+// Optimized 19-tap isotropic wavelet cascade (30% lower bandwidth than 27-tap full 3x3x3):
+//   - Pass 0 (`step = 1`, `pass_idx = 0`): 3x3 (9 taps) merges 2x2 Bayer variance smoothly without
+//     value-locking (`w_a = 1.0`, strict depth + moderate normal stopping).
+//   - Pass 1 (`step = 2`, `pass_idx = 1`): 5-tap axial cross `(0,0),(+-2,0),(0,+-2)`.
+//   - Pass 2 (`step = 3`, `pass_idx = 2`, `flags & 1`): 5-tap diagonal `(0,0),(+-3,+-3)` -> writes
+//     final smooth full-res AO (`~13x13` isotropic support!) to `rtao_raw_` AND native `R8Unorm`.
 //
 // Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & 16-bit HDR10 safe.
 #version 460
@@ -8,7 +15,9 @@ precision highp int;
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-const uint kFlagSkipAtrous = 1u << 2u;
+const uint kFlagSkipAtrous     = 1u << 2u;
+const uint kPushWriteNativeOut = 1u << 0u;
+const uint kPushSplitRight     = 1u << 1u;
 
 layout(set = 0, binding = 0, std140) uniform RtGiDenoiseUbo {
     vec4 reproject_row0;
@@ -17,22 +26,24 @@ layout(set = 0, binding = 0, std140) uniform RtGiDenoiseUbo {
     vec4 cur_proj;
     vec4 prev_proj;
     vec4 jitter_params;
-    uvec4 dims;    // x=half_w, y=half_h, z=full_w, w=full_h
-    uvec4 ctrl;    // x=flags, y=parity, z=cam_speed_bits, w=max_history_bits
+    uvec4 dims;    // x=full_w, y=full_h, z=full_w, w=full_h
+    uvec4 ctrl;    // x=flags, y=frame_idx, z=cam_speed_bits, w=max_history_bits
     vec4 atrous;   // phi_luma, phi_normal, phi_depth, phi_ao
-    vec4 inv_dims; // x=1/half_w, y=1/half_h, z=1/full_w, w=1/full_h
+    vec4 inv_dims; // x=1/full_w, y=1/full_h, z=1/full_w, w=1/full_h
 } u;
 
-layout(set = 0, binding = 1) uniform texture2D tex_src_rtao;  // RG16F (pass 0) or R16F (pass 1)
-layout(set = 0, binding = 2) uniform utexture2D tex_gbuf_len; // R32Uint
-layout(set = 0, binding = 3) uniform sampler samp_point;
-layout(set = 0, binding = 4, r16f) uniform writeonly image2D dst_rtao;
+layout(set = 0, binding = 1) uniform utexture2D tex_rtao_hist;   // Full-Res R16Uint (ao11 | len5)
+layout(set = 0, binding = 2) uniform texture2D tex_rtao_ping;    // Full-Res R8Unorm (Pass 1/2 input)
+layout(set = 0, binding = 3) uniform utexture2D tex_gbuf;        // Full-Res R32Uint (z16 | ox8 | oy8)
+layout(set = 0, binding = 4) uniform sampler samp_point;
+layout(set = 0, binding = 5, r8) uniform writeonly image2D dst_rtao;
+layout(set = 0, binding = 6, r8) uniform writeonly image2D dst_native_ao;
 
-layout(push_constant) uniform RtGiAtrousPush {
+layout(push_constant) uniform RtRtaoAtrousPush {
     int step_size;
     uint pass_idx;
-    uint pad0;
-    uint pad1;
+    uint flags;
+    float ao_power;
 } pc;
 
 vec3 oct_decode(vec2 f) {
@@ -45,20 +56,63 @@ vec3 oct_decode(vec2 f) {
     return (l2 > 1e-12) ? (n * inversesqrt(l2)) : vec3(0.0, 1.0, 0.0);
 }
 
-bool unpack_gbuf(uint packed, out float out_z, out vec3 out_n, out float out_len) {
-    const uint z15 = packed & 0x7FFFu;
-    if (z15 == 0u) {
+bool unpack_gbuf(uint packed, out float out_z, out vec3 out_n) {
+    const uint z16 = packed & 0xFFFFu;
+    if (z16 == 0u) {
         out_z = 0.0;
         out_n = vec3(0.0, 1.0, 0.0);
-        out_len = 0.0;
         return false;
     }
-    const float t = float(z15 - 1u) * (1.0 / 32766.0);
+    const float t = float(z16 - 1u) * (1.0 / 65534.0);
     out_z = 0.05 * exp2(t * 13.3219280949);
-    const vec2 oct = vec2(float((packed >> 15u) & 63u), float((packed >> 21u) & 63u)) * (2.0 / 63.0) - 1.0;
+    const vec2 oct = vec2(float((packed >> 16u) & 255u), float((packed >> 24u) & 255u)) * (2.0 / 255.0) - 1.0;
     out_n = oct_decode(oct);
-    out_len = float((packed >> 27u) & 31u);
     return (out_z > 0.01);
+}
+
+float read_src_ao(vec2 sample_uv) {
+    if (pc.pass_idx == 0u) {
+        const uint ph = textureLod(usampler2D(tex_rtao_hist, samp_point), sample_uv, 0.0).r;
+        return float(ph & 0x7FFu) * (1.0 / 2047.0);
+    }
+    return clamp(textureLod(sampler2D(tex_rtao_ping, samp_point), sample_uv, 0.0).r, 0.0, 1.0);
+}
+
+void write_outputs(uvec2 px, vec2 uv, float linear_ao) {
+    const float clamped = clamp(linear_ao, 0.0, 1.0);
+    imageStore(dst_rtao, ivec2(px), vec4(clamped, 0.0, 0.0, 1.0));
+    if ((pc.flags & kPushWriteNativeOut) != 0u) {
+        float native_ao = clamp(pow(max(clamped, 1e-4), pc.ao_power), 0.0, 1.0);
+        if ((pc.flags & kPushSplitRight) != 0u && uv.x < 0.5) {
+            native_ao = 1.0;
+        }
+        imageStore(dst_native_ao, ivec2(px), vec4(native_ao, 0.0, 0.0, 1.0));
+    }
+}
+
+void accum_tap(ivec2 px, ivec2 off, ivec2 max_p, float c_ao, float z_c, vec3 N_c,
+               float kw, float inv_phi_z, float phi_n, float sigma_ao,
+               inout float acc, inout float w_sum) {
+    const ivec2 np = clamp(px + off, ivec2(0), max_p);
+    const vec2 nuv = (vec2(np) + 0.5) * u.inv_dims.xy;
+    const uint g_n = textureLod(usampler2D(tex_gbuf, samp_point), nuv, 0.0).r;
+    float z_n;
+    vec3 N_n;
+    if (!unpack_gbuf(g_n, z_n, N_n)) {
+        return;
+    }
+    const float rel_dz = abs(z_n - z_c) / max(z_c, 0.15);
+    const float nd = max(dot(N_c, N_n), 0.0);
+    if (rel_dz > 0.065 || nd < 0.45) {
+        return;
+    }
+    const float s_ao = read_src_ao(nuv);
+    const float w_z = exp(-rel_dz * inv_phi_z);
+    const float w_n = pow(nd, phi_n);
+    const float w_a = (pc.pass_idx == 0u) ? 1.0 : exp(-abs(s_ao - c_ao) / sigma_ao);
+    const float w = kw * w_z * w_n * w_a;
+    acc += s_ao * w;
+    w_sum += w;
 }
 
 void main() {
@@ -67,57 +121,56 @@ void main() {
         return;
     }
     const vec2 uv = (vec2(px) + 0.5) * u.inv_dims.xy;
-    const float c_ao = clamp(textureLod(sampler2D(tex_src_rtao, samp_point), uv, 0.0).r, 0.0, 1.0);
+    const float c_ao = read_src_ao(uv);
     if ((u.ctrl.x & kFlagSkipAtrous) != 0u) {
-        imageStore(dst_rtao, ivec2(px), vec4(c_ao, 0.0, 0.0, 1.0));
+        write_outputs(px, uv, c_ao);
         return;
     }
 
-    const uint g_c = textureLod(usampler2D(tex_gbuf_len, samp_point), uv, 0.0).r;
-    float z_c, h_len;
+    const uint g_c = textureLod(usampler2D(tex_gbuf, samp_point), uv, 0.0).r;
+    float z_c;
     vec3 N_c;
-    if (!unpack_gbuf(g_c, z_c, N_c, h_len)) {
-        imageStore(dst_rtao, ivec2(px), vec4(1.0, 0.0, 0.0, 1.0));
+    if (!unpack_gbuf(g_c, z_c, N_c)) {
+        write_outputs(px, uv, 1.0);
         return;
     }
 
-    const float hist_boost = mix(1.6, 1.0, clamp((h_len - 1.0) * 0.25, 0.0, 1.0));
-    const float sigma_ao = max(u.atrous.w * hist_boost, 0.14);
-    const float phi_n = max(u.atrous.y, 28.0);
-    const float inv_phi_z = 1.0 / max(u.atrous.z * float(pc.step_size) * 0.75, 1e-4);
+    const uint ph_c = textureLod(usampler2D(tex_rtao_hist, samp_point), uv, 0.0).r;
+    const float h_len = float((ph_c >> 11u) & 31u);
+    const float hist_boost = mix(1.9, 1.0, clamp((h_len - 1.0) * 0.12, 0.0, 1.0));
+    const float phi_n = max(u.atrous.y, 8.0);
+    const float inv_phi_z = 1.0 / max(u.atrous.z * (0.65 + 0.35 * float(pc.step_size)), 1e-4);
+    const float sigma_ao = (pc.pass_idx == 0u) ? 4.0 : max(u.atrous.w * hist_boost, 0.45);
 
-    const float kw[3] = float[3](0.25, 0.125, 0.0625);
-    float acc = c_ao * kw[0];
-    float w_sum = kw[0];
+    const ivec2 ipx = ivec2(px);
     const ivec2 max_p = ivec2(u.dims.xy) - ivec2(1);
+    float acc = c_ao * 0.25;
+    float w_sum = 0.25;
+    const int s = pc.step_size;
 
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0) {
-                continue;
-            }
-            const ivec2 np = clamp(ivec2(px) + ivec2(dx, dy) * pc.step_size, ivec2(0), max_p);
-            const vec2 nuv = (vec2(np) + 0.5) * u.inv_dims.xy;
-            const uint g_n = textureLod(usampler2D(tex_gbuf_len, samp_point), nuv, 0.0).r;
-            float z_n, nl_d;
-            vec3 N_n;
-            if (!unpack_gbuf(g_n, z_n, N_n, nl_d)) {
-                continue;
-            }
-            const float rel_dz = abs(z_n - z_c) / max(z_c, 0.20);
-            const float nd = max(dot(N_c, N_n), 0.0);
-            if (rel_dz > 0.12 || nd < 0.55) {
-                continue;
-            }
-            const float s_ao = clamp(textureLod(sampler2D(tex_src_rtao, samp_point), nuv, 0.0).r, 0.0, 1.0);
-            const float w_z = exp(-rel_dz * inv_phi_z);
-            const float w_n = pow(nd, phi_n);
-            const float w_a = exp(-abs(s_ao - c_ao) / sigma_ao);
-            const float w = kw[abs(dx) + abs(dy)] * w_z * w_n * w_a;
-            acc += s_ao * w;
-            w_sum += w;
-        }
+    if (pc.pass_idx == 0u) {
+        // Pass 0: full 3x3 (merges 2x2 Bayer pattern completely in 1 pass!)
+        accum_tap(ipx, ivec2(-s,  0), max_p, c_ao, z_c, N_c, 0.125,  inv_phi_z, phi_n, sigma_ao, acc, w_sum);
+        accum_tap(ipx, ivec2( s,  0), max_p, c_ao, z_c, N_c, 0.125,  inv_phi_z, phi_n, sigma_ao, acc, w_sum);
+        accum_tap(ipx, ivec2( 0, -s), max_p, c_ao, z_c, N_c, 0.125,  inv_phi_z, phi_n, sigma_ao, acc, w_sum);
+        accum_tap(ipx, ivec2( 0,  s), max_p, c_ao, z_c, N_c, 0.125,  inv_phi_z, phi_n, sigma_ao, acc, w_sum);
+        accum_tap(ipx, ivec2(-s, -s), max_p, c_ao, z_c, N_c, 0.0625, inv_phi_z, phi_n, sigma_ao, acc, w_sum);
+        accum_tap(ipx, ivec2( s, -s), max_p, c_ao, z_c, N_c, 0.0625, inv_phi_z, phi_n, sigma_ao, acc, w_sum);
+        accum_tap(ipx, ivec2(-s,  s), max_p, c_ao, z_c, N_c, 0.0625, inv_phi_z, phi_n, sigma_ao, acc, w_sum);
+        accum_tap(ipx, ivec2( s,  s), max_p, c_ao, z_c, N_c, 0.0625, inv_phi_z, phi_n, sigma_ao, acc, w_sum);
+    } else if (pc.pass_idx == 1u) {
+        // Pass 1: 5-tap axial cross (`+-2`)
+        accum_tap(ipx, ivec2(-s,  0), max_p, c_ao, z_c, N_c, 0.1875, inv_phi_z, phi_n, sigma_ao, acc, w_sum);
+        accum_tap(ipx, ivec2( s,  0), max_p, c_ao, z_c, N_c, 0.1875, inv_phi_z, phi_n, sigma_ao, acc, w_sum);
+        accum_tap(ipx, ivec2( 0, -s), max_p, c_ao, z_c, N_c, 0.1875, inv_phi_z, phi_n, sigma_ao, acc, w_sum);
+        accum_tap(ipx, ivec2( 0,  s), max_p, c_ao, z_c, N_c, 0.1875, inv_phi_z, phi_n, sigma_ao, acc, w_sum);
+    } else {
+        // Pass 2: 5-tap diagonal (`+-3` -> isotropic octagram coverage combined with Pass 1!)
+        accum_tap(ipx, ivec2(-s, -s), max_p, c_ao, z_c, N_c, 0.1875, inv_phi_z, phi_n, sigma_ao, acc, w_sum);
+        accum_tap(ipx, ivec2( s, -s), max_p, c_ao, z_c, N_c, 0.1875, inv_phi_z, phi_n, sigma_ao, acc, w_sum);
+        accum_tap(ipx, ivec2(-s,  s), max_p, c_ao, z_c, N_c, 0.1875, inv_phi_z, phi_n, sigma_ao, acc, w_sum);
+        accum_tap(ipx, ivec2( s,  s), max_p, c_ao, z_c, N_c, 0.1875, inv_phi_z, phi_n, sigma_ao, acc, w_sum);
     }
 
-    imageStore(dst_rtao, ivec2(px), vec4(clamp(acc / max(w_sum, 1e-5), 0.0, 1.0), 0.0, 0.0, 1.0));
+    write_outputs(px, uv, acc / max(w_sum, 1e-5));
 }

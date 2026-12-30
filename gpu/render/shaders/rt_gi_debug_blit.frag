@@ -2,7 +2,7 @@
 // Stage 3C + 3D (v1.3.9-beta): Standardized X-Ray Debug Blit for Hardware RTAO & RT-GI.
 //   - debug_mode == 3: RT-GI Irradiance Only (pure denoised 360-deg diffuse indirect light)
 //   - debug_mode == 4: GI Hit Source Mask (Green=Screen HDR, Blue=Off-Screen 360, Yellow=Sky Miss)
-//   - debug_mode == 5: Hardware RTAO Only (world-space 3D ambient occlusion, 0 screen-edge fade)
+//   - debug_mode == 5: Hardware RTAO Only (native Full-Res 1:1 3D world-space ambient occlusion!)
 //
 // Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & 16-bit HDR10 safe.
 #version 460
@@ -17,13 +17,18 @@ layout(set = 0, binding = 1) uniform texture2D tex_depth;      // Full-Res depth
 layout(set = 0, binding = 2) uniform sampler samp_point;
 layout(set = 0, binding = 3) uniform sampler samp_linear;
 layout(set = 0, binding = 4) uniform utexture2D tex_gi_src;    // Half-Res R8Uint hit source tag
-layout(set = 0, binding = 5) uniform texture2D tex_rtao_final; // Half-Res R16F denoised RTAO
+layout(set = 0, binding = 5) uniform texture2D tex_rtao_final; // Full-Res R8Unorm denoised RTAO
+layout(set = 0, binding = 6) uniform utexture2D tex_half_gbuf; // Reserved/half-res G-Buffer
 
 layout(push_constant) uniform RtGiDebugPush {
     uint debug_mode; // 3 = GI Irradiance, 4 = GI Hit Source Mask, 5 = Hardware RTAO Only
     float intensity;
     float inv_half_w;
     float inv_half_h;
+    float proj_z;
+    float proj_w;
+    uint pad0;
+    uint pad1;
 } pc;
 
 void main() {
@@ -34,8 +39,8 @@ void main() {
     }
 
     if (pc.debug_mode == 5u) {
-        // Hardware RTAO Only: modest 0.42 linear scale keeps crevices crisp without bloom/exposure blowout.
-        const float rtao = clamp(textureLod(sampler2D(tex_rtao_final, samp_linear), uv, 0.0).r, 0.0, 1.0);
+        // Native Full-Res Hardware RTAO: direct 1:1 point read (zero upsampling, razor-sharp 1440p!).
+        const float rtao = clamp(textureLod(sampler2D(tex_rtao_final, samp_point), uv, 0.0).r, 0.0, 1.0);
         out_color = vec4(vec3(rtao * 0.42), 1.0);
         return;
     }

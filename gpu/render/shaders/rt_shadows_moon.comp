@@ -370,6 +370,76 @@ void main() {
         dot(u.inv_view_row0, cur_view),
         dot(u.inv_view_row1, cur_view),
         dot(u.inv_view_row2, cur_view));
+    const vec3 cam_ws = vec3(u.inv_view_row0.w, u.inv_view_row1.w, u.inv_view_row2.w);
+    const vec3 V_ws = rt_safe_normalize(cam_ws - P_ws);
+
+    // Fast 2-to-4-tap geometric normal reconstruction only for traced Moon pixels (0 OpImageFetch).
+    vec3 N_geo = N_ws;
+    {
+        const vec2 inv_d = 1.0 / max(vec2(float(u.width), float(u.height)), vec2(1.0));
+        const vec2 du = vec2(inv_d.x, 0.0);
+        const vec2 dv = vec2(0.0, inv_d.y);
+        const float max_dz = max(z_c * 0.035, 0.05);
+        const float spx = (abs(u.cur_proj.x) > 1e-5) ? u.cur_proj.x : 1.0;
+        const float spy = (abs(u.cur_proj.y) > 1e-5) ? u.cur_proj.y : -1.0;
+
+        float dx = textureLod(sampler2D(tex_depth, samp_point), uv + du, 0.0).r;
+        bool use_r = (dx > 0.0 && dx < 0.99995);
+        float zx = use_r ? (u.cur_proj.w / min(dx - u.cur_proj.z, -1e-8)) : -1e9;
+        if (!use_r || abs(zx - z_c) > max_dz) {
+            const float dl = textureLod(sampler2D(tex_depth, samp_point), uv - du, 0.0).r;
+            if (dl > 0.0 && dl < 0.99995) {
+                const float zl = u.cur_proj.w / min(dl - u.cur_proj.z, -1e-8);
+                if (!use_r || abs(zl - z_c) < abs(zx - z_c)) {
+                    zx = zl;
+                    use_r = false;
+                }
+            }
+        }
+        float dy = textureLod(sampler2D(tex_depth, samp_point), uv + dv, 0.0).r;
+        bool use_d = (dy > 0.0 && dy < 0.99995);
+        float zy = use_d ? (u.cur_proj.w / min(dy - u.cur_proj.z, -1e-8)) : -1e9;
+        if (!use_d || abs(zy - z_c) > max_dz) {
+            const float dt = textureLod(sampler2D(tex_depth, samp_point), uv - dv, 0.0).r;
+            if (dt > 0.0 && dt < 0.99995) {
+                const float zt = u.cur_proj.w / min(dt - u.cur_proj.z, -1e-8);
+                if (!use_d || abs(zt - z_c) < abs(zy - z_c)) {
+                    zy = zt;
+                    use_d = false;
+                }
+            }
+        }
+        if (abs(zx - z_c) <= max_dz && abs(zy - z_c) <= max_dz) {
+            const vec2 uv_x = use_r ? (uv + du) : (uv - du);
+            const vec2 uv_y = use_d ? (uv + dv) : (uv - dv);
+            const vec2 ndcx = (uv_x - u.cur_jitter) * 2.0 - 1.0;
+            const vec2 ndcy = (uv_y - u.cur_jitter) * 2.0 - 1.0;
+            const vec4 vx = vec4(ndcx.x * zx / spx, ndcx.y * zx / spy, zx, 1.0);
+            const vec4 vy = vec4(ndcy.x * zy / spx, ndcy.y * zy / spy, zy, 1.0);
+            const vec3 Px = vec3(dot(u.inv_view_row0, vx), dot(u.inv_view_row1, vx), dot(u.inv_view_row2, vx));
+            const vec3 Py = vec3(dot(u.inv_view_row0, vy), dot(u.inv_view_row1, vy), dot(u.inv_view_row2, vy));
+            const vec3 e1 = use_r ? (Px - P_ws) : (P_ws - Px);
+            const vec3 e2 = use_d ? (Py - P_ws) : (P_ws - Py);
+            const vec3 c = cross(e1, e2);
+            const float cl2 = dot(c, c);
+            if (cl2 > 1e-12) {
+                vec3 ng = c * inversesqrt(cl2);
+                if (dot(ng, V_ws) < 0.0) {
+                    ng = -ng;
+                }
+                if (dot(ng, N_ws) >= 0.15) {
+                    N_geo = ng;
+                }
+            }
+        }
+    }
+
+    const float ndg = dot(N_geo, L_ws);
+    if (has_nrm && ndg <= -0.06) {
+        // Curved Shadow Terminator guard: avoid self-intersecting own low-poly mesh.
+        imageStore(u_out_raw, ipx, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
 
     // Spatiotemporal low-discrepancy cone jitter (IGN spatial shift + R2 plastic-constant sequence).
     const float seq_f = float((u.frame_idx & 255u) + 1u);
@@ -384,14 +454,18 @@ void main() {
     build_onb(L_ws, T, B);
     const vec3 ray_dir = rt_safe_normalize(L_ws + T * (disk_r * cos(disk_a)) + B * (disk_r * sin(disk_a)));
 
-    const float grazing = 1.0 - clamp(ndotl, 0.0, 1.0);
-    const float n_bias = max(0.008, 0.0016 * z_c) + 0.014 * grazing;
-    const vec3 ray_origin = P_ws + N_ws * n_bias + L_ws * 0.003;
+    const float eff_nd = clamp(min(ndotl, max(ndg, 0.0)), 0.0, 1.0);
+    const float grazing = 1.0 - eff_nd;
+    const float graze2 = grazing * grazing;
+    const float n_bias = max(0.009, 0.0018 * z_c) + (0.020 + 0.0020 * z_c) * graze2;
+    const vec3 N_bias_dir = rt_safe_normalize(mix(N_geo, N_ws, 0.25));
+    const vec3 ray_origin = P_ws + N_bias_dir * n_bias + V_ws * (n_bias * 0.24) + L_ws * 0.003;
+    const float t_min = mix(0.005, 0.022, graze2);
 
     const uint rq_flags = gl_RayFlagsTerminateOnFirstHitEXT |
                           (((u.flags & kMoonFlagCutoutOpaque) != 0u) ? gl_RayFlagsOpaqueEXT : 0u);
     rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, u_tlas, rq_flags, 0xFFu, ray_origin, 0.004, ray_dir, ray_tmax);
+    rayQueryInitializeEXT(rq, u_tlas, rq_flags, 0xFFu, ray_origin, t_min, ray_dir, ray_tmax);
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) ==
             gl_RayQueryCandidateIntersectionTriangleEXT) {

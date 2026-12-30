@@ -144,12 +144,47 @@ void build_onb(vec3 n, out vec3 b1, out vec3 b2) {
 }
 
 vec2 blue_noise_2d(uvec2 p, uint frame_idx) {
-    const float ign0 = fract(52.9829189 * fract(dot(vec2(p), vec2(0.06711056, 0.00583715))));
-    const float ign1 = fract(52.9829189 * fract(dot(vec2(p.yx + uvec2(17u, 31u)),
-                                                    vec2(0.06711056, 0.00583715))));
+    uvec2 v = p * 1664525u + 1013904223u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= (v >> 16u);
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= (v >> 16u);
+    const vec2 base = vec2(v & 0x00FFFFFFu) * (1.0 / 16777216.0);
     const float t = float(frame_idx & 63u);
-    return vec2(fract(ign0 + t * 0.7548776662466927),
-                fract(ign1 + t * 0.5698402909980532));
+    return vec2(fract(base.x + t * 0.7548776662466927),
+                fract(base.y + t * 0.5698402909980532));
+}
+
+bool rt_candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, float cand_t) {
+    const RtInstanceMeta m = metas[custom_idx];
+    if ((m.flags & RT_META_FLAG_CUTOUT) == 0u) {
+        return true;
+    }
+    if (cand_t > 16.0 || (u.params0.x & kFlagHasBindless) == 0u || m.material_id == 0u ||
+        (m.flags & RT_META_FLAG_HAS_UV) == 0u) {
+        return true;
+    }
+    const uvec3 idx = rt_fetch_tri_indices(m, prim_id);
+    const vec3 bary = vec3(1.0 - bary_uv.x - bary_uv.y, bary_uv.x, bary_uv.y);
+    const vec2 uv0 = bary.x * rt_fetch_vtx_uv0(m, idx.x) +
+                     bary.y * rt_fetch_vtx_uv0(m, idx.y) +
+                     bary.z * rt_fetch_vtx_uv0(m, idx.z);
+    const RtGpuMaterialEntry mat = materials[m.material_id];
+    const uint diff_slot = rt_mat_tex_slot(mat, 0u);
+    const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
+    const uint safe_slot = (diff_slot < 16384u) ? diff_slot : 0u;
+    const vec2 uv_c = rt_xform_uv(mat.uv_scale01.xy, uv0);
+    const float mip_lod = clamp(log2(max(cand_t, 1.0)) * 0.75, 0.0, 4.0);
+    const float tex_a = textureLod(
+        sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx)]),
+        uv_c, mip_lod).a;
+    const float cutoff = (mat.alpha_cutoff > 1e-4) ? mat.alpha_cutoff : 0.35;
+    const float inst_alpha = float((m.mask_and_alpha >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
+    const float a = tex_a * max(inst_alpha, 0.001);
+    return (a > 0.0) && (a >= cutoff);
 }
 
 vec3 sample_cosine_hemisphere(vec3 N, vec2 xi) {
@@ -321,7 +356,15 @@ void main() {
     if (in_bounds && !is_traced) {
         imageStore(dst_gi_src, ivec2(hpx), uvec4(0u));
     } else if (is_traced) {
-        const vec2 uv = (vec2(hpx) + 0.5) * u.cur_jitter_inv_half.zw;
+        const bool use_cached_uv = (u.params0.x & kFlagUseCachedGiHit) != 0u;
+        // Align exact full-res texel center with 2x2 Bayer Full-Res RTAO fused hit when fused!
+        const uint bk = u.params0.y & 3u;
+        const uvec2 fused_off = use_cached_uv
+                                    ? uvec2((bk == 1u || bk == 2u) ? 1u : 0u,
+                                            (bk == 1u || bk == 3u) ? 1u : 0u)
+                                    : uvec2(0u, 0u);
+        const vec2 uv = (vec2(min(hpx * 2u + fused_off, u.dims.zw - uvec2(1u))) + 0.5) * u.prev_inv_dims.xy;
+        const vec2 hit_uv = (vec2(hpx) + 0.5) * u.cur_jitter_inv_half.zw;
         const float d_c = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
         if (d_c <= 0.0 || d_c >= 0.99995) {
             imageStore(dst_raw_gi, ivec2(hpx), vec4(0.0, 0.0, 0.0, 1.0));
@@ -372,7 +415,7 @@ void main() {
 
                 if (use_cached) {
                     // Zero-duplicate-ray fused path: consume 64-bit RG32Uint hit record from RTAO!
-                    const uvec2 pkt = textureLod(usampler2D(tex_gi_hit_cache, samp_point), uv, 0.0).rg;
+                    const uvec2 pkt = textureLod(usampler2D(tex_gi_hit_cache, samp_point), hit_uv, 0.0).rg;
                     if (pkt.x != 0u) {
                         const float ct = unpackHalf2x16(pkt.x & 0xFFFFu).x;
                         if (ct != 0.0) {
@@ -403,9 +446,19 @@ void main() {
                     ray_orig = P_ws + N_geo * origin_bias + V_ws * (origin_bias * 0.22);
 
                     rayQueryEXT rq;
-                    rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT, 0xFFu,
+                    rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsNoneEXT, 0xFFu,
                                           ray_orig, 0.004, ray_dir, max_dist);
                     while (rayQueryProceedEXT(rq)) {
+                        if (rayQueryGetIntersectionTypeEXT(rq, false) ==
+                            gl_RayQueryCandidateIntersectionTriangleEXT) {
+                            const uint ci = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false)) & 0x00FFFFFFu;
+                            const uint pi = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+                            const vec2 bu = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+                            const float ct = rayQueryGetIntersectionTEXT(rq, false);
+                            if (rt_candidate_passes_cutout(ci, pi, bu, ct)) {
+                                rayQueryConfirmIntersectionEXT(rq);
+                            }
+                        }
                     }
                     hit = (rayQueryGetIntersectionTypeEXT(rq, true) ==
                            gl_RayQueryCommittedIntersectionTriangleEXT);
@@ -441,18 +494,18 @@ void main() {
                     if (hit) {
                         const vec3 P_hit = ray_orig + ray_dir * hit_t;
 
-                        // 1. Smart Screen-Space HDR Reuse (Astral Clockface, flames, emissives)
+                        // 1. Smart Screen-Space HDR Reuse (Astral Clockface, window moonlight pools, flames, emissives)
                         bool used_screen = false;
                         vec2 hit_uv;
                         float hit_z;
-                        if (hit_t >= 0.16 && project_world_to_uvz(P_hit, hit_uv, hit_z) &&
+                        if (hit_t >= 0.07 && project_world_to_uvz(P_hit, hit_uv, hit_z) &&
                             hit_uv.x > 0.015 && hit_uv.x < 0.985 &&
                             hit_uv.y > 0.015 && hit_uv.y < 0.985) {
                             const float d_scr = textureLod(sampler2D(tex_depth, samp_point), hit_uv, 0.0).r;
                             if (d_scr > 0.0 && d_scr < 0.99995) {
                                 const float z_scr = safe_linear_z(d_scr);
                                 const float rel_dz = abs(z_scr - hit_z) / max(hit_z, 0.5);
-                                if (rel_dz < 0.10) {
+                                if (rel_dz < 0.12) {
                                     const vec3 n_scr_raw =
                                         textureLod(sampler2D(tex_normal, samp_point), hit_uv, 0.0).rgb * 2.0 - 1.0;
                                     const vec3 n_scr = rt_safe_normalize(n_scr_raw);
@@ -475,19 +528,20 @@ void main() {
                             atomicAdd(sh_cnt[2], 1u);
                             const vec3 N_hit = cached_N_hit;
                             const float ndl1 = max(dot(N_hit, L1_dir), 0.0);
-                            vec3 hit_lit = fog_sky_col * 0.55 + D1_col * (0.18 + 0.45 * ndl1);
+                            // Keep flat ambient floor low (Bloodborne's native IBL already fills ambient)
+                            // so real directional moonlight pools & warm candle/bonfire bounce pop cleanly!
+                            vec3 hit_lit = fog_sky_col * 0.16 + D1_col * (0.08 + 0.30 * ndl1);
                             const float ndl0 = max(dot(N_hit, L0_dir), 0.0);
                             const float d0_l2 = dot(D0_col, D0_col);
                             if (ndl0 > 0.05 && d0_l2 > 0.0025) {
                                 float moon_vis = 1.0;
-                                const bool do_moon_sh =
-                                    ((u.params0.x & kFlagMoonShadowRay) != 0u) &&
-                                    (full_half || (hit_t < 12.0 && ndl0 > 0.10));
-                                if (do_moon_sh) {
+                                // Always trace the cheap 1st-hit opaque Moon visibility ray (both Med & High)
+                                // so shaded cathedral walls stay dark while true moonlit window pools bounce richly!
+                                if ((u.params0.x & kFlagMoonShadowRay) != 0u) {
                                     rayQueryEXT rq_sh;
                                     rayQueryInitializeEXT(rq_sh, u_tlas,
                                                           gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                                                          0xFFu, P_hit + N_hit * 0.06, 0.01, L0_dir, 36.0);
+                                                          0xFFu, P_hit + N_hit * 0.06, 0.01, L0_dir, 48.0);
                                     while (rayQueryProceedEXT(rq_sh)) {
                                     }
                                     if (rayQueryGetIntersectionTypeEXT(rq_sh, true) !=
@@ -495,7 +549,7 @@ void main() {
                                         moon_vis = 0.0;
                                     }
                                 }
-                                hit_lit += D0_col * (ndl0 * moon_vis);
+                                hit_lit += D0_col * (ndl0 * moon_vis * 1.65);
                             }
 
                             const uint lc = sh_lcnt;
@@ -514,7 +568,7 @@ void main() {
                                 }
                                 const float win = max(1.0 - r_ratio, 0.0);
                                 const float atten = (win * win) / (d2 + 0.25);
-                                hit_lit += sh_lcol[li] * (ndl * atten * 1.45);
+                                hit_lit += sh_lcol[li] * (ndl * atten * 1.85);
                             }
 
                             gi_rad = cached_albedo * hit_lit;
@@ -524,8 +578,8 @@ void main() {
                         atomicAdd(sh_cnt[3], 1u);
                         const float up = clamp(ray_dir.y * 0.5 + 0.5, 0.0, 1.0);
                         const float moon_lobe = max(dot(ray_dir, L0_dir), 0.0);
-                        const vec3 sky_dome = fog_sky_col * mix(0.65, 1.35, up) +
-                                              D0_col * (0.14 + 0.36 * moon_lobe * moon_lobe);
+                        const vec3 sky_dome = fog_sky_col * mix(0.45, 1.20, up) +
+                                              D0_col * (0.18 + 0.48 * moon_lobe * moon_lobe);
                         gi_rad = sky_dome * sky_scale;
                     }
 

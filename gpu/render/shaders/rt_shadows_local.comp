@@ -148,6 +148,70 @@ void build_onb(vec3 n, out vec3 t, out vec3 b) {
     b = cross(n, t);
 }
 
+// Fast 2-to-4-tap geometric normal reconstruction from depth derivatives (0 OpImageFetch).
+// Prevents bump-mapped / curved skinned character triangles from self-intersecting along N_ws.
+vec3 reconstruct_geo_normal_local(vec2 uv, float zc, vec3 P_ws, vec3 V_ws, vec3 N_bump,
+                                  float safe_px, float safe_py) {
+    const vec2 inv_d = 1.0 / max(vec2(float(u.width), float(u.height)), vec2(1.0));
+    const vec2 du = vec2(inv_d.x, 0.0);
+    const vec2 dv = vec2(0.0, inv_d.y);
+    const float max_dz = max(zc * 0.035, 0.05);
+
+    float dx = textureLod(sampler2D(tex_depth, samp_point), uv + du, 0.0).x;
+    bool use_r = (dx > 0.0 && dx < 0.99995);
+    float zx = use_r ? (u.cur_proj.w / min(dx - u.cur_proj.z, -1e-8)) : -1e9;
+    if (!use_r || abs(zx - zc) > max_dz) {
+        const float dl = textureLod(sampler2D(tex_depth, samp_point), uv - du, 0.0).x;
+        if (dl > 0.0 && dl < 0.99995) {
+            const float zl = u.cur_proj.w / min(dl - u.cur_proj.z, -1e-8);
+            if (!use_r || abs(zl - zc) < abs(zx - zc)) {
+                zx = zl;
+                use_r = false;
+            }
+        }
+    }
+
+    float dy = textureLod(sampler2D(tex_depth, samp_point), uv + dv, 0.0).x;
+    bool use_d = (dy > 0.0 && dy < 0.99995);
+    float zy = use_d ? (u.cur_proj.w / min(dy - u.cur_proj.z, -1e-8)) : -1e9;
+    if (!use_d || abs(zy - zc) > max_dz) {
+        const float dt = textureLod(sampler2D(tex_depth, samp_point), uv - dv, 0.0).x;
+        if (dt > 0.0 && dt < 0.99995) {
+            const float zt = u.cur_proj.w / min(dt - u.cur_proj.z, -1e-8);
+            if (!use_d || abs(zt - zc) < abs(zy - zc)) {
+                zy = zt;
+                use_d = false;
+            }
+        }
+    }
+
+    if (abs(zx - zc) > max_dz || abs(zy - zc) > max_dz) {
+        return N_bump;
+    }
+
+    const vec2 jitter = vec2(u.cur_jitter_x, u.cur_jitter_y);
+    const vec2 uv_x = use_r ? (uv + du) : (uv - du);
+    const vec2 uv_y = use_d ? (uv + dv) : (uv - dv);
+    const vec2 ndcx = (uv_x - jitter) * 2.0 - 1.0;
+    const vec2 ndcy = (uv_y - jitter) * 2.0 - 1.0;
+    const vec4 vx = vec4(ndcx.x * zx / safe_px, ndcx.y * zx / safe_py, zx, 1.0);
+    const vec4 vy = vec4(ndcy.x * zy / safe_px, ndcy.y * zy / safe_py, zy, 1.0);
+    const vec3 Px = vec3(dot(u.inv_view_row0, vx), dot(u.inv_view_row1, vx), dot(u.inv_view_row2, vx));
+    const vec3 Py = vec3(dot(u.inv_view_row0, vy), dot(u.inv_view_row1, vy), dot(u.inv_view_row2, vy));
+    const vec3 e1 = use_r ? (Px - P_ws) : (P_ws - Px);
+    const vec3 e2 = use_d ? (Py - P_ws) : (P_ws - Py);
+    const vec3 c = cross(e1, e2);
+    const float cl2 = dot(c, c);
+    if (cl2 <= 1e-12) {
+        return N_bump;
+    }
+    vec3 ng = c * inversesqrt(cl2);
+    if (dot(ng, V_ws) < 0.0) {
+        ng = -ng;
+    }
+    return (dot(ng, N_bump) < 0.15) ? N_bump : ng;
+}
+
 bool rt_candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, float cand_t) {
     const RtInstanceMeta m = metas[custom_idx];
     if ((m.flags & RT_META_FLAG_CUTOUT) == 0u) {
@@ -292,7 +356,10 @@ void main() {
                 }
                 const vec3 L_dir = L_vec * safe_rsq(d2);
                 NdotL = dot(N, L_dir);
-                if (NdotL <= 0.0 && trans == 0.0) {
+                // Strictly skip back-facing lights (even on SSS `trans > 0`): shooting a shadow ray
+                // from a back-facing cheek/torso toward a lamp behind the character always hits the
+                // character's own skull/body and paints harsh black self-shadow blotches!
+                if (NdotL <= 0.01) {
                     continue;
                 }
                 if (ltype == kLightTypePointPhysical) {
@@ -322,7 +389,7 @@ void main() {
                 const vec3 L_vec = pos_r.xyz - pos_v;
                 const float d2 = dot(L_vec, L_vec);
                 NdotL = dot(L_vec * safe_rsq(d2), N);
-                if (NdotL <= 0.0 && trans == 0.0) {
+                if (NdotL <= 0.01) {
                     continue;
                 }
                 const float inv_pw = 1.0 / pw_s;
@@ -425,8 +492,12 @@ void main() {
         dot(u.inv_view_row0, cur_view_cm),
         dot(u.inv_view_row1, cur_view_cm),
         dot(u.inv_view_row2, cur_view_cm));
+    const vec3 cam_ws = vec3(u.inv_view_row0.w, u.inv_view_row1.w, u.inv_view_row2.w);
+    const vec3 V_ws = rt_safe_normalize(cam_ws - P_ws);
+    const vec3 N_geo = reconstruct_geo_normal_local(uv, z_cm, P_ws, V_ws, N_ws, safe_px, safe_py);
+    const vec3 N_bias_dir = rt_safe_normalize(mix(N_geo, N_ws, 0.25));
 
-    const float base_n_bias = max(0.007, 0.0014 * z_cm);
+    const float base_n_bias = clamp(0.009 + 0.0018 * z_cm, 0.009, 0.11);
     float vis_num = 0.0;
     float vis_den = 0.0;
     float hit_num = 0.0;
@@ -456,47 +527,56 @@ void main() {
 
             if (dist_l > tmax_margin + 0.04) {
                 const vec3 L_dir_ws = to_light / dist_l;
-                const float grazing = 1.0 - clamp(dot(N_ws, L_dir_ws), 0.0, 1.0);
-                const vec3 ray_origin = P_ws + N_ws * (base_n_bias + 0.011 * grazing);
+                const float ndg = dot(N_geo, L_dir_ws);
+                // Shadow Terminator guard: if coarse triangle plane already faces away from the
+                // light while normal-map bump faces toward it, skip self-intersecting own mesh.
+                if (ndg > -0.06) {
+                    const float eff_nd = clamp(min(dot(N_ws, L_dir_ws), max(ndg, 0.0)), 0.0, 1.0);
+                    const float grazing = 1.0 - eff_nd;
+                    const float graze2 = grazing * grazing;
+                    const float n_off = base_n_bias + (0.022 + 0.0022 * z_cm) * graze2;
+                    const vec3 ray_origin = P_ws + N_bias_dir * n_off + V_ws * (n_off * 0.28);
 
-                const float seq_f = float(((u.frame_idx * 7u + ri * 19u) & 255u) + 1u);
-                const float u1 = fract(ign_pixel(px) + seq_f * 0.7548776662466927);
-                const float u2 = fract(ign_pixel(px + uvec2(23u, 41u)) + seq_f * 0.5698402909980532);
-                const float disk_r = sqrt(u1) * min(src_r, dist_l * 0.08);
-                const float disk_a = 6.28318530718 * u2;
-                vec3 T, B;
-                build_onb(L_dir_ws, T, B);
-                const vec3 target_ws = L_pos_ws + T * (disk_r * cos(disk_a)) + B * (disk_r * sin(disk_a));
-                const vec3 ray_vec = target_ws - ray_origin;
-                const float ray_dist = length(ray_vec);
-                const float t_max = ray_dist - tmax_margin;
+                    const float seq_f = float(((u.frame_idx * 7u + ri * 19u) & 255u) + 1u);
+                    const float u1 = fract(ign_pixel(px) + seq_f * 0.7548776662466927);
+                    const float u2 = fract(ign_pixel(px + uvec2(23u, 41u)) + seq_f * 0.5698402909980532);
+                    const float disk_r = sqrt(u1) * min(src_r, dist_l * 0.08);
+                    const float disk_a = 6.28318530718 * u2;
+                    vec3 T, B;
+                    build_onb(L_dir_ws, T, B);
+                    const vec3 target_ws = L_pos_ws + T * (disk_r * cos(disk_a)) + B * (disk_r * sin(disk_a));
+                    const vec3 ray_vec = target_ws - ray_origin;
+                    const float ray_dist = length(ray_vec);
+                    const float t_min = mix(0.006, 0.028, graze2);
+                    const float t_max = ray_dist - tmax_margin;
 
-                if (t_max > 0.02) {
-                    const uint rq_flags =
-                        gl_RayFlagsTerminateOnFirstHitEXT |
-                        (((u.flags & kLocalFlagCutoutOpaque) != 0u || ri > 0u) ? gl_RayFlagsOpaqueEXT
-                                                                               : 0u);
-                    rayQueryEXT rq;
-                    rayQueryInitializeEXT(rq, u_tlas, rq_flags, 0xFFu, ray_origin, 0.004,
-                                          ray_vec / ray_dist, t_max);
-                    while (rayQueryProceedEXT(rq)) {
-                        if (rayQueryGetIntersectionTypeEXT(rq, false) ==
-                            gl_RayQueryCandidateIntersectionTriangleEXT) {
-                            const float cand_t = rayQueryGetIntersectionTEXT(rq, false);
-                            const uint cand_idx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
-                            const uint cand_prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
-                            const vec2 cand_bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
-                            if (rt_candidate_passes_cutout(cand_idx, cand_prim, cand_bary, cand_t)) {
-                                rayQueryConfirmIntersectionEXT(rq);
+                    if (t_max > t_min + 0.015) {
+                        const uint rq_flags =
+                            gl_RayFlagsTerminateOnFirstHitEXT |
+                            (((u.flags & kLocalFlagCutoutOpaque) != 0u || ri > 0u) ? gl_RayFlagsOpaqueEXT
+                                                                                   : 0u);
+                        rayQueryEXT rq;
+                        rayQueryInitializeEXT(rq, u_tlas, rq_flags, 0xFFu, ray_origin, t_min,
+                                              ray_vec / ray_dist, t_max);
+                        while (rayQueryProceedEXT(rq)) {
+                            if (rayQueryGetIntersectionTypeEXT(rq, false) ==
+                                gl_RayQueryCandidateIntersectionTriangleEXT) {
+                                const float cand_t = rayQueryGetIntersectionTEXT(rq, false);
+                                const uint cand_idx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+                                const uint cand_prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+                                const vec2 cand_bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+                                if (rt_candidate_passes_cutout(cand_idx, cand_prim, cand_bary, cand_t)) {
+                                    rayQueryConfirmIntersectionEXT(rq);
+                                }
                             }
                         }
-                    }
-                    if (rayQueryGetIntersectionTypeEXT(rq, true) ==
-                        gl_RayQueryCommittedIntersectionTriangleEXT) {
-                        ray_lit = 0.0;
-                        const float hit_t = rayQueryGetIntersectionTEXT(rq, true);
-                        const float penumbra_w = src_r * hit_t / max(dist_l - hit_t, 0.15);
-                        hit_norm = clamp(penumbra_w / 0.12, 0.0, 1.0);
+                        if (rayQueryGetIntersectionTypeEXT(rq, true) ==
+                            gl_RayQueryCommittedIntersectionTriangleEXT) {
+                            ray_lit = 0.0;
+                            const float hit_t = rayQueryGetIntersectionTEXT(rq, true);
+                            const float penumbra_w = src_r * hit_t / max(dist_l - hit_t, 0.15);
+                            hit_norm = clamp(penumbra_w / 0.12, 0.0, 1.0);
+                        }
                     }
                 }
             }

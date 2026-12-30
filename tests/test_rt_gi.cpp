@@ -34,7 +34,6 @@
 #include "bbgpu/shaders/rt_rtao_atrous_comp.h"
 #include "bbgpu/shaders/rt_rtao_temporal_comp.h"
 #include "bbgpu/shaders/rt_rtao_trace_comp.h"
-#include "bbgpu/shaders/rt_rtao_upsample_comp.h"
 #include "render/rt_gi_types.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
@@ -48,7 +47,7 @@ using namespace Vulkan;
 static void TestPureCpuContractsAndBudget() {
     static_assert(sizeof(RtRtaoTraceUbo) == 160u);
     static_assert(alignof(RtRtaoTraceUbo) == 16u);
-    static_assert(sizeof(RtRtaoUpsamplePush) == 32u);
+    static_assert(sizeof(RtRtaoAtrousPush) == 16u);
     static_assert(sizeof(RtRtaoGpuCounters) == 16u);
     static_assert(sizeof(RtGiTraceUbo) == 224u);
     static_assert(alignof(RtGiTraceUbo) == 16u);
@@ -57,7 +56,7 @@ static void TestPureCpuContractsAndBudget() {
     static_assert(sizeof(RtGiPrePush) == 32u);
     static_assert(sizeof(RtGiAtrousPush) == 16u);
     static_assert(sizeof(RtGiCompPush) == 32u);
-    static_assert(sizeof(RtGiDebugPush) == 16u);
+    static_assert(sizeof(RtGiDebugPush) == 32u);
     static_assert(sizeof(RtGiGpuCounters) == 32u);
 
     // 1. `BB_RT_GI` env override parser
@@ -91,19 +90,33 @@ static void TestPureCpuContractsAndBudget() {
         assert(std::fabs(uox - (-0.45f)) < 0.035f);
         assert(std::fabs(uoy - 0.62f) < 0.035f);
         assert(ulen == 18u);
+
+        // Full-res RTAO `z16 | ox8 | oy8` & `R16Uint` `(ao11 | len5)` roundtrip
+        const u32 rp = PackRtaoGbufZ16Oct16(6.5f, -0.45f, 0.62f);
+        assert(UnpackRtaoGbufZ16Oct16(rp, uz, uox, uoy));
+        assert(std::fabs(uz - 6.5f) < 0.01f);
+        assert(std::fabs(uox - (-0.45f)) < 0.01f);
+        assert(std::fabs(uoy - 0.62f) < 0.01f);
+
+        float hao = 0.0f;
+        u32 hlen = 0u;
+        const u32 hp = PackRtaoHist11Len5(0.625f, 24u);
+        UnpackRtaoHist11Len5(hp, hao, hlen);
+        assert(std::fabs(hao - 0.625f) < 0.001f);
+        assert(hlen == 24u);
     }
 
-    // 4. Hard 1440p VRAM budget guards (`<= 64 MiB` combined with 100% 16-bit FP16 history!)
+    // 4. Hard 1440p VRAM budget guards (Full-Res RTAO <= 52 MiB, Half-Res RT-GI <= 48 MiB, Combined <= 104 MiB)
     const u64 vram_rtao = EstimateRtGiVramBytes(2560u, 1440u, true, false);
     const u64 vram_gi = EstimateRtGiVramBytes(2560u, 1440u, false, true);
     const u64 vram_both = EstimateRtGiVramBytes(2560u, 1440u, true, true);
     assert(EstimateRtGiVramBytes(2560u, 1440u, false, false) == 0u);
-    assert(vram_rtao <= 24ULL * 1024ULL * 1024ULL);
+    assert(vram_rtao <= 52ULL * 1024ULL * 1024ULL);
     assert(vram_gi <= 48ULL * 1024ULL * 1024ULL);
     assert(vram_both <= kRtGiVramBudget1440pBytes);
 
     std::printf("[rt-gi-test] Pure CPU ABI, env parser, packed G-Buffer & 1440p VRAM budgets "
-                "(RTAO=%.2f MiB, GI=%.2f MiB, Fused=%.2f MiB <= 64 MiB) PASS\n",
+                "(Full-Res RTAO=%.2f MiB, GI=%.2f MiB, Fused=%.2f MiB <= 104 MiB) PASS\n",
                 static_cast<double>(vram_rtao) / (1024.0 * 1024.0),
                 static_cast<double>(vram_gi) / (1024.0 * 1024.0),
                 static_cast<double>(vram_both) / (1024.0 * 1024.0));
@@ -151,8 +164,6 @@ static void TestSpirvValidationAndOpcodeGuard() {
     CheckSpirvShader(RT_RTAO_TEMPORAL_COMP, std::size(RT_RTAO_TEMPORAL_COMP),
                      "rt_rtao_temporal_comp");
     CheckSpirvShader(RT_RTAO_ATROUS_COMP, std::size(RT_RTAO_ATROUS_COMP), "rt_rtao_atrous_comp");
-    CheckSpirvShader(RT_RTAO_UPSAMPLE_COMP, std::size(RT_RTAO_UPSAMPLE_COMP),
-                     "rt_rtao_upsample_comp");
     CheckSpirvShader(RT_GI_RAD_SPD_COMP, std::size(RT_GI_RAD_SPD_COMP), "rt_gi_rad_spd_comp");
     CheckSpirvShader(RT_GI_TRACE_COMP, std::size(RT_GI_TRACE_COMP), "rt_gi_trace_comp");
     CheckSpirvShader(RT_GI_TEMPORAL_COMP, std::size(RT_GI_TEMPORAL_COMP), "rt_gi_temporal_comp");
@@ -160,7 +171,7 @@ static void TestSpirvValidationAndOpcodeGuard() {
     CheckSpirvShader(RT_GI_COMPOSITE_FRAG, std::size(RT_GI_COMPOSITE_FRAG), "rt_gi_composite_frag");
     CheckSpirvShader(RT_GI_DEBUG_BLIT_FRAG, std::size(RT_GI_DEBUG_BLIT_FRAG),
                      "rt_gi_debug_blit_frag");
-    std::printf("[rt-gi-test] spirv-val --target-env vulkan1.3 (10 shaders + strictly 0 "
+    std::printf("[rt-gi-test] spirv-val --target-env vulkan1.3 (9 shaders + strictly 0 "
                 "OpImageFetch) PASS\n");
 }
 

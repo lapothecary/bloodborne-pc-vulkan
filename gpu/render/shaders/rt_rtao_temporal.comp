@@ -1,5 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Stage 3C (v1.3.9-beta): Half-Res 16-bit FP16 Temporal Accumulation for Hardware RTAO (`RG16F`).
+// Stage 3C (v1.3.9-beta): Full-Res 2x2 Bayer Temporal Accumulation + Full-Res G-Buffer Pack (`R16Uint`).
+//
+// Operates at native full scene resolution (`2560x1440`, zero 720p upsampling!):
+//   - Packs full-res `rtao_gbuf_[cur]` (`z16 | ox8 | oy8`) directly from `tex_depth` + `tex_normal`,
+//     freeing `rt_rtao_trace.comp` from writing untraced G-Buffer pixels!
+//   - Strict tight depth rejection (`rel_dz <= 0.025`, ~3.5 cm at 1.4 m) prevents bright hood rim
+//     history from EVER leaking onto the dark face behind it during rapid camera flicks!
+//   - Snappy motion-adaptive history (`max_hist = 12` stationary -> `4` on fast camera rotation) +
+//     8-tap macro discrepancy catch-up -> instant "speed-of-light" shadows during camera turns!
+//   - Untraced 2x2 Bayer pixels hold exact 1:1 reprojected history when valid, and fall back to
+//     exact distance+depth+normal bilateral interpolation of their 4 closest traced Bayer neighbors
+//     on disocclusion (zero checkerboard holes!).
 //
 // Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & 16-bit HDR10 safe.
 #version 460
@@ -8,7 +19,8 @@ precision highp int;
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-const uint kFlagHistValid = 1u << 0u;
+const uint kFlagHistValid  = 1u << 0u;
+const uint kFlagSkipReproj = 1u << 3u;
 
 layout(set = 0, binding = 0, std140) uniform RtGiDenoiseUbo {
     vec4 reproject_row0;
@@ -17,19 +29,39 @@ layout(set = 0, binding = 0, std140) uniform RtGiDenoiseUbo {
     vec4 cur_proj;
     vec4 prev_proj;
     vec4 jitter_params;
-    uvec4 dims;    // x=half_w, y=half_h, z=full_w, w=full_h
-    uvec4 ctrl;    // x=flags, y=parity, z=cam_speed_bits, w=max_history_bits
+    uvec4 dims;    // x=full_w, y=full_h, z=full_w, w=full_h
+    uvec4 ctrl;    // x=flags, y=frame_idx, z=cam_speed_bits, w=max_history_bits
     vec4 atrous;   // phi_luma, phi_normal, phi_depth, phi_ao
-    vec4 inv_dims; // x=1/half_w, y=1/half_h, z=1/full_w, w=1/full_h
+    vec4 inv_dims; // x=1/full_w, y=1/full_h, z=1/full_w, w=1/full_h
 } u;
 
-layout(set = 0, binding = 1) uniform texture2D tex_rtao_raw;     // R16F
-layout(set = 0, binding = 2) uniform texture2D tex_prev_rtao;    // RG16F (.r=ao, .g=m2)
-layout(set = 0, binding = 3) uniform utexture2D tex_curr_gbuf;   // R32Uint (z15 | oct12)
-layout(set = 0, binding = 4) uniform utexture2D tex_prev_gbuf;   // R32Uint (z15 | oct12 | len5)
-layout(set = 0, binding = 5) uniform sampler samp_point;
-layout(set = 0, binding = 6, rg16f) uniform writeonly image2D dst_rtao_hist;
-layout(set = 0, binding = 7, r32ui) uniform writeonly uimage2D dst_gbuf_len;
+layout(set = 0, binding = 1) uniform texture2D tex_rtao_raw;     // Full-Res R8Unorm (2x2 Bayer traced)
+layout(set = 0, binding = 2) uniform utexture2D tex_prev_rtao;   // Full-Res R16Uint (ao11 | len5)
+layout(set = 0, binding = 3) uniform texture2D tex_depth;        // Full-Res current scene depth
+layout(set = 0, binding = 4) uniform texture2D tex_normal;       // Full-Res current world normal
+layout(set = 0, binding = 5) uniform utexture2D tex_prev_gbuf;   // Full-Res R32Uint (z16 | ox8 | oy8)
+layout(set = 0, binding = 6) uniform sampler samp_point;
+layout(set = 0, binding = 7, r16ui) uniform writeonly uimage2D dst_rtao_hist;
+layout(set = 0, binding = 8, r32ui) uniform writeonly uimage2D dst_curr_gbuf;
+
+uvec2 bayer_2x2_offset(uint frame_idx) {
+    const uint k = frame_idx & 3u;
+    return uvec2((k == 1u || k == 2u) ? 1u : 0u, (k == 1u || k == 3u) ? 1u : 0u);
+}
+
+float safe_linear_z(float d_raw) {
+    const float denom = min(d_raw - u.cur_proj.z, -1e-8);
+    return u.cur_proj.w / denom;
+}
+
+vec2 oct_encode(vec3 n) {
+    n /= (abs(n.x) + abs(n.y) + abs(n.z) + 1e-8);
+    if (n.z < 0.0) {
+        const vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    return clamp(n.xy, vec2(-1.0), vec2(1.0));
+}
 
 vec3 oct_decode(vec2 f) {
     vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
@@ -41,20 +73,43 @@ vec3 oct_decode(vec2 f) {
     return (l2 > 1e-12) ? (n * inversesqrt(l2)) : vec3(0.0, 1.0, 0.0);
 }
 
-bool unpack_gbuf(uint packed, out float out_z, out vec3 out_n, out float out_len) {
-    const uint z15 = packed & 0x7FFFu;
-    if (z15 == 0u) {
+uint pack_gbuf(float z_c, vec3 N_ws) {
+    if (!(z_c > 0.01)) {
+        return 0u;
+    }
+    const float clamped = clamp(z_c, 0.05, 512.0);
+    const float norm = clamp(log2(clamped * 20.0) * (1.0 / 13.3219280949), 0.0, 1.0);
+    const uint z16 = clamp(1u + uint(floor(norm * 65534.0 + 0.5)), 1u, 65535u);
+    const vec2 oct = oct_encode(N_ws);
+    const uint ox = clamp(uint(floor((oct.x * 0.5 + 0.5) * 255.0 + 0.5)), 0u, 255u);
+    const uint oy = clamp(uint(floor((oct.y * 0.5 + 0.5) * 255.0 + 0.5)), 0u, 255u);
+    return z16 | (ox << 16u) | (oy << 24u);
+}
+
+bool unpack_gbuf(uint packed, out float out_z, out vec3 out_n) {
+    const uint z16 = packed & 0xFFFFu;
+    if (z16 == 0u) {
         out_z = 0.0;
         out_n = vec3(0.0, 1.0, 0.0);
-        out_len = 0.0;
         return false;
     }
-    const float t = float(z15 - 1u) * (1.0 / 32766.0);
+    const float t = float(z16 - 1u) * (1.0 / 65534.0);
     out_z = 0.05 * exp2(t * 13.3219280949);
-    const vec2 oct = vec2(float((packed >> 15u) & 63u), float((packed >> 21u) & 63u)) * (2.0 / 63.0) - 1.0;
+    const vec2 oct = vec2(float((packed >> 16u) & 255u), float((packed >> 24u) & 255u)) * (2.0 / 255.0) - 1.0;
     out_n = oct_decode(oct);
-    out_len = float((packed >> 27u) & 31u);
     return (out_z > 0.01);
+}
+
+uint pack_hist(float ao, float len_f, uvec2 px, uint frame_idx) {
+    const float dither = fract(dot(vec2(px) + float(frame_idx & 7u) * 7.0, vec2(0.75487766, 0.56984029)));
+    const uint a11 = clamp(uint(floor(clamp(ao, 0.0, 1.0) * 2047.0 + dither)), 0u, 2047u);
+    const uint l5 = clamp(uint(floor(len_f + 0.5)), 0u, 31u);
+    return a11 | (l5 << 11u);
+}
+
+void unpack_hist(uint packed, out float out_ao, out float out_len) {
+    out_ao = float(packed & 0x7FFu) * (1.0 / 2047.0);
+    out_len = float((packed >> 11u) & 31u);
 }
 
 void main() {
@@ -62,49 +117,107 @@ void main() {
     if (px.x >= u.dims.x || px.y >= u.dims.y) {
         return;
     }
+    const uint frame_idx = u.ctrl.y;
     const vec2 uv = (vec2(px) + 0.5) * u.inv_dims.xy;
-    const uint raw_gbuf = textureLod(usampler2D(tex_curr_gbuf, samp_point), uv, 0.0).r;
-    float z_c, dummy_len;
-    vec3 N_c;
-    if (!unpack_gbuf(raw_gbuf, z_c, N_c, dummy_len)) {
-        imageStore(dst_rtao_hist, ivec2(px), vec4(1.0, 1.0, 0.0, 0.0));
-        imageStore(dst_gbuf_len, ivec2(px), uvec4(0u));
+    const float d_c = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
+    if (d_c <= 0.0 || d_c >= 0.99995) {
+        imageStore(dst_curr_gbuf, ivec2(px), uvec4(0u));
+        imageStore(dst_rtao_hist, ivec2(px), uvec4(pack_hist(1.0, 0.0, px, frame_idx)));
         return;
     }
 
-    const float cur_ao = clamp(textureLod(sampler2D(tex_rtao_raw, samp_point), uv, 0.0).r, 0.0, 1.0);
+    const float z_c = safe_linear_z(d_c);
+    const vec3 nr_c = textureLod(sampler2D(tex_normal, samp_point), uv, 0.0).rgb * 2.0 - 1.0;
+    const float nl2_c = dot(nr_c, nr_c);
+    const vec3 N_c = (nl2_c > 1e-8) ? (nr_c * inversesqrt(nl2_c)) : vec3(0.0, 1.0, 0.0);
+    imageStore(dst_curr_gbuf, ivec2(px), uvec4(pack_gbuf(z_c, N_c)));
 
-    // 3x3 geometry-consistent neighborhood moments for crisp anti-ghosting Salvi clamp.
-    float m1 = cur_ao;
-    float m2 = cur_ao * cur_ao;
-    float n_stat = 1.0;
+    const uvec2 sub = bayer_2x2_offset(frame_idx);
+    const bool is_traced = ((px.x & 1u) == sub.x && (px.y & 1u) == sub.y);
     const ivec2 max_p = ivec2(u.dims.xy) - ivec2(1);
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0) {
-                continue;
-            }
-            const ivec2 np = clamp(ivec2(px) + ivec2(dx, dy), ivec2(0), max_p);
+
+    float cur_ao = 1.0;
+    float spatial_ao = 1.0;
+    float macro_sum = 0.0;
+    float macro_cnt = 0.0;
+
+    if (is_traced) {
+        cur_ao = clamp(textureLod(sampler2D(tex_rtao_raw, samp_point), uv, 0.0).r, 0.0, 1.0);
+        spatial_ao = cur_ao;
+        macro_sum = cur_ao;
+        macro_cnt = 1.0;
+
+        // 4 axial + 4 diagonal nearest traced Bayer neighbors (+-2 px) for macro discrepancy check.
+        const ivec2 offs[8] = ivec2[8](
+            ivec2(-2,  0), ivec2(2,  0), ivec2( 0,-2), ivec2(0, 2),
+            ivec2(-2, -2), ivec2(2, -2), ivec2(-2, 2), ivec2(2, 2)
+        );
+        for (int i = 0; i < 8; ++i) {
+            const ivec2 np = clamp(ivec2(px) + offs[i], ivec2(0), max_p);
             const vec2 nuv = (vec2(np) + 0.5) * u.inv_dims.xy;
-            const uint ng = textureLod(usampler2D(tex_curr_gbuf, samp_point), nuv, 0.0).r;
-            float z_n, nl_d;
-            vec3 N_n;
-            if (!unpack_gbuf(ng, z_n, N_n, nl_d)) {
+            const float dn = textureLod(sampler2D(tex_depth, samp_point), nuv, 0.0).r;
+            if (dn <= 0.0 || dn >= 0.99995) {
                 continue;
             }
-            const float rel_dz = abs(z_n - z_c) / max(z_c, 0.25);
-            if (rel_dz > 0.12 || dot(N_c, N_n) < 0.72) {
+            const float z_n = safe_linear_z(dn);
+            const float rel_dz = abs(z_n - z_c) / max(z_c, 0.15);
+            if (rel_dz > 0.05) {
+                continue;
+            }
+            const vec3 nr_n = textureLod(sampler2D(tex_normal, samp_point), nuv, 0.0).rgb * 2.0 - 1.0;
+            const float nl2_n = dot(nr_n, nr_n);
+            const vec3 N_n = (nl2_n > 1e-8) ? (nr_n * inversesqrt(nl2_n)) : vec3(0.0, 1.0, 0.0);
+            if (dot(N_c, N_n) < 0.72) {
                 continue;
             }
             const float s_ao = clamp(textureLod(sampler2D(tex_rtao_raw, samp_point), nuv, 0.0).r, 0.0, 1.0);
-            m1 += s_ao;
-            m2 += s_ao * s_ao;
-            n_stat += 1.0;
+            macro_sum += s_ao;
+            macro_cnt += 1.0;
         }
+    } else {
+        // Exact 4 bracketing freshly-traced 2x2 Bayer neighbors (within +-1.5 px -> crisp disocclusion fill!).
+        const ivec2 b0 = ivec2(floor((vec2(px) - vec2(sub)) * 0.5));
+        const ivec2 b_max = ivec2((u.dims.xy + uvec2(1u)) >> 1u) - ivec2(1);
+        float sp_acc = 0.0;
+        float sp_w = 0.0;
+        float best_score = 1e9;
+        float best_ao = 1.0;
+        for (int j = 0; j < 2; ++j) {
+            for (int i = 0; i < 2; ++i) {
+                const ivec2 bi = clamp(b0 + ivec2(i, j), ivec2(0), b_max);
+                const ivec2 np = min(bi * 2 + ivec2(sub), max_p);
+                const vec2 nuv = (vec2(np) + 0.5) * u.inv_dims.xy;
+                const float dn = textureLod(sampler2D(tex_depth, samp_point), nuv, 0.0).r;
+                if (dn <= 0.0 || dn >= 0.99995) {
+                    continue;
+                }
+                const float z_n = safe_linear_z(dn);
+                const vec3 nr_n = textureLod(sampler2D(tex_normal, samp_point), nuv, 0.0).rgb * 2.0 - 1.0;
+                const float nl2_n = dot(nr_n, nr_n);
+                const vec3 N_n = (nl2_n > 1e-8) ? (nr_n * inversesqrt(nl2_n)) : vec3(0.0, 1.0, 0.0);
+                const float s_ao = clamp(textureLod(sampler2D(tex_rtao_raw, samp_point), nuv, 0.0).r, 0.0, 1.0);
+                const float rel_dz = abs(z_n - z_c) / max(z_c, 0.15);
+                const float nd = max(dot(N_c, N_n), 0.0);
+                const vec2 dp = vec2(np - ivec2(px));
+                const float dist_w = 1.0 / (1.0 + dot(dp, dp) * 0.5);
+                const float score = rel_dz + (1.0 - nd) * 0.35 + dot(dp, dp) * 0.005;
+                if (score < best_score) {
+                    best_score = score;
+                    best_ao = s_ao;
+                }
+                if (rel_dz > 0.055 || nd < 0.62) {
+                    continue;
+                }
+                const float w = dist_w * exp(-rel_dz * 55.0) * (nd * nd);
+                sp_acc += s_ao * w;
+                sp_w += w;
+            }
+        }
+        spatial_ao = (sp_w > 1e-4) ? (sp_acc / sp_w) : best_ao;
+        cur_ao = spatial_ao;
     }
 
     float out_ao = cur_ao;
-    float out_m2 = cur_ao * cur_ao;
     float out_len = 1.0;
 
     if ((u.ctrl.x & kFlagHistValid) != 0u) {
@@ -118,9 +231,11 @@ void main() {
                                  dot(u.reproject_row2, pv4));
         if (prev_v.z > 0.05) {
             const vec2 prev_ndc = vec2(prev_v.x * u.prev_proj.x, prev_v.y * u.prev_proj.y) / prev_v.z;
-            const vec2 prev_uv = prev_ndc * 0.5 + 0.5 + u.jitter_params.zw;
-            if (prev_uv.x > 0.002 && prev_uv.x < 0.998 &&
-                prev_uv.y > 0.002 && prev_uv.y < 0.998) {
+            const vec2 prev_uv = ((u.ctrl.x & kFlagSkipReproj) != 0u)
+                                     ? uv
+                                     : (prev_ndc * 0.5 + 0.5 + u.jitter_params.zw);
+            if (prev_uv.x > 0.001 && prev_uv.x < 0.999 &&
+                prev_uv.y > 0.001 && prev_uv.y < 0.999) {
                 const vec2 pcoord = prev_uv * vec2(u.dims.xy) - 0.5;
                 const ivec2 p0 = ivec2(floor(pcoord));
                 const vec2 pf = clamp(pcoord - vec2(p0), vec2(0.0), vec2(1.0));
@@ -135,56 +250,69 @@ void main() {
                     (1.0 - pf.x) * pf.y,         pf.x * pf.y
                 );
 
-                vec2 h_acc = vec2(0.0);
+                // Tight depth rejection (~3.5 cm at 1.4 m) stops bright hood rims from leaking
+                // onto the dark face during rapid camera flicks!
+                const float dz_thresh = max(prev_v.z * 0.025, 0.020);
+                float ao_acc = 0.0;
                 float len_acc = 0.0;
                 float w_acc = 0.0;
                 for (int i = 0; i < 4; ++i) {
+                    if (bw[i] < 1e-4) {
+                        continue;
+                    }
                     const vec2 puv = (vec2(pts[i]) + 0.5) * u.inv_dims.xy;
                     const uint pg = textureLod(usampler2D(tex_prev_gbuf, samp_point), puv, 0.0).r;
-                    float z_p, l_p;
+                    float z_p;
                     vec3 N_p;
-                    if (!unpack_gbuf(pg, z_p, N_p, l_p) || l_p < 0.5) {
+                    if (!unpack_gbuf(pg, z_p, N_p)) {
                         continue;
                     }
-                    const float rel_dz = abs(z_p - prev_v.z) / max(prev_v.z, 0.25);
+                    const float abs_dz = abs(z_p - prev_v.z);
                     const float nd = max(dot(N_c, N_p), 0.0);
-                    if (rel_dz > 0.08 || nd < 0.84) {
+                    if (abs_dz > dz_thresh || nd < 0.84) {
                         continue;
                     }
-                    const float w = bw[i] * exp(-rel_dz * rel_dz * 96.0) * (nd * nd);
-                    const vec2 hv = clamp(textureLod(sampler2D(tex_prev_rtao, samp_point), puv, 0.0).rg,
-                                          vec2(0.0), vec2(1.0));
-                    h_acc += hv * w;
-                    len_acc += l_p * w;
+                    const uint ph = textureLod(usampler2D(tex_prev_rtao, samp_point), puv, 0.0).r;
+                    float h_ao, h_len;
+                    unpack_hist(ph, h_ao, h_len);
+                    if (h_len < 0.5) {
+                        continue;
+                    }
+                    const float rel = abs_dz / dz_thresh;
+                    const float w = bw[i] * exp(-rel * rel * 4.0) * (nd * nd);
+                    ao_acc += h_ao * w;
+                    len_acc += h_len * w;
                     w_acc += w;
                 }
 
                 if (w_acc > 0.05) {
-                    float prev_ao = h_acc.x / w_acc;
-                    const float prev_m2 = h_acc.y / w_acc;
+                    const float prev_ao = ao_acc / w_acc;
                     const float prev_len = len_acc / w_acc;
+                    const float cam_spd = uintBitsToFloat(u.ctrl.z);
+                    const float base_max = min(uintBitsToFloat(u.ctrl.w), 14.0);
+                    // Snappy motion-adaptive cap: 12 frames stationary, ~4 frames during rapid flick!
+                    const float max_hist = mix(base_max, 4.0, clamp(cam_spd * 1.6, 0.0, 1.0));
 
-                    if (n_stat >= 2.0) {
-                        const float mean = m1 / n_stat;
-                        const float sig = sqrt(max(m2 / n_stat - mean * mean, 0.0)) + 0.045;
-                        const float cam_spd = uintBitsToFloat(u.ctrl.z);
-                        const float k_box = mix(2.4, 1.35, clamp(cam_spd * 3.0, 0.0, 1.0));
-                        prev_ao = clamp(prev_ao, clamp(mean - sig * k_box, 0.0, 1.0),
-                                        clamp(mean + sig * k_box, 0.0, 1.0));
+                    if (is_traced) {
+                        float eff_len = min(prev_len, max_hist);
+                        if (macro_cnt >= 5.0) {
+                            const float macro_mean = macro_sum / macro_cnt;
+                            if (abs(macro_mean - prev_ao) > 0.28) {
+                                eff_len = min(eff_len, 2.0);
+                            }
+                        }
+                        out_len = min(eff_len + 1.0, max_hist);
+                        const float alpha = max(1.0 / out_len, 1.0 / max_hist);
+                        out_ao = mix(prev_ao, cur_ao, alpha);
+                    } else {
+                        out_len = clamp(prev_len, 1.0, max_hist);
+                        const float move_mix = clamp(cam_spd * 1.4, 0.0, 0.28);
+                        out_ao = mix(prev_ao, spatial_ao, move_mix);
                     }
-
-                    const float max_hist = min(uintBitsToFloat(u.ctrl.w), 18.0);
-                    out_len = min(prev_len + 1.0, max_hist);
-                    const float alpha = max(1.0 / out_len, 1.0 / max_hist);
-                    out_ao = mix(prev_ao, cur_ao, alpha);
-                    out_m2 = mix(prev_m2, cur_ao * cur_ao, alpha);
                 }
             }
         }
     }
 
-    const uint len5 = clamp(uint(floor(out_len + 0.5)), 1u, 31u);
-    const uint out_gbuf = (raw_gbuf & 0x07FFFFFFu) | (len5 << 27u);
-    imageStore(dst_rtao_hist, ivec2(px), vec4(clamp(out_ao, 0.0, 1.0), clamp(out_m2, 0.0, 1.0), 0.0, 0.0));
-    imageStore(dst_gbuf_len, ivec2(px), uvec4(out_gbuf));
+    imageStore(dst_rtao_hist, ivec2(px), uvec4(pack_hist(out_ao, out_len, px, frame_idx)));
 }

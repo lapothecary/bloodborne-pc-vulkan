@@ -766,8 +766,8 @@ bool VkRtReflectionsPass::EnsurePipelines() {
         .pBindings = shade_b.data(),
     }));
 
-    // 4. Temporal Accumulation Set 0 DSL (13 bindings — `hist_len` packed inside `gbuf_hist_`)
-    const std::array<vk::DescriptorSetLayoutBinding, 13> temp_b{{
+    // 4. Temporal Accumulation Set 0 DSL (14 bindings — `hist_len` packed inside `gbuf_hist_` + `tex_spec` gate)
+    const std::array<vk::DescriptorSetLayoutBinding, 14> temp_b{{
         {0u, vk::DescriptorType::eUniformBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
         {1u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
         {2u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
@@ -781,6 +781,7 @@ bool VkRtReflectionsPass::EnsurePipelines() {
         {10u, vk::DescriptorType::eSampler, 1u, vk::ShaderStageFlagBits::eCompute},
         {11u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
         {12u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {13u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
     }};
     temporal_set0_dsl_ = Check<"create RT refl temporal DSL">(dev.createDescriptorSetLayoutUnique({
         .bindingCount = u32(temp_b.size()),
@@ -1831,7 +1832,7 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
     // to cut per-frame `vkUpdateDescriptorSets` CPU overhead by ~60%!
     const bool write_static = !slot.static_desc_written;
     slot.static_desc_written = true;
-    std::array<vk::WriteDescriptorSet, 116> writes{};
+    std::array<vk::WriteDescriptorSet, 120> writes{};
     u32 wn = 0u;
     auto push_img = [&](vk::DescriptorSet ds, u32 b, vk::DescriptorType t,
                         const vk::DescriptorImageInfo* ii) {
@@ -1956,7 +1957,7 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
         push_img(slot.shade_set0, 17u, vk::DescriptorType::eStorageImage, &aux_g);
     }
 
-    // Temporal (7 dynamic, 6 static)
+    // Temporal (8 dynamic, 6 static)
     push_img(slot.temporal_set0, 3u, vk::DescriptorType::eSampledImage, &hist_pr);
     push_img(slot.temporal_set0, 4u, vk::DescriptorType::eSampledImage, &gb_pr);
     push_img(slot.temporal_set0, 5u, vk::DescriptorType::eSampledImage, &dep_ii);
@@ -1964,6 +1965,7 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
     push_img(slot.temporal_set0, 7u, vk::DescriptorType::eSampledImage, &nrm_ii);
     push_img(slot.temporal_set0, 11u, vk::DescriptorType::eStorageImage, &hist_cg);
     push_img(slot.temporal_set0, 12u, vk::DescriptorType::eStorageImage, &gb_cg);
+    push_img(slot.temporal_set0, 13u, vk::DescriptorType::eSampledImage, &spc_ii);
     if (write_static) {
         push_buf(slot.temporal_set0, 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
         push_img(slot.temporal_set0, 1u, vk::DescriptorType::eSampledImage, &raw_r);
@@ -3170,7 +3172,7 @@ VkRtReflectionsPass::SelfTestReport VkRtReflectionsPass::RunGpuSelfTest() {
 
         const vk::DescriptorImageInfo sky_ro{VK_NULL_HANDLE, *fallback_tex_view_,
                                              vk::ImageLayout::eShaderReadOnlyOptimal};
-        std::array<vk::WriteDescriptorSet, 100> ws{};
+        std::array<vk::WriteDescriptorSet, 112> ws{};
         u32 wn = 0u;
         auto pi = [&](vk::DescriptorSet ds, u32 b, vk::DescriptorType t, const vk::DescriptorImageInfo* ii) {
             ws[wn++] = {.dstSet = ds, .dstBinding = b, .descriptorCount = 1u, .descriptorType = t, .pImageInfo = ii};
@@ -3269,6 +3271,7 @@ VkRtReflectionsPass::SelfTestReport VkRtReflectionsPass::RunGpuSelfTest() {
         pi(slot.temporal_set0, 10u, vk::DescriptorType::eSampler, &sl_ii);
         pi(slot.temporal_set0, 11u, vk::DescriptorType::eStorageImage, &h_cg);
         pi(slot.temporal_set0, 12u, vk::DescriptorType::eStorageImage, &g_cg);
+        pi(slot.temporal_set0, 13u, vk::DescriptorType::eSampledImage, &spc_ii);
 
         pb(slot.atrous_set0, 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
         pi(slot.atrous_set0, 1u, vk::DescriptorType::eSampledImage, &h_cr);

@@ -68,7 +68,7 @@ void main() {
     }
 
     const float gloss_x = textureLod(sampler2D(tex_gloss, samp_point), uv, 0.0).x;
-    const float gloss_fade = smoothstep(pc.gloss_min, pc.gloss_min + 0.12, gloss_x);
+    const float gloss_fade = smoothstep(pc.gloss_min, pc.gloss_min + 0.16, gloss_x);
     if (gloss_fade <= 0.001) {
         discard;
     }
@@ -108,7 +108,7 @@ void main() {
     // Smooth spec-aware matte-wall fade matching `rt_refl_hiz.comp` (zero hard boundary).
     const float spec_score = max(tex_spec.r, max(tex_spec.g, tex_spec.b)) +
                              max(gloss_x - pc.gloss_min, 0.0) * 1.4;
-    const float spec_fade = smoothstep(0.24, 0.36, spec_score);
+    const float spec_fade = smoothstep(0.24, 0.42, spec_score);
     const float eff_conf = conf * spec_fade;
     if (eff_conf <= 0.001) {
         discard;

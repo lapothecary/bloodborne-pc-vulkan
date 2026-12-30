@@ -17,6 +17,7 @@ const uint kFlagHistValid      = 1u << 0u;
 const uint kFlagFullRes        = 1u << 1u;
 const uint kFlagParallaxReproj = 1u << 2u;
 const uint kFlagQuarterRough   = 1u << 3u;
+const float kSpecScoreMin      = 0.24;
 
 layout(set = 0, binding = 0, std140) uniform RtReflDenoiseUbo {
     vec4 reproject_row0;
@@ -43,6 +44,7 @@ layout(set = 0, binding = 9) uniform sampler samp_point;
 layout(set = 0, binding = 10) uniform sampler samp_linear;
 layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D dst_hist;
 layout(set = 0, binding = 12, r32ui) uniform writeonly uimage2D dst_curr_gbuf;
+layout(set = 0, binding = 13) uniform texture2D tex_spec;
 
 float safe_linear_z(float d_raw) {
     const float denom = min(d_raw - u.cur_proj.z, -1e-8);
@@ -138,6 +140,18 @@ uint sample_aux(ivec2 ipx) {
     return textureLod(usampler2D(tex_raw_aux, samp_point), auv, 0.0).r;
 }
 
+// Matches `rt_refl_hiz.comp` 1:1 so untraced matte stone pixels inside glossy 16x16 tiles never
+// enter temporal accumulation or poison neighboring traced pixels with 0.0 / fake sky hit_dist!
+bool passes_spec_gate(vec2 sample_uv, float g) {
+    if (g < u.inv_dims.z) {
+        return false;
+    }
+    const vec3 sp = textureLod(sampler2D(tex_spec, samp_point), sample_uv, 0.0).rgb;
+    const float sp_max = max(sp.r, max(sp.g, sp.b));
+    const float spec_score = sp_max + max(g - u.inv_dims.z, 0.0) * 1.4;
+    return spec_score >= kSpecScoreMin;
+}
+
 void main() {
     const uvec2 px = gl_GlobalInvocationID.xy;
     if (px.x >= u.dims.x || px.y >= u.dims.y) {
@@ -156,7 +170,7 @@ void main() {
 
     const float d_c = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
     const float gloss_x = textureLod(sampler2D(tex_gloss, samp_point), uv, 0.0).x;
-    if (d_c <= 0.0 || d_c >= 0.99995 || gloss_x < u.inv_dims.z) {
+    if (d_c <= 0.0 || d_c >= 0.99995 || !passes_spec_gate(uv, gloss_x)) {
         imageStore(dst_hist, ivec2(px), vec4(0.0));
         imageStore(dst_curr_gbuf, ivec2(px), uvec4(0u));
         return;
@@ -244,7 +258,7 @@ void main() {
             continue;
         }
         const float g_n = textureLod(sampler2D(tex_gloss, samp_point), nuv, 0.0).x;
-        if (g_n < u.inv_dims.z) {
+        if (!passes_spec_gate(nuv, g_n)) {
             continue;
         }
         if (!is_pixel_traced(np, g_n, full_res, q_rough, q_split, qp, parity)) {

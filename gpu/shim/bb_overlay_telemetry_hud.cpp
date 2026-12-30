@@ -2252,7 +2252,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                 char ao_line[256];
                 std::snprintf(
                     ao_line, sizeof(ao_line),
-                    "RTAO%s: %.2f ms (Tr/Dn/Up %.2f/%.2f/%.2f) | Rays %u | Occ %.0f%% | %.1f MiB\n",
+                    "RTAO%s: %.2f ms (Tr/Tp/At %.2f/%.2f/%.2f) | Rays %u | Occ %.0f%% | %.1f MiB\n",
                     rt_gi.rtao_fused ? " [Fused+GI]" : "", rt_gi.rtao_total_ms,
                     rt_gi.rtao_trace_ms, rt_gi.rtao_denoise_ms, rt_gi.rtao_upsample_ms,
                     rt_gi.rtao_rays, rt_gi.ao_occluded_pct,
@@ -4698,7 +4698,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             if (rt_gi.rtao_active) {
                 AppendLogFmt(
                     out,
-                    "[RTAO] mode=ON%s | %.2f ms (Trace=%.2f Denoise=%.2f Upsample=%.2f) | "
+                    "[RTAO] mode=ON%s | %.2f ms (Trace=%.2f Temporal=%.2f ATrous=%.2f) | "
                     "Rays=%u | Occ=%.1f%% | SharedPoolVRAM=%.1f MiB\n",
                     rt_gi.rtao_fused ? "(Fused+GI)" : "(Standalone)", rt_gi.rtao_total_ms,
                     rt_gi.rtao_trace_ms, rt_gi.rtao_denoise_ms, rt_gi.rtao_upsample_ms,

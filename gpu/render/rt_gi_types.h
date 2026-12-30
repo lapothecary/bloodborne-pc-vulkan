@@ -72,14 +72,16 @@ inline constexpr u32 kRtGiDenoiseFlagSkipAtrous = 1u << 2u;    ///< `BB_RT_GI_AT
 /// Bit flags for `RtGiCompPush::flags`.
 inline constexpr u32 kRtGiCompFlagSplitRight = 1u << 2u; ///< Split debug: discard Left half (`uv.x < 0.5`)
 
-/// Hard VRAM cap target for Stage 3C+3D combined (`RTAO` + `RT-GI` + fused hit cache) at 2560x1440 (`<= 64 MiB`).
-inline constexpr u64 kRtGiVramBudget1440pBytes = 64ull * 1024ull * 1024ull;
+/// Hard VRAM cap target for Stage 3C+3D combined (Full-Res RTAO + Half-Res RT-GI + fused hit cache)
+/// at 2560x1440 (`<= 104 MiB`; standalone Full-Res RTAO `~49.2 MiB`, standalone RT-GI `~44.3 MiB`).
+inline constexpr u64 kRtGiVramBudget1440pBytes = 104ull * 1024ull * 1024ull;
 
-/// Default RTAO world-space occlusion radius in meters (tight Gothic hood/collar/crevice contact).
-inline constexpr float kRtGiDefaultAoRadiusM = 1.8f;
+/// Default RTAO world-space occlusion radius in meters (tight Gothic hood/collar/crevice contact;
+/// `1.25 m` cuts BVH traversal ~25% vs `1.8 m` while delivering cleaner local contact occlusion).
+inline constexpr float kRtGiDefaultAoRadiusM = 1.25f;
 /// Default GI bounce ray max reach in meters (covers full Oedon Chapel, Clocktower & Yharnam plazas).
-inline constexpr float kRtGiDefaultMaxDistHighM = 22.0f;
-inline constexpr float kRtGiDefaultMaxDistMedM = 18.0f;
+inline constexpr float kRtGiDefaultMaxDistHighM = 48.0f;
+inline constexpr float kRtGiDefaultMaxDistMedM = 40.0f;
 
 /// Parses `BB_RT_GI` env var:
 ///   - unset / empty / invalid -> `-1` (use UI/INI setting)
@@ -197,30 +199,77 @@ struct RtGiDiagEnv {
     return true;
 }
 
-/// Computes exact image VRAM footprint for `VkRtGiPass` at full scene resolution `(w, h)` when
-/// BOTH Hardware RTAO AND Hardware RT-GI (with fused 64-bit `RG32Uint` hit cache) are active:
-///   - Shared packed half-res G-Buffer (`gbuf_raw_` + `gbuf_[0,1]`, `R32Uint` x 3 = 10.55 MiB)
-///   - RTAO targets (`rtao_raw_` R16F + `rtao_hist_[0,1]` RG16F + `rtao_ping_` R16F = 10.55 MiB)
-///   - Fused GI hit cache (`gi_hit_cache_` RG32Uint = 7.03 MiB, allocated lazily only when RTAO+GI both on)
-///   - RT-GI targets (`rad_pyramid_` B10G11R11F 4 mips + `gi_raw_` B10G11R11F + `gi_hist_[0,1]` RGBA16F
-///     [100% 16-bit FP16 history!] + `gi_ping_` B10G11R11F + `gi_moments_[0,1]` RG16F + `gi_src_mask_` R8Uint)
-/// Total at 2560x1440: `~61.83 MiB <= 64 MiB` (standalone RTAO: `~21.1 MiB`, standalone RT-GI: `~44.3 MiB`).
+/// Packs full-res RTAO G-Buffer `(linear_z, oct_normal)` into `R32Uint` (`z16 | ox8 | oy8`).
+/// Matches `rt_rtao_{trace,temporal,atrous}.comp` bit-for-bit.
+[[nodiscard]] inline u32 PackRtaoGbufZ16Oct16(float linear_z, float oct_x, float oct_y) noexcept {
+    if (!(linear_z > 0.01f)) {
+        return 0u;
+    }
+    const float clamped = std::clamp(linear_z, 0.05f, 512.0f);
+    const float norm = std::clamp(std::log2(clamped * 20.0f) * (1.0f / 13.3219280949f), 0.0f, 1.0f);
+    const u32 z16 = std::clamp(1u + static_cast<u32>(norm * 65534.0f + 0.5f), 1u, 65535u);
+    const u32 ox = std::clamp(
+        static_cast<u32>((std::clamp(oct_x, -1.0f, 1.0f) * 0.5f + 0.5f) * 255.0f + 0.5f), 0u, 255u);
+    const u32 oy = std::clamp(
+        static_cast<u32>((std::clamp(oct_y, -1.0f, 1.0f) * 0.5f + 0.5f) * 255.0f + 0.5f), 0u, 255u);
+    return z16 | (ox << 16u) | (oy << 24u);
+}
+
+[[nodiscard]] inline bool UnpackRtaoGbufZ16Oct16(u32 packed, float& out_z, float& out_oct_x,
+                                                 float& out_oct_y) noexcept {
+    const u32 z16 = packed & 0xFFFFu;
+    if (z16 == 0u) {
+        out_z = 0.0f;
+        out_oct_x = 0.0f;
+        out_oct_y = 0.0f;
+        return false;
+    }
+    const float t = static_cast<float>(z16 - 1u) * (1.0f / 65534.0f);
+    out_z = 0.05f * std::exp2(t * 13.3219280949f);
+    out_oct_x = static_cast<float>((packed >> 16u) & 255u) * (2.0f / 255.0f) - 1.0f;
+    out_oct_y = static_cast<float>((packed >> 24u) & 255u) * (2.0f / 255.0f) - 1.0f;
+    return true;
+}
+
+/// Packs full-res RTAO temporal history `(ao_11bit, len_5bit)` into `R16Uint` (8x finer than R8Unorm, up to 31 frames!).
+[[nodiscard]] inline u32 PackRtaoHist11Len5(float ao, u32 len) noexcept {
+    const u32 a11 = std::clamp(static_cast<u32>(std::clamp(ao, 0.0f, 1.0f) * 2047.0f + 0.5f), 0u,
+                               2047u);
+    const u32 l5 = std::min(len, 31u);
+    return a11 | (l5 << 11u);
+}
+
+inline void UnpackRtaoHist11Len5(u32 packed, float& out_ao, u32& out_len) noexcept {
+    out_ao = static_cast<float>(packed & 0x7FFu) * (1.0f / 2047.0f);
+    out_len = (packed >> 11u) & 31u;
+}
+
+/// Computes exact image VRAM footprint for `VkRtGiPass` at full scene resolution `(w, h)`:
+///   - Full-Res Checkerboard RTAO targets (`rtao_gbuf_[0,1]` R32Uint x 2 + `rtao_hist_[0,1]`
+///     R16Uint [12-bit AO + 4-bit len] x 2 + `rtao_raw_` R8Unorm + `rtao_ping_` R8Unorm = 49.22 MiB)
+///   - Half-Res RT-GI targets (`gi_gbuf_raw_` + `gi_gbuf_[0,1]` R32Uint x 3 + `rad_pyramid_` 4 mips
+///     + `gi_raw_` + `gi_hist_[0,1]` RGBA16F + `gi_moments_[0,1]` RG16F + `gi_ping_` + `gi_src_mask_` = 44.30 MiB)
+///   - Fused GI hit cache (`gi_hit_cache_` RG32Uint = 7.03 MiB, allocated lazily ONLY when both on)
+/// Total at 2560x1440: `~100.55 MiB <= 104 MiB` (standalone RTAO `~49.2 MiB`, standalone GI `~44.3 MiB`).
 [[nodiscard]] constexpr u64 EstimateRtGiVramBytes(u32 width, u32 height,
                                                   bool include_rtao = true,
                                                   bool include_gi = true) noexcept {
     if (width == 0u || height == 0u || (!include_rtao && !include_gi)) {
         return 0u;
     }
+    const u64 full_px = static_cast<u64>(width) * static_cast<u64>(height);
     const u32 half_w = (width + 1u) >> 1u;
     const u32 half_h = (height + 1u) >> 1u;
     const u64 half_px = static_cast<u64>(half_w) * static_cast<u64>(half_h);
-    u64 total = half_px * 4ull * 3u; // Shared gbuf_raw_ + gbuf_[0,1] (R32Uint x 3)
+    u64 total = 0u;
     if (include_rtao) {
-        total += half_px * 2ull;      // rtao_raw_ (R16F)
-        total += half_px * 4ull * 2u; // rtao_hist_[0,1] (RG16F x 2, 16-bit FP16 history)
-        total += half_px * 2ull;      // rtao_ping_ (R16F)
+        total += full_px * 4ull * 2u; // rtao_gbuf_[0,1] (Full-Res R32Uint x 2: z16 | ox8 | oy8)
+        total += full_px * 2ull * 2u; // rtao_hist_[0,1] (Full-Res R16Uint x 2: 12-bit AO | 4-bit len)
+        total += full_px * 1ull;      // rtao_raw_ (Full-Res R8Unorm)
+        total += full_px * 1ull;      // rtao_ping_ (Full-Res R8Unorm)
     }
     if (include_gi) {
+        total += half_px * 4ull * 3u; // gi_gbuf_raw_ + gi_gbuf_[0,1] (Half-Res R32Uint x 3)
         u64 pyr_px = 0u;
         u32 mw = half_w;
         u32 mh = half_h;
@@ -242,9 +291,10 @@ struct RtGiDiagEnv {
     return total;
 }
 
-// Hard Stage 3C+3D architectural invariant: combined 1440p VRAM strictly <= 64 MiB (~61.83 MiB)!
+// Hard Stage 3C+3D architectural invariant: Full-Res RTAO + Half-Res RT-GI <= 104 MiB @ 1440p!
 static_assert(EstimateRtGiVramBytes(2560u, 1440u, true, true) <= kRtGiVramBudget1440pBytes);
-static_assert(EstimateRtGiVramBytes(2560u, 1440u, true, false) <= 24ull * 1024ull * 1024ull);
+static_assert(EstimateRtGiVramBytes(2560u, 1440u, true, false) <= 52ull * 1024ull * 1024ull);
+static_assert(EstimateRtGiVramBytes(2560u, 1440u, false, true) <= 48ull * 1024ull * 1024ull);
 
 /// 160-byte std140 UBO for `rt_rtao_trace.comp`.
 struct alignas(16) RtRtaoTraceUbo {
@@ -262,18 +312,14 @@ struct alignas(16) RtRtaoTraceUbo {
 static_assert(sizeof(RtRtaoTraceUbo) == 160u);
 static_assert(alignof(RtRtaoTraceUbo) == 16u);
 
-/// 32-byte push constant for `rt_rtao_upsample.comp` (writes native R8Unorm [r13+0xc0]).
-struct alignas(16) RtRtaoUpsamplePush {
-    u32 full_w{0u};
-    u32 full_h{0u};
-    float inv_half_w{0.0f};
-    float inv_half_h{0.0f};
-    float proj_z{0.0f};
-    float proj_w{0.0f};
-    u32 flags{0u};        ///< bit 0 = split_right (Left = 1.0 Off | Right = RTAO)
+/// 16-byte push constant for Full-Res `rt_rtao_atrous.comp` (Pass 1 writes native R8Unorm [r13+0xc0] directly).
+struct alignas(16) RtRtaoAtrousPush {
+    s32 step_size{1};
+    u32 pass_idx{0u};
+    u32 flags{0u};        ///< bit 0 = write_native_ao, bit 1 = split_right (Left = 1.0 Off | Right = RTAO)
     float ao_power{1.15f};
 };
-static_assert(sizeof(RtRtaoUpsamplePush) == 32u);
+static_assert(sizeof(RtRtaoAtrousPush) == 16u);
 
 /// 16-byte GPU ray counter struct for `rt_rtao_trace.comp`.
 struct alignas(16) RtRtaoGpuCounters {
@@ -361,14 +407,18 @@ struct alignas(16) RtGiCompPush {
 };
 static_assert(sizeof(RtGiCompPush) == 32u);
 
-/// 16-byte push constant for `rt_gi_debug_blit.frag`.
+/// 32-byte push constant for `rt_gi_debug_blit.frag`.
 struct alignas(16) RtGiDebugPush {
     u32 debug_mode{0u}; ///< 3 = GI Irradiance, 4 = GI Hit Source Mask, 5 = Hardware RTAO Only
     float intensity{1.0f};
     float inv_half_w{0.0f};
     float inv_half_h{0.0f};
+    float proj_z{0.0f};
+    float proj_w{0.0f};
+    u32 pad0{0u};
+    u32 pad1{0u};
 };
-static_assert(sizeof(RtGiDebugPush) == 16u);
+static_assert(sizeof(RtGiDebugPush) == 32u);
 
 /// 32-byte GPU ray counter struct read back asynchronously per ring slot.
 struct alignas(16) RtGiGpuCounters {

@@ -568,23 +568,13 @@ void PipelineCache::InvalidateFastSelect() {
             e.pipeline = nullptr;
             e.pso_id = DirectPso::kInvalidPsoId;
             for (auto& s : e.stages) {
-                s.fast_check_count = 0;
-                s.fast_check_k0 = 0;
-                s.fast_check_k4 = 0;
-                s.fast_check_k1 = 0;
-                s.fast_check_k2 = 0;
-                s.fast_check_attempted = false;
-                s.fast_check_ready = false;
-                s.last_fetch_code = nullptr;
-                s.last_cached_fetch = nullptr;
-                s.last_fetch_ud_epoch = 0;
-                s.last_fetch_inv_epoch = 0;
-                s.last_motion_ud_epoch = 0;
-                s.last_motion_inv_epoch = 0;
-                s.last_verified_ud_epoch = 0;
-                s.last_verified_spec_epoch = 0;
-                s.last_verified_inv_epoch = 0;
+                s = FastSelect::Stage{};
             }
+        }
+        fast->num_pending = 0;
+        fast->pending_ok = false;
+        for (auto& p : fast->pending) {
+            p = FastSelect::Stage{};
         }
         fast->fetch_map.clear();
         fast->fetch_mru.fill({});
@@ -1481,27 +1471,14 @@ void PipelineCache::NoteFastProgram(Program* program, HwStage hw_stage, SwStage 
         return;
     }
     auto& st = f.pending[f.num_pending++];
+    st = FastSelect::Stage{};
     st.program = program;
     st.hw_stage = hw_stage;
     st.sw_stage = sw_stage;
     st.pgm_base = pgm_base;
     st.shader_hash = shader_hash;
-    st.copy_pgm_base = 0;
-    st.copy_shader_hash = 0;
     st.perm_idx = static_cast<u32>(perm_idx);
-    st.last_fetch_code = nullptr;
-    st.last_cached_fetch = nullptr;
-    st.last_fetch_ud_epoch = 0;
-    st.last_fetch_inv_epoch = 0;
-    st.last_motion_ud_epoch = 0;
-    st.last_motion_inv_epoch = 0;
-    st.last_motion_val = false;
     st.rt_verified = true;
-    st.fast_check_attempted = false;
-    st.fast_check_count = 0;
-    st.fast_check_min_flat = 0;
-    st.fast_check_offset = 0;
-    st.fast_check_start = {};
 }
 
 void PipelineCache::CommitFastSelect(const GraphicsPipeline* pipeline,
@@ -2068,15 +2045,14 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
             return nullptr;
         }
         if (fetch_cache_on) [[likely]] {
-            if (st_slot && st_slot->last_cached_fetch) {
+            if (st_slot && st_slot->last_cached_fetch && !st_slot->last_cached_fetch->words.empty()) {
                 if (st_slot->last_fetch_code == code) {
                     if (epoch_valid ||
                         std::memcmp(code, st_slot->last_cached_fetch->words.data(),
                                     st_slot->last_cached_fetch->words.size() * sizeof(u32)) == 0) {
                         return &st_slot->last_cached_fetch->data;
                     }
-                } else if (!st_slot->last_cached_fetch->words.empty() &&
-                           code[0] == st_slot->last_cached_fetch->words[0] &&
+                } else if (code[0] == st_slot->last_cached_fetch->words[0] &&
                            std::memcmp(code, st_slot->last_cached_fetch->words.data(),
                                        st_slot->last_cached_fetch->words.size() * sizeof(u32)) ==
                                0) {
@@ -2085,7 +2061,7 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
                 }
             }
             auto& mru = f.fetch_mru[(reinterpret_cast<uintptr_t>(code) >> 4) & 63];
-            if (mru.first == code && mru.second &&
+            if (mru.first == code && mru.second && !mru.second->words.empty() &&
                 (epoch_valid ||
                  std::memcmp(code, mru.second->words.data(),
                              mru.second->words.size() * sizeof(u32)) == 0)) {
@@ -2096,7 +2072,7 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
                 return &mru.second->data;
             }
             if (const auto it = f.fetch_map.find(code);
-                it != f.fetch_map.end() &&
+                it != f.fetch_map.end() && !it->second.words.empty() &&
                 (epoch_valid ||
                  std::memcmp(code, it->second.words.data(),
                              it->second.words.size() * sizeof(u32)) == 0)) {
@@ -2123,10 +2099,14 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
             f.fetch_map.clear();
             f.fetch_mru.fill({});
             f.vs_memo.fetch = nullptr;
+            f.last_vsharps_fetch = nullptr;
+            f.last_vsharps_pipeline = nullptr;
             for (auto& e : f.entries) {
                 for (auto& s : e.stages) {
                     s.last_fetch_code = nullptr;
                     s.last_cached_fetch = nullptr;
+                    s.last_verified_fetch = nullptr;
+                    s.fast_vs_fetch = nullptr;
                     s.last_fetch_ud_epoch = 0;
                     s.last_fetch_inv_epoch = 0;
                 }

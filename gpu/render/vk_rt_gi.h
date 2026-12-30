@@ -3,14 +3,14 @@
 // `R8Unorm [r13+0xc0]`) + Pure Additive Hardware RT-GI (`ps_32e47788`, `VK_KHR_ray_query`).
 //
 // Owns:
-//   - Stage 3C (Hardware RTAO, at `ps_c45c51cb` BEFORE `ps_3fe9e964` IBL/Specular AO):
-//       * `rt_rtao_trace.comp`: 2-spp cosine-hemisphere RTAO with near-camera `6 mm` `N_geo`
-//         origin bias + grazing Shadow-Terminator protection; when RT-GI is also active, extends
-//         Ray 1 to GI reach (`18-22 m`) and packs a 64-bit `RG32Uint` hit record (`hit_t`,
-//         `ray_dir`, `N_hit`, `hit_albedo`) for `0` duplicate primary BVH rays in RT-GI!
-//       * `rt_rtao_temporal.comp`: 16-bit FP16 (`RG16F`) bilateral temporal accumulation
-//       * `rt_rtao_atrous.comp`: 2-pass edge-stopping A-Trous (`step = 1, 2`)
-//       * `rt_rtao_upsample.comp`: full-res bilateral upsample directly into `R8Unorm [r13+0xc0]`
+//   - Stage 3C (Full-Res Checkerboard Hardware RTAO, at `ps_c45c51cb` BEFORE `ps_3fe9e964` IBL):
+//       * `rt_rtao_trace.comp`: compact half-width `(w/2) x h` dispatch (100% RT Core warp
+//         occupancy, zero 720p upsampling!): packs full-res `rtao_gbuf` (`z16|ox8|oy8`) and traces
+//         1 cosine-hemisphere ray per checkerboard pixel with alpha-cutout + `8 mm` `N_geo` bias;
+//         when fused with RT-GI, extends even-row rays to `18-22 m` and populates `gi_hit_cache_`!
+//       * `rt_rtao_temporal.comp`: native full-res checkerboard accumulation (`R16Uint`: 12-bit AO + 4-bit len)
+//       * `rt_rtao_atrous.comp`: 2-pass full-res edge-stopping A-Trous (`step = 1, 2`), writing
+//         linear AO to `rtao_raw_` AND `pow(ao, ao_power)` directly into native `R8Unorm [r13+0xc0]`!
 //   - Stage 3D (Hardware RT-GI, at `ps_32e47788` `GXLightComposite`, superseding `SSGI`):
 //       * `rt_gi_rad_spd.comp`: 4-mip firefly-clamped `B10G11R11F` HDR radiance pyramid
 //       * `rt_gi_trace.comp`: consumes fused `RG32Uint` hit cache (0 primary rays!) or traces
@@ -215,8 +215,7 @@ private:
         OwnedBuffer rtao_stats_buf{};
         vk::DescriptorSet rtao_trace_set0{VK_NULL_HANDLE};
         vk::DescriptorSet rtao_temporal_set0{VK_NULL_HANDLE};
-        std::array<vk::DescriptorSet, 2> rtao_atrous_set0{};
-        vk::DescriptorSet rtao_upsample_set0{VK_NULL_HANDLE};
+        std::array<vk::DescriptorSet, 3> rtao_atrous_set0{};
         vk::UniqueQueryPool rtao_timing_pool{};
         u64 rtao_last_used_tick{0u};
         bool rtao_timing_pending{false};
@@ -224,7 +223,7 @@ private:
 
     bool EnsureInitialized();
     bool EnsurePipelines();
-    bool EnsureSharedGbufTargets(u32 width, u32 height);
+    bool EnsureResolutionSync(u32 width, u32 height);
     bool EnsureRtaoTargets(u32 width, u32 height);
     bool EnsureGiTargets(u32 width, u32 height);
     bool EnsureFusedHitCacheTarget(u32 width, u32 height);
@@ -311,7 +310,6 @@ private:
     vk::UniqueDescriptorSetLayout rtao_trace_set0_dsl_;
     vk::UniqueDescriptorSetLayout rtao_temporal_set0_dsl_;
     vk::UniqueDescriptorSetLayout rtao_atrous_set0_dsl_;
-    vk::UniqueDescriptorSetLayout rtao_upsample_set0_dsl_;
     vk::UniqueDescriptorSetLayout fallback_set2_dsl_;
 
     vk::UniqueDescriptorPool desc_pool_;
@@ -328,16 +326,15 @@ private:
     vk::UniquePipelineLayout rtao_trace_pipe_layout_;
     vk::UniquePipelineLayout rtao_temporal_pipe_layout_;
     vk::UniquePipelineLayout rtao_atrous_pipe_layout_;
-    vk::UniquePipelineLayout rtao_upsample_pipe_layout_;
 
     vk::UniquePipeline rad_pipe_;
     vk::UniquePipeline trace_pipe_;
     vk::UniquePipeline temporal_pipe_;
     vk::UniquePipeline atrous_pipe_;
     vk::UniquePipeline rtao_trace_pipe_;
+    vk::UniquePipeline rtao_trace_fused_pipe_;
     vk::UniquePipeline rtao_temporal_pipe_;
     vk::UniquePipeline rtao_atrous_pipe_;
-    vk::UniquePipeline rtao_upsample_pipe_;
 
     vk::UniqueShaderModule comp_vs_;
     vk::UniqueShaderModule comp_fs_;
@@ -345,14 +342,15 @@ private:
     std::unordered_map<vk::Format, vk::UniquePipeline> comp_pipes_;
     std::unordered_map<vk::Format, vk::UniquePipeline> debug_pipes_;
 
-    // Shared half-res packed G-Buffer (`R32Uint` x 3 = 10.55 MiB @ 1440p).
+    // Half-res packed G-Buffer for RT-GI (`R32Uint` x 3 = 10.55 MiB @ 1440p, allocated ONLY when GI on!).
     OwnedImage gi_gbuf_raw_{};
     std::array<OwnedImage, 2> gi_gbuf_{};
 
-    // Hardware RTAO targets (`R16F` + `RG16F` x 2 + `R16F` = 10.55 MiB @ 1440p).
-    OwnedImage rtao_raw_{};
-    std::array<OwnedImage, 2> rtao_hist_{};
-    OwnedImage rtao_ping_{};
+    // Full-Res Checkerboard Hardware RTAO targets (`49.22 MiB` @ 1440p, allocated ONLY when RTAO on!).
+    std::array<OwnedImage, 2> rtao_gbuf_{}; // Full-Res R32Uint x 2 (z16 | ox8 | oy8)
+    OwnedImage rtao_raw_{};                 // Full-Res R8Unorm
+    std::array<OwnedImage, 2> rtao_hist_{}; // Full-Res R16Uint x 2 (12-bit AO | 4-bit len)
+    OwnedImage rtao_ping_{};                // Full-Res R8Unorm
 
     // Fused RTAO -> RT-GI 64-bit hit cache (`RG32Uint` = 7.03 MiB @ 1440p, allocated ONLY when both on!).
     OwnedImage gi_hit_cache_{};
