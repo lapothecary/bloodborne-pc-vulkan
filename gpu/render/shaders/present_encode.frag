@@ -191,13 +191,21 @@ vec3 EncodeRec2020NitsToPQ(vec3 rec2020_nits) {
 
 // Finalizes HDR10 PQ output with independent Paper White (3D scene) & UI Brightness (HUD/menus),
 // plus optional live Compare Split (bit 0) and Nit Heatmap Debug (bit 1).
-vec3 FinalizeHdr10PQ(vec3 hdr_scene_lin709, vec3 hud_lin709, float ui_mask, uint mode_tag) {
+// Verified translucent dark menu scrim pixels (`scrim_mask`) use strictly their darkened `hud_lin`
+// scaled by `paper_white` (`scrim_nits`) rather than blending raw `hdr_scene`, so fractional
+// scrim transitions on textured menus can NEVER leak bright 3D highlights (Moon/fires, refs #98).
+vec3 FinalizeHdr10PQ(vec3 hdr_scene_lin709, vec3 hud_lin709, float ui_mask,
+                     float scrim_mask, uint mode_tag) {
     const float pw = max(settings.hdr_paper_white, 80.0);
     const float pk = max(settings.hdr_peak_nits, pw);
     const float ui_pw = min(max(settings.hdr_ui_nits, 80.0), pk);
+    const float scrim_w = clamp(scrim_mask, 0.0, 1.0);
     const vec3 scene_nits = MapLinear709ToRec2020Nits(hdr_scene_lin709, pw, pk);
-    const vec3 hud_nits = MapLinear709ToRec2020Nits(clamp(hud_lin709, 0.0, 1.0), ui_pw, pk);
-    const vec3 out_nits = mix(scene_nits, hud_nits, ui_mask);
+    const vec3 hud_clamped = clamp(hud_lin709, 0.0, 1.0);
+    const vec3 hud_nits = MapLinear709ToRec2020Nits(hud_clamped, ui_pw, pk);
+    const vec3 scrim_nits = MapLinear709ToRec2020Nits(hud_clamped, pw, pk);
+    const vec3 ui_nits = mix(hud_nits, scrim_nits, scrim_w);
+    const vec3 out_nits = mix(scene_nits, ui_nits, ui_mask);
 
     // Bit 1: Live HDR Nit Heatmap diagnostic view (BB_HDR_DEBUG=1 or Insert checkbox).
     if ((settings.hdr_flags & 2u) != 0u) {
@@ -213,9 +221,10 @@ vec3 FinalizeHdr10PQ(vec3 hdr_scene_lin709, vec3 hud_lin709, float ui_mask, uint
         }
         const float L = max(out_nits.r, max(out_nits.g, out_nits.b));
         const float base_luma = clamp(dot(hud_lin709, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        const float hud_vis = ui_mask * (1.0 - scrim_w);
         vec3 vis = vec3(base_luma * 0.35);
-        if (ui_mask > 0.25) {
-            vis = mix(vis, vec3(0.85, 0.10, 0.85), ui_mask);
+        if (hud_vis > 0.25) {
+            vis = mix(vis, vec3(0.85, 0.10, 0.85), hud_vis);
         } else if (L > pw * 1.03) {
             const float t = clamp((L - pw) / max(pk - pw, 1.0), 0.0, 1.0);
             vec3 heat;
@@ -239,9 +248,9 @@ vec3 FinalizeHdr10PQ(vec3 hdr_scene_lin709, vec3 hud_lin709, float ui_mask, uint
             return EncodeRec2020NitsToPQ(vec3(pw * 0.55));
         }
         if (uv.x < 0.5) {
-            const vec3 sdr_scene_nits =
-                MapLinear709ToRec2020Nits(clamp(hud_lin709, 0.0, 1.0), pw, pw);
-            return EncodeRec2020NitsToPQ(mix(sdr_scene_nits, hud_nits, ui_mask));
+            const vec3 sdr_scene_nits = MapLinear709ToRec2020Nits(hud_clamped, pw, pw);
+            const vec3 sdr_ui_nits = mix(hud_nits, sdr_scene_nits, scrim_w);
+            return EncodeRec2020NitsToPQ(mix(sdr_scene_nits, sdr_ui_nits, ui_mask));
         }
     }
 
@@ -342,15 +351,49 @@ vec3 SamplePostHudSrgbAt(vec2 sample_uv) {
 #endif
 }
 
+float HudDiffAt(vec2 sample_uv) {
+    const vec2 q = clamp(sample_uv, vec2(0.0), vec2(1.0));
+    const vec3 q_post = SamplePostHudSrgbAt(q);
+    const vec3 q_pre = clamp(textureLod(pre_hud_sdr_tex, q, 0.0).rgb, 0.0, 1.0);
+    const vec3 d = abs(q_post - q_pre);
+    return max(d.r, max(d.g, d.b));
+}
+
+// Closes thin 1D iso-contour rings inside opaque menus / pulsing selection highlights where a
+// glowing UI gradient coincidentally crosses the exact RGB of the hidden 3D scene (`post ~= pre`,
+// refs #98). Strictly requires BOTH opposite sides along X or Y to be solid UI, so open 3D
+// gameplay pixels right next to HUD edges stay 100% untouched (`enc == 0`).
+float CloseEnclosedUiMask(float base_ui_mask) {
+    if (base_ui_mask >= 0.99) {
+        return 1.0;
+    }
+    const vec2 tex_sz = max(vec2(textureSize(pre_hud_sdr_tex, 0)), vec2(1.0));
+    const float res_s = max(tex_sz.y / 1080.0, 0.75);
+    const vec2 s1 = (6.0 * res_s) / tex_sz;
+    const float d_r1 = HudDiffAt(uv + vec2( s1.x, 0.0));
+    const float d_l1 = HudDiffAt(uv + vec2(-s1.x, 0.0));
+    const float d_d1 = HudDiffAt(uv + vec2(0.0,  s1.y));
+    const float d_u1 = HudDiffAt(uv + vec2(0.0, -s1.y));
+    const float any_inner = max(max(d_r1, d_l1), max(d_d1, d_u1));
+    if (any_inner <= 2.5 / 255.0) {
+        return base_ui_mask;
+    }
+    const vec2 s2 = (16.0 * res_s) / tex_sz;
+    const float d_r2 = HudDiffAt(uv + vec2( s2.x, 0.0));
+    const float d_l2 = HudDiffAt(uv + vec2(-s2.x, 0.0));
+    const float d_d2 = HudDiffAt(uv + vec2(0.0,  s2.y));
+    const float d_u2 = HudDiffAt(uv + vec2(0.0, -s2.y));
+    const float enc_x = min(max(d_r1, d_r2), max(d_l1, d_l2));
+    const float enc_y = min(max(d_d1, d_d2), max(d_u1, d_u2));
+    const float enc = smoothstep(4.0 / 255.0, 10.0 / 255.0, max(enc_x, enc_y));
+    return max(base_ui_mask, enc);
+}
+
 // Spatially verified translucent dark menu scrim detector (`post(q) ~= k * pre(q)` across a 4-tap
-// +/-6px neighborhood with uniform scalar attenuation `k in [0.18, 0.985]` and zero brightening):
+// neighborhood with uniform scalar attenuation `k in [0.18, 0.985]` and zero brightening):
 // - Pure 3D gameplay pixels (`ui_mask == 0`) return 0 immediately (zero neighbor taps).
 // - Uniform translucent dark veils behind `System -> Display` keep scaling live with
-//   `HDR Paper White` while keeping their exact rendered dimmed color (`hud_lin`).
-// - Opaque dark panels (Stats/Inventory charcoal overlay) and additive selection highlight ovals
-//   over black boxes (System menu) fail the neighborhood ratio & floor check -> `is_scrim = 0`,
-//   and callers always anchor scrim pixels to `hud_lin` so 3D scene bleed is impossible
-//   (refs #91, #98).
+//   `HDR Paper White` via `scrim_nits` (strictly anchored to `hud_lin`, NEVER blending `hdr_scene`).
 float ComputeMenuScrimMask(vec3 post_hud_srgb, vec3 pre_hud_srgb, float ui_mask) {
     if (ui_mask <= 0.0) {
         return 0.0;
@@ -373,7 +416,8 @@ float ComputeMenuScrimMask(vec3 post_hud_srgb, vec3 pre_hud_srgb, float ui_mask)
         return 0.0;
     }
 
-    const vec2 step_uv = 6.0 / vec2(textureSize(pre_hud_sdr_tex, 0));
+    const vec2 tex_sz = max(vec2(textureSize(pre_hud_sdr_tex, 0)), vec2(1.0));
+    const vec2 step_uv = (6.0 * max(tex_sz.y / 1080.0, 0.75)) / tex_sz;
     const vec2 offsets[4] = vec2[4](
         vec2(step_uv.x, 0.0), vec2(-step_uv.x, 0.0),
         vec2(0.0, step_uv.y), vec2(0.0, -step_uv.y)
@@ -417,9 +461,9 @@ void main() {
         // (even after FXAA/SMAA/RCAS/blit, because pre_hud_sdr_tex is snapshotted right before HUD).
         const vec3 hud_diff = abs(post_hud_srgb - pre_hud_srgb);
         const float max_diff = max(hud_diff.r, max(hud_diff.g, hud_diff.b));
-        float ui_mask = smoothstep(1.5 / 255.0, 5.0 / 255.0, max_diff);
-        const float is_scrim = ComputeMenuScrimMask(post_hud_srgb, pre_hud_srgb, ui_mask);
-        ui_mask *= (1.0 - is_scrim);
+        const float raw_ui_mask = smoothstep(1.5 / 255.0, 5.0 / 255.0, max_diff);
+        const float ui_mask = CloseEnclosedUiMask(raw_ui_mask);
+        const float is_scrim = ComputeMenuScrimMask(post_hud_srgb, pre_hud_srgb, raw_ui_mask);
 
         const vec3 post_lut_srgb = ApplyGammaLut(post_hud_srgb);
         const vec3 hud_lin = DecodeGamma22(post_lut_srgb);
@@ -458,12 +502,8 @@ void main() {
         // Expand true 16-bit FP16 highlights cleanly into display headroom via HDR Highlight Boost.
         hdr_scene = ExpandNativeHdrHighlights(hdr_scene, settings.hdr_highlight_boost,
                                               settings.hdr_paper_white, settings.hdr_peak_nits);
-        // Anchor verified dark menu veil pixels to their exact rendered darkened color (`hud_lin`)
-        // so `HDR Paper White` adjusts them live without ever leaking raw 3D highlights through
-        // menu panels or selection glows (refs #91, #98).
-        hdr_scene = mix(hdr_scene, hud_lin, is_scrim);
 
-        color = vec4(FinalizeHdr10PQ(hdr_scene, hud_lin, ui_mask, 3u), 1.0);
+        color = vec4(FinalizeHdr10PQ(hdr_scene, hud_lin, ui_mask, is_scrim, 3u), 1.0);
         return;
     }
 #endif
@@ -475,12 +515,12 @@ void main() {
         const vec3 lin22 = DecodeGamma22(texel.rgb);
         const vec3 expanded = ExpandItmoHighlights(lin22, settings.hdr_highlight_boost,
                                                    settings.hdr_paper_white, settings.hdr_peak_nits);
-        color = vec4(FinalizeHdr10PQ(expanded, lin22, 0.0, 2u), 1.0);
+        color = vec4(FinalizeHdr10PQ(expanded, lin22, 0.0, 0.0, 2u), 1.0);
         return;
     }
     if (settings.hdr == 4u) {
         const vec3 lin22 = DecodeGamma22(texel.rgb);
-        color = vec4(FinalizeHdr10PQ(lin22, lin22, 1.0, 4u), 1.0);
+        color = vec4(FinalizeHdr10PQ(lin22, lin22, 1.0, 0.0, 4u), 1.0);
         return;
     }
     // SDR fast-path: when input is already sRGB-encoded (cb0 Unorm) and user gamma == 1.0,
@@ -505,9 +545,9 @@ void main() {
 
         const vec3 hud_diff = abs(post_hud_srgb - pre_hud_srgb);
         const float max_diff = max(hud_diff.r, max(hud_diff.g, hud_diff.b));
-        float ui_mask = smoothstep(1.5 / 255.0, 5.0 / 255.0, max_diff);
-        const float is_scrim = ComputeMenuScrimMask(post_hud_srgb, pre_hud_srgb, ui_mask);
-        ui_mask *= (1.0 - is_scrim);
+        const float raw_ui_mask = smoothstep(1.5 / 255.0, 5.0 / 255.0, max_diff);
+        const float ui_mask = CloseEnclosedUiMask(raw_ui_mask);
+        const float is_scrim = ComputeMenuScrimMask(post_hud_srgb, pre_hud_srgb, raw_ui_mask);
 
         const vec3 hud_lin = DecodeGamma22(post_hud_srgb);
         const vec3 pre_lin = DecodeGamma22(pre_hud_srgb);
@@ -525,9 +565,8 @@ void main() {
 
         hdr_scene = ExpandNativeHdrHighlights(hdr_scene, settings.hdr_highlight_boost,
                                               settings.hdr_paper_white, settings.hdr_peak_nits);
-        hdr_scene = mix(hdr_scene, hud_lin, is_scrim);
 
-        color = vec4(FinalizeHdr10PQ(hdr_scene, hud_lin, ui_mask, 3u), 1.0);
+        color = vec4(FinalizeHdr10PQ(hdr_scene, hud_lin, ui_mask, is_scrim, 3u), 1.0);
         return;
     }
 #endif
@@ -538,12 +577,12 @@ void main() {
         }
         const vec3 expanded = ExpandItmoHighlights(lin22, settings.hdr_highlight_boost,
                                                    settings.hdr_paper_white, settings.hdr_peak_nits);
-        color = vec4(FinalizeHdr10PQ(expanded, lin22, 0.0, 2u), texel.a);
+        color = vec4(FinalizeHdr10PQ(expanded, lin22, 0.0, 0.0, 2u), texel.a);
         return;
     }
     if (settings.hdr == 4u) {
         const vec3 lin22 = ToHdrLinear22(texel.rgb);
-        color = vec4(FinalizeHdr10PQ(lin22, lin22, 1.0, 4u), texel.a);
+        color = vec4(FinalizeHdr10PQ(lin22, lin22, 1.0, 0.0, 4u), texel.a);
         return;
     }
     texel.rgb = Linear(texel.rgb);
