@@ -71,6 +71,9 @@
       toast_srv_stopped: "Local co-op server stopped",
       toast_srv_failed: "Failed to start local co-op server",
       shader_cache_title: "Vulkan Shader Cache (5,761)",
+      shader_cache_base: "Vulkan Shader Cache",
+      shader_cache_recipes_word: "recipes",
+      shader_cache_perms_word: "perms",
       btn_prebake: "Pre-Bake",
       btn_cancel_bake: "Cancel",
       btn_clear_cache: "Clear Cache",
@@ -242,6 +245,9 @@
       toast_srv_stopped: "Локальный сервер кооператива остановлен",
       toast_srv_failed: "Не удалось запустить сервер кооператива",
       shader_cache_title: "Кэш шейдеров Vulkan (5,761)",
+      shader_cache_base: "Кэш шейдеров Vulkan",
+      shader_cache_recipes_word: "рецептов",
+      shader_cache_perms_word: "перм.",
       btn_prebake: "Прекомпиляция",
       btn_cancel_bake: "Отмена",
       btn_clear_cache: "Очистить кэш",
@@ -342,6 +348,25 @@
       debug_env_pill_ignored: "ошибки",
       toast_debug_env_cleared: "Debug-переменные очищены",
     }
+  };
+  if (window.BB_LAUNCHER_EXTRA_LOCALES) {
+    Object.assign(I18N, window.BB_LAUNCHER_EXTRA_LOCALES);
+  }
+  const LANG_BADGES = {
+    en: "EN",
+    ru: "RU",
+    de: "DE",
+    fr: "FR",
+    es: "ES",
+    it: "IT",
+    "pt-BR": "BR",
+    "pt-PT": "PT",
+    pl: "PL",
+    tr: "TR",
+    ja: "JA",
+    ko: "KO",
+    "zh-CN": "简中",
+    "zh-TW": "繁中",
   };
 
   function poolLabel(key) {
@@ -469,6 +494,12 @@
       const row = el.closest(".bb-setting-row");
       if (row) row.classList.remove("dd-row-open");
     });
+    const lp = document.getElementById("lang-popover");
+    const lw = document.getElementById("rail-lang-wrap");
+    const lb = document.getElementById("btn-lang");
+    if (lp) lp.classList.remove("open");
+    if (lw) lw.classList.remove("popover-open");
+    if (lb) lb.setAttribute("aria-expanded", "false");
   }
 
   function toggleDropdown(ddEl) {
@@ -907,7 +938,13 @@
     document.querySelectorAll("[data-i18n-aria]").forEach((el) => {
       el.setAttribute("aria-label", tr(el.dataset.i18nAria));
     });
-    document.getElementById("btn-lang").textContent = state.lang.toUpperCase();
+    const langBtn = document.getElementById("btn-lang");
+    if (langBtn) {
+      langBtn.textContent = LANG_BADGES[state.lang] || state.lang.toUpperCase();
+    }
+    document.querySelectorAll("#lang-popover .lang-opt").forEach((opt) => {
+      opt.classList.toggle("active", opt.dataset.lang === state.lang);
+    });
     if (lastUpdateInfo) {
       renderUpdate(lastUpdateInfo);
     } else {
@@ -1085,12 +1122,11 @@
     };
     const pct = Math.min(100, Math.round((shaderCount / totalShaders) * 100));
     const titleEl = document.getElementById("shader-cache-title");
+    const recWord = state.lang === "ru" ? ruRecipeWord(recipeCount) : tr("shader_cache_recipes_word");
+    const permsWord = tr("shader_cache_perms_word");
     if (titleEl) {
       if (recipeCount > 0) {
-        titleEl.textContent =
-          state.lang === "ru"
-            ? `Кэш шейдеров Vulkan (${fmtNum(totalShaders)} + ${fmtNum(recipeCount)} ${ruRecipeWord(recipeCount)})`
-            : `Vulkan Shader Cache (${fmtNum(totalShaders)} + ${fmtNum(recipeCount)} recipes)`;
+        titleEl.textContent = `${tr("shader_cache_base")} (${fmtNum(totalShaders)} + ${fmtNum(recipeCount)} ${recWord})`;
       } else {
         titleEl.textContent = tr("shader_cache_title");
       }
@@ -1101,9 +1137,7 @@
         : `${pct}% (${fmtNum(shaderCount)})`;
     document.getElementById("shader-cache-sub").textContent =
       recipeCount > 0
-        ? (state.lang === "ru"
-            ? `${shaderCount} / ${totalShaders} (${pct}%) · +${fmtNum(recipeCount)} ${ruRecipeWord(recipeCount)} (${fmtNum(recipeStages)} перм., ${fmtNum(recipePsos)} PSO)`
-            : `${shaderCount} / ${totalShaders} (${pct}%) · +${fmtNum(recipeCount)} recipes (${fmtNum(recipeStages)} perms, ${fmtNum(recipePsos)} PSOs)`)
+        ? `${shaderCount} / ${totalShaders} (${pct}%) · +${fmtNum(recipeCount)} ${recWord} (${fmtNum(recipeStages)} ${permsWord}, ${fmtNum(recipePsos)} PSO)`
         : `${shaderCount} / ${totalShaders} (${pct}%)`;
     document.getElementById("home-path-val").textContent = state.gameDir || "—";
 
@@ -2323,12 +2357,33 @@
       renderState();
     });
 
-    document.getElementById("btn-lang").addEventListener("click", async () => {
-      playSfx("select");
-      const next = state.lang === "en" ? "ru" : "en";
-      state = await window.bbInvoke("setUiPref", { lang: next });
-      renderState();
-    });
+    const langBtn = document.getElementById("btn-lang");
+    const langPopover = document.getElementById("lang-popover");
+    const langWrap = document.getElementById("rail-lang-wrap");
+    if (langBtn && langPopover) {
+      langBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const willOpen = !langPopover.classList.contains("open");
+        closeAllDropdowns();
+        if (willOpen) {
+          playSfx("click");
+          langPopover.classList.add("open");
+          if (langWrap) langWrap.classList.add("popover-open");
+          langBtn.setAttribute("aria-expanded", "true");
+        }
+      });
+      langPopover.addEventListener("click", (e) => e.stopPropagation());
+      langPopover.querySelectorAll(".lang-opt").forEach((opt) => {
+        opt.addEventListener("click", async () => {
+          const chosen = opt.dataset.lang;
+          closeAllDropdowns();
+          if (!chosen || chosen === state.lang) return;
+          playSfx("select");
+          state = await window.bbInvoke("setUiPref", { lang: chosen });
+          renderState();
+        });
+      });
+    }
 
     const wireGameLangDd = (ddId, trigId, menuId, field) => {
       const ddEl = document.getElementById(ddId);

@@ -389,6 +389,74 @@ html, body {
   opacity: 1;
   transform: translateY(-50%) translateX(0);
 }
+.rail-item.popover-open > .rail-tooltip {
+  opacity: 0 !important;
+  pointer-events: none;
+}
+.lang-popover {
+  position: absolute;
+  left: calc(100% + 10px);
+  bottom: -4px;
+  z-index: 95;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(136px, 1fr));
+  gap: 3px;
+  padding: 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(185, 196, 214, 0.28);
+  background: rgba(12, 14, 19, 0.96);
+  box-shadow: inset 0 1px 0 rgba(235, 240, 250, 0.10), 0 14px 32px rgba(0, 0, 0, 0.80);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateX(-6px);
+  transition: opacity 0.16s ease, transform 0.16s ease, visibility 0.16s ease;
+}
+.lang-popover.open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateX(0);
+}
+.lang-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-bone);
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.lang-opt:hover {
+  background: rgba(44, 50, 62, 0.62);
+  border-color: rgba(185, 196, 214, 0.24);
+}
+.lang-opt.active {
+  background: rgba(184, 198, 220, 0.16);
+  border-color: rgba(214, 224, 240, 0.42);
+  color: var(--silver-bright);
+}
+.lang-code {
+  min-width: 24px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+  text-align: center;
+  padding: 1px 3px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.06);
+}
+.lang-opt.active .lang-code {
+  color: var(--silver-bright);
+  background: rgba(214, 224, 240, 0.18);
+}
 
 /* Main Workspace */
 .workspace {

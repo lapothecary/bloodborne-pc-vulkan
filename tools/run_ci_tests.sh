@@ -41,6 +41,7 @@ GPU_TESTS=(
     fx-init-clear-test
     effect-flags-test
     settings-test
+    menu-i18n-test
     scene-resolution-test
     taa-shader-test
     camera-motion-test

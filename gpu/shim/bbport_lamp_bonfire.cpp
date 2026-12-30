@@ -43,6 +43,7 @@
 #include "bbport_cheats.h"
 #include "bbport_game_menu.h"
 #include "bbport_guest_code_hooks.h"
+#include "bbport_menu_i18n.h"
 #include "bbport_settings.h"
 
 extern "C" {
@@ -2514,14 +2515,17 @@ float GetFadeAlpha() noexcept {
 }
 
 const char16_t* OverrideLampPromptText(std::uint32_t text_id, const char16_t* original_text,
-                                       bool is_russian) noexcept {
+                                       int lang_idx) noexcept {
     if (!BbSettings::Get().lamp_bonfire_mode.load(std::memory_order_relaxed)) [[likely]] {
         return nullptr;
     }
+    const int lang = (lang_idx >= 0 && lang_idx < BbMenuI18n::kLangCount)
+                         ? lang_idx
+                         : BbMenuI18n::ActiveGameLang();
     // 1. Pre-lookup synthetic IDs for port-added Lamp Command List entries.
     if (!original_text) {
         if (text_id == static_cast<u32>(Fmg30::CustomBack)) {
-            return is_russian ? u"Назад" : u"Back";
+            return BbMenuI18n::TranslateUtf16("Back", "Назад", lang);
         }
         return nullptr;
     }
@@ -2539,19 +2543,10 @@ const char16_t* OverrideLampPromptText(std::uint32_t text_id, const char16_t* or
     if (base == 0 || ReadCurrentPackedMap(base) == Vma::PackedMapHuntersDream) {
         return nullptr;
     }
-    bool ru = is_russian;
-    if (!ru) {
-        for (const char16_t* c = original_text; *c; ++c) {
-            if (*c >= 0x0400 && *c < 0x0500) {
-                ru = true;
-                break;
-            }
-        }
-    }
     if (text_id == static_cast<u32>(Fmg30::ReturnToDreamConfirm)) {
-        return ru ? u"Отдохнуть у фонаря?" : u"Rest at lamp?";
+        return BbMenuI18n::TranslateUtf16("Rest at lamp?", "Отдохнуть у фонаря?", lang);
     }
-    return ru ? u"Отдохнуть у фонаря" : u"Rest at lamp";
+    return BbMenuI18n::TranslateUtf16("Rest at lamp", "Отдохнуть у фонаря", lang);
 }
 
 void TickOnGameThread() noexcept {

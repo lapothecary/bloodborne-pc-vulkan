@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <string>
@@ -30,6 +31,7 @@
 #include "bbport_frame_rate.h"
 #include "bbport_guest_hooks.h"
 #include "bbport_menu_engine.h"
+#include "bbport_menu_i18n.h"
 #include "bbport_settings.h"
 #include "bbport_system_info.h"
 #include "bbport_ui_sfx.h"
@@ -42,6 +44,7 @@
 extern "C" void runtime_file_drain_sync(void);
 extern "C" int runtime_savedata_sync_options(const void* options_128);
 extern "C" int runtime_pad_prompt_device(void);
+extern "C" int runtime_file_host_path(const char* guest, char* out, std::size_t size);
 
 namespace BbGameMenu {
 bool CommitDebouncedDisplaySettings(BbSettings::Values& s, bool force);
@@ -172,215 +175,46 @@ F Game(u64 va) {
 // ---- Texts: ids from IdBase up, looked up by the game like its own messages. ----
 constexpr u32 IdBase = 0x7f0000;
 struct Text {
-    std::u16string english, russian;
+    std::string en;
+    std::string ru;
+    mutable std::array<std::u16string, BbMenuI18n::kLangCount> per_lang{};
+    mutable std::array<std::atomic<bool>, BbMenuI18n::kLangCount> ready{};
 };
-std::vector<Text> texts;
+// std::deque keeps element addresses stable across pushes, and per_lang[lang] is written once
+// per language so pointers handed to Bloodborne's Scaleform engine remain valid forever.
+std::deque<Text> texts;
+std::mutex text_cache_mutex;
+std::mutex dynamic_text_mutex;
 
 std::u16string Utf16(const char* utf8) {
-    std::u16string out;
-    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(utf8); *p;) {
-        u32 c = *p++;
-        if (c >= 0xf0) {
-            c = (c & 7) << 18 | (p[0] & 0x3f) << 12 | (p[1] & 0x3f) << 6 | (p[2] & 0x3f);
-            p += 3;
-        } else if (c >= 0xe0) {
-            c = (c & 15) << 12 | (p[0] & 0x3f) << 6 | (p[1] & 0x3f);
-            p += 2;
-        } else if (c >= 0xc0) {
-            c = (c & 31) << 6 | (p[0] & 0x3f);
-            p += 1;
-        }
-        if (c >= 0x10000) {
-            c -= 0x10000;
-            out.push_back(char16_t(0xd800 + (c >> 10)));
-            out.push_back(char16_t(0xdc00 + (c & 0x3ff)));
-        } else {
-            out.push_back(char16_t(c));
-        }
-    }
-    return out;
-}
-int ActiveOrbisLanguage() {
-    // Map BbSettings::kGameLanguages (0..20) to PS4 SceSystemServiceParamLang (0..20).
-    static constexpr int kGameLangToOrbis[BbSettings::GameLanguageCount] = {
-        0,  // 0: jajp
-        18, // 1: engb
-        2,  // 2: frfr
-        5,  // 3: itit
-        4,  // 4: dede
-        3,  // 5: eses
-        20, // 6: esar
-        17, // 7: ptbr
-        1,  // 8: enus
-        6,  // 9: nlnl
-        16, // 10: plpl
-        8,  // 11: ruru
-        14, // 12: dadk
-        15, // 13: nono
-        12, // 14: fifi
-        13, // 15: svse
-        19, // 16: trtr
-        7,  // 17: ptpt
-        10, // 18: zhtw
-        9,  // 19: kokr
-        11, // 20: zhcn
-    };
-    const int idx = BbSettings::Get().game_text_language.load(std::memory_order_relaxed);
-    if (idx >= 0 && idx < BbSettings::GameLanguageCount) {
-        return kGameLangToOrbis[idx];
-    }
-    static const int env_lang = [] {
-        const char* env = std::getenv("BB_LANGUAGE");
-        return (env && *env) ? std::atoi(env) : 1; // 1 = English US by default
-    }();
-    return env_lang;
-}
-
-const char* TranslateForCurrentGameLang(const char* en) {
-    const int lang = ActiveOrbisLanguage();
-    if (lang == 1 || lang == 18 || lang == 8 || !en) {
-        return en;
-    }
-    struct Entry {
-        const char* en;
-        const char* fr; // 2
-        const char* es; // 3, 20
-        const char* de; // 4
-        const char* it; // 5
-        const char* pt; // 7, 17
-        const char* pl; // 16
-        const char* ja; // 0
-        const char* ko; // 9
-        const char* zh; // 10, 11
-    };
-    static constexpr Entry Table[] = {
-        {"Display", "Affichage", "Pantalla", "Anzeige", "Schermo", "Tela", "Ekran", "ディスプレイ", "디스플레이", "显示"},
-        {"Graphics", "Graphismes", "Gráficos", "Grafik", "Grafica", "Gráficos", "Grafika", "グラフィック", "그래픽", "图形"},
-        {"Effects", "Effets", "Efectos", "Effekte", "Effetti", "Efeitos", "Efekty", "エフェクト", "효과", "特效"},
-        {"Aspect Ratio", "Format d'image", "Relación de aspecto", "Seitenverhältnis", "Rapporto d'aspetto", "Proporção de tela", "Proporcje ekranu", "アスペクト比", "화면 비율", "宽高比"},
-        {"Resolution", "Résolution", "Resolución", "Auflösung", "Risoluzione", "Resolução", "Rozdzielczość", "解像度", "해상도", "分辨率"},
-        {"Window Mode", "Mode d'affichage", "Modo de ventana", "Fenstermodus", "Modalità finestra", "Modo de janela", "Tryb okna", "画面モード", "화면 모드", "窗口模式"},
-        {"Fullscreen", "Plein écran", "Pantalla completa", "Vollbild", "Schermo intero", "Tela cheia", "Pełny ekran", "フルスクリーン", "전체 화면", "全屏"},
-        {"Borderless Windowed", "Fenêtré sans bordure", "Ventana sin bordes", "Rahmenloses Fenster", "Finestra senza bordi", "Janela sem bordas", "Okno bez ramki", "ボーダレスウィンドウ", "테두리 없는 창", "无边框窗口"},
-        {"Windowed", "Fenêtré", "Ventana", "Fenster", "Finestra", "Modo janela", "W oknie", "ウィンドウ", "창 모드", "窗口"},
-        {"FPS Limit", "Limite de FPS", "Límite de FPS", "FPS-Limit", "Limite FPS", "Limite de FPS", "Limit FPS", "最大フレームレート", "FPS 제한", "帧率上限"},
-        {"Anti-Aliasing", "Anticrénelage", "Antialiasing", "Kantenglättung", "Anti-Aliasing", "Anti-Aliasing", "Wygładzanie krawędzi", "アンチエイリアス", "안티앨리어싱", "抗锯齿"},
-        {"Upscaler", "Mise à l'échelle", "Escalador", "Upscaler", "Upscaler", "Upscaler", "Skalowanie", "アップスケーラー", "업스케일러", "超分辨率"},
-        {"Upscaler Mode", "Mode d'échelle", "Modo de escalado", "Upscaler-Modus", "Modalità Upscaler", "Modo do Upscaler", "Tryb skalowania", "アップスケールモード", "업스케일 모드", "缩放模式"},
-        {"Sharpness (RCAS)", "Netteté (RCAS)", "Nitidez (RCAS)", "Schärfe (RCAS)", "Nitidezza (RCAS)", "Nitidez (RCAS)", "Ostrość (RCAS)", "シャープネス (RCAS)", "선명도 (RCAS)", "锐化 (RCAS)"},
-        {"Texture Quality", "Qualité des textures", "Calidad de texturas", "Texturqualität", "Qualità texture", "Qualidade de texturas", "Jakość tekstur", "テクスチャ品質", "텍스처 품질", "纹理质量"},
-        {"Shadow Quality", "Qualité des ombres", "Calidad de sombras", "Schattenqualität", "Qualità ombre", "Qualidade das sombras", "Jakość cieni", "シャドウ品質", "그림자 품질", "阴影质量"},
-        {"Anisotropic Filtering", "Filtrage anisotrope", "Filtro anisotrópico", "Anisotrope Filterung", "Filtro anisotropico", "Filtro anisotrópico", "Filtrowanie anizotropowe", "異方性フィルタリング", "이방성 필터링", "各向异性过滤"},
-        {"Model Detail (LOD)", "Détail des modèles (LOD)", "Detalle de modelos (LOD)", "Modelldetails (LOD)", "Dettaglio modelli (LOD)", "Detalhe dos modelos (LOD)", "Szczegółowość modeli (LOD)", "モデル詳細度 (LOD)", "모델 디테일 (LOD)", "模型细节 (LOD)"},
-        {"UI & Icons Upscale", "Upscaling UI & Icônes", "Escalado de UI e iconos", "UI- & Icon-Upscaling", "Upscaling UI e icone", "Upscale de UI e ícones", "Skalowanie UI i ikon", "UI・アイコン高解像度化", "UI 및 아이콘 업스케일", "UI 与图标超分辨率"},
-        {"Smooth High-FPS UI", "Interface fluide haute FPS", "UI fluida a altos FPS", "Flüssiges High-FPS-UI", "UI fluida ad alti FPS", "UI fluida em alto FPS", "Płynny interfejs High-FPS", "高FPS滑らかUI", "부드러운 고FPS UI", "流畅高帧率界面"},
-        {"On (AI / SDF 2x-4x)", "Activé (IA / SDF 2x-4x)", "Activado (IA / SDF 2x-4x)", "Ein (KI / SDF 2x-4x)", "Attivato (IA / SDF 2x-4x)", "Ativado (IA / SDF 2x-4x)", "Wł. (AI / SDF 2x-4x)", "オン (AI / SDF 2x-4x)", "켜짐 (AI / SDF 2x-4x)", "开启 (AI / SDF 2x-4x)"},
-        {"Uncapped", "Illimité", "Sin límite", "Unbegrenzt", "Illimitato", "Ilimitado", "Bez limitu", "無制限", "제한 없음", "无限制"},
-        {"Off", "Désactivé", "Desactivado", "Aus", "Disattivato", "Desativado", "Wył.", "オフ", "꺼짐", "关闭"},
-        {"On", "Activé", "Activado", "Ein", "Attivato", "Ativado", "Wł.", "オン", "켜짐", "开启"},
-        {"Normal", "Normal", "Normal", "Normal", "Normale", "Normal", "Normalna", "標準", "보통", "正常"},
-        {"Inverted", "Inversé", "Invertido", "Invertiert", "Invertito", "Invertido", "Odwrócona", "反転", "반전", "反转"},
-        {"Mouse Speed", "Vitesse souris", "Velocidad del ratón", "Mausgeschwindigkeit", "Velocità mouse", "Velocidade do mouse", "Czułość myszy", "マウス感度", "마우스 감도", "鼠标速度"},
-        {"Controller Vibration", "Vibrations manette", "Vibración del mando", "Controller-Vibration", "Vibrazione controller", "Vibração do controle", "Wibracje kontrolera", "振動機能", "패드 진동", "手柄震动"},
-        {"Camera Sensitivity", "Sensibilité caméra", "Sensibilidad de cámara", "Kameraempfindlichkeit", "Sensibilità telecamera", "Sensibilidade da câmera", "Czułość kamery", "カメラ速度", "카메라 감도", "视角灵敏度"},
-        {"Camera X-Axis", "Caméra axe X", "Eje X de cámara", "Kamera X-Achse", "Asse X telecamera", "Eixo X da câmera", "Oś X kamery", "カメラ左右操作", "카메라 좌우 조작", "视角 X 轴"},
-        {"Camera Y-Axis", "Caméra axe Y", "Eje Y de cámara", "Kamera Y-Achse", "Asse Y telecamera", "Eixo Y da câmera", "Oś Y kamery", "カメラ上下操作", "카메라 상하 조작", "视角 Y 轴"},
-        {"Auto Target Switch", "Changement de cible auto", "Cambio auto. de objetivo", "Auto-Zielwechsel", "Cambio bersaglio auto.", "Troca auto. de alvo", "Auto-zmiana celu", "ターゲット自動変更", "타겟 자동 변경", "自动切换锁定"},
-        {"Camera Auto-Adjust", "Ajustement caméra auto", "Ajuste auto. de cámara", "Kamera-Auto-Korrektur", "Regolazione auto. telecamera", "Ajuste auto. da câmera", "Auto-korekta kamery", "カメラ自動補正", "카메라 자동 보정", "视角自动回避"},
-        {"Move Forward", "Avancer", "Avanzar", "Vorwärts bewegen", "Muovi avanti", "Mover para frente", "Ruch w przód", "前進", "앞으로 이동", "向前移动"},
-        {"Move Back", "Reculer", "Retroceder", "Rückwärts bewegen", "Muovi indietro", "Mover para trás", "Ruch w tył", "後退", "뒤로 이동", "向后移动"},
-        {"Move Left", "Aller à gauche", "Mover a la izquierda", "Nach links bewegen", "Muovi a sinistra", "Mover para a esquerda", "Ruch w lewo", "左移動", "왼쪽으로 이동", "向左移动"},
-        {"Move Right", "Aller à droite", "Mover a la derecha", "Nach rechts bewegen", "Muovi a destra", "Mover para a direita", "Ruch w prawo", "右移動", "오른쪽으로 이동", "向右移动"},
-        {"Dodge / Sprint / Backstep", "Esquive / Sprint / Pas arrière", "Esquivar / Correr / Paso atrás", "Ausweichen / Sprinten / Rückschritt", "Schivata / Scatto / Passo indietro", "Esquiva / Corrida / Passo atrás", "Unik / Sprint / Odskok", "回避 / ダッシュ / バックステップ", "회피 / 질주 / 백스텝", "闪避 / 冲刺 / 后撤步"},
-        {"Interact / Confirm", "Interagir / Confirmer", "Interactuar / Confirmar", "Interagieren / Bestätigen", "Interagisci / Conferma", "Interagir / Confirmar", "Interakcja / Potwierdź", "調べる / 決定", "상호작용 / 확인", "互动 / 确认"},
-        {"Use Quick Item", "Utiliser objet rapide", "Usar objeto rápido", "Schnellgegenstand benutzen", "Usa oggetto rapido", "Usar item rápido", "Użyj przedmiotu", "アイテム使用", "퀵 아이템 사용", "使用快捷道具"},
-        {"Blood Vial (Heal)", "Fiole de sang (Soin)", "Vial de sangre (Curar)", "Blutphiole (Heilen)", "Fiala di sangue (Cura)", "Frasco de sangue (Curar)", "Fiolka krwi (Leczenie)", "輸血液を使用", "수혈액 사용 (회복)", "使用采血瓶（治疗）"},
-        {"Light Attack", "Attaque légère", "Ataque ligero", "Leichter Angriff", "Attacco leggero", "Ataque leve", "Szybki atak", "通常攻撃 (R1)", "약공격 (R1)", "轻攻击 (R1)"},
-        {"Heavy Attack", "Attaque puissante", "Ataque fuerte", "Schwerer Angriff", "Attacco pesante", "Ataque forte", "Silny atak", "強攻撃 (R2)", "강공격 (R2)", "重攻击 (R2)"},
-        {"Firearm Shot / Parry", "Tir d'arme à feu / Parade", "Disparo / Parry", "Schusswaffe / Parieren", "Colpo arma da fuoco / Parry", "Disparo / Parry", "Strzał z broni palnej", "銃撃 / パリィ (L2)", "총격 / 패리 (L2)", "枪击 / 枪反 (L2)"},
-        {"Transform Weapon", "Transformer l'arme", "Transformar arma", "Waffe transformieren", "Trasforma arma", "Transformar arma", "Przekształć broń", "武器変形 (L1)", "무기 변형 (L1)", "武器变形 (L1)"},
-        {"Lock-On / Reset Camera", "Verrouiller / Réinit. caméra", "Fijar objetivo / Cámara", "Anvisieren / Kamera", "Aggancia / Resetta visuale", "Travar mira / Câmera", "Namierzanie / Kamera", "ターゲット固定 / カメラリセット", "타겟 고정 / 카메라 리셋", "锁定目标 / 重置视角"},
-        {"Chromatic Aberration", "Aberration chromatique", "Aberración cromática", "Chromatische Aberration", "Aberrazione cromatica", "Aberração cromática", "Aberracja chromatyczna", "色収差", "색수차", "色差"},
-        {"Depth of Field (DoF)", "Profondeur de champ (DoF)", "Profundidad de campo (DoF)", "Tärfenschärfe (DoF)", "Profondità di campo (DoF)", "Profundidade de campo (DoF)", "Głębia ostrości (DoF)", "被写界深度 (DoF)", "피사계 심도 (DoF)", "景深 (DoF)"},
-        {"Motion Blur", "Flou de mouvement", "Desenfoque de movimiento", "Bewegungsunschärfe", "Motion Blur", "Desfoque de movimento", "Rozmycie w ruchu", "モーションブラー", "모션 블러", "动态模糊"},
-        {"Ambient Occlusion (SSAO)", "Occlusion ambiante (SSAO)", "Oclusión ambiental (SSAO)", "Umgebungsverdeckung (SSAO)", "Occlusione ambientale (SSAO)", "Oclusão ambiental (SSAO)", "Okluzja otoczenia (SSAO)", "アンビエントオクルージョン (SSAO)", "앰비언트 오클루전 (SSAO)", "环境光遮蔽 (SSAO)"},
-        {"Dynamic Shadows", "Ombres dynamiques", "Sombras dinámicas", "Dynamische Schatten", "Ombre dinamiche", "Sombras dinâmicas", "Dynamiczne cienie", "ダイナミックシャドウ", "동적 그림자", "动态光源阴影"},
-        {"SSR Reflections", "Reflets SSR", "Reflejos SSR", "SSR-Reflexionen", "Riflessi SSR", "Reflexos SSR", "Odbicia SSR", "スクリーンスペース反射 (SSR)", "화면 공간 반사 (SSR)", "屏幕空间反射 (SSR)"},
-        {"Bloom", "Bloom (Lueur)", "Bloom (Resplandor)", "Bloom (Überstrahlen)", "Bloom (Bagliore)", "Bloom (Brilho)", "Poświata (Bloom)", "ブルーム (光彩)", "블룸 (광채)", "泛光 (Bloom)"},
-        {"Enhanced GTAO / SSAO", "GTAO / SSAO amélioré", "GTAO / SSAO mejorado", "Verbessertes GTAO / SSAO", "GTAO / SSAO migliorato", "GTAO / SSAO aprimorado", "Ulepszone GTAO / SSAO", "高精度 GTAO / SSAO", "향상된 GTAO / SSAO", "增强型双尺度 GTAO / SSAO"},
-        {"Contact Micro-Shadows", "Micro-ombres de contact", "Micro-sombras de contacto", "Kontakt-Mikroschatten", "Micro-ombre di contatto", "Micro-sombras de contato", "Kontaktowe mikro-cienie", "コンタクトマイクロシャドウ", "접촉 마이크로 그림자", "屏幕空间接触微阴影"},
-        {"High-Precision Ultra SSR", "Ultra SSR haute précision", "Ultra SSR de alta precisión", "Hochpräzises Ultra-SSR", "Ultra SSR ad alta precisione", "Ultra SSR de alta precisão", "Wysokoprecyzyjne Ultra SSR", "高精度ウルトラ SSR", "고정밀 울트라 SSR", "高精度 Ultra SSR (2x 步进)"},
-        {"True Black & Vibrance", "Noir profond (OLED) & Vibrance", "Negro puro (OLED) y viveza", "Tiefschwarz (OLED) & Brillanz", "Nero puro (OLED) e vividezza", "Preto puro (OLED) e vivacidade", "Głęboka czerń (OLED) i nasycenie", "トゥルーブラック (OLED) & 彩度", "트루 블랙 (OLED) 및 채도", "纯黑去雾 (OLED) 与色彩鲜艳度"},
-        {"Native HDR10 (PQ)", "HDR10 natif (PQ)", "HDR10 nativo (PQ)", "Natives HDR10 (PQ)", "HDR10 nativo (PQ)", "HDR10 nativo (PQ)", "Natywny HDR10 (PQ)", "ネイティブ HDR10 (PQ)", "네이티브 HDR10 (PQ)", "原生 HDR10 输出 (PQ)"},
-        {"Debug", "Debug", "Depuración", "Debug", "Debug", "Debug", "Debug", "デバッグ", "디버그", "调试信息"},
-        {"Additional Debug", "Debug détaillé", "Depuración detallada", "Erweitertes Debug", "Debug dettagliato", "Debug detalhado", "Szczegółowy debug", "詳細デバッグ", "상세 디버그", "详细调试信息"},
-        {"Camera Follow Hotkey", "Raccourci suivi caméra", "Atajo seguimiento cámara", "Kamera-Folgemodus-Taste", "Tasto modalità telecamera", "Atalho modo de câmera", "Skrót trybu kamery", "カメラ追従切替キー", "카메라 추적 전환 키", "视角跟随切换热键"},
-        {"God Menu", "God Menu", "God Menu", "God Menu", "God Menu", "God Menu", "God Menu", "God Menu", "God Menu", "God Menu"},
-        {"Camera Follow Mode", "Suivi de la caméra", "Seguimiento de cámara", "Kamera-Folgemodus", "Inseguimento telecamera", "Seguimento da câmera", "Śledzenie kamery", "カメラ追従モード", "카메라 추적 모드", "视角跟随模式"},
-        {"Loading Screen Tips Timer", "Minuteur d'astuces", "Temporizador de consejos", "Ladebildschirm-Tipps-Timer", "Timer consigli caricamento", "Timer de dicas na carga", "Timer wskazówek ładowania", "ロード画面ヒント表示時間", "로딩 화면 팁 타이머", "加载界面提示计时器"},
-        {"Original (PS4)", "Original (PS4)", "Original (PS4)", "Original (PS4)", "Originale (PS4)", "Original (PS4)", "Oryginalny (PS4)", "オリジナル (PS4)", "오리지널 (PS4)", "原版惯性 (PS4)"},
-        {"Balanced", "Équilibré", "Equilibrado", "Ausgewogen", "Bilanciato", "Equilibrado", "Zbalansowany", "バランス", "밸런스", "均衡"},
-        {"Locked (Rigid 1:1)", "Verrouillé (Rigide 1:1)", "Fijo (Rígido 1:1)", "Fixiert (Starr 1:1)", "Bloccato (Rigido 1:1)", "Fixo (Rígido 1:1)", "Sztywny (1:1)", "固定 (リジッド 1:1)", "고정 (1:1 직결)", "完全锁定 (1:1 刚性)"},
-        {"Exit Game", "Quitter le jeu", "Salir del juego", "Spiel beenden", "Esci dal gioco", "Sair do jogo", "Wyjdź z gry", "ゲームを終了", "게임 종료", "退出游戏"},
-        {"Exit Bloodborne and return to desktop.", "Quitter Bloodborne et revenir au bureau.", "Salir de Bloodborne y volver al escritorio.", "Bloodborne beenden und zum Desktop zurückkehren.", "Esci da Bloodborne e torna al desktop.", "Sair de Bloodborne e voltar para a área de trabalho.", "Zamknij Bloodborne i wróć do pulpitu.", "Bloodborneを終了してデスクトップに戻ります。", "Bloodborne을 종료하고 바탕 화면으로 돌아갑니다.", "退出《血源诅咒》并返回桌面。"},
-        {"Exit to Desktop", "Quitter vers le bureau", "Salir al escritorio", "Zum Desktop beenden", "Esci al desktop", "Sair para a área de trabalho", "Wyjdź do pulpitu", "デスクトップへ終了", "바탕 화면으로 종료", "退出到桌面"},
-        {"Save your progress and exit Bloodborne to the desktop.", "Sauvegarder votre progression et quitter Bloodborne vers le bureau.", "Guarda tu progreso y sal de Bloodborne al escritorio.", "Fortschritt speichern und Bloodborne zum Desktop beenden.", "Salva i progressi ed esci da Bloodborne al desktop.", "Salve seu progresso e saia de Bloodborne para a área de trabalho.", "Zapisz postępy i zamknij Bloodborne do pulpitu.", "進行状況を保存してBloodborneを終了し、デスクトップに戻ります。", "진행 상황을 저장하고 Bloodborne을 종료하여 바탕 화면으로 돌아갑니다.", "保存进度并退出《血源诅咒》返回桌面。"},
-        {"Default", "Par défaut", "Predeterminado", "Standard", "Predefinito", "Padrão", "Domyślne", "標準", "기본값", "默认"},
-    };
-    for (const auto& e : Table) {
-        if (std::strcmp(en, e.en) == 0) {
-            switch (lang) {
-                case 2: return e.fr;
-                case 3:
-                case 20: return e.es;
-                case 4: return e.de;
-                case 5: return e.it;
-                case 7:
-                case 17: return e.pt;
-                case 16: return e.pl;
-                case 0: return e.ja;
-                case 9: return e.ko;
-                case 10:
-                case 11: return e.zh;
-                default: return en;
-            }
-        }
-    }
-    return en;
+    return BbMenuI18n::Utf8ToUtf16(utf8);
 }
 
 u32 AddText(const char* english, const char* russian) {
-    texts.push_back({Utf16(TranslateForCurrentGameLang(english)), Utf16(russian)});
+    auto& entry = texts.emplace_back();
+    entry.en = english ? english : "";
+    entry.ru = russian ? russian : "";
+    for (auto& flag : entry.ready) {
+        flag.store(false, std::memory_order_relaxed);
+    }
     return IdBase + u32(texts.size() - 1);
-}
-/// The game's own language decides (its "New Game" / "Screen/Sound" text in Cyrillic: Russian,
-/// else English); falls back to BB_LANGUAGE=8 or BB_MENU_LANGUAGE=ru before any FMG lookup.
-enum class GameLanguage { Unknown, English, Russian };
-std::atomic<GameLanguage> game_language{GameLanguage::Unknown};
-
-bool RussianTexts() {
-    const GameLanguage gl = game_language.load(std::memory_order_relaxed);
-    if (gl == GameLanguage::Russian || ActiveOrbisLanguage() == 8) {
-        return true;
-    }
-    if (gl == GameLanguage::English) {
-        return false;
-    }
-    const char* menu_lang = std::getenv("BB_MENU_LANGUAGE");
-    return menu_lang && (menu_lang[0] == 'r' || menu_lang[0] == 'R') &&
-           (menu_lang[1] == 'u' || menu_lang[1] == 'U');
 }
 
 // Texts that change while the game runs (the chosen aspect ratio's resolutions, "Auto (21:9)",
-// the 6 dynamic rows inside the unified Controls page, and the 6 dynamic rows inside Display):
-// fixed buffers rewritten in place, so a text the game holds stays valid.
+// the dynamic rows inside Controls / Display / Effects): fixed buffers rewritten in place,
+// so any pointer held by the game stays valid. Key-based entries also re-translate automatically
+// if Bloodborne hot-reloads `menu.msgbnd` into another language at runtime.
 constexpr u32 DynamicBase = IdBase + 0x8000;
 constexpr u32 CoopDynamicBase = IdBase + 0x9000;
 constexpr int CoopDynamicSlots = 8;
 std::u16string coop_dynamic_texts[CoopDynamicSlots];
-constexpr std::size_t DynamicLength = 128;
+constexpr std::size_t DynamicLength = 192;
 struct DynamicText {
-    char16_t english[DynamicLength]{}, russian[DynamicLength]{};
+    std::string en;
+    std::string ru;
+    bool is_literal = false;
+    std::atomic<int> cached_lang{-1};
+    char16_t buf[DynamicLength]{};
 };
 constexpr u32 OutputSlots = 16;    ///< BbSettings::OutputList
 constexpr int ControlsSlotCount = 11; ///< all 11 visible rows in Controls scroll across the active layout
@@ -674,8 +508,23 @@ void Store16(char16_t (&out)[DynamicLength], const char* utf8) {
 }
 void SetDynamic(u32 id, const char* english, const char* russian) {
     DynamicText& t = dynamic_texts[id - DynamicBase];
-    Store16(t.english, TranslateForCurrentGameLang(english));
-    Store16(t.russian, russian);
+    const int lang = std::clamp(BbMenuI18n::ActiveGameLang(), 0, BbMenuI18n::kLangCount - 1);
+    std::scoped_lock lock{dynamic_text_mutex};
+    t.en = english ? english : "";
+    t.ru = russian ? russian : "";
+    t.is_literal = false;
+    Store16(t.buf, BbMenuI18n::Translate(t.en.c_str(), t.ru.empty() ? nullptr : t.ru.c_str(), lang));
+    t.cached_lang.store(lang, std::memory_order_release);
+}
+void SetDynamicLiteral(u32 id, const char* utf8) {
+    DynamicText& t = dynamic_texts[id - DynamicBase];
+    const int lang = std::clamp(BbMenuI18n::ActiveGameLang(), 0, BbMenuI18n::kLangCount - 1);
+    std::scoped_lock lock{dynamic_text_mutex};
+    t.en.clear();
+    t.ru.clear();
+    t.is_literal = true;
+    Store16(t.buf, utf8 ? utf8 : "");
+    t.cached_lang.store(lang, std::memory_order_release);
 }
 
 bool OurText(u32 id) {
@@ -683,13 +532,29 @@ bool OurText(u32 id) {
            (id >= DynamicBase && id < DynamicBase + dynamic_texts.size());
 }
 const char16_t* TextOf(u32 id) {
-    const bool russian = RussianTexts();
+    const int lang = std::clamp(BbMenuI18n::ActiveGameLang(), 0, BbMenuI18n::kLangCount - 1);
     if (id >= DynamicBase) {
-        const DynamicText& t = dynamic_texts[id - DynamicBase];
-        return russian ? t.russian : t.english;
+        DynamicText& t = dynamic_texts[id - DynamicBase];
+        if (t.cached_lang.load(std::memory_order_acquire) != lang) {
+            std::scoped_lock lock{dynamic_text_mutex};
+            if (!t.is_literal && t.cached_lang.load(std::memory_order_relaxed) != lang) {
+                Store16(t.buf,
+                        BbMenuI18n::Translate(t.en.c_str(), t.ru.empty() ? nullptr : t.ru.c_str(), lang));
+                t.cached_lang.store(lang, std::memory_order_release);
+            }
+        }
+        return t.buf;
     }
     const Text& t = texts[id - IdBase];
-    return russian ? t.russian.c_str() : t.english.c_str();
+    if (!t.ready[lang].load(std::memory_order_acquire)) {
+        std::scoped_lock lock{text_cache_mutex};
+        if (!t.ready[lang].load(std::memory_order_relaxed)) {
+            t.per_lang[lang] = Utf16(
+                BbMenuI18n::Translate(t.en.c_str(), t.ru.empty() ? nullptr : t.ru.c_str(), lang));
+            t.ready[lang].store(true, std::memory_order_release);
+        }
+    }
+    return t.per_lang[lang].c_str();
 }
 
 // ---- The port's values the game's rows edit (ints: the list rows bind ints). ----
@@ -738,11 +603,13 @@ int MenuOutputIndex(int aspect, BbSettings::OutputSize output) {
 /// The resolution row's texts for `aspect`, "Auto (..)" for the monitor's aspect ratio.
 void RefreshOutputs(int aspect) {
     const std::string group = BbSettings::AspectKey(BbSettings::ResolvedAspect(BbSettings::AspectAuto));
-    SetDynamic(AutoText, ("Auto (" + group + ")").c_str(), ("Авто (" + group + ")").c_str());
+    const std::string auto_lbl =
+        fmt::format("{} ({})", BbMenuI18n::Translate("Auto", "Авто"), group);
+    SetDynamicLiteral(AutoText, auto_lbl.c_str());
     for (int i = 0; i < int(OutputSlots); ++i) {
         const auto o = MenuOutput(aspect, i);
         const std::string text = std::to_string(o.width) + " x " + std::to_string(o.height);
-        SetDynamic(OutputTexts + u32(i), text.c_str(), text.c_str());
+        SetDynamicLiteral(OutputTexts + u32(i), text.c_str());
     }
 }
 
@@ -1752,9 +1619,8 @@ void RefreshSlotTexts(int slot) {
         SetDynamic(name_id, def.name_en, def.name_ru);
         SetDynamic(help_id, def.help_en, def.help_ru);
         const std::string raw = BbSettings::GetKeyBinding(desc.bind_idx);
-        const std::string en = BbSettings::FormatKeyBinding(raw, false);
-        const std::string ru = BbSettings::FormatKeyBinding(raw, true);
-        SetDynamic(val_id, en.c_str(), ru.c_str());
+        const std::string lbl = BbSettings::FormatKeyBindingForLang(raw, BbMenuI18n::ActiveGameLang());
+        SetDynamicLiteral(val_id, lbl.c_str());
         return;
     }
 
@@ -1764,9 +1630,9 @@ void RefreshSlotTexts(int slot) {
         SetDynamic(help_id, def.help_en, def.help_ru);
         const std::string raw = BbSettings::GetPadBinding(desc.bind_idx);
         const bool ps = ControlsPlayStationStyle();
-        const std::string en = BbSettings::FormatPadBinding(raw, ps, false);
-        const std::string ru = BbSettings::FormatPadBinding(raw, ps, true);
-        SetDynamic(val_id, en.c_str(), ru.c_str());
+        const std::string lbl =
+            BbSettings::FormatPadBindingForLang(raw, ps, BbMenuI18n::ActiveGameLang());
+        SetDynamicLiteral(val_id, lbl.c_str());
         return;
     }
 
@@ -1811,15 +1677,13 @@ void RefreshSlotTexts(int slot) {
                                  ? (float(out.width) / float(out.height))
                                  : (16.0f / 9.0f);
         const int hfov = int(std::lround(BbCameraFollow::EffectiveHorizontalFovDegrees(float(fov), aspect)));
-        const std::string en_help = fmt::format(
-            "Vertical FOV: {} deg ({} deg horiz., default 45). Live; cutscenes & Monocular unaffected",
-            fov, hfov);
-        const std::string ru_help = fmt::format(
-            "Вертикальный FOV: {} град. ({} гориз., станд. 45). На лету; катсцены и монокль не затронуты",
-            fov, hfov);
-        SetDynamic(help_id, en_help.c_str(), ru_help.c_str());
+        const std::string help = BbMenuI18n::TranslateFmt2(
+            "Vertical FOV: {0} deg ({1} deg horiz., default 45). Live; cutscenes & Monocular unaffected",
+            "Вертикальный FOV: {0} град. ({1} гориз., станд. 45). На лету; катсцены и монокль не затронуты",
+            std::to_string(fov), std::to_string(hfov));
+        SetDynamicLiteral(help_id, help.c_str());
         const std::string txt = fmt::format("{}", fov);
-        SetDynamic(val_id, txt.c_str(), txt.c_str());
+        SetDynamicLiteral(val_id, txt.c_str());
         return;
     }
 
@@ -1828,15 +1692,13 @@ void RefreshSlotTexts(int slot) {
         const int pct = std::clamp(BbSettings::Get().camera_distance.load(std::memory_order_relaxed),
                                    BbSettings::Values::CameraDistanceMin,
                                    BbSettings::Values::CameraDistanceMax);
-        const std::string en_help = fmt::format(
-            "Follow-camera arm distance: {}% (default 100%, range 25..250%). Zooms without wide-angle distortion",
-            pct);
-        const std::string ru_help = fmt::format(
-            "Дистанция камеры: {}% (станд. 100%, диапазон 25..250%). Отдаляет без искажения линзы",
-            pct);
-        SetDynamic(help_id, en_help.c_str(), ru_help.c_str());
+        const std::string help = BbMenuI18n::TranslateFmt1(
+            "Follow-camera arm distance: {0}% (default 100%, range 25..250%). Zooms without wide-angle distortion",
+            "Дистанция камеры: {0}% (станд. 100%, диапазон 25..250%). Отдаляет без искажения линзы",
+            std::to_string(pct));
+        SetDynamicLiteral(help_id, help.c_str());
         const std::string txt = fmt::format("{}%", pct);
-        SetDynamic(val_id, txt.c_str(), txt.c_str());
+        SetDynamicLiteral(val_id, txt.c_str());
         return;
     }
 
@@ -2314,6 +2176,159 @@ constexpr u32 kAllNonLangNativeBits =
     BbSettings::Values::NativeNetworkRegion | BbSettings::Values::NativePlayerNameDisplay |
     BbSettings::Values::NativeNetworkPassword;
 
+// ---- Runtime region-free language unlock (all installed text/voice packs in dvdroot_ps4) ----
+constexpr const char* kGameLangDirs[BbSettings::GameLanguageCount] = {
+    "jpnjp", "enggb", "frafr", "itait", "deude", "spaes", "spaar",
+    "porbr", "engus", "nldnl", "polpl", "rusru", "dandk", "norno",
+    "finfi", "swese", "turtr", "porpt", "zhotw", "korkr", "zhocn",
+};
+constexpr const char* kVoiceLangTags[BbSettings::GameVoiceLanguageCount] = {
+    "_jaj", "_eng", "_frf", "_iti", "_ded", "_ese", "_esa", "_ptb",
+};
+
+s32 g_unlocked_text_list[BbSettings::GameLanguageCount]{};
+u32 g_unlocked_text_count = 0;
+s32 g_unlocked_text_remap[BbSettings::GameLanguageCount]{};
+s32 g_unlocked_voice_list[BbSettings::GameVoiceLanguageCount]{};
+u32 g_unlocked_voice_count = 0;
+s32 g_unlocked_voice_remap[BbSettings::GameLanguageCount]{};
+std::atomic<bool> g_languages_unlocked{false};
+
+s32 RemapUnlockedTextLang(int wanted) noexcept {
+    if (wanted < 0 || wanted >= BbSettings::GameLanguageCount) {
+        return g_languages_unlocked.load(std::memory_order_acquire) ? g_unlocked_text_remap[BbMenuI18n::kLangEnUs]
+                                                                    : BbMenuI18n::kLangEnUs;
+    }
+    return g_languages_unlocked.load(std::memory_order_acquire) ? g_unlocked_text_remap[wanted] : s32(wanted);
+}
+
+s32 RemapUnlockedVoiceLang(int wanted) noexcept {
+    if (wanted < 0 || wanted >= BbSettings::GameLanguageCount) {
+        return g_languages_unlocked.load(std::memory_order_acquire) ? g_unlocked_voice_remap[1] : 1;
+    }
+    return g_languages_unlocked.load(std::memory_order_acquire) ? g_unlocked_voice_remap[wanted]
+                                                                : (wanted < BbSettings::GameVoiceLanguageCount ? s32(wanted) : 1);
+}
+
+/// Scans `/app0/dvdroot_ps4` for installed text (`msg/<dir>/menu.msgbnd*` + `menu/<dir>/font.gfx`)
+/// and voice (`sound/sprj_*<tag>.fsb`) packs, then patches all 6 `RegionTextLangTable` slots
+/// (`0x55994e0`) and all 8 `RegionVoiceLangTable` slots (`0x55995e0`) so Bloodborne's native
+/// Title Screen `System -> Language` menu unlocks every installed language on every sell region
+/// while safely filtering out missing files on pruned dumps.
+void UnlockInstalledLanguages() {
+    if (image_base == 0 || g_languages_unlocked.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    bool text_ok[BbSettings::GameLanguageCount]{};
+    g_unlocked_text_count = 0;
+    char host_path[1024]{};
+    for (int i = 0; i < BbSettings::GameLanguageCount; ++i) {
+        const std::string msg_dcx = fmt::format("/app0/dvdroot_ps4/msg/{}/menu.msgbnd.dcx", kGameLangDirs[i]);
+        const std::string msg_raw = fmt::format("/app0/dvdroot_ps4/msg/{}/menu.msgbnd", kGameLangDirs[i]);
+        const std::string font_gfx = fmt::format("/app0/dvdroot_ps4/menu/{}/font.gfx", kGameLangDirs[i]);
+        const bool has_msg =
+            runtime_file_host_path(msg_dcx.c_str(), host_path, sizeof(host_path)) == 0 ||
+            runtime_file_host_path(msg_raw.c_str(), host_path, sizeof(host_path)) == 0;
+        const bool has_font =
+            runtime_file_host_path(font_gfx.c_str(), host_path, sizeof(host_path)) == 0;
+        if (has_msg && has_font) {
+            text_ok[i] = true;
+            g_unlocked_text_list[g_unlocked_text_count++] = s32(i);
+        }
+    }
+    if (g_unlocked_text_count == 0) {
+        for (int i = 0; i < BbSettings::GameLanguageCount; ++i) {
+            text_ok[i] = true;
+            g_unlocked_text_list[g_unlocked_text_count++] = s32(i);
+        }
+    }
+    const s32 fallback_text = text_ok[BbMenuI18n::kLangEnUs] ? s32(BbMenuI18n::kLangEnUs)
+                            : text_ok[BbMenuI18n::kLangEnGb] ? s32(BbMenuI18n::kLangEnGb)
+                                                             : g_unlocked_text_list[0];
+    for (int i = 0; i < BbSettings::GameLanguageCount; ++i) {
+        if (text_ok[i]) {
+            g_unlocked_text_remap[i] = s32(i);
+        } else if (i == BbMenuI18n::kLangEnUs && text_ok[BbMenuI18n::kLangEnGb]) {
+            g_unlocked_text_remap[i] = BbMenuI18n::kLangEnGb;
+        } else if (i == BbMenuI18n::kLangEnGb && text_ok[BbMenuI18n::kLangEnUs]) {
+            g_unlocked_text_remap[i] = BbMenuI18n::kLangEnUs;
+        } else if (i == BbMenuI18n::kLangEsAr && text_ok[BbMenuI18n::kLangEsEs]) {
+            g_unlocked_text_remap[i] = BbMenuI18n::kLangEsEs;
+        } else if (i == BbMenuI18n::kLangEsEs && text_ok[BbMenuI18n::kLangEsAr]) {
+            g_unlocked_text_remap[i] = BbMenuI18n::kLangEsAr;
+        } else if (i == BbMenuI18n::kLangPtBr && text_ok[BbMenuI18n::kLangPtPt]) {
+            g_unlocked_text_remap[i] = BbMenuI18n::kLangPtPt;
+        } else if (i == BbMenuI18n::kLangPtPt && text_ok[BbMenuI18n::kLangPtBr]) {
+            g_unlocked_text_remap[i] = BbMenuI18n::kLangPtBr;
+        } else {
+            g_unlocked_text_remap[i] = fallback_text;
+        }
+    }
+
+    bool voice_ok[BbSettings::GameVoiceLanguageCount]{};
+    g_unlocked_voice_count = 0;
+    for (int v = 0; v < BbSettings::GameVoiceLanguageCount; ++v) {
+        const std::string c1020 = fmt::format("/app0/dvdroot_ps4/sound/sprj_c1020{}.fsb", kVoiceLangTags[v]);
+        const std::string main_v = fmt::format("/app0/dvdroot_ps4/sound/sprj_main{}.fsb", kVoiceLangTags[v]);
+        if (runtime_file_host_path(c1020.c_str(), host_path, sizeof(host_path)) == 0 ||
+            runtime_file_host_path(main_v.c_str(), host_path, sizeof(host_path)) == 0) {
+            voice_ok[v] = true;
+            g_unlocked_voice_list[g_unlocked_voice_count++] = s32(v);
+        }
+    }
+    if (g_unlocked_voice_count == 0) {
+        for (int v = 0; v < BbSettings::GameVoiceLanguageCount; ++v) {
+            voice_ok[v] = true;
+            g_unlocked_voice_list[g_unlocked_voice_count++] = s32(v);
+        }
+    }
+    const s32 fallback_voice = voice_ok[1] ? 1 : g_unlocked_voice_list[0];
+    for (int i = 0; i < BbSettings::GameLanguageCount; ++i) {
+        if (i < BbSettings::GameVoiceLanguageCount) {
+            if (voice_ok[i]) {
+                g_unlocked_voice_remap[i] = s32(i);
+            } else if (i == 5 && voice_ok[6]) {
+                g_unlocked_voice_remap[i] = 6;
+            } else if (i == 6 && voice_ok[5]) {
+                g_unlocked_voice_remap[i] = 5;
+            } else {
+                g_unlocked_voice_remap[i] = fallback_voice;
+            }
+        } else {
+            g_unlocked_voice_remap[i] = fallback_voice;
+        }
+    }
+
+    auto* text_tables = reinterpret_cast<BbMenuEngine::RegionTextLangTable*>(
+        image_base + BbMenuEngine::Vma::RegionTextLangTablesGlobal);
+    for (int r = 0; r < 6; ++r) {
+        text_tables[r].allowed_list = g_unlocked_text_list;
+        text_tables[r].allowed_count = g_unlocked_text_count;
+        text_tables[r].remap_table = g_unlocked_text_remap;
+        if (text_tables[r].default_lang >= u32(BbSettings::GameLanguageCount) ||
+            !text_ok[text_tables[r].default_lang]) {
+            text_tables[r].default_lang = u32(fallback_text);
+        }
+    }
+
+    auto* voice_tables = reinterpret_cast<BbMenuEngine::RegionVoiceLangTable*>(
+        image_base + BbMenuEngine::Vma::RegionVoiceLangTablesGlobal);
+    for (int r = 0; r < 8; ++r) {
+        voice_tables[r].allowed_list = g_unlocked_voice_list;
+        voice_tables[r].allowed_count = g_unlocked_voice_count;
+        voice_tables[r].remap_table_a = g_unlocked_voice_remap;
+        voice_tables[r].remap_table_b = g_unlocked_voice_remap;
+        if (voice_tables[r].default_lang >= u32(BbSettings::GameVoiceLanguageCount) ||
+            !voice_ok[voice_tables[r].default_lang]) {
+            voice_tables[r].default_lang = u32(fallback_voice);
+        }
+    }
+
+    std::printf("Game menu: unlocked %u installed text languages and %u voice languages across all regions\n",
+                g_unlocked_text_count, g_unlocked_voice_count);
+}
+
 /// Reconciles bbport.ini and CSOptionsData on startup / save load:
 /// keys already present in bbport.ini override userdata0010; keys absent on first upgrade adopt userdata0010.
 void ReconcileNativeOptionsOnLoad(BbMenuEngine::CSOptionsData* opt) {
@@ -2388,19 +2403,33 @@ void ReconcileNativeOptionsOnLoad(BbMenuEngine::CSOptionsData* opt) {
     }
 
     if ((mask & BbSettings::Values::NativeGameTextLanguage) && s.game_text_language.load() >= 0) {
-        const s32 wanted = std::clamp(s.game_text_language.load(), 0, BbSettings::GameLanguageCount - 1);
+        const s32 wanted = RemapUnlockedTextLang(s.game_text_language.load());
         if (opt->text_language != wanted) {
             opt->text_language = wanted;
             modified_opt = true;
         }
+        if (image_base != 0) {
+            *reinterpret_cast<s32*>(image_base + BbMenuEngine::Vma::ActiveTextLangGlobal) = wanted;
+        }
+    } else if (image_base != 0 && opt->text_language >= 0 &&
+               opt->text_language < BbSettings::GameLanguageCount) {
+        const s32 safe = RemapUnlockedTextLang(opt->text_language);
+        *reinterpret_cast<s32*>(image_base + BbMenuEngine::Vma::ActiveTextLangGlobal) = safe;
     }
 
     if ((mask & BbSettings::Values::NativeGameVoiceLanguage) && s.game_voice_language.load() >= 0) {
-        const s32 wanted = std::clamp(s.game_voice_language.load(), 0, BbSettings::GameVoiceLanguageCount - 1);
+        const s32 wanted = RemapUnlockedVoiceLang(s.game_voice_language.load());
         if (opt->voice_language != wanted) {
             opt->voice_language = wanted;
             modified_opt = true;
         }
+        if (image_base != 0) {
+            *reinterpret_cast<s32*>(image_base + BbMenuEngine::Vma::ActiveVoiceLangGlobal) = wanted;
+        }
+    } else if (image_base != 0 && opt->voice_language >= 0 &&
+               opt->voice_language < BbSettings::GameVoiceLanguageCount) {
+        const s32 safe = RemapUnlockedVoiceLang(opt->voice_language);
+        *reinterpret_cast<s32*>(image_base + BbMenuEngine::Vma::ActiveVoiceLangGlobal) = safe;
     }
 
     const u32 all_bits = kAllNonLangNativeBits;
@@ -2436,10 +2465,18 @@ void ApplySettingsToLiveNativeOptions(BbMenuEngine::CSOptionsData* opt) {
     opt->player_name_display = u8(std::clamp(s.player_name_display.load(), 0, 1));
     Utf8ToPassword(BbSettings::GetNetworkPassword(), opt->password);
     if (s.game_text_language.load() >= 0) {
-        opt->text_language = std::clamp(s.game_text_language.load(), 0, BbSettings::GameLanguageCount - 1);
+        const s32 wanted = RemapUnlockedTextLang(s.game_text_language.load());
+        opt->text_language = wanted;
+        if (image_base != 0) {
+            *reinterpret_cast<s32*>(image_base + BbMenuEngine::Vma::ActiveTextLangGlobal) = wanted;
+        }
     }
     if (s.game_voice_language.load() >= 0) {
-        opt->voice_language = std::clamp(s.game_voice_language.load(), 0, BbSettings::GameVoiceLanguageCount - 1);
+        const s32 wanted = RemapUnlockedVoiceLang(s.game_voice_language.load());
+        opt->voice_language = wanted;
+        if (image_base != 0) {
+            *reinterpret_cast<s32*>(image_base + BbMenuEngine::Vma::ActiveVoiceLangGlobal) = wanted;
+        }
     }
     if (in_controls_page.load(std::memory_order_relaxed) && active_game_settings) {
         active_game_settings[0x0] = opt->camera_speed;
@@ -3129,19 +3166,30 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
     const int item_idx = ResolveDisplayItem(slot);
     const u32 base_id = DisplaySlotChoices + u32(slot * MaxChoicesPerSlot);
     const auto& s = BbSettings::Get();
+    const int lang = BbMenuI18n::ActiveGameLang();
+    const char* tr_auto = BbMenuI18n::Translate("Auto", "Авто", lang);
+    const char* tr_hz = BbMenuI18n::Translate("Hz", "Гц", lang);
+    const char* tr_nits = BbMenuI18n::Translate("nits", "нит", lang);
+    const char* tr_custom = BbMenuI18n::Translate("Custom", "Свой", lang);
     auto add_choice = [&](const char* en, const char* ru) {
         if (int(out_choices.size()) >= MaxChoicesPerSlot) return;
         const u32 id = base_id + u32(out_choices.size());
         SetDynamic(id, en, ru);
         out_choices.push_back(id);
     };
+    auto add_choice_lit = [&](const std::string& utf8) {
+        if (int(out_choices.size()) >= MaxChoicesPerSlot) return;
+        const u32 id = base_id + u32(out_choices.size());
+        SetDynamicLiteral(id, utf8.c_str());
+        out_choices.push_back(id);
+    };
 
     if (item_idx == DispItemAspect) {
         const std::string group = BbSettings::AspectKey(BbSettings::ResolvedAspect(BbSettings::AspectAuto));
-        add_choice(("Auto (" + group + ")").c_str(), ("Авто (" + group + ")").c_str());
+        add_choice_lit(fmt::format("{} ({})", tr_auto, group));
         for (int a = BbSettings::AspectAuto + 1; a < BbSettings::AspectCount; ++a) {
             const char* k = BbSettings::AspectKey(a);
-            add_choice(k, k);
+            add_choice_lit(k);
         }
         out_selected_idx = std::clamp(disp_aspect, 0, int(out_choices.size()) - 1);
         return;
@@ -3151,8 +3199,7 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         const int n = std::clamp(menu_outputs.count, 1, MaxChoicesPerSlot);
         for (int i = 0; i < n; ++i) {
             const auto o = MenuOutput(disp_aspect, i);
-            const std::string txt = fmt::format("{} x {}", o.width, o.height);
-            add_choice(txt.c_str(), txt.c_str());
+            add_choice_lit(fmt::format("{} x {}", o.width, o.height));
         }
         out_selected_idx = std::clamp(disp_output_idx, 0, int(out_choices.size()) - 1);
         return;
@@ -3176,28 +3223,23 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
             if (fps < 0) {
                 if (fg_ui && mon_hz >= 60) {
                     const int base_hz = std::max(30, mon_hz / fg_mult);
-                    const std::string en = fmt::format("Auto ({} -> {} Hz)", base_hz, base_hz * fg_mult);
-                    const std::string ru = fmt::format("Авто ({} -> {} Гц)", base_hz, base_hz * fg_mult);
-                    add_choice(en.c_str(), ru.c_str());
+                    add_choice_lit(fmt::format("{} ({} -> {} {})", tr_auto, base_hz, base_hz * fg_mult, tr_hz));
                 } else {
-                    const std::string en = mon_hz >= 30 ? fmt::format("Auto ({} Hz)", mon_hz) : "Auto";
-                    const std::string ru = mon_hz >= 30 ? fmt::format("Авто ({} Гц)", mon_hz) : "Авто";
-                    add_choice(en.c_str(), ru.c_str());
+                    add_choice_lit(mon_hz >= 30 ? fmt::format("{} ({} {})", tr_auto, mon_hz, tr_hz)
+                                                : std::string(tr_auto));
                 }
             } else if (fps == 0) {
                 add_choice("Uncapped", "Без лимита");
             } else if (fg_ui) {
                 const int base_fps = (mon_hz >= 60 && fps >= mon_hz) ? std::max(30, fps / fg_mult) : fps;
-                const std::string en = fmt::format("{} -> {} FPS", base_fps, base_fps * fg_mult);
-                add_choice(en.c_str(), en.c_str());
+                add_choice_lit(fmt::format("{} -> {} FPS", base_fps, base_fps * fg_mult));
             } else {
                 bool is_preset = false;
                 for (int p : FpsPresets) {
                     if (p == fps) is_preset = true;
                 }
-                const std::string en = is_preset ? fmt::format("{} FPS", fps) : fmt::format("{} FPS (Custom)", fps);
-                const std::string ru = is_preset ? fmt::format("{} FPS", fps) : fmt::format("{} FPS (Свой)", fps);
-                add_choice(en.c_str(), ru.c_str());
+                add_choice_lit(is_preset ? fmt::format("{} FPS", fps)
+                                         : fmt::format("{} FPS ({})", fps, tr_custom));
             }
         }
         out_selected_idx = std::clamp(cur_idx, 0, int(out_choices.size()) - 1);
@@ -3215,9 +3257,8 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
                 for (int p : FpsPresets) {
                     if (p == fps) is_preset = true;
                 }
-                const std::string en = is_preset ? fmt::format("{} FPS", fps) : fmt::format("{} FPS (Custom)", fps);
-                const std::string ru = is_preset ? fmt::format("{} FPS", fps) : fmt::format("{} FPS (Свой)", fps);
-                add_choice(en.c_str(), ru.c_str());
+                add_choice_lit(is_preset ? fmt::format("{} FPS", fps)
+                                         : fmt::format("{} FPS ({})", fps, tr_custom));
             }
         }
         out_selected_idx = std::clamp(cur_idx, 0, int(out_choices.size()) - 1);
@@ -3270,17 +3311,14 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         const float cur = s.hdr_peak_nits.load(std::memory_order_relaxed);
         if (os_peak >= 300.0f) {
             const int d = int(std::lround(os_peak / 10.0f) * 10.0f);
-            add_choice(fmt::format("Auto ({} nits)", d).c_str(),
-                       fmt::format("Авто ({} нит)", d).c_str());
+            add_choice_lit(fmt::format("{} ({} {})", tr_auto, d, tr_nits));
         } else {
-            add_choice("Auto (1000 nits)", "Авто (1000 нит)");
+            add_choice_lit(fmt::format("{} (1000 {})", tr_auto, tr_nits));
         }
         int best = 0;
         float best_diff = 1e9f;
         for (int i = 1; i < kHdrPeakCount; ++i) {
-            const std::string en = fmt::format("{} nits", kHdrPeakSteps[i]);
-            const std::string ru = fmt::format("{} нит", kHdrPeakSteps[i]);
-            add_choice(en.c_str(), ru.c_str());
+            add_choice_lit(fmt::format("{} {}", kHdrPeakSteps[i], tr_nits));
             if (!is_auto) {
                 const float diff = std::abs(float(kHdrPeakSteps[i]) - cur);
                 if (diff < best_diff) {
@@ -3298,9 +3336,7 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         int best = 6; // 200 nits default
         float best_diff = 1e9f;
         for (int i = 0; i < kHdrPaperWhiteCount; ++i) {
-            const std::string en = fmt::format("{} nits", kHdrPaperWhiteSteps[i]);
-            const std::string ru = fmt::format("{} нит", kHdrPaperWhiteSteps[i]);
-            add_choice(en.c_str(), ru.c_str());
+            add_choice_lit(fmt::format("{} {}", kHdrPaperWhiteSteps[i], tr_nits));
             const float diff = std::abs(float(kHdrPaperWhiteSteps[i]) - cur);
             if (diff < best_diff) {
                 best_diff = diff;
@@ -3316,9 +3352,7 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         int best = 6; // 200 nits default
         float best_diff = 1e9f;
         for (int i = 0; i < kHdrPaperWhiteCount; ++i) {
-            const std::string en = fmt::format("{} nits", kHdrPaperWhiteSteps[i]);
-            const std::string ru = fmt::format("{} нит", kHdrPaperWhiteSteps[i]);
-            add_choice(en.c_str(), ru.c_str());
+            add_choice_lit(fmt::format("{} {}", kHdrPaperWhiteSteps[i], tr_nits));
             const float diff = std::abs(float(kHdrPaperWhiteSteps[i]) - cur);
             if (diff < best_diff) {
                 best_diff = diff;
@@ -3429,8 +3463,7 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
             const int eff = BbSettings::EffectiveFrameGen();
             int sel = 0;
             for (int i = 0; i < int(modes.size()); ++i) {
-                add_choice(BbSettings::FrameGenLabel(modes[i], false),
-                           BbSettings::FrameGenLabel(modes[i], true));
+                add_choice_lit(BbSettings::FrameGenLabelForLang(modes[i], lang));
                 if (modes[i] == eff) sel = i;
             }
             out_selected_idx = sel;
@@ -3525,6 +3558,11 @@ void RefreshDisplaySlotTexts(int slot) {
     const u32 help_id = DisplaySlotHelp + u32(slot);
     const u32 val_id = DisplaySlotVal + u32(slot);
     const auto& s = BbSettings::Get();
+    const int lang = BbMenuI18n::ActiveGameLang();
+    const char* tr_auto = BbMenuI18n::Translate("Auto", "Авто", lang);
+    const char* tr_hz = BbMenuI18n::Translate("Hz", "Гц", lang);
+    const char* tr_nits = BbMenuI18n::Translate("nits", "нит", lang);
+    const char* tr_custom = BbMenuI18n::Translate("Custom", "Свой", lang);
 
     if (item_idx == DispItemAspect) {
         SetDynamic(name_id, "Aspect Ratio", "Соотношение сторон");
@@ -3533,10 +3571,11 @@ void RefreshDisplaySlotTexts(int slot) {
                    "Готового кадра: шире — больше видно по бокам, интерфейс у краёв экрана");
         if (disp_aspect == BbSettings::AspectAuto) {
             const std::string group = BbSettings::AspectKey(BbSettings::ResolvedAspect(BbSettings::AspectAuto));
-            SetDynamic(val_id, ("Auto (" + group + ")").c_str(), ("Авто (" + group + ")").c_str());
+            const std::string lbl = fmt::format("{} ({})", tr_auto, group);
+            SetDynamicLiteral(val_id, lbl.c_str());
         } else {
             const char* k = BbSettings::AspectKey(disp_aspect);
-            SetDynamic(val_id, k, k);
+            SetDynamicLiteral(val_id, k);
         }
         return;
     }
@@ -3547,7 +3586,7 @@ void RefreshDisplaySlotTexts(int slot) {
                    "Размер готового кадра и интерфейса (применяется сразу без перезапуска)");
         const auto o = MenuOutput(disp_aspect, disp_output_idx);
         const std::string txt = fmt::format("{} x {}", o.width, o.height);
-        SetDynamic(val_id, txt.c_str(), txt.c_str());
+        SetDynamicLiteral(val_id, txt.c_str());
         return;
     }
 
@@ -3579,28 +3618,27 @@ void RefreshDisplaySlotTexts(int slot) {
         if (s.fps_limit_auto.load(std::memory_order_relaxed)) {
             if (fg_ui && mon_hz >= 60) {
                 const int base_hz = std::max(30, mon_hz / fg_mult);
-                const std::string en = fmt::format("Auto ({} -> {} Hz)", base_hz, base_hz * fg_mult);
-                const std::string ru = fmt::format("Авто ({} -> {} Гц)", base_hz, base_hz * fg_mult);
-                SetDynamic(val_id, en.c_str(), ru.c_str());
+                const std::string lbl = fmt::format("{} ({} -> {} {})", tr_auto, base_hz, base_hz * fg_mult, tr_hz);
+                SetDynamicLiteral(val_id, lbl.c_str());
             } else {
-                const std::string en = mon_hz >= 30 ? fmt::format("Auto ({} Hz)", mon_hz) : "Auto";
-                const std::string ru = mon_hz >= 30 ? fmt::format("Авто ({} Гц)", mon_hz) : "Авто";
-                SetDynamic(val_id, en.c_str(), ru.c_str());
+                const std::string lbl =
+                    mon_hz >= 30 ? fmt::format("{} ({} {})", tr_auto, mon_hz, tr_hz) : std::string(tr_auto);
+                SetDynamicLiteral(val_id, lbl.c_str());
             }
         } else if (fps <= 0) {
             SetDynamic(val_id, "Uncapped", "Без лимита");
         } else if (fg_ui) {
             const int base_fps = (mon_hz >= 60 && fps >= mon_hz) ? std::max(30, fps / fg_mult) : fps;
             const std::string txt = fmt::format("{} -> {} FPS", base_fps, base_fps * fg_mult);
-            SetDynamic(val_id, txt.c_str(), txt.c_str());
+            SetDynamicLiteral(val_id, txt.c_str());
         } else {
             bool is_preset = false;
             for (int p : FpsPresets) {
                 if (p == fps) is_preset = true;
             }
-            const std::string en = is_preset ? fmt::format("{} FPS", fps) : fmt::format("{} FPS (Custom)", fps);
-            const std::string ru = is_preset ? fmt::format("{} FPS", fps) : fmt::format("{} FPS (Свой)", fps);
-            SetDynamic(val_id, en.c_str(), ru.c_str());
+            const std::string lbl =
+                is_preset ? fmt::format("{} FPS", fps) : fmt::format("{} FPS ({})", fps, tr_custom);
+            SetDynamicLiteral(val_id, lbl.c_str());
         }
         return;
     }
@@ -3618,9 +3656,9 @@ void RefreshDisplaySlotTexts(int slot) {
             for (int p : FpsPresets) {
                 if (p == bg_fps) is_preset = true;
             }
-            const std::string en = is_preset ? fmt::format("{} FPS", bg_fps) : fmt::format("{} FPS (Custom)", bg_fps);
-            const std::string ru = is_preset ? fmt::format("{} FPS", bg_fps) : fmt::format("{} FPS (Свой)", bg_fps);
-            SetDynamic(val_id, en.c_str(), ru.c_str());
+            const std::string lbl =
+                is_preset ? fmt::format("{} FPS", bg_fps) : fmt::format("{} FPS ({})", bg_fps, tr_custom);
+            SetDynamicLiteral(val_id, lbl.c_str());
         }
         return;
     }
@@ -3692,11 +3730,9 @@ void RefreshDisplaySlotTexts(int slot) {
                    "Максимальная пиковая яркость HDR10 в нитах — выбери пик своего экрана (напр., 1000 нит на OLED)");
         const int nits = int(std::lround(s.hdr_peak_nits.load(std::memory_order_relaxed)));
         const bool is_auto = !s.hdr_peak_chosen.load(std::memory_order_relaxed);
-        const std::string en = is_auto ? fmt::format("Auto ({} nits)", nits)
-                                       : fmt::format("{} nits", nits);
-        const std::string ru = is_auto ? fmt::format("Авто ({} нит)", nits)
-                                       : fmt::format("{} нит", nits);
-        SetDynamic(val_id, en.c_str(), ru.c_str());
+        const std::string lbl = is_auto ? fmt::format("{} ({} {})", tr_auto, nits, tr_nits)
+                                        : fmt::format("{} {}", nits, tr_nits);
+        SetDynamicLiteral(val_id, lbl.c_str());
         return;
     }
 
@@ -3706,9 +3742,8 @@ void RefreshDisplaySlotTexts(int slot) {
                    "Overall 3D scene diffuse white level in nits (independent of Peak Brightness and UI Brightness)",
                    "Базовая яркость 3D-сцены в нитах (независимо от пиковой яркости и яркости интерфейса)");
         const int nits = int(std::lround(s.hdr_paper_white.load(std::memory_order_relaxed)));
-        const std::string en = fmt::format("{} nits", nits);
-        const std::string ru = fmt::format("{} нит", nits);
-        SetDynamic(val_id, en.c_str(), ru.c_str());
+        const std::string lbl = fmt::format("{} {}", nits, tr_nits);
+        SetDynamicLiteral(val_id, lbl.c_str());
         return;
     }
 
@@ -3718,9 +3753,8 @@ void RefreshDisplaySlotTexts(int slot) {
                    "HUD, menus, and text brightness in nits (independent of 3D scene Paper White and Peak Brightness)",
                    "Отдельная яркость HUD, меню и текста в нитах (независимо от сцены и пиковой яркости)");
         const int nits = int(std::lround(s.hdr_ui_nits.load(std::memory_order_relaxed)));
-        const std::string en = fmt::format("{} nits", nits);
-        const std::string ru = fmt::format("{} нит", nits);
-        SetDynamic(val_id, en.c_str(), ru.c_str());
+        const std::string lbl = fmt::format("{} {}", nits, tr_nits);
+        SetDynamicLiteral(val_id, lbl.c_str());
         return;
     }
 
@@ -3854,8 +3888,7 @@ void RefreshDisplaySlotTexts(int slot) {
                        "Frame generation: FSR 3.1 2x-4x (any GPU) or DLSS 2x-4x (RTX 40/50+, auto-Reflex)",
                        "Генерация кадров: FSR 3.1 2x-4x (любая GPU) или DLSS 2x-4x (RTX 40/50+, Reflex)");
             const int eff = BbSettings::EffectiveFrameGen();
-            SetDynamic(val_id, BbSettings::FrameGenLabel(eff, false),
-                       BbSettings::FrameGenLabel(eff, true));
+            SetDynamicLiteral(val_id, BbSettings::FrameGenLabelForLang(eff, lang));
         } else {
             SetDynamic(help_id,
                        "Requires a Vulkan GPU supporting FSR 3.1 compute or NVIDIA RTX 40+ for DLSS-G",
@@ -4819,13 +4852,15 @@ void SetRtManagedAutoValueDynamic(u32 id) {
 
 void SetRtManagedHelpDynamic(u32 id, const char* active_en, const char* active_ru) {
     const int p = BbSettings::EffectiveRtPreset();
-    const std::string en = fmt::format(
-        "Managed by Ray Tracing ({}): {}. Switch Ray Tracing to Off or Custom to adjust individually.",
-        BbSettings::RtPresetLabel(p, false), active_en);
-    const std::string ru = fmt::format(
-        "Управляется пресетом «Трассировка лучей» ({}): {}. Выберите Выкл или Пользовательский для ручной настройки.",
-        BbSettings::RtPresetLabel(p, true), active_ru);
-    SetDynamic(id, en.c_str(), ru.c_str());
+    const int lang = BbMenuI18n::ActiveGameLang();
+    const std::string preset_tr = BbMenuI18n::Translate(BbSettings::RtPresetLabel(p, false),
+                                                        BbSettings::RtPresetLabel(p, true), lang);
+    const std::string active_tr = BbMenuI18n::Translate(active_en, active_ru, lang);
+    const std::string help = BbMenuI18n::TranslateFmt2(
+        "Managed by Ray Tracing ({0}): {1}. Switch Ray Tracing to Off or Custom to adjust individually.",
+        "Управляется пресетом «Трассировка лучей» ({0}): {1}. Выберите Выкл или Пользовательский для ручной настройки.",
+        preset_tr, active_tr, lang);
+    SetDynamicLiteral(id, help.c_str());
 }
 
 void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_selected_idx) {
@@ -5209,46 +5244,47 @@ void RefreshEffectsSlotTexts(int slot) {
     }
     if (item_idx == FxCa) {
         const int pct = BbSettings::EffectiveCaPercent();
-        const std::string en_help = fmt::format(
-            "Chromatic aberration intensity: {}% (0% = Off, default 100%, range 0..200%, step 10%)", pct);
-        const std::string ru_help = fmt::format(
-            "Интенсивность хром. аберрации: {}% (0% — выкл, станд. 100%, диапазон 0..200%, шаг 10%)", pct);
-        SetDynamic(EffectsSlotHelp + u32(slot), en_help.c_str(), ru_help.c_str());
+        const std::string help = BbMenuI18n::TranslateFmt1(
+            "Chromatic aberration intensity: {0}% (0% = Off, default 100%, range 0..200%, step 10%)",
+            "Интенсивность хром. аберрации: {0}% (0% — выкл, станд. 100%, диапазон 0..200%, шаг 10%)",
+            std::to_string(pct));
+        SetDynamicLiteral(EffectsSlotHelp + u32(slot), help.c_str());
         const std::string lbl = fmt::format("{}%", pct);
-        SetDynamic(EffectsSlotVal + u32(slot), lbl.c_str(), lbl.c_str());
+        SetDynamicLiteral(EffectsSlotVal + u32(slot), lbl.c_str());
         return;
     }
     if (item_idx == 7) {
         const int pct = BbSettings::EffectiveBloomPercent();
-        const std::string en_help = fmt::format(
-            "Bloom glow intensity: {}% (0% = Off, default 100%, range 0..250%, step 10%)", pct);
-        const std::string ru_help = fmt::format(
-            "Интенсивность свечения Bloom: {}% (0% — выкл, станд. 100%, диапазон 0..250%, шаг 10%)", pct);
-        SetDynamic(EffectsSlotHelp + u32(slot), en_help.c_str(), ru_help.c_str());
+        const std::string help = BbMenuI18n::TranslateFmt1(
+            "Bloom glow intensity: {0}% (0% = Off, default 100%, range 0..250%, step 10%)",
+            "Интенсивность свечения Bloom: {0}% (0% — выкл, станд. 100%, диапазон 0..250%, шаг 10%)",
+            std::to_string(pct));
+        SetDynamicLiteral(EffectsSlotHelp + u32(slot), help.c_str());
         const std::string lbl = fmt::format("{}%", pct);
-        SetDynamic(EffectsSlotVal + u32(slot), lbl.c_str(), lbl.c_str());
+        SetDynamicLiteral(EffectsSlotVal + u32(slot), lbl.c_str());
         return;
     }
     if (item_idx == FxSsgi) {
         const int pct = BbSettings::EffectiveUnifiedGiIntensityPercent();
-        const std::string en_help = fmt::format(
-            "Global Illumination bounce intensity: {}% (default 100%, range 20..200%, step 10%)", pct);
-        const std::string ru_help = fmt::format(
-            "Интенсивность отражённого света GI: {}% (станд. 100%, диапазон 20..200%, шаг 10%)", pct);
-        SetDynamic(EffectsSlotHelp + u32(slot), en_help.c_str(), ru_help.c_str());
+        const std::string help = BbMenuI18n::TranslateFmt1(
+            "Global Illumination bounce intensity: {0}% (default 100%, range 20..200%, step 10%)",
+            "Интенсивность отражённого света GI: {0}% (станд. 100%, диапазон 20..200%, шаг 10%)",
+            std::to_string(pct));
+        SetDynamicLiteral(EffectsSlotHelp + u32(slot), help.c_str());
         const std::string lbl = fmt::format("{}%", pct);
-        SetDynamic(EffectsSlotVal + u32(slot), lbl.c_str(), lbl.c_str());
+        SetDynamicLiteral(EffectsSlotVal + u32(slot), lbl.c_str());
         return;
     }
     if (IsEffectsLightSlider(item_idx)) {
         const int pct = GetEffectsLightPercent(item_idx);
-        const std::string en_help = fmt::format("{}: {}% (0% = Off, default 100%, range 0..400%)",
-                                                meta.name_en, pct);
-        const std::string ru_help = fmt::format("{}: {}% (0% — выкл, станд. 100%, диапазон 0..400%)",
-                                                meta.name_ru, pct);
-        SetDynamic(EffectsSlotHelp + u32(slot), en_help.c_str(), ru_help.c_str());
+        const std::string tr_name = BbMenuI18n::Translate(meta.name_en, meta.name_ru);
+        const std::string help = BbMenuI18n::TranslateFmt2(
+            "{0}: {1}% (0% = Off, default 100%, range 0..400%)",
+            "{0}: {1}% (0% — выкл, станд. 100%, диапазон 0..400%)",
+            tr_name, std::to_string(pct));
+        SetDynamicLiteral(EffectsSlotHelp + u32(slot), help.c_str());
         const std::string lbl = fmt::format("{}%", pct);
-        SetDynamic(EffectsSlotVal + u32(slot), lbl.c_str(), lbl.c_str());
+        SetDynamicLiteral(EffectsSlotVal + u32(slot), lbl.c_str());
         return;
     }
     if (IsEffectsRasterShadowAddonLocked(item_idx)) {
@@ -5855,32 +5891,32 @@ void ShowCapturePrompt(u8* row, int slot, int k, const std::string& captured_tex
     } else {
         SplitBinding(BbSettings::GetKeyBinding(k), primary, alt);
     }
-    std::string en, ru;
+    const int lang = BbMenuI18n::ActiveGameLang();
+    std::string lbl;
     if (!capturing_alt) {
-        if (is_pad) {
-            en = captured_text.empty() ? "[ Press Button... ]" : ("[ " + captured_text + " ... ]");
-            ru = captured_text.empty() ? "[ Нажмите кнопку... ]" : ("[ " + captured_text + " ... ]");
+        if (captured_text.empty()) {
+            const char* prompt = is_pad
+                                     ? BbMenuI18n::Translate("Press Button...", "Нажмите кнопку...", lang)
+                                     : BbMenuI18n::Translate("Press Key...", "Нажмите клавишу...", lang);
+            lbl = fmt::format("[ {} ]", prompt);
         } else {
-            en = captured_text.empty() ? "[ Press Key... ]" : ("[ " + captured_text + " ... ]");
-            ru = captured_text.empty() ? "[ Нажмите клавишу... ]" : ("[ " + captured_text + " ... ]");
+            lbl = fmt::format("[ {} ... ]", captured_text);
         }
     } else {
-        const std::string a_en = captured_text.empty()
-                                     ? (is_pad ? "[ +Alt Button... ]" : "[ +Alt Key... ]")
-                                     : ("[ " + captured_text + " ... ]");
-        const std::string a_ru = captured_text.empty()
-                                     ? (is_pad ? "[ +2-я кн.... ]" : "[ +2-я кл.... ]")
-                                     : ("[ " + captured_text + " ... ]");
+        const std::string alt_part =
+            captured_text.empty()
+                ? fmt::format("[ +{}... ]",
+                              is_pad ? BbMenuI18n::Translate("Alt Button", "2-я кнопка", lang)
+                                     : BbMenuI18n::Translate("Alt Edit", "2-я кл.", lang))
+                : fmt::format("[ {} ... ]", captured_text);
         if (is_pad) {
             const bool ps = ControlsPlayStationStyle();
-            en = BbSettings::FormatPadBinding(primary, ps, false) + " / " + a_en;
-            ru = BbSettings::FormatPadBinding(primary, ps, true) + " / " + a_ru;
+            lbl = BbSettings::FormatPadBindingForLang(primary, ps, lang) + " / " + alt_part;
         } else {
-            en = BbSettings::FormatKeyBinding(primary, false) + " / " + a_en;
-            ru = BbSettings::FormatKeyBinding(primary, true) + " / " + a_ru;
+            lbl = BbSettings::FormatKeyBindingForLang(primary, lang) + " / " + alt_part;
         }
     }
-    SetDynamic(ControlsSlotVal + u32(slot), en.c_str(), ru.c_str());
+    SetDynamicLiteral(ControlsSlotVal + u32(slot), lbl.c_str());
     UpdateSlotRowDisplay(row, slot);
 }
 
@@ -5943,7 +5979,8 @@ void StepPadCapture(u8* row, int slot, int p) {
     if (!pad_down.empty() && captured_tokens.empty()) {
         captured_tokens.push_back(pad_down.front());
         const bool ps = ControlsPlayStationStyle();
-        const std::string preview = BbSettings::FormatPadBinding(captured_tokens.front(), ps, RussianTexts());
+        const std::string preview = BbSettings::FormatPadBindingForLang(
+            captured_tokens.front(), ps, BbMenuI18n::ActiveGameLang());
         if (preview != last_capture_preview) {
             last_capture_preview = preview;
             ShowCapturePrompt(row, slot, p, preview, true);
@@ -6016,11 +6053,13 @@ void StepKeyCapture(u8* row, int slot, int k) {
         }
     }
     if (!down.empty() && !captured_tokens.empty()) {
-        std::string preview;
+        std::string raw_preview;
         for (std::size_t i = 0; i < captured_tokens.size(); ++i) {
-            if (i > 0) preview += " + ";
-            preview += captured_tokens[i];
+            if (i > 0) raw_preview += " + ";
+            raw_preview += captured_tokens[i];
         }
+        const std::string preview =
+            BbSettings::FormatKeyBindingForLang(raw_preview, BbMenuI18n::ActiveGameLang());
         if (preview != last_capture_preview) {
             last_capture_preview = preview;
             ShowCapturePrompt(row, slot, k, preview, false);
@@ -6940,6 +6979,8 @@ using TitleMenuStepTickFn = u64 (PS4_SYSV_ABI*)(void*, void*);
 using NewGameStartMovieFnType = void (PS4_SYSV_ABI*)(void*);
 using DeserializeOptionsFn = int (PS4_SYSV_ABI*)(BbMenuEngine::CSOptionsData*, void*);
 using CommitPageToOptionsFn = void (PS4_SYSV_ABI*)(BbMenuEngine::CSOptionsData*, const void*);
+using LocalizeLangInitFn = void (PS4_SYSV_ABI*)();
+using GetMenuMsgbndPathFn = void* (PS4_SYSV_ABI*)(void*);
 LookupFn lookup_original = nullptr;
 AddFn add_original = nullptr;
 AddTitleFn add_title_item_original = nullptr;
@@ -6948,8 +6989,50 @@ TitleMenuStepTickFn title_menu_step_tick_original = nullptr;
 NewGameStartMovieFnType new_game_start_movie_original = nullptr;
 DeserializeOptionsFn deserialize_options_original = nullptr;
 CommitPageToOptionsFn commit_page_to_options_original = nullptr;
+LocalizeLangInitFn localize_lang_init_original = nullptr;
+GetMenuMsgbndPathFn get_menu_msgbnd_path_original = nullptr;
 std::atomic<const void*> controls_item_text{nullptr};
 std::atomic<const void*> screen_sound_text{nullptr};
+
+void PS4_SYSV_ABI LocalizeLangInitHook() {
+    UnlockInstalledLanguages();
+    localize_lang_init_original();
+    if (image_base == 0) {
+        return;
+    }
+    const auto& s = BbSettings::Get();
+    auto* active_text = reinterpret_cast<s32*>(image_base + BbMenuEngine::Vma::ActiveTextLangGlobal);
+    auto* active_voice = reinterpret_cast<s32*>(image_base + BbMenuEngine::Vma::ActiveVoiceLangGlobal);
+    auto* loaded_text = reinterpret_cast<s32*>(image_base + BbMenuEngine::Vma::LoadedTextLangGlobal);
+    auto* loaded_voice = reinterpret_cast<s32*>(image_base + BbMenuEngine::Vma::LoadedVoiceLangGlobal);
+    if (s.game_text_language.load(std::memory_order_relaxed) >= 0) {
+        *active_text = RemapUnlockedTextLang(s.game_text_language.load(std::memory_order_relaxed));
+    } else {
+        *active_text = RemapUnlockedTextLang(*active_text);
+    }
+    if (s.game_voice_language.load(std::memory_order_relaxed) >= 0) {
+        *active_voice = RemapUnlockedVoiceLang(s.game_voice_language.load(std::memory_order_relaxed));
+    } else {
+        *active_voice = RemapUnlockedVoiceLang(*active_voice);
+    }
+    // Sync initial Loaded*LangGlobal with Active*LangGlobal (overrides .data default 8 = enus)
+    // so switching TO enus from another startup language always triggers Bloodborne's 0x1b3d270
+    // Title-exit reload, while exiting System without changing language never reloads spuriously.
+    *loaded_text = *active_text;
+    *loaded_voice = *active_voice;
+    BbMenuI18n::SetLoadedGameLang(*active_text);
+}
+
+void* PS4_SYSV_ABI GetMenuMsgbndPathHook(void* out_str) {
+    if (image_base != 0) {
+        const s32 lang = *reinterpret_cast<const s32*>(image_base + BbMenuEngine::Vma::ActiveTextLangGlobal);
+        BbMenuI18n::SetLoadedGameLang(lang);
+        if (output_row_aspect >= 0) {
+            RefreshOutputs(output_row_aspect);
+        }
+    }
+    return get_menu_msgbnd_path_original(out_str);
+}
 
 int PS4_SYSV_ABI DeserializeOptionsHook(BbMenuEngine::CSOptionsData* self, void* stream) {
     const int res = deserialize_options_original(self, stream);
@@ -7008,23 +7091,45 @@ const char16_t* PS4_SYSV_ABI LookupHook(void* repository, u32 table, u32 categor
         const int sel = GetSelectedControlsRow();
         if (sel >= 0 && sel < ControlsSlotCount) {
             const ControlsRowDesc desc = ResolveControlsItem(controls_scroll + sel);
+            const int lang = std::clamp(BbMenuI18n::ActiveGameLang(), 0, BbMenuI18n::kLangCount - 1);
             if (desc.kind == ControlsRowKind::KeyBind) {
                 BbPrompts::SetControlsGuideActive(true);
-                static const std::u16string edit_en = Utf16(
-                    "Edit　<img src='KG_R_L' vspace='-8'>：Alt Edit　<img src='KG_R_U' vspace='-8'>：Clear");
-                static const std::u16string edit_ru = Utf16(
-                    "Изменить　<img src='KG_R_L' vspace='-8'>：2-я кл.　<img src='KG_R_U' vspace='-8'>：Убрать");
-                return RussianTexts() ? edit_ru.c_str() : edit_en.c_str();
+                static std::array<std::u16string, BbMenuI18n::kLangCount> key_guides{};
+                static std::array<std::atomic<bool>, BbMenuI18n::kLangCount> key_ready{};
+                if (!key_ready[lang].load(std::memory_order_acquire)) {
+                    std::scoped_lock lock{text_cache_mutex};
+                    if (!key_ready[lang].load(std::memory_order_relaxed)) {
+                        const std::string s = fmt::format(
+                            "{}　<img src='KG_R_L' vspace='-8'>：{}　<img src='KG_R_U' vspace='-8'>：{}",
+                            BbMenuI18n::Translate("Edit", "Изменить", lang),
+                            BbMenuI18n::Translate("Alt Edit", "2-я кл.", lang),
+                            BbMenuI18n::Translate("Clear", "Убрать", lang));
+                        key_guides[lang] = Utf16(s.c_str());
+                        key_ready[lang].store(true, std::memory_order_release);
+                    }
+                }
+                return key_guides[lang].c_str();
             }
             if (desc.kind == ControlsRowKind::PadBind) {
-                static const std::u16string pad_edit_en = Utf16("Edit　D-Pad →：Alt Edit");
-                static const std::u16string pad_edit_ru = Utf16("Изменить　→：2-я кнопка");
-                return RussianTexts() ? pad_edit_ru.c_str() : pad_edit_en.c_str();
+                static std::array<std::u16string, BbMenuI18n::kLangCount> pad_guides{};
+                static std::array<std::atomic<bool>, BbMenuI18n::kLangCount> pad_ready{};
+                if (!pad_ready[lang].load(std::memory_order_acquire)) {
+                    std::scoped_lock lock{text_cache_mutex};
+                    if (!pad_ready[lang].load(std::memory_order_relaxed)) {
+                        const std::string s = fmt::format(
+                            "{}　D-Pad →：{}",
+                            BbMenuI18n::Translate("Edit", "Изменить", lang),
+                            BbMenuI18n::Translate("Alt Button", "2-я кнопка", lang));
+                        pad_guides[lang] = Utf16(s.c_str());
+                        pad_ready[lang].store(true, std::memory_order_release);
+                    }
+                }
+                return pad_guides[lang].c_str();
             }
         }
     }
     if (const char16_t* lamp_custom =
-            BbLampBonfire::OverrideLampPromptText(id, nullptr, RussianTexts())) {
+            BbLampBonfire::OverrideLampPromptText(id, nullptr, BbMenuI18n::ActiveGameLang())) {
         return lamp_custom;
     }
     const char16_t* text = lookup_original(repository, table, category, id);
@@ -7075,13 +7180,7 @@ const char16_t* PS4_SYSV_ABI LookupHook(void* repository, u32 table, u32 categor
         std::printf("Game menu: text %#x/%u%s from %#llx\n", category, id, building_page >= 0 ? " (our page)" : "",
                     (unsigned long long)(reinterpret_cast<u64>(__builtin_return_address(0)) - image_base));
     }
-    if (category == TextName &&
-        (id == ControlsItem || id == ScreenSoundItem || id == TitleNewGameItem) && text) {
-        bool cyrillic = false;
-        for (const char16_t* c = text; *c; ++c) {
-            cyrillic = cyrillic || (*c >= 0x400 && *c < 0x500);
-        }
-        game_language = cyrillic ? GameLanguage::Russian : GameLanguage::English;
+    if (category == TextName && (id == ControlsItem || id == ScreenSoundItem) && text) {
         if (id == ControlsItem) {
             controls_item_text = text;
         }
@@ -7103,16 +7202,14 @@ const char16_t* PS4_SYSV_ABI LookupHook(void* repository, u32 table, u32 categor
     // co-op backend is active so it mirrors our "Switch to Offline" toggle cleanly.
     if (id == TitleLogInItem && IsCoopOnlineBackend()) {
         if (category == TextName && switch_online_name >= IdBase) {
-            const auto& entry = texts[switch_online_name - IdBase];
-            return (game_language == GameLanguage::Russian ? entry.russian : entry.english).c_str();
+            return TextOf(switch_online_name);
         }
         if (category == TextHelp && switch_online_help >= IdBase) {
-            const auto& entry = texts[switch_online_help - IdBase];
-            return (game_language == GameLanguage::Russian ? entry.russian : entry.english).c_str();
+            return TextOf(switch_online_help);
         }
     }
     if (const char16_t* lamp_prompt =
-            BbLampBonfire::OverrideLampPromptText(id, text, RussianTexts())) {
+            BbLampBonfire::OverrideLampPromptText(id, text, BbMenuI18n::ActiveGameLang())) {
         return lamp_prompt;
     }
     return text;
@@ -7662,7 +7759,13 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
                reinterpret_cast<void**>(&deserialize_options_original), cursor) &&
         Detour(image, BbMenuEngine::Vma::CommitPageToOptions, AddPageItemPrologue,
                sizeof(AddPageItemPrologue), reinterpret_cast<void*>(&CommitPageToOptionsHook),
-               reinterpret_cast<void**>(&commit_page_to_options_original), cursor);
+               reinterpret_cast<void**>(&commit_page_to_options_original), cursor) &&
+        Detour(image, BbMenuEngine::Vma::LocalizeLangInit, AddPageItemPrologue,
+               sizeof(AddPageItemPrologue), reinterpret_cast<void*>(&LocalizeLangInitHook),
+               reinterpret_cast<void**>(&localize_lang_init_original), cursor) &&
+        Detour(image, BbMenuEngine::Vma::GetMenuMsgbndPath, AddPageItemPrologue,
+               sizeof(AddPageItemPrologue), reinterpret_cast<void*>(&GetMenuMsgbndPathHook),
+               reinterpret_cast<void**>(&get_menu_msgbnd_path_original), cursor);
     if (ok && bbcoop_active()) {
         BbTradeMenu::PatchImage(image, size, cursor);
     }
@@ -7899,12 +8002,19 @@ bool SignInNotice(SignInWords& words, bool game_language) {
     if (problem == BBCOOP_SIGN_IN_OK || problem == BBCOOP_SIGN_IN_CONNECTING) {
         return false;
     }
-    const BbSettings::MenuLanguage game = BbSettings::GameLanguage();
     const auto T = [&](const char* english, const char* russian) {
-        return game_language ? BbSettings::Translate(game, english, russian)
+        return game_language ? BbMenuI18n::Translate(english, russian)
                              : BbSettings::MenuText(english, russian);
     };
-    const char* what = nullptr;
+    const auto TFmt1 = [&](const char* en_fmt, const char* ru_fmt, const char* en_pct,
+                           const char* ru_pct) -> std::string {
+        if (game_language) {
+            return BbMenuI18n::TranslateFmt1(en_fmt, ru_fmt, server);
+        }
+        char line[256];
+        std::snprintf(line, sizeof(line), BbSettings::MenuText(en_pct, ru_pct), server);
+        return line;
+    };
     const char* check = nullptr;
     switch (problem) {
     case BBCOOP_SIGN_IN_REFUSED:
@@ -7913,15 +8023,16 @@ bool SignInNotice(SignInWords& words, bool game_language) {
                         "Обновите игру и сервер до одной версии и запустите игру снова.");
         return true;
     case BBCOOP_SIGN_IN_NO_ANSWER:
-        what = T("Can't reach the co-op server at %s", "Нет связи с кооп-сервером %s");
+        words.what = TFmt1("Can't reach the co-op server at {0}",
+                           "Нет связи с кооп-сервером {0}",
+                           "Can't reach the co-op server at %s",
+                           "Нет связи с кооп-сервером %s");
         check = T("The server may not be started, a firewall may be blocking it, or the address is wrong. "
                   "Fix it, then start the game again.",
                   "Возможно, сервер не запущен, его блокирует брандмауэр или адрес неверен. "
                   "Исправьте это и запустите игру снова.");
         break;
     case BBCOOP_SIGN_IN_WRONG_LOGIN:
-        what = T("The co-op server at %s did not accept your login or password",
-                 "Кооп-сервер %s не принял ваш логин или пароль");
         check = T("Check them in the launcher's co-op settings, then start the game again.",
                   "Проверьте их в настройках кооператива в лаунчере и запустите игру снова.");
         if (reason[0]) {
@@ -7929,16 +8040,20 @@ bool SignInNotice(SignInWords& words, bool game_language) {
             words.check = check;
             return true;
         }
+        words.what = TFmt1("The co-op server at {0} did not accept your login or password",
+                           "Кооп-сервер {0} не принял ваш логин или пароль",
+                           "The co-op server at %s did not accept your login or password",
+                           "Кооп-сервер %s не принял ваш логин или пароль");
         break;
     default:
-        what = T("Could not sign in to the co-op server at %s", "Не удалось войти на кооп-сервер %s");
+        words.what = TFmt1("Could not sign in to the co-op server at {0}",
+                           "Не удалось войти на кооп-сервер {0}",
+                           "Could not sign in to the co-op server at %s",
+                           "Не удалось войти на кооп-сервер %s");
         check = T("Start the game again. If it stays, update the game and the server to the same release.",
                   "Запустите игру снова. Если не поможет, обновите игру и сервер до одной версии.");
         break;
     }
-    char line[256];
-    std::snprintf(line, sizeof(line), what, server);
-    words.what = line;
     words.check = check;
     return true;
 }

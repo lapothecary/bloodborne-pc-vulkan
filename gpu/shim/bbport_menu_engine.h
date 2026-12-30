@@ -150,7 +150,53 @@ inline constexpr u64 CommitPageToOptions     = 0x14ef550; // (CSOptionsData* dst
 inline constexpr u64 CopyOptionsToPage       = 0x14ef730; // (const CSOptionsData* src, OptionPageSettings* dst)
 inline constexpr u64 NotifyOptionPageChanged = 0x1b23ee0; // (OptionPage* page) -> invokes [page + 0xea0] -> CommitPageToOptions
 inline constexpr u64 RequestSaveSystemData   = 0x156d8a0; // (bool skip_profile, bool clear_only, bool arg)
+
+// CSLocalizeLang (text/voice language selection, sell-region tables, and hot-reload state)
+// Verified against eboot.bin (file_offset = VMA + 0x4000):
+//   - 0x1fb6cf0: CSLocalizeLang::Init (runs inside main() after init_array 0x1fb96a0/0x1fb9c40)
+//   - 0x1fb75d0: GetMenuMsgbndPath (reads 0x55992f0 whenever msg:/%s/menu.msgbnd loads or reloads)
+//   - 0x1b3d270: Title System-exit reload check (compares 0x55992f0 != 0x55803e0 || 0x5128954 != 0x55803e4)
+//   - 0x1b3de20: Snapshots 0x55992f0 -> 0x55803e0 and 0x5128954 -> 0x55803e4 after reload
+inline constexpr u64 LocalizeLangInit            = 0x1fb6cf0; // () -> initializes 0x55992f0 & 0x5128954
+inline constexpr u64 GetMenuMsgbndPath           = 0x1fb75d0; // (DLBasicString* out) -> formats "msg:/%s/menu.msgbnd"
+inline constexpr u64 SellRegionGlobal            = 0x5128948; // u32: 0=JP, 1=US, 2=EU, 3=AS, 4=UK, 5=ALL
+inline constexpr u64 ActiveTextLangGlobal        = 0x55992f0; // s32: active desired text language (0..20)
+inline constexpr u64 ActiveVoiceLangGlobal       = 0x5128954; // s32: active desired voice language (0..7)
+inline constexpr u64 LoadedTextLangGlobal        = 0x55803e0; // s32: text language currently loaded by Title/MsgRepo
+inline constexpr u64 LoadedVoiceLangGlobal       = 0x55803e4; // s32: voice language currently loaded by Title/FMOD
+inline constexpr u64 RegionTextLangTablesGlobal  = 0x55994e0; // RegionTextLangTable[6] (0x20 bytes each)
+inline constexpr u64 RegionVoiceLangTablesGlobal = 0x55995e0; // RegionVoiceLangTable[8] (0x28 bytes each)
 } // namespace Vma
+
+/// Verified sell-region text language descriptor at `image_base + 0x55994e0` (6 entries).
+struct RegionTextLangTable {
+    const s32* allowed_list = nullptr; // +0x00: selectable text languages in OptionPageLanguage
+    u32 allowed_count       = 0;       // +0x08: count of entries in allowed_list
+    u32 pad0c               = 0;       // +0x0c
+    const s32* remap_table  = nullptr; // +0x10: 21-int remap table (wanted_idx -> effective_idx)
+    u32 default_lang        = 0;       // +0x18: fallback language index when out of range
+    u32 pad1c               = 0;       // +0x1c
+};
+static_assert(sizeof(RegionTextLangTable) == 0x20);
+static_assert(offsetof(RegionTextLangTable, allowed_count) == 0x08);
+static_assert(offsetof(RegionTextLangTable, remap_table) == 0x10);
+static_assert(offsetof(RegionTextLangTable, default_lang) == 0x18);
+
+/// Verified sell-region voice language descriptor at `image_base + 0x55995e0` (8 entries).
+struct RegionVoiceLangTable {
+    const s32* allowed_list  = nullptr; // +0x00: selectable voice languages in OptionPageLanguage
+    u32 allowed_count        = 0;       // +0x08: count of entries in allowed_list
+    u32 pad0c                = 0;       // +0x0c
+    const s32* remap_table_a = nullptr; // +0x10: 21-int remap table (explicit voice index)
+    const s32* remap_table_b = nullptr; // +0x18: 21-int remap table (system-default voice index)
+    u32 default_lang         = 0;       // +0x20: fallback voice index when out of range
+    u32 pad24                = 0;       // +0x24
+};
+static_assert(sizeof(RegionVoiceLangTable) == 0x28);
+static_assert(offsetof(RegionVoiceLangTable, allowed_count) == 0x08);
+static_assert(offsetof(RegionVoiceLangTable, remap_table_a) == 0x10);
+static_assert(offsetof(RegionVoiceLangTable, remap_table_b) == 0x18);
+static_assert(offsetof(RegionVoiceLangTable, default_lang) == 0x20);
 
 // ============================================================================
 // 3. Decompiled Scaleform GFx & Menu Struct Layouts

@@ -504,7 +504,15 @@ def _load_saved_launcher_and_ini(env, data):
         setdefault(env, 'BB_PATCHES_DIR', str(s['patches_dir']))
     setdefault(env, 'BB_PATCHES_CONFIG', str(data / 'patches.json'))
 
-    lang = ini.get('language') or str(s.get('language', '1'))
+    _game_lang_to_orbis = {
+        'jajp': '0',  'enus': '1',  'frfr': '2',  'eses': '3',  'dede': '4',
+        'itit': '5',  'nlnl': '6',  'ptpt': '7',  'ruru': '8',  'kokr': '9',
+        'zhtw': '10', 'zhcn': '11', 'fifi': '12', 'svse': '13', 'dadk': '14',
+        'nono': '15', 'plpl': '16', 'ptbr': '17', 'engb': '18', 'trtr': '19',
+        'esar': '20',
+    }
+    _gtl = (ini.get('game_text_language') or '').strip().lower()
+    lang = _game_lang_to_orbis.get(_gtl) or ini.get('language') or str(s.get('language', '1'))
     setdefault(env, 'BB_LANGUAGE', lang)
     setdefault(env, 'BB_MENU_LANGUAGE', 'en')
 

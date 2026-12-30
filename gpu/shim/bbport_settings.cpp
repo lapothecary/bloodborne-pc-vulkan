@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_settings.h"
 #include "bbport_frame_rate.h"
+#include "bbport_menu_i18n.h"
 #include "bbport_system_info.h"
 #include "common/thread.h"
 #if defined(__GNUC__) || defined(__clang__)
@@ -1088,17 +1089,17 @@ void SetKeyBinding(int action, const std::string& value) {
     }
 }
 
-std::string FormatKeyBinding(const std::string& raw, bool /*russian*/) {
+std::string FormatKeyBindingForLang(const std::string& raw, int lang_idx) {
     auto trim = [](std::string s) {
         const auto a = s.find_first_not_of(" \t");
         if (a == std::string::npos) return std::string{};
         return s.substr(a, s.find_last_not_of(" \t") - a + 1);
     };
-    auto pretty_token = [](const std::string& tok) -> std::string {
+    auto pretty_token = [lang_idx](const std::string& tok) -> std::string {
         if (tok == "Return") return "Enter";
-        if (tok == "Mouse X1") return "Mouse 4";
-        if (tok == "Mouse X2") return "Mouse 5";
-        return tok;
+        if (tok == "Mouse X1") return BbMenuI18n::Translate("Mouse 4", nullptr, lang_idx);
+        if (tok == "Mouse X2") return BbMenuI18n::Translate("Mouse 5", nullptr, lang_idx);
+        return BbMenuI18n::Translate(tok.c_str(), nullptr, lang_idx);
     };
     std::string out;
     std::size_t pos = 0;
@@ -1129,9 +1130,13 @@ std::string FormatKeyBinding(const std::string& raw, bool /*russian*/) {
         out += chord_out;
     }
     if (out.empty()) {
-        return "None";
+        return BbMenuI18n::Translate("None", nullptr, lang_idx);
     }
     return out;
+}
+
+std::string FormatKeyBinding(const std::string& raw, bool russian) {
+    return FormatKeyBindingForLang(raw, russian ? BbMenuI18n::kLangRuRu : BbMenuI18n::kLangEnUs);
 }
 
 void ResetKeyBindingsToDefault() {
@@ -1166,7 +1171,7 @@ void SetPadBinding(int action, const std::string& value) {
     }
 }
 
-std::string FormatPadBinding(const std::string& raw, bool playstation_style, bool russian) {
+std::string FormatPadBindingForLang(const std::string& raw, bool playstation_style, int lang_idx) {
     auto trim = [](std::string s) {
         const auto a = s.find_first_not_of(" \t");
         if (a == std::string::npos) return std::string{};
@@ -1180,10 +1185,14 @@ std::string FormatPadBinding(const std::string& raw, bool playstation_style, boo
     };
     auto pretty_pad = [&](const std::string& tok) -> std::string {
         const std::string t = lower(tok);
-        if (t == "a" || t == "south") return playstation_style ? (russian ? "Крест" : "Cross") : "A";
-        if (t == "b" || t == "east") return playstation_style ? (russian ? "Круг" : "Circle") : "B";
-        if (t == "x" || t == "west") return playstation_style ? (russian ? "Квадрат" : "Square") : "X";
-        if (t == "y" || t == "north") return playstation_style ? (russian ? "Треугольник" : "Triangle") : "Y";
+        if (t == "a" || t == "south")
+            return playstation_style ? BbMenuI18n::Translate("Cross", "Крест", lang_idx) : "A";
+        if (t == "b" || t == "east")
+            return playstation_style ? BbMenuI18n::Translate("Circle", "Круг", lang_idx) : "B";
+        if (t == "x" || t == "west")
+            return playstation_style ? BbMenuI18n::Translate("Square", "Квадрат", lang_idx) : "X";
+        if (t == "y" || t == "north")
+            return playstation_style ? BbMenuI18n::Translate("Triangle", "Треугольник", lang_idx) : "Y";
         if (t == "leftshoulder") return playstation_style ? "L1" : "LB";
         if (t == "rightshoulder") return playstation_style ? "R1" : "RB";
         if (t == "lefttrigger") return playstation_style ? "L2" : "LT";
@@ -1192,11 +1201,11 @@ std::string FormatPadBinding(const std::string& raw, bool playstation_style, boo
         if (t == "rightstick") return playstation_style ? "R3" : "RS";
         if (t == "start") return playstation_style ? "Options" : "Menu";
         if (t == "back") return playstation_style ? "Share / Back" : "View";
-        if (t == "touchpad") return russian ? "Тачпад" : "Touchpad";
-        if (t == "dpup") return russian ? "Крест. вверх" : "D-Pad Up";
-        if (t == "dpdown") return russian ? "Крест. вниз" : "D-Pad Down";
-        if (t == "dpleft") return russian ? "Крест. влево" : "D-Pad Left";
-        if (t == "dpright") return russian ? "Крест. вправо" : "D-Pad Right";
+        if (t == "touchpad") return BbMenuI18n::Translate("Touchpad", "Тачпад", lang_idx);
+        if (t == "dpup") return BbMenuI18n::Translate("D-Pad Up", "Крест. вверх", lang_idx);
+        if (t == "dpdown") return BbMenuI18n::Translate("D-Pad Down", "Крест. вниз", lang_idx);
+        if (t == "dpleft") return BbMenuI18n::Translate("D-Pad Left", "Крест. влево", lang_idx);
+        if (t == "dpright") return BbMenuI18n::Translate("D-Pad Right", "Крест. вправо", lang_idx);
         if (t == "misc1") return playstation_style ? "Mic / Share" : "Share";
         if (t == "paddle1" || t == "rightpaddle1") return "Paddle 1";
         if (t == "paddle2" || t == "leftpaddle1") return "Paddle 2";
@@ -1215,9 +1224,14 @@ std::string FormatPadBinding(const std::string& raw, bool playstation_style, boo
         out += pretty_pad(item);
     }
     if (out.empty()) {
-        return russian ? "Нет" : "None";
+        return BbMenuI18n::Translate("None", "Нет", lang_idx);
     }
     return out;
+}
+
+std::string FormatPadBinding(const std::string& raw, bool playstation_style, bool russian) {
+    return FormatPadBindingForLang(raw, playstation_style,
+                                   russian ? BbMenuI18n::kLangRuRu : BbMenuI18n::kLangEnUs);
 }
 
 void ResetPadBindingsToDefault() {
@@ -1314,6 +1328,68 @@ int ParseGameLanguageCode(const std::string& code, int max_count) {
         return int(numeric);
     }
     return -1;
+}
+
+int GameLanguageToOrbis(int index) noexcept {
+    // Inverse of eboot.bin 0x4736630 (SceSystemServiceParamLang 0..20 -> GAME_LANGUAGES 0..20).
+    static constexpr int kToOrbis[GameLanguageCount] = {
+        0,  // 0: jajp
+        18, // 1: engb
+        2,  // 2: frfr
+        5,  // 3: itit
+        4,  // 4: dede
+        3,  // 5: eses
+        20, // 6: esar
+        17, // 7: ptbr
+        1,  // 8: enus
+        6,  // 9: nlnl
+        16, // 10: plpl
+        8,  // 11: ruru
+        14, // 12: dadk
+        15, // 13: nono
+        12, // 14: fifi
+        13, // 15: svse
+        19, // 16: trtr
+        7,  // 17: ptpt
+        10, // 18: zhtw
+        9,  // 19: kokr
+        11, // 20: zhcn
+    };
+    if (index < 0 || index >= GameLanguageCount) {
+        return 1; // English (US) default
+    }
+    return kToOrbis[index];
+}
+
+int OrbisToGameLanguage(int orbis_lang) noexcept {
+    // Exact copy of eboot.bin 0x4736630 (SceSystemServiceParamLang 0..20 -> GAME_LANGUAGES 0..20).
+    static constexpr int kFromOrbis[21] = {
+        0,  // 0: Japanese
+        8,  // 1: English (US)
+        2,  // 2: French
+        5,  // 3: Spanish (ES)
+        4,  // 4: German
+        3,  // 5: Italian
+        9,  // 6: Dutch
+        17, // 7: Portuguese (PT)
+        11, // 8: Russian
+        19, // 9: Korean
+        18, // 10: Traditional Chinese
+        20, // 11: Simplified Chinese
+        14, // 12: Finnish
+        15, // 13: Swedish
+        12, // 14: Danish
+        13, // 15: Norwegian
+        10, // 16: Polish
+        7,  // 17: Portuguese (BR)
+        1,  // 18: English (UK)
+        16, // 19: Turkish
+        6,  // 20: Spanish (LA)
+    };
+    if (orbis_lang < 0 || orbis_lang >= 21) {
+        return 8; // English (US)
+    }
+    return kFromOrbis[orbis_lang];
 }
 
 namespace {
@@ -1485,6 +1561,11 @@ const char* MenuText(const char* english, const char*) {
 }
 
 MenuLanguage GameLanguage() {
+    if (BbMenuI18n::LoadedLangGeneration() > 0) {
+        return BbMenuI18n::ActiveGameLang() == BbMenuI18n::kLangRuRu
+                   ? MenuLanguage::Russian
+                   : MenuLanguage::English;
+    }
     if (const char* env = std::getenv("BB_LANGUAGE")) {
         if (std::atoi(env) == 8) return MenuLanguage::Russian;
     }
@@ -1823,7 +1904,7 @@ const char* FrameGenName(int mode) {
     return names[std::clamp(mode, 0, FrameGenCount - 1)];
 }
 
-const char* FrameGenLabel(int mode, bool russian) {
+const char* FrameGenLabelForLang(int mode, int lang_idx) {
     switch (std::clamp(mode, 0, FrameGenCount - 1)) {
     case FrameGenFsr3:
         return "FSR 3.1 (2x)";
@@ -1838,8 +1919,12 @@ const char* FrameGenLabel(int mode, bool russian) {
     case FrameGenDlss4x:
         return "DLSS (4x)";
     default:
-        return russian ? "Выкл" : "Off";
+        return BbMenuI18n::Translate("Off", "Выкл", lang_idx);
     }
+}
+
+const char* FrameGenLabel(int mode, bool russian) {
+    return FrameGenLabelForLang(mode, russian ? BbMenuI18n::kLangRuRu : BbMenuI18n::kLangEnUs);
 }
 
 void ConfigureLowLatencySupport(int backend) {
@@ -2196,7 +2281,11 @@ void Save() {
         put("network_password", GetNetworkPassword());
     }
     if (nmask & Values::NativeGameTextLanguage) {
-        put("game_text_language", GameLanguageCode(v.game_text_language.load()));
+        const int gtl = v.game_text_language.load();
+        put("game_text_language", GameLanguageCode(gtl));
+        if (gtl >= 0 && gtl < GameLanguageCount) {
+            put("language", std::to_string(GameLanguageToOrbis(gtl)));
+        }
     }
     if (nmask & Values::NativeGameVoiceLanguage) {
         put("game_voice_language", GameLanguageCode(v.game_voice_language.load()));

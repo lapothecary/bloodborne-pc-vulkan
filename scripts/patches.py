@@ -237,47 +237,33 @@ GAME_LANGUAGES=['jajp','engb','frfr','itit','dede','eses','esar','ptbr','enus','
                 'ruru','dadk','nono','fifi','svse','trtr','ptpt','zhtw','kokr','zhcn']
 VOICE_COUNT=8  # jajp .. ptbr have voice files (sound/*_jaj|eng|frf|iti|ded|ese|esa|ptb.fsb)
 ENGLISH=1
-# The six regions' tables (21 int32 each), text and voice; region 2's text table as a check.
+# The six regions' text tables and eight regions' voice tables (21 int32 each);
+# region 2's text table as a verification check.
 TEXT_TABLES=(0x47366b0,0x4736720,0x47367c0,0x4736830,0x4736890,0x4736950)
-VOICE_TABLES=(0x47369b0,0x4736a20,0x4736a80,0x4736ae0,0x4736b40,0x4736ba0)
+VOICE_TABLES=(0x47369b0,0x4736a20,0x4736a80,0x4736ae0,0x4736b40,0x4736ba0,0x4736c00,0x4736c60)
 EU_TEXT_TABLE=(0x47367c0,[1,1,2,3,4,5,5,17,1,9,10,11,12,13,14,15,16,17,1,1,1])
 
 
 def language_writes(settings, elf):
-    """The sell regions' language tables for bbport.ini game_text_language and
-    game_voice_language (a code of GAME_LANGUAGES; auto or none: the game's own choice, without
-    the region's limits)."""
+    """Unlock all 21 text languages and 8 voice languages across all sell regions via universal
+    identity remap tables.
+
+    IMPORTANT: Never collapse TEXT_TABLES or VOICE_TABLES to a constant `[idx] * 21` — doing so
+    breaks Bloodborne's native Title Screen `System -> Language` selector (`CommitPageToOptions`
+    at 0x14ef550 remaps the player's newly chosen language back to the frozen constant, preventing
+    `0x1b3d270` from ever detecting a language change and hot-reloading `msgbnd` / `font.gfx`).
+    Launcher-selected `game_text_language` / `game_voice_language` overrides are applied dynamically
+    at runtime by `LocalizeLangInitHook` (0x1fb6cf0) and `DeserializeOptionsHook` (0x14ef0b0) so
+    both the Launcher and Bloodborne's native Language menu stay 100% live and region-free."""
     site,expected=EU_TEXT_TABLE
     if len(elf)<0x4000+site+84 or list(struct.unpack_from('<21i',elf,0x4000+site))!=expected:
         print('Patches: game languages: this eboot\'s tables differ; left as they are')
         return []
-    text=settings.get('game_text_language','auto')
-    voice=settings.get('game_voice_language','auto')
-    if text!='auto' and text not in GAME_LANGUAGES:
-        print(f'Patches: game_text_language={text} is not one of the game\'s languages')
-        text='auto'
-    if voice!='auto' and (voice not in GAME_LANGUAGES or GAME_LANGUAGES.index(voice)>=VOICE_COUNT):
-        print(f'Patches: game_voice_language={voice} is not one of the game\'s voice languages')
-        voice='auto'
-    # Unlock all 21 text languages and 8 voice languages across all sell regions when set to auto.
-    # When the user explicitly selects a language in the launcher or bbport.ini, remap every sell
-    # region entry to that language so it takes effect immediately on any regional copy (EU/US/JP)
-    # even when loading an existing save created in another language (#94).
-    if text != 'auto':
-        text_idx = GAME_LANGUAGES.index(text)
-        text_map = [text_idx] * 21
-    else:
-        text_idx = -1
-        text_map = list(range(21))
-    if voice != 'auto':
-        voice_map = [GAME_LANGUAGES.index(voice)] * 21
-    elif text_idx >= 0:
-        voice_map = [text_idx if text_idx < VOICE_COUNT else ENGLISH] * 21
-    else:
-        voice_map = [i if i < VOICE_COUNT else ENGLISH for i in range(21)]
+    text_map = list(range(21))
+    voice_map = [i if i < VOICE_COUNT else ENGLISH for i in range(21)]
     writes=[(site,struct.pack('<21i',*text_map)) for site in TEXT_TABLES]
     writes+=[(site,struct.pack('<21i',*voice_map)) for site in VOICE_TABLES]
-    print(f'Patches: game languages: text {text}, voice {voice} (any sell region)')
+    print('Patches: game languages: unlocked all 21 text & 8 voice languages (identity tables, any sell region)')
     return writes
 
 
