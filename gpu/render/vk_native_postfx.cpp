@@ -2575,12 +2575,13 @@ bool NativePostFx::EnsureNativeHdrTargets(u32 out_w, u32 out_h) {
     return true;
 }
 
-bool NativePostFx::EnsurePreHudCopyTarget(u32 out_w, u32 out_h, vk::Format unorm_fmt) {
+bool NativePostFx::EnsurePreHudCopyTarget(u32 out_w, u32 out_h, vk::Format unorm_fmt,
+                                          bool swap_rb) {
     if (out_w < 64u || out_h < 64u) {
         return false;
     }
     if (ExtentMatches(pre_hud_copy_img, out_w, out_h) && pre_hud_copy_view &&
-        pre_hud_copy_format == unorm_fmt) {
+        pre_hud_copy_format == unorm_fmt && pre_hud_copy_swap_rb == swap_rb) {
         return true;
     }
     scheduler.Finish();
@@ -2602,13 +2603,19 @@ bool NativePostFx::EnsurePreHudCopyTarget(u32 out_w, u32 out_h, vk::Format unorm
         .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
         .initialLayout = vk::ImageLayout::eUndefined,
     });
+    const vk::ComponentMapping components =
+        swap_rb ? vk::ComponentMapping{vk::ComponentSwizzle::eB, vk::ComponentSwizzle::eG,
+                                       vk::ComponentSwizzle::eR, vk::ComponentSwizzle::eA}
+                : vk::ComponentMapping{};
     pre_hud_copy_view = Check<"create pre hud copy view">(device.createImageViewUnique({
         .image = vk::Image(pre_hud_copy_img),
         .viewType = vk::ImageViewType::e2D,
         .format = unorm_fmt,
+        .components = components,
         .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
     }));
     pre_hud_copy_format = unorm_fmt;
+    pre_hud_copy_swap_rb = swap_rb;
     return true;
 }
 
@@ -2644,7 +2651,19 @@ void NativePostFx::CapturePreHudSnapshot(vk::Image src_img, vk::ImageLayout src_
         (src_format == vk::Format::eB8G8R8A8Unorm || src_format == vk::Format::eB8G8R8A8Srgb)
             ? vk::Format::eB8G8R8A8Unorm
             : vk::Format::eR8G8B8A8Unorm;
-    if (!EnsurePreHudCopyTarget(width, height, unorm_fmt)) {
+    // Bloodborne's guest LDR target uses R8G8B8A8Unorm storage with BGRA channel order
+    // (`bgra_export == true`). Swizzle `pre_hud_copy_view` back to canonical RGB so
+    // `present_encode.frag`'s pixelwise HUD diff matches `source` bit-for-bit across FXAA/SMAA
+    // and upscaled paths (refs #91).
+    bool swap_rb = false;
+    {
+        std::scoped_lock lock{native_hdr_mutex};
+        if (!pending_native_hdr.valid) {
+            return;
+        }
+        swap_rb = pending_native_hdr.bgra_export && (unorm_fmt == vk::Format::eR8G8B8A8Unorm);
+    }
+    if (!EnsurePreHudCopyTarget(width, height, unorm_fmt, swap_rb)) {
         return;
     }
     const vk::Image dst_img = vk::Image(pre_hud_copy_img);
@@ -4921,6 +4940,9 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         }
         if (!bound_reduced_proxy) {
             final_out_extent = out_extent;
+            if (native_hdr_active && final_out_extent != native_hdr_extent) {
+                (void)EnsureNativeHdrTargets(final_out_extent.width, final_out_extent.height);
+            }
             runtime.Transit(&out_image, vk::ImageLayout::eColorAttachmentOptimal,
                             vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                             vk::AccessFlagBits2::eColorAttachmentWrite);
@@ -5068,7 +5090,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         const vk::ImageSubresourceRange one_range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
         if (native_hdr_active) {
             const std::array<vk::ImageMemoryBarrier2, 2> hdr_to_att{{
-                {.srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+                {.srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader |
+                                 vk::PipelineStageFlagBits2::eComputeShader,
                  .srcAccessMask = vk::AccessFlagBits2::eNone,
                  .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                  .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
@@ -5263,7 +5286,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
             const std::array<vk::ImageMemoryBarrier2, 2> hdr_to_read{{
                 {.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                  .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-                 .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+                 .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader |
+                                 vk::PipelineStageFlagBits2::eComputeShader,
                  .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
                  .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
                  .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
@@ -5313,6 +5337,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
             .valid = true,
             .had_3d_scene = true,
             .pre_hud_post_processed = false,
+            .bgra_export = bgra_export,
         };
         pending_native_hdr_fast.store(true, std::memory_order_relaxed);
     } else {

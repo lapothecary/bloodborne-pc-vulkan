@@ -76,6 +76,7 @@ public:
         bool had_3d_scene = false;         ///< True whenever NativePostFX rendered a 3D frame this flip
         bool pre_hud_post_processed = false; ///< True when FXAA/SMAA/RCAS/blit ran on pre_hud_view without FP16 HDR AA
         bool native_hdr_aa_applied = false;  ///< True when FP16 FXAA/SMAA ran directly on native_hdr_tex
+        bool bgra_export = false;            ///< True when guest LDR color target stores BGRA bytes inside R8G8B8A8
     };
     /// Lock-free fast check (1 relaxed atomic load, 0.000 ms in SDR) for TemporalUpscaler pre-HUD hook.
     [[nodiscard]] bool HasPendingNativeHdr() const noexcept {
@@ -102,7 +103,7 @@ private:
     bool EnsureDofTargets(u32 hdr_w, u32 hdr_h, bool need_full_color = true);
     bool EnsureFireHazeTarget(u32 hdr_w, u32 hdr_h);
     bool EnsureNativeHdrTargets(u32 out_w, u32 out_h);
-    bool EnsurePreHudCopyTarget(u32 out_w, u32 out_h, vk::Format unorm_fmt);
+    bool EnsurePreHudCopyTarget(u32 out_w, u32 out_h, vk::Format unorm_fmt, bool swap_rb);
     vk::Pipeline GetOrCreateTonemapPipeline(vk::Format color_format);
     vk::Pipeline GetOrCreateTonemapHdrPipeline(vk::Format color_format);
     vk::Pipeline GetOrCreateTonemapFusedPipeline(vk::Format color_format);
@@ -265,6 +266,7 @@ private:
     VideoCore::HostImage pre_hud_copy_img;
     vk::UniqueImageView pre_hud_copy_view;
     vk::Format pre_hud_copy_format = vk::Format::eUndefined;
+    bool pre_hud_copy_swap_rb = false;
     vk::Extent2D native_hdr_extent{};
     std::mutex native_hdr_mutex;
     std::atomic<bool> pending_native_hdr_fast{false};
