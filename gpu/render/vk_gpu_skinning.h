@@ -750,6 +750,11 @@ public:
     [[nodiscard]] u64 ActiveRtDirectEraseGen() const noexcept {
         return active_rt_direct_erase_gen_;
     }
+    [[nodiscard]] static u64 CombineRtMemoryEpoch(u64 db_erase_gen, u64 bc_residency_gen) noexcept {
+        const u64 h = (db_erase_gen * 0x9e3779b97f4a7c15ULL) ^
+                      (bc_residency_gen * 0xbf58476d1ce4e5b9ULL) ^ 0x94d049bb133111ebULL;
+        return (h != 0u) ? h : 1u;
+    }
     [[nodiscard]] u64 SkinFrameIdx() const noexcept { return skin_frame_idx_; }
 
     [[nodiscard]] vk::Buffer CurrSkinnedVb() const noexcept {

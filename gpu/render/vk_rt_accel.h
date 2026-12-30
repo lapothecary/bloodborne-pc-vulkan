@@ -110,6 +110,12 @@ public:
     [[nodiscard]] vk::Buffer ActiveInstancesBuffer() const noexcept { return active_instances_buf_; }
     [[nodiscard]] u32 ActiveInstanceCount() const noexcept { return active_instance_count_; }
 
+    /// Advances the active TLAS ring slot's and global RT submission ticks whenever a downstream RT
+    /// consumer (Shadows, Reflections, RTAO, RT-GI) records `rayQueryEXT` work using `ActiveTlas()`
+    /// / `ActiveMetaBuffer()`. Prevents mid-frame flushes between `BuildFrame()` and RT consumers
+    /// from overwriting the ring slot or freeing retired BLASes while RT shaders are still in flight.
+    void NoteConsumerSubmitTick(u64 exec_tick) noexcept;
+
     /// Exact live VRAM footprint across all RT pools (0 when disabled & drained).
     [[nodiscard]] u64 TotalAllocatedVramBytes() const noexcept;
 
@@ -256,9 +262,22 @@ private:
 #ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
     void EnqueueDeferredOmm(u64 retire_tick, vk::MicromapEXT omm, OwnedBuffer& buf);
 #endif
+    struct PreparedCompactCopy {
+        u64 mesh_key{0u};
+        vk::AccelerationStructureKHR old_as{VK_NULL_HANDLE};
+        OwnedBuffer old_buf{};
+        u64 old_bda{0u};
+        u64 old_orig_size{0u};
+        vk::AccelerationStructureKHR new_as{VK_NULL_HANDLE};
+        OwnedBuffer new_buf{};
+        u64 new_bda{0u};
+        u64 new_size{0u};
+    };
+
     void DrainDeferredDeletions(bool force_all);
     void PollCompletedTimings();
-    void DrainCompletedCompactionQueries(vk::CommandBuffer cmdbuf, u64 cur_tick);
+    void PrepareCompletedCompactions(std::vector<PreparedCompactCopy>& out_compacts);
+    void RollbackPreparedCompactions(std::vector<PreparedCompactCopy>& compacts);
     void RetireStaleStaticAndDynamicBlases(u64 cur_tick);
     void PublishStats() const noexcept;
     vk::Pipeline GetOrCreateBlitPipeline(vk::Format color_format);

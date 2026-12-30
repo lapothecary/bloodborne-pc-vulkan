@@ -2559,6 +2559,7 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
     scheduler_.GetDynamicState().Invalidate();
 
     slot.last_used_tick = scheduler_.CurrentTick();
+    rt_accel_.NoteConsumerSubmitTick(slot.last_used_tick);
     slot.timing_pending = true;
     slot.hybrid_ssr = hybrid_ssr;
 

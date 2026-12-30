@@ -11,6 +11,7 @@
 #include "bbgpu/shaders/rt_bvh_debug_blit_frag.h"
 #include "bbgpu/shaders/rt_bvh_debug_comp.h"
 #include "bbgpu/shaders/rt_omm_bake_comp.h"
+#include "buffers/buffer_cache.h"
 #include "buffers/direct_buffers.h"
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -1206,9 +1207,20 @@ void VkRtAccelManager::RetireStaleStaticAndDynamicBlases(u64 cur_tick) {
     }
 }
 
-void VkRtAccelManager::DrainCompletedCompactionQueries(vk::CommandBuffer cmdbuf, u64 cur_tick) {
+void VkRtAccelManager::NoteConsumerSubmitTick(u64 exec_tick) noexcept {
+    if (exec_tick == 0u) {
+        return;
+    }
+    last_rt_submit_tick_ = std::max(last_rt_submit_tick_, exec_tick);
+    if (active_ring_slot_ < kRtFramesInFlight) {
+        frame_ring_[active_ring_slot_].last_used_tick =
+            std::max(frame_ring_[active_ring_slot_].last_used_tick, exec_tick);
+    }
+}
+
+void VkRtAccelManager::PrepareCompletedCompactions(std::vector<PreparedCompactCopy>& out_compacts) {
+    out_compacts.clear();
     const vk::Device dev = instance_.GetDevice();
-    bool any_copy = false;
     for (auto& cs : compact_slots_) {
         if (!cs.pending || !cs.pool || cs.mesh_keys.empty()) {
             continue;
@@ -1260,15 +1272,19 @@ void VkRtAccelManager::DrainCompletedCompactionQueries(vk::CommandBuffer cmdbuf,
                     DestroyOwnedBufferNow(compact_buf);
                     continue;
                 }
-                cmdbuf.copyAccelerationStructureKHR({
-                    .src = entry.as,
-                    .dst = compact_as,
-                    .mode = vk::CopyAccelerationStructureModeKHR::eCompact,
-                });
-                any_copy = true;
+                PreparedCompactCopy pc{};
+                pc.mesh_key = cs.mesh_keys[i];
+                pc.old_as = entry.as;
+                pc.old_buf = entry.buf;
+                pc.old_bda = entry.bda_addr;
+                pc.old_orig_size = entry.orig_size;
+                pc.new_as = compact_as;
+                pc.new_buf = compact_buf;
+                pc.new_bda = compact_bda;
+                pc.new_size = csize;
+                out_compacts.push_back(pc);
+
                 stats_.vram_static_blas_bytes += compact_buf.size_bytes;
-                // Retire old uncompacted BLAS strictly after this copy finishes on GPU.
-                EnqueueDeferred(cur_tick, entry.as, entry.buf, /*pool_tag=*/1u);
                 entry.as = compact_as;
                 entry.buf = compact_buf;
                 entry.bda_addr = compact_bda;
@@ -1279,28 +1295,47 @@ void VkRtAccelManager::DrainCompletedCompactionQueries(vk::CommandBuffer cmdbuf,
         cs.mesh_keys.clear();
         cs.pending = false;
     }
-    if (any_copy) {
-        const vk::MemoryBarrier2 post_copy{
-            .srcStageMask = vk::PipelineStageFlagBits2::eAccelerationStructureCopyKHR,
-            .srcAccessMask = vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
-            .dstStageMask = vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
-            .dstAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR,
-        };
-        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1u, .pMemoryBarriers = &post_copy});
+}
+
+void VkRtAccelManager::RollbackPreparedCompactions(std::vector<PreparedCompactCopy>& compacts) {
+    if (compacts.empty()) {
+        return;
     }
+    const vk::Device dev = instance_.GetDevice();
+    for (auto& pc : compacts) {
+        if (auto it = static_blases_.find(pc.mesh_key); it != static_blases_.end()) {
+            it->second.as = pc.old_as;
+            it->second.buf = pc.old_buf;
+            it->second.bda_addr = pc.old_bda;
+            it->second.orig_size = pc.old_orig_size;
+            it->second.compacted = false;
+        }
+        const u64 new_sz = pc.new_buf.size_bytes;
+        if (pc.new_as) {
+            dev.destroyAccelerationStructureKHR(pc.new_as);
+        }
+        DestroyOwnedBufferNow(pc.new_buf);
+        stats_.vram_static_blas_bytes =
+            (stats_.vram_static_blas_bytes >= new_sz) ? (stats_.vram_static_blas_bytes - new_sz)
+                                                      : 0u;
+    }
+    compacts.clear();
 }
 
 bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     if (!hw_supported_ || !cam.valid) {
         return false;
     }
-    const u64 cur_db_erase_gen = direct_buffers_ ? direct_buffers_->EraseGeneration() : 0u;
+    const u64 cur_db_erase_gen = VkGpuSkinningPass::CombineRtMemoryEpoch(
+        direct_buffers_ ? direct_buffers_->EraseGeneration() : 0u,
+        VideoCore::BufferCache::CurrentResidencyGeneration());
     if (built_this_frame_ && active_tlas_ && active_meta_buf_) {
-        if (!direct_buffers_ || cur_db_erase_gen == built_db_erase_gen_) {
+        if (cur_db_erase_gen == built_db_erase_gen_) {
             return true;
         }
-        // A mid-frame `DirectBuffers::RetireOverlapping` invalidated BDAs inside `active_meta_buf_`;
-        // force a clean TLAS rebuild so subsequent RT passes cannot read reclaimed GPU VAs.
+        // A mid-frame `DirectBuffers::RetireOverlapping` or `BufferCache` sparse eviction
+        // invalidated BDAs inside `active_meta_buf_`; force a clean TLAS rebuild so subsequent
+        // RT passes cannot read reclaimed GPU VAs.
         built_this_frame_ = false;
         active_tlas_ = VK_NULL_HANDLE;
         active_meta_buf_ = VK_NULL_HANDLE;
@@ -1316,7 +1351,7 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
 
     was_active_ = true;
     ++rt_frame_idx_;
-    const u64 cur_tick = scheduler_.CurrentTick();
+    const u64 cur_tick = std::max(last_rt_submit_tick_, scheduler_.CurrentTick());
     DrainDeferredDeletions(/*force_all=*/false);
     PollCompletedTimings();
 
@@ -1326,9 +1361,9 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     if (static_registry_ && static_registry_->IsAvailable()) {
         static_registry_->DrainPendingBufferRetirements(bindless_);
     }
-    if (direct_buffers_ && last_db_erase_gen_ != 0u && cur_db_erase_gen != last_db_erase_gen_) {
-        // Guest buffers were retired (e.g. map unload/warp): drop cached `rigid_obj_blases_` via
-        // `gpu_timeline` so recycled VMA GPU VAs on the next map can never alias stale BLASes.
+    if (last_db_erase_gen_ != 0u && cur_db_erase_gen != last_db_erase_gen_) {
+        // Guest buffers or sparse BufferCache blocks were retired (e.g. map unload/warp): drop
+        // cached `rigid_obj_blases_` via `gpu_timeline` so recycled VMA GPU VAs can never alias.
         for (auto& [k, e] : rigid_obj_blases_) {
             EnqueueDeferred(cur_tick, e.as, e.buf, /*pool_tag=*/2u);
         }
@@ -1337,6 +1372,13 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     last_db_erase_gen_ = cur_db_erase_gen;
 
     RetireStaleStaticAndDynamicBlases(cur_tick);
+
+    // Prepare completed static BLAS compactions strictly on the GPU main thread BEFORE assembling
+    // TLAS instance buffers (eliminates recording-worker data races on `static_blases_` /
+    // `compact_slots_` / `deferred_deletions_` and guarantees this frame's TLAS immediately points
+    // to compacted BLAS BDAs while old BLASes retire strictly after the copy submit completes).
+    std::vector<PreparedCompactCopy> prepared_compacts;
+    PrepareCompletedCompactions(prepared_compacts);
 
     const float cam_eye[3] = {cam.inv_view[3], cam.inv_view[7], cam.inv_view[11]};
     scratch_static_insts_.clear();
@@ -1651,8 +1693,8 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
                                                : 0ULL;
     const bool skin_rt_fresh =
         gpu_skinning_ != nullptr &&
-        (!direct_buffers_ || (gpu_skinning_->ActiveRtDirectEraseGen() != 0u &&
-                              gpu_skinning_->ActiveRtDirectEraseGen() == cur_db_erase_gen));
+        (gpu_skinning_->ActiveRtDirectEraseGen() != 0u &&
+         gpu_skinning_->ActiveRtDirectEraseGen() == cur_db_erase_gen);
     const auto* skin_draws =
         (skin_rt_fresh && curr_skin_vb_bda != 0ULL) ? &gpu_skinning_->ActiveRtSkinnedDraws()
                                                     : nullptr;
@@ -2423,6 +2465,7 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
 
     // 4. Grow per-frame TLAS / Meta / Instance ring slot & allocate/grow TLAS & scratch.
     if (!EnsureFrameSlotCapacity(slot, std::max<u32>(inst_count, 1u))) {
+        RollbackPreparedCompactions(prepared_compacts);
         return false;
     }
 
@@ -2473,6 +2516,7 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
                 vk::BufferUsageFlagBits::eShaderDeviceAddress,
             /*host_visible=*/false, "RtTlasStorage");
         if (slot.tlas_buf.handle == VK_NULL_HANDLE) {
+            RollbackPreparedCompactions(prepared_compacts);
             return false;
         }
         auto tlas_res = dev.createAccelerationStructureKHR({
@@ -2483,6 +2527,7 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
         });
         if (tlas_res.result != vk::Result::eSuccess) {
             DestroyOwnedBufferNow(slot.tlas_buf);
+            RollbackPreparedCompactions(prepared_compacts);
             return false;
         }
         slot.tlas = tlas_res.value;
@@ -2492,6 +2537,7 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     }
 
     if (omm_input_total > 0u && !EnsureOmmInputCapacity(omm_input_total)) {
+        RollbackPreparedCompactions(prepared_compacts);
         return false;
     }
     const u64 omm_input_base =
@@ -2503,6 +2549,7 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
         std::max<u64>({static_batch_scratch, omm_batch_scratch, dyn_batch_scratch,
                        Common::AlignUp(tlas_sz.buildScratchSize, min_align), u64{1024u}});
     if (!EnsureScratchCapacity(max_scratch_needed)) {
+        RollbackPreparedCompactions(prepared_compacts);
         return false;
     }
     const u64 scratch_base = Common::AlignUp(scratch_buf_.bda_addr, min_align);
@@ -2546,10 +2593,27 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     }
     frame_cursor_ = (ring_idx + 1u) % kRtFramesInFlight;
     const u64 submit_tick = scheduler_.CurrentTick();
-    last_rt_submit_tick_ = submit_tick;
-    slot.last_used_tick = submit_tick;
+    const u64 safe_submit_tick = std::max(last_rt_submit_tick_, submit_tick);
+    last_rt_submit_tick_ = safe_submit_tick;
+    slot.last_used_tick = safe_submit_tick;
 
-    // Move prepared build arrays into shared_ptrs so `scheduler_.Record` stays safely owning them.
+    // Retire old uncompacted BLASes on the GPU main thread strictly after `safe_submit_tick`,
+    // and pack only immutable `(src, dst)` copy handles for the recording worker thread.
+    struct CompactCopyPair {
+        vk::AccelerationStructureKHR src{VK_NULL_HANDLE};
+        vk::AccelerationStructureKHR dst{VK_NULL_HANDLE};
+    };
+    auto sp_compacts = std::make_shared<std::vector<CompactCopyPair>>();
+    if (!prepared_compacts.empty()) {
+        sp_compacts->reserve(prepared_compacts.size());
+        for (auto& pc : prepared_compacts) {
+            sp_compacts->push_back(CompactCopyPair{pc.old_as, pc.new_as});
+            EnqueueDeferred(safe_submit_tick, pc.old_as, pc.old_buf, /*pool_tag=*/1u);
+        }
+    }
+
+    // Move prepared build arrays into shared_ptrs so `scheduler_.Record` stays safely owning them
+    // with strictly 100% by-value handles (zero `this` access on recording worker threads).
     auto sp_static = std::make_shared<std::vector<PreparedStaticBuild>>(std::move(static_builds));
     auto sp_dyn = std::make_shared<std::vector<PreparedDynamicBuild>>(std::move(dyn_builds));
     const vk::AccelerationStructureKHR tlas_h = slot.tlas;
@@ -2558,6 +2622,13 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     const vk::QueryPool ts_qp = active_ts ? *active_ts->pool : vk::QueryPool{};
     const bool has_static = !sp_static->empty();
     const bool has_dyn = !sp_dyn->empty();
+    const bool omm_on = omm_supported_;
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+    const vk::Pipeline omm_pipe_h = omm_pipeline_ ? *omm_pipeline_ : vk::Pipeline{};
+    const vk::PipelineLayout omm_pipe_layout_h =
+        omm_pipe_layout_ ? *omm_pipe_layout_ : vk::PipelineLayout{};
+    const vk::DescriptorSet omm_empty_ds = omm_empty_set_;
+#endif
 
     if (active_compact_slot && has_static) {
         active_compact_slot->mesh_keys.clear();
@@ -2580,32 +2651,42 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
         active_ts->has_debug = false;
     }
 
-    scheduler_.Record([this, sp_static, sp_dyn, tlas_h, tlas_inst_bda, inst_count, scratch_base,
-                       omm_input_base, omm_bindless_set2, compact_qp, ts_qp,
-                       submit_tick](vk::CommandBuffer cmdbuf) {
+    scheduler_.Record([sp_compacts, sp_static, sp_dyn, tlas_h, tlas_inst_bda, inst_count,
+                       scratch_base, omm_on, omm_input_base, omm_bindless_set2,
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+                       omm_pipe_h, omm_pipe_layout_h, omm_empty_ds,
+#endif
+                       compact_qp, ts_qp](vk::CommandBuffer cmdbuf) {
         if (ts_qp) {
             cmdbuf.resetQueryPool(ts_qp, 0u, 8u);
         }
 
         // Barrier 1: Ensure `StaticIndexMegaBuffer` copies (TRANSFER), host-uploaded `ClothXPBD`
         // live CPU vertices (`slot.cloth_vb_buf`, HOST), `gpu_skinning.comp` (`curr_skinned_vb`,
-        // COMPUTE), and any prior frame's OMM build reads of `omm_input_buf_` are complete before
-        // OMM bake / BLAS build / RT BDA shader reads.
+        // COMPUTE), any prior frame's AS builds/copies sharing `scratch_buf_` (AS_BUILD/AS_COPY),
+        // and any prior frame's OMM build reads of `omm_input_buf_` are complete before new
+        // compaction copies, OMM bake, BLAS builds, or RT BDA reads begin.
         vk::PipelineStageFlags2 pre_src_stage =
             vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer |
-            vk::PipelineStageFlagBits2::eHost;
+            vk::PipelineStageFlagBits2::eHost |
+            vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR |
+            vk::PipelineStageFlagBits2::eAccelerationStructureCopyKHR;
         vk::AccessFlags2 pre_src_access =
             vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite |
-            vk::AccessFlagBits2::eHostWrite;
+            vk::AccessFlagBits2::eHostWrite |
+            vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+            vk::AccessFlagBits2::eAccelerationStructureWriteKHR;
         vk::PipelineStageFlags2 pre_dst_stage =
             vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR |
+            vk::PipelineStageFlagBits2::eAccelerationStructureCopyKHR |
             vk::PipelineStageFlagBits2::eComputeShader |
             vk::PipelineStageFlagBits2::eFragmentShader;
         vk::AccessFlags2 pre_dst_access =
             vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+            vk::AccessFlagBits2::eAccelerationStructureWriteKHR |
             vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
 #ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
-        if (omm_supported_) {
+        if (omm_on) {
             pre_src_stage |= vk::PipelineStageFlagBits2::eMicromapBuildEXT;
             pre_src_access |=
                 vk::AccessFlagBits2::eMicromapReadEXT | vk::AccessFlagBits2::eMicromapWriteEXT;
@@ -2622,8 +2703,23 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
         };
         cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1u, .pMemoryBarriers = &pre_blas});
 
-        // Async compaction copies for completed query batches from earlier frames (zero wait).
-        DrainCompletedCompactionQueries(cmdbuf, submit_tick);
+        // Async compaction copies prepared on GPU main thread (strictly before Pass C TLAS build).
+        if (!sp_compacts->empty()) {
+            for (const auto& cp : *sp_compacts) {
+                cmdbuf.copyAccelerationStructureKHR({
+                    .src = cp.src,
+                    .dst = cp.dst,
+                    .mode = vk::CopyAccelerationStructureModeKHR::eCompact,
+                });
+            }
+            const vk::MemoryBarrier2 post_copy{
+                .srcStageMask = vk::PipelineStageFlagBits2::eAccelerationStructureCopyKHR,
+                .srcAccessMask = vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
+                .dstAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR,
+            };
+            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1u, .pMemoryBarriers = &post_copy});
+        }
 
         // Pass A: Batched Static World BLAS builds (non-overlapping aligned scratch slices),
         // preceded by GPU OMM compute bake + `vkCmdBuildMicromapsEXT` for cutout meshes.
@@ -2632,16 +2728,17 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
                 cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, ts_qp, 0u);
             }
 #ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
-            if (omm_input_base != 0u && omm_pipeline_ && omm_empty_set_ && omm_bindless_set2) {
+            if (omm_input_base != 0u && omm_pipe_h && omm_pipe_layout_h && omm_empty_ds &&
+                omm_bindless_set2) {
                 std::vector<vk::MicromapBuildInfoEXT> omm_infos;
                 omm_infos.reserve(sp_static->size());
-                cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *omm_pipeline_);
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, omm_pipe_h);
                 const std::array<vk::DescriptorSet, 3> omm_sets{{
-                    omm_empty_set_,
-                    omm_empty_set_,
+                    omm_empty_ds,
+                    omm_empty_ds,
                     omm_bindless_set2,
                 }};
-                cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *omm_pipe_layout_, 0u,
+                cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, omm_pipe_layout_h, 0u,
                                           omm_sets, {});
                 u64 omm_soff = 0u;
                 for (auto& pb : *sp_static) {
@@ -2650,7 +2747,7 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
                     }
                     pb.omm_push.out_raw_bda = omm_input_base + pb.omm_raw_off;
                     pb.omm_push.out_tri_bda = omm_input_base + pb.omm_tri_off;
-                    cmdbuf.pushConstants(*omm_pipe_layout_, vk::ShaderStageFlagBits::eCompute, 0u,
+                    cmdbuf.pushConstants(omm_pipe_layout_h, vk::ShaderStageFlagBits::eCompute, 0u,
                                          sizeof(RtOmmBakePush), &pb.omm_push);
                     const u32 words_per_tri = 1u << (2u * pb.omm_usage.subdivisionLevel - 4u);
                     const u32 total_words = pb.range.primitiveCount * words_per_tri;
@@ -2842,7 +2939,7 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     for (const auto& pb : *sp_static) {
         if (pb.has_omm && pb.omm_discardable) {
             if (auto it = static_blases_.find(pb.key); it != static_blases_.end()) {
-                EnqueueDeferredOmm(submit_tick, it->second.omm, it->second.omm_buf);
+                EnqueueDeferredOmm(safe_submit_tick, it->second.omm, it->second.omm_buf);
                 it->second.omm = VK_NULL_HANDLE;
             }
         }

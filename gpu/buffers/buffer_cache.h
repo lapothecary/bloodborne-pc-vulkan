@@ -117,6 +117,11 @@ public:
         return stream_buffer;
     }
 
+    /// Global generation bumped whenever sparse BufferCache residency/eviction changes.
+    [[nodiscard]] static u64 CurrentResidencyGeneration() noexcept {
+        return ResidencyGeneration();
+    }
+
     /// Lightweight diagnostic counters for synchronous stream uploads in ObtainBuffer() (F3).
     struct SyncStreamTelemetry {
         u64 streamed_bytes = 0;

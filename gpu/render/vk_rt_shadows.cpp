@@ -284,6 +284,69 @@ void VkRtShadowsPass::DrainDeferredDeletions(bool force_all) {
     }
 }
 
+namespace {
+
+struct ValImgTransition {
+    vk::Image image{VK_NULL_HANDLE};
+    vk::ImageLayout old_layout{vk::ImageLayout::eUndefined};
+    vk::ImageLayout new_layout{vk::ImageLayout::eUndefined};
+    vk::PipelineStageFlags2 dst_stage{vk::PipelineStageFlagBits2::eNone};
+    vk::AccessFlags2 dst_access{vk::AccessFlagBits2::eNone};
+    vk::ImageAspectFlags aspect{vk::ImageAspectFlagBits::eColor};
+};
+
+void EmitImageTransitionsByValue(vk::CommandBuffer cmdbuf,
+                                 std::initializer_list<ValImgTransition> specs,
+                                 const vk::MemoryBarrier2* mem_bar = nullptr) {
+    std::array<vk::ImageMemoryBarrier2, 16> barriers{};
+    u32 count = 0u;
+    for (const auto& sp : specs) {
+        if (!sp.image || count >= barriers.size()) {
+            continue;
+        }
+        vk::PipelineStageFlags2 src_stage = vk::PipelineStageFlagBits2::eTopOfPipe;
+        vk::AccessFlags2 src_access = vk::AccessFlagBits2::eNone;
+        if (sp.old_layout == vk::ImageLayout::eGeneral) {
+            src_stage = vk::PipelineStageFlagBits2::eComputeShader;
+            src_access = vk::AccessFlagBits2::eShaderStorageWrite;
+        } else if (sp.old_layout == vk::ImageLayout::eShaderReadOnlyOptimal ||
+                   sp.old_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal) {
+            src_stage = vk::PipelineStageFlagBits2::eComputeShader |
+                        vk::PipelineStageFlagBits2::eFragmentShader;
+            src_access = vk::AccessFlagBits2::eNone;
+        } else if (sp.old_layout == vk::ImageLayout::eTransferDstOptimal) {
+            src_stage = vk::PipelineStageFlagBits2::eClear | vk::PipelineStageFlagBits2::eTransfer;
+            src_access = vk::AccessFlagBits2::eTransferWrite;
+        } else if (sp.old_layout == vk::ImageLayout::eTransferSrcOptimal) {
+            src_stage = vk::PipelineStageFlagBits2::eTransfer;
+            src_access = vk::AccessFlagBits2::eNone;
+        }
+        barriers[count++] = vk::ImageMemoryBarrier2{
+            .srcStageMask = src_stage,
+            .srcAccessMask = src_access,
+            .dstStageMask = sp.dst_stage,
+            .dstAccessMask = sp.dst_access,
+            .oldLayout = sp.old_layout,
+            .newLayout = sp.new_layout,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = sp.image,
+            .subresourceRange = {sp.aspect, 0u, 1u, 0u, 1u},
+        };
+    }
+    if (count == 0u && mem_bar == nullptr) {
+        return;
+    }
+    cmdbuf.pipelineBarrier2({
+        .memoryBarrierCount = mem_bar ? 1u : 0u,
+        .pMemoryBarriers = mem_bar,
+        .imageMemoryBarrierCount = count,
+        .pImageMemoryBarriers = count ? barriers.data() : nullptr,
+    });
+}
+
+} // namespace
+
 void VkRtShadowsPass::BatchTransitionImages(vk::CommandBuffer cmdbuf,
                                             std::initializer_list<ImageTransitionSpec> specs,
                                             const vk::MemoryBarrier2* mem_bar) {
@@ -536,24 +599,33 @@ bool VkRtShadowsPass::EnsureInitialized() {
 
     dummy_r32u_ = CreateOwnedImage(1u, 1u, vk::Format::eR32Uint, "RTShadows:DummyR32U");
     dummy_csm_depth_ = CreateOwnedDepthDummy("RTShadows:DummyCsmDepth");
+    const vk::Image r32u_img = dummy_r32u_.img.image;
+    const vk::Image csm_d_img = dummy_csm_depth_.img.image;
+    dummy_r32u_.layout = vk::ImageLayout::eGeneral;
+    dummy_csm_depth_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     scheduler_.EndRendering();
-    scheduler_.Record([this](vk::CommandBuffer cmdbuf) {
-        BatchTransitionImages(
+    scheduler_.Record([r32u_img, csm_d_img](vk::CommandBuffer cmdbuf) {
+        EmitImageTransitionsByValue(
             cmdbuf,
             {
-                {&dummy_r32u_, vk::ImageLayout::eGeneral,
+                {r32u_img, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral,
                  vk::PipelineStageFlagBits2::eComputeShader,
                  vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite},
-                {&dummy_csm_depth_, vk::ImageLayout::eTransferDstOptimal,
-                 vk::PipelineStageFlagBits2::eClear, vk::AccessFlagBits2::eTransferWrite},
+                {csm_d_img, vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal,
+                 vk::PipelineStageFlagBits2::eClear, vk::AccessFlagBits2::eTransferWrite,
+                 vk::ImageAspectFlagBits::eDepth},
             });
         const vk::ImageSubresourceRange drng{vk::ImageAspectFlagBits::eDepth, 0u, 1u, 0u, 1u};
-        cmdbuf.clearDepthStencilImage(dummy_csm_depth_.img.image,
-                                      vk::ImageLayout::eTransferDstOptimal,
+        cmdbuf.clearDepthStencilImage(csm_d_img, vk::ImageLayout::eTransferDstOptimal,
                                       vk::ClearDepthStencilValue{1.0f, 0u}, drng);
-        TransitionImage(cmdbuf, dummy_csm_depth_, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        vk::PipelineStageFlagBits2::eComputeShader,
-                        vk::AccessFlagBits2::eShaderSampledRead);
+        EmitImageTransitionsByValue(
+            cmdbuf,
+            {
+                {csm_d_img, vk::ImageLayout::eTransferDstOptimal,
+                 vk::ImageLayout::eShaderReadOnlyOptimal,
+                 vk::PipelineStageFlagBits2::eComputeShader,
+                 vk::AccessFlagBits2::eShaderSampledRead, vk::ImageAspectFlagBits::eDepth},
+            });
     });
 
     initialized_ = true;
@@ -868,25 +940,53 @@ bool VkRtShadowsPass::EnsureTargets(u32 width, u32 height) {
     gbuf_hist_[0] = CreateOwnedImage(width, height, vk::Format::eR32Uint, "RTShadows:GbufHist0");
     gbuf_hist_[1] = CreateOwnedImage(width, height, vk::Format::eR32Uint, "RTShadows:GbufHist1");
 
-    // Pre-transition ping-pong history & meta images in ONE single batched barrier!
+    // Pre-transition ping-pong history & meta images in ONE single batched barrier (100% by-value).
+    const std::array<vk::Image, 10> init_ro_imgs{{
+        moon_hist_[0].img.image,
+        moon_hist_[1].img.image,
+        moon_meta_[0].img.image,
+        moon_meta_[1].img.image,
+        local_hist_[0].img.image,
+        local_hist_[1].img.image,
+        local_meta_[0].img.image,
+        local_meta_[1].img.image,
+        gbuf_hist_[0].img.image,
+        gbuf_hist_[1].img.image,
+    }};
+    moon_hist_[0].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    moon_hist_[1].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    moon_meta_[0].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    moon_meta_[1].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    local_hist_[0].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    local_hist_[1].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    local_meta_[0].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    local_meta_[1].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    gbuf_hist_[0].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    gbuf_hist_[1].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     scheduler_.EndRendering();
-    scheduler_.Record([this](vk::CommandBuffer cmdbuf) {
+    scheduler_.Record([init_ro_imgs](vk::CommandBuffer cmdbuf) {
         const auto ro_st = vk::PipelineStageFlagBits2::eComputeShader;
         const auto ro_ac = vk::AccessFlagBits2::eShaderRead;
-        BatchTransitionImages(
-            cmdbuf,
-            {
-                {&moon_hist_[0], vk::ImageLayout::eShaderReadOnlyOptimal, ro_st, ro_ac},
-                {&moon_hist_[1], vk::ImageLayout::eShaderReadOnlyOptimal, ro_st, ro_ac},
-                {&moon_meta_[0], vk::ImageLayout::eShaderReadOnlyOptimal, ro_st, ro_ac},
-                {&moon_meta_[1], vk::ImageLayout::eShaderReadOnlyOptimal, ro_st, ro_ac},
-                {&local_hist_[0], vk::ImageLayout::eShaderReadOnlyOptimal, ro_st, ro_ac},
-                {&local_hist_[1], vk::ImageLayout::eShaderReadOnlyOptimal, ro_st, ro_ac},
-                {&local_meta_[0], vk::ImageLayout::eShaderReadOnlyOptimal, ro_st, ro_ac},
-                {&local_meta_[1], vk::ImageLayout::eShaderReadOnlyOptimal, ro_st, ro_ac},
-                {&gbuf_hist_[0], vk::ImageLayout::eShaderReadOnlyOptimal, ro_st, ro_ac},
-                {&gbuf_hist_[1], vk::ImageLayout::eShaderReadOnlyOptimal, ro_st, ro_ac},
-            });
+        std::array<vk::ImageMemoryBarrier2, 10> bars{};
+        u32 n = 0u;
+        for (vk::Image img : init_ro_imgs) {
+            if (!img) continue;
+            bars[n++] = vk::ImageMemoryBarrier2{
+                .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
+                .srcAccessMask = vk::AccessFlagBits2::eNone,
+                .dstStageMask = ro_st,
+                .dstAccessMask = ro_ac,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = img,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u},
+            };
+        }
+        if (n > 0u) {
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = n, .pImageMemoryBarriers = bars.data()});
+        }
     });
 
     target_w_ = width;
@@ -1447,10 +1547,36 @@ bool VkRtShadowsPass::ExecuteMoonShadows(const RtShadowsMoonInputs& in) {
         prof->Mark(0x9A730E10ULL,
                    [] { return std::string{"RT:ShadowsMoon (Trace+SVGF) [VULKAN-NATIVE]"}; });
     }
+    const vk::Image m_raw_img = moon_raw_.img.image;
+    const vk::Image m_hist_img = moon_hist_[cur_h].img.image;
+    const vk::Image m_meta_img = moon_meta_[cur_h].img.image;
+    const vk::Image m_gbuf_img = write_gbuf ? gbuf_hist_[cur_h].img.image : vk::Image{};
+    const vk::Image m_atr_img = moon_atrous_.img.image;
+    const vk::ImageLayout m_raw_old = moon_raw_.layout;
+    const vk::ImageLayout m_hist_old = moon_hist_[cur_h].layout;
+    const vk::ImageLayout m_meta_old = moon_meta_[cur_h].layout;
+    const vk::ImageLayout m_gbuf_old = write_gbuf ? gbuf_hist_[cur_h].layout : vk::ImageLayout::eUndefined;
+    const vk::ImageLayout m_atr_old = moon_atrous_.layout;
+    moon_raw_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    moon_hist_[cur_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    moon_meta_[cur_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    if (write_gbuf) {
+        gbuf_hist_[cur_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    }
+    moon_atrous_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    const vk::Pipeline moon_p = *moon_pipeline_;
+    const vk::PipelineLayout moon_pl = *moon_pipe_layout_;
+    const vk::Pipeline temp_p = *temporal_pipeline_;
+    const vk::PipelineLayout temp_pl = *temporal_pipe_layout_;
+    const vk::Pipeline atr_p = *atrous_pipeline_;
+    const vk::PipelineLayout atr_pl = *atrous_pipe_layout_;
+
     const u64 exec_tick = scheduler_.CurrentTick();
-    scheduler_.Record([this, gx, gy, trace_gx, trace_gy, atrous_passes, cur_h, write_gbuf, moon_sets,
-                       qp, reset_qp, temp_set = slot.temporal_moon_set0,
-                       atrous_sets = slot.atrous_moon_set0](vk::CommandBuffer cmdbuf) {
+    scheduler_.Record([gx, gy, trace_gx, trace_gy, atrous_passes, moon_sets, qp, reset_qp,
+                       temp_set = slot.temporal_moon_set0, atrous_sets = slot.atrous_moon_set0,
+                       m_raw_img, m_hist_img, m_meta_img, m_gbuf_img, m_atr_img, m_raw_old,
+                       m_hist_old, m_meta_old, m_gbuf_old, m_atr_old, moon_p, moon_pl, temp_p,
+                       temp_pl, atr_p, atr_pl](vk::CommandBuffer cmdbuf) {
         const auto cs_st = vk::PipelineStageFlagBits2::eComputeShader;
         const auto cs_rw = vk::AccessFlagBits2::eShaderStorageWrite;
         const auto cs_rd = vk::AccessFlagBits2::eShaderSampledRead;
@@ -1469,108 +1595,120 @@ bool VkRtShadowsPass::ExecuteMoonShadows(const RtShadowsMoonInputs& in) {
             .dstStageMask = cs_st,
             .dstAccessMask = cs_rd,
         };
-        BatchTransitionImages(cmdbuf, {{&moon_raw_, vk::ImageLayout::eGeneral, cs_st, cs_rw}},
-                              &pre_gbuf);
+        EmitImageTransitionsByValue(
+            cmdbuf, {{m_raw_img, m_raw_old, vk::ImageLayout::eGeneral, cs_st, cs_rw}}, &pre_gbuf);
 
         // 1. Hybrid CSM + RT Moon Trace
         cmdbuf.writeTimestamp2(cs_st, qp, 1u);
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *moon_pipeline_);
-        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *moon_pipe_layout_, 0u,
-                                  moon_sets, {});
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, moon_p);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, moon_pl, 0u, moon_sets, {});
         cmdbuf.dispatch(trace_gx, trace_gy, 1u);
         cmdbuf.writeTimestamp2(cs_st, qp, 2u);
 
         // Single batched post-trace -> temporal barrier
-        BatchTransitionImages(
+        EmitImageTransitionsByValue(
             cmdbuf,
             {
-                {&moon_raw_, vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                {&moon_hist_[cur_h], vk::ImageLayout::eGeneral, cs_st, cs_rw},
-                {&moon_meta_[cur_h], vk::ImageLayout::eGeneral, cs_st, cs_rw},
-                {write_gbuf ? &gbuf_hist_[cur_h] : nullptr, vk::ImageLayout::eGeneral, cs_st, cs_rw},
+                {m_raw_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                 cs_st, cs_rd},
+                {m_hist_img, m_hist_old, vk::ImageLayout::eGeneral, cs_st, cs_rw},
+                {m_meta_img, m_meta_old, vk::ImageLayout::eGeneral, cs_st, cs_rw},
+                {m_gbuf_img, m_gbuf_old, vk::ImageLayout::eGeneral, cs_st, cs_rw},
             });
 
         // 2. SVGF Temporal Accumulation + Checkerboard Bilateral Reconstruction
         cmdbuf.writeTimestamp2(cs_st, qp, 3u);
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *temporal_pipeline_);
-        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *temporal_pipe_layout_, 0u,
-                                  temp_set, {});
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, temp_p);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, temp_pl, 0u, temp_set, {});
         cmdbuf.dispatch(gx, gy, 1u);
 
         // 3. SVGF 5-Tap Rotated Contact-Hardening A-Trous
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *atrous_pipeline_);
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, atr_p);
         if (atrous_passes == 2u) {
-            BatchTransitionImages(
+            EmitImageTransitionsByValue(
                 cmdbuf,
                 {
-                    {&moon_hist_[cur_h], vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {&moon_meta_[cur_h], vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {write_gbuf ? &gbuf_hist_[cur_h] : nullptr,
-                     vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {&moon_raw_, vk::ImageLayout::eGeneral, cs_st, cs_rw},
+                    {m_hist_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {m_meta_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {m_gbuf_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {m_raw_img, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eGeneral,
+                     cs_st, cs_rw},
                 });
             cmdbuf.writeTimestamp2(cs_st, qp, 4u);
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *atrous_pipe_layout_, 0u,
-                                      atrous_sets[0], {});
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, atr_pl, 0u, atrous_sets[0],
+                                      {});
             cmdbuf.dispatch(gx, gy, 1u);
 
-            BatchTransitionImages(
+            EmitImageTransitionsByValue(
                 cmdbuf,
                 {
-                    {&moon_raw_, vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {&moon_atrous_, vk::ImageLayout::eGeneral, cs_st, cs_rw},
+                    {m_raw_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {m_atr_img, m_atr_old, vk::ImageLayout::eGeneral, cs_st, cs_rw},
                 });
             cmdbuf.writeTimestamp2(cs_st, qp, 5u);
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *atrous_pipe_layout_, 0u,
-                                      atrous_sets[1], {});
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, atr_pl, 0u, atrous_sets[1],
+                                      {});
             cmdbuf.dispatch(gx, gy, 1u);
             cmdbuf.writeTimestamp2(cs_st, qp, 6u);
             cmdbuf.writeTimestamp2(cs_st, qp, 7u);
         } else {
-            BatchTransitionImages(
+            EmitImageTransitionsByValue(
                 cmdbuf,
                 {
-                    {&moon_hist_[cur_h], vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {&moon_meta_[cur_h], vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {write_gbuf ? &gbuf_hist_[cur_h] : nullptr,
-                     vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {&moon_atrous_, vk::ImageLayout::eGeneral, cs_st, cs_rw},
+                    {m_hist_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {m_meta_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {m_gbuf_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {m_atr_img, m_atr_old, vk::ImageLayout::eGeneral, cs_st, cs_rw},
                 });
             cmdbuf.writeTimestamp2(cs_st, qp, 4u);
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *atrous_pipe_layout_, 0u,
-                                      atrous_sets[0], {});
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, atr_pl, 0u, atrous_sets[0],
+                                      {});
             cmdbuf.dispatch(gx, gy, 1u);
 
-            BatchTransitionImages(
+            EmitImageTransitionsByValue(
                 cmdbuf,
                 {
-                    {&moon_atrous_, vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {&moon_raw_, vk::ImageLayout::eGeneral, cs_st, cs_rw},
+                    {m_atr_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {m_raw_img, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eGeneral,
+                     cs_st, cs_rw},
                 });
             cmdbuf.writeTimestamp2(cs_st, qp, 5u);
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *atrous_pipe_layout_, 0u,
-                                      atrous_sets[1], {});
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, atr_pl, 0u, atrous_sets[1],
+                                      {});
             cmdbuf.dispatch(gx, gy, 1u);
 
-            BatchTransitionImages(
+            EmitImageTransitionsByValue(
                 cmdbuf,
                 {
-                    {&moon_raw_, vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {&moon_atrous_, vk::ImageLayout::eGeneral, cs_st, cs_rw},
+                    {m_raw_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {m_atr_img, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eGeneral,
+                     cs_st, cs_rw},
                 });
             cmdbuf.writeTimestamp2(cs_st, qp, 6u);
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *atrous_pipe_layout_, 0u,
-                                      atrous_sets[2], {});
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, atr_pl, 0u, atrous_sets[2],
+                                      {});
             cmdbuf.dispatch(gx, gy, 1u);
             cmdbuf.writeTimestamp2(cs_st, qp, 7u);
         }
 
         // Make denoised Moon visibility readable by `csm_normal_shadow.frag`.
-        TransitionImage(cmdbuf, moon_atrous_, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        vk::PipelineStageFlagBits2::eFragmentShader, cs_rd);
+        EmitImageTransitionsByValue(
+            cmdbuf,
+            {{m_atr_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+              vk::PipelineStageFlagBits2::eFragmentShader, cs_rd}});
     });
 
     slot.last_used_tick = exec_tick;
+    rt_accel_.NoteConsumerSubmitTick(exec_tick);
     slot.timing_pending = true;
     slot.timing_has_moon = true;
     last_submit_tick_ = std::max(last_submit_tick_, exec_tick);
@@ -1814,10 +1952,36 @@ bool VkRtShadowsPass::ExecuteLocalShadows(const RtShadowsLocalInputs& in,
         prof->Mark(0x9A730E11ULL,
                    [] { return std::string{"RT:ShadowsLocal (Trace+SVGF) [VULKAN-NATIVE]"}; });
     }
+    const vk::Image l_raw_img = local_raw_.img.image;
+    const vk::Image l_hist_img = local_hist_[cur_h].img.image;
+    const vk::Image l_meta_img = local_meta_[cur_h].img.image;
+    const vk::Image l_gbuf_img = write_gbuf ? gbuf_hist_[cur_h].img.image : vk::Image{};
+    const vk::Image l_atr_img = local_atrous_.img.image;
+    const vk::ImageLayout l_raw_old = local_raw_.layout;
+    const vk::ImageLayout l_hist_old = local_hist_[cur_h].layout;
+    const vk::ImageLayout l_meta_old = local_meta_[cur_h].layout;
+    const vk::ImageLayout l_gbuf_old = write_gbuf ? gbuf_hist_[cur_h].layout : vk::ImageLayout::eUndefined;
+    const vk::ImageLayout l_atr_old = local_atrous_.layout;
+    local_raw_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    local_hist_[cur_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    local_meta_[cur_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    if (write_gbuf) {
+        gbuf_hist_[cur_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    }
+    local_atrous_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    const vk::Pipeline local_p = *local_pipeline_;
+    const vk::PipelineLayout local_pl = *local_pipe_layout_;
+    const vk::Pipeline temp_p = *temporal_pipeline_;
+    const vk::PipelineLayout temp_pl = *temporal_pipe_layout_;
+    const vk::Pipeline atr_p = *atrous_pipeline_;
+    const vk::PipelineLayout atr_pl = *atrous_pipe_layout_;
+
     const u64 exec_tick = scheduler_.CurrentTick();
-    scheduler_.Record([this, gx, gy, trace_gx, trace_gy, atrous_passes, cur_h, write_gbuf, local_sets,
-                       qp, reset_qp, temp_set = slot.temporal_local_set0,
-                       atrous_sets = slot.atrous_local_set0](vk::CommandBuffer cmdbuf) {
+    scheduler_.Record([gx, gy, trace_gx, trace_gy, atrous_passes, local_sets, qp, reset_qp,
+                       temp_set = slot.temporal_local_set0, atrous_sets = slot.atrous_local_set0,
+                       l_raw_img, l_hist_img, l_meta_img, l_gbuf_img, l_atr_img, l_raw_old,
+                       l_hist_old, l_meta_old, l_gbuf_old, l_atr_old, local_p, local_pl, temp_p,
+                       temp_pl, atr_p, atr_pl](vk::CommandBuffer cmdbuf) {
         const auto cs_st = vk::PipelineStageFlagBits2::eComputeShader;
         const auto cs_rw = vk::AccessFlagBits2::eShaderStorageWrite;
         const auto cs_rd = vk::AccessFlagBits2::eShaderSampledRead;
@@ -1834,108 +1998,120 @@ bool VkRtShadowsPass::ExecuteLocalShadows(const RtShadowsLocalInputs& in,
             .dstStageMask = cs_st,
             .dstAccessMask = cs_rd | vk::AccessFlagBits2::eShaderStorageRead,
         };
-        BatchTransitionImages(cmdbuf, {{&local_raw_, vk::ImageLayout::eGeneral, cs_st, cs_rw}},
-                              &pre_bar);
+        EmitImageTransitionsByValue(
+            cmdbuf, {{l_raw_img, l_raw_old, vk::ImageLayout::eGeneral, cs_st, cs_rw}}, &pre_bar);
 
         // 1. Lightweight Local Point/Spot Ray-Query Trace (quarter-rate on Low, half-width on Med)
         cmdbuf.writeTimestamp2(cs_st, qp, 9u);
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *local_pipeline_);
-        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *local_pipe_layout_, 0u,
-                                  local_sets, {});
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, local_p);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, local_pl, 0u, local_sets, {});
         cmdbuf.dispatch(trace_gx, trace_gy, 1u);
         cmdbuf.writeTimestamp2(cs_st, qp, 10u);
 
         // Single batched post-trace -> temporal barrier
-        BatchTransitionImages(
+        EmitImageTransitionsByValue(
             cmdbuf,
             {
-                {&local_raw_, vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                {&local_hist_[cur_h], vk::ImageLayout::eGeneral, cs_st, cs_rw},
-                {&local_meta_[cur_h], vk::ImageLayout::eGeneral, cs_st, cs_rw},
-                {write_gbuf ? &gbuf_hist_[cur_h] : nullptr, vk::ImageLayout::eGeneral, cs_st, cs_rw},
+                {l_raw_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                 cs_st, cs_rd},
+                {l_hist_img, l_hist_old, vk::ImageLayout::eGeneral, cs_st, cs_rw},
+                {l_meta_img, l_meta_old, vk::ImageLayout::eGeneral, cs_st, cs_rw},
+                {l_gbuf_img, l_gbuf_old, vk::ImageLayout::eGeneral, cs_st, cs_rw},
             });
 
         // 2. SVGF Temporal Accumulation + Checkerboard Bilateral Reconstruction
         cmdbuf.writeTimestamp2(cs_st, qp, 11u);
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *temporal_pipeline_);
-        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *temporal_pipe_layout_, 0u,
-                                  temp_set, {});
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, temp_p);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, temp_pl, 0u, temp_set, {});
         cmdbuf.dispatch(gx, gy, 1u);
 
         // 3. SVGF 5-Tap Rotated Contact-Hardening A-Trous
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *atrous_pipeline_);
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, atr_p);
         if (atrous_passes == 2u) {
-            BatchTransitionImages(
+            EmitImageTransitionsByValue(
                 cmdbuf,
                 {
-                    {&local_hist_[cur_h], vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {&local_meta_[cur_h], vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {write_gbuf ? &gbuf_hist_[cur_h] : nullptr,
-                     vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {&local_raw_, vk::ImageLayout::eGeneral, cs_st, cs_rw},
+                    {l_hist_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {l_meta_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {l_gbuf_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {l_raw_img, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eGeneral,
+                     cs_st, cs_rw},
                 });
             cmdbuf.writeTimestamp2(cs_st, qp, 12u);
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *atrous_pipe_layout_, 0u,
-                                      atrous_sets[0], {});
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, atr_pl, 0u, atrous_sets[0],
+                                      {});
             cmdbuf.dispatch(gx, gy, 1u);
 
-            BatchTransitionImages(
+            EmitImageTransitionsByValue(
                 cmdbuf,
                 {
-                    {&local_raw_, vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {&local_atrous_, vk::ImageLayout::eGeneral, cs_st, cs_rw},
+                    {l_raw_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {l_atr_img, l_atr_old, vk::ImageLayout::eGeneral, cs_st, cs_rw},
                 });
             cmdbuf.writeTimestamp2(cs_st, qp, 13u);
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *atrous_pipe_layout_, 0u,
-                                      atrous_sets[1], {});
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, atr_pl, 0u, atrous_sets[1],
+                                      {});
             cmdbuf.dispatch(gx, gy, 1u);
             cmdbuf.writeTimestamp2(cs_st, qp, 14u);
             cmdbuf.writeTimestamp2(cs_st, qp, 15u);
         } else {
-            BatchTransitionImages(
+            EmitImageTransitionsByValue(
                 cmdbuf,
                 {
-                    {&local_hist_[cur_h], vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {&local_meta_[cur_h], vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {write_gbuf ? &gbuf_hist_[cur_h] : nullptr,
-                     vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {&local_atrous_, vk::ImageLayout::eGeneral, cs_st, cs_rw},
+                    {l_hist_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {l_meta_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {l_gbuf_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {l_atr_img, l_atr_old, vk::ImageLayout::eGeneral, cs_st, cs_rw},
                 });
             cmdbuf.writeTimestamp2(cs_st, qp, 12u);
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *atrous_pipe_layout_, 0u,
-                                      atrous_sets[0], {});
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, atr_pl, 0u, atrous_sets[0],
+                                      {});
             cmdbuf.dispatch(gx, gy, 1u);
 
-            BatchTransitionImages(
+            EmitImageTransitionsByValue(
                 cmdbuf,
                 {
-                    {&local_atrous_, vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {&local_raw_, vk::ImageLayout::eGeneral, cs_st, cs_rw},
+                    {l_atr_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {l_raw_img, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eGeneral,
+                     cs_st, cs_rw},
                 });
             cmdbuf.writeTimestamp2(cs_st, qp, 13u);
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *atrous_pipe_layout_, 0u,
-                                      atrous_sets[1], {});
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, atr_pl, 0u, atrous_sets[1],
+                                      {});
             cmdbuf.dispatch(gx, gy, 1u);
 
-            BatchTransitionImages(
+            EmitImageTransitionsByValue(
                 cmdbuf,
                 {
-                    {&local_raw_, vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd},
-                    {&local_atrous_, vk::ImageLayout::eGeneral, cs_st, cs_rw},
+                    {l_raw_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                     cs_st, cs_rd},
+                    {l_atr_img, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eGeneral,
+                     cs_st, cs_rw},
                 });
             cmdbuf.writeTimestamp2(cs_st, qp, 14u);
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *atrous_pipe_layout_, 0u,
-                                      atrous_sets[2], {});
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, atr_pl, 0u, atrous_sets[2],
+                                      {});
             cmdbuf.dispatch(gx, gy, 1u);
             cmdbuf.writeTimestamp2(cs_st, qp, 15u);
         }
 
         // Make denoised Local visibility readable by `clustered_lights_shade.frag`.
-        TransitionImage(cmdbuf, local_atrous_, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        vk::PipelineStageFlagBits2::eFragmentShader, cs_rd);
+        EmitImageTransitionsByValue(
+            cmdbuf,
+            {{l_atr_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+              vk::PipelineStageFlagBits2::eFragmentShader, cs_rd}});
     });
 
     slot.last_used_tick = exec_tick;
+    rt_accel_.NoteConsumerSubmitTick(exec_tick);
     slot.timing_pending = true;
     slot.timing_has_local = true;
     slot.rt_local_lights = rt_light_cnt;

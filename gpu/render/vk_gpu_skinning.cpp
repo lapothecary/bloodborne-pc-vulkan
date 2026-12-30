@@ -5294,7 +5294,8 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
         ~SnapRecyclerGuard() { RecycleGpuSkinningSnap(std::move(s)); }
     } snap_recycler{*opt_snap};
     const GpuSkinningCpuSnapshot& snap = *opt_snap;
-    const u64 rt_pre_db_erase_gen = direct_buffers.EraseGeneration();
+    const u64 rt_pre_db_erase_gen = CombineRtMemoryEpoch(
+        direct_buffers.EraseGeneration(), VideoCore::BufferCache::CurrentResidencyGeneration());
 
     // Audit any unexecuted non-empty shadow views from the previous frame before clearing.
     for (u32 vi = 0u; vi < static_cast<u32>(active_shadow_views_.size()); ++vi) {
@@ -5495,6 +5496,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
         vk::Buffer handle{VK_NULL_HANDLE};
         u64 offset{0u};
         u64 bda{0u};
+        bool is_transient_stream{false};
     };
     struct GuestVbCacheEntry {
         u64 va{0u};
@@ -5521,6 +5523,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
             out.handle = info.handle;
             out.offset = info.offset;
             out.bda = static_cast<u64>(info.device_address);
+            out.is_transient_stream = false;
             ce.va = va;
             ce.bytes = bytes;
             ce.res = out;
@@ -5531,6 +5534,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
             out.handle = buf->Handle();
             out.offset = offset;
             out.bda = static_cast<u64>(buf->buffer.bda_addr) + offset;
+            out.is_transient_stream = (buf == &buffer_cache.GetStreamBuffer());
         }
         ce.va = va;
         ce.bytes = bytes;
@@ -5542,6 +5546,8 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
         vk::Buffer handle{VK_NULL_HANDLE};
         u64 offset{0u};
         u64 bda{0u};
+        bool is_transient_stream{false};
+        bool full_coverage{false};
     };
     struct GuestIbCacheEntry {
         u64 va{0u};
@@ -5565,8 +5571,10 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
         if (ce.va == va && ce.bytes == bytes) {
             return ce.res;
         }
+        const VideoCore::Buffer* const stream_buf_ptr = &buffer_cache.GetStreamBuffer();
         u64 clamped = bytes;
         const auto [dbuf, doff] = direct_buffers.TryResolveReadClamped(va, clamped, nullptr);
+        const bool direct_is_stream = (dbuf == stream_buf_ptr);
         const u64 direct_h =
             (dbuf && dbuf->Handle())
                 ? static_cast<u64>(reinterpret_cast<std::uintptr_t>(
@@ -5578,12 +5586,14 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
         u64 cache_h = 0u;
         u64 cache_off = 0u;
         u64 cache_bda = 0u;
+        bool cache_is_stream = false;
         if (direct_h == 0u || clamped < bytes) {
             const auto [cbuf, coff] = buffer_cache.ObtainBuffer(va, bytes, /*is_written=*/false);
             if (cbuf && cbuf->Handle()) {
                 cache_h = static_cast<u64>(
                     reinterpret_cast<std::uintptr_t>(static_cast<VkBuffer>(cbuf->Handle())));
                 cache_off = coff;
+                cache_is_stream = (cbuf == stream_buf_ptr);
                 if (cbuf->buffer.bda_addr != 0u) {
                     cache_bda = static_cast<u64>(cbuf->buffer.bda_addr) + coff;
                 }
@@ -5592,9 +5602,12 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
         const GpuSkinResolvedIbHandle sel =
             SelectGpuSkinIndexBuffer(direct_h, doff, clamped, bytes, cache_h, cache_off);
         if (sel.handle != 0u) {
+            const bool use_direct = (sel.handle == direct_h && direct_bda != 0ULL);
             out.handle = vk::Buffer{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(sel.handle))};
             out.offset = sel.offset;
-            out.bda = (sel.handle == direct_h && direct_bda != 0ULL) ? direct_bda : cache_bda;
+            out.bda = use_direct ? direct_bda : cache_bda;
+            out.is_transient_stream = use_direct ? direct_is_stream : cache_is_stream;
+            out.full_coverage = use_direct ? (clamped >= bytes) : (cache_h != 0u);
         }
         ce.va = va;
         ce.bytes = bytes;
@@ -5651,6 +5664,8 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
     std::vector<u32> task_stationary_frames(snap.tasks.size(), 0u);
     std::vector<u64> task_vb0_bda(snap.tasks.size(), 0u);
     std::vector<u64> task_vb1_bda(snap.tasks.size(), 0u);
+    std::vector<u64> task_rt_vb0_bda(snap.tasks.size(), 0u);
+    std::vector<u64> task_rt_vb1_bda(snap.tasks.size(), 0u);
 
     u32 total_verts = 0u;
     u32 frame_prev_valid = 0u;
@@ -5708,6 +5723,8 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
         task_stationary_frames[i] = acq.stationary_frames;
         task_vb0_bda[i] = r0.bda;
         task_vb1_bda[i] = r1.bda;
+        task_rt_vb0_bda[i] = r0.is_transient_stream ? 0ULL : r0.bda;
+        task_rt_vb1_bda[i] = r1.is_transient_stream ? 0ULL : r1.bda;
 
         // B3-2 Double-Bank Stationary Compute Skip: once a submesh has had bit-identical bones &
         // source VBs for >= 2 consecutive frames, BOTH `vb_pool_[0]` and `vb_pool_[1]` already
@@ -6012,7 +6029,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                 return;
             }
             const ResolvedGuestIb rib = resolve_guest_ib(ib_va, ib_bytes);
-            if (!rib.handle || rib.bda == 0ULL) {
+            if (!rib.handle || rib.bda == 0ULL || rib.is_transient_stream || !rib.full_coverage) {
                 return;
             }
             const u64 k = make_rt_key(slot_id, rib.bda, first_index, index_count);
@@ -6026,8 +6043,8 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
             d.ib_bda = rib.bda;
             d.first_index = first_index;
             d.index_count = index_count;
-            d.src_vb0_bda = task_vb0_bda[task_idx];
-            d.src_vb1_bda = task_vb1_bda[task_idx];
+            d.src_vb0_bda = task_rt_vb0_bda[task_idx];
+            d.src_vb1_bda = task_rt_vb1_bda[task_idx];
             d.vfmt_meta = vfmt_meta;
             d.strides_packed = strides_packed;
             d.bindless_mat_id = mat_id;
@@ -6093,7 +6110,9 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                         has_live_blob ? ResolvedSrcVb{}
                                       : resolve_guest_vb(cd.cloth_vb_va, cd.cloth_vb_bytes);
                     const ResolvedGuestIb rib = resolve_guest_ib(cd.ib_va, cd.ib_bytes);
-                    if ((!has_live_blob && cvb.bda == 0ULL) || !rib.handle || rib.bda == 0ULL) {
+                    if ((!has_live_blob && (cvb.bda == 0ULL || cvb.is_transient_stream)) ||
+                        !rib.handle || rib.bda == 0ULL || rib.is_transient_stream ||
+                        !rib.full_coverage) {
                         continue;
                     }
                     u64 ck = cd.entity_sub_key ^ (rib.bda * 0xbf58476d1ce4e5b9ULL);
@@ -6104,12 +6123,13 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                     const ResolvedSrcVb uvb =
                         (cd.has_uv != 0u) ? resolve_guest_vb(cd.uv_src_va, cd.uv_src_bytes)
                                           : ResolvedSrcVb{};
+                    const u64 safe_uv_bda = uvb.is_transient_stream ? 0ULL : uvb.bda;
                     RtClothMeshDraw out{};
                     out.entity_sub_key = cd.entity_sub_key;
                     out.cloth_vb_bda = cvb.bda;
                     out.cloth_blob_offset = has_live_blob ? cd.cloth_blob_offset : 0xFFFFFFFFu;
                     out.cloth_vb_bytes = cd.cloth_vb_bytes;
-                    out.uv_src_bda = uvb.bda;
+                    out.uv_src_bda = safe_uv_bda;
                     out.ib_bda = rib.bda;
                     out.first_index = cd.first_index;
                     out.index_count = cd.index_count;
@@ -6125,7 +6145,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                     out.is_cutout = cd.is_cutout;
                     out.cull_none = cd.cull_none;
                     out.has_nrm = cd.has_nrm;
-                    out.has_uv = (cd.has_uv != 0u && uvb.bda != 0ULL) ? 1u : 0u;
+                    out.has_uv = (cd.has_uv != 0u && safe_uv_bda != 0ULL) ? 1u : 0u;
                     out.uv_is_pair = cd.uv_is_pair;
                     std::memcpy(out.world_row0, cd.world_row0, 16u);
                     std::memcpy(out.world_row1, cd.world_row1, 16u);
@@ -6148,7 +6168,8 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                     }
                     const ResolvedSrcVb r0 = resolve_guest_vb(rd.vb0_va, rd.vb0_bytes);
                     const ResolvedGuestIb rib = resolve_guest_ib(rd.ib_va, rd.ib_bytes);
-                    if (r0.bda == 0ULL || !rib.handle || rib.bda == 0ULL) {
+                    if (r0.bda == 0ULL || r0.is_transient_stream || !rib.handle ||
+                        rib.bda == 0ULL || rib.is_transient_stream || !rib.full_coverage) {
                         continue;
                     }
                     const u64 elem_sz = rd.is_u32 ? 4ULL : 2ULL;
@@ -6169,9 +6190,10 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                     if (rd.vb1_va != 0ULL && rd.vb1_bytes != 0u) {
                         r1 = resolve_guest_vb(rd.vb1_va, rd.vb1_bytes);
                     }
+                    const u64 safe_vb1_bda = r1.is_transient_stream ? 0ULL : r1.bda;
                     RtRigidMeshDraw out{};
                     out.vb0_bda = r0.bda;
-                    out.vb1_bda = r1.bda;
+                    out.vb1_bda = safe_vb1_bda;
                     out.ib_bda = rib.bda;
                     out.first_index = rd.first_index;
                     out.index_count = rd.index_count;
@@ -6189,7 +6211,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                     out.has_nrm = rd.has_nrm;
                     out.nrm_stream1 = rd.nrm_stream1;
                     out.has_uv =
-                        (rd.has_uv != 0u && (rd.uv_stream1 == 0u || r1.bda != 0ULL)) ? 1u : 0u;
+                        (rd.has_uv != 0u && (rd.uv_stream1 == 0u || safe_vb1_bda != 0ULL)) ? 1u : 0u;
                     out.uv_is_pair = rd.uv_is_pair;
                     out.uv_stream1 = rd.uv_stream1;
                     std::memcpy(out.world_row0, rd.world_row0, 16u);
@@ -6199,7 +6221,9 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                 }
             }
         }
-        if (direct_buffers.EraseGeneration() == rt_pre_db_erase_gen) {
+        const u64 rt_post_db_erase_gen = CombineRtMemoryEpoch(
+            direct_buffers.EraseGeneration(), VideoCore::BufferCache::CurrentResidencyGeneration());
+        if (rt_post_db_erase_gen == rt_pre_db_erase_gen) {
             active_rt_direct_erase_gen_ = rt_pre_db_erase_gen;
         } else {
             // DirectBuffers retired guest memory mid-ExecuteCompute; drop dynamic RT BDAs for this

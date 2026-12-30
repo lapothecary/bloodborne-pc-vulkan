@@ -2172,6 +2172,7 @@ bool VkRtGiPass::ExecuteRtaoStage(const RtRtaoFrameInputs& in) {
     });
 
     slot.rtao_last_used_tick = scheduler_.CurrentTick();
+    rt_accel_.NoteConsumerSubmitTick(slot.rtao_last_used_tick);
     slot.rtao_timing_pending = (qpool != VK_NULL_HANDLE);
     rtao_ran_this_frame_ = true;
     rtao_fused_this_frame_ = want_fused_gi;
@@ -2898,6 +2899,7 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     });
 
     slot.last_used_tick = scheduler_.CurrentTick();
+    rt_accel_.NoteConsumerSubmitTick(slot.last_used_tick);
     slot.timing_pending = (qpool != VK_NULL_HANDLE);
     ran_this_frame_ = true;
     last_depth_view_ = in.depth_view;
