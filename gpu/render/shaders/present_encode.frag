@@ -351,9 +351,29 @@ void main() {
 
         // Pixelwise Scaleform HUD / menu separation: pure 3D scene matches pre_hud bit-for-bit
         // (even after FXAA/SMAA/RCAS/blit, because pre_hud_sdr_tex is snapshotted right before HUD).
+        // Distinguish translucent dark menu backdrops / drop-shadow scrims (`post ~= k * pre`,
+        // `k in [0.15, 0.995]`, zero bright color addition) from real UI text/icons/bars/panels so
+        // the darkened 3D world behind `System -> Display` stays driven by `HDR Paper White` (live
+        // preview!) while menu text & bars stay driven strictly by `HDR UI Brightness` (refs #91).
         const vec3 hud_diff = abs(post_hud_srgb - pre_hud_srgb);
         const float max_diff = max(hud_diff.r, max(hud_diff.g, hud_diff.b));
-        const float ui_mask = smoothstep(1.5 / 255.0, 5.0 / 255.0, max_diff);
+        float ui_mask = smoothstep(1.5 / 255.0, 5.0 / 255.0, max_diff);
+
+        const float pre_dot = dot(pre_hud_srgb, pre_hud_srgb);
+        const float scrim_s = clamp(dot(post_hud_srgb, pre_hud_srgb) / max(pre_dot, 1e-5), 0.0, 1.0);
+        const vec3 scrim_res = abs(post_hud_srgb - pre_hud_srgb * scrim_s);
+        const float scrim_err = max(scrim_res.r, max(scrim_res.g, scrim_res.b));
+        const float max_brighten = max(post_hud_srgb.r - pre_hud_srgb.r,
+                                       max(post_hud_srgb.g - pre_hud_srgb.g,
+                                           post_hud_srgb.b - pre_hud_srgb.b));
+        const float is_scrim =
+            smoothstep(0.015, 0.04, max(pre_hud_srgb.r, max(pre_hud_srgb.g, pre_hud_srgb.b))) *
+            smoothstep(0.12, 0.22, scrim_s) *
+            (1.0 - smoothstep(0.985, 0.998, scrim_s)) *
+            (1.0 - smoothstep(1.5 / 255.0, 4.0 / 255.0, max_brighten)) *
+            (1.0 - smoothstep(4.0 / 255.0, 12.0 / 255.0, scrim_err));
+        ui_mask *= (1.0 - is_scrim);
+        const float scrim_lin_atten = mix(1.0, pow(max(scrim_s, 0.0), 2.2), is_scrim);
 
         const vec3 post_lut_srgb = ApplyGammaLut(post_hud_srgb);
         const vec3 hud_lin = DecodeGamma22(post_lut_srgb);
@@ -392,6 +412,8 @@ void main() {
         // Expand true 16-bit FP16 highlights cleanly into display headroom via HDR Highlight Boost.
         hdr_scene = ExpandNativeHdrHighlights(hdr_scene, settings.hdr_highlight_boost,
                                               settings.hdr_paper_white, settings.hdr_peak_nits);
+        // Preserve translucent dark menu scrim / HUD drop-shadow dimming on the HDR 3D background.
+        hdr_scene *= scrim_lin_atten;
 
         color = vec4(FinalizeHdr10PQ(hdr_scene, hud_lin, ui_mask, 3u), 1.0);
         return;

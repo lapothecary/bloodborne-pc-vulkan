@@ -642,14 +642,19 @@ int main() {
         // EnemyIns uses +0x3C8 on both Story/DLC and Chalice maps:
         static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kEnemyV, kEnemyV, kPlayerV0, kPlayerV1, false, false) == 0x3C8u);
         static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kEnemyV, kEnemyV, kPlayerV0, kPlayerV1, true, false) == 0x3C8u);
-        // Non-local PlayerIns uses +0x440 strictly inside Chalices (cummmfpk c0000 Bone Ash Hunter 7040):
+        // Non-local PlayerIns uses +0x440 on BOTH Chalice (Bone Ash Hunter 7040) and Story/DLC
+        // maps (so one-time human Hunter invaders like Research Hall 6580/6585 get isSkipBonfireReset=1, refs #71):
         static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kPlayerV0, kEnemyV, kPlayerV0, kPlayerV1, true, false) == 0x440u);
         static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kPlayerV1, kEnemyV, kPlayerV0, kPlayerV1, true, false) == 0x440u);
-        // Local player and ALL non-Chalice PlayerIns (Alfred/Djura/Henryk/Bloody Crow/Simon/Brador) return 0:
+        static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kPlayerV0, kEnemyV, kPlayerV0, kPlayerV1, false, false) == 0x440u);
+        static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kPlayerV1, kEnemyV, kPlayerV0, kPlayerV1, false, false) == 0x440u);
+        // Research Hall one-time Church Hunters (6580/6585) are strictly protected from bonfire respawn:
+        static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(6580, 0, 23, 23, false, false, false));
+        static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(6585, 0, 23, 23, false, false, false));
+        // Local player and unknown vtables always return 0:
         static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kPlayerV0, kEnemyV, kPlayerV0, kPlayerV1, true, true) == 0u);
         static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kPlayerV1, kEnemyV, kPlayerV0, kPlayerV1, true, true) == 0u);
-        static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kPlayerV0, kEnemyV, kPlayerV0, kPlayerV1, false, false) == 0u);
-        static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kPlayerV1, kEnemyV, kPlayerV0, kPlayerV1, false, false) == 0u);
+        static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kPlayerV0, kEnemyV, kPlayerV0, kPlayerV1, false, true) == 0u);
         static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(0u, kEnemyV, kPlayerV0, kPlayerV1, true, false) == 0u);
         static_assert(BbLampBonfire::ResolveBonfireNpcHolderOffset(kBase + 0x1234ull, kEnemyV, kPlayerV0, kPlayerV1, true, false) == 0u);
     }

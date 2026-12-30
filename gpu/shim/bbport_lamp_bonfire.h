@@ -519,7 +519,11 @@ constexpr std::uint64_t ResolveBonfireNpcHolderOffset(std::uint64_t vtbl,
     if (vtbl == enemy_vtbl) {
         return Vma::EnemyInsNpcHolderOff;
     }
-    if (is_chalice && (vtbl == player_vtbl0 || vtbl == player_vtbl1)) {
+    // Protect non-local PlayerIns (c0000 human NPCs & one-time story/DLC Hunter invaders such as
+    // the 2 Research Hall Church Hunters 3500931/3500932, Bloody Crow, Henryk, Djura, Yahar'gul
+    // hunters) in ALL maps, while Chalice Hunters still respawn via IsChaliceRespawnableSkipEnemy.
+    (void)is_chalice;
+    if (vtbl == player_vtbl0 || vtbl == player_vtbl1) {
         return Vma::PlayerInsNpcHolderOff;
     }
     return 0u;

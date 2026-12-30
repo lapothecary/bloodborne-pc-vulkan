@@ -377,7 +377,9 @@ void TextureCache::GarbageCollectImages() {
     u64 below_tick = 0;
     size_t deletions = 0;
     u32 visited = 0;
+    u32 bindless_skipped = 0;
     u32 visit_limit = 256;
+    constexpr u32 kMaxBindlessSkip = 8192u;
     // `emergency`: over the critical mark after what was unused for a second went.
     const auto configure = [&](bool allow_aggressive, bool emergency = false) {
         pressured = total_used_memory >= pressure_gc_memory;
@@ -393,22 +395,42 @@ void TextureCache::GarbageCollectImages() {
         }
         deletions = aggressive ? 40 : pressured ? 20 : 10;
         visited = 0;
+        bindless_skipped = 0;
         visit_limit = (emergency || aggressive) ? 1024u : 256u;
     };
     const u64 orphan_pressured_tick = tick_seconds_ago(15);
     u32 sync_downloads_this_pass = 0;
     constexpr u32 kMaxSyncDownloadsPerGcPass = 2u;
     const auto evict = [&](ImageId image_id) {
-        if (deletions == 0 || ++visited > visit_limit) {
+        if (deletions == 0 || visited >= visit_limit || bindless_skipped >= kMaxBindlessSkip) {
             return true;
         }
         Image& image = slot_images[image_id];
         if (image.binding.is_bound || image.binding.is_target ||
             True(image.flags & ImageFlagBits::NoGuestBacking)) {
+            ++visited;
             TouchImage(image);
             BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
+        // Protect live GPU-Driven MDI bindless textures (`IsGuestAddrSubscribedGlobal`) across ALL
+        // passes including emergency Pass 3! GPU-Driven MDI reads Set 2 directly without updating
+        // `LastAccessTick()`, so evicting subscribed textures causes split-second white flashes on
+        // world/character meshes and immediate re-upload stutter loops on 4 GB GPUs (refs #80).
+        // Do not charge skipped bindless entries against `visit_limit` so Pass 2/3 can scan past
+        // parked live bindless entries at the head of `lru_cache` and reclaim cold unsubscribed
+        // textures behind them.
+        const bool bindless_sub =
+            Vulkan::BindlessRegistry::IsGuestAddrSubscribedGlobal(image.info.guest_address);
+        if (bindless_sub) {
+            ++bindless_skipped;
+            if (!already_critical && !aggressive) {
+                TouchImage(image);
+            }
+            BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        ++visited;
         if (is_emergency) {
             // Even in emergency mode, protect textures bound in the current in-flight frame so
             // low-VRAM scenes never thrash active G-Buffer / character / world textures every tick.
@@ -423,18 +445,12 @@ void TextureCache::GarbageCollectImages() {
             BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        // Protect live GPU-Driven MDI bindless textures (`IsGuestAddrSubscribedGlobal`) outside
-        // emergency mode (MDI reads Set 2 directly without updating `LastAccessTick()`). Only
-        // protect unsubscribed `DirectImmutable` textures below the pressure mark: under real VRAM
-        // pressure (`pressured` / `critical`), idle unsubscribed DirectImmutable textures MUST be
-        // evictable so 4 GB GPUs reclaim VRAM before spilling into PCIe GTT (refs Issue #80).
-        // Never call `TouchImage()` on skipped bindless images when already over `critical` so
-        // Pass 2 does not wipe LRU ages before emergency Pass 3 runs.
-        const bool bindless_sub =
-            Vulkan::BindlessRegistry::IsGuestAddrSubscribedGlobal(image.info.guest_address);
+        // Only protect unsubscribed `DirectImmutable` textures below the pressure mark: under real
+        // VRAM pressure (`pressured` / `critical`), idle unsubscribed DirectImmutable textures MUST
+        // be evictable so 4 GB GPUs reclaim VRAM before spilling into PCIe GTT (refs #80).
         const bool protect_direct_immut =
             !pressured && True(image.flags & ImageFlagBits::DirectImmutable);
-        if (!is_emergency && (bindless_sub || protect_direct_immut)) {
+        if (!is_emergency && protect_direct_immut) {
             if (!already_critical && !aggressive) {
                 TouchImage(image);
             }
