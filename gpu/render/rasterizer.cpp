@@ -55,6 +55,8 @@ std::atomic<u64> g_pinned_draw_epoch{0u};
 std::atomic<u64> g_pending_pin_range{0u}; // packed (hi1 << 32) | lo1
 std::mutex g_legacy_detail_mutex;
 LegacyDrawDetail g_legacy_detail{};
+std::mutex g_legacy_range_mutex;
+LegacyBisectRangeSnapshot g_legacy_range{};
 
 struct PairCaptureState {
     PairTargetKind kind{PairTargetKind::None};
@@ -62,12 +64,19 @@ struct PairCaptureState {
     u64 vb0_va{0u};
     u64 ib_va{0u};
     u64 match_tex0_va{0u};
-    bool restore_prev_force_legacy{false};
+    bool touched_gbuf{false};
+    bool touched_skin{false};
+    bool touched_shadow{false};
+    bool restore_gbuf_fl{false};
+    bool restore_skin_fl{false};
+    bool restore_shadow_fl{false};
     u32 frames_remaining{0u};
     u32 frames_elapsed{0u};
     u8 best_score{0u};
+    u8 best_shadow_score{0u};
     std::string mdi_report;
     LegacyDrawDetail best_detail{};
+    LegacyDrawDetail best_shadow_detail{};
     u16 csm_hits{0u};
     u16 local_hits{0u};
     u16 local_max_res{0u};
@@ -78,6 +87,18 @@ std::mutex g_pair_mutex;
 PairCaptureState g_pair_state{};
 std::atomic<bool> g_pair_result_ready{false};
 PairCaptureResult g_pair_result{};
+
+void RestorePairCaptureOverridesLocked(BbSettings::Values& s, const PairCaptureState& st) noexcept {
+    if (st.touched_gbuf) {
+        s.dbg_gbuf_mdi_force_legacy.store(st.restore_gbuf_fl, std::memory_order_relaxed);
+    }
+    if (st.touched_skin) {
+        s.dbg_skin_gbuf_force_legacy.store(st.restore_skin_fl, std::memory_order_relaxed);
+    }
+    if (st.touched_shadow) {
+        s.dbg_draw_force_legacy_shadows.store(st.restore_shadow_fl, std::memory_order_relaxed);
+    }
+}
 } // namespace
 
 void StartPairCapture(PairTargetKind kind, u32 idx_cnt, u64 vb0_va, u64 ib_va, u64 match_tex0_va,
@@ -87,34 +108,44 @@ void StartPairCapture(PairTargetKind kind, u32 idx_cnt, u64 vb0_va, u64 ib_va, u
     }
     auto& s = BbSettings::Get();
     std::scoped_lock lk{g_pair_mutex};
-    // If a prior capture was in flight, restore its original flag first.
+    // If a prior capture was in flight, restore all of its temporary overrides first.
     if (g_pair_capture_active.load(std::memory_order_relaxed)) {
-        if (g_pair_state.kind == PairTargetKind::StaticGbufMdi) {
-            s.dbg_gbuf_mdi_force_legacy.store(g_pair_state.restore_prev_force_legacy,
-                                              std::memory_order_relaxed);
-        } else if (g_pair_state.kind == PairTargetKind::SkinnedGbufMdi) {
-            s.dbg_skin_gbuf_force_legacy.store(g_pair_state.restore_prev_force_legacy,
-                                               std::memory_order_relaxed);
-        }
+        RestorePairCaptureOverridesLocked(s, g_pair_state);
     }
-    const bool prev_fl = (kind == PairTargetKind::StaticGbufMdi)
-                             ? s.dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed)
-                             : s.dbg_skin_gbuf_force_legacy.load(std::memory_order_relaxed);
+    const bool want_gbuf_fl =
+        (kind == PairTargetKind::StaticGbufMdi || kind == PairTargetKind::ShadowPass);
+    const bool want_skin_fl =
+        (kind == PairTargetKind::SkinnedGbufMdi || kind == PairTargetKind::ShadowPass);
+    const bool want_shadow_fl =
+        (kind == PairTargetKind::StaticGbufMdi || kind == PairTargetKind::SkinnedGbufMdi ||
+         kind == PairTargetKind::LegacyGbuf);
+
     g_pair_state = PairCaptureState{};
     g_pair_state.kind = kind;
     g_pair_state.idx_cnt = idx_cnt;
     g_pair_state.vb0_va = vb0_va;
     g_pair_state.ib_va = ib_va;
     g_pair_state.match_tex0_va = match_tex0_va;
-    g_pair_state.restore_prev_force_legacy = prev_fl;
+    g_pair_state.touched_gbuf = want_gbuf_fl;
+    g_pair_state.touched_skin = want_skin_fl;
+    g_pair_state.touched_shadow = want_shadow_fl;
+    g_pair_state.restore_gbuf_fl = s.dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed);
+    g_pair_state.restore_skin_fl = s.dbg_skin_gbuf_force_legacy.load(std::memory_order_relaxed);
+    g_pair_state.restore_shadow_fl =
+        s.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed);
     g_pair_state.frames_remaining = 10u;
     g_pair_state.frames_elapsed = 0u;
     g_pair_state.mdi_report = std::move(mdi_report);
     g_pair_result_ready.store(false, std::memory_order_relaxed);
-    if (kind == PairTargetKind::StaticGbufMdi) {
+
+    if (want_gbuf_fl) {
         s.dbg_gbuf_mdi_force_legacy.store(true, std::memory_order_relaxed);
-    } else {
+    }
+    if (want_skin_fl) {
         s.dbg_skin_gbuf_force_legacy.store(true, std::memory_order_relaxed);
+    }
+    if (want_shadow_fl) {
+        s.dbg_draw_force_legacy_shadows.store(true, std::memory_order_relaxed);
     }
     g_pair_capture_active.store(true, std::memory_order_release);
 }
@@ -134,7 +165,8 @@ bool ConsumePairCaptureResult(PairCaptureResult& out) noexcept {
 }
 
 std::string FormatLegacyDrawReport(const LegacyDrawDetail& ldet, int ordinal, u16 csm_h, u8 csm_c,
-                                   u16 loc_h, u16 loc_r, u8 loc_c, const char* match_tag) {
+                                   u16 loc_h, u16 loc_r, u8 loc_c, const char* match_tag,
+                                   const char* prefix) {
     static constexpr const char* kCullNames[4] = {"None", "Front", "Back", "Front+Back"};
     static constexpr const char* kEqNames[3] = {"MISMATCH", "EQ", "NA"};
     static constexpr const char* kCmpNames[8] = {"Never",   "Less", "Eq",  "LEq",
@@ -143,27 +175,27 @@ std::string FormatLegacyDrawReport(const LegacyDrawDetail& ldet, int ordinal, u1
     out.reserve(2048u);
     char line[512];
     const char* mtag = (match_tag && match_tag[0]) ? match_tag : "";
+    const char* pfx = (prefix && prefix[0]) ? prefix : "LegacyDrawBisect";
     std::snprintf(
         line, sizeof(line),
-        "[LegacyDrawBisect] #%d idx=%u inst=%u | %ux%u [%u MRT D=%u S=%u proxy=%u] | cull=%s%s\n"
-        "  [LegacyDrawBisect] Shaders VS=%016llx PS=%016llx HS=%016llx DS=%016llx GS=%016llx\n",
-        ordinal, ldet.idx_cnt, ldet.inst_cnt, unsigned(ldet.w), unsigned(ldet.h),
+        "[%s] #%d idx=%u inst=%u | %ux%u [%u MRT D=%u S=%u proxy=%u] | cull=%s%s\n"
+        "  [%s] Shaders VS=%016llx PS=%016llx HS=%016llx DS=%016llx GS=%016llx\n",
+        pfx, ordinal, ldet.idx_cnt, ldet.inst_cnt, unsigned(ldet.w), unsigned(ldet.h),
         unsigned(ldet.mrt), ldet.has_depth ? 1u : 0u, ldet.has_stencil ? 1u : 0u,
-        ldet.proxy_active ? 1u : 0u, kCullNames[ldet.cull & 3u], mtag,
+        ldet.proxy_active ? 1u : 0u, kCullNames[ldet.cull & 3u], mtag, pfx,
         static_cast<unsigned long long>(ldet.vs), static_cast<unsigned long long>(ldet.ps),
         static_cast<unsigned long long>(ldet.hs), static_cast<unsigned long long>(ldet.ds),
         static_cast<unsigned long long>(ldet.gs));
     out += line;
     std::snprintf(
         line, sizeof(line),
-        "  [LegacyDrawBisect] State depth(en=%u wr=%u cmp=%s) "
+        "  [%s] State depth(en=%u wr=%u cmp=%s) "
         "stencil(en=%u ref=0x%02x wm=0x%02x cm=0x%02x) blend0=%u prim=%u\n",
-        ldet.depth_test ? 1u : 0u, ldet.depth_write ? 1u : 0u, kCmpNames[ldet.depth_cmp & 7u],
+        pfx, ldet.depth_test ? 1u : 0u, ldet.depth_write ? 1u : 0u, kCmpNames[ldet.depth_cmp & 7u],
         ldet.stencil_test ? 1u : 0u, unsigned(ldet.stencil_ref), unsigned(ldet.stencil_wmask),
         unsigned(ldet.stencil_cmask), ldet.blend0_enable ? 1u : 0u, unsigned(ldet.prim_type));
     out += line;
-    std::snprintf(line, sizeof(line),
-                  "  [LegacyDrawBisect] Geo idx=%s ib=0x%llx(%s) voff=%u",
+    std::snprintf(line, sizeof(line), "  [%s] Geo idx=%s ib=0x%llx(%s) voff=%u", pfx,
                   ldet.is_indexed ? "1" : "0", static_cast<unsigned long long>(ldet.ib_va),
                   ldet.ib_u32 ? "u32" : "u16", ldet.vertex_offset);
     out += line;
@@ -172,7 +204,8 @@ std::string FormatLegacyDrawReport(const LegacyDrawDetail& ldet, int ordinal, u1
                       static_cast<unsigned long long>(ldet.vb_va[vi]), ldet.vb_stride[vi]);
         out += line;
     }
-    out += "\n  [LegacyDrawBisect] Targets";
+    std::snprintf(line, sizeof(line), "\n  [%s] Targets", pfx);
+    out += line;
     for (u32 ci = 0u; ci < 8u; ++ci) {
         if (ldet.rt_va[ci] != 0u || ldet.rt_fmt[ci] != 0u) {
             std::snprintf(line, sizeof(line), " RT%u(va=0x%llx fmt=%u)", ci,
@@ -190,23 +223,38 @@ std::string FormatLegacyDrawReport(const LegacyDrawDetail& ldet, int ordinal, u1
         const auto& t = ldet.tex[ti];
         std::snprintf(
             line, sizeof(line),
-            "  [LegacyDrawBisect] t#%-2u va=0x%llx %ux%u df=%u nf=%u "
+            "  [%s] t#%-2u va=0x%llx %ux%u df=%u nf=%u "
             "srgb=%u type=%u mips=%u wr=%u dep=%u | bl=%u(d=%u live=%u "
             "rt=%u) tc_n=%u tc_fmt=%u eq=%s\n",
-            unsigned(t.slot_idx), static_cast<unsigned long long>(t.guest_va), t.width, t.height,
-            unsigned(t.data_fmt), unsigned(t.num_fmt), unsigned(t.is_srgb), unsigned(t.img_type),
-            unsigned(t.mip_count), unsigned(t.is_written), unsigned(t.is_depth),
-            unsigned(t.bl_slot), unsigned(t.bl_depth), unsigned(t.bl_live), unsigned(t.bl_rt),
-            unsigned(t.tc_overlaps), t.tc_vk_format,
+            pfx, unsigned(t.slot_idx), static_cast<unsigned long long>(t.guest_va), t.width,
+            t.height, unsigned(t.data_fmt), unsigned(t.num_fmt), unsigned(t.is_srgb),
+            unsigned(t.img_type), unsigned(t.mip_count), unsigned(t.is_written),
+            unsigned(t.is_depth), unsigned(t.bl_slot), unsigned(t.bl_depth), unsigned(t.bl_live),
+            unsigned(t.bl_rt), unsigned(t.tc_overlaps), t.tc_vk_format,
             kEqNames[t.bl_view_match < 3u ? t.bl_view_match : 2u]);
         out += line;
     }
     std::snprintf(line, sizeof(line),
-                  "  [LegacyDrawBisect] Shadow(idx=%u): CSM=%u (%s) | LocalShadow=%u (max %upx, %s)",
+                  "  [%s] Shadow(idx=%u): CSM=%u (%s) | LocalShadow=%u (max %upx, %s)", pfx,
                   ldet.idx_cnt, unsigned(csm_h), (csm_c < 4u) ? kCullNames[csm_c] : "-",
                   unsigned(loc_h), unsigned(loc_r), (loc_c < 4u) ? kCullNames[loc_c] : "-");
     out += line;
     return out;
+}
+
+void PublishLegacyRangeSnapshot(LegacyBisectRangeSnapshot snap) noexcept {
+    std::scoped_lock lk{g_legacy_range_mutex};
+    g_legacy_range = std::move(snap);
+}
+
+LegacyBisectRangeSnapshot SnapshotLegacyRangeGlobal() noexcept {
+    std::scoped_lock lk{g_legacy_range_mutex};
+    return g_legacy_range;
+}
+
+void ClearLegacyRangeSnapshot() noexcept {
+    std::scoped_lock lk{g_legacy_range_mutex};
+    g_legacy_range = {};
 }
 
 void PublishLegacyDrawDetail(const LegacyDrawDetail& detail) noexcept {
@@ -8521,16 +8569,7 @@ bool Rasterizer::CheckDebugDrawBisect(const GraphicsPipeline* pipeline, const Re
         std::scoped_lock lk{BbDrawBisect::g_pair_mutex};
         auto& pst = BbDrawBisect::g_pair_state;
         if (pst.frames_remaining > 0u && num_indices == pst.idx_cnt) {
-            if (is_csm) {
-                ++pst.csm_hits;
-                pst.csm_cull = cull_bits;
-            } else if (is_local) {
-                ++pst.local_hits;
-                if (w > pst.local_max_res) {
-                    pst.local_max_res = static_cast<u16>(std::min<u32>(w, 65535u));
-                }
-                pst.local_cull = cull_bits;
-            } else if (mrt >= 4u && w >= 640u && pst.best_score < 3u) {
+            auto compute_pair_match_score = [&]() -> u8 {
                 u64 vb0 = 0u;
                 const auto& fetch = pipeline->GetFetchShader();
                 if (fetch && !fetch->attributes.empty()) {
@@ -8552,14 +8591,40 @@ bool Rasterizer::CheckDebugDrawBisect(const GraphicsPipeline* pipeline, const Re
                         }
                     }
                 }
-                u8 score = 1u;
-                if (pst.vb0_va != 0u && vb0 == pst.vb0_va) {
-                    score = 3u;
-                } else if (pst.vb0_va == 0u && tex_hit) {
-                    score = 3u;
-                } else if (tex_hit) {
-                    score = 2u;
+                if ((pst.vb0_va != 0u && vb0 == pst.vb0_va) ||
+                    (pst.ib_va != 0u && ib_va == pst.ib_va)) {
+                    return 3u;
                 }
+                if (pst.vb0_va == 0u && pst.ib_va == 0u && tex_hit) {
+                    return 3u;
+                }
+                return tex_hit ? 2u : 1u;
+            };
+            if (is_csm || is_local) {
+                if (is_csm) {
+                    ++pst.csm_hits;
+                    pst.csm_cull = cull_bits;
+                } else {
+                    ++pst.local_hits;
+                    if (w > pst.local_max_res) {
+                        pst.local_max_res = static_cast<u16>(std::min<u32>(w, 65535u));
+                    }
+                    pst.local_cull = cull_bits;
+                }
+                if (pst.kind != BbDrawBisect::PairTargetKind::ShadowPass &&
+                    pst.best_shadow_score < 3u) {
+                    const u8 sh_score = compute_pair_match_score();
+                    if (sh_score > pst.best_shadow_score) {
+                        pst.best_shadow_score = sh_score;
+                        pst.best_shadow_detail = BuildLegacyDrawDetail(
+                            pipeline, state, 0u, num_indices, num_instances, cull_bits, is_indexed,
+                            ib_va, ib_u32, first_vertex);
+                    }
+                }
+            } else if (mrt >= 4u && w >= 640u &&
+                       pst.kind != BbDrawBisect::PairTargetKind::LegacyGbuf &&
+                       pst.best_score < 3u) {
+                const u8 score = compute_pair_match_score();
                 if (score > pst.best_score) {
                     pst.best_score = score;
                     pst.best_detail = BuildLegacyDrawDetail(
@@ -8732,21 +8797,31 @@ void Rasterizer::FinalizeDebugDrawBisectFrame() noexcept {
         if (pst.frames_remaining > 0u) {
             --pst.frames_remaining;
         }
-        const bool done = (pst.best_score >= 3u) ||
-                          (pst.best_score >= 2u && pst.frames_elapsed >= 2u) ||
-                          (pst.best_score >= 1u && pst.frames_remaining <= 5u) ||
-                          (pst.frames_remaining == 0u);
+        bool done = false;
+        if (pst.kind == BbDrawBisect::PairTargetKind::LegacyGbuf) {
+            done = (pst.best_shadow_score >= 3u) ||
+                   (pst.best_shadow_score >= 2u && pst.frames_elapsed >= 2u) ||
+                   (pst.best_shadow_score >= 1u && pst.frames_remaining <= 5u) ||
+                   (pst.frames_remaining == 0u);
+        } else if (pst.kind == BbDrawBisect::PairTargetKind::ShadowPass) {
+            done = (pst.best_score >= 3u) ||
+                   (pst.best_score >= 2u && pst.frames_elapsed >= 2u) ||
+                   (pst.best_score >= 1u && pst.frames_remaining <= 5u) ||
+                   (pst.frames_remaining == 0u);
+        } else {
+            done = (pst.best_score >= 3u &&
+                    (pst.best_shadow_score >= 3u || pst.frames_elapsed >= 2u)) ||
+                   (pst.best_score >= 2u && pst.frames_elapsed >= 3u) ||
+                   (pst.best_score >= 1u && pst.frames_remaining <= 5u) ||
+                   (pst.frames_remaining == 0u);
+        }
         if (done) {
-            if (pst.kind == BbDrawBisect::PairTargetKind::StaticGbufMdi) {
-                s.dbg_gbuf_mdi_force_legacy.store(pst.restore_prev_force_legacy,
-                                                  std::memory_order_relaxed);
-            } else if (pst.kind == BbDrawBisect::PairTargetKind::SkinnedGbufMdi) {
-                s.dbg_skin_gbuf_force_legacy.store(pst.restore_prev_force_legacy,
-                                                   std::memory_order_relaxed);
-            }
+            BbDrawBisect::RestorePairCaptureOverridesLocked(s, pst);
             BbDrawBisect::PairCaptureResult res{};
             res.matched = (pst.best_score > 0u && pst.best_detail.valid);
             res.match_score = pst.best_score;
+            res.shadow_matched = (pst.best_shadow_score > 0u && pst.best_shadow_detail.valid);
+            res.shadow_match_score = pst.best_shadow_score;
             res.kind = pst.kind;
             res.target_idx_cnt = pst.idx_cnt;
             res.csm_hits = pst.csm_hits;
@@ -8756,6 +8831,7 @@ void Rasterizer::FinalizeDebugDrawBisectFrame() noexcept {
             res.local_cull = pst.local_cull;
             res.mdi_report = std::move(pst.mdi_report);
             res.legacy_detail = pst.best_detail;
+            res.shadow_detail = pst.best_shadow_detail;
             BbDrawBisect::g_pair_result = std::move(res);
             BbDrawBisect::g_pair_result_ready.store(true, std::memory_order_release);
             BbDrawBisect::g_pair_capture_active.store(false, std::memory_order_release);
@@ -8783,6 +8859,7 @@ void Rasterizer::FinalizeDebugDrawBisectFrame() noexcept {
             dbg_bisect_detail_captured = false;
             dbg_bisect_ps_tex_count = 0u;
             BbDrawBisect::ClearLegacyDrawDetail();
+            BbDrawBisect::ClearLegacyRangeSnapshot();
             BbDrawBisect::ClearPinnedDraws();
             dbg_bisect_pin_epoch = BbDrawBisect::PinnedDrawsEpoch();
         }
@@ -8858,6 +8935,37 @@ void Rasterizer::FinalizeDebugDrawBisectFrame() noexcept {
     }
 
     s.dbg_draw_total.store(static_cast<int>(dbg_bisect_table_count), std::memory_order_relaxed);
+    if (skip_min >= 1 && skip_max > skip_min && dbg_bisect_table_count > 0u) {
+        const u32 lo = std::clamp<u32>(static_cast<u32>(skip_min), 1u, dbg_bisect_table_count);
+        const u32 hi = std::clamp<u32>(static_cast<u32>(skip_max), lo, dbg_bisect_table_count);
+        const u32 span = (hi - lo) + 1u;
+        const u32 take =
+            std::min<u32>(span, static_cast<u32>(BbDrawBisect::kMaxLegacyBisectRangeDraws));
+        BbDrawBisect::LegacyBisectRangeSnapshot rsnap{};
+        rsnap.total_visible = dbg_bisect_table_count;
+        rsnap.range_min = lo;
+        rsnap.range_max = hi;
+        rsnap.truncated = (span > static_cast<u32>(BbDrawBisect::kMaxLegacyBisectRangeDraws));
+        rsnap.draws.reserve(take);
+        for (u32 off = 0u; off < take; ++off) {
+            const u32 ord = lo + off;
+            const auto& e = dbg_bisect_table[ord - 1u];
+            rsnap.draws.push_back(BbDrawBisect::LegacyBisectRangeEntry{
+                .ordinal = ord,
+                .idx_cnt = e.idx_cnt,
+                .inst_cnt = e.inst_cnt,
+                .w = e.w,
+                .h = e.h,
+                .mrt = e.mrt,
+                .cull = e.cull,
+                .vs = e.vs,
+                .ps = e.ps,
+            });
+        }
+        BbDrawBisect::PublishLegacyRangeSnapshot(std::move(rsnap));
+    } else {
+        BbDrawBisect::ClearLegacyRangeSnapshot();
+    }
     if (skip_min >= 1 && static_cast<u32>(skip_min) <= dbg_bisect_table_count) {
         const auto& sel = dbg_bisect_table[static_cast<u32>(skip_min - 1)];
         s.dbg_sel_vs.store(sel.vs, std::memory_order_relaxed);

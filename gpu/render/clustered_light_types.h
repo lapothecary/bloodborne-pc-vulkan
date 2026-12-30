@@ -259,8 +259,8 @@ struct alignas(16) GpuClusterShadePushConstants {
     uint32_t reserved0{0u};
     float z_near{0.1f};
     float inv_log_far_over_near{1.0f / 7.8477625f};
-    float pad0{0.0f};
-    float pad1{0.0f};
+    float jitter_ndc_x{0.0f}; // -2*jx / render_w (un-jitters clip_x for jittered G-Buffer depth)
+    float jitter_ndc_y{0.0f}; // +2*jy / render_h (un-jitters D3D clip_y_d3d for jittered depth)
 };
 static_assert(sizeof(GpuClusterShadePushConstants) == 48u);
 

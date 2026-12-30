@@ -2258,7 +2258,16 @@ void Rasterizer::DrawCsmDynamicOverlay(const GraphicsPipeline* pipeline,
 
     const auto& vps = scheduler.GetDynamicState().CurrentViewports();
     const u32 y_flip = (!vps.empty() && vps[0].height < 0.0f) ? 1u : 0u;
+    const auto jit = (upscaler && upscaler->Enabled()) ? upscaler->Jitter()
+                                                       : std::array<float, 2>{0.0f, 0.0f};
+    const auto jit_sz = (scene_targets && scene_targets->Reduced())
+                            ? scene_targets->Size()
+                            : SceneResolution::Size{active_state.width, active_state.height};
     Shader::PushData ov_push = push_data;
+    ov_push.xoffset = (jit_sz.width > 0u) ? (-2.0f * jit[0] / float(jit_sz.width)) : 0.0f;
+    ov_push.yoffset = (jit_sz.height > 0u)
+                          ? ((y_flip != 0u ? +2.0f : -2.0f) * jit[1] / float(jit_sz.height))
+                          : 0.0f;
     ov_push.buf_offsets[32] = static_cast<u8>(runtime.CsmDynamicActiveQuadMask() & 0x0Cu);
     ov_push.buf_offsets[33] = static_cast<u8>(y_flip);
 
@@ -2309,9 +2318,38 @@ bool Rasterizer::PrepareCsmNormalShadow(const GraphicsPipeline* pipeline,
         nrm_img->info.size.height != cb0_img.info.size.height) {
         return false;
     }
+    const bool was_rendering = scheduler.IsRendering();
+    vk::ImageView resolved_nrm_view = csm_gbuf_normal_view;
+    bool nrm_is_proxy =
+        scene_targets && scene_targets->OwnsView(nrm_img->image_uid, resolved_nrm_view);
+    if (!nrm_is_proxy && scene_targets && scene_targets->ProxyCurrent(*nrm_img, 0u, 1u)) {
+        VideoCore::ImageViewInfo n_vi{};
+        n_vi.type = Gcn::ImageType::Color2D;
+        n_vi.format = nrm_img->info.pixel_format;
+        n_vi.range = VideoCore::SubresourceRange{
+            .base = {.level = 0u, .layer = 0u},
+            .extent = {.levels = 1u, .layers = 1u},
+        };
+        n_vi.is_storage = false;
+        if (const auto n_proxy = scene_targets->SampleProxy(*nrm_img, n_vi);
+            n_proxy && n_proxy->view) {
+            resolved_nrm_view = n_proxy->view;
+            csm_gbuf_normal_view = resolved_nrm_view;
+            nrm_is_proxy = true;
+        }
+    }
+    if (nrm_is_proxy) {
+        const vk::ImageLayout proxy_layout = scene_targets->PrepareSample(*nrm_img, 0u);
+        if (was_rendering && !scheduler.IsRendering()) {
+            out_flushed_barrier = true;
+        }
+        csm_normal_view = resolved_nrm_view;
+        csm_normal_layout = proxy_layout;
+        return true;
+    }
     bool owns_view = false;
     for (const auto vid : nrm_img->backing->image_view_ids) {
-        if (*texture_cache.GetImageView(vid).image_view == csm_gbuf_normal_view) {
+        if (*texture_cache.GetImageView(vid).image_view == resolved_nrm_view) {
             owns_view = true;
             break;
         }
@@ -2326,7 +2364,7 @@ bool Rasterizer::PrepareCsmNormalShadow(const GraphicsPipeline* pipeline,
         runtime.FlushBarriers();
         out_flushed_barrier = true;
     }
-    csm_normal_view = csm_gbuf_normal_view;
+    csm_normal_view = resolved_nrm_view;
     csm_normal_layout = nrm_img->backing->state.layout;
     return true;
 }
@@ -2408,11 +2446,20 @@ bool Rasterizer::DrawCsmNormalShadow(const GraphicsPipeline* pipeline,
 
     const auto& vps = scheduler.GetDynamicState().CurrentViewports();
     const u32 y_flip = (!vps.empty() && vps[0].height < 0.0f) ? 1u : 0u;
+    const auto jit = (upscaler && upscaler->Enabled()) ? upscaler->Jitter()
+                                                       : std::array<float, 2>{0.0f, 0.0f};
+    const auto jit_sz = (scene_targets && scene_targets->Reduced())
+                            ? scene_targets->Size()
+                            : SceneResolution::Size{active_state.width, active_state.height};
     constexpr int kWorldMm = 22;
     constexpr int kTexelX10 = 22;
     constexpr int kMode = 0;
 
     Shader::PushData csm_push = push_data;
+    csm_push.xoffset = (jit_sz.width > 0u) ? (-2.0f * jit[0] / float(jit_sz.width)) : 0.0f;
+    csm_push.yoffset = (jit_sz.height > 0u)
+                           ? ((y_flip != 0u ? +2.0f : -2.0f) * jit[1] / float(jit_sz.height))
+                           : 0.0f;
     csm_push.buf_offsets[32] = static_cast<u8>(csm_dyn_mask);
     csm_push.buf_offsets[33] = static_cast<u8>(y_flip);
     csm_push.buf_offsets[34] = static_cast<u8>(1 + kWorldMm);
@@ -4237,6 +4284,13 @@ void Rasterizer::TryExecuteClusteredLightShadeAfterIbl(const vk::ImageView ps_im
     in.viewport_y_flip = y_flip;
     in.target_w = active_state.width;
     in.target_h = active_state.height;
+    const auto cl_jit = (upscaler && upscaler->Enabled()) ? upscaler->Jitter()
+                                                          : std::array<float, 2>{0.0f, 0.0f};
+    const auto cl_sz = (scene_targets && scene_targets->Reduced())
+                           ? scene_targets->Size()
+                           : SceneResolution::Size{active_state.width, active_state.height};
+    in.jitter_ndc_x = (cl_sz.width > 0u) ? (-2.0f * cl_jit[0] / float(cl_sz.width)) : 0.0f;
+    in.jitter_ndc_y = (cl_sz.height > 0u) ? (+2.0f * cl_jit[1] / float(cl_sz.height)) : 0.0f;
 
     if (clustered_light_pass->ExecuteShade(in)) {
         // Stayed inside ps_3fe9e964's open 2-MRT RenderPass, but bound a native graphics pipeline

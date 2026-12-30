@@ -3,7 +3,9 @@
 // binding helper thread.
 
 #include "bbport_button_prompts.h"
+#include "bbport_settings.h"
 #include "cp/cp_diagnostics.h"
+#include "render/bb_draw_bisect.h"
 #include "render/raster_internal.h"
 #include "render/vk_fire_heat_haze.h"
 #include "render/vk_portrait_studio.h"
@@ -190,6 +192,8 @@ bool Rasterizer::BindHelperWanted() {
 bool Rasterizer::HelperEligible(const Pipeline* pipeline) const {
     if (pipeline->IsCompute() || !bind_helper.Available() || FrameCapture::Active() ||
         ui_pass_started || !native_srv_fast_cache || !native_sampler_cache ||
+        BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed) ||
+        BbDrawBisect::g_pair_capture_active.load(std::memory_order_relaxed) ||
         BbToggle::Disabled(BbToggle::TextureBindHelper) ||
         BbToggle::Disabled(BbToggle::TextureBindingMemo) ||
         BbToggle::Disabled(BbToggle::TextureSetMemo) ||
@@ -477,6 +481,10 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     }
 
     // Bind resource buffers and textures.
+    if (BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed) ||
+        BbDrawBisect::g_pair_capture_active.load(std::memory_order_relaxed)) [[unlikely]] {
+        dbg_bisect_ps_tex_count = 0u;
+    }
     Shader::Backend::Bindings binding{};
     push_data = MakeUserData(Regs());
     if (!bind_helper.Available() || !HelperEligible(pipeline)) [[likely]] {

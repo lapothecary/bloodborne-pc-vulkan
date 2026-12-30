@@ -1264,6 +1264,8 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
     pc.inv_log_far_over_near = (active_depth_params_.log_far_over_near > 1e-6f)
                                    ? (1.0f / active_depth_params_.log_far_over_near)
                                    : 0.0f;
+    pc.jitter_ndc_x = in.jitter_ndc_x;
+    pc.jitter_ndc_y = in.jitter_ndc_y;
 
     // Inline markers ONLY: we are inside `ps_3fe9e964`'s already-open 2-MRT HDR RenderPass, so
     // neither `HudMarkPass` nor `prof->Mark` may call `scheduler.EndRendering()` before `draw()`.

@@ -28,7 +28,9 @@ void main() {
     uint y_flip = (push_data.buf_offsets2.x >> 8u) & 1u;
     float ny = (y_flip != 0u) ? (1.0 - uv.y * 2.0) : (uv.y * 2.0 - 1.0);
     vec2 ndc = vec2(uv.x * 2.0 - 1.0, ny);
-    out_attr0 = vec4(ndc, 0.0, 1.0);
+    // Un-jitter screen NDC for world/CSM reconstruction from jittered G-Buffer depth
+    // (`push_data.xoffset/yoffset` carry `(-2*jx/W, ±2*jy/H)` while `uv` & `gl_Position` stay exact).
+    out_attr0 = vec4(ndc + vec2(push_data.xoffset, push_data.yoffset), 0.0, 1.0);
     out_attr1 = vec4(uv, 0.0, 1.0);
     gl_Position = vec4(ndc, 0.0, 1.0);
 }
