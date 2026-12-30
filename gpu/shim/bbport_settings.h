@@ -776,6 +776,7 @@ struct Values {
     std::atomic<int> player_name_display{1};  ///< 0 = Character Name, 1 = Online ID (CSOptionsData::player_name_display)
     std::atomic<int> game_text_language{-1};  ///< -1 = auto, or 0..20 index in GAME_LANGUAGES
     std::atomic<int> game_voice_language{-1}; ///< -1 = auto, or 0..7 index in GAME_LANGUAGES
+    std::atomic<int> launcher_game_lang{-1};  ///< -1 = unset, or 0..20 mapped from launcher_lang
 
     // --- Yharnam Together Seamless Co-op HUD Settings (persisted in bbport.ini) ---------------
     std::atomic<bool> compass{true};

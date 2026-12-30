@@ -1626,6 +1626,20 @@ bool IsSupportedLauncherLang(const std::string& lang) {
     return false;
 }
 
+std::string LauncherLangToGameCode(const std::string& lang) {
+    struct MapEntry { const char* ui; const char* game; };
+    static constexpr MapEntry kMap[] = {
+        {"en", "enus"},   {"ru", "ruru"},   {"de", "dede"},   {"fr", "frfr"},
+        {"es", "eses"},   {"it", "itit"},   {"pt-BR", "ptbr"},{"pt-PT", "ptpt"},
+        {"pl", "plpl"},   {"tr", "trtr"},   {"ja", "jajp"},   {"ko", "kokr"},
+        {"zh-CN", "zhcn"},{"zh-TW", "zhtw"},
+    };
+    for (const auto& e : kMap) {
+        if (lang == e.ui) return e.game;
+    }
+    return {};
+}
+
 int GameLangCodeToOrbis(const std::string& code) {
     struct MapEntry { const char* code; int orbis; };
     static constexpr MapEntry kMap[] = {
@@ -1675,6 +1689,28 @@ bool LauncherBridge::LaunchGameProcess() const {
     std::vector<std::pair<std::string, std::string>> debug_env;
     if (ReadIniValue("launcher_debug_env_enabled", "1") != "0") {
         debug_env = ParseDebugEnvText(ReadDebugEnvRaw()).valid_overrides;
+    }
+
+    // Ensure BB_LANGUAGE matches the active game text language (or follows launcher_lang when Auto),
+    // unless the user explicitly forced BB_LANGUAGE in Debug Launch Env.
+    bool has_debug_lang = false;
+    for (const auto& [k, _] : debug_env) {
+        if (k == "BB_LANGUAGE") {
+            has_debug_lang = true;
+            break;
+        }
+    }
+    if (!has_debug_lang) {
+        std::string effective_game_lang = NormalizeGameTextLang(ReadIniValue("game_text_language", "auto"));
+        if (effective_game_lang == "auto") {
+            const std::string ui_lang = ReadIniValue("launcher_lang", "");
+            if (IsSupportedLauncherLang(ui_lang)) {
+                effective_game_lang = LauncherLangToGameCode(ui_lang);
+            }
+        }
+        if (!effective_game_lang.empty() && effective_game_lang != "auto") {
+            debug_env.emplace_back("BB_LANGUAGE", std::to_string(GameLangCodeToOrbis(effective_game_lang)));
+        }
     }
 
 #ifdef _WIN32
@@ -2824,7 +2860,14 @@ std::string LauncherBridge::HandleCommand(const std::string& action, const std::
     }
     if (action == "setUiPref") {
         const std::string lang = ExtractJsonField(payload, "lang");
-        if (IsSupportedLauncherLang(lang)) WriteIniValue("launcher_lang", lang);
+        if (IsSupportedLauncherLang(lang)) {
+            WriteIniValue("launcher_lang", lang);
+            const std::string game_code = LauncherLangToGameCode(lang);
+            if (!game_code.empty()) {
+                WriteIniValue("game_text_language", game_code);
+                WriteIniValue("language", std::to_string(GameLangCodeToOrbis(game_code)));
+            }
+        }
         const std::string sfx = ExtractJsonField(payload, "sfxEnabled");
         if (sfx == "true" || sfx == "false") WriteIniValue("launcher_sfx", sfx == "true" ? "1" : "0");
         const std::string vol = ExtractJsonField(payload, "sfxVolume");

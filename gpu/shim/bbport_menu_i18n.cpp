@@ -103,6 +103,10 @@ int ActiveGameLang() noexcept {
     if (cfg >= 0 && cfg < kLangCount) {
         return cfg;
     }
+    const int lcfg = BbSettings::Get().launcher_game_lang.load(std::memory_order_relaxed);
+    if (lcfg >= 0 && lcfg < kLangCount) {
+        return lcfg;
+    }
     if (const char* env = std::getenv("BB_LANGUAGE")) {
         if (*env) {
             return BbSettings::OrbisToGameLanguage(std::atoi(env));

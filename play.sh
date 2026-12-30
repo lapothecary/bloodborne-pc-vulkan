@@ -189,6 +189,15 @@ fi
 export BB_SKIP_NETWORK_CHOICE="${BB_SKIP_NETWORK_CHOICE:-$(ini_val skip_network_choice 1)}"
 if [[ -z ${BB_LANGUAGE:-} ]]; then
     _gtl="$(ini_val game_text_language auto)"
+    if [[ -z "$_gtl" || "$_gtl" == "auto" ]]; then
+        _ll="$(ini_val launcher_lang "")"
+        case "$_ll" in
+            en) _gtl=enus ;; ru) _gtl=ruru ;; de) _gtl=dede ;; fr) _gtl=frfr ;;
+            es) _gtl=eses ;; it) _gtl=itit ;; pt-BR|pt-br) _gtl=ptbr ;; pt-PT|pt-pt) _gtl=ptpt ;;
+            pl) _gtl=plpl ;; tr) _gtl=trtr ;; ja) _gtl=jajp ;; ko) _gtl=kokr ;;
+            zh-CN|zh-cn) _gtl=zhcn ;; zh-TW|zh-tw) _gtl=zhtw ;;
+        esac
+    fi
     case "$_gtl" in
         jajp) _bb_lang=0 ;;  enus) _bb_lang=1 ;;  frfr) _bb_lang=2 ;;  eses) _bb_lang=3 ;;
         dede) _bb_lang=4 ;;  itit) _bb_lang=5 ;;  nlnl) _bb_lang=6 ;;  ptpt) _bb_lang=7 ;;
