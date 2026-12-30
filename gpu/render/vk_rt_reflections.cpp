@@ -999,8 +999,22 @@ bool VkRtReflectionsPass::EnsurePipelines() {
         }
     };
 
+    const u32 omm_spec_val = instance_.IsOpacityMicromapSupported() ? 1u : 0u;
+    const vk::SpecializationMapEntry omm_spec_entry{
+        .constantID = 7u,
+        .offset = 0u,
+        .size = sizeof(u32),
+    };
+    const vk::SpecializationInfo omm_spec_info{
+        .mapEntryCount = 1u,
+        .pMapEntries = &omm_spec_entry,
+        .dataSize = sizeof(u32),
+        .pData = &omm_spec_val,
+    };
+
     auto make_cs = [&](std::span<const u32> spv, vk::PipelineLayout layout,
-                       const char* name) -> vk::UniquePipeline {
+                       const char* name,
+                       const vk::SpecializationInfo* spec = nullptr) -> vk::UniquePipeline {
         vk::UniqueShaderModule mod(CompileSPV(spv, dev), dev);
         auto res = dev.createComputePipelineUnique(
             {},
@@ -1010,7 +1024,8 @@ bool VkRtReflectionsPass::EnsurePipelines() {
                              : vk::PipelineCreateFlags{},
                 .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
                           .module = *mod,
-                          .pName = "main"},
+                          .pName = "main",
+                          .pSpecializationInfo = spec},
                 .layout = layout,
             });
         if (res.result != vk::Result::eSuccess) {
@@ -1030,9 +1045,10 @@ bool VkRtReflectionsPass::EnsurePipelines() {
     ssr_pipe_ = make_cs(RT_REFL_SSR_COMP, *ssr_pipe_layout_, "RTRefl:SSR");
     trace_opaque_pipe_ =
         make_cs(RT_REFL_TRACE_OPAQUE_COMP, *trace_pipe_layout_, "RTRefl:TraceOpaque");
-    trace_cutout_pipe_ =
-        make_cs(RT_REFL_TRACE_CUTOUT_COMP, *trace_pipe_layout_, "RTRefl:TraceCutout");
-    shade_pipe_ = make_cs(RT_REFL_SHADE_COMP, *shade_pipe_layout_, "RTRefl:ShadeOff");
+    trace_cutout_pipe_ = make_cs(RT_REFL_TRACE_CUTOUT_COMP, *trace_pipe_layout_,
+                                 "RTRefl:TraceCutout", &omm_spec_info);
+    shade_pipe_ =
+        make_cs(RT_REFL_SHADE_COMP, *shade_pipe_layout_, "RTRefl:ShadeOff", &omm_spec_info);
     temporal_pipe_ = make_cs(RT_REFL_TEMPORAL_COMP, *temporal_pipe_layout_, "RTRefl:Temporal");
     atrous_pipe_ = make_cs(RT_REFL_ATROUS_COMP, *atrous_pipe_layout_, "RTRefl:ATrous");
     sky_cap_pipe_ = make_cs(RT_REFL_SKY_CAPTURE_COMP, *sky_cap_pipe_layout_, "RTRefl:SkyCap");

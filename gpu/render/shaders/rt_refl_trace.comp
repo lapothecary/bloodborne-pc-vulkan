@@ -583,7 +583,7 @@ void main() {
             rayQueryEXT rq;
 #if RT_REFL_USE_CUTOUT
             rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsNoneEXT, 0x0Fu,
-                                  P_orig, 0.025, R_ws, u.tunings.y);
+                                  P_orig, rt_omm_ray_tmin(0.025), R_ws, u.tunings.y);
             while (rayQueryProceedEXT(rq)) {
                 if (rayQueryGetIntersectionTypeEXT(rq, false) ==
                     gl_RayQueryCandidateIntersectionTriangleEXT) {

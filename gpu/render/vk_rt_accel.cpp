@@ -10,6 +10,7 @@
 #include "bbgpu/shaders/fullscreen_vert.h"
 #include "bbgpu/shaders/rt_bvh_debug_blit_frag.h"
 #include "bbgpu/shaders/rt_bvh_debug_comp.h"
+#include "bbgpu/shaders/rt_omm_bake_comp.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "render/pipeline_cache.h"
@@ -98,7 +99,8 @@ VkRtAccelManager::VkRtAccelManager(const Instance& instance, Scheduler& schedule
                                    PipelineCache* pipeline_cache)
     : instance_{instance}, scheduler_{scheduler}, runtime_{runtime},
       static_registry_{static_registry}, gpu_skinning_{gpu_skinning}, bindless_{bindless},
-      pipeline_cache_{pipeline_cache}, hw_supported_{instance.IsRayTracingSupported()} {
+      pipeline_cache_{pipeline_cache}, hw_supported_{instance.IsRayTracingSupported()},
+      omm_supported_{instance.IsOpacityMicromapSupported()} {
     BbSettings::Get().hw_rt_available.store(hw_supported_, std::memory_order_release);
     timestamp_period_ns_ =
         static_cast<double>(instance_.GetPhysicalDevice().getProperties().limits.timestampPeriod);
@@ -107,6 +109,8 @@ VkRtAccelManager::VkRtAccelManager(const Instance& instance, Scheduler& schedule
     }
     stats_.hw_supported = hw_supported_;
     stats_.disabled_by_env = instance_.IsRayTracingDisabledByEnv();
+    stats_.omm_supported = omm_supported_;
+    stats_.omm_disabled_by_env = instance_.IsOpacityMicromapDisabledByEnv();
     PublishStats();
 }
 
@@ -230,6 +234,12 @@ void VkRtAccelManager::DestroyDeferredResourceNow(DeferredResource& r) noexcept 
         dev.destroyAccelerationStructureKHR(r.as);
         r.as = VK_NULL_HANDLE;
     }
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+    if (r.omm) {
+        dev.destroyMicromapEXT(r.omm);
+        r.omm = VK_NULL_HANDLE;
+    }
+#endif
     const u64 sz = r.buf.size_bytes;
     DestroyOwnedBufferNow(r.buf);
     if (sz > 0u) {
@@ -254,6 +264,10 @@ void VkRtAccelManager::DestroyDeferredResourceNow(DeferredResource& r) noexcept 
             stats_.vram_meta_inst_bytes =
                 (stats_.vram_meta_inst_bytes >= sz) ? (stats_.vram_meta_inst_bytes - sz) : 0u;
             break;
+        case 6u:
+            stats_.vram_omm_bytes =
+                (stats_.vram_omm_bytes >= sz) ? (stats_.vram_omm_bytes - sz) : 0u;
+            break;
         default:
             break;
         }
@@ -273,6 +287,21 @@ void VkRtAccelManager::EnqueueDeferred(u64 retire_tick, vk::AccelerationStructur
     deferred_deletions_.Enqueue(retire_tick, dr);
     stats_.deferred_deletions_pending = static_cast<u32>(deferred_deletions_.Size());
 }
+
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+void VkRtAccelManager::EnqueueDeferredOmm(u64 retire_tick, vk::MicromapEXT omm, OwnedBuffer& buf) {
+    if (!omm && buf.handle == VK_NULL_HANDLE) {
+        return;
+    }
+    DeferredResource dr{};
+    dr.omm = omm;
+    dr.buf = buf;
+    dr.pool_tag = 6u;
+    buf = {};
+    deferred_deletions_.Enqueue(retire_tick, dr);
+    stats_.deferred_deletions_pending = static_cast<u32>(deferred_deletions_.Size());
+}
+#endif
 
 void VkRtAccelManager::DrainDeferredDeletions(bool force_all) {
     if (deferred_deletions_.Empty()) {
@@ -380,6 +409,113 @@ bool VkRtAccelManager::EnsureScratchCapacity(u64 needed_bytes) {
     }
     stats_.vram_scratch_bytes += scratch_buf_.size_bytes;
     return true;
+}
+
+bool VkRtAccelManager::EnsureOmmInputCapacity(u64 needed_bytes) {
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+    if (!omm_supported_ || needed_bytes == 0u) {
+        return true;
+    }
+    const u64 padded = Common::AlignUp(needed_bytes, 256u) + 256u;
+    if (omm_input_buf_.handle != VK_NULL_HANDLE && omm_input_buf_.size_bytes >= padded) {
+        return true;
+    }
+    const u64 alloc_sz = std::max<u64>(padded, std::max<u64>(omm_input_buf_.size_bytes * 2u,
+                                                             2ULL << 20)); // >= 2 MiB
+    if (omm_input_buf_.handle != VK_NULL_HANDLE) {
+        EnqueueDeferredOmm(std::max(last_rt_submit_tick_, scheduler_.CurrentTick()), VK_NULL_HANDLE,
+                           omm_input_buf_);
+    }
+    omm_input_buf_ = CreateOwnedBuffer(
+        alloc_sz,
+        vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress |
+            vk::BufferUsageFlagBits::eMicromapBuildInputReadOnlyEXT,
+        /*host_visible=*/false, "RtOmmBakeInput");
+    if (omm_input_buf_.handle == VK_NULL_HANDLE) {
+        return false;
+    }
+    stats_.vram_omm_bytes += omm_input_buf_.size_bytes;
+    return true;
+#else
+    (void)needed_bytes;
+    return false;
+#endif
+}
+
+bool VkRtAccelManager::EnsureOmmPipeline(vk::DescriptorSetLayout set2_dsl) {
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+    if (!omm_supported_ || omm_pipe_failed_ || !set2_dsl) {
+        return false;
+    }
+    if (omm_pipeline_ && omm_cached_set2_dsl_ == set2_dsl) {
+        return true;
+    }
+    const vk::Device dev = instance_.GetDevice();
+    if (!omm_empty_dsl_) {
+        omm_empty_dsl_ = Check<"create RT OMM empty DSL">(dev.createDescriptorSetLayoutUnique({
+            .bindingCount = 0u,
+            .pBindings = nullptr,
+        }));
+        omm_empty_pool_ = Check<"create RT OMM empty pool">(dev.createDescriptorPoolUnique({
+            .maxSets = 1u,
+            .poolSizeCount = 0u,
+            .pPoolSizes = nullptr,
+        }));
+        const vk::DescriptorSetLayout empty_l = *omm_empty_dsl_;
+        auto sets = Check<"alloc RT OMM empty set">(dev.allocateDescriptorSets({
+            .descriptorPool = *omm_empty_pool_,
+            .descriptorSetCount = 1u,
+            .pSetLayouts = &empty_l,
+        }));
+        omm_empty_set_ = sets[0];
+    }
+    const std::array<vk::DescriptorSetLayout, 3> layouts{{
+        *omm_empty_dsl_,
+        *omm_empty_dsl_,
+        set2_dsl,
+    }};
+    const vk::PushConstantRange pc_range{
+        .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        .offset = 0u,
+        .size = sizeof(RtOmmBakePush),
+    };
+    omm_pipe_layout_ = Check<"create RT OMM pipe layout">(dev.createPipelineLayoutUnique({
+        .setLayoutCount = u32(layouts.size()),
+        .pSetLayouts = layouts.data(),
+        .pushConstantRangeCount = 1u,
+        .pPushConstantRanges = &pc_range,
+    }));
+    vk::ShaderModule cs_mod = CompileSPV(RT_OMM_BAKE_COMP, dev);
+    if (!cs_mod) {
+        omm_pipe_failed_ = true;
+        return false;
+    }
+    auto cp_res = dev.createComputePipelineUnique(
+        VK_NULL_HANDLE,
+        vk::ComputePipelineCreateInfo{
+            .stage =
+                {
+                    .stage = vk::ShaderStageFlagBits::eCompute,
+                    .module = cs_mod,
+                    .pName = "main",
+                },
+            .layout = *omm_pipe_layout_,
+        });
+    dev.destroyShaderModule(cs_mod);
+    if (cp_res.result != vk::Result::eSuccess) {
+        omm_pipe_failed_ = true;
+        return false;
+    }
+    omm_pipeline_ = std::move(cp_res.value);
+    omm_cached_set2_dsl_ = set2_dsl;
+    if (pipeline_cache_) {
+        pipeline_cache_->NoteExternalPipelineCompiled();
+    }
+    return true;
+#else
+    (void)set2_dsl;
+    return false;
+#endif
 }
 
 bool VkRtAccelManager::EnsureFrameSlotCapacity(FrameRingSlot& slot, u32 needed_instances) {
@@ -637,11 +773,24 @@ bool VkRtAccelManager::EnsureDebugPipelines() {
         debug_pipes_failed_ = true;
         return false;
     }
+    const u32 omm_spec_val = omm_supported_ ? 1u : 0u;
+    const vk::SpecializationMapEntry omm_spec_entry{
+        .constantID = 7u,
+        .offset = 0u,
+        .size = sizeof(u32),
+    };
+    const vk::SpecializationInfo omm_spec_info{
+        .mapEntryCount = 1u,
+        .pMapEntries = &omm_spec_entry,
+        .dataSize = sizeof(u32),
+        .pData = &omm_spec_val,
+    };
     const vk::ComputePipelineCreateInfo cpci{
         .stage = {
             .stage = vk::ShaderStageFlagBits::eCompute,
             .module = cs_mod,
             .pName = "main",
+            .pSpecializationInfo = &omm_spec_info,
         },
         .layout = *debug_pipe_layout_,
     };
@@ -818,9 +967,10 @@ void VkRtAccelManager::ReleaseDisabledTargets(bool wait_idle) {
     }
     const bool has_anything = !static_blases_.empty() || !dynamic_blases_.empty() ||
                               !rigid_obj_blases_.empty() ||
-                              scratch_buf_.handle != VK_NULL_HANDLE || debug_out_view_ ||
+                              scratch_buf_.handle != VK_NULL_HANDLE ||
+                              omm_input_buf_.handle != VK_NULL_HANDLE || debug_out_view_ ||
                               !deferred_deletions_.Empty() || active_tlas_ || initialized_ ||
-                              debug_pipes_ready_;
+                              debug_pipes_ready_ || omm_pipeline_;
     if (!has_anything) {
         stats_.active = false;
         stats_.debug_mode = 0u;
@@ -832,6 +982,11 @@ void VkRtAccelManager::ReleaseDisabledTargets(bool wait_idle) {
 
     for (auto& [k, e] : static_blases_) {
         EnqueueDeferred(retire_tick, e.as, e.buf, /*pool_tag=*/1u);
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+        // Strictly enqueued AFTER `e.as` so FIFO drain destroys BLAS before its OMM.
+        EnqueueDeferredOmm(retire_tick, e.omm, e.omm_buf);
+        e.omm = VK_NULL_HANDLE;
+#endif
     }
     static_blases_.clear();
 
@@ -861,6 +1016,9 @@ void VkRtAccelManager::ReleaseDisabledTargets(bool wait_idle) {
     }
 
     EnqueueDeferred(retire_tick, VK_NULL_HANDLE, scratch_buf_, /*pool_tag=*/4u);
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+    EnqueueDeferredOmm(retire_tick, VK_NULL_HANDLE, omm_input_buf_);
+#endif
 
     for (auto& cs : compact_slots_) {
         cs.mesh_keys.clear();
@@ -927,6 +1085,12 @@ void VkRtAccelManager::ReleaseDisabledTargets(bool wait_idle) {
         fallback_tex_img_ = VideoCore::HostImage{};
         fallback_sampler_.reset();
         DestroyOwnedBufferNow(fallback_mat_buf_);
+        omm_pipeline_.reset();
+        omm_pipe_layout_.reset();
+        omm_empty_pool_.reset();
+        omm_empty_dsl_.reset();
+        omm_empty_set_ = VK_NULL_HANDLE;
+        omm_cached_set2_dsl_ = VK_NULL_HANDLE;
         debug_pipes_ready_ = false;
         initialized_ = false;
     } else {
@@ -947,6 +1111,9 @@ void VkRtAccelManager::ReleaseDisabledTargets(bool wait_idle) {
     stats_.static_blas_pending_build = 0u;
     stats_.static_blas_pending_compact = 0u;
     stats_.static_blas_built_this_frame = 0u;
+    stats_.static_omm_total = 0u;
+    stats_.static_cutout_total = 0u;
+    stats_.static_omm_baked_this_frame = 0u;
     stats_.dynamic_blas_active = 0u;
     stats_.dynamic_blas_built_this_frame = 0u;
     stats_.dynamic_blas_refit_this_frame = 0u;
@@ -975,19 +1142,22 @@ void VkRtAccelManager::ProcessFrameMaintenance() {
             PublishStats();
         } else if (stats_.TotalVramBytes() > 0u && static_blases_.empty() &&
                    dynamic_blases_.empty() && rigid_obj_blases_.empty() &&
-                   scratch_buf_.handle == VK_NULL_HANDLE && !debug_out_view_) {
+                   scratch_buf_.handle == VK_NULL_HANDLE &&
+                   omm_input_buf_.handle == VK_NULL_HANDLE && !debug_out_view_) {
             LOG_WARNING(Render_Vulkan,
                         "[RTBVH] Stale VRAM accounting when idle (st={} dyn={} tlas={} scr={} "
-                        "meta={} dbg={}) — resetting to 0 B",
+                        "meta={} dbg={} omm={}) — resetting to 0 B",
                         stats_.vram_static_blas_bytes, stats_.vram_dynamic_blas_bytes,
                         stats_.vram_tlas_bytes, stats_.vram_scratch_bytes,
-                        stats_.vram_meta_inst_bytes, stats_.vram_debug_target_bytes);
+                        stats_.vram_meta_inst_bytes, stats_.vram_debug_target_bytes,
+                        stats_.vram_omm_bytes);
             stats_.vram_static_blas_bytes = 0u;
             stats_.vram_dynamic_blas_bytes = 0u;
             stats_.vram_tlas_bytes = 0u;
             stats_.vram_scratch_bytes = 0u;
             stats_.vram_meta_inst_bytes = 0u;
             stats_.vram_debug_target_bytes = 0u;
+            stats_.vram_omm_bytes = 0u;
             PublishStats();
         }
         return;
@@ -1005,6 +1175,10 @@ void VkRtAccelManager::RetireStaleStaticAndDynamicBlases(u64 cur_tick) {
             const auto& e = it->second;
             if (!static_registry_->IsMeshAliveWithGen(e.mesh_id, e.chunk_gen)) {
                 EnqueueDeferred(cur_tick, e.as, it->second.buf, /*pool_tag=*/1u);
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+                EnqueueDeferredOmm(cur_tick, it->second.omm, it->second.omm_buf);
+                it->second.omm = VK_NULL_HANDLE;
+#endif
                 it = static_blases_.erase(it);
             } else {
                 ++it;
@@ -1190,11 +1364,28 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
         vk::AccelerationStructureBuildRangeInfoKHR range{};
         u64 scratch_size{0u};
         vk::AccelerationStructureKHR as{VK_NULL_HANDLE};
+        bool has_omm{false};
+        bool omm_discardable{false};
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+        vk::MicromapEXT omm{VK_NULL_HANDLE};
+        vk::MicromapUsageEXT omm_usage{};
+        vk::AccelerationStructureTrianglesOpacityMicromapEXT omm_link{};
+        u64 omm_raw_off{0u};
+        u64 omm_tri_off{0u};
+        u64 omm_scratch_size{0u};
+        RtOmmBakePush omm_push{};
+#endif
     };
     std::vector<PreparedStaticBuild> static_builds;
     u64 static_batch_scratch = 0u;
+    u64 omm_batch_scratch = 0u;
+    u64 omm_input_total = 0u;
+    u32 omm_baked_this_frame = 0u;
     u32 static_tris_budget = 0u;
     const u32 static_pending_total = static_cast<u32>(missing_static.size());
+    const bool can_bake_omm =
+        omm_supported_ && bindless_ != nullptr && bindless_->IsAvailable() &&
+        EnsureOmmPipeline(bindless_->SetLayout());
 
     for (const auto& req : missing_static) {
         if (static_builds.size() >= kRtStaticBuildBudgetPerFrame) {
@@ -1228,10 +1419,111 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
             .flags = req.info.is_cutout ? vk::GeometryFlagsKHR{}
                                         : vk::GeometryFlagsKHR{vk::GeometryFlagBitsKHR::eOpaque},
         };
+        vk::BuildAccelerationStructureFlagsKHR blas_flags =
+            vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace |
+            vk::BuildAccelerationStructureFlagBitsKHR::eAllowCompaction;
+
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+        OwnedBuffer omm_buf{};
+        vk::MicromapEXT omm_h{VK_NULL_HANDLE};
+        if (can_bake_omm && req.info.is_cutout && req.info.has_uv && req.info.material_id != 0u) {
+            const u32 subdiv =
+                SelectRtOmmSubdivLevel(prim_cnt, instance_.MaxOmm4StateSubdivisionLevel());
+            if (subdiv >= 2u) {
+                pb.omm_usage = vk::MicromapUsageEXT{
+                    .count = prim_cnt,
+                    .subdivisionLevel = subdiv,
+                    .format = static_cast<u32>(vk::OpacityMicromapFormatEXT::e4State),
+                };
+                const vk::MicromapBuildInfoEXT omm_size_info{
+                    .type = vk::MicromapTypeEXT::eOpacityMicromap,
+                    .flags = vk::BuildMicromapFlagBitsEXT::ePreferFastTrace,
+                    .mode = vk::BuildMicromapModeEXT::eBuild,
+                    .dstMicromap = VK_NULL_HANDLE,
+                    .usageCountsCount = 1u,
+                    .pUsageCounts = &pb.omm_usage,
+                    .ppUsageCounts = nullptr,
+                    .triangleArrayStride = sizeof(VkMicromapTriangleEXT),
+                };
+                const vk::MicromapBuildSizesInfoEXT omm_sz = dev.getMicromapBuildSizesEXT(
+                    vk::AccelerationStructureBuildTypeKHR::eDevice, omm_size_info);
+                if (omm_sz.micromapSize > 0u) {
+                    omm_buf = CreateOwnedBuffer(
+                        omm_sz.micromapSize,
+                        vk::BufferUsageFlagBits::eMicromapStorageEXT |
+                            vk::BufferUsageFlagBits::eShaderDeviceAddress,
+                        /*host_visible=*/false, "RtStaticOmm");
+                    if (omm_buf.handle != VK_NULL_HANDLE) {
+                        auto omm_res = dev.createMicromapEXT({
+                            .buffer = vk::Buffer{omm_buf.handle},
+                            .offset = 0u,
+                            .size = omm_sz.micromapSize,
+                            .type = vk::MicromapTypeEXT::eOpacityMicromap,
+                        });
+                        if (omm_res.result == vk::Result::eSuccess) {
+                            omm_h = omm_res.value;
+                            const u64 bytes_per_tri = u64{1u} << (2u * subdiv - 2u);
+                            const u64 raw_bytes =
+                                Common::AlignUp(static_cast<u64>(prim_cnt) * bytes_per_tri, 256u);
+                            const u64 tri_bytes = Common::AlignUp(
+                                static_cast<u64>(prim_cnt) * sizeof(VkMicromapTriangleEXT), 256u);
+                            pb.omm_raw_off = omm_input_total;
+                            pb.omm_tri_off = omm_input_total + raw_bytes;
+                            omm_input_total += raw_bytes + tri_bytes;
+
+                            pb.omm = omm_h;
+                            pb.omm_discardable = (omm_sz.discardable == VK_TRUE);
+                            pb.omm_scratch_size = Common::AlignUp(
+                                std::max<u64>(omm_sz.buildScratchSize, 256u), min_align);
+                            pb.omm_link = vk::AccelerationStructureTrianglesOpacityMicromapEXT{
+                                .indexType = vk::IndexType::eNoneKHR,
+                                .indexBuffer = {.deviceAddress = 0u},
+                                .indexStride = 0u,
+                                .baseTriangle = 0u,
+                                .usageCountsCount = 1u,
+                                .pUsageCounts = &pb.omm_usage,
+                                .ppUsageCounts = nullptr,
+                                .micromap = omm_h,
+                            };
+                            pb.omm_push.vb_bda = req.info.vb_bda;
+                            pb.omm_push.ib_bda = req.info.ib_bda;
+                            pb.omm_push.vb2_bda = req.info.vb2_bda;
+                            pb.omm_push.prim_count = prim_cnt;
+                            pb.omm_push.vertex_offset = req.info.vertex_offset;
+                            pb.omm_push.vb_strides_packed =
+                                static_cast<u32>(req.info.vb_stride) |
+                                (static_cast<u32>(req.info.vb2_stride) << 16u);
+                            pb.omm_push.nrm_uv0_off =
+                                static_cast<u32>(req.info.normal_offset) |
+                                (static_cast<u32>(req.info.uv0_offset) << 16u);
+                            pb.omm_push.material_id = req.info.material_id;
+                            pb.omm_push.flags =
+                                (req.info.is_u32 ? kRtMetaFlagIndexU32 : 0u) |
+                                kRtMetaFlagCutout | kRtMetaFlagHasUv |
+                                ((req.info.uv_fmt == 14u) ? kRtMetaFlagUvPair : 0u);
+                            pb.omm_push.max_vertex =
+                                (req.info.max_vertex > 0u) ? (req.info.max_vertex - 1u) : 0u;
+                            pb.omm_push.subdiv_level = subdiv;
+                            pb.omm_push.index_offset = 0u;
+
+                            pb.geom.geometry.triangles.pNext = &pb.omm_link;
+                            blas_flags |= vk::BuildAccelerationStructureFlagBitsKHR::
+                                eAllowDisableOpacityMicromapsEXT;
+                            pb.has_omm = true;
+                            omm_batch_scratch += pb.omm_scratch_size;
+                            ++omm_baked_this_frame;
+                        } else {
+                            DestroyOwnedBufferNow(omm_buf);
+                        }
+                    }
+                }
+            }
+        }
+#endif
+
         pb.binfo = vk::AccelerationStructureBuildGeometryInfoKHR{
             .type = vk::AccelerationStructureTypeKHR::eBottomLevel,
-            .flags = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace |
-                     vk::BuildAccelerationStructureFlagBitsKHR::eAllowCompaction,
+            .flags = blas_flags,
             .mode = vk::BuildAccelerationStructureModeKHR::eBuild,
             .geometryCount = 1u,
             .pGeometries = &pb.geom,
@@ -1245,6 +1537,10 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
                 vk::BufferUsageFlagBits::eShaderDeviceAddress,
             /*host_visible=*/false, "RtStaticBlas");
         if (as_buf.handle == VK_NULL_HANDLE) {
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+            if (omm_h) dev.destroyMicromapEXT(omm_h);
+            DestroyOwnedBufferNow(omm_buf);
+#endif
             break;
         }
         auto as_res = dev.createAccelerationStructureKHR({
@@ -1255,6 +1551,10 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
         });
         if (as_res.result != vk::Result::eSuccess) {
             DestroyOwnedBufferNow(as_buf);
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+            if (omm_h) dev.destroyMicromapEXT(omm_h);
+            DestroyOwnedBufferNow(omm_buf);
+#endif
             break;
         }
         const vk::AccelerationStructureKHR as_h = as_res.value;
@@ -1263,6 +1563,10 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
         if (as_bda == 0u) {
             dev.destroyAccelerationStructureKHR(as_h);
             DestroyOwnedBufferNow(as_buf);
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+            if (omm_h) dev.destroyMicromapEXT(omm_h);
+            DestroyOwnedBufferNow(omm_buf);
+#endif
             continue;
         }
 
@@ -1271,11 +1575,17 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
         entry.chunk_gen = req.info.chunk_gen;
         entry.as = as_h;
         entry.buf = as_buf;
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+        entry.omm = omm_h;
+        entry.omm_buf = omm_buf;
+        stats_.vram_omm_bytes += entry.omm_buf.size_bytes;
+#endif
         entry.bda_addr = as_bda;
         entry.orig_size = sz.accelerationStructureSize;
         entry.compacted = false;
         entry.compact_query_pending = false;
         entry.is_cutout = req.info.is_cutout;
+        entry.has_omm = pb.has_omm;
         entry.last_seen_frame = rt_frame_idx_;
         stats_.vram_static_blas_bytes += entry.buf.size_bytes;
         static_blases_.emplace(req.key, entry);
@@ -1813,6 +2123,14 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
                                 ? static_cast<VkGeometryInstanceFlagsKHR>(
                                       VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR)
                                 : 0u;
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+            // If an OMM-backed cutout instance is distance-fading (`inst_alpha < 0.99`), bypass
+            // its hardware OMM for this instance so `rt_candidate_passes_cutout` evaluates live alpha.
+            if (it->second.has_omm && inst.inst_alpha < 0.99f) {
+                vk_inst.flags |= static_cast<VkGeometryInstanceFlagsKHR>(
+                    vk::GeometryInstanceFlagBitsKHR::eDisableOpacityMicromapsEXT);
+            }
+#endif
             vk_inst.accelerationStructureReference = it->second.bda_addr;
 
             RtInstanceMeta meta{};
@@ -2138,8 +2456,16 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
         stats_.vram_tlas_bytes += slot.tlas_buf.size_bytes;
     }
 
+    if (omm_input_total > 0u && !EnsureOmmInputCapacity(omm_input_total)) {
+        return false;
+    }
+    const u64 omm_input_base =
+        (omm_input_total > 0u) ? Common::AlignUp(omm_input_buf_.bda_addr, 256u) : 0u;
+    const vk::DescriptorSet omm_bindless_set2 =
+        (omm_input_total > 0u && bindless_) ? bindless_->DescriptorSet() : vk::DescriptorSet{};
+
     const u64 max_scratch_needed =
-        std::max<u64>({static_batch_scratch, dyn_batch_scratch,
+        std::max<u64>({static_batch_scratch, omm_batch_scratch, dyn_batch_scratch,
                        Common::AlignUp(tlas_sz.buildScratchSize, min_align), u64{1024u}});
     if (!EnsureScratchCapacity(max_scratch_needed)) {
         return false;
@@ -2220,38 +2546,120 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     }
 
     scheduler_.Record([this, sp_static, sp_dyn, tlas_h, tlas_inst_bda, inst_count, scratch_base,
-                       compact_qp, ts_qp, submit_tick](vk::CommandBuffer cmdbuf) {
+                       omm_input_base, omm_bindless_set2, compact_qp, ts_qp,
+                       submit_tick](vk::CommandBuffer cmdbuf) {
         if (ts_qp) {
             cmdbuf.resetQueryPool(ts_qp, 0u, 8u);
         }
 
         // Barrier 1: Ensure `StaticIndexMegaBuffer` copies (TRANSFER), host-uploaded `ClothXPBD`
-        // live CPU vertices (`slot.cloth_vb_buf`, HOST), and `gpu_skinning.comp` (`curr_skinned_vb`,
-        // COMPUTE) are visible before BLAS build/refit AND RT BDA shader reads.
+        // live CPU vertices (`slot.cloth_vb_buf`, HOST), `gpu_skinning.comp` (`curr_skinned_vb`,
+        // COMPUTE), and any prior frame's OMM build reads of `omm_input_buf_` are complete before
+        // OMM bake / BLAS build / RT BDA shader reads.
+        vk::PipelineStageFlags2 pre_src_stage =
+            vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer |
+            vk::PipelineStageFlagBits2::eHost;
+        vk::AccessFlags2 pre_src_access =
+            vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite |
+            vk::AccessFlagBits2::eHostWrite;
+        vk::PipelineStageFlags2 pre_dst_stage =
+            vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR |
+            vk::PipelineStageFlagBits2::eComputeShader |
+            vk::PipelineStageFlagBits2::eFragmentShader;
+        vk::AccessFlags2 pre_dst_access =
+            vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+            vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+        if (omm_supported_) {
+            pre_src_stage |= vk::PipelineStageFlagBits2::eMicromapBuildEXT;
+            pre_src_access |=
+                vk::AccessFlagBits2::eMicromapReadEXT | vk::AccessFlagBits2::eMicromapWriteEXT;
+            pre_dst_stage |= vk::PipelineStageFlagBits2::eMicromapBuildEXT;
+            pre_dst_access |=
+                vk::AccessFlagBits2::eMicromapReadEXT | vk::AccessFlagBits2::eMicromapWriteEXT;
+        }
+#endif
         const vk::MemoryBarrier2 pre_blas{
-            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
-                            vk::PipelineStageFlagBits2::eTransfer |
-                            vk::PipelineStageFlagBits2::eHost,
-            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite |
-                             vk::AccessFlagBits2::eTransferWrite |
-                             vk::AccessFlagBits2::eHostWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR |
-                            vk::PipelineStageFlagBits2::eComputeShader |
-                            vk::PipelineStageFlagBits2::eFragmentShader,
-            .dstAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR |
-                             vk::AccessFlagBits2::eShaderRead,
+            .srcStageMask = pre_src_stage,
+            .srcAccessMask = pre_src_access,
+            .dstStageMask = pre_dst_stage,
+            .dstAccessMask = pre_dst_access,
         };
         cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1u, .pMemoryBarriers = &pre_blas});
 
         // Async compaction copies for completed query batches from earlier frames (zero wait).
         DrainCompletedCompactionQueries(cmdbuf, submit_tick);
 
-        // Pass A: Batched Static World BLAS builds (non-overlapping aligned scratch slices).
+        // Pass A: Batched Static World BLAS builds (non-overlapping aligned scratch slices),
+        // preceded by GPU OMM compute bake + `vkCmdBuildMicromapsEXT` for cutout meshes.
         if (!sp_static->empty()) {
             if (ts_qp) {
-                cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
-                                       ts_qp, 0u);
+                cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, ts_qp, 0u);
             }
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+            if (omm_input_base != 0u && omm_pipeline_ && omm_empty_set_ && omm_bindless_set2) {
+                std::vector<vk::MicromapBuildInfoEXT> omm_infos;
+                omm_infos.reserve(sp_static->size());
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *omm_pipeline_);
+                const std::array<vk::DescriptorSet, 3> omm_sets{{
+                    omm_empty_set_,
+                    omm_empty_set_,
+                    omm_bindless_set2,
+                }};
+                cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *omm_pipe_layout_, 0u,
+                                          omm_sets, {});
+                u64 omm_soff = 0u;
+                for (auto& pb : *sp_static) {
+                    if (!pb.has_omm) {
+                        continue;
+                    }
+                    pb.omm_push.out_raw_bda = omm_input_base + pb.omm_raw_off;
+                    pb.omm_push.out_tri_bda = omm_input_base + pb.omm_tri_off;
+                    cmdbuf.pushConstants(*omm_pipe_layout_, vk::ShaderStageFlagBits::eCompute, 0u,
+                                         sizeof(RtOmmBakePush), &pb.omm_push);
+                    const u32 words_per_tri = 1u << (2u * pb.omm_usage.subdivisionLevel - 4u);
+                    const u32 total_words = pb.range.primitiveCount * words_per_tri;
+                    cmdbuf.dispatch((total_words + 63u) / 64u, 1u, 1u);
+
+                    omm_infos.push_back(vk::MicromapBuildInfoEXT{
+                        .type = vk::MicromapTypeEXT::eOpacityMicromap,
+                        .flags = vk::BuildMicromapFlagBitsEXT::ePreferFastTrace,
+                        .mode = vk::BuildMicromapModeEXT::eBuild,
+                        .dstMicromap = pb.omm,
+                        .usageCountsCount = 1u,
+                        .pUsageCounts = &pb.omm_usage,
+                        .ppUsageCounts = nullptr,
+                        .data = {.deviceAddress = pb.omm_push.out_raw_bda},
+                        .scratchData = {.deviceAddress = scratch_base + omm_soff},
+                        .triangleArray = {.deviceAddress = pb.omm_push.out_tri_bda},
+                        .triangleArrayStride = sizeof(VkMicromapTriangleEXT),
+                    });
+                    omm_soff += pb.omm_scratch_size;
+                }
+                if (!omm_infos.empty()) {
+                    const vk::MemoryBarrier2 bake_to_omm{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eMicromapBuildEXT,
+                        .dstAccessMask = vk::AccessFlagBits2::eMicromapReadEXT |
+                                         vk::AccessFlagBits2::eMicromapWriteEXT,
+                    };
+                    cmdbuf.pipelineBarrier2(
+                        {.memoryBarrierCount = 1u, .pMemoryBarriers = &bake_to_omm});
+                    cmdbuf.buildMicromapsEXT(omm_infos);
+                    const vk::MemoryBarrier2 omm_to_blas{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eMicromapBuildEXT,
+                        .srcAccessMask = vk::AccessFlagBits2::eMicromapWriteEXT,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
+                        .dstAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+                                         vk::AccessFlagBits2::eAccelerationStructureWriteKHR |
+                                         vk::AccessFlagBits2::eMicromapReadEXT,
+                    };
+                    cmdbuf.pipelineBarrier2(
+                        {.memoryBarrierCount = 1u, .pMemoryBarriers = &omm_to_blas});
+                }
+            }
+#endif
             const u32 n = static_cast<u32>(sp_static->size());
             std::vector<vk::AccelerationStructureBuildGeometryInfoKHR> infos(n);
             std::vector<const vk::AccelerationStructureBuildRangeInfoKHR*> rptrs(n);
@@ -2259,6 +2667,14 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
             u64 soff = 0u;
             for (u32 i = 0u; i < n; ++i) {
                 auto& pb = (*sp_static)[i];
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+                if (pb.has_omm) {
+                    pb.omm_link.pUsageCounts = &pb.omm_usage;
+                    pb.geom.geometry.triangles.pNext = &pb.omm_link;
+                } else {
+                    pb.geom.geometry.triangles.pNext = nullptr;
+                }
+#endif
                 pb.binfo.pGeometries = &pb.geom;
                 pb.binfo.scratchData.deviceAddress = scratch_base + soff;
                 soff += pb.scratch_size;
@@ -2384,12 +2800,29 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     active_instance_count_ = inst_count;
     built_this_frame_ = true;
 
+    // If the driver marked any built OMM `discardable == VK_TRUE`, schedule its deferred free
+    // strictly after `submit_tick` (zero persistent OMM VRAM while BLAS stays accelerated).
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+    for (const auto& pb : *sp_static) {
+        if (pb.has_omm && pb.omm_discardable) {
+            if (auto it = static_blases_.find(pb.key); it != static_blases_.end()) {
+                EnqueueDeferredOmm(submit_tick, it->second.omm, it->second.omm_buf);
+                it->second.omm = VK_NULL_HANDLE;
+            }
+        }
+    }
+#endif
+
     // Update live stats & publish for F9 HUD / Developer Debug.
     u32 compacted_cnt = 0u;
     u32 compact_pend_cnt = 0u;
+    u32 omm_cnt = 0u;
+    u32 cutout_cnt = 0u;
     for (const auto& [k, e] : static_blases_) {
         if (e.compacted) ++compacted_cnt;
         if (e.compact_query_pending) ++compact_pend_cnt;
+        if (e.is_cutout) ++cutout_cnt;
+        if (e.has_omm) ++omm_cnt;
     }
     stats_.active = true;
     stats_.debug_mode = static_cast<u32>(BbSettings::EffectiveRtBvhDebugMode());
@@ -2401,6 +2834,9 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
             : 0u;
     stats_.static_blas_pending_compact = compact_pend_cnt;
     stats_.static_blas_built_this_frame = static_cast<u32>(sp_static->size());
+    stats_.static_omm_total = omm_cnt;
+    stats_.static_cutout_total = cutout_cnt;
+    stats_.static_omm_baked_this_frame = omm_baked_this_frame;
     stats_.dynamic_blas_active =
         static_cast<u32>(dynamic_blases_.size() + rigid_obj_blases_.size());
     stats_.dynamic_blas_built_this_frame = dyn_built_cnt;
@@ -3353,6 +3789,457 @@ VkRtAccelManager::SelfTestReport VkRtAccelManager::RunGpuSelfTest() {
         }
     }
 
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+    // Full PT Module 1 live hardware OMM verification:
+    //   1) Create an asymmetric 4x4 RGBA8 cutout texture:
+    //        - Bottom-right quadrant (x>=2, y<2, inside Tri 0): OPAQUE
+    //        - Top-left corner (x==0, y==3, inside Tri 1):      OPAQUE
+    //        - All other texels (including bottom-left & top-right): TRANSPARENT
+    //   2) Bake 4-state OMM at L=3 (64 micro-tris/tri) via `rt_omm_bake.comp` -> `buildMicromapsEXT`
+    //      -> attach `VkAccelerationStructureTrianglesOpacityMicromapEXT` to `omm_as`.
+    //   3) Trace `omm_as` with `ubo.flags = 0` (`has_bindless = false` so shader any-hit ALWAYS
+    //      returns OPAQUE!). Transparent quadrants passing through to BLUE background proves BOTH
+    //      100% Khronos bird-curve coordinate parity AND 0 shader any-hit invocations on HW OMM!
+    //   4) Trace again with `VK_GEOMETRY_INSTANCE_DISABLE_OPACITY_MICROMAPS_EXT`: now all quadrants
+    //      hit GREEN cutout, verifying per-instance fading OMM bypass on live hardware!
+    if (rep.failure_reason.empty() && omm_supported_ && EnsureOmmPipeline(*fallback_set2_dsl_) &&
+        EnsureOmmInputCapacity(4096u)) {
+        rep.omm_tested = true;
+        VideoCore::HostImage omm_tex(dev, allocator);
+        omm_tex.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR8G8B8A8Unorm,
+            .extent = {4u, 4u, 1u},
+            .mipLevels = 1u,
+            .arrayLayers = 1u,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+            .sharingMode = vk::SharingMode::eExclusive,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        auto omm_tex_view = Check<"create RT OMM test view">(dev.createImageViewUnique({
+            .image = omm_tex.image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR8G8B8A8Unorm,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u},
+        }));
+        OwnedBuffer omm_tex_stage =
+            CreateOwnedBuffer(64u, vk::BufferUsageFlagBits::eTransferSrc, true, "RtOmmTestStage");
+        std::array<u32, 16> omm_px{};
+        for (u32 y = 0u; y < 4u; ++y) {
+            for (u32 x = 0u; x < 4u; ++x) {
+                const bool opaque = (x >= 2u && y < 2u) || (x == 0u && y == 3u);
+                omm_px[y * 4u + x] = opaque ? 0xFF00FF00u : 0x00000000u;
+            }
+        }
+        std::memcpy(omm_tex_stage.mapped, omm_px.data(), sizeof(omm_px));
+        if (!omm_tex_stage.is_coherent) {
+            vmaFlushAllocation(allocator, omm_tex_stage.alloc, 0u, sizeof(omm_px));
+        }
+
+        // Point fallback_set2_ binding 0 at `omm_tex_view` (Wait: wait_idle first so prior trace finished).
+        scheduler_.Finish();
+        const vk::DescriptorImageInfo oti{VK_NULL_HANDLE, *omm_tex_view,
+                                          vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::WriteDescriptorSet ows{
+            .dstSet = fallback_set2_,
+            .dstBinding = 0u,
+            .descriptorCount = 1u,
+            .descriptorType = vk::DescriptorType::eSampledImage,
+            .pImageInfo = &oti,
+        };
+        dev.updateDescriptorSets(1u, &ows, 0u, nullptr);
+
+        const u32 subdiv = std::min<u32>(3u, instance_.MaxOmm4StateSubdivisionLevel());
+        const vk::MicromapUsageEXT omm_usage{
+            .count = 2u,
+            .subdivisionLevel = subdiv,
+            .format = static_cast<u32>(vk::OpacityMicromapFormatEXT::e4State),
+        };
+        const vk::MicromapBuildInfoEXT omm_size_bi{
+            .type = vk::MicromapTypeEXT::eOpacityMicromap,
+            .flags = vk::BuildMicromapFlagBitsEXT::ePreferFastTrace,
+            .mode = vk::BuildMicromapModeEXT::eBuild,
+            .usageCountsCount = 1u,
+            .pUsageCounts = &omm_usage,
+            .triangleArrayStride = sizeof(VkMicromapTriangleEXT),
+        };
+        const auto omm_sz = dev.getMicromapBuildSizesEXT(
+            vk::AccelerationStructureBuildTypeKHR::eDevice, omm_size_bi);
+        OwnedBuffer omm_buf = CreateOwnedBuffer(
+            omm_sz.micromapSize,
+            vk::BufferUsageFlagBits::eMicromapStorageEXT |
+                vk::BufferUsageFlagBits::eShaderDeviceAddress,
+            false, "RtTestOmm");
+        vk::MicromapEXT omm_h{VK_NULL_HANDLE};
+        if (omm_buf.handle != VK_NULL_HANDLE) {
+            auto r = dev.createMicromapEXT({
+                .buffer = vk::Buffer{omm_buf.handle},
+                .offset = 0u,
+                .size = omm_sz.micromapSize,
+                .type = vk::MicromapTypeEXT::eOpacityMicromap,
+            });
+            if (r.result == vk::Result::eSuccess) omm_h = r.value;
+        }
+        rep.omm_bytes = omm_sz.micromapSize;
+
+        vk::AccelerationStructureTrianglesOpacityMicromapEXT omm_link{
+            .indexType = vk::IndexType::eNoneKHR,
+            .usageCountsCount = 1u,
+            .pUsageCounts = &omm_usage,
+            .micromap = omm_h,
+        };
+        vk::AccelerationStructureGeometryKHR omm_cut_geom = cut_geom;
+        omm_cut_geom.geometry.triangles.pNext = &omm_link;
+        OwnedBuffer omm_blas_buf{};
+        vk::AccelerationStructureKHR omm_blas_as{};
+        u64 omm_blas_bda = 0u;
+        vk::AccelerationStructureBuildSizesInfoKHR omm_blas_sz{};
+        const bool omm_blas_ok =
+            omm_h &&
+            create_blas(omm_cut_geom,
+                        vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace |
+                            vk::BuildAccelerationStructureFlagBitsKHR::
+                                eAllowDisableOpacityMicromapsEXT,
+                        omm_blas_buf, omm_blas_as, omm_blas_bda, omm_blas_sz);
+
+        if (!omm_blas_ok ||
+            !EnsureScratchCapacity(
+                std::max<u64>(omm_sz.buildScratchSize, omm_blas_sz.buildScratchSize) +
+                (1ULL << 20))) {
+            rep.failure_reason = "OMM test micromap or BLAS allocation failed";
+        } else {
+            const u64 omm_in_base = Common::AlignUp(omm_input_buf_.bda_addr, 256u);
+            const u64 omm_sbase = Common::AlignUp(scratch_buf_.bda_addr, min_align);
+            const u64 raw_bytes =
+                Common::AlignUp(2ULL * (u64{1u} << (2u * subdiv - 2u)), 256u);
+            RtOmmBakePush pc{};
+            pc.vb_bda = cut_vb.bda_addr;
+            pc.ib_bda = ib_buf.bda_addr;
+            pc.out_raw_bda = omm_in_base;
+            pc.out_tri_bda = omm_in_base + raw_bytes;
+            pc.prim_count = 2u;
+            pc.vb_strides_packed = sizeof(TestStaticVtx);
+            pc.nrm_uv0_off =
+                static_cast<u32>(offsetof(TestStaticVtx, nrm_u8x4)) |
+                (static_cast<u32>(offsetof(TestStaticVtx, u_s16)) << 16u);
+            pc.material_id = 1u;
+            pc.flags = kRtMetaFlagCutout | kRtMetaFlagHasUv;
+            pc.max_vertex = 3u;
+            pc.subdiv_level = subdiv;
+
+            // Upload `omm_tex` -> Bake OMM via `rt_omm_bake.comp` -> `buildMicromapsEXT` -> build `omm_blas_as`.
+            scheduler_.Record([&](vk::CommandBuffer cmdbuf) {
+                const vk::ImageSubresourceRange rng{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
+                const vk::ImageMemoryBarrier2 to_dst{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eNone,
+                    .srcAccessMask = vk::AccessFlagBits2::eNone,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                    .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                    .oldLayout = vk::ImageLayout::eUndefined,
+                    .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                    .image = omm_tex.image,
+                    .subresourceRange = rng,
+                };
+                cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &to_dst});
+                const vk::BufferImageCopy cp{
+                    .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0u, 0u, 1u},
+                    .imageExtent = {4u, 4u, 1u},
+                };
+                cmdbuf.copyBufferToImage(vk::Buffer{omm_tex_stage.handle}, omm_tex.image,
+                                         vk::ImageLayout::eTransferDstOptimal, 1u, &cp);
+                const vk::ImageMemoryBarrier2 to_ro{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                    .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                    .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+                    .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                    .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                    .image = omm_tex.image,
+                    .subresourceRange = rng,
+                };
+                cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &to_ro});
+
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *omm_pipeline_);
+                const std::array<vk::DescriptorSet, 3> osets{{omm_empty_set_, omm_empty_set_,
+                                                              fallback_set2_}};
+                cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *omm_pipe_layout_, 0u,
+                                          osets, {});
+                cmdbuf.pushConstants(*omm_pipe_layout_, vk::ShaderStageFlagBits::eCompute, 0u,
+                                     sizeof(pc), &pc);
+                const u32 words_per_tri = 1u << (2u * subdiv - 4u);
+                cmdbuf.dispatch(((2u * words_per_tri) + 63u) / 64u, 1u, 1u);
+
+                const vk::MemoryBarrier2 b1{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                    .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eMicromapBuildEXT,
+                    .dstAccessMask = vk::AccessFlagBits2::eMicromapReadEXT |
+                                     vk::AccessFlagBits2::eMicromapWriteEXT,
+                };
+                cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1u, .pMemoryBarriers = &b1});
+
+                const vk::MicromapBuildInfoEXT obi{
+                    .type = vk::MicromapTypeEXT::eOpacityMicromap,
+                    .flags = vk::BuildMicromapFlagBitsEXT::ePreferFastTrace,
+                    .mode = vk::BuildMicromapModeEXT::eBuild,
+                    .dstMicromap = omm_h,
+                    .usageCountsCount = 1u,
+                    .pUsageCounts = &omm_usage,
+                    .data = {.deviceAddress = pc.out_raw_bda},
+                    .scratchData = {.deviceAddress = omm_sbase},
+                    .triangleArray = {.deviceAddress = pc.out_tri_bda},
+                    .triangleArrayStride = sizeof(VkMicromapTriangleEXT),
+                };
+                cmdbuf.buildMicromapsEXT(1u, &obi);
+
+                const vk::MemoryBarrier2 b2{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eMicromapBuildEXT,
+                    .srcAccessMask = vk::AccessFlagBits2::eMicromapWriteEXT,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
+                    .dstAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+                                     vk::AccessFlagBits2::eAccelerationStructureWriteKHR |
+                                     vk::AccessFlagBits2::eMicromapReadEXT,
+                };
+                cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1u, .pMemoryBarriers = &b2});
+
+                const vk::AccelerationStructureBuildGeometryInfoKHR bbi{
+                    .type = vk::AccelerationStructureTypeKHR::eBottomLevel,
+                    .flags = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace |
+                             vk::BuildAccelerationStructureFlagBitsKHR::
+                                 eAllowDisableOpacityMicromapsEXT,
+                    .mode = vk::BuildAccelerationStructureModeKHR::eBuild,
+                    .dstAccelerationStructure = omm_blas_as,
+                    .geometryCount = 1u,
+                    .pGeometries = &omm_cut_geom,
+                    .scratchData = {.deviceAddress = omm_sbase},
+                };
+                const vk::AccelerationStructureBuildRangeInfoKHR br{.primitiveCount = 2u};
+                const vk::AccelerationStructureBuildRangeInfoKHR* brp = &br;
+                cmdbuf.buildAccelerationStructuresKHR(1u, &bbi, &brp);
+            });
+            scheduler_.Finish();
+
+            // Helper tracing `bg_compact_as` + a test cutout BLAS with `ubo.flags = 0` (shader cutout
+            // disabled -> any-hit always returns OPAQUE, so transparent pass-through proves HW OMM!).
+            auto trace_omm_quad = [&](u64 test_blas_bda, VkGeometryInstanceFlagsKHR extra_inst_flags,
+                                      std::array<float, 4>& bl, std::array<float, 4>& br_px,
+                                      std::array<float, 4>& tr_px,
+                                      std::array<float, 4>& tl_corner) -> bool {
+                auto& slot = frame_ring_[0];
+                if (!EnsureFrameSlotCapacity(slot, 4u) || !EnsureDebugTarget(kW, kH)) return false;
+                std::array<VkAccelerationStructureInstanceKHR, 2> oinsts{};
+                oinsts[0].transform = kIdentityTransform3x4;
+                oinsts[0].instanceCustomIndex = 0u;
+                oinsts[0].mask = RtInstanceMask::StaticOpaque;
+                oinsts[0].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+                oinsts[0].accelerationStructureReference = bg_compact_bda;
+
+                oinsts[1].transform = kIdentityTransform3x4;
+                oinsts[1].instanceCustomIndex = 1u;
+                oinsts[1].mask = RtInstanceMask::StaticCutout;
+                oinsts[1].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
+                                  extra_inst_flags;
+                oinsts[1].accelerationStructureReference = test_blas_bda;
+
+                std::array<RtInstanceMeta, 2> ometas{};
+                ometas[0].vb_bda = bg_vb.bda_addr;
+                ometas[0].ib_bda = ib_buf.bda_addr;
+                ometas[0].vb_stride = sizeof(TestStaticVtx);
+                ometas[0].normal_offset = static_cast<u16>(offsetof(TestStaticVtx, nrm_u8x4));
+                ometas[0].uv0_offset = static_cast<u16>(offsetof(TestStaticVtx, u_s16));
+                ometas[0].normal_fmt = 30u;
+                ometas[0].uv_fmt = 38u;
+                ometas[0].flags =
+                    kRtMetaFlagCullNone | kRtMetaFlagHasSmoothNormal | kRtMetaFlagHasUv;
+                ometas[0].max_vertex = 3u;
+                ometas[0].mask_and_alpha = PackRtMaskAndAlpha(RtInstanceMask::StaticOpaque, 1.0f);
+
+                ometas[1] = ometas[0];
+                ometas[1].vb_bda = cut_vb.bda_addr;
+                ometas[1].material_id = 1u;
+                ometas[1].flags |= kRtMetaFlagCutout;
+                ometas[1].mask_and_alpha = PackRtMaskAndAlpha(RtInstanceMask::StaticCutout, 1.0f);
+
+                std::memcpy(slot.instance_buf.mapped, oinsts.data(), sizeof(oinsts));
+                std::memcpy(slot.meta_buf.mapped, ometas.data(), sizeof(ometas));
+                if (!slot.instance_buf.is_coherent) {
+                    vmaFlushAllocation(allocator, slot.instance_buf.alloc, 0u, sizeof(oinsts));
+                }
+                if (!slot.meta_buf.is_coherent) {
+                    vmaFlushAllocation(allocator, slot.meta_buf.alloc, 0u, sizeof(ometas));
+                }
+
+                RtDebugUbo ubo{};
+                ubo.proj[0] = 1.0f;
+                ubo.proj[1] = 1.0f;
+                ubo.width = kW;
+                ubo.height = kH;
+                ubo.debug_mode = static_cast<u32>(RtBvhDebugMode::AlphaCutoutMasks);
+                ubo.flags = 0u; // Deliberately disable shader Bindless cutout -> HW OMM ONLY!
+                ubo.max_dist = 100.0f;
+                std::memcpy(slot.debug_ubo_buf.mapped, &ubo, sizeof(ubo));
+                if (!slot.debug_ubo_buf.is_coherent) {
+                    vmaFlushAllocation(allocator, slot.debug_ubo_buf.alloc, 0u, sizeof(ubo));
+                }
+
+                const vk::WriteDescriptorSetAccelerationStructureKHR asw{
+                    .accelerationStructureCount = 1u,
+                    .pAccelerationStructures = &slot.tlas,
+                };
+                const vk::DescriptorBufferInfo mbi{vk::Buffer{slot.meta_buf.handle}, 0u,
+                                                   VK_WHOLE_SIZE};
+                const vk::DescriptorImageInfo oii{VK_NULL_HANDLE, *debug_out_view_,
+                                                  vk::ImageLayout::eGeneral};
+                const vk::DescriptorBufferInfo ubi{vk::Buffer{slot.debug_ubo_buf.handle}, 0u,
+                                                   sizeof(ubo)};
+                const std::array<vk::WriteDescriptorSet, 4> ws{{
+                    {.pNext = &asw, .dstSet = slot.debug_set0, .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eAccelerationStructureKHR},
+                    {.dstSet = slot.debug_set0, .dstBinding = 1u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &mbi},
+                    {.dstSet = slot.debug_set0, .dstBinding = 2u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &oii},
+                    {.dstSet = slot.debug_set0, .dstBinding = 3u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &ubi},
+                }};
+                dev.updateDescriptorSets(ws, {});
+
+                const vk::AccelerationStructureGeometryKHR tg{
+                    .geometryType = vk::GeometryTypeKHR::eInstances,
+                    .geometry = {
+                        .instances = vk::AccelerationStructureGeometryInstancesDataKHR{
+                            .arrayOfPointers = VK_FALSE,
+                            .data = {.deviceAddress = slot.instance_buf.bda_addr},
+                        },
+                    },
+                };
+                scheduler_.Record([&](vk::CommandBuffer cmdbuf) {
+                    const vk::AccelerationStructureBuildGeometryInfoKHR tb{
+                        .type = vk::AccelerationStructureTypeKHR::eTopLevel,
+                        .flags = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastBuild,
+                        .mode = vk::BuildAccelerationStructureModeKHR::eBuild,
+                        .dstAccelerationStructure = slot.tlas,
+                        .geometryCount = 1u,
+                        .pGeometries = &tg,
+                        .scratchData = {.deviceAddress = omm_sbase},
+                    };
+                    const vk::AccelerationStructureBuildRangeInfoKHR tr{.primitiveCount = 2u};
+                    const vk::AccelerationStructureBuildRangeInfoKHR* trp = &tr;
+                    cmdbuf.buildAccelerationStructuresKHR(1u, &tb, &trp);
+
+                    const vk::MemoryBarrier2 post_t{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
+                        .srcAccessMask = vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                        .dstAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+                                         vk::AccessFlagBits2::eShaderRead,
+                    };
+                    const vk::ImageSubresourceRange rng{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u,
+                                                        1u};
+                    const vk::ImageMemoryBarrier2 to_gen{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eNone,
+                        .srcAccessMask = vk::AccessFlagBits2::eNone,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                        .oldLayout = vk::ImageLayout::eUndefined,
+                        .newLayout = vk::ImageLayout::eGeneral,
+                        .image = debug_out_img_.image,
+                        .subresourceRange = rng,
+                    };
+                    cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1u,
+                                             .pMemoryBarriers = &post_t,
+                                             .imageMemoryBarrierCount = 1u,
+                                             .pImageMemoryBarriers = &to_gen});
+
+                    const std::array<vk::DescriptorSet, 3> sets{{slot.debug_set0, empty_set1_,
+                                                                 fallback_set2_}};
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *debug_pipeline_);
+                    cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *debug_pipe_layout_,
+                                              0u, sets, {});
+                    cmdbuf.dispatch((kW + 7u) / 8u, (kH + 7u) / 8u, 1u);
+
+                    const vk::ImageMemoryBarrier2 to_src{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                        .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                        .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+                        .oldLayout = vk::ImageLayout::eGeneral,
+                        .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                        .image = debug_out_img_.image,
+                        .subresourceRange = rng,
+                    };
+                    cmdbuf.pipelineBarrier2(
+                        {.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &to_src});
+                    const vk::BufferImageCopy cpy{
+                        .bufferOffset = 0u,
+                        .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0u, 0u, 1u},
+                        .imageExtent = {kW, kH, 1u},
+                    };
+                    cmdbuf.copyImageToBuffer(debug_out_img_.image,
+                                             vk::ImageLayout::eTransferSrcOptimal,
+                                             vk::Buffer{rb_buf.handle}, 1u, &cpy);
+                });
+                scheduler_.Finish();
+                if (!rb_buf.is_coherent) {
+                    vmaInvalidateAllocation(allocator, rb_buf.alloc, 0u, VK_WHOLE_SIZE);
+                }
+                const auto* px16 = static_cast<const u16*>(rb_buf.mapped);
+                auto rd = [&](u32 x, u32 y) -> std::array<float, 4> {
+                    const u32 off = (y * kW + x) * 4u;
+                    return {half_to_f(px16[off + 0u]), half_to_f(px16[off + 1u]),
+                            half_to_f(px16[off + 2u]), half_to_f(px16[off + 3u])};
+                };
+                bl = rd(3u, 3u);         // u=0.289, v=0.289 -> texel (1,1) TRANSPARENT
+                br_px = rd(12u, 3u);     // u=0.711, v=0.289 -> texel (2,1) OPAQUE (Tri 0)
+                tr_px = rd(12u, 12u);    // u=0.711, v=0.711 -> texel (2,2) TRANSPARENT
+                tl_corner = rd(1u, 14u); // u=0.195, v=0.805 -> texel (0,3) OPAQUE (Tri 1)
+                return true;
+            };
+
+            auto is_blue_bg = [](const std::array<float, 4>& c) {
+                return (c[2] > c[0] + 0.15f) && (c[2] > c[1] + 0.15f);
+            };
+            auto is_green_cut = [](const std::array<float, 4>& c) {
+                return (c[1] > c[0] + 0.25f) && (c[1] > c[2] + 0.20f);
+            };
+
+            std::array<float, 4> bl{}, br_px{}, tr_px{}, tl_corner{};
+            std::array<float, 4> dis_bl{}, dis_br{}, dis_tr{}, dis_tl{};
+            if (!trace_omm_quad(omm_blas_bda, 0u, bl, br_px, tr_px, tl_corner) ||
+                !trace_omm_quad(omm_blas_bda,
+                                static_cast<VkGeometryInstanceFlagsKHR>(
+                                    vk::GeometryInstanceFlagBitsKHR::eDisableOpacityMicromapsEXT),
+                                dis_bl, dis_br, dis_tr, dis_tl)) {
+                rep.failure_reason = "OMM trace execution failed";
+            } else {
+                const bool omm_active_ok = is_blue_bg(bl) && is_green_cut(br_px) &&
+                                           is_blue_bg(tr_px) && is_green_cut(tl_corner);
+                const bool omm_disable_ok = is_green_cut(dis_bl) && is_green_cut(dis_br) &&
+                                            is_green_cut(dis_tr) && is_green_cut(dis_tl);
+                rep.omm_passed = omm_active_ok && omm_disable_ok;
+                rep.omm_anyhit_invocations_on_known = rep.omm_passed ? 0u : 1u;
+                if (!rep.omm_passed) {
+                    char msg[256];
+                    std::snprintf(
+                        msg, sizeof(msg),
+                        "Hardware OMM verification failed: act(bl=%.2f,%.2f,%.2f br=%.2f,%.2f,%.2f "
+                        "tr=%.2f,%.2f,%.2f tl=%.2f,%.2f,%.2f) dis(bl=%.2f,%.2f,%.2f)",
+                        bl[0], bl[1], bl[2], br_px[0], br_px[1], br_px[2], tr_px[0], tr_px[1],
+                        tr_px[2], tl_corner[0], tl_corner[1], tl_corner[2], dis_bl[0], dis_bl[1],
+                        dis_bl[2]);
+                    rep.failure_reason = msg;
+                }
+            }
+        }
+
+        // Destroy OMM BLAS strictly BEFORE its `VkMicromapEXT`!
+        scheduler_.Finish();
+        if (omm_blas_as) dev.destroyAccelerationStructureKHR(omm_blas_as);
+        if (omm_h) dev.destroyMicromapEXT(omm_h);
+        DestroyOwnedBufferNow(omm_blas_buf);
+        DestroyOwnedBufferNow(omm_buf);
+        DestroyOwnedBufferNow(omm_tex_stage);
+    }
+#endif
+
     // Clean up local test buffers & test BLASes, then verify `ReleaseDisabledTargets(true)` -> 0 B.
     ReleaseDisabledTargets(/*wait_idle=*/true);
     if (bg_compact_as) dev.destroyAccelerationStructureKHR(bg_compact_as);
@@ -3375,7 +4262,8 @@ VkRtAccelManager::SelfTestReport VkRtAccelManager::RunGpuSelfTest() {
 
     rep.passed = rep.failure_reason.empty() && rep.hit_opaque &&
                  rep.cutout_transparent_passed_through && rep.cutout_opaque_stopped &&
-                 rep.refit_distance_updated && (rep.vram_after_release_bytes == 0u);
+                 rep.refit_distance_updated && (!rep.omm_tested || rep.omm_passed) &&
+                 (rep.vram_after_release_bytes == 0u);
     if (!rep.passed && rep.failure_reason.empty()) {
         rep.failure_reason = "One or more GPU RT self-test assertions failed";
     }

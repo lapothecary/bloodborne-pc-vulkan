@@ -147,10 +147,45 @@ static_assert(offsetof(RtDebugUbo, proj) == 0x30u);
 static_assert(offsetof(RtDebugUbo, width) == 0x40u);
 static_assert(offsetof(RtDebugUbo, max_dist) == 0x50u);
 
+/// 80-byte push constants for `rt_omm_bake.comp` (GPU compute Opacity Micromap 4-state baker).
+struct alignas(8) RtOmmBakePush {
+    u64 vb_bda{0u};            ///< +0x00
+    u64 ib_bda{0u};            ///< +0x08
+    u64 vb2_bda{0u};           ///< +0x10
+    u64 out_raw_bda{0u};       ///< +0x18: 256B-aligned output raw 2-bit OMM states
+    u64 out_tri_bda{0u};       ///< +0x20: 256B-aligned output `VkMicromapTriangleEXT[]`
+    u32 prim_count{0u};        ///< +0x28
+    s32 vertex_offset{0};      ///< +0x2c
+    u32 vb_strides_packed{0u}; ///< +0x30: low16 = vb_stride, high16 = vb2_stride
+    u32 nrm_uv0_off{0u};       ///< +0x34: high16 = uv0_offset
+    u32 material_id{0u};       ///< +0x38: Bindless Set 2 `GpuMaterialEntry` index
+    u32 flags{0u};             ///< +0x3c: `kRtMetaFlag*`
+    u32 max_vertex{0u};        ///< +0x40
+    u32 subdiv_level{2u};      ///< +0x44: 2 (16 micro-tris = 1 u32/tri) or 3 (64 = 4 u32/tri)
+    u32 index_offset{0u};      ///< +0x48
+    u32 pad0{0u};              ///< +0x4c
+};
+static_assert(sizeof(RtOmmBakePush) == 80u, "RtOmmBakePush must be exactly 80 bytes");
+static_assert(offsetof(RtOmmBakePush, out_raw_bda) == 0x18u);
+static_assert(offsetof(RtOmmBakePush, prim_count) == 0x28u);
+static_assert(offsetof(RtOmmBakePush, subdiv_level) == 0x44u);
+
+/// Chooses the deterministic 4-state OMM subdivision level (`L=3` for `<= 4096` tris, `L=2` for
+/// larger cutout meshes, clamped to device `maxOpacity4StateSubdivisionLevel`).
+[[nodiscard]] constexpr u32 SelectRtOmmSubdivLevel(u32 prim_cnt, u32 max_4state_subdiv) noexcept {
+    if (prim_cnt == 0u || max_4state_subdiv < 2u) {
+        return 0u;
+    }
+    const u32 want = (prim_cnt <= 4096u) ? 3u : 2u;
+    return (want < max_4state_subdiv) ? want : max_4state_subdiv;
+}
+
 /// Live telemetry snapshot published for F9 HUD and Insert -> Developer Debug.
 struct RtStatsSnapshot {
     bool hw_supported{false};
     bool disabled_by_env{false};
+    bool omm_supported{false};
+    bool omm_disabled_by_env{false};
     bool active{false};
     u32 debug_mode{0u};
 
@@ -160,6 +195,9 @@ struct RtStatsSnapshot {
     u32 static_blas_pending_build{0u};
     u32 static_blas_pending_compact{0u};
     u32 static_blas_built_this_frame{0u};
+    u32 static_omm_total{0u};
+    u32 static_cutout_total{0u};
+    u32 static_omm_baked_this_frame{0u};
 
     // Dynamic Skinned BLAS pool stats
     u32 dynamic_blas_active{0u};
@@ -181,6 +219,7 @@ struct RtStatsSnapshot {
     u64 vram_scratch_bytes{0u};
     u64 vram_meta_inst_bytes{0u};
     u64 vram_debug_target_bytes{0u};
+    u64 vram_omm_bytes{0u};
 
     // GPU/CPU timings (ms)
     float ms_static_build{0.0f};
@@ -190,7 +229,8 @@ struct RtStatsSnapshot {
 
     [[nodiscard]] u64 TotalVramBytes() const noexcept {
         return vram_static_blas_bytes + vram_dynamic_blas_bytes + vram_tlas_bytes +
-               vram_scratch_bytes + vram_meta_inst_bytes + vram_debug_target_bytes;
+               vram_scratch_bytes + vram_meta_inst_bytes + vram_debug_target_bytes +
+               vram_omm_bytes;
     }
 
     [[nodiscard]] float TotalMs() const noexcept {

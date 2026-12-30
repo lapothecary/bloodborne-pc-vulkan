@@ -2204,15 +2204,21 @@ void UpdateHudBreakdown(HudBreakdown& h) {
         {
             const auto rt = Vulkan::VkRtAccelManager::SnapshotStatsGlobal();
             if (rt.active || rt.TotalVramBytes() > 0u) {
-                char rt_line[256];
+                char rt_line[320];
+                const char* omm_tag =
+                    rt.omm_supported ? "ON"
+                                     : (rt.omm_disabled_by_env ? "OFF(env)" : "N/A");
                 std::snprintf(
                     rt_line, sizeof(rt_line),
                     "RT BVH: %.2f ms (St %.2f / Refit %.2f / TLAS %.2f / Dbg %.2f) | "
-                    "BLAS St %u/%u Dyn %u | TLAS %u (O:%u C:%u S:%u P:%u) | %.1f MiB\n",
+                    "BLAS St %u/%u Dyn %u | OMM %s %u/%u (%.1f MiB) | "
+                    "TLAS %u (O:%u C:%u S:%u P:%u) | %.1f MiB\n",
                     rt.TotalMs(), rt.ms_static_build, rt.ms_dynamic_refit, rt.ms_tlas_build,
                     rt.ms_debug_view, rt.static_blas_compacted, rt.static_blas_total,
-                    rt.dynamic_blas_active, rt.tlas_total, rt.tlas_static_opaque,
-                    rt.tlas_static_cutout, rt.tlas_skinned, rt.tlas_dynamic_prop,
+                    rt.dynamic_blas_active, omm_tag, rt.static_omm_total, rt.static_cutout_total,
+                    static_cast<double>(rt.vram_omm_bytes) / (1024.0 * 1024.0), rt.tlas_total,
+                    rt.tlas_static_opaque, rt.tlas_static_cutout, rt.tlas_skinned,
+                    rt.tlas_dynamic_prop,
                     static_cast<double>(rt.TotalVramBytes()) / (1024.0 * 1024.0));
                 hud_text += rt_line;
             }
@@ -4646,14 +4652,20 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
         const auto rt_sh = Vulkan::VkRtShadowsPass::SnapshotStatsGlobal();
         if (rt.hw_supported || rt.disabled_by_env) {
             if (rt.active || rt.TotalVramBytes() > 0u) {
+                const char* omm_tag =
+                    rt.omm_supported ? "ON"
+                                     : (rt.omm_disabled_by_env ? "OFF(env)" : "N/A");
                 AppendLogFmt(
                     out,
                     "[RTBVH] %.2f ms (St=%.2f Refit=%.2f TLAS=%.2f Dbg=%.2f) | "
-                    "BLAS St=%u/%u Dyn=%u | TLAS=%u (O=%u C=%u S=%u P=%u) | VRAM=%.1f MiB\n",
+                    "BLAS St=%u/%u Dyn=%u | OMM=%s(%u/%u, %.1f MiB) | "
+                    "TLAS=%u (O=%u C=%u S=%u P=%u) | VRAM=%.1f MiB\n",
                     rt.TotalMs(), rt.ms_static_build, rt.ms_dynamic_refit, rt.ms_tlas_build,
                     rt.ms_debug_view, rt.static_blas_compacted, rt.static_blas_total,
-                    rt.dynamic_blas_active, rt.tlas_total, rt.tlas_static_opaque,
-                    rt.tlas_static_cutout, rt.tlas_skinned, rt.tlas_dynamic_prop,
+                    rt.dynamic_blas_active, omm_tag, rt.static_omm_total, rt.static_cutout_total,
+                    static_cast<double>(rt.vram_omm_bytes) / (1024.0 * 1024.0), rt.tlas_total,
+                    rt.tlas_static_opaque, rt.tlas_static_cutout, rt.tlas_skinned,
+                    rt.tlas_dynamic_prop,
                     static_cast<double>(rt.TotalVramBytes()) / (1024.0 * 1024.0));
             } else {
                 AppendLogFmt(out, "[RTBVH] mode=OFF (0.00 ms | 0.0 MiB | %s)\n",

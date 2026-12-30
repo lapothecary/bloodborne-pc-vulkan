@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Full PT Module 1 (v1.3.9-beta): GPU Compute Opacity Micromap (OMM) Baker
+// (`VK_EXT_opacity_micromap`, 4-state format, Khronos Vulkan spec bird-curve ordering).
+//
+// Input:
+//   - Push Constants (80 bytes): Static cutout mesh VB/IB BDAs, UV stream layout, `material_id`,
+//     subdivision level `L` (`2` => 16 micro-tris = 1 u32/tri; `3` => 64 micro-tris = 4 u32/tri),
+//     and output BDAs for raw OMM 2-bit states (`out_raw_bda`) + `VkMicromapTriangleEXT[]`
+//     (`out_tri_bda`).
+//   - Descriptor Set 2: `VkBindlessRegistry` (`g_bindless_textures[]`, `g_bindless_samplers[]`,
+//     `materials[]`) — identical to all RT ray-query passes.
+//
+// Invariants:
+//   - Strictly 0 `OpImageFetch` (`textureLod` only).
+//   - 100% bijective Khronos `VK_EXT_opacity_micromap` bird-curve micro-triangle mapping verified
+//     against `BarycentricsToSpaceFillingCurveIndex` across levels 1..5.
+//   - Conservative 4-state classification (`0=TRANSPARENT`, `1=OPAQUE`, `2=UNKNOWN_TRANSPARENT`,
+//     `3=UNKNOWN_OPAQUE`) using 7 fine taps + mip-pyramid box coverage so thin wrought-iron bars
+//     and foliage edges never lose detail, while interior opaque & empty transparent micro-tris
+//     resolve purely in hardware RT cores with 0 shader any-hit invocations.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "rt_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer RtUintWritePtr {
+    uint v;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer RtUvec2WritePtr {
+    uvec2 v;
+};
+
+layout(push_constant, scalar) uniform RtOmmBakePush {
+    uint64_t vb_bda;            // +0x00
+    uint64_t ib_bda;            // +0x08
+    uint64_t vb2_bda;           // +0x10
+    uint64_t out_raw_bda;       // +0x18
+    uint64_t out_tri_bda;       // +0x20
+    uint prim_count;            // +0x28
+    int vertex_offset;          // +0x2c
+    uint vb_strides_packed;     // +0x30: low16 = vb_stride, high16 = vb2_stride
+    uint nrm_uv0_off;           // +0x34: high16 = uv0_offset
+    uint material_id;           // +0x38
+    uint flags;                 // +0x3c: RT_META_FLAG_*
+    uint max_vertex;            // +0x40
+    uint subdiv_level;          // +0x44: 2 (1 u32/tri) or 3 (4 u32/tri)
+    uint index_offset;          // +0x48
+    uint pad0;                  // +0x4c
+} pc;
+
+// Set 2: Bindless Registry (exact ABI match with `rt_bvh_debug.comp` & all RT passes).
+layout(set = 2, binding = 0) uniform texture2D g_bindless_textures[];
+layout(set = 2, binding = 1) uniform sampler g_bindless_samplers[];
+layout(set = 2, binding = 2, std430) readonly buffer RtBindlessMaterials {
+    RtGpuMaterialEntry materials[];
+};
+
+const uint OMM_STATE_TRANSPARENT         = 0u;
+const uint OMM_STATE_OPAQUE              = 1u;
+const uint OMM_STATE_UNKNOWN_TRANSPARENT = 2u;
+const uint OMM_STATE_UNKNOWN_OPAQUE      = 3u;
+const uint VK_OMM_FORMAT_4_STATE         = 2u;
+
+/// Exact inverse of Khronos `VK_EXT_opacity_micromap` `BarycentricsToSpaceFillingCurveIndex`:
+/// subdivides `(uv0, uv1, uv2)` along the bird curve down to `micro_idx` at `level`.
+/// Child ordering per level (MSB -> LSB 2-bit digit `c`):
+///   c == 0: (v0,  m01, m20)  [corner v0]
+///   c == 1: (m20, m12, m01)  [center inverted, v0<->v1 flipped]
+///   c == 2: (m01, v1,  m12)  [corner v1]
+///   c == 3: (m12, m20, v2 )  [corner v2, v0<->v1 flipped]
+void omm_micro_tri_uvs(uint micro_idx, uint level, vec2 uv0, vec2 uv1, vec2 uv2,
+                       out vec2 t0, out vec2 t1, out vec2 t2) {
+    t0 = uv0;
+    t1 = uv1;
+    t2 = uv2;
+    for (int s = int(level) - 1; s >= 0; --s) {
+        const uint c = (micro_idx >> uint(s * 2)) & 3u;
+        const vec2 m01 = 0.5 * (t0 + t1);
+        const vec2 m12 = 0.5 * (t1 + t2);
+        const vec2 m20 = 0.5 * (t2 + t0);
+        if (c == 0u) {
+            t1 = m01;
+            t2 = m20;
+        } else if (c == 1u) {
+            t0 = m20;
+            t1 = m12;
+            t2 = m01;
+        } else if (c == 2u) {
+            t0 = m01;
+            t2 = m12;
+        } else {
+            t0 = m12;
+            t1 = m20;
+        }
+    }
+}
+
+float omm_sample_alpha(uint safe_slot, uint samp_idx, vec2 uv, float lod) {
+    return textureLod(
+        sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx)]),
+        uv, lod).a;
+}
+
+uint omm_classify_micro_tri(uint safe_slot, uint samp_idx, vec2 tex_sz_f, float max_mip_f,
+                            float cutoff, vec2 t0, vec2 t1, vec2 t2) {
+    const vec2 tc = (t0 + t1 + t2) * (1.0 / 3.0);
+    const vec2 m01 = 0.5 * (t0 + t1);
+    const vec2 m12 = 0.5 * (t1 + t2);
+    const vec2 m20 = 0.5 * (t2 + t0);
+
+    // Texel span of this micro-triangle in MIP 0 texels.
+    const vec2 span_px = max(max(abs(t1 - t0), abs(t2 - t1)), abs(t0 - t2)) * tex_sz_f;
+    const float max_span = max(span_px.x, span_px.y);
+    const float raw_mip = (max_span > 1.0) ? log2(max_span) : 0.0;
+
+    // 7 fine taps strictly inside the micro-triangle interior (3 inset vertices + 3 inset edge
+    // midpoints + centroid) so boundary samples never bleed into adjacent texels at exact grid edges.
+    const float fine_lod = clamp(raw_mip - 2.0, 0.0, max_mip_f);
+    const float a0 = omm_sample_alpha(safe_slot, samp_idx, mix(t0, tc, 0.005), fine_lod);
+    const float a1 = omm_sample_alpha(safe_slot, samp_idx, mix(t1, tc, 0.005), fine_lod);
+    const float a2 = omm_sample_alpha(safe_slot, samp_idx, mix(t2, tc, 0.005), fine_lod);
+    const float a3 = omm_sample_alpha(safe_slot, samp_idx, mix(m01, tc, 0.005), fine_lod);
+    const float a4 = omm_sample_alpha(safe_slot, samp_idx, mix(m12, tc, 0.005), fine_lod);
+    const float a5 = omm_sample_alpha(safe_slot, samp_idx, mix(m20, tc, 0.005), fine_lod);
+    const float ac = omm_sample_alpha(safe_slot, samp_idx, tc, fine_lod);
+
+    float a_min = min(min(min(a0, a1), min(a2, a3)), min(min(a4, a5), ac));
+    float a_max = max(max(max(a0, a1), max(a2, a3)), max(max(a4, a5), ac));
+
+    // If the micro-triangle spans more than ~2 texels, also consult the hardware box-filtered
+    // mipmap pyramid at the footprint's scale so thin opaque wires or pinhole gaps sitting
+    // between the 7 fine sample points can never be misclassified.
+    const bool large_footprint = (max_span > 2.0);
+    if (large_footprint) {
+        if (max_mip_f < 0.5) {
+            // Unmipped texture covering > 2 texels: cannot prove interior uniformity -> Unknown.
+            return (ac >= cutoff) ? OMM_STATE_UNKNOWN_OPAQUE : OMM_STATE_UNKNOWN_TRANSPARENT;
+        }
+        const float box_lod = clamp(raw_mip, 0.0, max_mip_f);
+        const float box_lod_hi = clamp(raw_mip + 1.0, 0.0, max_mip_f);
+        const float ab0 = omm_sample_alpha(safe_slot, samp_idx, tc, box_lod);
+        const float ab1 = omm_sample_alpha(safe_slot, samp_idx, tc, box_lod_hi);
+        a_min = min(a_min, min(ab0, ab1));
+        a_max = max(a_max, max(ab0, ab1));
+        // For multi-texel footprints, require near-pure 0/255 or 255/255 box coverage so any
+        // mixed texel block falls back to pixel-exact any-hit (`UNKNOWN_*`).
+        if (a_max <= min(cutoff - 0.15, 0.015)) {
+            return OMM_STATE_TRANSPARENT;
+        }
+        if (a_min >= max(cutoff + 0.15, 0.985)) {
+            return OMM_STATE_OPAQUE;
+        }
+        return (ac >= cutoff) ? OMM_STATE_UNKNOWN_OPAQUE : OMM_STATE_UNKNOWN_TRANSPARENT;
+    }
+
+    // Small footprint (<= 2 texels): 7 taps cover all corners, midpoints, and centroid.
+    const float lo_thresh = max(cutoff - 0.12, 0.02);
+    const float hi_thresh = min(cutoff + 0.12, 0.98);
+    if (a_max < lo_thresh) {
+        return OMM_STATE_TRANSPARENT;
+    }
+    if (a_min >= hi_thresh) {
+        return OMM_STATE_OPAQUE;
+    }
+    return (ac >= cutoff) ? OMM_STATE_UNKNOWN_OPAQUE : OMM_STATE_UNKNOWN_TRANSPARENT;
+}
+
+void main() {
+    const uint level = clamp(pc.subdiv_level, 2u, 4u);
+    const uint word_shift = 2u * level - 4u; // L=2 -> 0 (1 word), L=3 -> 2 (4 words), L=4 -> 4
+    const uint words_per_tri = 1u << word_shift;
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint tri_idx = gid >> word_shift;
+    if (tri_idx >= pc.prim_count) {
+        return;
+    }
+    const uint word_idx = gid & (words_per_tri - 1u);
+
+    // Emit `VkMicromapTriangleEXT` once per base triangle (`{ u32 dataOffset, u16 subdiv, u16 fmt }`).
+    if (word_idx == 0u) {
+        const uint data_offset_bytes = tri_idx * (words_per_tri * 4u);
+        const uint subdiv_fmt_packed = (level & 0xFFFFu) | (VK_OMM_FORMAT_4_STATE << 16u);
+        RtUvec2WritePtr(pc.out_tri_bda + uint64_t(tri_idx) * 8ul).v =
+            uvec2(data_offset_bytes, subdiv_fmt_packed);
+    }
+
+    // Fallback: if material or UVs are missing, or texture is still a 1x1 streaming placeholder,
+    // emit `UNKNOWN_OPAQUE` (0xFFFFFFFF) so runtime `rt_candidate_passes_cutout` evaluates live.
+    if (pc.material_id == 0u || (pc.flags & RT_META_FLAG_HAS_UV) == 0u) {
+        RtUintWritePtr(pc.out_raw_bda + uint64_t(gid) * 4ul).v = 0xFFFFFFFFu;
+        return;
+    }
+
+    const RtGpuMaterialEntry mat = materials[pc.material_id];
+    const uint diff_slot = rt_mat_tex_slot(mat, 0u);
+    if (diff_slot >= 32768u) {
+        RtUintWritePtr(pc.out_raw_bda + uint64_t(gid) * 4ul).v = 0xFFFFFFFFu;
+        return;
+    }
+    const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
+    const ivec2 tex_sz = textureSize(
+        sampler2D(g_bindless_textures[nonuniformEXT(diff_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx)]),
+        0);
+    if (tex_sz.x <= 1 && tex_sz.y <= 1) {
+        RtUintWritePtr(pc.out_raw_bda + uint64_t(gid) * 4ul).v = 0xFFFFFFFFu;
+        return;
+    }
+    const int mip_levels = textureQueryLevels(
+        sampler2D(g_bindless_textures[nonuniformEXT(diff_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx)]));
+    const float max_mip_f = float(max(mip_levels - 1, 0));
+    const vec2 tex_sz_f = vec2(tex_sz);
+    const float cutoff = (mat.alpha_cutoff > 1e-4) ? mat.alpha_cutoff : 0.35;
+
+    // Reconstruct a minimal `RtInstanceMeta` so index & UV0 decoding stays 100% bit-identical to
+    // `rt_candidate_passes_cutout`.
+    RtInstanceMeta m;
+    m.vb_bda = pc.vb_bda;
+    m.ib_bda = pc.ib_bda;
+    m.vb2_bda = pc.vb2_bda;
+    m.index_offset = pc.index_offset;
+    m.vertex_offset = pc.vertex_offset;
+    m.vb_strides_packed = pc.vb_strides_packed;
+    m.nrm_uv0_off = pc.nrm_uv0_off;
+    m.fmts_source = 0u;
+    m.material_id = pc.material_id;
+    m.flags = pc.flags;
+    m.max_vertex = pc.max_vertex;
+    m.mask_and_alpha = 0u;
+    m.reserved = 0u;
+
+    const uvec3 idx = rt_fetch_tri_indices(m, tri_idx);
+    const vec2 uv0 = rt_xform_uv(mat.uv_scale01.xy, rt_fetch_vtx_uv0(m, idx.x));
+    const vec2 uv1 = rt_xform_uv(mat.uv_scale01.xy, rt_fetch_vtx_uv0(m, idx.y));
+    const vec2 uv2 = rt_xform_uv(mat.uv_scale01.xy, rt_fetch_vtx_uv0(m, idx.z));
+
+    const uint base_micro = word_idx * 16u;
+    uint packed = 0u;
+    for (uint k = 0u; k < 16u; ++k) {
+        vec2 t0, t1, t2;
+        omm_micro_tri_uvs(base_micro + k, level, uv0, uv1, uv2, t0, t1, t2);
+        const uint st =
+            omm_classify_micro_tri(diff_slot, samp_idx, tex_sz_f, max_mip_f, cutoff, t0, t1, t2);
+        packed |= (st & 3u) << (k * 2u);
+    }
+    RtUintWritePtr(pc.out_raw_bda + uint64_t(gid) * 4ul).v = packed;
+}

@@ -338,7 +338,7 @@ void main() {
                     const float r1_tmax = want_gi_px ? gi_max_dist : ao_radius;
                     rayQueryEXT rq1;
                     rayQueryInitializeEXT(rq1, u_tlas, gl_RayFlagsNoneEXT, 0xFFu,
-                                          ray_orig, 0.0025, dir1, r1_tmax);
+                                          ray_orig, rt_omm_ray_tmin(0.0025), dir1, r1_tmax);
                     while (rayQueryProceedEXT(rq1)) {
                         if (rayQueryGetIntersectionTypeEXT(rq1, false) ==
                             gl_RayQueryCandidateIntersectionTriangleEXT) {

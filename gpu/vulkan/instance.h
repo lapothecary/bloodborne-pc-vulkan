@@ -454,6 +454,26 @@ public:
     [[nodiscard]] bool IsRayTracingDisabledByEnv() const noexcept {
         return ray_tracing_disabled_by_env;
     }
+    /// Full PT Module 1: Hardware `VK_EXT_opacity_micromap` (OMM) accelerator for alpha-cutout
+    /// static BLASes (`BB_RT_OMM=0` forces non-OMM fallback for A/B benchmarking).
+    [[nodiscard]] bool IsOpacityMicromapSupported() const noexcept {
+        return opacity_micromap_supported;
+    }
+    [[nodiscard]] bool IsOpacityMicromapDisabledByEnv() const noexcept {
+        return opacity_micromap_disabled_by_env;
+    }
+    [[nodiscard]] u32 MaxOmm4StateSubdivisionLevel() const noexcept {
+        return omm_max_4state_subdiv;
+    }
+    /// Read-only capability probes for Module 4 (`VkPathTracerPass` RayGen + SER):
+    /// Vulkan SER (`VK_EXT/NV_ray_tracing_invocation_reorder`) is RayGen-only, not legal in
+    /// compute `VK_KHR_ray_query`.
+    [[nodiscard]] bool IsRtSerCapable() const noexcept {
+        return rt_ser_capable;
+    }
+    [[nodiscard]] bool IsRtPipelineCapable() const noexcept {
+        return rt_pipeline_capable;
+    }
     [[nodiscard]] bool IsPipelineExecutablePropertiesSupported() const noexcept {
         return ext.pipeline_executable_properties;
     }
@@ -603,7 +623,7 @@ private:
             float8, shader_clock, guest_uncached, hdr_metadata, nv_low_latency2, amd_anti_lag,
             device_fault, pipeline_shading_rate, present_timing, fifo_latest_ready,
             google_display_timing, full_screen_exclusive, deferred_host_operations,
-            acceleration_structure, ray_query, pipeline_executable_properties;
+            acceleration_structure, ray_query, opacity_micromap, pipeline_executable_properties;
     };
 
     vk::UniqueInstance instance;
@@ -660,6 +680,11 @@ private:
     bool shader_draw_parameters = false;
     bool ray_tracing_supported = false;
     bool ray_tracing_disabled_by_env = false;
+    bool opacity_micromap_supported = false;
+    bool opacity_micromap_disabled_by_env = false;
+    u32 omm_max_4state_subdiv = 0u;
+    bool rt_ser_capable = false;
+    bool rt_pipeline_capable = false;
 
     std::vector<std::string> available_extensions;
     std::unordered_map<vk::Format, vk::FormatFeatureFlags2> format_features;

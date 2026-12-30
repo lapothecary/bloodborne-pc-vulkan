@@ -215,6 +215,26 @@ void Instance::ReadProperties() {
         accel_struct_props =
             as_chain.get<vk::PhysicalDeviceAccelerationStructurePropertiesKHR>();
     }
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+    if (std::ranges::contains(available_extensions,
+                              std::string_view{VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME})) {
+        const auto omm_chain =
+            physical_device.getProperties2<vk::PhysicalDeviceProperties2,
+                                           vk::PhysicalDeviceOpacityMicromapPropertiesEXT>();
+        omm_max_4state_subdiv =
+            omm_chain.get<vk::PhysicalDeviceOpacityMicromapPropertiesEXT>()
+                .maxOpacity4StateSubdivisionLevel;
+    }
+#endif
+    rt_pipeline_capable =
+        std::ranges::contains(available_extensions,
+                              std::string_view{"VK_KHR_ray_tracing_pipeline"});
+    rt_ser_capable =
+        rt_pipeline_capable &&
+        (std::ranges::contains(available_extensions,
+                               std::string_view{"VK_EXT_ray_tracing_invocation_reorder"}) ||
+         std::ranges::contains(available_extensions,
+                               std::string_view{"VK_NV_ray_tracing_invocation_reorder"}));
 
     if (const char* env = std::getenv("BB_FSR4_FORCE"); env && env[0] == '1') {
         fsr4_force = true;
@@ -496,6 +516,10 @@ void Instance::CreateDevice() {
         const char* env = std::getenv("BB_HW_RT");
         return env && env[0] == '0' && env[1] == '\0';
     }();
+    opacity_micromap_disabled_by_env = [] {
+        const char* env = std::getenv("BB_RT_OMM");
+        return env && env[0] == '0' && env[1] == '\0';
+    }();
     if (ray_tracing_disabled_by_env) {
         std::printf("Hardware RT: disabled via BB_HW_RT=0 (non-RT fallback path)\n");
     } else if (has(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
@@ -520,6 +544,18 @@ void Instance::CreateDevice() {
             ext.deferred_host_operations = enable(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
             ext.acceleration_structure = enable(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
             ext.ray_query = enable(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+            if (!opacity_micromap_disabled_by_env &&
+                has(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME) && omm_max_4state_subdiv >= 2u) {
+                const auto omm_feat_chain =
+                    physical_device
+                        .getFeatures2<vk::PhysicalDeviceFeatures2,
+                                      vk::PhysicalDeviceOpacityMicromapFeaturesEXT>();
+                if (omm_feat_chain.get<vk::PhysicalDeviceOpacityMicromapFeaturesEXT>().micromap) {
+                    ext.opacity_micromap = enable(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
+                }
+            }
+#endif
         }
     }
     if (has(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
@@ -740,6 +776,9 @@ void Instance::CreateDevice() {
     vk::PhysicalDeviceAccelerationStructureFeaturesKHR accel_struct_enable{
         .accelerationStructure = true};
     vk::PhysicalDeviceRayQueryFeaturesKHR ray_query_enable{.rayQuery = true};
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+    vk::PhysicalDeviceOpacityMicromapFeaturesEXT opacity_micromap_enable{.micromap = true};
+#endif
     vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR pipe_exec_enable{
         .pipelineExecutableInfo = true};
     vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives_enable{
@@ -815,6 +854,9 @@ void Instance::CreateDevice() {
     link_if(ext.shader_clock, clock);
     link_if(ext.acceleration_structure, accel_struct_enable);
     link_if(ext.ray_query, ray_query_enable);
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+    link_if(ext.opacity_micromap, opacity_micromap_enable);
+#endif
     link_if(ext.pipeline_executable_properties, pipe_exec_enable);
     link_if(ext.compute_derivatives, derivatives_enable);
     link_if(ext.mixed_float_dot, mixed_dot);
@@ -900,11 +942,35 @@ void Instance::CreateDevice() {
             (d.vkCmdWriteAccelerationStructuresPropertiesKHR != nullptr);
         if (dispatch_ok) {
             ray_tracing_supported = true;
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+            if (ext.opacity_micromap) {
+                const bool omm_dispatch_ok =
+                    (d.vkCreateMicromapEXT != nullptr) &&
+                    (d.vkDestroyMicromapEXT != nullptr) &&
+                    (d.vkGetMicromapBuildSizesEXT != nullptr) &&
+                    (d.vkCmdBuildMicromapsEXT != nullptr);
+                if (omm_dispatch_ok) {
+                    opacity_micromap_supported = true;
+                } else {
+                    LOG_WARNING(Render_Vulkan,
+                                "VK_EXT_opacity_micromap enabled, but EXT dispatch pointers "
+                                "failed to load; falling back to non-OMM cutout traversal");
+                }
+            }
+#endif
+            const char* omm_str = opacity_micromap_supported
+                                      ? "OMM=ON"
+                                      : (opacity_micromap_disabled_by_env ? "OMM=OFF(BB_RT_OMM=0)"
+                                                                          : "OMM=N/A");
+            const char* ser_str = rt_ser_capable
+                                      ? "SER=CAPABLE(RayGen-only)"
+                                      : "SER=N/A";
             std::printf("Hardware RT: VK_KHR_acceleration_structure + VK_KHR_ray_query ready "
-                        "(scratchAlign=%u, maxInst=%llu, maxPrim=%llu)\n",
+                        "(scratchAlign=%u, maxInst=%llu, maxPrim=%llu | %s[max4State=%u] | %s)\n",
                         MinAccelScratchOffsetAlignment(),
                         static_cast<unsigned long long>(accel_struct_props.maxInstanceCount),
-                        static_cast<unsigned long long>(accel_struct_props.maxPrimitiveCount));
+                        static_cast<unsigned long long>(accel_struct_props.maxPrimitiveCount),
+                        omm_str, omm_max_4state_subdiv, ser_str);
         } else {
             LOG_WARNING(Render_Vulkan,
                         "Hardware RT extensions enabled, but one or more KHR dispatch pointers "

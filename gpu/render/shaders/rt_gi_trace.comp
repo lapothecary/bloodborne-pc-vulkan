@@ -458,7 +458,7 @@ void main() {
                         ((u.params0.x & kFlagCutoutOpaque) != 0u) ? gl_RayFlagsOpaqueEXT : gl_RayFlagsNoneEXT;
                     rayQueryEXT rq;
                     rayQueryInitializeEXT(rq, u_tlas, rq_flags, 0xFFu,
-                                          ray_orig, 0.004, ray_dir, max_dist);
+                                          ray_orig, rt_omm_ray_tmin(0.004), ray_dir, max_dist);
                     while (rayQueryProceedEXT(rq)) {
                         if (rayQueryGetIntersectionTypeEXT(rq, false) ==
                             gl_RayQueryCandidateIntersectionTriangleEXT) {
@@ -567,7 +567,8 @@ void main() {
                                     rayQueryEXT rq_sh;
                                     rayQueryInitializeEXT(rq_sh, u_tlas,
                                                           gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                                                          0xFFu, P_hit + N_hit * 0.06, 0.01, L0_dir, 48.0);
+                                                          0xFFu, P_hit + N_hit * 0.06,
+                                                          rt_omm_ray_tmin(0.01), L0_dir, 48.0);
                                     while (rayQueryProceedEXT(rq_sh)) {
                                     }
                                     if (rayQueryGetIntersectionTypeEXT(rq_sh, true) !=

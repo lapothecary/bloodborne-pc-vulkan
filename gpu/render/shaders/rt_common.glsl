@@ -32,6 +32,18 @@ const uint RT_META_FLAG_UV_STREAM1        = 1u << 7;
 const uint RT_NORMAL_FMT_FLVER_U8X4 = 30u;
 const uint RT_NORMAL_FMT_SKIN_SN16  = 255u;
 
+// Specialization constant (`constant_id = 7`, 0 = OMM off, 1 = VK_EXT_opacity_micromap active).
+// NVIDIA's Vulkan driver disk cache (`GLCache`/`DXCache`) omits the device-level OMM feature bit
+// from its compute pipeline cache key; specializing every `rayQueryEXT` trace shader on OMM state
+// (via a compile-time-folded `tMin` delta of 0 vs 1e-6 m -> 0 runtime ALU cost) guarantees stale
+// pre-OMM SASS entries never silently disable Ada hardware OMM traversal and `BB_RT_OMM=0/1`
+// toggles never poison each other's cached pipelines.
+layout(constant_id = 7) const uint kRtOmmActive = 0u;
+
+float rt_omm_ray_tmin(float tmin) {
+    return (kRtOmmActive != 0u) ? tmin : (tmin + 1e-6);
+}
+
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer RtUintPtr {
     uint v;
 };

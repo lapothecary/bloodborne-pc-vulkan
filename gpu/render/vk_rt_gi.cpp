@@ -1041,21 +1041,46 @@ bool VkRtGiPass::EnsurePipelines() {
         return make_cs_spec(words, bytes, pl, name, nullptr);
     };
 
+    const u32 omm_spec_val = instance_.IsOpacityMicromapSupported() ? 1u : 0u;
+    const vk::SpecializationMapEntry omm_spec_entry{
+        .constantID = 7u, .offset = 0u, .size = sizeof(u32)};
+    const vk::SpecializationInfo omm_spec_only{
+        .mapEntryCount = 1u,
+        .pMapEntries = &omm_spec_entry,
+        .dataSize = sizeof(u32),
+        .pData = &omm_spec_val,
+    };
+
     rad_pipe_ = make_cs(RT_GI_RAD_SPD_COMP, sizeof(RT_GI_RAD_SPD_COMP), *rad_pipe_layout_,
                         "RTGI:RadSPD");
-    trace_pipe_ = make_cs(RT_GI_TRACE_COMP, sizeof(RT_GI_TRACE_COMP), *trace_pipe_layout_,
-                          "RTGI:Trace");
+    trace_pipe_ = make_cs_spec(RT_GI_TRACE_COMP, sizeof(RT_GI_TRACE_COMP), *trace_pipe_layout_,
+                               "RTGI:Trace", &omm_spec_only);
     temporal_pipe_ = make_cs(RT_GI_TEMPORAL_COMP, sizeof(RT_GI_TEMPORAL_COMP),
                              *temporal_pipe_layout_, "RTGI:Temporal");
     atrous_pipe_ = make_cs(RT_GI_ATROUS_COMP, sizeof(RT_GI_ATROUS_COMP), *atrous_pipe_layout_,
                            "RTGI:ATrous");
-    const vk::SpecializationMapEntry spec_entry{.constantID = 0u, .offset = 0u, .size = sizeof(VkBool32)};
-    const VkBool32 spec_false = VK_FALSE;
-    const VkBool32 spec_true = VK_TRUE;
+    struct RtaoSpecData {
+        VkBool32 save_gi_hit;
+        u32 omm_active;
+    };
+    const std::array<vk::SpecializationMapEntry, 2> rtao_spec_entries{{
+        {.constantID = 0u, .offset = offsetof(RtaoSpecData, save_gi_hit), .size = sizeof(VkBool32)},
+        {.constantID = 7u, .offset = offsetof(RtaoSpecData, omm_active), .size = sizeof(u32)},
+    }};
+    const RtaoSpecData spec_data_standalone{VK_FALSE, omm_spec_val};
+    const RtaoSpecData spec_data_fused{VK_TRUE, omm_spec_val};
     const vk::SpecializationInfo spec_standalone{
-        .mapEntryCount = 1u, .pMapEntries = &spec_entry, .dataSize = sizeof(VkBool32), .pData = &spec_false};
+        .mapEntryCount = static_cast<u32>(rtao_spec_entries.size()),
+        .pMapEntries = rtao_spec_entries.data(),
+        .dataSize = sizeof(RtaoSpecData),
+        .pData = &spec_data_standalone,
+    };
     const vk::SpecializationInfo spec_fused{
-        .mapEntryCount = 1u, .pMapEntries = &spec_entry, .dataSize = sizeof(VkBool32), .pData = &spec_true};
+        .mapEntryCount = static_cast<u32>(rtao_spec_entries.size()),
+        .pMapEntries = rtao_spec_entries.data(),
+        .dataSize = sizeof(RtaoSpecData),
+        .pData = &spec_data_fused,
+    };
     rtao_trace_pipe_ = make_cs_spec(RT_RTAO_TRACE_COMP, sizeof(RT_RTAO_TRACE_COMP),
                                     *rtao_trace_pipe_layout_, "RTAO:TraceStandalone", &spec_standalone);
     rtao_trace_fused_pipe_ = make_cs_spec(RT_RTAO_TRACE_COMP, sizeof(RT_RTAO_TRACE_COMP),

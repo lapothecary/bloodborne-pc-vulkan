@@ -771,8 +771,22 @@ bool VkRtShadowsPass::EnsurePipelines() {
         }
     };
 
+    const u32 omm_spec_val = instance_.IsOpacityMicromapSupported() ? 1u : 0u;
+    const vk::SpecializationMapEntry omm_spec_entry{
+        .constantID = 7u,
+        .offset = 0u,
+        .size = sizeof(u32),
+    };
+    const vk::SpecializationInfo omm_spec_info{
+        .mapEntryCount = 1u,
+        .pMapEntries = &omm_spec_entry,
+        .dataSize = sizeof(u32),
+        .pData = &omm_spec_val,
+    };
+
     auto make_cs = [&](std::span<const u32> spv, vk::PipelineLayout layout,
-                       const char* name) -> vk::UniquePipeline {
+                       const char* name,
+                       const vk::SpecializationInfo* spec = nullptr) -> vk::UniquePipeline {
         vk::UniqueShaderModule mod(CompileSPV(spv, dev), dev);
         auto res = dev.createComputePipelineUnique(
             {},
@@ -782,7 +796,8 @@ bool VkRtShadowsPass::EnsurePipelines() {
                              : vk::PipelineCreateFlags{},
                 .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
                           .module = *mod,
-                          .pName = "main"},
+                          .pName = "main",
+                          .pSpecializationInfo = spec},
                 .layout = layout,
             });
         if (res.result != vk::Result::eSuccess) {
@@ -796,8 +811,10 @@ bool VkRtShadowsPass::EnsurePipelines() {
         return std::move(res.value);
     };
 
-    moon_pipeline_ = make_cs(RT_SHADOWS_MOON_COMP, *moon_pipe_layout_, "RTShadows:Moon");
-    local_pipeline_ = make_cs(RT_SHADOWS_LOCAL_COMP, *local_pipe_layout_, "RTShadows:Local");
+    moon_pipeline_ =
+        make_cs(RT_SHADOWS_MOON_COMP, *moon_pipe_layout_, "RTShadows:Moon", &omm_spec_info);
+    local_pipeline_ =
+        make_cs(RT_SHADOWS_LOCAL_COMP, *local_pipe_layout_, "RTShadows:Local", &omm_spec_info);
     temporal_pipeline_ =
         make_cs(RT_SHADOWS_TEMPORAL_COMP, *temporal_pipe_layout_, "RTShadows:Temporal");
     atrous_pipeline_ = make_cs(RT_SHADOWS_ATROUS_COMP, *atrous_pipe_layout_, "RTShadows:ATrous");

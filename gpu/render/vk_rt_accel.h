@@ -121,6 +121,10 @@ public:
         bool cutout_transparent_passed_through{false};
         bool cutout_opaque_stopped{false};
         bool refit_distance_updated{false};
+        bool omm_tested{false};
+        bool omm_passed{false};
+        u32 omm_anyhit_invocations_on_known{0u};
+        u64 omm_bytes{0u};
         u64 vram_after_release_bytes{0u};
         std::string failure_reason;
     };
@@ -139,8 +143,11 @@ private:
 
     struct DeferredResource {
         vk::AccelerationStructureKHR as{VK_NULL_HANDLE};
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+        vk::MicromapEXT omm{VK_NULL_HANDLE};
+#endif
         OwnedBuffer buf{};
-        u8 pool_tag{0u}; // 0=none, 1=static, 2=dynamic, 3=tlas, 4=scratch, 5=meta_inst
+        u8 pool_tag{0u}; // 0=none, 1=static, 2=dynamic, 3=tlas, 4=scratch, 5=meta_inst, 6=omm
     };
 
     struct StaticBlasEntry {
@@ -148,11 +155,16 @@ private:
         u32 chunk_gen{0u};
         vk::AccelerationStructureKHR as{VK_NULL_HANDLE};
         OwnedBuffer buf{};
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+        vk::MicromapEXT omm{VK_NULL_HANDLE};
+        OwnedBuffer omm_buf{};
+#endif
         u64 bda_addr{0u};
         u64 orig_size{0u};
         bool compacted{false};
         bool compact_query_pending{false};
         bool is_cutout{false};
+        bool has_omm{false};
         u64 last_seen_frame{0u};
     };
 
@@ -220,6 +232,8 @@ private:
 
     bool EnsureInitialized();
     bool EnsureDebugPipelines();
+    bool EnsureOmmPipeline(vk::DescriptorSetLayout set2_dsl);
+    bool EnsureOmmInputCapacity(u64 needed_bytes);
     bool EnsureDebugTarget(u32 width, u32 height);
     bool EnsureScratchCapacity(u64 needed_bytes);
     bool EnsureFrameSlotCapacity(FrameRingSlot& slot, u32 needed_instances);
@@ -231,6 +245,9 @@ private:
     void DestroyDeferredResourceNow(DeferredResource& r) noexcept;
     void EnqueueDeferred(u64 retire_tick, vk::AccelerationStructureKHR as, OwnedBuffer& buf,
                          u8 pool_tag);
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+    void EnqueueDeferredOmm(u64 retire_tick, vk::MicromapEXT omm, OwnedBuffer& buf);
+#endif
     void DrainDeferredDeletions(bool force_all);
     void PollCompletedTimings();
     void DrainCompletedCompactionQueries(vk::CommandBuffer cmdbuf, u64 cur_tick);
@@ -251,10 +268,12 @@ private:
     PipelineCache* pipeline_cache_{nullptr};
 
     bool hw_supported_{false};
+    bool omm_supported_{false};
     bool initialized_{false};
     bool init_failed_{false};
     bool debug_pipes_ready_{false};
     bool debug_pipes_failed_{false};
+    bool omm_pipe_failed_{false};
     bool was_active_{false};
     bool built_this_frame_{false};
 
@@ -267,6 +286,7 @@ private:
 
     // Shared aligned DeviceLocal scratch buffer + per-frame TLAS / Meta / Instance ring
     OwnedBuffer scratch_buf_{};
+    OwnedBuffer omm_input_buf_{}; // Reusable DeviceLocal OMM bake output (raw 2-bit + VkMicromapTriangleEXT)
     std::array<FrameRingSlot, kRtFramesInFlight> frame_ring_{};
     u32 frame_cursor_{0u};
     u32 active_ring_slot_{0u};
@@ -292,6 +312,14 @@ private:
     vk::DescriptorSet empty_set1_{VK_NULL_HANDLE};
     vk::UniquePipelineLayout debug_pipe_layout_;
     vk::UniquePipeline debug_pipeline_;
+
+    // GPU OMM baker pipeline (`rt_omm_bake.comp`, allocated lazily only when OMM builds occur)
+    vk::UniqueDescriptorSetLayout omm_empty_dsl_;
+    vk::UniqueDescriptorPool omm_empty_pool_;
+    vk::DescriptorSet omm_empty_set_{VK_NULL_HANDLE};
+    vk::DescriptorSetLayout omm_cached_set2_dsl_{VK_NULL_HANDLE};
+    vk::UniquePipelineLayout omm_pipe_layout_;
+    vk::UniquePipeline omm_pipeline_;
 
     // Fallback dummy Set 2 (used only when BindlessRegistry is unavailable, e.g., standalone tests)
     vk::UniqueDescriptorSetLayout fallback_set2_dsl_;

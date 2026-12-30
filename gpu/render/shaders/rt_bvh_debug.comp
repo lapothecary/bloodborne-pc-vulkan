@@ -137,7 +137,8 @@ void main() {
         dot(u.inv_view_row2.xyz, view_dir)));
 
     rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsNoneEXT, 0xFFu, origin, 0.02, dir, u.max_dist);
+    rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsNoneEXT, 0xFFu, origin, rt_omm_ray_tmin(0.02), dir,
+                          u.max_dist);
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) ==
             gl_RayQueryCandidateIntersectionTriangleEXT) {

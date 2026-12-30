@@ -32,6 +32,7 @@
 #include "bbgpu/shaders/gpu_skinning_comp.h"
 #include "bbgpu/shaders/rt_bvh_debug_blit_frag.h"
 #include "bbgpu/shaders/rt_bvh_debug_comp.h"
+#include "bbgpu/shaders/rt_omm_bake_comp.h"
 #include "render/gpu_skinning_types.h"
 #include "render/rt_accel_types.h"
 #include "render/runtime.h"
@@ -48,6 +49,15 @@ static void TestPureCpuContractsAndMath() {
     static_assert(alignof(RtInstanceMeta) == 16u);
     static_assert(sizeof(RtDebugUbo) == 96u);
     static_assert(alignof(RtDebugUbo) == 16u);
+    static_assert(sizeof(RtOmmBakePush) == 80u);
+
+    // OMM subdivision level heuristic
+    assert(SelectRtOmmSubdivLevel(0u, 12u) == 0u);
+    assert(SelectRtOmmSubdivLevel(100u, 1u) == 0u);
+    assert(SelectRtOmmSubdivLevel(100u, 2u) == 2u);
+    assert(SelectRtOmmSubdivLevel(100u, 12u) == 3u);
+    assert(SelectRtOmmSubdivLevel(4096u, 12u) == 3u);
+    assert(SelectRtOmmSubdivLevel(4097u, 12u) == 2u);
 
     // 1. `BB_HW_RT=0` kill-switch parser
     assert(ParseHwRtEnabledEnv(nullptr));
@@ -284,7 +294,8 @@ static void TestSpirvValidationAndOpcodeGuard() {
     CheckSpirvShader(RT_BVH_DEBUG_COMP, std::size(RT_BVH_DEBUG_COMP), "rt_bvh_debug_comp");
     CheckSpirvShader(RT_BVH_DEBUG_BLIT_FRAG, std::size(RT_BVH_DEBUG_BLIT_FRAG),
                      "rt_bvh_debug_blit_frag");
-    std::printf("[rt-accel-test] spirv-val --target-env vulkan1.3 (gpu_skinning + rt_bvh_debug + blit + 0 OpImageFetch guard) PASS\n");
+    CheckSpirvShader(RT_OMM_BAKE_COMP, std::size(RT_OMM_BAKE_COMP), "rt_omm_bake_comp");
+    std::printf("[rt-accel-test] spirv-val --target-env vulkan1.3 (gpu_skinning + rt_bvh_debug + blit + rt_omm_bake + 0 OpImageFetch guard) PASS\n");
 }
 
 static void TestLiveVulkanHardwareRt() {
@@ -322,13 +333,21 @@ static void TestLiveVulkanHardwareRt() {
     assert(rep.cutout_transparent_passed_through);
     assert(rep.cutout_opaque_stopped);
     assert(rep.refit_distance_updated);
+    if (instance.IsOpacityMicromapSupported()) {
+        assert(rep.omm_tested);
+        assert(rep.omm_passed);
+        assert(rep.omm_anyhit_invocations_on_known == 0u);
+        assert(rep.omm_bytes > 0u);
+    }
     assert(rep.vram_after_release_bytes == 0u);
 
     std::printf(
         "[rt-accel-test] Live Vulkan HW RT GPU self-test (Static BLAS %llu -> %llu B compacted, "
-        "Cutout pass-through + stop, Dynamic BLAS Refit update, 0 B release) PASS\n",
+        "Cutout pass-through + stop, Dynamic BLAS Refit update, OMM=%s [%llu B, 0 any-hit], 0 B release) PASS\n",
         static_cast<unsigned long long>(rep.uncompacted_blas_bytes),
-        static_cast<unsigned long long>(rep.compacted_blas_bytes));
+        static_cast<unsigned long long>(rep.compacted_blas_bytes),
+        rep.omm_tested ? (rep.omm_passed ? "PASS" : "FAIL") : "SKIP",
+        static_cast<unsigned long long>(rep.omm_bytes));
 }
 
 int main() {
