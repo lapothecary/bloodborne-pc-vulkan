@@ -11,6 +11,7 @@
 #include "bbgpu/shaders/rt_bvh_debug_blit_frag.h"
 #include "bbgpu/shaders/rt_bvh_debug_comp.h"
 #include "bbgpu/shaders/rt_omm_bake_comp.h"
+#include "buffers/direct_buffers.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "render/pipeline_cache.h"
@@ -96,10 +97,12 @@ constexpr VkTransformMatrixKHR kIdentityTransform3x4 = {{
 VkRtAccelManager::VkRtAccelManager(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
                                    StaticMeshRegistry* static_registry,
                                    VkGpuSkinningPass* gpu_skinning, BindlessRegistry* bindless,
-                                   PipelineCache* pipeline_cache)
+                                   PipelineCache* pipeline_cache,
+                                   VideoCore::DirectBuffers::Manager* direct_buffers)
     : instance_{instance}, scheduler_{scheduler}, runtime_{runtime},
       static_registry_{static_registry}, gpu_skinning_{gpu_skinning}, bindless_{bindless},
-      pipeline_cache_{pipeline_cache}, hw_supported_{instance.IsRayTracingSupported()},
+      pipeline_cache_{pipeline_cache}, direct_buffers_{direct_buffers},
+      hw_supported_{instance.IsRayTracingSupported()},
       omm_supported_{instance.IsOpacityMicromapSupported()} {
     BbSettings::Get().hw_rt_available.store(hw_supported_, std::memory_order_release);
     timestamp_period_ns_ =
@@ -1291,8 +1294,18 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     if (!hw_supported_ || !cam.valid) {
         return false;
     }
+    const u64 cur_db_erase_gen = direct_buffers_ ? direct_buffers_->EraseGeneration() : 0u;
     if (built_this_frame_ && active_tlas_ && active_meta_buf_) {
-        return true;
+        if (!direct_buffers_ || cur_db_erase_gen == built_db_erase_gen_) {
+            return true;
+        }
+        // A mid-frame `DirectBuffers::RetireOverlapping` invalidated BDAs inside `active_meta_buf_`;
+        // force a clean TLAS rebuild so subsequent RT passes cannot read reclaimed GPU VAs.
+        built_this_frame_ = false;
+        active_tlas_ = VK_NULL_HANDLE;
+        active_meta_buf_ = VK_NULL_HANDLE;
+        active_instances_buf_ = VK_NULL_HANDLE;
+        active_instance_count_ = 0u;
     }
     if (!EnsureInitialized()) {
         return false;
@@ -1306,6 +1319,23 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     const u64 cur_tick = scheduler_.CurrentTick();
     DrainDeferredDeletions(/*force_all=*/false);
     PollCompletedTimings();
+
+    // Drain any pending `DirectBuffers` VA retirements into `StaticMeshRegistry` BEFORE retiring
+    // static BLASes or exporting static `vb_bda`/`vb2_bda` pointers (prevents mid-frame streaming
+    // flush + `ReclaimCompleted()` from leaving a freed static VB BDA live in `RtInstanceMeta[]`).
+    if (static_registry_ && static_registry_->IsAvailable()) {
+        static_registry_->DrainPendingBufferRetirements(bindless_);
+    }
+    if (direct_buffers_ && last_db_erase_gen_ != 0u && cur_db_erase_gen != last_db_erase_gen_) {
+        // Guest buffers were retired (e.g. map unload/warp): drop cached `rigid_obj_blases_` via
+        // `gpu_timeline` so recycled VMA GPU VAs on the next map can never alias stale BLASes.
+        for (auto& [k, e] : rigid_obj_blases_) {
+            EnqueueDeferred(cur_tick, e.as, e.buf, /*pool_tag=*/2u);
+        }
+        rigid_obj_blases_.clear();
+    }
+    last_db_erase_gen_ = cur_db_erase_gen;
+
     RetireStaleStaticAndDynamicBlases(cur_tick);
 
     const float cam_eye[3] = {cam.inv_view[3], cam.inv_view[7], cam.inv_view[11]};
@@ -1619,11 +1649,16 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
 
     const u64 curr_skin_vb_bda = gpu_skinning_ ? static_cast<u64>(gpu_skinning_->CurrSkinnedVbBda())
                                                : 0ULL;
+    const bool skin_rt_fresh =
+        gpu_skinning_ != nullptr &&
+        (!direct_buffers_ || (gpu_skinning_->ActiveRtDirectEraseGen() != 0u &&
+                              gpu_skinning_->ActiveRtDirectEraseGen() == cur_db_erase_gen));
     const auto* skin_draws =
-        (gpu_skinning_ && curr_skin_vb_bda != 0ULL) ? &gpu_skinning_->ActiveRtSkinnedDraws() : nullptr;
-    const auto* cloth_draws = gpu_skinning_ ? &gpu_skinning_->ActiveRtClothDraws() : nullptr;
-    const auto* cloth_vb_blob = gpu_skinning_ ? &gpu_skinning_->ActiveRtClothVbBlob() : nullptr;
-    const auto* rigid_draws = gpu_skinning_ ? &gpu_skinning_->ActiveRtRigidDraws() : nullptr;
+        (skin_rt_fresh && curr_skin_vb_bda != 0ULL) ? &gpu_skinning_->ActiveRtSkinnedDraws()
+                                                    : nullptr;
+    const auto* cloth_draws = skin_rt_fresh ? &gpu_skinning_->ActiveRtClothDraws() : nullptr;
+    const auto* cloth_vb_blob = skin_rt_fresh ? &gpu_skinning_->ActiveRtClothVbBlob() : nullptr;
+    const auto* rigid_draws = skin_rt_fresh ? &gpu_skinning_->ActiveRtRigidDraws() : nullptr;
 
     // Acquire this frame's ring slot early so live `ClothXPBD` CPU vertex bytes upload directly
     // into `slot.cloth_vb_buf` (HostUncached, BDA-enabled, zero cross-frame aliasing, 0 B when Off).
@@ -2799,6 +2834,7 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     active_instances_buf_ = vk::Buffer{slot.instance_buf.handle};
     active_instance_count_ = inst_count;
     built_this_frame_ = true;
+    built_db_erase_gen_ = cur_db_erase_gen;
 
     // If the driver marked any built OMM `discardable == VK_TRUE`, schedule its deferred free
     // strictly after `submit_tick` (zero persistent OMM VRAM while BLAS stays accelerated).

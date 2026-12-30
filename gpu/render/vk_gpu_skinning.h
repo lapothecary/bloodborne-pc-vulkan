@@ -747,6 +747,9 @@ public:
     [[nodiscard]] const std::vector<RtRigidMeshDraw>& ActiveRtRigidDraws() const noexcept {
         return active_rt_rigid_;
     }
+    [[nodiscard]] u64 ActiveRtDirectEraseGen() const noexcept {
+        return active_rt_direct_erase_gen_;
+    }
     [[nodiscard]] u64 SkinFrameIdx() const noexcept { return skin_frame_idx_; }
 
     [[nodiscard]] vk::Buffer CurrSkinnedVb() const noexcept {
@@ -1179,6 +1182,7 @@ private:
     std::unique_ptr<VideoCore::Buffer> audit_src1_rb_buf_;
 
     GpuSkinSlotAllocator slot_allocator_;
+    u64 active_rt_direct_erase_gen_{0u};
     u64 skin_frame_idx_{0u};
     u32 curr_bank_{0u};
     u32 ring_cursor_{0u};

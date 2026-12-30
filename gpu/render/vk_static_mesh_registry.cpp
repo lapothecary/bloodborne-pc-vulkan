@@ -1367,6 +1367,8 @@ void StaticMeshRegistry::ProcessRetirements(const std::vector<PendingRetireItem>
         u64 max_tick = 0u;
         for (const auto& r : retires) {
             if (RangesOverlap(mm.vb_base_va, mm.vb_alloc_size, r.addr, r.size) ||
+                (mm.vb2_base_va != 0u && mm.vb2_alloc_size != 0u &&
+                 RangesOverlap(mm.vb2_base_va, mm.vb2_alloc_size, r.addr, r.size)) ||
                 RangesOverlap(mm.ib_base_va, mm.ib_alloc_size, r.addr, r.size)) {
                 max_tick = std::max(max_tick, r.retire_tick);
             }
@@ -2074,6 +2076,8 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
                         .key = dkey,
                         .vb_base_va = rp.vb.base_va,
                         .vb_alloc_size = rp.vb.alloc_size,
+                        .vb2_base_va = rp.vb2.base_va,
+                        .vb2_alloc_size = rp.vb2.alloc_size,
                         .ib_base_va = rp.ib.base_va,
                         .ib_alloc_size = rp.ib.alloc_size,
                         .mega_ib_first_idx = alloc.first_index,
@@ -2873,6 +2877,28 @@ void StaticMeshRegistry::NoteMainSceneDrawGroup(const u32 (&draw_group)[8], bool
     }
     last_main_has_draw_group_ = has_draw_group;
     last_main_vis_mask64_ = vis_mask64;
+}
+
+void StaticMeshRegistry::DrainPendingBufferRetirements(BindlessRegistry* bindless) {
+    auto& b = Bridge();
+    if (!b.has_pending_retires.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::vector<PendingRetireItem> retires;
+    {
+        std::scoped_lock lk{b.retire_mutex};
+        if (!b.pending_retires.empty()) {
+            retires.reserve(b.pending_retires.size());
+            for (const auto& r : b.pending_retires) {
+                retires.push_back({r.addr, r.size, r.tick});
+            }
+            b.pending_retires.clear();
+        }
+        b.has_pending_retires.store(false, std::memory_order_release);
+    }
+    if (!retires.empty()) {
+        ProcessRetirements(retires, bindless);
+    }
 }
 
 bool StaticMeshRegistry::IsMeshAliveWithGen(u32 mesh_id, u32 expected_chunk_gen) const noexcept {

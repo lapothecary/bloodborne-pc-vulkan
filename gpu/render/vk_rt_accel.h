@@ -33,6 +33,10 @@
 #include "vulkan/vk_common.h"
 #include <vk_mem_alloc.h>
 
+namespace VideoCore::DirectBuffers {
+class Manager;
+}
+
 namespace Vulkan {
 
 class BindlessRegistry;
@@ -48,7 +52,8 @@ public:
                      StaticMeshRegistry* static_registry = nullptr,
                      VkGpuSkinningPass* gpu_skinning = nullptr,
                      BindlessRegistry* bindless = nullptr,
-                     PipelineCache* pipeline_cache = nullptr);
+                     PipelineCache* pipeline_cache = nullptr,
+                     VideoCore::DirectBuffers::Manager* direct_buffers = nullptr);
     ~VkRtAccelManager();
 
     VkRtAccelManager(const VkRtAccelManager&) = delete;
@@ -66,7 +71,10 @@ public:
     void ProcessFrameMaintenance();
 
     /// Resets per-frame `BuildFrame` latch so Moon RT, Local RT, and Debug View share 1 TLAS build.
-    void OnFrameStart() noexcept { built_this_frame_ = false; }
+    void OnFrameStart() noexcept {
+        built_this_frame_ = false;
+        built_db_erase_gen_ = 0u;
+    }
 
     /// Releases all RT BLAS/TLAS/Scratch/Meta/Debug targets cleanly via `gpu_timeline`.
     /// Pass `wait_idle = true` strictly on shutdown or standalone unit tests that verify `0 B`
@@ -266,6 +274,9 @@ private:
     VkGpuSkinningPass* gpu_skinning_{nullptr};
     BindlessRegistry* bindless_{nullptr};
     PipelineCache* pipeline_cache_{nullptr};
+    VideoCore::DirectBuffers::Manager* direct_buffers_{nullptr};
+    u64 last_db_erase_gen_{0u};
+    u64 built_db_erase_gen_{0u};
 
     bool hw_supported_{false};
     bool omm_supported_{false};

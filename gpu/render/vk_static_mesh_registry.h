@@ -542,6 +542,7 @@ public:
     [[nodiscard]] bool IsMeshAliveWithGen(u32 mesh_id, u32 expected_chunk_gen) const noexcept;
     void ExportRtStaticInstances(const float (&cam_eye)[3], float radius_m,
                                  std::vector<RtStaticInstanceInfo>& out) const;
+    void DrainPendingBufferRetirements(BindlessRegistry* bindless = nullptr);
     [[nodiscard]] u32 LiveInstanceHighWater() const noexcept {
         return instance_high_water_;
     }
@@ -622,6 +623,8 @@ private:
         MeshDedupKey key{};
         VAddr vb_base_va{0};
         u64 vb_alloc_size{0};
+        VAddr vb2_base_va{0};
+        u64 vb2_alloc_size{0};
         VAddr ib_base_va{0};
         u64 ib_alloc_size{0};
         u32 mega_ib_first_idx{0};

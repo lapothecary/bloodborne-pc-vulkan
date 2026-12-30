@@ -5055,6 +5055,14 @@ VkGpuSkinningPass::~VkGpuSkinningPass() {
 }
 
 void VkGpuSkinningPass::OnFrameStart() noexcept {
+    // Always clear per-frame RT dynamic/rigid/cloth BDA snapshots at frame start so loading
+    // screens or non-skinning frames NEVER feed stale/freed guest `VkDeviceAddress` pointers into
+    // `VkRtAccelManager::BuildFrame()` across map unloads or warps.
+    active_rt_skinned_.clear();
+    active_rt_cloth_.clear();
+    active_rt_cloth_vb_blob_.clear();
+    active_rt_rigid_.clear();
+    active_rt_direct_erase_gen_ = 0u;
     if (mode_ == GpuSkinningMode::Off) {
         return;
     }
@@ -5286,6 +5294,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
         ~SnapRecyclerGuard() { RecycleGpuSkinningSnap(std::move(s)); }
     } snap_recycler{*opt_snap};
     const GpuSkinningCpuSnapshot& snap = *opt_snap;
+    const u64 rt_pre_db_erase_gen = direct_buffers.EraseGeneration();
 
     // Audit any unexecuted non-empty shadow views from the previous frame before clearing.
     for (u32 vi = 0u; vi < static_cast<u32>(active_shadow_views_.size()); ++vi) {
@@ -5405,6 +5414,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
             active_rt_cloth_.clear();
             active_rt_cloth_vb_blob_.clear();
             active_rt_rigid_.clear();
+            active_rt_direct_erase_gen_ = 0u;
             const bool has_bindless = (bindless_ != nullptr && bindless_->IsAvailable());
             if (mode_ == GpuSkinningMode::Active || gbuf_mode_ != GpuSkinGbufMode::Off) {
                 g_gpu_skin_gbuf_bindless_avail.store(has_bindless, std::memory_order_release);
@@ -5433,6 +5443,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
         active_rt_cloth_.clear();
         active_rt_cloth_vb_blob_.clear();
         active_rt_rigid_.clear();
+        active_rt_direct_erase_gen_ = 0u;
         const bool has_bindless = (bindless_ != nullptr && bindless_->IsAvailable());
         if (mode_ == GpuSkinningMode::Active || gbuf_mode_ != GpuSkinGbufMode::Off) {
             g_gpu_skin_gbuf_bindless_avail.store(has_bindless, std::memory_order_release);
@@ -5964,6 +5975,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
     active_rt_cloth_.clear();
     active_rt_cloth_vb_blob_.clear();
     active_rt_rigid_.clear();
+    active_rt_direct_erase_gen_ = 0u;
     if (rt_capture_enabled_) {
         auto lookup_rt_mat = [&](u64 mat_key_hash) noexcept -> u32 {
             if (mat_key_hash == 0ULL) {
@@ -6186,6 +6198,17 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                     active_rt_rigid_.push_back(out);
                 }
             }
+        }
+        if (direct_buffers.EraseGeneration() == rt_pre_db_erase_gen) {
+            active_rt_direct_erase_gen_ = rt_pre_db_erase_gen;
+        } else {
+            // DirectBuffers retired guest memory mid-ExecuteCompute; drop dynamic RT BDAs for this
+            // frame so `VkRtAccelManager` can never dereference a reclaimed `VkBuffer` address.
+            active_rt_skinned_.clear();
+            active_rt_cloth_.clear();
+            active_rt_cloth_vb_blob_.clear();
+            active_rt_rigid_.clear();
+            active_rt_direct_erase_gen_ = 0u;
         }
     }
 
@@ -6636,6 +6659,7 @@ void VkGpuSkinningPass::SetRtCaptureEnabled(bool enabled) noexcept {
         active_rt_cloth_vb_blob_.clear();
         active_rt_cloth_vb_blob_.shrink_to_fit();
         active_rt_rigid_.clear();
+        active_rt_direct_erase_gen_ = 0u;
     }
 }
 

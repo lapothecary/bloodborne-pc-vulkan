@@ -1740,7 +1740,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     gpu_skinning_pass_enabled_ = gpu_skinning_pass && gpu_skinning_pass->IsEnabled();
     rt_accel = std::make_unique<VkRtAccelManager>(
         instance, scheduler, runtime, static_mesh_registry.get(), gpu_skinning_pass.get(),
-        bindless_registry.get(), &pipeline_cache);
+        bindless_registry.get(), &pipeline_cache, &direct_buffers);
     rt_shadows = std::make_unique<VkRtShadowsPass>(
         instance, scheduler, *rt_accel, bindless_registry.get(), &pipeline_cache);
     rt_reflections = std::make_unique<VkRtReflectionsPass>(
