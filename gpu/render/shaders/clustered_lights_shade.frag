@@ -60,8 +60,8 @@ layout(push_constant) uniform ShadePushConstants {
     uint reserved0;
     float z_near;
     float inv_log_far_over_near;
-    float pad0;
-    float pad1;
+    float jitter_ndc_x;
+    float jitter_ndc_y;
 } pc;
 
 layout(set = 0, binding = 0, std430) readonly buffer LightsBuffer {

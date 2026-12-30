@@ -109,13 +109,17 @@ void ClearLegacyDrawDetail() noexcept;
 
 enum class PairTargetKind : u8 {
     None = 0u,
-    StaticGbufMdi = 1u,
-    SkinnedGbufMdi = 2u,
+    StaticGbufMdi = 1u,  // Selected Static G-Buffer MDI -> capture Legacy G-Buffer + Shadow pass
+    SkinnedGbufMdi = 2u, // Selected Skinned G-Buffer MDI -> capture Legacy G-Buffer + Shadow pass
+    LegacyGbuf = 3u,     // Selected Legacy draw -> capture matching Shadow pass (CSM/Local)
+    ShadowPass = 4u,     // Selected Shadow pass draw -> capture matching Main-Scene G-Buffer draw
 };
 
 struct PairCaptureResult {
     bool matched{false};
-    u8 match_score{0u}; // 3=exact (idx+VB0 or idx+Diff0), 2=strong (idx+Diff0), 1=idx-only
+    u8 match_score{0u}; // 3=exact (idx+VB0/IB), 2=strong (idx+tex), 1=idx-only
+    bool shadow_matched{false};
+    u8 shadow_match_score{0u};
     PairTargetKind kind{PairTargetKind::None};
     u32 target_idx_cnt{0u};
     u16 csm_hits{0u};
@@ -125,6 +129,7 @@ struct PairCaptureResult {
     u8 local_cull{0xFFu};
     std::string mdi_report;
     LegacyDrawDetail legacy_detail{};
+    LegacyDrawDetail shadow_detail{};
 };
 
 void StartPairCapture(PairTargetKind kind, u32 idx_cnt, u64 vb0_va, u64 ib_va, u64 match_tex0_va,
@@ -133,7 +138,34 @@ void StartPairCapture(PairTargetKind kind, u32 idx_cnt, u64 vb0_va, u64 ib_va, u
 [[nodiscard]] std::string FormatLegacyDrawReport(const LegacyDrawDetail& det, int ordinal,
                                                  u16 csm_hits, u8 csm_cull, u16 local_hits,
                                                  u16 local_max_res, u8 local_cull,
-                                                 const char* match_tag = nullptr);
+                                                 const char* match_tag = nullptr,
+                                                 const char* prefix = "LegacyDrawBisect");
+
+inline constexpr std::size_t kMaxLegacyBisectRangeDraws = 64u;
+
+struct LegacyBisectRangeEntry {
+    u32 ordinal{0u};
+    u32 idx_cnt{0u};
+    u32 inst_cnt{1u};
+    u16 w{0u};
+    u16 h{0u};
+    u8 mrt{0u};
+    u8 cull{0u};
+    u64 vs{0u};
+    u64 ps{0u};
+};
+
+struct LegacyBisectRangeSnapshot {
+    u32 total_visible{0u};
+    u32 range_min{0u};
+    u32 range_max{0u};
+    bool truncated{false};
+    std::vector<LegacyBisectRangeEntry> draws;
+};
+
+void PublishLegacyRangeSnapshot(LegacyBisectRangeSnapshot snap) noexcept;
+[[nodiscard]] LegacyBisectRangeSnapshot SnapshotLegacyRangeGlobal() noexcept;
+void ClearLegacyRangeSnapshot() noexcept;
 
 struct PinnedDrawKey {
     u64 vs{0u};

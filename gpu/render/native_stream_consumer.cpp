@@ -470,6 +470,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
         r.set_write_index = 0u;
         r.buffer_infos.clear();
         r.image_infos.clear();
+        r.dbg_bisect_ps_tex_count = 0u;
         r.pipeline_is_compute = false;
         r.sampler_lod_bias = 0.0f;
         if (!BbToggle::Disabled(BbToggle::SceneMipBias) &&
@@ -1966,6 +1967,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     r.set_write_index = 0u;
     r.buffer_infos.clear();
     r.image_infos.clear();
+    r.dbg_bisect_ps_tex_count = 0u;
     r.pipeline_is_compute = false;
     r.sampler_lod_bias = 0.0f;
     if (!BbToggle::Disabled(BbToggle::SceneMipBias) &&

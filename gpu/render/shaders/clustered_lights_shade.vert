@@ -18,8 +18,8 @@ layout(push_constant) uniform ShadePushConstants {
     uint reserved0;
     float z_near;
     float inv_log_far_over_near;
-    float pad0;
-    float pad1;
+    float jitter_ndc_x;
+    float jitter_ndc_y;
 } pc;
 
 const uint kShadeFlagYFlip = 1u << 0u;
@@ -32,7 +32,7 @@ void main() {
     float clip_x = uv.x * 2.0 - 1.0;
     float clip_y_d3d = 1.0 - uv.y * 2.0;
     float pos_y = ((pc.flags & kShadeFlagYFlip) != 0u) ? clip_y_d3d : -clip_y_d3d;
-    v_clip_xy = vec2(clip_x, clip_y_d3d);
+    v_clip_xy = vec2(clip_x + pc.jitter_ndc_x, clip_y_d3d + pc.jitter_ndc_y);
     v_uv = uv;
     gl_Position = vec4(clip_x, pos_y, 0.0, 1.0);
 }

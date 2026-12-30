@@ -131,6 +131,8 @@ struct ClusteredLightShadeInputs {
     bool viewport_y_flip{true};
     u32 target_w{0u};
     u32 target_h{0u};
+    float jitter_ndc_x{0.0f};
+    float jitter_ndc_y{0.0f};
 };
 
 struct ClusteredLightPassStats {

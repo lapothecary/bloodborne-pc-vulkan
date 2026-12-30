@@ -3680,10 +3680,54 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     }
                 }
 
-                // ---- Mode-specific inspector + Copy Selected / Copy Range -----------------------
+                // ---- Mode-specific inspector + standardized Copy Selected / Pair / Range --------
+                static constexpr const char* kFilterAsciiNames[BbUnifiedBisect::kFilterCount] = {
+                    "All Legacy Draws",
+                    "Legacy G-Buffer (4+ MRT)",
+                    "VFX / Forward (1-2 MRT)",
+                    "Shadow Passes (CSM / Local)",
+                    "Decals (5 MRT)",
+                    "Static World (G-Buffer MDI)",
+                    "Characters & NPC (Skinned G-Buffer MDI)",
+                    "ALL DRAWS",
+                };
+                auto build_bisect_context_header = [&]() -> std::string {
+                    const std::string loc = BbGuestHooks::CurrentLocationLabel() +
+                                            BbGuestHooks::CurrentLocationTelemetrySuffix();
+                    const bool gbuf_on =
+                        (Vulkan::GetGbufMdiMode() == Vulkan::GbufMdiMode::Active) &&
+                        !s.dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed);
+                    const bool sh_on =
+                        (Vulkan::GetShadowMdiMode() == Vulkan::ShadowMdiMode::Active) &&
+                        !s.dbg_shadow_mdi_force_legacy.load(std::memory_order_relaxed) &&
+                        !s.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed);
+                    const bool skin_on =
+                        (Vulkan::GetGpuSkinningMode() == Vulkan::GpuSkinningMode::Active) &&
+                        !s.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed) &&
+                        !s.dbg_skin_gbuf_force_legacy.load(std::memory_order_relaxed);
+                    const bool cl_on =
+                        (Vulkan::GetClusteredLightsMode() == Vulkan::ClusteredLightsMode::Active) &&
+                        !s.dbg_clustered_lights_force_legacy.load(std::memory_order_relaxed);
+                    const int sh_q = s.shadow_quality.load(std::memory_order_relaxed);
+                    const int dsh = BbSettings::EffectiveDynamicShadowsMode();
+                    const char* dsh_str =
+                        (dsh == 2) ? "EnhancedFull"
+                                   : ((dsh == 3) ? "EnhancedBal"
+                                                 : ((dsh == 1) ? "Default" : "Off"));
+                    char buf[512];
+                    std::snprintf(
+                        buf, sizeof(buf),
+                        "[BisectContext] Filter=\"%s\" | Loc=\"%s\" | "
+                        "GbufMDI=%s ShadowMDI=%s SkinMDI=%s Clustered=%s ShQ=%d DynSh=%s\n",
+                        kFilterAsciiNames[BbUnifiedBisect::ClampFilter(filt)], loc.c_str(),
+                        gbuf_on ? "ON" : "Legacy", sh_on ? "ON" : "Legacy",
+                        skin_on ? "ON" : "Legacy", cl_on ? "ON" : "Legacy", sh_q, dsh_str);
+                    return std::string(buf);
+                };
                 static double pair_copied_until = 0.0;
                 static bool pair_copied_matched = false;
                 static u8 pair_copied_score = 0u;
+                static bool pair_copied_shadow_matched = false;
                 {
                     Vulkan::BbDrawBisect::PairCaptureResult pres{};
                     if (Vulkan::BbDrawBisect::ConsumePairCaptureResult(pres)) {
@@ -3691,27 +3735,102 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                             "", " [match=idx]", " [match=idx+tex]", " [match=exact]"};
                         std::string combined = pres.mdi_report;
                         combined += "\n\n";
-                        if (pres.matched) {
-                            combined += Vulkan::BbDrawBisect::FormatLegacyDrawReport(
-                                pres.legacy_detail, 0, pres.csm_hits, pres.csm_cull, pres.local_hits,
-                                pres.local_max_res, pres.local_cull,
-                                kMatchTags[pres.match_score < 4u ? pres.match_score : 0u]);
+                        if (pres.kind == Vulkan::BbDrawBisect::PairTargetKind::LegacyGbuf) {
+                            if (pres.shadow_matched) {
+                                combined += Vulkan::BbDrawBisect::FormatLegacyDrawReport(
+                                    pres.shadow_detail, 0, pres.csm_hits, pres.csm_cull,
+                                    pres.local_hits, pres.local_max_res, pres.local_cull,
+                                    kMatchTags[pres.shadow_match_score < 4u
+                                                   ? pres.shadow_match_score
+                                                   : 0u],
+                                    "LegacyShadowBisect");
+                            } else {
+                                char miss_buf[192];
+                                std::snprintf(
+                                    miss_buf, sizeof(miss_buf),
+                                    "[LegacyShadowBisect] NOT FOUND (idx=%u did not cast a Legacy shadow within 10 frames)",
+                                    pres.target_idx_cnt);
+                                combined += miss_buf;
+                            }
+                            pair_copied_matched = pres.shadow_matched;
+                            pair_copied_score = pres.shadow_match_score;
+                            pair_copied_shadow_matched = pres.shadow_matched;
+                        } else if (pres.kind == Vulkan::BbDrawBisect::PairTargetKind::ShadowPass) {
+                            if (pres.matched) {
+                                combined += Vulkan::BbDrawBisect::FormatLegacyDrawReport(
+                                    pres.legacy_detail, 0, pres.csm_hits, pres.csm_cull,
+                                    pres.local_hits, pres.local_max_res, pres.local_cull,
+                                    kMatchTags[pres.match_score < 4u ? pres.match_score : 0u],
+                                    "LegacyGbufBisect");
+                            } else {
+                                char miss_buf[192];
+                                std::snprintf(
+                                    miss_buf, sizeof(miss_buf),
+                                    "[LegacyGbufBisect] NOT FOUND (idx=%u did not emit a Main-Scene G-Buffer draw within 10 frames)",
+                                    pres.target_idx_cnt);
+                                combined += miss_buf;
+                            }
+                            pair_copied_matched = pres.matched;
+                            pair_copied_score = pres.match_score;
+                            pair_copied_shadow_matched = false;
                         } else {
-                            char miss_buf[192];
-                            std::snprintf(
-                                miss_buf, sizeof(miss_buf),
-                                "[LegacyDrawBisect] NOT FOUND (idx=%u did not emit in Legacy within 10 frames)",
-                                pres.target_idx_cnt);
-                            combined += miss_buf;
+                            if (pres.matched) {
+                                combined += Vulkan::BbDrawBisect::FormatLegacyDrawReport(
+                                    pres.legacy_detail, 0, pres.csm_hits, pres.csm_cull,
+                                    pres.local_hits, pres.local_max_res, pres.local_cull,
+                                    kMatchTags[pres.match_score < 4u ? pres.match_score : 0u]);
+                            } else {
+                                char miss_buf[192];
+                                std::snprintf(
+                                    miss_buf, sizeof(miss_buf),
+                                    "[LegacyDrawBisect] NOT FOUND (idx=%u did not emit in Legacy within 10 frames)",
+                                    pres.target_idx_cnt);
+                                combined += miss_buf;
+                            }
+                            if (pres.shadow_matched) {
+                                combined += "\n\n";
+                                combined += Vulkan::BbDrawBisect::FormatLegacyDrawReport(
+                                    pres.shadow_detail, 0, pres.csm_hits, pres.csm_cull,
+                                    pres.local_hits, pres.local_max_res, pres.local_cull,
+                                    kMatchTags[pres.shadow_match_score < 4u
+                                                   ? pres.shadow_match_score
+                                                   : 0u],
+                                    "LegacyShadowBisect");
+                            }
+                            pair_copied_matched = pres.matched;
+                            pair_copied_score = pres.match_score;
+                            pair_copied_shadow_matched = pres.shadow_matched;
                         }
                         ImGui::SetClipboardText(combined.c_str());
                         pair_copied_until = ImGui::GetTime() + 2.5;
-                        pair_copied_matched = pres.matched;
-                        pair_copied_score = pres.match_score;
                     }
                 }
                 const bool pair_busy =
                     Vulkan::BbDrawBisect::g_pair_capture_active.load(std::memory_order_relaxed);
+                auto render_pair_status_badge = [&]() {
+                    if (pair_busy) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.35f, 1.0f), "%s",
+                                           BbSettings::MenuText("Capturing Pair...",
+                                                                "Снимаю пару..."));
+                    } else if (ImGui::GetTime() < pair_copied_until) {
+                        ImGui::SameLine();
+                        if (pair_copied_matched) {
+                            ImGui::TextColored(
+                                ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s (%s%s)",
+                                BbSettings::MenuText("Pair Copied!", "Пара скопирована!"),
+                                pair_copied_score >= 3u
+                                    ? "exact"
+                                    : (pair_copied_score == 2u ? "idx+tex" : "idx"),
+                                pair_copied_shadow_matched ? "+sh" : "");
+                        } else {
+                            ImGui::TextColored(
+                                ImVec4(1.0f, 0.55f, 0.35f, 1.0f), "%s",
+                                BbSettings::MenuText("Pair Copied (counterpart miss)",
+                                                     "Пара скопирована (пара не найдена)"));
+                        }
+                    }
+                };
                 if (is_static_mdi) {
                     const auto& binfo = static_binfo;
                     if (dmin >= 1 && dmin == dmax && binfo.valid) {
@@ -3819,8 +3938,8 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                                 ? binfo.dol2_tex.view_match
                                                 : 2u]);
                         auto format_mdi_bisect_report = [&]() {
-                            std::string out;
-                            out.reserve(1536u);
+                            std::string out = build_bisect_context_header();
+                            out.reserve(out.size() + 1536u);
                             char line[384];
                             std::snprintf(
                                 line, sizeof(line),
@@ -3940,35 +4059,15 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                         ImGui::SameLine();
                         ImGui::BeginDisabled(pair_busy);
                         if (ImGui::Button(BbSettings::MenuText(
-                                "Copy Pair (MDI + Legacy)##gbuf_mdi_pair",
-                                "Копировать пару (MDI + Legacy)##gbuf_mdi_pair"))) {
+                                "Copy Pair (MDI + Legacy + Shadow)##gbuf_mdi_pair",
+                                "Копировать пару (MDI + Legacy + Shadow)##gbuf_mdi_pair"))) {
                             Vulkan::BbDrawBisect::StartPairCapture(
                                 Vulkan::BbDrawBisect::PairTargetKind::StaticGbufMdi,
                                 binfo.index_count, binfo.vb_va, binfo.ib_va,
                                 binfo.mat_tex[0].guest_va, format_mdi_bisect_report());
                         }
                         ImGui::EndDisabled();
-                        if (pair_busy) {
-                            ImGui::SameLine();
-                            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.35f, 1.0f), "%s",
-                                               BbSettings::MenuText("Capturing Legacy...",
-                                                                    "Снимаю Legacy..."));
-                        } else if (ImGui::GetTime() < pair_copied_until) {
-                            ImGui::SameLine();
-                            if (pair_copied_matched) {
-                                ImGui::TextColored(
-                                    ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s (%s)",
-                                    BbSettings::MenuText("Pair Copied!", "Пара скопирована!"),
-                                    pair_copied_score >= 3u
-                                        ? "exact"
-                                        : (pair_copied_score == 2u ? "idx+tex" : "idx"));
-                            } else {
-                                ImGui::TextColored(
-                                    ImVec4(1.0f, 0.55f, 0.35f, 1.0f), "%s",
-                                    BbSettings::MenuText("Pair Copied (Legacy miss)",
-                                                         "Пара скопирована (Legacy не найден)"));
-                            }
-                        }
+                        render_pair_status_badge();
                     } else if (dmin >= 1 && dmax > dmin) {
                         const auto brange =
                             Vulkan::StaticMeshRegistry::SnapshotGbufMdiBisectRangeGlobal();
@@ -3996,8 +4095,8 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                     if (bkt == 3u) return true;
                                     return false;
                                 };
-                                std::string out;
-                                out.reserve(brange.draws.size() * 384u + 1024u);
+                                std::string out = build_bisect_context_header();
+                                out.reserve(out.size() + brange.draws.size() * 384u + 1024u);
                                 char line[512];
                                 std::snprintf(
                                     line, sizeof(line),
@@ -4133,8 +4232,8 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                                 static_cast<unsigned>(t.live));
                         }
                         auto format_skin_bisect_report = [&]() {
-                            std::string out;
-                            out.reserve(768u);
+                            std::string out = build_bisect_context_header();
+                            out.reserve(out.size() + 768u);
                             char line[384];
                             std::snprintf(
                                 line, sizeof(line),
@@ -4204,35 +4303,15 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                         ImGui::SameLine();
                         ImGui::BeginDisabled(pair_busy);
                         if (ImGui::Button(BbSettings::MenuText(
-                                "Copy Pair (MDI + Legacy)##skin_mdi_pair",
-                                "Копировать пару (MDI + Legacy)##skin_mdi_pair"))) {
+                                "Copy Pair (MDI + Legacy + Shadow)##skin_mdi_pair",
+                                "Копировать пару (MDI + Legacy + Shadow)##skin_mdi_pair"))) {
                             Vulkan::BbDrawBisect::StartPairCapture(
                                 Vulkan::BbDrawBisect::PairTargetKind::SkinnedGbufMdi,
                                 sinfo.index_count, 0u, 0u, sinfo.mat_tex[0].guest_va,
                                 format_skin_bisect_report());
                         }
                         ImGui::EndDisabled();
-                        if (pair_busy) {
-                            ImGui::SameLine();
-                            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.35f, 1.0f), "%s",
-                                               BbSettings::MenuText("Capturing Legacy...",
-                                                                    "Снимаю Legacy..."));
-                        } else if (ImGui::GetTime() < pair_copied_until) {
-                            ImGui::SameLine();
-                            if (pair_copied_matched) {
-                                ImGui::TextColored(
-                                    ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s (%s)",
-                                    BbSettings::MenuText("Pair Copied!", "Пара скопирована!"),
-                                    pair_copied_score >= 3u
-                                        ? "exact"
-                                        : (pair_copied_score == 2u ? "idx+tex" : "idx"));
-                            } else {
-                                ImGui::TextColored(
-                                    ImVec4(1.0f, 0.55f, 0.35f, 1.0f), "%s",
-                                    BbSettings::MenuText("Pair Copied (Legacy miss)",
-                                                         "Пара скопирована (Legacy не найден)"));
-                            }
-                        }
+                        render_pair_status_badge();
                     } else if (dmin >= 1 && dmax > dmin) {
                         const auto srange =
                             Vulkan::VkGpuSkinningPass::SnapshotSkinGbufBisectRangeGlobal();
@@ -4249,8 +4328,8 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                                     srange.draws.size());
                             }
                             auto format_skin_range_report = [&]() {
-                                std::string out;
-                                out.reserve(srange.draws.size() * 320u + 768u);
+                                std::string out = build_bisect_context_header();
+                                out.reserve(out.size() + srange.draws.size() * 320u + 768u);
                                 char line[512];
                                 std::snprintf(
                                     line, sizeof(line),
@@ -4347,7 +4426,7 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     }
                 } else {
                     const u32 sel_idx = s.dbg_sel_idx_cnt.load(std::memory_order_relaxed);
-                    if (dmin >= 1 && sel_idx > 0u) {
+                    if (dmin >= 1 && dmin == dmax && sel_idx > 0u) {
                         static constexpr const char* kCullNames[4] = {"None", "Front", "Back", "Front+Back"};
                         static constexpr const char* kEqNames[3] = {"MISMATCH", "EQ", "NA"};
                         static constexpr const char* kCmpNames[8] = {
@@ -4367,11 +4446,18 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                         const auto ldet = Vulkan::BbDrawBisect::SnapshotLegacyDrawDetail();
                         const bool has_det = ldet.valid && ldet.idx_cnt == sel_idx &&
                                              ldet.vs == sel_vs && ldet.ps == sel_ps;
+                        const bool is_sel_shadow =
+                            (filt == BbUnifiedBisect::kFilterShadowPasses) ||
+                            (has_det && ldet.has_depth &&
+                             ((ldet.mrt <= 1u && ldet.w == ldet.h &&
+                               (ldet.w == 64u || ldet.w == 128u || ldet.w == 256u ||
+                                ldet.w == 512u || ldet.w >= 1024u)) ||
+                              (ldet.mrt == 0u && ldet.w >= 2048u && ldet.h >= 512u)));
                         ImGui::TextColored(
                             ImVec4(0.85f, 0.92f, 1.0f, 1.0f),
-                            "Draw #%d: idx=%u (inst=%u) | %ux%u [%u MRT%s] | cull=%s",
-                            dmin, sel_idx, sel_inst, unsigned(sel_w), unsigned(sel_h),
-                            unsigned(sel_mrt),
+                            "%s #%d/%d: idx=%u (inst=%u) | %ux%u [%u MRT%s] | cull=%s",
+                            is_sel_shadow ? "Shadow" : "Draw", dmin, total, sel_idx, sel_inst,
+                            unsigned(sel_w), unsigned(sel_h), unsigned(sel_mrt),
                             (has_det && ldet.proxy_active) ? " proxy" : "",
                             kCullNames[sel_cull & 3u]);
                         if (has_det && (ldet.hs != 0u || ldet.ds != 0u || ldet.gs != 0u)) {
@@ -4432,93 +4518,25 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                             sel_idx, unsigned(csm_h), (csm_c < 4u) ? kCullNames[csm_c] : "-",
                             unsigned(loc_h), unsigned(loc_r), (loc_c < 4u) ? kCullNames[loc_c] : "-");
                         auto format_legacy_bisect_report = [&]() {
-                            std::string out;
-                            out.reserve(2048u);
-                            char line[512];
-                            std::snprintf(
-                                line, sizeof(line),
-                                "[LegacyDrawBisect] #%d idx=%u inst=%u | %ux%u [%u MRT D=%u S=%u proxy=%u] | cull=%s\n"
-                                "  [LegacyDrawBisect] Shaders VS=%016llx PS=%016llx HS=%016llx DS=%016llx GS=%016llx\n",
-                                dmin, sel_idx, sel_inst, unsigned(sel_w), unsigned(sel_h),
-                                unsigned(sel_mrt),
-                                has_det ? (ldet.has_depth ? 1u : 0u) : 0u,
-                                has_det ? (ldet.has_stencil ? 1u : 0u) : 0u,
-                                has_det ? (ldet.proxy_active ? 1u : 0u) : 0u,
-                                kCullNames[sel_cull & 3u],
-                                static_cast<unsigned long long>(sel_vs),
-                                static_cast<unsigned long long>(sel_ps),
-                                static_cast<unsigned long long>(has_det ? ldet.hs : 0u),
-                                static_cast<unsigned long long>(has_det ? ldet.ds : 0u),
-                                static_cast<unsigned long long>(has_det ? ldet.gs : 0u));
-                            out += line;
+                            std::string out = build_bisect_context_header();
                             if (has_det) {
-                                std::snprintf(
-                                    line, sizeof(line),
-                                    "  [LegacyDrawBisect] State depth(en=%u wr=%u cmp=%s) "
-                                    "stencil(en=%u ref=0x%02x wm=0x%02x cm=0x%02x) blend0=%u prim=%u\n",
-                                    ldet.depth_test ? 1u : 0u, ldet.depth_write ? 1u : 0u,
-                                    kCmpNames[ldet.depth_cmp & 7u], ldet.stencil_test ? 1u : 0u,
-                                    unsigned(ldet.stencil_ref), unsigned(ldet.stencil_wmask),
-                                    unsigned(ldet.stencil_cmask), ldet.blend0_enable ? 1u : 0u,
-                                    unsigned(ldet.prim_type));
-                                out += line;
-                                std::snprintf(
-                                    line, sizeof(line),
-                                    "  [LegacyDrawBisect] Geo idx=%s ib=0x%llx(%s) voff=%u",
-                                    ldet.is_indexed ? "1" : "0",
-                                    static_cast<unsigned long long>(ldet.ib_va),
-                                    ldet.ib_u32 ? "u32" : "u16", ldet.vertex_offset);
-                                out += line;
-                                for (u32 vi = 0u; vi < ldet.vb_count && vi < 4u; ++vi) {
-                                    std::snprintf(line, sizeof(line), " VB%u=0x%llx(str=%u)", vi,
-                                                  static_cast<unsigned long long>(ldet.vb_va[vi]),
-                                                  ldet.vb_stride[vi]);
-                                    out += line;
-                                }
-                                out += "\n";
-                                out += "  [LegacyDrawBisect] Targets";
-                                for (u32 ci = 0u; ci < 8u; ++ci) {
-                                    if (ldet.rt_va[ci] != 0u || ldet.rt_fmt[ci] != 0u) {
-                                        std::snprintf(
-                                            line, sizeof(line), " RT%u(va=0x%llx fmt=%u)", ci,
-                                            static_cast<unsigned long long>(ldet.rt_va[ci]),
-                                            ldet.rt_fmt[ci]);
-                                        out += line;
-                                    }
-                                }
-                                if (ldet.db_va != 0u || ldet.db_fmt != 0u) {
-                                    std::snprintf(line, sizeof(line), " DB(va=0x%llx fmt=%u)",
-                                                  static_cast<unsigned long long>(ldet.db_va),
-                                                  ldet.db_fmt);
-                                    out += line;
-                                }
-                                out += "\n";
-                                for (u32 ti = 0u; ti < ldet.tex_count; ++ti) {
-                                    const auto& t = ldet.tex[ti];
-                                    std::snprintf(
-                                        line, sizeof(line),
-                                        "  [LegacyDrawBisect] t#%-2u va=0x%llx %ux%u df=%u nf=%u "
-                                        "srgb=%u type=%u mips=%u wr=%u dep=%u | bl=%u(d=%u live=%u "
-                                        "rt=%u) tc_n=%u tc_fmt=%u eq=%s\n",
-                                        unsigned(t.slot_idx),
-                                        static_cast<unsigned long long>(t.guest_va), t.width,
-                                        t.height, unsigned(t.data_fmt), unsigned(t.num_fmt),
-                                        unsigned(t.is_srgb), unsigned(t.img_type),
-                                        unsigned(t.mip_count), unsigned(t.is_written),
-                                        unsigned(t.is_depth), unsigned(t.bl_slot),
-                                        unsigned(t.bl_depth), unsigned(t.bl_live),
-                                        unsigned(t.bl_rt), unsigned(t.tc_overlaps), t.tc_vk_format,
-                                        kEqNames[t.bl_view_match < 3u ? t.bl_view_match : 2u]);
-                                    out += line;
-                                }
+                                out += Vulkan::BbDrawBisect::FormatLegacyDrawReport(
+                                    ldet, dmin, csm_h, csm_c, loc_h, loc_r, loc_c, nullptr,
+                                    is_sel_shadow ? "LegacyShadowBisect" : "LegacyDrawBisect");
+                            } else {
+                                Vulkan::BbDrawBisect::LegacyDrawDetail fallback{};
+                                fallback.idx_cnt = sel_idx;
+                                fallback.inst_cnt = sel_inst;
+                                fallback.w = sel_w;
+                                fallback.h = sel_h;
+                                fallback.mrt = sel_mrt;
+                                fallback.cull = sel_cull;
+                                fallback.vs = sel_vs;
+                                fallback.ps = sel_ps;
+                                out += Vulkan::BbDrawBisect::FormatLegacyDrawReport(
+                                    fallback, dmin, csm_h, csm_c, loc_h, loc_r, loc_c, nullptr,
+                                    is_sel_shadow ? "LegacyShadowBisect" : "LegacyDrawBisect");
                             }
-                            std::snprintf(
-                                line, sizeof(line),
-                                "  [LegacyDrawBisect] Shadow(idx=%u): CSM=%u (%s) | LocalShadow=%u (max %upx, %s)",
-                                sel_idx, unsigned(csm_h), (csm_c < 4u) ? kCullNames[csm_c] : "-",
-                                unsigned(loc_h), unsigned(loc_r),
-                                (loc_c < 4u) ? kCullNames[loc_c] : "-");
-                            out += line;
                             return out;
                         };
                         if (ImGui::Button(BbSettings::MenuText("Log to stderr##legacy_bisect",
@@ -4541,6 +4559,26 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                                BbSettings::MenuText("Copied!", "Скопировано!"));
                         }
                         ImGui::SameLine();
+                        ImGui::BeginDisabled(pair_busy);
+                        const char* pair_lbl =
+                            is_sel_shadow
+                                ? BbSettings::MenuText(
+                                      "Copy Pair (Shadow + G-Buffer)##legacy_pair",
+                                      "Копировать пару (Shadow + G-Buffer)##legacy_pair")
+                                : BbSettings::MenuText(
+                                      "Copy Pair (Legacy + Shadow)##legacy_pair",
+                                      "Копировать пару (Legacy + Shadow)##legacy_pair");
+                        if (ImGui::Button(pair_lbl)) {
+                            const u64 vb0 = (has_det && ldet.vb_count > 0u) ? ldet.vb_va[0] : 0u;
+                            const u64 ib0 = (has_det && ldet.is_indexed) ? ldet.ib_va : 0u;
+                            const u64 tx0 = (has_det && ldet.tex_count > 0u) ? ldet.tex[0].guest_va : 0u;
+                            Vulkan::BbDrawBisect::StartPairCapture(
+                                is_sel_shadow ? Vulkan::BbDrawBisect::PairTargetKind::ShadowPass
+                                              : Vulkan::BbDrawBisect::PairTargetKind::LegacyGbuf,
+                                sel_idx, vb0, ib0, tx0, format_legacy_bisect_report());
+                        }
+                        ImGui::EndDisabled();
+                        render_pair_status_badge();
                         bool hide_sel = Vulkan::BbDrawBisect::g_hide_selected.load(std::memory_order_relaxed);
                         if (ImGui::Checkbox(BbSettings::MenuText("Hide Selected", "Скрывать меш"), &hide_sel)) {
                             Vulkan::BbDrawBisect::g_hide_selected.store(hide_sel, std::memory_order_relaxed);
@@ -4553,6 +4591,68 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                             &two_sided)) {
                             Vulkan::BbDrawBisect::g_force_twosided_shadow.store(
                                 two_sided, std::memory_order_relaxed);
+                        }
+                    } else if (dmin >= 1 && dmax > dmin) {
+                        const auto lrange = Vulkan::BbDrawBisect::SnapshotLegacyRangeGlobal();
+                        if (!lrange.draws.empty()) {
+                            static constexpr const char* kCullNames[4] = {
+                                "None", "Front", "Back", "Front+Back"};
+                            const unsigned span_cnt = static_cast<unsigned>((dmax - dmin) + 1);
+                            if (lrange.truncated) {
+                                ImGui::TextDisabled(
+                                    "Legacy Range #%u..#%u (%u draws, showing first %zu / cap %u)",
+                                    lrange.range_min, lrange.range_max, span_cnt,
+                                    lrange.draws.size(),
+                                    static_cast<unsigned>(
+                                        Vulkan::BbDrawBisect::kMaxLegacyBisectRangeDraws));
+                            } else {
+                                ImGui::TextDisabled("Legacy Range #%u..#%u (%zu draws)",
+                                                    lrange.range_min, lrange.range_max,
+                                                    lrange.draws.size());
+                            }
+                            auto format_legacy_range_report = [&]() {
+                                std::string out = build_bisect_context_header();
+                                out.reserve(out.size() + lrange.draws.size() * 128u + 256u);
+                                char line[256];
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "[LegacyDrawBisectRange] #%u..#%u (captured=%zu/%u total=%u%s)\n",
+                                    lrange.range_min, lrange.range_max, lrange.draws.size(),
+                                    span_cnt, lrange.total_visible,
+                                    lrange.truncated ? " TRUNCATED_TO_64" : "");
+                                out += line;
+                                for (const auto& d : lrange.draws) {
+                                    std::snprintf(
+                                        line, sizeof(line),
+                                        "  #%u idx=%u inst=%u | %ux%u [%u MRT] cull=%s | VS=%016llx PS=%016llx\n",
+                                        d.ordinal, d.idx_cnt, d.inst_cnt, unsigned(d.w),
+                                        unsigned(d.h), unsigned(d.mrt), kCullNames[d.cull & 3u],
+                                        static_cast<unsigned long long>(d.vs),
+                                        static_cast<unsigned long long>(d.ps));
+                                    out += line;
+                                }
+                                return out;
+                            };
+                            if (ImGui::Button(BbSettings::MenuText(
+                                    "Log Range to stderr##legacy_rng",
+                                    "Записать диапазон в stderr##legacy_rng"))) {
+                                const std::string report = format_legacy_range_report();
+                                std::fprintf(stderr, "%s", report.c_str());
+                                std::fflush(stderr);
+                            }
+                            ImGui::SameLine();
+                            static double legacy_rng_copied_until = 0.0;
+                            if (ImGui::Button(BbSettings::MenuText("Copy Range##legacy_rng",
+                                                                   "Копировать диапазон##legacy_rng"))) {
+                                const std::string report = format_legacy_range_report();
+                                ImGui::SetClipboardText(report.c_str());
+                                legacy_rng_copied_until = ImGui::GetTime() + 1.5;
+                            }
+                            if (ImGui::GetTime() < legacy_rng_copied_until) {
+                                ImGui::SameLine();
+                                ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                                   BbSettings::MenuText("Copied!", "Скопировано!"));
+                            }
                         }
                     }
                 }
