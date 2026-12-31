@@ -147,7 +147,8 @@ bool Rasterizer::TransitSampled(VideoCore::Image& image,
 bool Rasterizer::TryBindTexturesFastOnHelper(const Shader::Info& stage,
                                              const PreparedStage* prepared,
                                              const u32* stage_flat, Gcn::BorderColorBuffer bc_base,
-                                             Shader::Backend::Bindings binding, u32 write_index) {
+                                             Shader::Backend::Bindings binding, u32 write_index,
+                                             u16 pure_cube_sampler_mask) {
     const u32 stage_img_cnt = static_cast<u32>(stage.images.size());
     const u32 stage_smp_cnt = static_cast<u32>(stage.samplers.size());
     if (stage_img_cnt == 0u && stage_smp_cnt == 0u) {
@@ -217,8 +218,10 @@ bool Rasterizer::TryBindTexturesFastOnHelper(const Shader::Info& stage,
             const auto& sampler = stage.samplers[s];
             const Gcn::Sampler ssharp =
                 prepared ? prepared->sampler_sharps[s] : sampler.GetSharpDirect(stage_flat);
+            const bool cube_clamp =
+                s < 16u && ((pure_cube_sampler_mask >> s) & 1u) != 0u;
             const u32 variant = SamplerLodBiasPolicy::SelectStageBVariant(
-                sampler.is_depth, pipeline_is_compute, sampler.no_lod_bias);
+                sampler.is_depth, pipeline_is_compute, sampler.no_lod_bias, cube_clamp);
             const u32 dw3 = reinterpret_cast<const u32*>(&ssharp)[3];
             if (((dw3 >> 24) & 0x3Fu) != VideoCore::DirectTextures::kSamplerTagMagic) {
                 image_infos.resize(saved_img_sz);
@@ -266,7 +269,7 @@ bool Rasterizer::TryBindTexturesFastOnHelper(const Shader::Info& stage,
 void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
                               Shader::Backend::Bindings& binding, u32& write_index,
                               bool& barrier, bool on_helper, const Gcn::Image* override_sharps,
-                              bool bind_samplers) {
+                              bool bind_samplers, u16 pure_cube_sampler_mask) {
     pending_portrait_sampler = VK_NULL_HANDLE;
     const bool bisect_cap_ps =
         (!on_helper && stage.sw_stage == Shader::SwStage::Fragment &&
@@ -278,7 +281,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     if (stage.images.empty()) {
         if (bind_samplers && !stage.samplers.empty()) {
             BB_SECTION(BindTextures);
-            BindSamplers(stage, prepared, binding, write_index);
+            BindSamplers(stage, prepared, binding, write_index, pure_cube_sampler_mask);
         }
         return;
     }
@@ -427,7 +430,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                     .pImageInfo = &image_infos[first_image_idx + i],
                 };
             }
-            BindSamplers(stage, prepared, binding, write_index);
+            BindSamplers(stage, prepared, binding, write_index, pure_cube_sampler_mask);
             return;
         }
         image_infos.resize(first_image_idx);
@@ -492,7 +495,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             };
         }
         if (bind_samplers) {
-            BindSamplers(stage, prepared, binding, write_index);
+            BindSamplers(stage, prepared, binding, write_index, pure_cube_sampler_mask);
         }
         return;
     }
@@ -625,7 +628,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 };
             }
             if (bind_samplers) {
-                BindSamplers(stage, prepared, binding, write_index);
+                BindSamplers(stage, prepared, binding, write_index, pure_cube_sampler_mask);
             }
             return;
         }
@@ -1290,13 +1293,14 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     }
 
     if (bind_samplers) {
-        BindSamplers(stage, prepared, binding, write_index);
+        BindSamplers(stage, prepared, binding, write_index, pure_cube_sampler_mask);
     }
 }
 
 void Rasterizer::BindNativeSamplers(const Shader::Info& stage, std::span<const u32> samplers,
                                     u32 ta_bc_base_addr, Shader::Backend::Bindings& binding,
-                                    u32& write_index, u32& out_smp_fast, u32& out_smp_slow) {
+                                    u32& write_index, u32& out_smp_fast, u32& out_smp_slow,
+                                    u16 pure_cube_sampler_mask) {
     if (samplers.empty()) {
         pending_portrait_sampler = VK_NULL_HANDLE;
         return;
@@ -1330,11 +1334,14 @@ void Rasterizer::BindNativeSamplers(const Shader::Info& stage, std::span<const u
         const u32 packed = samplers[idx];
         const u16 uid = static_cast<u16>(packed & 0xFFFu);
         const auto& sampler = stage.samplers[idx];
+        const bool cube_clamp =
+            idx < 16u && ((pure_cube_sampler_mask >> idx) & 1u) != 0u;
         const u32 variant = SamplerLodBiasPolicy::SelectStageBVariant(
-            sampler.is_depth, /*pipeline_is_compute=*/false, sampler.no_lod_bias);
+            sampler.is_depth, /*pipeline_is_compute=*/false, sampler.no_lod_bias, cube_clamp);
         const bool uses_bias = SamplerLodBiasPolicy::StageBVariantUsesLodBias(variant);
+        const bool apply_cube_clamp = SamplerLodBiasPolicy::StageBVariantUsesCubeClamp(variant);
         const float eff_lod_bias = SamplerLodBiasPolicy::EffectiveLodBias(
-            sampler_lod_bias, sampler.is_depth, sampler.no_lod_bias);
+            sampler_lod_bias, sampler.is_depth, sampler.no_lod_bias, cube_clamp);
 
         if (uid != 0u && uid < VideoCore::DirectTextures::kMaxNativeSamplers &&
             native_sampler_cache) [[likely]] {
@@ -1371,7 +1378,7 @@ void Rasterizer::BindNativeSamplers(const Shader::Info& stage, std::span<const u
                     sc.bc_base = bc_base;
                     sc.forced_aniso = forced_aniso;
                     sc.forced_aniso_off = aniso_off;
-                    sc.touched_ticks = {~0ULL, ~0ULL, ~0ULL, ~0ULL};
+                    sc.touched_ticks.fill(~0ULL);
                     sc.handles = {};
                     sc.desc_infos = {};
                 } else if (uses_bias && sc.bias_bits != color_bias_bits) {
@@ -1385,6 +1392,7 @@ void Rasterizer::BindNativeSamplers(const Shader::Info& stage, std::span<const u
                 }
                 auto eff_sharp = clean_ssharp;
                 ForceAnisotropy(eff_sharp, sampler.is_depth);
+                SamplerLodBiasPolicy::ApplyCubeClampToEdge(eff_sharp, apply_cube_clamp);
                 const vk::Sampler vk_sampler =
                     texture_cache.GetSampler(eff_sharp, bc_base, sampler.is_depth, eff_lod_bias);
                 sc.tagged_sharp = tagged_ssharp;
@@ -1404,6 +1412,7 @@ void Rasterizer::BindNativeSamplers(const Shader::Info& stage, std::span<const u
         }
         ++out_smp_slow;
         Gcn::Sampler fallback{};
+        SamplerLodBiasPolicy::ApplyCubeClampToEdge(fallback, apply_cube_clamp);
         const vk::Sampler vk_sampler =
             texture_cache.GetSampler(fallback, bc_base, sampler.is_depth, eff_lod_bias);
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
@@ -1423,12 +1432,12 @@ void Rasterizer::BindNativeTextures(
     const Shader::Info& stage, std::span<const bb_native_stream::NativeSrvBinding> srvs,
     std::span<const u32> samplers, u32 ta_bc_base_addr, Shader::Backend::Bindings& binding,
     u32& write_index, bool& barrier, u32& out_srv_fast, u32& out_srv_slow, u32& out_smp_fast,
-    u32& out_smp_slow, u32* out_srv_uid_miss) {
+    u32& out_smp_slow, u32* out_srv_uid_miss, u16 pure_cube_sampler_mask) {
     if (srvs.empty()) {
         if (!samplers.empty()) {
             BB_SECTION(BindTextures);
             BindNativeSamplers(stage, samplers, ta_bc_base_addr, binding, write_index,
-                               out_smp_fast, out_smp_slow);
+                               out_smp_fast, out_smp_slow, pure_cube_sampler_mask);
         }
         return;
     }
@@ -1655,7 +1664,7 @@ void Rasterizer::BindNativeTextures(
                 };
             }
             BindNativeSamplers(stage, samplers, ta_bc_base_addr, binding, write_index,
-                               out_smp_fast, out_smp_slow);
+                               out_smp_fast, out_smp_slow, pure_cube_sampler_mask);
             return;
         }
         image_infos.resize(first_image_idx);
@@ -1722,14 +1731,14 @@ void Rasterizer::BindNativeTextures(
     BindTextures(stage, nullptr, binding, write_index, barrier, /*on_helper=*/false,
                  local_sharps.data(), /*bind_samplers=*/false);
     BindNativeSamplers(stage, samplers, ta_bc_base_addr, binding, write_index,
-                       out_smp_fast, out_smp_slow);
+                       out_smp_fast, out_smp_slow, pure_cube_sampler_mask);
 }
 
 void Rasterizer::BindDirectTextures(
     const Shader::Info& stage, const u32* stage_flat, u32 ta_bc_base_addr, u32 img_contig_mask,
     u16 smp_contig_mask, Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
     u32& out_srv_fast, u32& out_srv_slow, u32& out_smp_fast, u32& out_smp_slow,
-    u32* out_first_srv_dw7) {
+    u32* out_first_srv_dw7, u16 pure_cube_sampler_mask) {
     const u32 stage_img_cnt = static_cast<u32>(stage.images.size());
     const u32 stage_smp_cnt = static_cast<u32>(stage.samplers.size());
     if (stage_img_cnt == 0u && stage_smp_cnt == 0u) {
@@ -2062,11 +2071,14 @@ void Rasterizer::BindDirectTextures(
             } else {
                 ssharp = sampler.GetSharpDirect(stage_flat);
             }
+            const bool cube_clamp =
+                s < 16u && ((pure_cube_sampler_mask >> s) & 1u) != 0u;
             const u32 variant = SamplerLodBiasPolicy::SelectStageBVariant(
-                sampler.is_depth, /*pipeline_is_compute=*/false, sampler.no_lod_bias);
+                sampler.is_depth, /*pipeline_is_compute=*/false, sampler.no_lod_bias, cube_clamp);
             const bool uses_bias = SamplerLodBiasPolicy::StageBVariantUsesLodBias(variant);
+            const bool apply_cube_clamp = SamplerLodBiasPolicy::StageBVariantUsesCubeClamp(variant);
             const float eff_lod_bias = SamplerLodBiasPolicy::EffectiveLodBias(
-                sampler_lod_bias, sampler.is_depth, sampler.no_lod_bias);
+                sampler_lod_bias, sampler.is_depth, sampler.no_lod_bias, cube_clamp);
             const u32 dw3 = reinterpret_cast<const u32*>(&ssharp)[3];
             if (allow_smp_fast &&
                 ((dw3 >> 24) & 0x3Fu) == VideoCore::DirectTextures::kSamplerTagMagic &&
@@ -2138,7 +2150,7 @@ void Rasterizer::BindDirectTextures(
                     sc.bc_base = bc_base;
                     sc.forced_aniso = forced_aniso;
                     sc.forced_aniso_off = aniso_off;
-                    sc.touched_ticks = {~0ULL, ~0ULL, ~0ULL, ~0ULL};
+                    sc.touched_ticks.fill(~0ULL);
                     sc.handles = {};
                     sc.desc_infos = {};
                 } else if (uses_bias && sc.bias_bits != color_bias_bits) {
@@ -2156,6 +2168,7 @@ void Rasterizer::BindDirectTextures(
                 } else {
                     auto eff_sharp = ssharp;
                     ForceAnisotropy(eff_sharp, sampler.is_depth);
+                    SamplerLodBiasPolicy::ApplyCubeClampToEdge(eff_sharp, apply_cube_clamp);
                     vk_sampler = texture_cache.GetSampler(eff_sharp, bc_base, sampler.is_depth,
                                                           eff_lod_bias);
                     sc.tagged_sharp = tagged_ssharp;
@@ -2166,6 +2179,7 @@ void Rasterizer::BindDirectTextures(
                 }
             } else {
                 ForceAnisotropy(ssharp, sampler.is_depth);
+                SamplerLodBiasPolicy::ApplyCubeClampToEdge(ssharp, apply_cube_clamp);
                 vk_sampler =
                     texture_cache.GetSampler(ssharp, bc_base, sampler.is_depth, eff_lod_bias);
             }
@@ -2235,7 +2249,8 @@ void Rasterizer::ForceAnisotropy(Gcn::Sampler& sharp, bool is_depth) const {
 }
 
 void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
-                              Shader::Backend::Bindings& binding, u32& write_index) {
+                              Shader::Backend::Bindings& binding, u32& write_index,
+                              u16 pure_cube_sampler_mask) {
     if (stage.samplers.empty()) {
         pending_portrait_sampler = VK_NULL_HANDLE;
         return;
@@ -2268,11 +2283,14 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
         const auto& sampler = stage.samplers[sampler_index];
         auto ssharp = prepared ? prepared->sampler_sharps[sampler_index]
                                : sampler.GetSharpDirect(stage_flat);
+        const bool cube_clamp =
+            sampler_index < 16u && ((pure_cube_sampler_mask >> sampler_index) & 1u) != 0u;
         const u32 variant = SamplerLodBiasPolicy::SelectStageBVariant(
-            sampler.is_depth, pipeline_is_compute, sampler.no_lod_bias);
+            sampler.is_depth, pipeline_is_compute, sampler.no_lod_bias, cube_clamp);
         const bool uses_bias = SamplerLodBiasPolicy::StageBVariantUsesLodBias(variant);
+        const bool apply_cube_clamp = SamplerLodBiasPolicy::StageBVariantUsesCubeClamp(variant);
         const float eff_lod_bias = SamplerLodBiasPolicy::EffectiveLodBias(
-            sampler_lod_bias, sampler.is_depth, sampler.no_lod_bias);
+            sampler_lod_bias, sampler.is_depth, sampler.no_lod_bias, cube_clamp);
         const u32 dw3 = reinterpret_cast<const u32*>(&ssharp)[3];
         if (((dw3 >> 24) & 0x3Fu) == VideoCore::DirectTextures::kSamplerTagMagic &&
             native_sampler_cache) [[likely]] {
@@ -2321,7 +2339,7 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
                 sc.bc_base = bc_base;
                 sc.forced_aniso = forced_aniso;
                 sc.forced_aniso_off = aniso_off;
-                sc.touched_ticks = {~0ULL, ~0ULL, ~0ULL, ~0ULL};
+                sc.touched_ticks.fill(~0ULL);
                 sc.handles = {};
                 sc.desc_infos = {};
             } else if (uses_bias && sc.bias_bits != color_bias_bits) {
@@ -2339,6 +2357,7 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
             } else {
                 auto eff_sharp = ssharp;
                 ForceAnisotropy(eff_sharp, sampler.is_depth);
+                SamplerLodBiasPolicy::ApplyCubeClampToEdge(eff_sharp, apply_cube_clamp);
                 vk_sampler =
                     texture_cache.GetSampler(eff_sharp, bc_base, sampler.is_depth, eff_lod_bias);
                 sc.tagged_sharp = tagged_ssharp;
@@ -2377,6 +2396,12 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
                                     ? sc.handles
                                           [SamplerLodBiasPolicy::kStageBVariantGfxColorUnbiased]
                                     : vk::Sampler{});
+                        mp.handles[SamplerLodBiasPolicy::kMtSlotGfxCubeClamp] =
+                            static_cast<VkSampler>(
+                                sc.touched_ticks[SamplerLodBiasPolicy::kStageBVariantGfxCubeClamp] ==
+                                        cur_evict_gen
+                                    ? sc.handles[SamplerLodBiasPolicy::kStageBVariantGfxCubeClamp]
+                                    : vk::Sampler{});
                         std::atomic_thread_fence(std::memory_order_release);
                         mp.seq.store(exp + 2u, std::memory_order_release);
                     }
@@ -2385,6 +2410,7 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
         } else {
             ++local_native_misses;
             ForceAnisotropy(ssharp, sampler.is_depth);
+            SamplerLodBiasPolicy::ApplyCubeClampToEdge(ssharp, apply_cube_clamp);
             vk_sampler =
                 texture_cache.GetSampler(ssharp, bc_base, sampler.is_depth, eff_lod_bias);
         }
@@ -2813,7 +2839,7 @@ Rasterizer::MtResolvedSrv Rasterizer::ResolveSceneSrvViewMt(
 
 vk::Sampler Rasterizer::ResolveSamplerMt(const Gcn::Sampler& raw_ssharp, bool is_depth,
                                          float lod_bias, Gcn::BorderColorBuffer bc_base,
-                                         u64* out_hits, bool no_lod_bias) {
+                                         u64* out_hits, bool no_lod_bias, bool cube_clamp_edge) {
     const u32 color_bias_bits = std::bit_cast<u32>(lod_bias);
     const bool aniso_off = BbToggle::Disabled(BbToggle::ForcedAniso);
     const u8 forced_aniso =
@@ -2821,8 +2847,8 @@ vk::Sampler Rasterizer::ResolveSamplerMt(const Gcn::Sampler& raw_ssharp, bool is
                   : u8(std::clamp(BbSettings::Get().anisotropic.load(std::memory_order_relaxed),
                                   0, 16));
     const u32 cur_evict_gen = static_cast<u32>(texture_cache.SamplerEvictGeneration());
-    const bool skip_bias = is_depth || no_lod_bias;
-    const u32 slot_idx = SamplerLodBiasPolicy::SelectMtSlot(is_depth, no_lod_bias);
+    const bool skip_bias = is_depth || no_lod_bias || cube_clamp_edge;
+    const u32 slot_idx = SamplerLodBiasPolicy::SelectMtSlot(is_depth, no_lod_bias, cube_clamp_edge);
 
     std::array<u32, 4> raw_words{};
     std::memcpy(raw_words.data(), &raw_ssharp, sizeof(raw_words));
@@ -2883,9 +2909,12 @@ vk::Sampler Rasterizer::ResolveSamplerMt(const Gcn::Sampler& raw_ssharp, bool is
         }
     }
 
+    SamplerLodBiasPolicy::ApplyCubeClampToEdge(
+        clean_sharp, SamplerLodBiasPolicy::MtSlotUsesCubeClamp(slot_idx));
+
     const vk::Sampler resolved = texture_cache.GetSamplerMt(
         clean_sharp, bc_base, is_depth,
-        SamplerLodBiasPolicy::EffectiveLodBias(lod_bias, is_depth, no_lod_bias));
+        SamplerLodBiasPolicy::EffectiveLodBias(lod_bias, is_depth, no_lod_bias, cube_clamp_edge));
     if (smp_uid != 0u && resolved) {
         if (out_hits) {
             ++(*out_hits);
@@ -2900,7 +2929,7 @@ vk::Sampler Rasterizer::ResolveSamplerMt(const Gcn::Sampler& raw_ssharp, bool is
                      mp.forced_aniso == forced_aniso && mp.forced_aniso_off == u8(aniso_off) &&
                      mp.bc_base_addr == bc_base.base_addr);
                 if (!same_base) {
-                    mp.handles = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+                    mp.handles.fill(VK_NULL_HANDLE);
                     mp.tagged_words = raw_words;
                     mp.bias_bits = color_bias_bits;
                     mp.bc_base_addr = bc_base.base_addr;

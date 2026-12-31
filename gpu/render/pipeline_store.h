@@ -27,7 +27,7 @@ constexpr u32 ShaderBinaryVersion = 28u; // Ultrawide EmitUiEdgeStretch full-ban
 /// so `ShaderMetaVersion` remains 7u and `PipelineKeyVersion` remains 5u to keep all shipped `.bbrc`
 /// recipes valid, while disk-only versions rebuild local cache blobs with exact `spec_digest` checks.
 constexpr u32 ShaderMetaVersion = 7u;     // ImageResource::needs_native (`.bbrc` compatibility)
-constexpr u32 ShaderMetaDiskVersion = 9u; // Embedded exact disk spec_digest + SamplerResource::no_lod_bias
+constexpr u32 ShaderMetaDiskVersion = 10u; // Embedded exact disk spec_digest + SamplerResource::no_lod_bias + pure-cube clamp
 static_assert(ShaderMetaDiskVersion > ShaderMetaVersion);
 constexpr u32 PipelineKeyVersion = 5u;     // Info layout (`.bbrc` compatibility)
 constexpr u32 PipelineKeyDiskVersion = 6u; // Per-stage spec_digest verification in disk `.key` blobs

@@ -239,6 +239,22 @@ struct SamplerResource {
     /// Explicit-LOD (`textureLod`) or array/cubemap sampling: must not receive upscaler negative
     /// `SceneMipBias` (Vulkan §16.8.7 adds `mipLodBias` even to `OpImageSampleExplicitLod`).
     bool no_lod_bias{};
+    /// Sampled against a PS4 cubemap exposed as Vulkan `2DArray` (`image.IsCube()` or
+    /// `ConvertCubeTo2DArray`). Uses the 2 trailing padding bytes (keeps `sizeof == 36`).
+    bool cube_clamp_edge{};
+    /// Sampled against any non-cubemap image (`2D`/`2DArray`/`3D`/`1D`): disables pure-cube clamp
+    /// on mixed-use samplers so 2D repeat wrapping is never altered.
+    bool used_non_cube{};
+
+    /// True when every access on this binding reads a PS4 cubemap exposed as Vulkan `2DArray`
+    /// and never a plain non-cube texture. PS4 GCN applies seamless cube-face filtering even with
+    /// `ClampMode::Wrap`, whereas Vulkan `2DArray` with `eRepeat` wraps bilinear taps near face
+    /// seams to the opposite edge of the face across all mip levels. Clamping `clamp_x/y` to
+    /// `ClampLastTexel` (`eClampToEdge`) prevents opposite-edge wrapping at every mip level.
+    [[nodiscard]] constexpr bool IsPureCubeClamp() const noexcept {
+        return cube_clamp_edge && !used_non_cube && !is_depth &&
+               post_op != SharpFetchPostOp::ForceRepeatXyzClamp;
+    }
 
     constexpr ::Gcn::Sampler GetSharpDirect(const u32* flat) const noexcept {
         ::Gcn::Sampler sampler{};
@@ -278,9 +294,9 @@ struct SamplerResource {
 using SamplerResourceList = boost::container::static_vector<SamplerResource, NUM_SAMPLERS>;
 static_assert(sizeof(SamplerResource) == 36);
 
-/// Deduplicates `SamplerResource` entries WITHOUT comparing `no_lod_bias` (preserving descriptor
-/// binding indices across all native shaders and cached recipes) and merges `no_lod_bias` onto the
-/// existing binding via bitwise OR.
+/// Deduplicates `SamplerResource` entries WITHOUT comparing `no_lod_bias`, `cube_clamp_edge`, or
+/// `used_non_cube` (preserving descriptor binding indices across all native shaders and cached
+/// recipes) and merges those usage flags onto the existing binding via bitwise OR.
 [[nodiscard]] inline u32 AddOrMergeSamplerResource(SamplerResourceList& samplers,
                                                    const SamplerResource& desc) {
     for (u32 i = 0; i < static_cast<u32>(samplers.size()); ++i) {
@@ -289,6 +305,8 @@ static_assert(sizeof(SamplerResource) == 36);
             desc.post_op_tsharp_dw3_off == other.post_op_tsharp_dw3_off &&
             desc.is_depth == other.is_depth) {
             samplers[i].no_lod_bias |= desc.no_lod_bias;
+            samplers[i].cube_clamp_edge |= desc.cube_clamp_edge;
+            samplers[i].used_non_cube |= desc.used_non_cube;
             return i;
         }
     }

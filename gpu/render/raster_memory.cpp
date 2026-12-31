@@ -3457,6 +3457,15 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
                 render_targets.stencil_compare_mask = 0xFFu;
                 render_targets.stencil_write_mask = 0u;
             }
+            if (!use_reduced_proxy) {
+                for (u32 cb = 0u; cb < 6u; ++cb) {
+                    last_gbuf_rt_ids_[cb] = col_ids[cb];
+                    last_gbuf_rt_fmts_[cb] = render_targets.color_formats[cb];
+                }
+                last_gbuf_db_id_ = d_id;
+                last_gbuf_w_ = render_targets.width;
+                last_gbuf_h_ = render_targets.height;
+            }
         }
     }
 
@@ -3591,9 +3600,9 @@ void Rasterizer::DirectSkinShadowMdiDraw(const BbCp::DirectVk::SkinShadowMdiDraw
         dbg_s.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed) ||
         BbUnifiedBisect::IsAllEverythingActive(dbg_s) ||
         dbg_s.dbg_bisect_skip_shadow_mdi.load(std::memory_order_relaxed) ||
+        dbg_s.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed) ||
         (bisect_on && bisect_filt == BbUnifiedBisect::kFilterShadowPasses &&
-         (dbg_s.dbg_draw_skip_shadow_mdi.load(std::memory_order_relaxed) ||
-          dbg_s.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed)));
+         dbg_s.dbg_draw_skip_shadow_mdi.load(std::memory_order_relaxed));
     if (skip_skin_shadow) [[unlikely]] {
         if ((args.flags & 0x8000u) == 0u) {
             skin_shadow_last_color_.valid = false;

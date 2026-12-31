@@ -614,8 +614,12 @@ struct Values {
     std::atomic<bool> dbg_skin_gbuf_bisect_refresh{false};
     std::atomic<bool> dbg_bypass_paint_tex{false};
     // Temporary overrides inside Unified Draw Bisector (`ALL DRAWS` filter; auto-reset on OFF/filter change/Reset).
-    // `dbg_bisect_all_force_legacy` defaults OFF so `ALL DRAWS` respects active GPU-Driven / 8/8 Force Legacy toggles.
+    // `dbg_bisect_all_force_legacy` defaults OFF so `ALL DRAWS` respects active GPU-Driven / 8/8 Force Legacy toggles,
+    // unifying Legacy + Static G-Buffer MDI + Skinned G-Buffer MDI into one `1..N` range (`dbg_bisect_all_min/max`).
     std::atomic<bool> dbg_bisect_all_force_legacy{false};
+    std::atomic<int> dbg_bisect_all_min{0};
+    std::atomic<int> dbg_bisect_all_max{0};
+    std::atomic<bool> dbg_draw_bisect_refresh{false};
     std::atomic<bool> dbg_bisect_skip_static_gbuf_mdi{false};
     std::atomic<bool> dbg_bisect_skip_skin_gbuf_mdi{false};
     std::atomic<bool> dbg_bisect_skip_clustered_lights{false};
@@ -1103,9 +1107,15 @@ struct BackendState {
     return 0;
 }
 
-/// Pure mode-routing contract: when disabled, all 3 backends are OFF; when enabled, strictly ONE
-/// backend is active (`5 -> Static MDI`, `6 -> Skinned MDI`, `0..4, 7 -> Legacy Rasterizer`).
-[[nodiscard]] constexpr BackendState ComputeBackends(bool master_enabled, int filter_id) noexcept {
+/// Pure mode-routing contract:
+///   - OFF (`!master_enabled`) => all 3 backends OFF.
+///   - `5 (Static MDI)` => Static MDI ONLY.
+///   - `6 (Skinned MDI)` => Skinned MDI ONLY.
+///   - `7 (ALL DRAWS)` with `!force_legacy_all` (Active Mode) => ALL THREE backends ON simultaneously
+///     so Legacy + Static MDI + Skinned MDI unify into one `1..N` range without forcing Legacy.
+///   - `0..4`, or `7 (ALL DRAWS)` with `force_legacy_all` => Legacy Rasterizer ONLY.
+[[nodiscard]] constexpr BackendState ComputeBackends(bool master_enabled, int filter_id,
+                                                     bool force_legacy_all = false) noexcept {
     if (!master_enabled) {
         return {};
     }
@@ -1116,7 +1126,88 @@ struct BackendState {
     if (f == kFilterSkinnedGbufMdi) {
         return {.legacy_enabled = false, .static_mdi_enabled = false, .skin_mdi_enabled = true};
     }
+    if (f == kFilterAllEverything && !force_legacy_all) {
+        return {.legacy_enabled = true, .static_mdi_enabled = true, .skin_mdi_enabled = true};
+    }
     return {.legacy_enabled = true, .static_mdi_enabled = false, .skin_mdi_enabled = false};
+}
+
+enum class UnifiedBackendKind : std::uint8_t {
+    None = 0,
+    Legacy = 1,
+    StaticMdi = 2,
+    SkinnedMdi = 3,
+};
+
+struct UnifiedRangeSplit {
+    int leg_min{0};
+    int leg_max{0};
+    int smdi_min{0};
+    int smdi_max{0};
+    int skmdi_min{0};
+    int skmdi_max{0};
+};
+
+struct UnifiedOrdinalTarget {
+    UnifiedBackendKind kind{UnifiedBackendKind::None};
+    int local_ordinal{0}; ///< 1-based ordinal inside `kind`
+};
+
+/// Maps a unified 1-based `[uni_min..uni_max]` skip range across concatenated segments
+/// `[1..n_leg]` (Legacy), `[n_leg+1..n_leg+n_smdi]` (Static MDI), and
+/// `[n_leg+n_smdi+1..n_leg+n_smdi+n_skmdi]` (Skinned MDI) into per-backend `[min..max]` ranges
+/// (`0..0` for any backend outside the unified selection).
+[[nodiscard]] constexpr UnifiedRangeSplit SplitUnifiedRange(int uni_min, int uni_max, int n_leg,
+                                                            int n_smdi, int n_skmdi) noexcept {
+    UnifiedRangeSplit out{};
+    const int nl = (n_leg > 0) ? n_leg : 0;
+    const int ns = (n_smdi > 0) ? n_smdi : 0;
+    const int nk = (n_skmdi > 0) ? n_skmdi : 0;
+    const int total = nl + ns + nk;
+    if (total <= 0 || uni_min <= 0 || uni_max < uni_min) {
+        return out;
+    }
+    const int lo = (uni_min < 1) ? 1 : (uni_min > total ? total : uni_min);
+    const int hi = (uni_max < lo) ? lo : (uni_max > total ? total : uni_max);
+
+    auto slice = [&](int base, int count, int& dst_min, int& dst_max) noexcept {
+        if (count <= 0) {
+            return;
+        }
+        const int seg_lo = base + 1;
+        const int seg_hi = base + count;
+        const int ov_lo = (lo > seg_lo) ? lo : seg_lo;
+        const int ov_hi = (hi < seg_hi) ? hi : seg_hi;
+        if (ov_lo <= ov_hi) {
+            dst_min = ov_lo - base;
+            dst_max = ov_hi - base;
+        }
+    };
+    slice(0, nl, out.leg_min, out.leg_max);
+    slice(nl, ns, out.smdi_min, out.smdi_max);
+    slice(nl + ns, nk, out.skmdi_min, out.skmdi_max);
+    return out;
+}
+
+/// Maps a single 1-based unified ordinal into its owning backend and 1-based local ordinal.
+[[nodiscard]] constexpr UnifiedOrdinalTarget ClassifyUnifiedOrdinal(int ord, int n_leg, int n_smdi,
+                                                                    int n_skmdi) noexcept {
+    const int nl = (n_leg > 0) ? n_leg : 0;
+    const int ns = (n_smdi > 0) ? n_smdi : 0;
+    const int nk = (n_skmdi > 0) ? n_skmdi : 0;
+    if (ord < 1) {
+        return {};
+    }
+    if (ord <= nl) {
+        return {UnifiedBackendKind::Legacy, ord};
+    }
+    if (ord <= nl + ns) {
+        return {UnifiedBackendKind::StaticMdi, ord - nl};
+    }
+    if (ord <= nl + ns + nk) {
+        return {UnifiedBackendKind::SkinnedMdi, ord - nl - ns};
+    }
+    return {};
 }
 
 [[nodiscard]] inline bool IsMasterEnabled(const BbSettings::Values& s) noexcept {
@@ -1129,6 +1220,12 @@ struct BackendState {
 [[nodiscard]] inline bool IsAllDrawsFilterActive(const BbSettings::Values& s) noexcept {
     return s.dbg_draw_bisect.load(std::memory_order_relaxed) &&
            s.dbg_draw_filter.load(std::memory_order_relaxed) == kFilterAllEverything;
+}
+
+/// True iff `ALL DRAWS` is in Active Mode (unified Legacy + Static MDI + Skinned MDI without forcing Legacy).
+[[nodiscard]] inline bool IsAllDrawsActiveMode(const BbSettings::Values& s) noexcept {
+    return IsAllDrawsFilterActive(s) &&
+           !s.dbg_bisect_all_force_legacy.load(std::memory_order_relaxed);
 }
 
 /// True iff `ALL DRAWS` has explicitly opted into temporarily forcing Static/Shadow/Skinned MDI,
@@ -1150,28 +1247,64 @@ inline void ResetAllDrawsTempToggles(BbSettings::Values& s) noexcept {
     s.dbg_bisect_skip_skin_vel.store(false, std::memory_order_relaxed);
 }
 
+inline void ResetAllRanges(BbSettings::Values& s) noexcept {
+    s.dbg_bisect_all_min.store(0, std::memory_order_relaxed);
+    s.dbg_bisect_all_max.store(0, std::memory_order_relaxed);
+    s.dbg_draw_min.store(0, std::memory_order_relaxed);
+    s.dbg_draw_max.store(0, std::memory_order_relaxed);
+    s.dbg_gbuf_mdi_bisect_min.store(0, std::memory_order_relaxed);
+    s.dbg_gbuf_mdi_bisect_max.store(0, std::memory_order_relaxed);
+    s.dbg_skin_gbuf_bisect_min.store(0, std::memory_order_relaxed);
+    s.dbg_skin_gbuf_bisect_max.store(0, std::memory_order_relaxed);
+}
+
+/// Switches `ALL DRAWS` between Active Mode (all 3 backends unified) and Force Legacy (single Legacy list).
+inline void ApplyAllDrawsForceLegacy(BbSettings::Values& s, bool force_legacy_all) noexcept {
+    s.dbg_bisect_all_force_legacy.store(force_legacy_all, std::memory_order_relaxed);
+    if (force_legacy_all) {
+        s.dbg_bisect_skip_static_gbuf_mdi.store(false, std::memory_order_relaxed);
+        s.dbg_bisect_skip_skin_gbuf_mdi.store(false, std::memory_order_relaxed);
+        s.dbg_bisect_skip_clustered_lights.store(false, std::memory_order_relaxed);
+        s.dbg_bisect_skip_shadow_mdi.store(false, std::memory_order_relaxed);
+    }
+    const bool master_on = IsMasterEnabled(s);
+    const BackendState st = ComputeBackends(master_on, kFilterAllEverything, force_legacy_all);
+    s.dbg_draw_bisect.store(st.legacy_enabled, std::memory_order_relaxed);
+    s.dbg_gbuf_mdi_bisect_enable.store(st.static_mdi_enabled, std::memory_order_relaxed);
+    s.dbg_skin_gbuf_bisect_enable.store(st.skin_mdi_enabled, std::memory_order_relaxed);
+    ResetAllRanges(s);
+    s.dbg_draw_bisect_refresh.store(true, std::memory_order_release);
+    if (st.static_mdi_enabled) {
+        s.dbg_gbuf_mdi_bisect_refresh.store(true, std::memory_order_release);
+    }
+    if (st.skin_mdi_enabled) {
+        s.dbg_skin_gbuf_bisect_refresh.store(true, std::memory_order_release);
+    }
+}
+
 inline void ApplyMode(BbSettings::Values& s, bool master_enabled, int filter_id,
                       bool reset_ranges = true) noexcept {
     const int f = ClampFilter(filter_id);
-    const BackendState st = ComputeBackends(master_enabled, f);
+    if (!master_enabled || f != kFilterAllEverything || reset_ranges) {
+        ResetAllDrawsTempToggles(s);
+    }
+    const bool force_legacy_all =
+        (f == kFilterAllEverything) &&
+        s.dbg_bisect_all_force_legacy.load(std::memory_order_relaxed);
+    const BackendState st = ComputeBackends(master_enabled, f, force_legacy_all);
     s.dbg_draw_filter.store(f, std::memory_order_relaxed);
     s.dbg_draw_bisect.store(st.legacy_enabled, std::memory_order_relaxed);
     s.dbg_gbuf_mdi_bisect_enable.store(st.static_mdi_enabled, std::memory_order_relaxed);
     s.dbg_skin_gbuf_bisect_enable.store(st.skin_mdi_enabled, std::memory_order_relaxed);
     if (!master_enabled || reset_ranges) {
-        s.dbg_draw_min.store(0, std::memory_order_relaxed);
-        s.dbg_draw_max.store(0, std::memory_order_relaxed);
-        s.dbg_gbuf_mdi_bisect_min.store(0, std::memory_order_relaxed);
-        s.dbg_gbuf_mdi_bisect_max.store(0, std::memory_order_relaxed);
-        s.dbg_skin_gbuf_bisect_min.store(0, std::memory_order_relaxed);
-        s.dbg_skin_gbuf_bisect_max.store(0, std::memory_order_relaxed);
+        ResetAllRanges(s);
     }
     if (!st.legacy_enabled || f != kFilterShadowPasses) {
         s.dbg_draw_skip_shadow_mdi.store(false, std::memory_order_relaxed);
         s.dbg_draw_force_legacy_shadows.store(false, std::memory_order_relaxed);
     }
-    if (!st.legacy_enabled || f != kFilterAllEverything || reset_ranges) {
-        ResetAllDrawsTempToggles(s);
+    if (st.legacy_enabled && reset_ranges) {
+        s.dbg_draw_bisect_refresh.store(true, std::memory_order_release);
     }
     if (st.static_mdi_enabled && reset_ranges) {
         s.dbg_gbuf_mdi_bisect_refresh.store(true, std::memory_order_release);

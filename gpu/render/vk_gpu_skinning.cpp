@@ -1308,7 +1308,8 @@ template <std::size_t kOuterOff, std::size_t kFallbackOff>
 /// Extracts per-entity L1 SH, `rt1_z`, `env_w`, `inst_alpha`, static `EnvProbeMap` fallback,
 /// dual `EnvMap` cubemap T#s (`0x22efbf0` + `0x221eaa0`), and dynamic `PaintTex` blood/mud T#s
 /// (`p48_extra_cb`, sealed `0x22102f0..0x221055b`) strictly outside `g_cpu1_stage.mutex`.
-void ExtractEntityGbufShadingCpu1(const u8* emit_params, const u8* draw_param_src,
+void ExtractEntityGbufShadingCpu1(const void* /*entity_id*/, const u8* model_res,
+                                  const u8* emit_params, const u8* draw_param_src,
                                   void* p30_light_env, void* p48_extra_cb, u64 ge_image_base,
                                   GpuSkinGbufCpuEntity& out) noexcept {
     out.light_env_handle = reinterpret_cast<u64>(p30_light_env);
@@ -1523,11 +1524,11 @@ GpuSkinningMode GetGpuSkinningMode() noexcept {
 
 bool IsGpuSkinningShadowMdiActiveGlobal() noexcept {
     const auto& s = BbSettings::Get();
+    // Honor `dbg_draw_force_legacy_shadows` from any filter so `Copy Pair` forces Skinned Shadow
+    // MDI to Legacy cleanly even when invoked from `ALL DRAWS`, `Skinned MDI`, or `All Legacy`.
     const bool bisect_force_legacy =
         BbUnifiedBisect::IsAllEverythingActive(s) ||
-        (s.dbg_draw_bisect.load(std::memory_order_relaxed) &&
-         s.dbg_draw_filter.load(std::memory_order_relaxed) == BbUnifiedBisect::kFilterShadowPasses &&
-         s.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed));
+        s.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed);
     return IsGpuSkinningShadowMdiSkipEffective(
         GetGpuSkinningMode(),
         s.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed) || bisect_force_legacy);
@@ -3069,6 +3070,10 @@ GpuSkinGbufCollectResult CollectGpuSkinningGbufGlobal(
             const u32 raw_pslot =
                 *reinterpret_cast<const u32*>(mat + kResolvedMatPaintSlotOffset);
             const u8 paint_slot_idx = SelectGpuSkinPaintSlot(raw_pslot);
+            const bool is_two_sided_cutout_prop =
+                (bucket == GpuSkinGbufBucket::CutoutIbl) &&
+                !GpuSkinU16ContainsAscii(spx_ptr, spx_len, "Bloody") &&
+                !GpuSkinU16ContainsAscii(spx_ptr, spx_len, "_BlC");
             for (u32 si = 0u; si < ib_matched; ++si) {
                 const SubIbRec& sr = sub_ibs[si];
                 GpuSkinGbufCpuDraw dr{};
@@ -3086,6 +3091,8 @@ GpuSkinGbufCollectResult CollectGpuSkinningGbufGlobal(
                 dr.cull_none = sr.cull_none;
                 dr.is_u32 = sr.is_u32;
                 dr.paint_slot_idx = paint_slot_idx;
+                dr.two_sided_trans =
+                    static_cast<u8>((is_two_sided_cutout_prop && sr.cull_none != 0u) ? 1u : 0u);
                 loc_draws.push_back(dr);
             }
             ++covered_gbuf_sub_cnt;
@@ -3103,8 +3110,8 @@ GpuSkinGbufCollectResult CollectGpuSkinningGbufGlobal(
     GpuSkinGbufCpuEntity ent{};
     const bool emit_active_gbuf = (active_gbuf_entity_ok && can_skip && !loc_draws.empty());
     if (emit_active_gbuf) {
-        ExtractEntityGbufShadingCpu1(emit_params, draw_param_src, p30_light_env, p48_extra_cb,
-                                     ge_image_base, ent);
+        ExtractEntityGbufShadingCpu1(entity_id, model_res, emit_params, draw_param_src,
+                                     p30_light_env, p48_extra_cb, ge_image_base, ent);
     }
 
     std::scoped_lock lk(g_cpu1_stage.mutex);
@@ -4854,6 +4861,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                     (gd.cull_none ? 2u : 0u) |
                     ((gd.bucket == static_cast<u8>(GpuSkinGbufBucket::CutoutIbl)) ? 4u : 0u) |
                     ((std::fabs(gd.blood_amount) > 1e-5f) ? 8u : 0u) |
+                    (gd.two_sided_trans ? 16u : 0u) |
                     (static_cast<u32>(gd.stencil_ref) << 8u);
                 dd.index_count = gd.index_count;
                 dd.first_index = gd.first_index;
@@ -7336,17 +7344,34 @@ VkGpuSkinningPass::PreparedGbufMdi VkGpuSkinningPass::PrepareGbufMdi(
             const s32 mdi = bisect_match_di[off];
             if (mdi >= 0) {
                 const ResolvedGbufDraw& rd = active_gbuf_draws_[static_cast<u32>(mdi)];
-                const u32 lset = (rd.gpu_desc.entity_cb_idx < ent_count)
-                                     ? gpu_ents[rd.gpu_desc.entity_cb_idx].mat_id_u8
-                                     : 0u;
-                return BuildSkinGbufBisectInfo(ord, bisect_total_vis, key, &rd, lset,
+                const bool ent_ok = (rd.gpu_desc.entity_cb_idx < ent_count);
+                const GpuSkinGbufEntityCb* ent_cb =
+                    ent_ok ? &gpu_ents[rd.gpu_desc.entity_cb_idx] : nullptr;
+                const GpuSkinGbufCpuEntity* cpu_ent =
+                    ent_ok ? &active_gbuf_entities_[rd.gpu_desc.entity_cb_idx] : nullptr;
+                const u32 env_pair = ent_ok ? ent_env_pairs[rd.gpu_desc.entity_cb_idx] : 0u;
+                const u32 e0_slot = env_pair & 0xFFFFu;
+                const u32 e1_slot = (env_pair >> 16u) & 0xFFFFu;
+                const u64 e0_iv = (e0_slot < kMaxGpuSkinEnvCubeSlots)
+                                      ? reinterpret_cast<u64>(static_cast<VkImageView>(
+                                            env_infos[e0_slot].imageView))
+                                      : 0u;
+                const u64 e1_iv = (e1_slot < kMaxGpuSkinEnvCubeSlots)
+                                      ? reinterpret_cast<u64>(static_cast<VkImageView>(
+                                            env_infos[e1_slot].imageView))
+                                      : 0u;
+                return BuildSkinGbufBisectInfo(ord, bisect_total_vis, key, &rd, ent_cb, cpu_ent,
+                                               env_pair, e0_iv, e1_iv, fsub.eye_xyz,
+                                               fsub.global_spec_scale,
+                                               render_targets.mip_lod_bias,
                                                bisect_match_paint_pair[off],
                                                bisect_match_blood[off], bypass_paint,
                                                texture_cache);
             }
-            return BuildSkinGbufBisectInfo(ord, bisect_total_vis, key, nullptr, 0u,
-                                           kGpuSkinPaintNoopPair, 0.0f, bypass_paint,
-                                           texture_cache);
+            return BuildSkinGbufBisectInfo(ord, bisect_total_vis, key, nullptr, nullptr, nullptr,
+                                           0u, 0u, 0u, fsub.eye_xyz, fsub.global_spec_scale,
+                                           render_targets.mip_lod_bias, kGpuSkinPaintNoopPair, 0.0f,
+                                           bypass_paint, texture_cache);
         };
         if (bisect_range_active) {
             if (bisect_lo == bisect_hi) {
@@ -8459,7 +8484,9 @@ void VkGpuSkinningPass::ClearSkinGbufBisectState() noexcept {
 
 SkinGbufBisectInfo VkGpuSkinningPass::BuildSkinGbufBisectInfo(
     u32 selected_ordinal, u32 total_visible, const GpuSkinGbufBisectKey& key,
-    const ResolvedGbufDraw* live_draw, u32 lset, u32 resolved_paint_pair,
+    const ResolvedGbufDraw* live_draw, const GpuSkinGbufEntityCb* ent_cb,
+    const GpuSkinGbufCpuEntity* cpu_ent, u32 env_cube_pair, u64 env0_iv, u64 env1_iv,
+    const float eye_xyz[3], float global_spec_scale, float mip_bias, u32 resolved_paint_pair,
     float orig_blood_amount, bool paint_bypassed,
     VideoCore::TextureCache& texture_cache) const noexcept {
     SkinGbufBisectInfo info{};
@@ -8477,14 +8504,46 @@ SkinGbufBisectInfo VkGpuSkinningPass::BuildSkinGbufBisectInfo(
     info.cull_none = ((key.stable_flags >> 8u) & 1u) != 0u ? 1u : 0u;
     info.stencil_ref = static_cast<u8>((key.stable_flags >> 16u) & 0xFFu);
     info.paint_bypassed = paint_bypassed ? 1u : 0u;
+    info.global_spec_scale = global_spec_scale;
+    info.mip_bias = mip_bias;
+    if (eye_xyz) {
+        info.eye_xyz = {eye_xyz[0], eye_xyz[1], eye_xyz[2]};
+    }
 
     if (live_draw) {
         info.mat_id = live_draw->gpu_desc.bindless_mat_id;
-        info.lset = lset;
+        info.lset = ent_cb ? ent_cb->mat_id_u8 : 0u;
         info.paint_slot_idx = live_draw->paint_slot_idx;
         info.paint_alb_slot = static_cast<u16>(resolved_paint_pair & 0xFFFFu);
         info.paint_spec_slot = static_cast<u16>((resolved_paint_pair >> 16u) & 0xFFFFu);
         info.blood_amount = orig_blood_amount;
+        if (ent_cb) {
+            info.has_shade = true;
+            info.inst_alpha = ent_cb->blood_alpha_rt1z_dith[1];
+            info.rt1_z = ent_cb->blood_alpha_rt1z_dith[2];
+            std::memcpy(info.env_w.data(), ent_cb->env_w, 16u);
+            std::memcpy(info.sh_r.data(), ent_cb->sh_r, 16u);
+            std::memcpy(info.sh_g.data(), ent_cb->sh_g, 16u);
+            std::memcpy(info.sh_b.data(), ent_cb->sh_b, 16u);
+            info.env0_slot = static_cast<u16>(env_cube_pair & 0xFFFFu);
+            info.env1_slot = static_cast<u16>((env_cube_pair >> 16u) & 0xFFFFu);
+            info.env0_dim = static_cast<u16>(ent_cb->env_dims_packed & 0xFFFFu);
+            info.env1_dim = static_cast<u16>((ent_cb->env_dims_packed >> 16u) & 0xFFFFu);
+            info.env0_view_handle = env0_iv;
+            info.env1_view_handle = env1_iv;
+        }
+        if (cpu_ent) {
+            if (cpu_ent->has_env0) {
+                Gcn::Image ts{};
+                std::memcpy(&ts, cpu_ent->env0_tsharp, 32u);
+                info.env0_va = ts.Address();
+            }
+            if (cpu_ent->has_env1) {
+                Gcn::Image ts{};
+                std::memcpy(&ts, cpu_ent->env1_tsharp, 32u);
+                info.env1_va = ts.Address();
+            }
+        }
     } else {
         info.mat_id = kBindlessDefaultMaterialSlot;
         if (auto mit = gbuf_mat_cache_.find(key.mat_key_hash); mit != gbuf_mat_cache_.end()) {
@@ -8500,6 +8559,15 @@ SkinGbufBisectInfo VkGpuSkinningPass::BuildSkinGbufBisectInfo(
             info.mat_dirty_pending = minsp.material_dirty_pending ? 1u : 0u;
             info.alpha_cutoff = minsp.entry.alpha_cutoff;
             info.dither_scale = minsp.entry.extra_params[3];
+            info.alb = {minsp.entry.albedo_scale[0], minsp.entry.albedo_scale[1],
+                        minsp.entry.albedo_scale[2]};
+            info.alpha_pass = minsp.entry.albedo_scale[3];
+            info.spec = {minsp.entry.spec_rough_params[0], minsp.entry.spec_rough_params[1],
+                         minsp.entry.spec_rough_params[2]};
+            info.gloss_scale = minsp.entry.spec_rough_params[3];
+            info.uv_diff0 = {minsp.entry.uv_scale01[0], minsp.entry.uv_scale01[1]};
+            info.uv_norm0 = {minsp.entry.uv_scale23[0], minsp.entry.uv_scale23[1]};
+            info.samp_slot = minsp.entry.sampler_slots[0];
             static constexpr std::array<u32, 4> kSkinTexMap = {
                 kMatTexDiffuse0, kMatTexNormal0, kMatTexSpec0, kMatTexShininess0,
             };

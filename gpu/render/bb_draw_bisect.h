@@ -75,6 +75,9 @@ struct LegacyDrawDetail {
     u64 hs{0u};
     u64 ds{0u};
     u64 gs{0u};
+    bool vs_native{false};
+    bool ps_native{false};
+    u16 ps_cube_mask{0u};
 
     bool depth_test{false};
     bool depth_write{false};
@@ -101,6 +104,47 @@ struct LegacyDrawDetail {
 
     u32 tex_count{0u};
     std::array<LegacyDrawTexInfo, kMaxLegacyDrawTextures> tex{};
+
+    // Optional G-Buffer shading diagnostic readout (populated strictly during bisect/pair capture).
+    struct GbufShadeDiag {
+        bool valid{false};
+        bool has_mat_cb{false};
+        bool has_inst_cb{false};
+        bool has_gparam_cb{false};
+        bool has_uv_cb{false};
+        std::array<float, 3> alb{};
+        std::array<float, 3> spec{};
+        float gloss_scale{0.0f};
+        float alpha_pass{0.0f};
+        float blood_amount{0.0f};
+        float global_spec_scale{0.0f};
+        u32 lset{0u};
+        float inst_alpha{0.0f};
+        float rt1_z{0.0f};
+        std::array<float, 4> env_w{};
+        std::array<float, 4> sh_r{};
+        std::array<float, 4> sh_g{};
+        std::array<float, 4> sh_b{};
+        std::array<float, 4> uv_diff{};
+        std::array<float, 4> uv_spec{};
+        std::array<float, 4> uv_shin{};
+        std::array<float, 4> uv_norm{};
+        std::array<float, 3> eye_xyz{};
+        bool has_eye{false};
+        std::array<u32, 6> rt_view_fmt{};
+        u32 samp_count{0u};
+        std::array<float, 4> samp_bias{};
+        std::array<float, 4> samp_min_lod{};
+        std::array<float, 4> samp_max_lod{};
+        std::array<u8, 4> samp_aniso{};
+        std::array<u8, 4> samp_thr{};
+        std::array<u8, 4> samp_min{};
+        std::array<u8, 4> samp_mag{};
+        std::array<u8, 4> samp_mip{};
+        std::array<u8, 4> samp_cx{};
+        std::array<u8, 4> samp_cy{};
+        std::array<u8, 4> samp_cc{};
+    } shade{};
 };
 
 void PublishLegacyDrawDetail(const LegacyDrawDetail& detail) noexcept;
@@ -109,10 +153,16 @@ void ClearLegacyDrawDetail() noexcept;
 
 enum class PairTargetKind : u8 {
     None = 0u,
-    StaticGbufMdi = 1u,  // Selected Static G-Buffer MDI -> capture Legacy G-Buffer + Shadow pass
-    SkinnedGbufMdi = 2u, // Selected Skinned G-Buffer MDI -> capture Legacy G-Buffer + Shadow pass
+    StaticGbufMdi = 1u,  // Selected Static G-Buffer MDI -> capture Legacy G-Buffer + Shadow + RT0..5+Depth
+    SkinnedGbufMdi = 2u, // Selected Skinned G-Buffer MDI -> capture Legacy G-Buffer + Shadow + RT0..5+Depth
     LegacyGbuf = 3u,     // Selected Legacy draw -> capture matching Shadow pass (CSM/Local)
     ShadowPass = 4u,     // Selected Shadow pass draw -> capture matching Main-Scene G-Buffer draw
+};
+
+enum class GbufRtCmpMode : u8 {
+    SkinnedMdi = 0u, // toggles dbg_skin_gbuf_force_legacy, compares st == 0x08 interior
+    StaticMdi = 1u,  // toggles dbg_gbuf_mdi_force_legacy, compares st != 0x08 && st != 0x00 interior
+    AllMdi = 2u,     // toggles both Static + Skinned MDI, compares all non-sky (st != 0x00) interior
 };
 
 struct PairCaptureResult {
@@ -130,11 +180,16 @@ struct PairCaptureResult {
     std::string mdi_report;
     LegacyDrawDetail legacy_detail{};
     LegacyDrawDetail shadow_detail{};
+    std::string rt_compare_report;
 };
 
 void StartPairCapture(PairTargetKind kind, u32 idx_cnt, u64 vb0_va, u64 ib_va, u64 match_tex0_va,
                       std::string mdi_report) noexcept;
 [[nodiscard]] bool ConsumePairCaptureResult(PairCaptureResult& out) noexcept;
+
+extern std::atomic<bool> g_gbuf_rt_cmp_active;
+void StartGbufRtCompare(GbufRtCmpMode mode = GbufRtCmpMode::AllMdi) noexcept;
+[[nodiscard]] bool ConsumeGbufRtCompareResult(std::string& out) noexcept;
 [[nodiscard]] std::string FormatLegacyDrawReport(const LegacyDrawDetail& det, int ordinal,
                                                  u16 csm_hits, u8 csm_cull, u16 local_hits,
                                                  u16 local_max_res, u8 local_cull,

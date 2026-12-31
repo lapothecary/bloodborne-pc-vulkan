@@ -2650,7 +2650,8 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             const u64 perm_hash = HashCombine(sh.hash, 0);
                             PipelineStore::SaveShaderMeta(new_prog->info, spec, perm_hash, 0,
                                                           spec_digest0, false);
-                            new_prog->AddPermut(mod, std::move(spec), spv_io, spec_digest0);
+                            new_prog->AddPermut(mod, std::move(spec), spv_io, spec_digest0,
+                                                new_prog->info.PureCubeSamplerMask());
                             if (mod1) {
                                 spec1.info = &new_prog->info;
                                 spec1.NormalizeUnboundDefaults(profile);
@@ -2674,7 +2675,8 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                                     PipelineStore::SaveShaderMeta(info1, spec1, perm_hash1, 1,
                                                                   spec_digest1, false);
                                     new_prog->AddPermut(mod1, std::move(spec1), spv_io1,
-                                                        spec_digest1);
+                                                        spec_digest1,
+                                                        info1.PureCubeSamplerMask());
                                 }
                             }
                             new_prog->info_template = std::make_unique<Shader::Info>(new_prog->info);
@@ -2929,7 +2931,8 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             const u64 actual_ph = HashCombine(rec.pgm_hash, actual_idx);
                             PipelineStore::SaveShaderMeta(new_prog->info, built_spec, actual_ph,
                                                           actual_idx, sd, false);
-                            new_prog->AddPermut(mod, std::move(built_spec), spv_io, sd);
+                            new_prog->AddPermut(mod, std::move(built_spec), spv_io, sd,
+                                                new_prog->info.PureCubeSamplerMask());
                             new_prog->info_template = std::make_unique<Shader::Info>(new_prog->info);
                             Program* raw_ptr = new_prog.get();
                             program_cache.emplace(rec.pgm_hash, std::move(new_prog));
@@ -2976,7 +2979,8 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         const u64 actual_ph = HashCombine(rec.pgm_hash, actual_idx);
                         PipelineStore::SaveShaderMeta(info, built_spec, actual_ph, actual_idx, sd,
                                                       false);
-                        prog.InsertPermut(mod, std::move(built_spec), actual_idx, spv_io, sd);
+                        prog.InsertPermut(mod, std::move(built_spec), actual_idx, spv_io, sd,
+                                          info.PureCubeSamplerMask());
                         if (actual_ph != rec.perm_hash) {
                             perm_hash_remap[rec.perm_hash] = actual_ph;
                         }
@@ -3163,6 +3167,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                 std::array<Shader::RuntimeInfo, MaxShaderStages> rts{};
                 std::array<vk::ShaderModule, MaxShaderStages> mods{};
                 std::array<u64, MaxShaderStages> stage_digests{};
+                std::array<u16, MaxShaderStages> stage_cube_masks{};
                 infos[static_cast<u32>(SwStage::Fragment)] = &pp->info;
                 infos[static_cast<u32>(SwStage::Vertex)] = &vp->info;
                 rts[static_cast<u32>(SwStage::Fragment)] = pp->modules[0].spec.runtime_info;
@@ -3171,6 +3176,10 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                 mods[static_cast<u32>(SwStage::Vertex)] = vp->modules[0].module;
                 stage_digests[static_cast<u32>(SwStage::Fragment)] = pp->modules[0].spec_digest;
                 stage_digests[static_cast<u32>(SwStage::Vertex)] = vp->modules[0].spec_digest;
+                stage_cube_masks[static_cast<u32>(SwStage::Fragment)] =
+                    pp->modules[0].pure_cube_sampler_mask;
+                stage_cube_masks[static_cast<u32>(SwStage::Vertex)] =
+                    vp->modules[0].pure_cube_sampler_mask;
 
                 GraphicsPipeline::SerializationSupport sdata{};
                 std::unique_ptr<GraphicsPipeline> built;
@@ -3198,6 +3207,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             instance, scheduler, desc_heap, profile, key, worker_cache, infos, rts,
                             vp->modules[0].spec.fetch_shader_data, mods, sdata, false,
                             /*allow_failure=*/true);
+                        built->SetStagePureCubeSamplerMasks(stage_cube_masks);
                     } catch (const std::exception& e) {
                         if (pso_skipped.fetch_add(1, std::memory_order_relaxed) < 5) {
                             std::printf(
@@ -3299,6 +3309,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                     std::array<vk::ShaderModule, MaxShaderStages> mods{};
                     std::array<Program::SpirvIoInfo, MaxShaderStages> spv_ios{};
                     std::array<u64, MaxShaderStages> stage_digests{};
+                    std::array<u16, MaxShaderStages> stage_cube_masks{};
                     std::optional<Shader::Gcn::FetchShaderData> fetch_data{};
                     bool all_stages_ready = true;
                     bool has_any_stage = false;
@@ -3339,6 +3350,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         mods[s] = p->modules[pidx].module;
                         spv_ios[s] = p->modules[pidx].spv_io;
                         stage_digests[s] = p->modules[pidx].spec_digest;
+                        stage_cube_masks[s] = p->modules[pidx].pure_cube_sampler_mask;
                         if (s == static_cast<u32>(SwStage::Vertex)) {
                             fetch_data = p->modules[pidx].spec.fetch_shader_data;
                         }
@@ -3483,6 +3495,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             built = std::make_unique<GraphicsPipeline>(
                                 instance, scheduler, desc_heap, profile, key, active_cache, infos,
                                 rts, fetch_data, mods, sdata, false, /*allow_failure=*/true);
+                            built->SetStagePureCubeSamplerMasks(stage_cube_masks);
                         } catch (const std::exception& e) {
                             if (pso_skipped.fetch_add(1, std::memory_order_relaxed) < 5) {
                                 std::printf(
@@ -3625,6 +3638,8 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             built = std::make_unique<ComputePipeline>(
                                 instance, scheduler, desc_heap, profile, worker_cache, key, p->info,
                                 p->modules[pidx].module, cs_sdata, false, /*allow_failure=*/true);
+                            built->SetComputePureCubeSamplerMask(
+                                p->modules[pidx].pure_cube_sampler_mask);
                         } catch (const std::exception& e) {
                             if (pso_skipped.fetch_add(1, std::memory_order_relaxed) < 5) {
                                 std::printf(
@@ -4289,7 +4304,7 @@ void PipelineCache::DrainAutoBakeReadyStages() {
                 {
                     std::unique_lock lk{programs_mutex};
                     prog.InsertPermut(item->mod, std::move(item->spec), actual_idx, {},
-                                      item->spec_digest);
+                                      item->spec_digest, item->info.PureCubeSamplerMask());
                 }
                 if (item->has_cs && item->built_cs) {
                     const ComputePipelineKey actual_cs_key{HashCombine(item->hash, actual_idx)};
@@ -4331,7 +4346,8 @@ void PipelineCache::DrainAutoBakeReadyStages() {
         new_prog->info.last_flat_ud_epoch = 0;
         new_prog->info.last_flat_inv_epoch = 0;
         item->spec.info = &new_prog->info;
-        new_prog->AddPermut(item->mod, std::move(item->spec), {}, item->spec_digest);
+        new_prog->AddPermut(item->mod, std::move(item->spec), {}, item->spec_digest,
+                            new_prog->info.PureCubeSamplerMask());
         new_prog->info_template = std::make_unique<Shader::Info>(new_prog->info);
         Program* raw_ptr = new_prog.get();
         {

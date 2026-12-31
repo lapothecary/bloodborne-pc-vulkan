@@ -135,7 +135,8 @@ struct GpuSkinGbufCpuDraw {
     u8 stencil_ref{0x09u};
     u8 cull_none{0u};
     u8 is_u32{0u};
-    u8 paint_slot_idx{0u}; ///< `SelectGpuSkinPaintSlot(*(u32*)(resolved_mat + 0xe4))`
+    u8 paint_slot_idx{0u};  ///< `SelectGpuSkinPaintSlot(*(u32*)(resolved_mat + 0xe4))`
+    u8 two_sided_trans{0u}; ///< Non-bloody `CutoutIbl` + `cull_none` (`ps_0f54e5f9` backface parity)
 };
 
 /// Step 3.2D: CPU-1 captured per-FaceSet 720p Skinned Velocity MDI draw (`Pass 0x2e` / `0x2f`).
@@ -416,6 +417,32 @@ struct SkinGbufBisectInfo {
     u8 mat_dirty_pending{0u};
     /// [0]=Diff0, [1]=Norm0, [2]=Spec0, [3]=Shin0
     std::array<SkinGbufBisectTexInfo, 4> mat_tex{};
+    /// Exact runtime shading inputs for side-by-side comparison against `[LegacyDrawBisect]`.
+    bool has_shade{false};
+    std::array<float, 3> alb{};
+    std::array<float, 3> spec{};
+    float gloss_scale{0.0f};
+    float alpha_pass{0.0f};
+    float global_spec_scale{0.0f};
+    float rt1_z{0.0f};
+    float inst_alpha{0.0f};
+    float mip_bias{0.0f};
+    u16 samp_slot{0u};
+    u16 env0_slot{0u};
+    u16 env1_slot{0u};
+    u16 env0_dim{0u};
+    u16 env1_dim{0u};
+    u64 env0_va{0u};
+    u64 env1_va{0u};
+    u64 env0_view_handle{0u};
+    u64 env1_view_handle{0u};
+    std::array<float, 4> env_w{};
+    std::array<float, 4> sh_r{};
+    std::array<float, 4> sh_g{};
+    std::array<float, 4> sh_b{};
+    std::array<float, 2> uv_diff0{};
+    std::array<float, 2> uv_norm0{};
+    std::array<float, 3> eye_xyz{};
 };
 
 inline constexpr u32 kMaxSkinGbufBisectRangeDraws = 32u;
@@ -841,7 +868,9 @@ private:
     void ClearSkinGbufBisectState() noexcept;
     [[nodiscard]] SkinGbufBisectInfo BuildSkinGbufBisectInfo(
         u32 selected_ordinal, u32 total_visible, const GpuSkinGbufBisectKey& key,
-        const ResolvedGbufDraw* live_draw, u32 lset, u32 resolved_paint_pair,
+        const ResolvedGbufDraw* live_draw, const GpuSkinGbufEntityCb* ent_cb,
+        const GpuSkinGbufCpuEntity* cpu_ent, u32 env_cube_pair, u64 env0_iv, u64 env1_iv,
+        const float eye_xyz[3], float global_spec_scale, float mip_bias, u32 resolved_paint_pair,
         float orig_blood_amount, bool paint_bypassed,
         VideoCore::TextureCache& texture_cache) const noexcept;
     void PublishTelemetry() const noexcept;

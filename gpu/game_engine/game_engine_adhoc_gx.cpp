@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "game_engine/game_engine_runtime.h"
+#include "render/bb_draw_bisect.h"
 #include "render/gpu_skinning_types.h"
 #include "shim/bbport_dyn_shadow_policy.h"
 

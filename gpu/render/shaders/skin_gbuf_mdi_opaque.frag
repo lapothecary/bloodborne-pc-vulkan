@@ -106,11 +106,11 @@ layout(location = 7) in vec4 in_prev_clip;
 #endif
 
 layout(location = 0) out vec4 frag_color0;
-layout(location = 1) out mediump vec4 frag_color1;
-layout(location = 2) out mediump vec4 frag_color2;
-layout(location = 3) out mediump vec4 frag_color3;
-layout(location = 4) out mediump vec4 frag_color4;
-layout(location = 5) out mediump vec4 frag_color5;
+layout(location = 1) out vec4 frag_color1;
+layout(location = 2) out vec4 frag_color2;
+layout(location = 3) out vec4 frag_color3;
+layout(location = 4) out vec4 frag_color4;
+layout(location = 5) out vec4 frag_color5;
 #if defined(WRITE_OBJ_MOTION) && (WRITE_OBJ_MOTION != 0)
 layout(location = 7) out uvec2 frag_motion;
 #endif
@@ -131,8 +131,8 @@ vec3 safe_norm(vec3 v) {
     return v * safe_rsq(dot(v, v));
 }
 
-mediump float schlick5(mediump float x) {
-    mediump float x2 = x * x;
+float schlick5(float x) {
+    float x2 = x * x;
     return x2 * x2 * x;
 }
 
@@ -214,7 +214,7 @@ void main() {
     const uint mat_idx = draw_descs[draw_idx].bindless_mat_id;
     const uint env_cube_pair = draw_descs[draw_idx].env_cube_pair;
     const uint paint_tex_pair = draw_descs[draw_idx].paint_tex_pair;
-    const mediump float det_w = draw_descs[draw_idx].blood_amount;
+    const float det_w = draw_descs[draw_idx].blood_amount;
     const GpuSkinGbufEntityCb ec = entity_cbs[ent_cb_idx];
 
     const vec2 uv0 = in_uv0_uv1.xy;
@@ -227,13 +227,13 @@ void main() {
     const uint shin0_slot = mat_tex_slot(mat_idx, 3u);
     const uint samp_base = mat_sampler_slot(mat_idx, 0u);
 
-    // Stage 1: Normal map -> TBN -> N (exact parity with ps_e21e283a.frag:93-102)
+    // Stage 1: Normal map -> TBN -> N (exact FP32 parity with `b9bb200e_5` / `ps_e21e283a.frag`)
     const vec2 uv_norm0 = xform_uv(materials[mat_idx].uv_scale23.xy, uv0);
     const vec4 nrm_tex = sample_mat(norm0_slot, samp_base, uv_norm0, mip_bias, u_draw);
     const vec3 n_unit = safe_norm(in_normal);
     const vec3 N_vert = gl_FrontFacing ? n_unit : -n_unit;
     const vec3 T_vert = safe_norm(in_tangent.xyz);
-    const vec3 B_vert = safe_norm(cross(in_normal, in_tangent.xyz) * in_tangent.w);
+    const vec3 B_vert = safe_norm(cross(in_normal, in_tangent.xyz)) * in_tangent.w;
 
     const float nx = fma(2.0, nrm_tex.x, -1.0) * fma(2.0, nrm_tex.w, -1.0);
     const float ny = fma(2.0, nrm_tex.y, -1.0);
@@ -244,95 +244,90 @@ void main() {
     // Subgroup-uniform `subgroupAny(has_paint)` keeps implicit `uv1` derivatives and `subgroupAll`
     // 100% uniform on seams between bloody and clean characters/armor (non-paint lanes cheaply
     // read 1x1 fallback slots 0/1 and discard via branchless select).
-    const mediump vec3 V = safe_norm(-in_cam_rel);
-    const mediump float NdotV = dot(N, V);
-    const mediump vec3 R = -V + N * (NdotV * 2.0);
-    const mediump float horizon = clamp(dot(R, N_vert) + 1.0, 0.0, 1.0);
+    const vec3 V = safe_norm(-in_cam_rel);
+    const float NdotV = dot(N, V);
+    const vec3 R = -V + N * (NdotV * 2.0);
+    const float horizon = clamp(dot(R, N_vert) + 1.0, 0.0, 1.0);
 
     const uint paint_alb_slot = min(paint_tex_pair & 0xFFFFu, 63u);
     const uint paint_spec_slot = min(paint_tex_pair >> 16u, 63u);
     const bool has_paint = (det_w != 0.0) && (paint_alb_slot != 0u || paint_spec_slot != 1u);
-    mediump vec4 det_alb = vec4(0.0, 0.0, 0.0, 1.0);
-    mediump vec2 det_gs = vec2(0.0);
+    vec4 det_alb = vec4(0.0, 0.0, 0.0, 1.0);
+    vec2 det_gs = vec2(0.0);
     if (subgroupAny(has_paint)) {
-        const mediump vec4 raw_alb = sample_paint(paint_alb_slot, samp_base, uv1, mip_bias, u_draw);
-        const mediump vec2 raw_gs = sample_paint(paint_spec_slot, samp_base, uv1, mip_bias, u_draw).xy;
+        const vec4 raw_alb = sample_paint(paint_alb_slot, samp_base, uv1, mip_bias, u_draw);
+        const vec2 raw_gs = sample_paint(paint_spec_slot, samp_base, uv1, mip_bias, u_draw).xy;
         det_alb = has_paint ? raw_alb : vec4(0.0, 0.0, 0.0, 1.0);
         det_gs = has_paint ? raw_gs : vec2(0.0);
     }
 
     const vec2 uv_diff0 = xform_uv(materials[mat_idx].uv_scale01.xy, uv0);
-    const mediump float shin_x = sample_mat(shin0_slot, samp_base, uv_diff0, mip_bias, u_draw).x;
+    const float shin_x = sample_mat(shin0_slot, samp_base, uv_diff0, mip_bias, u_draw).x;
     const vec4 spec_rough = materials[mat_idx].spec_rough_params;
-    const mediump float gloss_scale = spec_rough.w;
-    const mediump float gloss =
+    const float gloss_scale = spec_rough.w;
+    const float gloss =
         ((det_w != 0.0) ? (det_w * ((det_alb.w * shin_x + det_gs.x) - shin_x) + shin_x) : shin_x) *
         gloss_scale;
 
     // Sealed from eboot.bin 0x22efbf0 -> 0x22f3c40..0x22f3d14 + GXFlver_ColDifSpcBumpIbl_Bloody_Gbuf.ppo:
     // T#30 (env0, primary zone cubemap) uses (1 - blend) * scale0 (env_w.y);
     // T#31 (env1, secondary/default cubemap) uses blend * scale1 (env_w.z).
-    const mediump float c_env0 = fma(-ec.env_w.x, ec.env_w.y, ec.env_w.y);
-    const mediump float c_env1 = ec.env_w.x * ec.env_w.z;
-    mediump vec3 env_blend = vec3(0.0);
+    // Sample `c_uv` directly via `eClampToEdge` without manual `ceil(mip_lod)` half-texel
+    // clamping (which over-clamped trilinear mip 5 to `[0.25, 0.75]` on low-gloss surfaces).
+    const float c_env0 = fma(-ec.env_w.x, ec.env_w.y, ec.env_w.y);
+    const float c_env1 = ec.env_w.x * ec.env_w.z;
+    vec3 env_blend = vec3(0.0);
     if (horizon > 0.0 && (c_env0 != 0.0 || c_env1 != 0.0)) {
-        const mediump float mip_lod = min(6.0, 6.5 - gloss * 6.5);
-        const float mip_scale = exp2(-ceil(clamp(float(mip_lod), 0.0, 10.0)));
+        const float mip_lod = min(6.0, 6.5 - gloss * 6.5);
         const vec3 c_uv = cube_uv(R);
         const uint env0_idx = min(env_cube_pair & 0xFFFFu, 31u);
         const uint env1_idx = min(env_cube_pair >> 16u, 31u);
-        mediump vec3 env0 = vec3(0.0);
+        vec3 env0 = vec3(0.0);
         if (c_env0 != 0.0) {
-            const float sz0 = max(float(ec.env_dims_packed & 0xFFFFu), 1.0);
-            const float ht0 = 0.5 / max(sz0 * mip_scale, 1.0);
-            const vec3 uvw0 = vec3(clamp(c_uv.xy, vec2(ht0), vec2(1.0 - ht0)), c_uv.z);
             env0 = u_draw
                        ? textureLod(sampler2DArray(env_cubes[subgroupBroadcastFirst(env0_idx)], env_paint_samp),
-                                    uvw0, mip_lod).rgb
+                                    c_uv, mip_lod).rgb
                        : textureLod(sampler2DArray(env_cubes[nonuniformEXT(env0_idx)], env_paint_samp),
-                                    uvw0, mip_lod).rgb;
+                                    c_uv, mip_lod).rgb;
         }
-        mediump vec3 env1 = vec3(0.0);
+        vec3 env1 = vec3(0.0);
         if (c_env1 != 0.0) {
-            const float sz1 = max(float(ec.env_dims_packed >> 16u), 1.0);
-            const float ht1 = 0.5 / max(sz1 * mip_scale, 1.0);
-            const vec3 uvw1 = vec3(clamp(c_uv.xy, vec2(ht1), vec2(1.0 - ht1)), c_uv.z);
             env1 = u_draw
                        ? textureLod(sampler2DArray(env_cubes[subgroupBroadcastFirst(env1_idx)], env_paint_samp),
-                                    uvw1, mip_lod).rgb
+                                    c_uv, mip_lod).rgb
                        : textureLod(sampler2DArray(env_cubes[nonuniformEXT(env1_idx)], env_paint_samp),
-                                    uvw1, mip_lod).rgb;
+                                    c_uv, mip_lod).rgb;
         }
         env_blend = fma(vec3(c_env0), env0, c_env1 * env1) * (horizon * horizon);
     }
 
-    // Stage 3: Specular + L1 SH + Albedo -> 6-MRT export (1:1 ps_e21e283a.frag:152-175)
-    const mediump vec3 spec_raw = sample_mat(spec0_slot, samp_base, uv_diff0, mip_bias, u_draw).rgb;
-    const mediump vec4 base_tex = sample_mat(diff0_slot, samp_base, uv_diff0, mip_bias, u_draw);
+    // Stage 3: Specular + L1 SH + Albedo -> 6-MRT export (1:1 FP32 `b9bb200e_5` / `ps_e21e283a.frag`)
+    const vec3 spec_raw = sample_mat(spec0_slot, samp_base, uv_diff0, mip_bias, u_draw).rgb;
+    const vec4 base_tex = sample_mat(diff0_slot, samp_base, uv_diff0, mip_bias, u_draw);
 
     const bool mono_spec = (spec_raw.z == 0.0) && (spec_raw.y == 0.0);
-    const mediump vec3 F0_base = mono_spec ? vec3(spec_raw.x) : spec_raw;
-    const mediump vec3 F0 =
+    const vec3 F0_base = mono_spec ? vec3(spec_raw.x) : spec_raw;
+    const vec3 F0 =
         (det_w != 0.0) ? (det_w * ((det_alb.w * F0_base + vec3(det_gs.y * det_gs.y)) - F0_base) + F0_base)
                        : F0_base;
-    const mediump float fres =
+    const float fres =
         clamp((1.0 + NdotV) * (1.0 + NdotV), 0.0, 1.0) * schlick5(1.0 - clamp(NdotV, 0.0, 1.0));
-    const mediump vec3 spec_fres = (fres - fres * F0) * (gloss * gloss) + F0;
-    const mediump vec3 env_tint = spec_rough.xyz * frame_ubo.cur_eye_spec.w;
+    const vec3 spec_fres = (fres - fres * F0) * (gloss * gloss) + F0;
+    const vec3 env_tint = spec_rough.xyz * frame_ubo.cur_eye_spec.w;
 
-    const mediump vec3 sh_rgb = max(
+    const vec3 sh_rgb = max(
         vec3(0.0),
         vec3(ec.sh_r.w, ec.sh_g.w, ec.sh_b.w) +
             vec3(dot(N, ec.sh_r.xyz), dot(N, ec.sh_g.xyz), dot(N, ec.sh_b.xyz)));
-    const mediump vec3 alb_mix =
+    const vec3 alb_mix =
         (det_w != 0.0) ? (det_w * ((det_alb.w * base_tex.rgb + det_alb.rgb) - base_tex.rgb) + base_tex.rgb)
                        : base_tex.rgb;
 
     const vec4 alb_scale = materials[mat_idx].albedo_scale;
-    const mediump float alpha_val = (base_tex.w * in_color.w) * ec.blood_alpha_rt1z_dith.y;
+    const float alpha_val = (base_tex.w * in_color.w) * ec.blood_alpha_rt1z_dith.y;
     const bool alpha_pass = (alb_scale.w != 0.0);
-    const mediump float alpha_zero = alpha_pass ? alpha_val : 0.0;
-    const mediump float mat_id_f = 0.00392156886 * float(ec.mat_id_u8 & 0xFFu);
+    const float alpha_zero = alpha_pass ? alpha_val : 0.0;
+    const float mat_id_f = 0.00392156886 * float(ec.mat_id_u8 & 0xFFu);
 
     frag_color0 = vec4(fma(vec3(0.5), N, vec3(0.500488758)), alpha_zero);
     frag_color1 = vec4(gloss_scale * gloss, 0.0, ec.blood_alpha_rt1z_dith.z, alpha_zero);

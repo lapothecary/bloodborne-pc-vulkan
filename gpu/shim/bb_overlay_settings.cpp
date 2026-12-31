@@ -2559,6 +2559,34 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                 ImGui::TextDisabled("%s", BbSettings::MenuText("(G-Buffer + RT7 MV active)",
                                                                "(G-Buffer + RT7 MV активен)"));
             }
+            if (skin_gbuf_active_env ||
+                Vulkan::GetGbufMdiMode() == Vulkan::GbufMdiMode::Active) {
+                static float s_gbuf_cmp_flash = 0.0f;
+                std::string cmp_res;
+                if (Vulkan::BbDrawBisect::ConsumeGbufRtCompareResult(cmp_res)) {
+                    ImGui::SetClipboardText(cmp_res.c_str());
+                    s_gbuf_cmp_flash = 4.0f;
+                }
+                if (s_gbuf_cmp_flash > 0.0f) {
+                    s_gbuf_cmp_flash = std::max(0.0f, s_gbuf_cmp_flash - ImGui::GetIO().DeltaTime);
+                }
+                const bool cmp_busy =
+                    Vulkan::BbDrawBisect::g_gbuf_rt_cmp_active.load(std::memory_order_relaxed) ||
+                    Vulkan::BbDrawBisect::g_pair_capture_active.load(std::memory_order_relaxed);
+                ImGui::BeginDisabled(cmp_busy);
+                if (ImGui::SmallButton(cmp_busy
+                                           ? "Capturing RT0..5+Depth..."
+                                           : "Compare G-Buf RT0..5+Depth (All MDI vs Legacy)")) {
+                    Vulkan::BbDrawBisect::StartGbufRtCompare(
+                        Vulkan::BbDrawBisect::GbufRtCmpMode::AllMdi);
+                }
+                ImGui::EndDisabled();
+                if (s_gbuf_cmp_flash > 0.0f) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(0.45f, 1.0f, 0.55f, 1.0f),
+                                       "Copied RT0..5+Depth diff to clipboard!");
+                }
+            }
 
             const bool skin_vel_env_on = Vulkan::IsGpuSkinVelEnvEnabledGlobal();
             const bool skin_vel_native_pfx = BbSettings::NativePostFxActive();
@@ -2894,7 +2922,6 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                 const bool is_all_everything = (filt == BbUnifiedBisect::kFilterAllEverything);
                 const bool is_static_mdi = (filt == BbUnifiedBisect::kFilterStaticGbufMdi);
                 const bool is_skin_mdi = (filt == BbUnifiedBisect::kFilterSkinnedGbufMdi);
-                const bool is_legacy = (!is_static_mdi && !is_skin_mdi);
 
                 if (is_all_everything) {
                     bool force_legacy_all =
@@ -2904,17 +2931,10 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                 "Force All GPU-Driven -> Legacy (single 1..N list)",
                                 "Временно все GPU-Driven -> Legacy (единый список 1..N)"),
                             &force_legacy_all)) {
-                        s.dbg_bisect_all_force_legacy.store(force_legacy_all,
-                                                            std::memory_order_relaxed);
-                        if (force_legacy_all) {
-                            s.dbg_bisect_skip_static_gbuf_mdi.store(false,
-                                                                    std::memory_order_relaxed);
-                            s.dbg_bisect_skip_skin_gbuf_mdi.store(false,
-                                                                  std::memory_order_relaxed);
-                            s.dbg_bisect_skip_clustered_lights.store(false,
-                                                                     std::memory_order_relaxed);
-                            s.dbg_bisect_skip_shadow_mdi.store(false, std::memory_order_relaxed);
-                        }
+                        Vulkan::BbDrawBisect::ClearPinnedDraws();
+                        Vulkan::StaticMeshRegistry::ClearGbufMdiPinsGlobal();
+                        Vulkan::VkGpuSkinningPass::ClearSkinGbufPinsGlobal();
+                        BbUnifiedBisect::ApplyAllDrawsForceLegacy(s, force_legacy_all);
                     }
                     if (force_legacy_all) {
                         ImGui::TextDisabled(
@@ -2926,8 +2946,8 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                         ImGui::TextDisabled(
                             "%s",
                             BbSettings::MenuText(
-                                "Respects your 8/8 GPU-Driven / Legacy toggles above. Hide-only pass skips:",
-                                "Работает в текущем режиме 8/8 выше. Скрытие нативных проходов (без Legacy):"));
+                                "Unified 1..N combines Legacy + Static MDI + Skinned MDI in your current 8/8 mode. Hide-only pass skips:",
+                                "Единый список 1..N объединяет Legacy + Static MDI + Skinned MDI в текущем режиме 8/8. Скрытие проходов:"));
                         bool skip_smdi =
                             s.dbg_bisect_skip_static_gbuf_mdi.load(std::memory_order_relaxed);
                         if (ImGui::Checkbox(BbSettings::MenuText("Skip Static MDI",
@@ -3031,30 +3051,77 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     }
                 }
 
+                const bool is_unified_all_active =
+                    is_all_everything &&
+                    !s.dbg_bisect_all_force_legacy.load(std::memory_order_relaxed);
+                const bool is_legacy =
+                    (!is_static_mdi && !is_skin_mdi && !is_unified_all_active);
+                const bool static_mdi_live_now =
+                    (Vulkan::GetGbufMdiMode() == Vulkan::GbufMdiMode::Active) &&
+                    !s.dbg_gbuf_mdi_force_legacy.load(std::memory_order_relaxed) &&
+                    !s.dbg_bisect_all_force_legacy.load(std::memory_order_relaxed) &&
+                    !s.dbg_bisect_skip_static_gbuf_mdi.load(std::memory_order_relaxed) &&
+                    Vulkan::BindlessRegistry::IsAvailableGlobal();
+                const bool skin_mdi_live_now =
+                    (Vulkan::GetGpuSkinningMode() == Vulkan::GpuSkinningMode::Active) &&
+                    (Vulkan::GetGpuSkinGbufMode() == Vulkan::GpuSkinGbufMode::Active) &&
+                    !s.dbg_gpu_skinning_force_legacy.load(std::memory_order_relaxed) &&
+                    !s.dbg_skin_gbuf_force_legacy.load(std::memory_order_relaxed) &&
+                    !s.dbg_bisect_all_force_legacy.load(std::memory_order_relaxed) &&
+                    !s.dbg_bisect_skip_skin_gbuf_mdi.load(std::memory_order_relaxed) &&
+                    Vulkan::BindlessRegistry::IsAvailableGlobal();
+
                 Vulkan::GbufMdiBisectInfo static_binfo{};
                 Vulkan::SkinGbufBisectInfo skin_binfo{};
                 std::atomic<int>* min_atom = &s.dbg_draw_min;
                 std::atomic<int>* max_atom = &s.dbg_draw_max;
-                int total = 0;
-                if (is_static_mdi) {
+                const int n_leg = std::max(0, s.dbg_draw_total.load(std::memory_order_relaxed));
+                if (is_static_mdi || is_unified_all_active) {
                     static_binfo = Vulkan::StaticMeshRegistry::SnapshotGbufMdiBisectInfoGlobal();
+                }
+                if (is_skin_mdi || is_unified_all_active) {
+                    skin_binfo = Vulkan::VkGpuSkinningPass::SnapshotSkinGbufBisectInfoGlobal();
+                }
+                const int n_smdi =
+                    static_mdi_live_now ? static_cast<int>(static_binfo.total_visible) : 0;
+                const int n_skmdi =
+                    skin_mdi_live_now ? static_cast<int>(skin_binfo.total_visible) : 0;
+
+                int total = 0;
+                if (is_unified_all_active) {
+                    total = n_leg + n_smdi + n_skmdi;
+                    min_atom = &s.dbg_bisect_all_min;
+                    max_atom = &s.dbg_bisect_all_max;
+                } else if (is_static_mdi) {
                     total = static_cast<int>(static_binfo.total_visible);
                     min_atom = &s.dbg_gbuf_mdi_bisect_min;
                     max_atom = &s.dbg_gbuf_mdi_bisect_max;
                 } else if (is_skin_mdi) {
-                    skin_binfo = Vulkan::VkGpuSkinningPass::SnapshotSkinGbufBisectInfoGlobal();
                     total = static_cast<int>(skin_binfo.total_visible);
                     min_atom = &s.dbg_skin_gbuf_bisect_min;
                     max_atom = &s.dbg_skin_gbuf_bisect_max;
                 } else {
-                    total = std::max(0, s.dbg_draw_total.load(std::memory_order_relaxed));
+                    total = n_leg;
                 }
 
                 const int slider_hi = std::max(total, 1);
                 int dmin = std::clamp(min_atom->load(std::memory_order_relaxed), 0, slider_hi);
                 int dmax = std::clamp(max_atom->load(std::memory_order_relaxed), 0, slider_hi);
 
-                if (is_static_mdi || is_skin_mdi) {
+                if (is_unified_all_active) {
+                    if (ImGui::Button(BbSettings::MenuText("Refresh Snapshot##uni_bisect",
+                                                           "Обновить снимок##uni_bisect"))) {
+                        s.dbg_draw_bisect_refresh.store(true, std::memory_order_release);
+                        s.dbg_gbuf_mdi_bisect_refresh.store(true, std::memory_order_release);
+                        s.dbg_skin_gbuf_bisect_refresh.store(true, std::memory_order_release);
+                    }
+                    ImGui::SameLine();
+                    ImGui::TextDisabled(
+                        BbSettings::MenuText(
+                            "ALL DRAWS: %d (Legacy: %d | Static MDI: %d | Skin MDI: %d) | Skip: %d..%d",
+                            "ВСЕ ДРОУКОЛЫ: %d (Legacy: %d | Static MDI: %d | Skin MDI: %d) | Пропуск: %d..%d"),
+                        total, n_leg, n_smdi, n_skmdi, dmin, dmax);
+                } else if (is_static_mdi || is_skin_mdi) {
                     if (ImGui::Button(BbSettings::MenuText("Refresh Snapshot##uni_bisect",
                                                            "Обновить снимок##uni_bisect"))) {
                         if (is_static_mdi) {
@@ -3151,46 +3218,71 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                 }
 
                 // Row 2: Multi-Pin, Reset, Log, and Copy Pins
+                const u32 leg_pin_cnt = Vulkan::BbDrawBisect::GetPinnedDrawCount();
+                const u32 smdi_pin_cnt = Vulkan::StaticMeshRegistry::GetGbufMdiPinCountGlobal();
+                const u32 skmdi_pin_cnt = Vulkan::VkGpuSkinningPass::GetSkinGbufPinCountGlobal();
                 const u32 uni_pin_cnt =
-                    is_static_mdi
-                        ? Vulkan::StaticMeshRegistry::GetGbufMdiPinCountGlobal()
-                        : (is_skin_mdi ? Vulkan::VkGpuSkinningPass::GetSkinGbufPinCountGlobal()
-                                       : Vulkan::BbDrawBisect::GetPinnedDrawCount());
+                    is_unified_all_active
+                        ? (leg_pin_cnt + smdi_pin_cnt + skmdi_pin_cnt)
+                        : (is_static_mdi ? smdi_pin_cnt
+                                         : (is_skin_mdi ? skmdi_pin_cnt : leg_pin_cnt));
+                const auto pin_static_min = [&]() {
+                    if (static_binfo.valid) {
+                        Vulkan::StaticMeshRegistry::PinGbufMdiDrawGlobal(
+                            {static_binfo.inst_id, static_binfo.mesh_id, static_binfo.entity_slot,
+                             static_binfo.selected_ordinal});
+                    } else {
+                        const auto br =
+                            Vulkan::StaticMeshRegistry::SnapshotGbufMdiBisectRangeGlobal();
+                        if (!br.draws.empty()) {
+                            const auto& d0 = br.draws.front();
+                            Vulkan::StaticMeshRegistry::PinGbufMdiDrawGlobal(
+                                {d0.inst_id, d0.mesh_id, d0.entity_slot, d0.selected_ordinal});
+                        }
+                    }
+                };
+                const auto pin_skin_min = [&]() {
+                    auto pin_from_skin_info = [](const Vulkan::SkinGbufBisectInfo& d) {
+                        const auto key = Vulkan::MakeGpuSkinGbufBisectKey(
+                            d.model_ins_ptr, d.mat_key_hash, d.mesh_idx, d.first_index,
+                            d.index_count, d.is_cutout ? 2u : 1u, d.cull_none ? 1u : 0u,
+                            d.stencil_ref);
+                        Vulkan::VkGpuSkinningPass::PinSkinGbufDrawGlobal(
+                            {key, d.selected_ordinal});
+                    };
+                    if (skin_binfo.valid) {
+                        pin_from_skin_info(skin_binfo);
+                    } else {
+                        const auto sr =
+                            Vulkan::VkGpuSkinningPass::SnapshotSkinGbufBisectRangeGlobal();
+                        if (!sr.draws.empty()) {
+                            pin_from_skin_info(sr.draws.front());
+                        }
+                    }
+                };
+                const auto cur_uni_split =
+                    is_unified_all_active
+                        ? BbUnifiedBisect::SplitUnifiedRange(dmin, dmax, n_leg, n_smdi, n_skmdi)
+                        : BbUnifiedBisect::UnifiedRangeSplit{};
                 if (ImGui::Button(BbSettings::MenuText("Pin Min##uni_bisect",
                                                        "Закрепить Min##uni_bisect")) &&
                     dmin >= 1) {
-                    if (is_static_mdi) {
-                        if (static_binfo.valid) {
-                            Vulkan::StaticMeshRegistry::PinGbufMdiDrawGlobal(
-                                {static_binfo.inst_id, static_binfo.mesh_id,
-                                 static_binfo.entity_slot, static_cast<u32>(dmin)});
-                        } else {
-                            const auto br =
-                                Vulkan::StaticMeshRegistry::SnapshotGbufMdiBisectRangeGlobal();
-                            if (!br.draws.empty()) {
-                                const auto& d0 = br.draws.front();
-                                Vulkan::StaticMeshRegistry::PinGbufMdiDrawGlobal(
-                                    {d0.inst_id, d0.mesh_id, d0.entity_slot, d0.selected_ordinal});
-                            }
+                    if (is_unified_all_active) {
+                        const auto tgt =
+                            BbUnifiedBisect::ClassifyUnifiedOrdinal(dmin, n_leg, n_smdi, n_skmdi);
+                        if (tgt.kind == BbUnifiedBisect::UnifiedBackendKind::Legacy) {
+                            Vulkan::BbDrawBisect::RequestPinRange(
+                                static_cast<u32>(tgt.local_ordinal),
+                                static_cast<u32>(tgt.local_ordinal));
+                        } else if (tgt.kind == BbUnifiedBisect::UnifiedBackendKind::StaticMdi) {
+                            pin_static_min();
+                        } else if (tgt.kind == BbUnifiedBisect::UnifiedBackendKind::SkinnedMdi) {
+                            pin_skin_min();
                         }
+                    } else if (is_static_mdi) {
+                        pin_static_min();
                     } else if (is_skin_mdi) {
-                        auto pin_from_skin_info = [](const Vulkan::SkinGbufBisectInfo& d) {
-                            const auto key = Vulkan::MakeGpuSkinGbufBisectKey(
-                                d.model_ins_ptr, d.mat_key_hash, d.mesh_idx, d.first_index,
-                                d.index_count, d.is_cutout ? 2u : 1u, d.cull_none ? 1u : 0u,
-                                d.stencil_ref);
-                            Vulkan::VkGpuSkinningPass::PinSkinGbufDrawGlobal(
-                                {key, d.selected_ordinal});
-                        };
-                        if (skin_binfo.valid) {
-                            pin_from_skin_info(skin_binfo);
-                        } else {
-                            const auto sr =
-                                Vulkan::VkGpuSkinningPass::SnapshotSkinGbufBisectRangeGlobal();
-                            if (!sr.draws.empty()) {
-                                pin_from_skin_info(sr.draws.front());
-                            }
-                        }
+                        pin_skin_min();
                     } else {
                         Vulkan::BbDrawBisect::RequestPinRange(static_cast<u32>(dmin),
                                                               static_cast<u32>(dmin));
@@ -3200,7 +3292,33 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     ImGui::SameLine();
                     if (ImGui::Button(BbSettings::MenuText("Pin Range##uni_bisect",
                                                            "Закрепить диапазон##uni_bisect"))) {
-                        if (is_static_mdi) {
+                        if (is_unified_all_active) {
+                            if (cur_uni_split.leg_min >= 1) {
+                                Vulkan::BbDrawBisect::RequestPinRange(
+                                    static_cast<u32>(cur_uni_split.leg_min),
+                                    static_cast<u32>(cur_uni_split.leg_max));
+                            }
+                            if (cur_uni_split.smdi_min >= 1) {
+                                const auto br =
+                                    Vulkan::StaticMeshRegistry::SnapshotGbufMdiBisectRangeGlobal();
+                                for (const auto& d : br.draws) {
+                                    Vulkan::StaticMeshRegistry::PinGbufMdiDrawGlobal(
+                                        {d.inst_id, d.mesh_id, d.entity_slot, d.selected_ordinal});
+                                }
+                            }
+                            if (cur_uni_split.skmdi_min >= 1) {
+                                const auto sr =
+                                    Vulkan::VkGpuSkinningPass::SnapshotSkinGbufBisectRangeGlobal();
+                                for (const auto& d : sr.draws) {
+                                    const auto key = Vulkan::MakeGpuSkinGbufBisectKey(
+                                        d.model_ins_ptr, d.mat_key_hash, d.mesh_idx, d.first_index,
+                                        d.index_count, d.is_cutout ? 2u : 1u, d.cull_none ? 1u : 0u,
+                                        d.stencil_ref);
+                                    Vulkan::VkGpuSkinningPass::PinSkinGbufDrawGlobal(
+                                        {key, d.selected_ordinal});
+                                }
+                            }
+                        } else if (is_static_mdi) {
                             const auto br =
                                 Vulkan::StaticMeshRegistry::SnapshotGbufMdiBisectRangeGlobal();
                             for (const auto& d : br.draws) {
@@ -3230,7 +3348,11 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     std::snprintf(clr_lbl, sizeof(clr_lbl), "%s (%u)##uni_bisect_clr",
                                   BbSettings::MenuText("Clear Pins", "Снять пины"), uni_pin_cnt);
                     if (ImGui::Button(clr_lbl) && uni_pin_cnt > 0u) {
-                        if (is_static_mdi) {
+                        if (is_unified_all_active) {
+                            Vulkan::BbDrawBisect::ClearPinnedDraws();
+                            Vulkan::StaticMeshRegistry::ClearGbufMdiPinsGlobal();
+                            Vulkan::VkGpuSkinningPass::ClearSkinGbufPinsGlobal();
+                        } else if (is_static_mdi) {
                             Vulkan::StaticMeshRegistry::ClearGbufMdiPinsGlobal();
                         } else if (is_skin_mdi) {
                             Vulkan::VkGpuSkinningPass::ClearSkinGbufPinsGlobal();
@@ -3247,15 +3369,15 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     Vulkan::BbDrawBisect::ClearPinnedDraws();
                     Vulkan::StaticMeshRegistry::ClearGbufMdiPinsGlobal();
                     Vulkan::VkGpuSkinningPass::ClearSkinGbufPinsGlobal();
-                    BbUnifiedBisect::ResetAllDrawsTempToggles(s);
-                    if (is_legacy) {
+                    BbUnifiedBisect::ApplyMode(s, true, filt, /*reset_ranges=*/true);
+                    if (is_legacy || is_unified_all_active) {
                         s.dbg_draw_skip_shadow_mdi.store(false, std::memory_order_relaxed);
                         s.dbg_draw_force_legacy_shadows.store(false, std::memory_order_relaxed);
                         Vulkan::BbDrawBisect::g_hide_selected.store(true, std::memory_order_relaxed);
                         Vulkan::BbDrawBisect::g_force_twosided_shadow.store(false, std::memory_order_relaxed);
                     }
                 }
-                if (is_legacy) {
+                if (is_legacy || is_unified_all_active) {
                     ImGui::SameLine();
                     if (ImGui::Button(BbSettings::MenuText("Log -> logs/##uni_bisect", "В лог##uni_bisect")) &&
                         (dmin >= 1 || uni_pin_cnt > 0u)) {
@@ -3268,9 +3390,46 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     if (ImGui::Button(BbSettings::MenuText("Copy Pins##uni_bisect",
                                                            "Копировать пины##uni_bisect"))) {
                         std::string out;
-                        out.reserve(512u);
+                        out.reserve(768u);
                         char line[256];
-                        if (is_static_mdi) {
+                        if (is_unified_all_active) {
+                            const auto lpins = Vulkan::BbDrawBisect::SnapshotPinnedDraws();
+                            const auto spins =
+                                Vulkan::StaticMeshRegistry::SnapshotGbufMdiPinsGlobal();
+                            const auto kpins =
+                                Vulkan::VkGpuSkinningPass::SnapshotSkinGbufPinsGlobal();
+                            std::snprintf(
+                                line, sizeof(line),
+                                "ALL DRAWS (Active) #%d..#%d + Pins[%zu Leg | %zu Static | %zu Skin]:",
+                                dmin, dmax, lpins.size(), spins.size(), kpins.size());
+                            out += line;
+                            for (const auto& pk : lpins) {
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "\n  [Legacy] #%u idx=%u %ux%u [MRT=%u] vs=%016llx ps=%016llx",
+                                    pk.orig_ordinal, pk.idx_cnt, unsigned(pk.w), unsigned(pk.h),
+                                    unsigned(pk.mrt), static_cast<unsigned long long>(pk.vs),
+                                    static_cast<unsigned long long>(pk.ps));
+                                out += line;
+                            }
+                            for (const auto& pk : spins) {
+                                std::snprintf(line, sizeof(line),
+                                              "\n  [StaticMDI] #%u inst=%u mesh=%u eslot=%u",
+                                              pk.orig_ordinal, pk.inst_id, pk.mesh_id,
+                                              pk.entity_slot);
+                                out += line;
+                            }
+                            for (const auto& pe : kpins) {
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "\n  [SkinMDI] #%u model=0x%llx mesh=%u idx=%u first=%u mat_hash=0x%016llx",
+                                    pe.orig_ordinal,
+                                    static_cast<unsigned long long>(pe.key.model_ins_ptr),
+                                    pe.key.mesh_idx, pe.key.index_count, pe.key.first_index,
+                                    static_cast<unsigned long long>(pe.key.mat_key_hash));
+                                out += line;
+                            }
+                        } else if (is_static_mdi) {
                             const auto pins = Vulkan::StaticMeshRegistry::SnapshotGbufMdiPinsGlobal();
                             std::snprintf(line, sizeof(line),
                                           "StaticMDI Bisect #%d..#%d + Pins[%zu]:", dmin, dmax,
@@ -3328,44 +3487,66 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     min_atom->store(dmin, std::memory_order_relaxed);
                     max_atom->store(dmax, std::memory_order_relaxed);
                 }
+                const auto synced_uni_split =
+                    is_unified_all_active
+                        ? BbUnifiedBisect::SplitUnifiedRange(dmin, dmax, n_leg, n_smdi, n_skmdi)
+                        : BbUnifiedBisect::UnifiedRangeSplit{};
+                if (is_unified_all_active) {
+                    s.dbg_draw_min.store(synced_uni_split.leg_min, std::memory_order_relaxed);
+                    s.dbg_draw_max.store(synced_uni_split.leg_max, std::memory_order_relaxed);
+                    s.dbg_gbuf_mdi_bisect_min.store(synced_uni_split.smdi_min,
+                                                    std::memory_order_relaxed);
+                    s.dbg_gbuf_mdi_bisect_max.store(synced_uni_split.smdi_max,
+                                                    std::memory_order_relaxed);
+                    s.dbg_skin_gbuf_bisect_min.store(synced_uni_split.skmdi_min,
+                                                     std::memory_order_relaxed);
+                    s.dbg_skin_gbuf_bisect_max.store(synced_uni_split.skmdi_max,
+                                                     std::memory_order_relaxed);
+                }
 
                 // Clickable pin chips (click to unpin individual items)
                 if (uni_pin_cnt > 0u) {
                     bool first_chip = true;
-                    if (is_static_mdi) {
+                    if (is_unified_all_active || is_legacy) {
+                        const auto pins = Vulkan::BbDrawBisect::SnapshotPinnedDraws();
+                        for (std::size_t pi = 0u; pi < pins.size(); ++pi) {
+                            const auto& pk = pins[pi];
+                            char clbl[96];
+                            std::snprintf(clbl, sizeof(clbl), "x %s#%u idx=%u ps=%08llx##drp%zu",
+                                          is_unified_all_active ? "[Leg] " : "", pk.orig_ordinal,
+                                          pk.idx_cnt,
+                                          static_cast<unsigned long long>(pk.ps & 0xFFFFFFFFULL),
+                                          pi);
+                            if (render_pin_chip(clbl, first_chip)) {
+                                Vulkan::BbDrawBisect::UnpinDrawKey(pk.vs, pk.ps, pk.idx_cnt);
+                            }
+                        }
+                    }
+                    if (is_unified_all_active || is_static_mdi) {
                         const auto pins = Vulkan::StaticMeshRegistry::SnapshotGbufMdiPinsGlobal();
                         for (std::size_t pi = 0u; pi < pins.size(); ++pi) {
                             const auto& pk = pins[pi];
                             char clbl[96];
-                            std::snprintf(clbl, sizeof(clbl), "x #%u inst=%u m=%u##smp%zu",
+                            std::snprintf(clbl, sizeof(clbl), "x %s#%u inst=%u m=%u##smp%zu",
+                                          is_unified_all_active ? "[Static] " : "",
                                           pk.orig_ordinal, pk.inst_id, pk.mesh_id, pi);
                             if (render_pin_chip(clbl, first_chip)) {
                                 Vulkan::StaticMeshRegistry::UnpinGbufMdiDrawGlobal(pk.inst_id,
                                                                                    pk.mesh_id);
                             }
                         }
-                    } else if (is_skin_mdi) {
+                    }
+                    if (is_unified_all_active || is_skin_mdi) {
                         const auto pins = Vulkan::VkGpuSkinningPass::SnapshotSkinGbufPinsGlobal();
                         for (std::size_t pi = 0u; pi < pins.size(); ++pi) {
                             const auto& pe = pins[pi];
                             char clbl[96];
-                            std::snprintf(clbl, sizeof(clbl), "x #%u m=%u idx=%u##skp%zu",
-                                          pe.orig_ordinal, pe.key.mesh_idx, pe.key.index_count, pi);
-                            if (render_pin_chip(clbl, first_chip)) {
-                                Vulkan::VkGpuSkinningPass::UnpinSkinGbufDrawGlobal(pe.key);
-                            }
-                        }
-                    } else {
-                        const auto pins = Vulkan::BbDrawBisect::SnapshotPinnedDraws();
-                        for (std::size_t pi = 0u; pi < pins.size(); ++pi) {
-                            const auto& pk = pins[pi];
-                            char clbl[96];
-                            std::snprintf(clbl, sizeof(clbl), "x #%u idx=%u ps=%08llx##drp%zu",
-                                          pk.orig_ordinal, pk.idx_cnt,
-                                          static_cast<unsigned long long>(pk.ps & 0xFFFFFFFFULL),
+                            std::snprintf(clbl, sizeof(clbl), "x %s#%u m=%u idx=%u##skp%zu",
+                                          is_unified_all_active ? "[Skin] " : "",
+                                          pe.orig_ordinal, pe.key.mesh_idx, pe.key.index_count,
                                           pi);
                             if (render_pin_chip(clbl, first_chip)) {
-                                Vulkan::BbDrawBisect::UnpinDrawKey(pk.vs, pk.ps, pk.idx_cnt);
+                                Vulkan::VkGpuSkinningPass::UnpinSkinGbufDrawGlobal(pe.key);
                             }
                         }
                     }
@@ -3405,25 +3586,33 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                         (dsh == 2) ? "EnhancedFull"
                                    : ((dsh == 3) ? "EnhancedBal"
                                                  : ((dsh == 1) ? "Default" : "Off"));
-                    char buf[512];
+                    const float bl_af = Vulkan::BindlessRegistry::ActiveAnisoLevelGlobal();
+                    char buf[640];
                     std::snprintf(
                         buf, sizeof(buf),
                         "[BisectContext] Filter=\"%s\" | Loc=\"%s\" | "
-                        "GbufMDI=%s ShadowMDI=%s SkinMDI=%s Clustered=%s ShQ=%d DynSh=%s\n",
+                        "GbufMDI=%s ShadowMDI=%s SkinMDI=%s Clustered=%s ShQ=%d DynSh=%s "
+                        "AF=%d(BL=%.0f) Up=%s AA=%d Jit=%d\n",
                         kFilterAsciiNames[BbUnifiedBisect::ClampFilter(filt)], loc.c_str(),
                         gbuf_on ? "ON" : "Legacy", sh_on ? "ON" : "Legacy",
-                        skin_on ? "ON" : "Legacy", cl_on ? "ON" : "Legacy", sh_q, dsh_str);
+                        skin_on ? "ON" : "Legacy", cl_on ? "ON" : "Legacy", sh_q, dsh_str,
+                        s.anisotropic.load(std::memory_order_relaxed), bl_af,
+                        BbSettings::UpscalerName(s.upscaler.load(std::memory_order_relaxed)),
+                        s.aa_mode.load(std::memory_order_relaxed),
+                        s.jitter.load(std::memory_order_relaxed) ? 1 : 0);
                     return std::string(buf);
                 };
                 static double pair_copied_until = 0.0;
                 static bool pair_copied_matched = false;
                 static u8 pair_copied_score = 0u;
                 static bool pair_copied_shadow_matched = false;
+                static bool pair_copied_rt_cmp = false;
                 {
                     Vulkan::BbDrawBisect::PairCaptureResult pres{};
                     if (Vulkan::BbDrawBisect::ConsumePairCaptureResult(pres)) {
-                        static constexpr const char* kMatchTags[4] = {
-                            "", " [match=idx]", " [match=idx+tex]", " [match=exact]"};
+                        static constexpr const char* kMatchTags[5] = {
+                            "", " [match=idx]", " [match=idx+tex]", " [match=exact]",
+                            " [match=exact+inst]"};
                         std::string combined = pres.mdi_report;
                         combined += "\n\n";
                         if (pres.kind == Vulkan::BbDrawBisect::PairTargetKind::LegacyGbuf) {
@@ -3431,7 +3620,7 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                 combined += Vulkan::BbDrawBisect::FormatLegacyDrawReport(
                                     pres.shadow_detail, 0, pres.csm_hits, pres.csm_cull,
                                     pres.local_hits, pres.local_max_res, pres.local_cull,
-                                    kMatchTags[pres.shadow_match_score < 4u
+                                    kMatchTags[pres.shadow_match_score < 5u
                                                    ? pres.shadow_match_score
                                                    : 0u],
                                     "LegacyShadowBisect");
@@ -3451,7 +3640,7 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                 combined += Vulkan::BbDrawBisect::FormatLegacyDrawReport(
                                     pres.legacy_detail, 0, pres.csm_hits, pres.csm_cull,
                                     pres.local_hits, pres.local_max_res, pres.local_cull,
-                                    kMatchTags[pres.match_score < 4u ? pres.match_score : 0u],
+                                    kMatchTags[pres.match_score < 5u ? pres.match_score : 0u],
                                     "LegacyGbufBisect");
                             } else {
                                 char miss_buf[192];
@@ -3469,7 +3658,7 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                 combined += Vulkan::BbDrawBisect::FormatLegacyDrawReport(
                                     pres.legacy_detail, 0, pres.csm_hits, pres.csm_cull,
                                     pres.local_hits, pres.local_max_res, pres.local_cull,
-                                    kMatchTags[pres.match_score < 4u ? pres.match_score : 0u]);
+                                    kMatchTags[pres.match_score < 5u ? pres.match_score : 0u]);
                             } else {
                                 char miss_buf[192];
                                 std::snprintf(
@@ -3483,14 +3672,19 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                 combined += Vulkan::BbDrawBisect::FormatLegacyDrawReport(
                                     pres.shadow_detail, 0, pres.csm_hits, pres.csm_cull,
                                     pres.local_hits, pres.local_max_res, pres.local_cull,
-                                    kMatchTags[pres.shadow_match_score < 4u
+                                    kMatchTags[pres.shadow_match_score < 5u
                                                    ? pres.shadow_match_score
                                                    : 0u],
                                     "LegacyShadowBisect");
                             }
+                            if (!pres.rt_compare_report.empty()) {
+                                combined += "\n\n";
+                                combined += pres.rt_compare_report;
+                            }
                             pair_copied_matched = pres.matched;
                             pair_copied_score = pres.match_score;
                             pair_copied_shadow_matched = pres.shadow_matched;
+                            pair_copied_rt_cmp = !pres.rt_compare_report.empty();
                         }
                         ImGui::SetClipboardText(combined.c_str());
                         pair_copied_until = ImGui::GetTime() + 2.5;
@@ -3502,18 +3696,19 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     if (pair_busy) {
                         ImGui::SameLine();
                         ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.35f, 1.0f), "%s",
-                                           BbSettings::MenuText("Capturing Pair...",
-                                                                "Снимаю пару..."));
+                                           BbSettings::MenuText("Capturing Pair+RT...",
+                                                                "Снимаю пару+RT..."));
                     } else if (ImGui::GetTime() < pair_copied_until) {
                         ImGui::SameLine();
                         if (pair_copied_matched) {
                             ImGui::TextColored(
-                                ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s (%s%s)",
+                                ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s (%s%s%s)",
                                 BbSettings::MenuText("Pair Copied!", "Пара скопирована!"),
                                 pair_copied_score >= 3u
                                     ? "exact"
                                     : (pair_copied_score == 2u ? "idx+tex" : "idx"),
-                                pair_copied_shadow_matched ? "+sh" : "");
+                                pair_copied_shadow_matched ? "+sh" : "",
+                                pair_copied_rt_cmp ? "+RT" : "");
                         } else {
                             ImGui::TextColored(
                                 ImVec4(1.0f, 0.55f, 0.35f, 1.0f), "%s",
@@ -3522,7 +3717,144 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                         }
                     }
                 };
-                if (is_static_mdi) {
+                const bool is_uni_single = is_unified_all_active && (dmin >= 1 && dmin == dmax);
+                const bool is_uni_multi = is_unified_all_active && (dmin >= 1 && dmax > dmin);
+                const auto uni_sel =
+                    is_uni_single
+                        ? BbUnifiedBisect::ClassifyUnifiedOrdinal(dmin, n_leg, n_smdi, n_skmdi)
+                        : BbUnifiedBisect::UnifiedOrdinalTarget{};
+                const bool show_static_inspector =
+                    is_static_mdi ||
+                    (is_uni_single &&
+                     uni_sel.kind == BbUnifiedBisect::UnifiedBackendKind::StaticMdi);
+                const bool show_skin_inspector =
+                    is_skin_mdi ||
+                    (is_uni_single &&
+                     uni_sel.kind == BbUnifiedBisect::UnifiedBackendKind::SkinnedMdi);
+                const bool show_legacy_inspector =
+                    is_legacy ||
+                    (is_uni_single && uni_sel.kind == BbUnifiedBisect::UnifiedBackendKind::Legacy);
+                const int leg_insp_ord =
+                    (is_uni_single && uni_sel.kind == BbUnifiedBisect::UnifiedBackendKind::Legacy)
+                        ? uni_sel.local_ordinal
+                        : dmin;
+                const int leg_insp_tot = is_uni_single ? n_leg : total;
+
+                if (is_uni_single) {
+                    const char* bname =
+                        (uni_sel.kind == BbUnifiedBisect::UnifiedBackendKind::StaticMdi)
+                            ? "Static World MDI"
+                            : ((uni_sel.kind == BbUnifiedBisect::UnifiedBackendKind::SkinnedMdi)
+                                   ? "Skinned G-Buffer MDI"
+                                   : "Legacy Draw");
+                    const int btot =
+                        (uni_sel.kind == BbUnifiedBisect::UnifiedBackendKind::StaticMdi)
+                            ? n_smdi
+                            : ((uni_sel.kind == BbUnifiedBisect::UnifiedBackendKind::SkinnedMdi)
+                                   ? n_skmdi
+                                   : n_leg);
+                    ImGui::TextColored(ImVec4(0.55f, 0.90f, 1.0f, 1.0f),
+                                       "Unified #%d/%d -> [%s #%d/%d]", dmin, total, bname,
+                                       uni_sel.local_ordinal, btot);
+                }
+
+                if (is_uni_multi) {
+                    ImGui::TextDisabled(
+                        "ALL DRAWS Range #%d..#%d -> Legacy: %d..%d | Static MDI: %d..%d | Skin MDI: %d..%d",
+                        dmin, dmax, synced_uni_split.leg_min, synced_uni_split.leg_max,
+                        synced_uni_split.smdi_min, synced_uni_split.smdi_max,
+                        synced_uni_split.skmdi_min, synced_uni_split.skmdi_max);
+                    auto format_unified_range_report = [&]() {
+                        std::string out = build_bisect_context_header();
+                        out.reserve(out.size() + 2048u);
+                        char line[512];
+                        std::snprintf(
+                            line, sizeof(line),
+                            "[AllDrawsBisectRange] #%d..#%d (total=%d: Legacy=%d StaticMDI=%d SkinMDI=%d)\n",
+                            dmin, dmax, total, n_leg, n_smdi, n_skmdi);
+                        out += line;
+                        if (synced_uni_split.leg_min >= 1) {
+                            const auto lrange = Vulkan::BbDrawBisect::SnapshotLegacyRangeGlobal();
+                            static constexpr const char* kCullNames[4] = {
+                                "None", "Front", "Back", "Front+Back"};
+                            std::snprintf(line, sizeof(line),
+                                          "[LegacySlice] #%d..#%d (captured=%zu)\n",
+                                          synced_uni_split.leg_min, synced_uni_split.leg_max,
+                                          lrange.draws.size());
+                            out += line;
+                            for (const auto& d : lrange.draws) {
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "  #%u idx=%u inst=%u | %ux%u [%u MRT] cull=%s | VS=%016llx PS=%016llx\n",
+                                    d.ordinal, d.idx_cnt, d.inst_cnt, unsigned(d.w), unsigned(d.h),
+                                    unsigned(d.mrt), kCullNames[d.cull & 3u],
+                                    static_cast<unsigned long long>(d.vs),
+                                    static_cast<unsigned long long>(d.ps));
+                                out += line;
+                            }
+                        }
+                        if (synced_uni_split.smdi_min >= 1) {
+                            const auto brange =
+                                Vulkan::StaticMeshRegistry::SnapshotGbufMdiBisectRangeGlobal();
+                            std::snprintf(line, sizeof(line),
+                                          "[StaticMdiSlice] #%d..#%d (captured=%zu)\n",
+                                          synced_uni_split.smdi_min, synced_uni_split.smdi_max,
+                                          brange.draws.size());
+                            out += line;
+                            for (const auto& d : brange.draws) {
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "  #%u/%u inst=%u eslot=%u mesh=%u bkt=%u idx=%u mat=%u lset=%u\n",
+                                    d.selected_ordinal, d.total_visible, d.inst_id, d.entity_slot,
+                                    d.mesh_id, d.pso_bucket, d.index_count, d.mat_id,
+                                    d.live_mat_id_u8);
+                                out += line;
+                            }
+                        }
+                        if (synced_uni_split.skmdi_min >= 1) {
+                            const auto srange =
+                                Vulkan::VkGpuSkinningPass::SnapshotSkinGbufBisectRangeGlobal();
+                            std::snprintf(line, sizeof(line),
+                                          "[SkinMdiSlice] #%d..#%d (captured=%zu)\n",
+                                          synced_uni_split.skmdi_min, synced_uni_split.skmdi_max,
+                                          srange.draws.size());
+                            out += line;
+                            for (const auto& d : srange.draws) {
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "  #%u/%u model=0x%llx mesh=%u idx=%u mat=%u hash=0x%016llx %s %s\n",
+                                    d.selected_ordinal, d.total_visible,
+                                    static_cast<unsigned long long>(d.model_ins_ptr), d.mesh_idx,
+                                    d.index_count, d.mat_id,
+                                    static_cast<unsigned long long>(d.mat_key_hash),
+                                    d.is_cutout ? "Cutout" : "Opaque",
+                                    d.cull_none ? "TwoSided" : "CullBack");
+                                out += line;
+                            }
+                        }
+                        return out;
+                    };
+                    if (ImGui::Button(BbSettings::MenuText(
+                            "Log Range to stderr##uni_all_rng",
+                            "Записать диапазон в stderr##uni_all_rng"))) {
+                        const std::string report = format_unified_range_report();
+                        std::fprintf(stderr, "%s", report.c_str());
+                        std::fflush(stderr);
+                    }
+                    ImGui::SameLine();
+                    static double uni_all_rng_copied_until = 0.0;
+                    if (ImGui::Button(BbSettings::MenuText(
+                            "Copy Range##uni_all_rng", "Копировать диапазон##uni_all_rng"))) {
+                        const std::string report = format_unified_range_report();
+                        ImGui::SetClipboardText(report.c_str());
+                        uni_all_rng_copied_until = ImGui::GetTime() + 1.5;
+                    }
+                    if (ImGui::GetTime() < uni_all_rng_copied_until) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                           BbSettings::MenuText("Copied!", "Скопировано!"));
+                    }
+                } else if (show_static_inspector) {
                     const auto& binfo = static_binfo;
                     if (dmin >= 1 && dmin == dmax && binfo.valid) {
                         static constexpr const char* kLsetSrcNames[4] = {"dir", "ex", "k0", "miss"};
@@ -3750,8 +4082,8 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                         ImGui::SameLine();
                         ImGui::BeginDisabled(pair_busy);
                         if (ImGui::Button(BbSettings::MenuText(
-                                "Copy Pair (MDI + Legacy + Shadow)##gbuf_mdi_pair",
-                                "Копировать пару (MDI + Legacy + Shadow)##gbuf_mdi_pair"))) {
+                                "Copy Pair (MDI + Legacy + Shadow + RT)##gbuf_mdi_pair",
+                                "Копировать пару (MDI + Legacy + Shadow + RT)##gbuf_mdi_pair"))) {
                             Vulkan::BbDrawBisect::StartPairCapture(
                                 Vulkan::BbDrawBisect::PairTargetKind::StaticGbufMdi,
                                 binfo.index_count, binfo.vb_va, binfo.ib_va,
@@ -3887,7 +4219,7 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                             }
                         }
                     }
-                } else if (is_skin_mdi) {
+                } else if (show_skin_inspector) {
                     const auto& sinfo = skin_binfo;
                     static constexpr const char* kSkinTexNames[4] = {"Diff0", "Norm0", "Spec0", "Shin0"};
                     if (dmin >= 1 && dmin == dmax && sinfo.valid) {
@@ -3924,8 +4256,8 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                         }
                         auto format_skin_bisect_report = [&]() {
                             std::string out = build_bisect_context_header();
-                            out.reserve(out.size() + 768u);
-                            char line[384];
+                            out.reserve(out.size() + 1024u);
+                            char line[640];
                             std::snprintf(
                                 line, sizeof(line),
                                 "[SkinGbufBisect] #%u/%u model=0x%llx mesh=%u idx=%u first=%u "
@@ -3967,7 +4299,44 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                     static_cast<unsigned>(t.lookup_slot),
                                     static_cast<unsigned>(t.lookup_depth),
                                     static_cast<unsigned>(t.cache_overlaps), leg_str,
-                                    (ti < 3) ? "\n" : "");
+                                    (ti < 3 || sinfo.has_shade) ? "\n" : "");
+                                out += line;
+                            }
+                            if (sinfo.has_shade) {
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "  [SkinGbufBisect] Shade alb=(%.3f,%.3f,%.3f) spec=(%.3f,%.3f,%.3f) "
+                                    "gloss=%.4f gspec=%.4f apass=%.2f rt1z=%.4f ia=%.3f lset=%u "
+                                    "mip_bias=%.2f smp=%u uvD=(%.2f,%.2f) uvN=(%.2f,%.2f) | eye=(%.3f,%.3f,%.3f)\n",
+                                    sinfo.alb[0], sinfo.alb[1], sinfo.alb[2], sinfo.spec[0],
+                                    sinfo.spec[1], sinfo.spec[2], sinfo.gloss_scale,
+                                    sinfo.global_spec_scale, sinfo.alpha_pass, sinfo.rt1_z,
+                                    sinfo.inst_alpha, sinfo.lset, sinfo.mip_bias,
+                                    static_cast<unsigned>(sinfo.samp_slot), sinfo.uv_diff0[0],
+                                    sinfo.uv_diff0[1], sinfo.uv_norm0[0], sinfo.uv_norm0[1],
+                                    sinfo.eye_xyz[0], sinfo.eye_xyz[1], sinfo.eye_xyz[2]);
+                                out += line;
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "  [SkinGbufBisect] EnvSH env_w=(%.3f,%.3f,%.3f,%.3f) "
+                                    "env0(sl=%u dim=%u va=0x%llx iv=0x%llx) env1(sl=%u dim=%u va=0x%llx iv=0x%llx)\n",
+                                    sinfo.env_w[0], sinfo.env_w[1], sinfo.env_w[2], sinfo.env_w[3],
+                                    static_cast<unsigned>(sinfo.env0_slot),
+                                    static_cast<unsigned>(sinfo.env0_dim),
+                                    static_cast<unsigned long long>(sinfo.env0_va),
+                                    static_cast<unsigned long long>(sinfo.env0_view_handle),
+                                    static_cast<unsigned>(sinfo.env1_slot),
+                                    static_cast<unsigned>(sinfo.env1_dim),
+                                    static_cast<unsigned long long>(sinfo.env1_va),
+                                    static_cast<unsigned long long>(sinfo.env1_view_handle));
+                                out += line;
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "  [SkinGbufBisect] SH    shR=(%.3f,%.3f,%.3f,%.3f) "
+                                    "shG=(%.3f,%.3f,%.3f,%.3f) shB=(%.3f,%.3f,%.3f,%.3f)",
+                                    sinfo.sh_r[0], sinfo.sh_r[1], sinfo.sh_r[2], sinfo.sh_r[3],
+                                    sinfo.sh_g[0], sinfo.sh_g[1], sinfo.sh_g[2], sinfo.sh_g[3],
+                                    sinfo.sh_b[0], sinfo.sh_b[1], sinfo.sh_b[2], sinfo.sh_b[3]);
                                 out += line;
                             }
                             return out;
@@ -3994,8 +4363,8 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                         ImGui::SameLine();
                         ImGui::BeginDisabled(pair_busy);
                         if (ImGui::Button(BbSettings::MenuText(
-                                "Copy Pair (MDI + Legacy + Shadow)##skin_mdi_pair",
-                                "Копировать пару (MDI + Legacy + Shadow)##skin_mdi_pair"))) {
+                                "Copy Pair (MDI + Legacy + Shadow + RT)##skin_mdi_pair",
+                                "Копировать пару (MDI + Legacy + Shadow + RT)##skin_mdi_pair"))) {
                             Vulkan::BbDrawBisect::StartPairCapture(
                                 Vulkan::BbDrawBisect::PairTargetKind::SkinnedGbufMdi,
                                 sinfo.index_count, 0u, 0u, sinfo.mat_tex[0].guest_va,
@@ -4115,7 +4484,7 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                             }
                         }
                     }
-                } else {
+                } else if (show_legacy_inspector) {
                     const u32 sel_idx = s.dbg_sel_idx_cnt.load(std::memory_order_relaxed);
                     if (dmin >= 1 && dmin == dmax && sel_idx > 0u) {
                         static constexpr const char* kCullNames[4] = {"None", "Front", "Back", "Front+Back"};
@@ -4147,8 +4516,8 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                         ImGui::TextColored(
                             ImVec4(0.85f, 0.92f, 1.0f, 1.0f),
                             "%s #%d/%d: idx=%u (inst=%u) | %ux%u [%u MRT%s] | cull=%s",
-                            is_sel_shadow ? "Shadow" : "Draw", dmin, total, sel_idx, sel_inst,
-                            unsigned(sel_w), unsigned(sel_h), unsigned(sel_mrt),
+                            is_sel_shadow ? "Shadow" : "Draw", leg_insp_ord, leg_insp_tot, sel_idx,
+                            sel_inst, unsigned(sel_w), unsigned(sel_h), unsigned(sel_mrt),
                             (has_det && ldet.proxy_active) ? " proxy" : "",
                             kCullNames[sel_cull & 3u]);
                         if (has_det && (ldet.hs != 0u || ldet.ds != 0u || ldet.gs != 0u)) {
@@ -4212,7 +4581,7 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                             std::string out = build_bisect_context_header();
                             if (has_det) {
                                 out += Vulkan::BbDrawBisect::FormatLegacyDrawReport(
-                                    ldet, dmin, csm_h, csm_c, loc_h, loc_r, loc_c, nullptr,
+                                    ldet, leg_insp_ord, csm_h, csm_c, loc_h, loc_r, loc_c, nullptr,
                                     is_sel_shadow ? "LegacyShadowBisect" : "LegacyDrawBisect");
                             } else {
                                 Vulkan::BbDrawBisect::LegacyDrawDetail fallback{};
@@ -4225,7 +4594,8 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                 fallback.vs = sel_vs;
                                 fallback.ps = sel_ps;
                                 out += Vulkan::BbDrawBisect::FormatLegacyDrawReport(
-                                    fallback, dmin, csm_h, csm_c, loc_h, loc_r, loc_c, nullptr,
+                                    fallback, leg_insp_ord, csm_h, csm_c, loc_h, loc_r, loc_c,
+                                    nullptr,
                                     is_sel_shadow ? "LegacyShadowBisect" : "LegacyDrawBisect");
                             }
                             return out;

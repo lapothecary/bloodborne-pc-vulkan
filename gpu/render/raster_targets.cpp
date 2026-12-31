@@ -1531,6 +1531,25 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     BindColorAttachments(state, key, reduced, redirect);
     BindDepthAttachment(state, reduced, redirect);
     ApplyTargetRedirect(state, redirect);
+    if (!reduced && state.num_color_attachments >= 6u && state.depth_stencil_attachment.has_depth &&
+        state.width >= 1280u && db_desc.first) {
+        bool all6 = true;
+        for (u32 cb = 0u; cb < 6u; ++cb) {
+            if (!cb_descs[cb].first) {
+                all6 = false;
+                break;
+            }
+        }
+        if (all6) {
+            for (u32 cb = 0u; cb < 6u; ++cb) {
+                last_gbuf_rt_ids_[cb] = cb_descs[cb].first;
+                last_gbuf_rt_fmts_[cb] = cb_descs[cb].second.view_info.format;
+            }
+            last_gbuf_db_id_ = db_desc.first;
+            last_gbuf_w_ = state.width;
+            last_gbuf_h_ = state.height;
+        }
+    }
     if (state.num_layers == std::numeric_limits<u16>::max()) {
         state.num_layers = 1;
     }

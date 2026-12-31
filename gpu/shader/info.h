@@ -88,6 +88,21 @@ struct InfoPersistent {
     InfoPersistent() = default;
     InfoPersistent(HwStage hw_stage_, SwStage sw_stage_, u64 pgm_hash_)
         : hw_stage{hw_stage_}, sw_stage{sw_stage_}, pgm_hash{pgm_hash_} {}
+
+    /// Per-permutation bitmask of sampler slots (`bit i`) whose `SamplerResource::IsPureCubeClamp()`
+    /// is true. Stored per `Program::Module` and per `Pipeline` stage because `Program::info` is
+    /// shared across permutations (e.g., perm 0 with 1x1 2D fallback env texture vs perm 1..N with
+    /// real Cube textures on `b9bb200e`/`e21e283a`/`70bb42af`).
+    [[nodiscard]] constexpr u16 PureCubeSamplerMask() const noexcept {
+        u16 mask = 0u;
+        const u32 n = std::min<u32>(static_cast<u32>(samplers.size()), 16u);
+        for (u32 i = 0u; i < n; ++i) {
+            if (samplers[i].IsPureCubeClamp()) {
+                mask |= static_cast<u16>(1u << i);
+            }
+        }
+        return mask;
+    }
 };
 
 struct Info : InfoPersistent {

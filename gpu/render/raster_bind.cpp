@@ -287,7 +287,8 @@ void Rasterizer::RunTextureTask(void* context) {
         // `thread_local` `ud_snapshots`/`stage_regs` or mutates `texture_cache`/`texture_sets`).
         // Any miss stops immediately so Stage B resolves the remaining stages safely after Join().
         if (!self.TryBindTexturesFastOnHelper(*stage.info, stage.prepared, stage.flat_ud,
-                                              task.bc_base, stage.binding, stage.write_index)) {
+                                              task.bc_base, stage.binding, stage.write_index,
+                                              stage.pure_cube_sampler_mask)) {
             return;
         }
         task.completed = i + 1;
@@ -509,7 +510,9 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
                 BindBuffers(*stage, prepared, binding, push_data, set_write_index);
             }
             if (!stage->images.empty() || !stage->samplers.empty()) {
-                BindTextures(*stage, prepared, binding, set_write_index, needs_barrier);
+                BindTextures(*stage, prepared, binding, set_write_index, needs_barrier,
+                             /*on_helper=*/false, nullptr, /*bind_samplers=*/true,
+                             pipeline->StagePureCubeSamplerMask(stage->sw_stage));
             }
             uses_dma |= stage->uses_dma;
         }
@@ -547,7 +550,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             texture_binding.buffer += num_buffers;
             texture_binding.unified += num_buffers;
             task.stages[task.count] = {stage, prepared, stage->FlatUserData().data(),
-                                       texture_binding, set_write_index + num_buffers};
+                                       texture_binding, set_write_index + num_buffers,
+                                       pipeline->StagePureCubeSamplerMask(stage->sw_stage)};
             ++task.count;
             binding.buffer += num_buffers;
             binding.unified += num_descriptors;
@@ -574,7 +578,9 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         for (u32 i = task.completed; i < task.count; ++i) {
             auto& stage = task.stages[i];
             u32 write_index = stage.write_index;
-            BindTextures(*stage.info, stage.prepared, stage.binding, write_index, needs_barrier);
+            BindTextures(*stage.info, stage.prepared, stage.binding, write_index, needs_barrier,
+                         /*on_helper=*/false, nullptr, /*bind_samplers=*/true,
+                         stage.pure_cube_sampler_mask);
         }
     }
 

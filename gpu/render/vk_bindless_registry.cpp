@@ -1856,6 +1856,11 @@ BindlessRegistry::GlobalTelemetry BindlessRegistry::SnapshotTelemetryGlobal() no
     return out;
 }
 
+float BindlessRegistry::ActiveAnisoLevelGlobal() noexcept {
+    std::scoped_lock lk{g_bindless_inst_mutex};
+    return g_bindless_active ? g_bindless_active->ActiveAnisoLevel() : 0.0f;
+}
+
 BindlessRegistrySnapshot BindlessRegistry::SnapshotStats() const noexcept {
     BindlessRegistrySnapshot s{};
     std::scoped_lock lk{mutex_};
