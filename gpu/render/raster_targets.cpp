@@ -1649,15 +1649,18 @@ void Rasterizer::UiEdgeStretch(const GraphicsPipeline* pipeline) {
         return;
     }
     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    bool full_band = (!ps || ps->images.empty());
     if (ps && !ps->images.empty()) {
         const auto texture = ps->images[0].GetSharp(*ps);
-        if (UiComposition::SkipEdgeStretchForTexture(u32(texture.width) + 1u,
-                                                     u32(texture.height) + 1u)) {
+        const u32 tw = u32(texture.width) + 1u;
+        const u32 th = u32(texture.height) + 1u;
+        if (UiComposition::SkipEdgeStretchForTexture(tw, th)) {
             return;
         }
+        full_band = UiComposition::IsUiBackdropGradientTexture(tw, th);
     }
     push_data.motion_param = UiComposition::EdgeParam(ui_placement.edge_x, ui_placement.edge_y,
-                                                       regs.viewports[0].yscale > 0.0f);
+                                                      regs.viewports[0].yscale > 0.0f, full_band);
 }
 
 void Rasterizer::Resolve() {

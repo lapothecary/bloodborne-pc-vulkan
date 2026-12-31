@@ -3823,6 +3823,11 @@ void PipelineCache::StartBackgroundAutoBake() {
                                    warm_dig = std::move(warm_digests),
                                    ps_bnd_init = std::move(ps_bindings_map),
                                    tmpl_infos = std::move(template_infos)]() mutable {
+        struct AutoBakeActiveGuard {
+            ~AutoBakeActiveGuard() {
+                BbStats::shader_autobake_active.store(false, std::memory_order_release);
+            }
+        } autobake_active_guard{};
         SetPoliteAutoBakeThreadPriority();
         const auto t0 = std::chrono::steady_clock::now();
 
@@ -4190,7 +4195,7 @@ void PipelineCache::StartBackgroundAutoBake() {
         }
 
         driver_cache_dirty.store(true, std::memory_order_relaxed);
-        BbStats::shader_autobake_active.store(false, std::memory_order_relaxed);
+        BbStats::shader_autobake_active.store(false, std::memory_order_release);
         if (!autobake_stop.load(std::memory_order_relaxed)) {
             const double secs =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

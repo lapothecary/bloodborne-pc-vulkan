@@ -448,6 +448,12 @@ bool IsOpt100GpuQuickWinsShaderHash(u64 pgm_hash) noexcept {
     }
 }
 
+// Directional PBR specular fix (opt105): removes erroneous Lagarde/Frostbite spec_ao on baked
+// directional shadow tex_sh.z that crushed L1..L3 specular by 80% on Cainhurst statues.
+bool IsOpt105DirSpecFixShaderHash(u64 pgm_hash) noexcept {
+    return pgm_hash == 0x00000000d92266b9ULL;
+}
+
 std::string OptBinaryName(u64 pgm_hash, size_t perm_idx, u64 spec_digest) {
     const bool hw_interp = Shader::Backend::SPIRV::HwInterpEnabled();
     const bool fast_fp = Shader::Backend::SPIRV::FastFpEnabled();
@@ -464,31 +470,33 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx, u64 spec_digest) {
         if (fast_fp) {
             prefix = use_native_prefix
                          ? (has_native
-                                ? (IsOpt100GpuQuickWinsShaderHash(pgm_hash)
-                                       ? "opt100"
-                                       : (IsOpt92CubeDepthPcssShaderHash(pgm_hash)
-                                       ? "opt101"
-                                       : (IsOpt89VsmCubeSeamFixShaderHash(pgm_hash)
-                                              ? "opt89"
-                                              : (IsOpt88CsmFallbackCleanShaderHash(pgm_hash)
-                                                     ? "opt88"
-                                                     : (IsOpt85SsaoUpscaleEdgeFixShaderHash(pgm_hash)
-                                                            ? "opt85"
-                                                            : (IsOpt84PointLightRadiusClampShaderHash(pgm_hash)
-                                                                   ? "opt84"
-                                                                   : (IsOpt83XeGtaoShaderHash(pgm_hash)
-                                                                          ? "opt83"
-                                                                          : (IsOpt82BacklitShadowShaderHash(pgm_hash)
-                                                                                 ? "opt82"
-                                                                                 : (IsOpt81CsmBlendAndVsmClampShaderHash(pgm_hash)
-                                                                                        ? "opt81"
-                                                                                        : (IsOpt80SsrFiniteClampShaderHash(pgm_hash)
-                                                                                               ? "opt80"
-                                                                                               : (IsOpt79AmdNativeVsShaderHash(pgm_hash)
-                                                                                                      ? "opt79"
-                                                                                                      : (IsOpt78ExactBlur13ShaderHash(pgm_hash)
-                                                                                                             ? "opt78"
-                                                                                                             : "opt77"))))))))))))
+                                ? (IsOpt105DirSpecFixShaderHash(pgm_hash)
+                                       ? "opt105"
+                                       : (IsOpt100GpuQuickWinsShaderHash(pgm_hash)
+                                              ? "opt100"
+                                              : (IsOpt92CubeDepthPcssShaderHash(pgm_hash)
+                                              ? "opt101"
+                                              : (IsOpt89VsmCubeSeamFixShaderHash(pgm_hash)
+                                                     ? "opt89"
+                                                     : (IsOpt88CsmFallbackCleanShaderHash(pgm_hash)
+                                                            ? "opt88"
+                                                            : (IsOpt85SsaoUpscaleEdgeFixShaderHash(pgm_hash)
+                                                                   ? "opt85"
+                                                                   : (IsOpt84PointLightRadiusClampShaderHash(pgm_hash)
+                                                                          ? "opt84"
+                                                                          : (IsOpt83XeGtaoShaderHash(pgm_hash)
+                                                                                 ? "opt83"
+                                                                                 : (IsOpt82BacklitShadowShaderHash(pgm_hash)
+                                                                                        ? "opt82"
+                                                                                        : (IsOpt81CsmBlendAndVsmClampShaderHash(pgm_hash)
+                                                                                               ? "opt81"
+                                                                                               : (IsOpt80SsrFiniteClampShaderHash(pgm_hash)
+                                                                                                      ? "opt80"
+                                                                                                      : (IsOpt79AmdNativeVsShaderHash(pgm_hash)
+                                                                                                             ? "opt79"
+                                                                                                             : (IsOpt78ExactBlur13ShaderHash(pgm_hash)
+                                                                                                                    ? "opt78"
+                                                                                                                    : "opt77")))))))))))))
                                 : (IsOpt89VsmCubeSeamFixShaderHash(pgm_hash)
                                        ? "opt89"
                                        : (IsOpt63GlowOptShaderHash(pgm_hash)
@@ -530,37 +538,41 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx, u64 spec_digest) {
                          : (ltb_patched ? "opt7_ltb2" : "opt7_nonat");
         } else {
             prefix = (native_sh && has_native)
-                         ? (IsOpt100GpuQuickWinsShaderHash(pgm_hash)
-                                ? "opt100_strict"
-                                : (IsOpt92CubeDepthPcssShaderHash(pgm_hash)
-                                ? "opt101_strict"
-                                : (IsOpt89VsmCubeSeamFixShaderHash(pgm_hash)
-                                       ? "opt89_strict"
-                                       : (IsOpt88CsmFallbackCleanShaderHash(pgm_hash)
-                                              ? "opt88_strict"
-                                       : (IsOpt85SsaoUpscaleEdgeFixShaderHash(pgm_hash)
-                                              ? "opt85_strict"
-                                              : (IsOpt84PointLightRadiusClampShaderHash(pgm_hash)
-                                                     ? "opt84_strict"
-                                                     : (IsOpt83XeGtaoShaderHash(pgm_hash)
-                                                            ? "opt83_strict"
-                                                            : (IsOpt82BacklitShadowShaderHash(pgm_hash)
-                                                                   ? "opt82_strict"
-                                                                   : (IsOpt81CsmBlendAndVsmClampShaderHash(pgm_hash)
-                                                                          ? "opt81_strict"
-                                                                          : (IsOpt80SsrFiniteClampShaderHash(pgm_hash)
-                                                                                 ? "opt80_strict"
-                                                                                 : (IsOpt79AmdNativeVsShaderHash(pgm_hash)
-                                                                                        ? "opt79_strict"
-                                                                                        : (IsOpt78ExactBlur13ShaderHash(pgm_hash)
-                                                                                               ? "opt78_strict"
-                                                                                               : "opt74_strict"))))))))))))
+                         ? (IsOpt105DirSpecFixShaderHash(pgm_hash)
+                                ? "opt105_strict"
+                                : (IsOpt100GpuQuickWinsShaderHash(pgm_hash)
+                                       ? "opt100_strict"
+                                       : (IsOpt92CubeDepthPcssShaderHash(pgm_hash)
+                                       ? "opt101_strict"
+                                       : (IsOpt89VsmCubeSeamFixShaderHash(pgm_hash)
+                                              ? "opt89_strict"
+                                              : (IsOpt88CsmFallbackCleanShaderHash(pgm_hash)
+                                                     ? "opt88_strict"
+                                              : (IsOpt85SsaoUpscaleEdgeFixShaderHash(pgm_hash)
+                                                     ? "opt85_strict"
+                                                     : (IsOpt84PointLightRadiusClampShaderHash(pgm_hash)
+                                                            ? "opt84_strict"
+                                                            : (IsOpt83XeGtaoShaderHash(pgm_hash)
+                                                                   ? "opt83_strict"
+                                                                   : (IsOpt82BacklitShadowShaderHash(pgm_hash)
+                                                                          ? "opt82_strict"
+                                                                          : (IsOpt81CsmBlendAndVsmClampShaderHash(pgm_hash)
+                                                                                 ? "opt81_strict"
+                                                                                 : (IsOpt80SsrFiniteClampShaderHash(pgm_hash)
+                                                                                        ? "opt80_strict"
+                                                                                        : (IsOpt79AmdNativeVsShaderHash(pgm_hash)
+                                                                                               ? "opt79_strict"
+                                                                                               : (IsOpt78ExactBlur13ShaderHash(pgm_hash)
+                                                                                                      ? "opt78_strict"
+                                                                                                      : "opt74_strict")))))))))))))
                          : (IsOpt89VsmCubeSeamFixShaderHash(pgm_hash)
                                 ? "opt89_strict_nonat"
                                 : (ltb_patched ? "opt4_ltb2" : "opt4_strict"));
         }
     } else if (fast_fp) {
-        prefix = (native_sh && IsOpt100GpuQuickWinsShaderHash(pgm_hash))
+        prefix = (native_sh && IsOpt105DirSpecFixShaderHash(pgm_hash))
+                     ? "opt2_r27"
+                     : ((native_sh && IsOpt100GpuQuickWinsShaderHash(pgm_hash))
                      ? "opt2_r24"
                      : ((native_sh && IsOpt92CubeDepthPcssShaderHash(pgm_hash))
                      ? "opt2_r23"
@@ -582,7 +594,9 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx, u64 spec_digest) {
                                                                              ? "opt2_r4"
                                                                              : ((native_sh && IsOpt79AmdNativeVsShaderHash(pgm_hash))
                                                                                     ? "opt2_r3"
-                                                                                    : (ltb_patched ? "opt2_ltb2" : "opt2_r2")))))))))));
+                                                                                    : (ltb_patched ? "opt2_ltb2" : "opt2_r2"))))))))))));
+    } else if (native_sh && IsOpt105DirSpecFixShaderHash(pgm_hash)) {
+        prefix = "opt1_r26";
     } else if (native_sh && IsOpt100GpuQuickWinsShaderHash(pgm_hash)) {
         prefix = "opt1_r23";
     } else if (native_sh && IsOpt92CubeDepthPcssShaderHash(pgm_hash)) {
@@ -801,6 +815,41 @@ u64 ComputeDiskStageDigest(const Shader::Info& info, const Shader::StageSpeciali
     writer.Write(static_cast<u8>(info.hw_stage));
     writer.Write(static_cast<u8>(info.sw_stage));
     writer.Write(static_cast<u8>(info.uses_paged_buffers ? 1u : 0u));
+    // Version-tag GDS stages so previously cached shaders compiled before DataAppend/DataConsume
+    // side-effect preservation (DCE fix for Issue #102) recompile automatically (~8 shaders)
+    // without invalidating the rest of the 4,400+ shader cache.
+    const bool uses_gds = std::ranges::any_of(info.buffers, [](const auto& b) {
+        return b.buffer_type == Shader::BufferType::GdsBuffer;
+    });
+    if (uses_gds) {
+        writer.Write(static_cast<u8>(0xA2u));
+    }
+    // Fold non-default shader-codegen debug toggles into the disk stage digest only for affected
+    // stages so toggling BB_GDS_SUBGROUP=0 / BB_EARLY_FRAGMENT_TESTS=0 / BB_VS_INVARIANT=0
+    // recompiles cleanly without disturbing or auto-healing the normal default cache.
+    static const u8 codegen_override_mask = []() noexcept -> u8 {
+        u8 m = 0u;
+        if (const char* e = std::getenv("BB_GDS_SUBGROUP"); e && e[0] == '0') m |= 1u;
+        if (const char* e = std::getenv("BB_EARLY_FRAGMENT_TESTS"); e && e[0] == '0') m |= 2u;
+        if (const char* e = std::getenv("BB_VS_INVARIANT"); e && e[0] == '0') m |= 4u;
+        return m;
+    }();
+    u8 stage_override_mask = 0u;
+    if ((codegen_override_mask & 1u) != 0u && uses_gds) {
+        stage_override_mask |= 1u;
+    }
+    if ((codegen_override_mask & 2u) != 0u && info.sw_stage == Shader::SwStage::Fragment) {
+        stage_override_mask |= 2u;
+    }
+    if ((codegen_override_mask & 4u) != 0u &&
+        (info.sw_stage == Shader::SwStage::Vertex ||
+         info.sw_stage == Shader::SwStage::TessellationEval ||
+         info.sw_stage == Shader::SwStage::Geometry)) {
+        stage_override_mask |= 4u;
+    }
+    if (stage_override_mask != 0u) {
+        writer.Write(stage_override_mask);
+    }
     norm.Serialize(ar);
     const auto bytes = ar.TakeOff();
     u64 h = 14695981039346656037ULL;
@@ -1038,6 +1087,7 @@ bool PipelineCache::InitDriverPipelineCache(bool load_from_store, size_t* loaded
                     .pInitialData = driver_blob.data(),
                 });
                 if (res == vk::Result::eSuccess) {
+                    std::scoped_lock lk{driver_cache_save_mutex};
                     pipeline_cache = std::move(cache);
                     raw_driver_cache.store(static_cast<VkPipelineCache>(*pipeline_cache),
                                            std::memory_order_release);
@@ -1058,9 +1108,12 @@ bool PipelineCache::InitDriverPipelineCache(bool load_from_store, size_t* loaded
     auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(cache_result));
-    pipeline_cache = std::move(cache);
-    raw_driver_cache.store(static_cast<VkPipelineCache>(*pipeline_cache),
-                           std::memory_order_release);
+    {
+        std::scoped_lock lk{driver_cache_save_mutex};
+        pipeline_cache = std::move(cache);
+        raw_driver_cache.store(static_cast<VkPipelineCache>(*pipeline_cache),
+                               std::memory_order_release);
+    }
     return false;
 }
 
@@ -2396,30 +2449,6 @@ void PipelineCache::WarmUp() {
 
     run_post_warmup();
 
-    prewarm_phase.store(6u, std::memory_order_release);
-    const bool dirty_after_warmup = driver_cache_dirty.load(std::memory_order_relaxed);
-    if ((!had_driver_cache || dirty_after_warmup) &&
-        !boot_bake_pending.load(std::memory_order_relaxed) &&
-        (total_items > 0 || !program_cache.empty() || dirty_after_warmup)) {
-        const char* sync_env = std::getenv("BB_PREWARM_SYNC");
-        const char* exp_env = std::getenv("BB_EXPORT_RECIPES");
-        if ((sync_env && sync_env[0] == '1') || (exp_env && exp_env[0] == '1')) {
-            SaveDriverPipelineCache();
-        } else if (!driver_cache_save_inflight.exchange(true, std::memory_order_acq_rel)) {
-            last_driver_cache_save_sec = static_cast<u32>(
-                std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::steady_clock::now().time_since_epoch())
-                    .count());
-            if (driver_cache_save_thread.joinable()) {
-                driver_cache_save_thread.join();
-            }
-            driver_cache_save_thread = std::thread([this]() {
-                SaveDriverPipelineCache();
-                driver_cache_save_inflight.store(false, std::memory_order_release);
-            });
-        }
-    }
-
     const auto opt_stats = Shader::Backend::SPIRV::GetAndResetSpirvOptStats();
     if (opt_stats.modules_optimized > 0 || opt_stats.modules_failed > 0) {
         const double pct =
@@ -2475,7 +2504,22 @@ void PipelineCache::WarmUp() {
         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
                     stale_pipelines);
     }
+    const bool has_codegen_override = [&]() noexcept {
+        if (!Shader::Backend::SPIRV::SpirvOptEnabled() ||
+            !Shader::Backend::SPIRV::NativeShadersEnabled() ||
+            !Shader::Backend::SPIRV::FastFpEnabled() ||
+            !Shader::Backend::SPIRV::HwInterpEnabled()) {
+            return true;
+        }
+        const auto is_zero = [](const char* k) noexcept {
+            const char* v = std::getenv(k);
+            return v && v[0] == '0';
+        };
+        return is_zero("BB_GDS_SUBGROUP") || is_zero("BB_EARLY_FRAGMENT_TESTS") ||
+               is_zero("BB_VS_INVARIANT") || is_zero("BB_AUTO_BAKE");
+    }();
     const bool allow_auto_heal =
+        !has_codegen_override &&
         Shader::Backend::SPIRV::NativeShaderBisectEpoch() == 0u &&
         !Shader::Backend::SPIRV::NativeShadersCustomRange();
     if (allow_auto_heal && (perm_conflicts >= 1u || stale_pipelines >= 32u)) {
@@ -2483,12 +2527,44 @@ void PipelineCache::WarmUp() {
                     "auto-clearing cache so next boot/pre-bake rebuilds cleanly\n",
                     perm_conflicts, stale_pipelines);
         std::fflush(stdout);
+        if (driver_cache_save_thread.joinable()) {
+            driver_cache_save_thread.join();
+        }
         DropPreloaded();
         InitDriverPipelineCache(false);
         Store().Clear();
         Store().FinishPreload();
         SaveProfile();
         return;
+    }
+
+    // Only spawn the background VkPipelineCache snapshot AFTER the auto-heal check so
+    // InitDriverPipelineCache(false) can never destroy pipeline_cache concurrently with
+    // vkGetPipelineCacheData(), and never overwrite the default cache during debug bisect runs.
+    prewarm_phase.store(6u, std::memory_order_release);
+    const bool dirty_after_warmup = driver_cache_dirty.load(std::memory_order_relaxed);
+    if (!has_codegen_override && (!had_driver_cache || dirty_after_warmup) &&
+        !boot_bake_pending.load(std::memory_order_relaxed) &&
+        (total_items > 0 || !program_cache.empty() || dirty_after_warmup)) {
+        const char* sync_env = std::getenv("BB_PREWARM_SYNC");
+        const char* exp_env = std::getenv("BB_EXPORT_RECIPES");
+        if ((sync_env && sync_env[0] == '1') || (exp_env && exp_env[0] == '1')) {
+            SaveDriverPipelineCache();
+        } else if (!driver_cache_save_inflight.exchange(true, std::memory_order_acq_rel)) {
+            last_driver_cache_save_sec = static_cast<u32>(
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            if (driver_cache_save_thread.joinable()) {
+                driver_cache_save_thread.join();
+            }
+            driver_cache_save_thread = std::thread([this]() {
+                Common::SetCurrentThreadName("bb:DrvCacheSave");
+                Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+                SaveDriverPipelineCache();
+                driver_cache_save_inflight.store(false, std::memory_order_release);
+            });
+        }
     }
 
     // Optional developer export mode (`BB_EXPORT_RECIPES=1`): exports all extra runtime shader

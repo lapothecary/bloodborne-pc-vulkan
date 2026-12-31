@@ -203,7 +203,7 @@ void EventWriteEosTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
             break;
         }
         rasterizer.Finish();
-        const u32 value = rasterizer.ReadDataFromGds(eos.GdsIndex());
+        const u32 value = rasterizer.ReadDataFromGds(eos.GdsIndex() * sizeof(u32));
         BbFreeCheck::Check(eos.Address(), sizeof(u32), &value, BbFreeCheck::EosGds);
         BbFreeCheck::NoteFenceWriting(eos.Address());
         *static_cast<u32*>(address) = value;

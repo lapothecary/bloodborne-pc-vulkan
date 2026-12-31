@@ -24052,6 +24052,7 @@ __attribute__((weak, visibility("hidden"))) uint64_t bb_direct_vk_gpu_skin_curre
 __attribute__((weak, visibility("hidden"))) int32_t bb_direct_vk_skin_gbuf_submit_frame(const void*, const void*) noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) int32_t bb_direct_vk_skin_vel_mdi_active() noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) int32_t bb_direct_vk_skin_vel_submit_frame(const void*) noexcept { return 0; }
+__attribute__((weak, visibility("hidden"))) void bb_direct_vk_gbuf_mdi_freeze_entity_states(uint32_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_gbuf_mdi_submit_frame(const void*) noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_shadow_mdi_skip_enabled() noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_gbuf_mdi_skip_enabled() noexcept { return 0; }

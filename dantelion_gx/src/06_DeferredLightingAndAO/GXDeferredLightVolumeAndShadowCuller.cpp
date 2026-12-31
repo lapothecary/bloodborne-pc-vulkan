@@ -511,7 +511,11 @@ static inline void rtMixedSkipTouchFrameLocked(uintptr_t key, uint32_t curFrame)
     gx_csm::RtSkipTableTouchFrame(gx_csm::g_rt_mixed_skip_table, key, curFrame);
 }
 static inline void rtMixedSkipOnRetireLocked(uintptr_t key, bool wasReadyPublished) noexcept {
-    gx_csm::RtSkipTableOnRetire(gx_csm::g_rt_mixed_skip_table, key, wasReadyPublished);
+    uint32_t curF = __atomic_load_n(&gx_csm::g_rt_mixed_cur_frame, __ATOMIC_RELAXED);
+    if (curF == 0u) {
+        curF = 1u;
+    }
+    gx_csm::RtSkipTableOnRetire(gx_csm::g_rt_mixed_skip_table, key, wasReadyPublished, curF);
 }
 static inline void rtMixedSkipPoisonIfPresentLocked(uintptr_t key) noexcept {
     gx_csm::RtSkipTablePoisonIfPresent(gx_csm::g_rt_mixed_skip_table, key);
@@ -532,7 +536,11 @@ static inline void rtGbufSkipTouchFrameLocked(uintptr_t key, uint32_t curFrame) 
     gx_csm::RtSkipTableTouchFrame(gx_csm::g_rt_gbuf_skip_table, key, curFrame);
 }
 static inline void rtGbufSkipOnRetireLocked(uintptr_t key, bool wasReadyPublished) noexcept {
-    gx_csm::RtSkipTableOnRetire(gx_csm::g_rt_gbuf_skip_table, key, wasReadyPublished);
+    uint32_t curF = __atomic_load_n(&gx_csm::g_rt_mixed_cur_frame, __ATOMIC_RELAXED);
+    if (curF == 0u) {
+        curF = 1u;
+    }
+    gx_csm::RtSkipTableOnRetire(gx_csm::g_rt_gbuf_skip_table, key, wasReadyPublished, curF);
 }
 static inline void rtGbufSkipPoisonIfPresentLocked(uintptr_t key) noexcept {
     gx_csm::RtSkipTablePoisonIfPresent(gx_csm::g_rt_gbuf_skip_table, key);
@@ -9331,8 +9339,21 @@ __attribute__((visibility("hidden"))) uint64_t bb_gx_peek_csm_static_built_total
     return __atomic_load_n(&g_csm_stat_static_built_total, __ATOMIC_RELAXED);
 }
 
+// Freeze the just-completed CPU 1 frame's `entity_live_state[]` snapshot BEFORE Frame F+1
+// shadow passes, `drainRetiredTexEntitiesOnce()`, or `wantResync` can zero/retire slots while
+// Render Thread is still executing Frame F's `bb_gx_emit_gbuf_mdi_draw(prevFid)` (refs #103).
+static inline void freezeCompletedGbufEntityStates() noexcept {
+    static uint32_t s_last_frozen_gbuf_fid = 0u;
+    const uint32_t prevFid = __atomic_load_n(&g_gbuf_mdi_cur_frame_id, __ATOMIC_ACQUIRE);
+    if (prevFid != 0u &&
+        __atomic_exchange_n(&s_last_frozen_gbuf_fid, prevFid, __ATOMIC_ACQ_REL) != prevFid) {
+        gx_direct_vk::GbufMdiFreezeEntityStates(prevFid);
+    }
+}
+
 __attribute__((visibility("hidden"))) void bb_gx_advance_csm_static_frame() noexcept {
     if (__atomic_exchange_n(&g_csm_frame_advanced_by_main, 0u, __ATOMIC_ACQ_REL) == 0u) {
+        freezeCompletedGbufEntityStates();
         const uint32_t f = __atomic_add_fetch(&g_csm_static_frame, 1u, __ATOMIC_RELAXED);
         __atomic_store_n(&gx_csm::g_rt_mixed_cur_frame, f, __ATOMIC_RELAXED);
         rotateLiveAreaDrawGroupBank();
@@ -9340,6 +9361,8 @@ __attribute__((visibility("hidden"))) void bb_gx_advance_csm_static_frame() noex
 }
 
 __attribute__((visibility("hidden"))) void bb_gx_tick_local_shadow_frame() noexcept {
+    // Freeze prior frame's G-Buffer MDI entity state snapshot before Frame F+1 passes run.
+    freezeCompletedGbufEntityStates();
     // Seal any previous frame's open Local Shadow batch before advancing the frame counter.
     gx_direct_vk::StaticMeshSealActiveCullBatchByKind(0u);
     __atomic_fetch_add(&g_local_shadow_frame, 1u, __ATOMIC_RELAXED);
@@ -9616,6 +9639,7 @@ void sub_2295500(void* pSelf, void* pContext) {
             __atomic_load_n(&gx_csm::g_rt_mixed_cur_frame, __ATOMIC_ACQUIRE);
         if (__atomic_exchange_n(&s_gbuf_mdi_last_main_frame, curMainFrame, __ATOMIC_ACQ_REL) !=
             curMainFrame) {
+            freezeCompletedGbufEntityStates();
             drainRetiredTexEntitiesOnce();
             maybeRehashMdiTableIfHighTombstones();
             uint32_t fid = __atomic_add_fetch(&s_gbuf_mdi_frame_seq, 1u, __ATOMIC_RELAXED);

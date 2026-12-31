@@ -389,6 +389,7 @@
   let lastHoverAt = 0;
   let wizardSkipped = false;
   let bakePollTimer = null;
+  let bakeDoneHideTimer = null;
   let updPollTimer = null;
   let updSettleTimer = null;
   let updCheckStartedAt = 0;
@@ -1764,6 +1765,7 @@
     const lbl = document.getElementById("bake-progress-label");
 
     if (b.running) {
+      if (bakeDoneHideTimer) { clearTimeout(bakeDoneHideTimer); bakeDoneHideTimer = null; }
       btn.textContent = tr("btn_cancel_bake");
       btn.dataset.baking = "1";
       wrap.classList.remove("hidden");
@@ -1775,13 +1777,22 @@
       if (b.finished) {
         wrap.classList.remove("hidden");
         bar.style.width = "100%";
-        lbl.textContent = `100%${b.elapsed ? " (" + b.elapsed + "s)" : ""}`;
+        lbl.textContent = `✓ ${tr("toast_bake_done")}${b.elapsed ? " (" + b.elapsed + "s)" : ""}`;
         showToast(tr("toast_bake_done"));
         window.bbInvoke("getState", {}).then((s) => { state = s; renderState(); });
+        if (bakeDoneHideTimer) clearTimeout(bakeDoneHideTimer);
+        bakeDoneHideTimer = setTimeout(() => {
+          bakeDoneHideTimer = null;
+          if (btn.dataset.baking !== "1") {
+            wrap.classList.add("hidden");
+          }
+        }, 4000);
       } else if (b.error) {
+        if (bakeDoneHideTimer) { clearTimeout(bakeDoneHideTimer); bakeDoneHideTimer = null; }
         wrap.classList.remove("hidden");
         lbl.textContent = b.error;
       } else {
+        if (bakeDoneHideTimer) { clearTimeout(bakeDoneHideTimer); bakeDoneHideTimer = null; }
         wrap.classList.add("hidden");
       }
       if (bakePollTimer) { clearInterval(bakePollTimer); bakePollTimer = null; }
@@ -2480,6 +2491,9 @@
 
     document.getElementById("btn-clear-cache").addEventListener("click", async () => {
       playSfx("cancel");
+      if (bakeDoneHideTimer) { clearTimeout(bakeDoneHideTimer); bakeDoneHideTimer = null; }
+      const wrap = document.getElementById("bake-progress-wrap");
+      if (wrap) wrap.classList.add("hidden");
       state = await window.bbInvoke("clearShaderCache", {});
       renderState();
       showToast(tr("toast_cache_cleared"));

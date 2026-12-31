@@ -370,6 +370,11 @@ public:
     /// Flushes host-written `GpuShadowCullView[0..view_count)` for `ring_idx` before compute dispatch.
     void FlushCullViewBuffer(u32 ring_idx, u32 view_count) noexcept;
 
+    /// Freezes CPU 1's `entity_live_state[]` snapshot for completed `frame_id` before CPU 1 Frame
+    /// F+1 begins mutating/retiring entities (`wantResync`, `drainRetiredTexEntitiesOnce`, shadow
+    /// passes), preventing pipelined Frame F+1 releases from blanking Frame F on Render Thread.
+    static void FreezeGbufEntityStatesGlobal(u32 frame_id) noexcept;
+
     /// Submits the main scene (`passId == 0x3e`) G-Buffer culling/camera/GPARAM frame snapshot
     /// from CPU 1 to CPU 3. Returns true if stored cleanly.
     [[nodiscard]] static bool SubmitGbufFrameGlobal(const GbufMdiFrameSubmit& frame) noexcept;

@@ -1761,15 +1761,10 @@ void Rasterizer::BindSpecialBuffer(const Shader::BufferResource& desc, const Sha
                                    u32 slot, u64 alignment) {
     switch (desc.buffer_type) {
     case Shader::BufferType::GdsBuffer: {
-        if (desc.is_written) {
-            InvalidateGdsMirror();
-        }
-        gds_slice_used_by_cs = true;
         const auto* gds = buffer_cache.GetGdsBuffer();
-        const u64 slice_size = std::min<u64>(kGdsSliceBytes, gds->SizeBytes() - gds_slice_offset);
-        buffer_infos.emplace_back(gds->Handle(), gds_slice_offset, slice_size);
-        needs_barrier |= runtime.IsBufferAccessed(gds, gds_slice_offset, slice_size, desc.is_written);
-        bound_buffers.emplace_back(gds, gds_slice_offset, slice_size, desc.is_written);
+        buffer_infos.emplace_back(gds->Handle(), 0, gds->SizeBytes());
+        needs_barrier |= runtime.IsBufferAccessed(gds, 0, gds->SizeBytes(), desc.is_written);
+        bound_buffers.emplace_back(gds, 0, gds->SizeBytes(), desc.is_written);
         break;
     }
     case Shader::BufferType::Flatbuf: {
@@ -1871,9 +1866,6 @@ void Rasterizer::BindGuestBuffer(const Shader::BufferResource& desc, const Gcn::
     if (address == 0 || vsharp.GetSize() == 0) {
         buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
         return;
-    }
-    if (desc.is_written) {
-        InvalidateGdsMirrorRange(address, vsharp.GetSize());
     }
     if (Shader::IsPagedBuffer(VideoCore::BufferCache::LayerPagedActive(), vsharp, stage.pgm_hash,
                               Game::BufferCopyShader())) {

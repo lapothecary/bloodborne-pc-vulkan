@@ -657,6 +657,10 @@ static_assert(offsetof(gx_csm::GxGbufMdiFrameSubmit, frame_id) ==
                   offsetof(Vulkan::GbufMdiFrameSubmit, frame_id),
               "GxGbufMdiFrameSubmit frame_id offset mismatch");
 
+void GX_SYSV_ABI bb_direct_vk_gbuf_mdi_freeze_entity_states(std::uint32_t frame_id) noexcept {
+    Vulkan::StaticMeshRegistry::FreezeGbufEntityStatesGlobal(frame_id);
+}
+
 int GX_SYSV_ABI bb_direct_vk_gbuf_mdi_submit_frame(const void* frame_pod) noexcept {
     if (!frame_pod) {
         return 0;

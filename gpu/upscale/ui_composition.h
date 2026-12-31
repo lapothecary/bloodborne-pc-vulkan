@@ -54,14 +54,27 @@ inline std::array<float, 2> ScreenEdges(uint32_t output_width, uint32_t output_h
     return {std::min(1.0f, 1.0f / k), std::min(1.0f, k)};
 }
 
-// The UI's full-screen fills and backgrounds (the menus' dimming, fades) reach the output's
-// edges: their vertices in the corners of the game's screen, or past them, are moved to the
-// output's corners by the vertex shader (push constant motion_param: the screen's edges, x in the
-// high 16 bits, y in bits 1-15, bit 0 set when clip space +y is the bottom of the screen (the
-// draw's viewport y scale positive); EmitUiEdgeStretch). 0: none.
-inline uint32_t EdgeParam(float edge_x, float edge_y, bool y_down) {
+// The UI's full-screen fills and backgrounds (the menus' dimming, fades, subtitle/banner shadows)
+// reach the output's edges: their vertices in the corners of the game's screen, or past them,
+// are moved to the output's corners by the vertex shader (push constant motion_param:
+//   bits 16..31: edge_x (16-bit normalized 0..1)
+//   bits  2..15: edge_y (14-bit normalized 0..1, ~0.06 px at 1080p)
+//   bit       1: full_width_band (1 for untextured solid fills & 1D gradient LUTs like 256x1
+//                subtitle/boss-banner backdrops — extends vertical edge-stretch threshold up
+//                to y_ndc > -0.38 so centered banners and upper subtitle rows never shear into
+//                triangular cutouts on ultrawide while keeping top-corner HUD untouched)
+//   bit       0: y_down (set when clip space +y is the bottom of the screen, viewport yscale > 0)
+// EmitUiEdgeStretch). 0: none.
+inline uint32_t EdgeParam(float edge_x, float edge_y, bool y_down, bool full_width_band = false) {
     const auto q = [](float f, float max) { return uint32_t(std::lround(std::clamp(f, 0.0f, 1.0f) * max)); };
-    return std::max(2u, q(edge_x, 65535.0f) << 16 | q(edge_y, 32767.0f) << 1) | (y_down ? 1u : 0u);
+    return std::max(4u, (q(edge_x, 65535.0f) << 16) | (q(edge_y, 16383.0f) << 2)) |
+           (full_width_band ? 2u : 0u) | (y_down ? 1u : 0u);
+}
+
+// Scaleform 1D gradient LUT textures (e.g. 256x1 used for subtitle shadows and boss/death banner
+// backdrops) are screen-wide gradient bands, never HUD sprites or glyph sheets.
+constexpr bool IsUiBackdropGradientTexture(uint32_t width, uint32_t height) noexcept {
+    return height <= 4u && width >= 16u;
 }
 
 // Textures that must keep their native 16:9 proportions inside Scaleform UI rather than snapping

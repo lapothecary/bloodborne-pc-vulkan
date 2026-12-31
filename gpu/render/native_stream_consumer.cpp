@@ -1278,20 +1278,23 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                     (cds && cds->stencil_enable && ((pipe_pay.pad & 2u) != 0u));
                 if (!clip_dis && !st_active) {
                     bool big_tex = false;
+                    bool full_band = (ps_first_srv_dw7 == 0u);
                     if (ps_first_srv_dw7 != 0u) {
                         const u16 uid = static_cast<u16>(ps_first_srv_dw7 & 0xFFFFu);
                         const u8 gen8 = static_cast<u8>((ps_first_srv_dw7 >> 16) & 0xFFu);
                         Gcn::Image tsharp{};
                         if ((ps_first_srv_dw7 >> 24) == VideoCore::DirectTextures::kSrvTagMagic &&
                             VideoCore::DirectTextures::ReadNativeSrvByUid(uid, gen8, tsharp)) {
-                            big_tex = UiComposition::SkipEdgeStretchForTexture(
-                                u32(tsharp.width) + 1u, u32(tsharp.height) + 1u);
+                            const u32 tw = u32(tsharp.width) + 1u;
+                            const u32 th = u32(tsharp.height) + 1u;
+                            big_tex = UiComposition::SkipEdgeStretchForTexture(tw, th);
+                            full_band = UiComposition::IsUiBackdropGradientTexture(tw, th);
                         }
                     }
                     if (!big_tex) {
                         r.push_data.motion_param = UiComposition::EdgeParam(
                             saved_ui_placement.edge_x, saved_ui_placement.edge_y,
-                            cur_dyn_.vp_yscale > 0.0f);
+                            cur_dyn_.vp_yscale > 0.0f, full_band);
                     }
                 }
             }
@@ -2700,19 +2703,23 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         const bool st_active = (cds && cds->stencil_enable && cur_svalid);
         if (!clip_dis && !st_active) {
             bool big_tex = false;
+            bool full_band = (ps_first_srv_dw7 == 0u);
             if (ps_first_srv_dw7 != 0u) {
                 const u16 uid = static_cast<u16>(ps_first_srv_dw7 & 0xFFFFu);
                 const u8 gen8 = static_cast<u8>((ps_first_srv_dw7 >> 16) & 0xFFu);
                 Gcn::Image tsharp{};
                 if ((ps_first_srv_dw7 >> 24) == VideoCore::DirectTextures::kSrvTagMagic &&
                     VideoCore::DirectTextures::ReadNativeSrvByUid(uid, gen8, tsharp)) {
-                    big_tex = UiComposition::SkipEdgeStretchForTexture(
-                        u32(tsharp.width) + 1u, u32(tsharp.height) + 1u);
+                    const u32 tw = u32(tsharp.width) + 1u;
+                    const u32 th = u32(tsharp.height) + 1u;
+                    big_tex = UiComposition::SkipEdgeStretchForTexture(tw, th);
+                    full_band = UiComposition::IsUiBackdropGradientTexture(tw, th);
                 }
             }
             if (!big_tex) {
                 r.push_data.motion_param = UiComposition::EdgeParam(
-                    saved_ui_placement.edge_x, saved_ui_placement.edge_y, cur_dyn_.vp_yscale > 0.0f);
+                    saved_ui_placement.edge_x, saved_ui_placement.edge_y,
+                    cur_dyn_.vp_yscale > 0.0f, full_band);
             }
         }
     }

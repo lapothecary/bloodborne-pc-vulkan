@@ -1059,6 +1059,8 @@ struct GxRtMixedSkipEntry {
     uint64_t  skipMaskHi;     // meshIdx 64..127 rendered by GPU MDI
     uint32_t  state;          // bits 0..14 = totalOwners, bits 15..29 = readyOwners, bit 30 = poisoned
     uint32_t  lastReadyFrame; // monotonic frame when a ready <Map MixedMdi owner was last synced
+    uint32_t  retireHoldFrame;// monotonic frame of most recent owner retirement (0 = none; refs #103)
+    uint32_t  _pad0;
 };
 
 // ============================================================================
@@ -1269,6 +1271,7 @@ inline bool RtSkipTableOnRegister(GxRtMixedSkipEntry* table, uintptr_t key, uint
                 __atomic_store_n(&e.skipMaskLo, maskLo, __ATOMIC_RELAXED);
                 __atomic_store_n(&e.skipMaskHi, maskHi, __ATOMIC_RELAXED);
                 __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
+                __atomic_store_n(&e.retireHoldFrame, 0u, __ATOMIC_RELAXED);
                 __atomic_store_n(&e.state, RtSkipPackState(1u, 0u, 0u), __ATOMIC_RELEASE);
                 return true;
             }
@@ -1314,6 +1317,7 @@ inline bool RtSkipTableOnRegister(GxRtMixedSkipEntry* table, uintptr_t key, uint
     __atomic_store_n(&e.skipMaskLo, maskLo, __ATOMIC_RELAXED);
     __atomic_store_n(&e.skipMaskHi, maskHi, __ATOMIC_RELAXED);
     __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.retireHoldFrame, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&e.state, RtSkipPackState(1u, 0u, 0u), __ATOMIC_RELEASE);
     __atomic_store_n(&e.modelResPtr, key, __ATOMIC_RELEASE);
     return true;
@@ -1367,6 +1371,7 @@ inline void RtSkipTableOnRegisterUnready(GxRtMixedSkipEntry* table, uintptr_t ke
     __atomic_store_n(&e.skipMaskLo, 0ULL, __ATOMIC_RELAXED);
     __atomic_store_n(&e.skipMaskHi, 0ULL, __ATOMIC_RELAXED);
     __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.retireHoldFrame, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&e.state, RtSkipPackState(1u, 0u, 0u), __ATOMIC_RELEASE);
     __atomic_store_n(&e.modelResPtr, key, __ATOMIC_RELEASE);
 }
@@ -1418,7 +1423,7 @@ inline void RtSkipTableTouchFrame(GxRtMixedSkipEntry* table, uintptr_t key,
 }
 
 inline void RtSkipTableOnRetire(GxRtMixedSkipEntry* table, uintptr_t key,
-                                bool wasReadyPublished) noexcept {
+                                bool wasReadyPublished, uint32_t curFrame = 0u) noexcept {
     if (key <= 1u) {
         return;
     }
@@ -1444,9 +1449,17 @@ inline void RtSkipTableOnRetire(GxRtMixedSkipEntry* table, uintptr_t key,
                 ready = total;
             }
             if (total == 0u) {
+                __atomic_store_n(&e.retireHoldFrame, 0u, __ATOMIC_RELAXED);
                 __atomic_store_n(&e.state, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&e.modelResPtr, static_cast<uintptr_t>(1u), __ATOMIC_RELEASE);
             } else {
+                // Shared `modelResPtr` 3-frame retire hold (refs #103): when one instance retires
+                // back to Legacy while another ready sibling keeps `ready == total > 0`, hold
+                // Render-Thread skipping for `curFrame..curFrame+3` so the retiring instance's
+                // in-flight Legacy draw is NEVER skipped while MDI has already released it.
+                if (curFrame != 0u) {
+                    __atomic_store_n(&e.retireHoldFrame, curFrame, __ATOMIC_RELEASE);
+                }
                 __atomic_store_n(&e.state, RtSkipPackState(total, ready, poisoned),
                                  __ATOMIC_RELEASE);
             }
@@ -1501,14 +1514,20 @@ inline bool LookupRtSkipTableAtFrame(const GxRtMixedSkipEntry* table,
             const uint32_t ready = (st >> 15u) & 0x7FFFu;
             const uint32_t poisoned = (st >> 30u) & 1u;
             const uint32_t lastF = __atomic_load_n(&e.lastReadyFrame, __ATOMIC_RELAXED);
+            const uint32_t holdF = __atomic_load_n(&e.retireHoldFrame, __ATOMIC_ACQUIRE);
+            const bool inRetireHold =
+                (holdF != 0u) &&
+                (static_cast<uint32_t>(curFrame - holdF) <= 3u ||
+                 static_cast<uint32_t>(holdF - curFrame) <= 2u);
             const bool fresh = (static_cast<uint32_t>(curFrame - lastF) <= 32u) ||
                                (static_cast<uint32_t>(lastF - curFrame) <= 2u);
-            if (poisoned == 0u && total > 0u && ready == total && fresh) {
+            if (poisoned == 0u && !inRetireHold && total > 0u && ready == total && fresh) {
                 const uint64_t lo = __atomic_load_n(&e.skipMaskLo, __ATOMIC_RELAXED);
                 const uint64_t hi = __atomic_load_n(&e.skipMaskHi, __ATOMIC_RELAXED);
                 __atomic_thread_fence(__ATOMIC_ACQUIRE);
                 if (__atomic_load_n(&e.modelResPtr, __ATOMIC_RELAXED) == key &&
-                    __atomic_load_n(&e.state, __ATOMIC_RELAXED) == st) {
+                    __atomic_load_n(&e.state, __ATOMIC_RELAXED) == st &&
+                    __atomic_load_n(&e.retireHoldFrame, __ATOMIC_RELAXED) == holdF) {
                     outMaskLo = lo;
                     outMaskHi = hi;
                     if ((lo | hi) != 0ULL) {
@@ -1523,7 +1542,7 @@ inline bool LookupRtSkipTableAtFrame(const GxRtMixedSkipEntry* table,
             if (outDiagReason) {
                 if (poisoned != 0u) {
                     *outDiagReason = 2u; // poison
-                } else if (total == 0u || ready != total) {
+                } else if (total == 0u || ready != total || inRetireHold) {
                     *outDiagReason = 3u; // notReady
                 } else if (!fresh) {
                     *outDiagReason = 4u; // stale

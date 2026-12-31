@@ -67,6 +67,20 @@ int main() {
     assert(!SkipEdgeStretchForTexture(256, 1));
     assert(!SkipEdgeStretchForTexture(0, 0));
 
+    // Ultrawide message/subtitle backdrop gradient detection & EdgeParam bit packing (Issue #101).
+    assert(IsUiBackdropGradientTexture(256, 1));
+    assert(IsUiBackdropGradientTexture(512, 2));
+    assert(!IsUiBackdropGradientTexture(1024, 1024));
+    assert(!IsUiBackdropGradientTexture(8, 1));
+    {
+        const uint32_t p_band = EdgeParam(0.75f, 1.0f, true, true);
+        const uint32_t p_norm = EdgeParam(0.75f, 1.0f, true, false);
+        assert((p_band & 1u) == 1u && (p_band & 2u) == 2u);
+        assert((p_norm & 1u) == 1u && (p_norm & 2u) == 0u);
+        assert(((p_band >> 16) & 0xFFFFu) == ((p_norm >> 16) & 0xFFFFu));
+        assert(((p_band & 65532u) >> 2) == 16383u);
+    }
+
     // Direct zero-copy FXAA/SMAA -> RCAS into ui_image at all native output resolutions (1440p,
     // 4K, ultrawide, 1280x800 Deck), rejecting proxy/letterbox/size-mismatch/missing-view cases.
     assert(CanDirectLdrRcasToUi(true, true, false, false, 2560, 1440, 2560, 1440, true));

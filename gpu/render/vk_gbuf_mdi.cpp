@@ -29,6 +29,7 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_bindless_registry.h"
+#include "render/vk_frame_capture.h"
 #include "render/vk_gpu_profiler.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
@@ -1812,14 +1813,17 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         frame.cull.eye_xyz_near_sq[1],
         frame.cull.eye_xyz_near_sq[2],
     };
+    const u64 cur_flip = FrameCapture::Flips();
     if (hiz_active && prev_hiz_valid_) {
         const float dx = cur_eye[0] - prev_eye_xyz_[0];
         const float dy = cur_eye[1] - prev_eye_xyz_[1];
         const float dz = cur_eye[2] - prev_eye_xyz_[2];
         const float dist_sq = dx * dx + dy * dy + dz * dz;
+        const bool flip_gap = (cur_flip > prev_hiz_flip_) && ((cur_flip - prev_hiz_flip_) > 4u);
         if (render_targets->width != prev_hiz_src_w_ ||
             render_targets->height != prev_hiz_src_h_ ||
-            target_audit.proxy_active != prev_hiz_proxy_active_ || !(dist_sq <= 2500.0f)) {
+            target_audit.proxy_active != prev_hiz_proxy_active_ || !(dist_sq <= 2500.0f) ||
+            flip_gap) {
             prev_hiz_valid_ = false;
         }
     }
@@ -2971,6 +2975,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                 prev_hiz_proxy_active_ = target_audit.proxy_active;
                 prev_hiz_inst_count_ = inst_count;
                 prev_hiz_state_hash_ = cur_state_hash;
+                prev_hiz_flip_ = cur_flip;
                 prev_hiz_stationary_streak_ = 0u;
                 prev_hiz_valid_ = true;
             }

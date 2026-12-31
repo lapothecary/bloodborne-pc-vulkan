@@ -1021,9 +1021,9 @@ void EmitContext::DefineBuffers() {
     u32 guest_buf_ordinal = 0u;
     for (const auto& desc : info.buffers) {
         const auto buf_sharp = desc.GetSharp(info);
-        // MTYPE 3: shared between invocations (and LDS lowered to a buffer).
-        const bool is_coherent =
-            desc.buffer_type == BufferType::SharedMemory || buf_sharp.mtype == 3;
+        // MTYPE 3: shared between invocations (plus LDS/GDS lowered to a storage buffer).
+        const bool is_coherent = desc.buffer_type == BufferType::SharedMemory ||
+                                 desc.buffer_type == BufferType::GdsBuffer || buf_sharp.mtype == 3;
 
         if (desc.buffer_type == BufferType::Flatbuf) {
             flatbuf_index = buffers.size();

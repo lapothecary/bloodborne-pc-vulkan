@@ -81,6 +81,7 @@ struct GlobalRegistryBridge {
     std::mutex gbuf_frame_mutex;
     std::array<GbufFrameRingEntry, kGbufFrameRingSlots> gbuf_frame_ring{};
     std::atomic<u32> last_submitted_gbuf_frame_id{0};
+    std::atomic<u32> last_cpu1_finished_gbuf_frame_id{0};
 
     // Heap-allocated dense arrays (zero static PT_TLS, O(1) lock-free reads/writes on hot paths).
     std::unique_ptr<std::atomic<u32>[]> entity_ready_gen;
@@ -237,8 +238,13 @@ void StaticMeshRegistry::ReleaseEntitySlotGlobal(u32 entity_slot, u32 expected_g
             }
         }
     }
-    const u32 release_after_fid =
-        b.last_submitted_gbuf_frame_id.load(std::memory_order_acquire);
+    const u32 sub_fid = b.last_submitted_gbuf_frame_id.load(std::memory_order_acquire);
+    const u32 cpu1_fid = b.last_cpu1_finished_gbuf_frame_id.load(std::memory_order_acquire);
+    u32 release_after_fid = sub_fid;
+    if (cpu1_fid != 0u &&
+        (release_after_fid == 0u || static_cast<s32>(cpu1_fid - release_after_fid) > 0)) {
+        release_after_fid = cpu1_fid;
+    }
     {
         std::scoped_lock lk{b.reg_mutex};
         b.pending_entity_releases.push_back(
@@ -591,6 +597,31 @@ void StaticMeshRegistry::FlushCullViewBuffer(u32 ring_idx, u32 view_count) noexc
     }
 }
 
+void StaticMeshRegistry::FreezeGbufEntityStatesGlobal(u32 frame_id) noexcept {
+    if (frame_id == 0u) {
+        return;
+    }
+    auto& b = Bridge();
+    if (!b.active_registry_present.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::scoped_lock lk{b.gbuf_frame_mutex};
+    auto& slot = b.gbuf_frame_ring[frame_id & (kGbufFrameRingSlots - 1u)];
+    if (slot.entity_state_snap.frame_id != frame_id) {
+        if (b.initialized.load(std::memory_order_acquire) && b.entity_live_state) {
+            const u32 hw = std::min<u32>(b.entity_slot_high_water.load(std::memory_order_acquire),
+                                         kMaxStaticMeshEntities);
+            slot.entity_state_snap.CaptureFromAtomics(frame_id, b.entity_live_state.get(), hw);
+        } else {
+            slot.entity_state_snap.CaptureFromAtomics(frame_id, nullptr, 0u);
+        }
+    }
+    const u32 prev_cpu1 = b.last_cpu1_finished_gbuf_frame_id.load(std::memory_order_relaxed);
+    if (prev_cpu1 == 0u || static_cast<s32>(frame_id - prev_cpu1) > 0) {
+        b.last_cpu1_finished_gbuf_frame_id.store(frame_id, std::memory_order_release);
+    }
+}
+
 bool StaticMeshRegistry::SubmitGbufFrameGlobal(const GbufMdiFrameSubmit& frame) noexcept {
     if (frame.frame_id == 0u) {
         return false;
@@ -606,12 +637,17 @@ bool StaticMeshRegistry::SubmitGbufFrameGlobal(const GbufMdiFrameSubmit& frame) 
         slot.live_mat_count = 0u;
         slot.lset_audit = {};
     }
-    if (b.initialized.load(std::memory_order_acquire) && b.entity_live_state) {
-        const u32 hw = std::min<u32>(b.entity_slot_high_water.load(std::memory_order_acquire),
-                                     kMaxStaticMeshEntities);
-        slot.entity_state_snap.CaptureFromAtomics(frame.frame_id, b.entity_live_state.get(), hw);
-    } else {
-        slot.entity_state_snap.CaptureFromAtomics(frame.frame_id, nullptr, 0u);
+    // Preserve CPU 1's pre-frozen Frame F snapshot when CPU 1 Frame F+1 already began retiring
+    // or mutating entities before Render Thread executed `bb_gx_emit_gbuf_mdi_draw(F)` (refs #103).
+    if (slot.entity_state_snap.frame_id != frame.frame_id) {
+        if (b.initialized.load(std::memory_order_acquire) && b.entity_live_state) {
+            const u32 hw = std::min<u32>(b.entity_slot_high_water.load(std::memory_order_acquire),
+                                         kMaxStaticMeshEntities);
+            slot.entity_state_snap.CaptureFromAtomics(frame.frame_id, b.entity_live_state.get(),
+                                                      hw);
+        } else {
+            slot.entity_state_snap.CaptureFromAtomics(frame.frame_id, nullptr, 0u);
+        }
     }
     b.last_submitted_gbuf_frame_id.store(frame.frame_id, std::memory_order_release);
     return true;
