@@ -61,8 +61,8 @@ void WriteRelease(const ReleaseMem& release, const auto& irq, Vulkan::Rasterizer
         break;
     case DataSel::GdsStore:
         ASSERT_MSG(rasterizer, "RELEASE_MEM of GDS words without the renderer");
-        rasterizer->CopyBuffer(address, release.GdsIndex(), release.GdsDwords() * sizeof(u32),
-                               false, true);
+        rasterizer->CopyBuffer(address, release.GdsIndex() * sizeof(u32),
+                               release.GdsDwords() * sizeof(u32), false, true);
         break;
     }
     if (release.Int() != IntSel::None) {

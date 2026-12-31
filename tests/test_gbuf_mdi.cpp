@@ -394,7 +394,30 @@ static void TestRtGbufSkipUnreadyAndPlaceholderSafety() {
                                             402u, outLo, outHi, &diag));
     assert(diag == 0u && outLo == 0x55ULL && outHi == 0x02ULL);
 
-    // 4. Permanent poison blocks RT skip cleanly.
+    // 4. Shared `modelResPtr` retire hold (refs #103): when 2 ready siblings share `modelD` and
+    //    one retires at `curFrame = 500` back to Legacy (`total: 2->1, ready: 2->1`), RT skip MUST
+    //    hold off during `500..503` so the retiring sibling's in-flight Legacy draw is not skipped,
+    //    then cleanly recover at `504` once all in-flight draws have drained.
+    const uintptr_t modelD = 0x0000000812370000ULL;
+    gx_csm::RtSkipTableOnRegister(table.data(), modelD, 0x0FULL, 0ULL, 495u);
+    gx_csm::RtSkipTableOnRegister(table.data(), modelD, 0x0FULL, 0ULL, 495u);
+    gx_csm::RtSkipTableOnReady(table.data(), modelD, 496u);
+    gx_csm::RtSkipTableOnReady(table.data(), modelD, 496u);
+    assert(gx_csm::LookupRtSkipTableAtFrame(table.data(), reinterpret_cast<const void*>(modelD),
+                                            499u, outLo, outHi, &diag));
+    assert(diag == 0u && outLo == 0x0FULL);
+    gx_csm::RtSkipTableOnRetire(table.data(), modelD, /*wasReadyPublished=*/true, /*curFrame=*/500u);
+    for (uint32_t f = 500u; f <= 503u; ++f) {
+        assert(!gx_csm::LookupRtSkipTableAtFrame(table.data(), reinterpret_cast<const void*>(modelD),
+                                                 f, outLo, outHi, &diag));
+        assert(diag == 3u); // held off (notReady)
+    }
+    gx_csm::RtSkipTableTouchFrame(table.data(), modelD, 504u);
+    assert(gx_csm::LookupRtSkipTableAtFrame(table.data(), reinterpret_cast<const void*>(modelD),
+                                            504u, outLo, outHi, &diag));
+    assert(diag == 0u && outLo == 0x0FULL);
+
+    // 5. Permanent poison blocks RT skip cleanly.
     gx_csm::RtSkipTablePoisonIfPresent(table.data(), modelC);
     assert(!gx_csm::LookupRtSkipTableAtFrame(table.data(), reinterpret_cast<const void*>(modelC),
                                              402u, outLo, outHi, &diag));

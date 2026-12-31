@@ -22,7 +22,7 @@ struct StageSpecialization;
 namespace Vulkan::PipelineStore {
 
 /// Increment the one whose layout changes.
-constexpr u32 ShaderBinaryVersion = 27u; // Spec-digest bound SPIR-V blobs + monotonic perm_idx cache hardening
+constexpr u32 ShaderBinaryVersion = 28u; // Ultrawide EmitUiEdgeStretch full-band threshold fix (#101)
 /// RecipeCatalog (`.bbrc`) only stores `StageSpecialization` (not `InfoPersistent`/`SamplerResource`),
 /// so `ShaderMetaVersion` remains 7u and `PipelineKeyVersion` remains 5u to keep all shipped `.bbrc`
 /// recipes valid, while disk-only versions rebuild local cache blobs with exact `spec_digest` checks.
@@ -32,7 +32,7 @@ static_assert(ShaderMetaDiskVersion > ShaderMetaVersion);
 constexpr u32 PipelineKeyVersion = 5u;     // Info layout (`.bbrc` compatibility)
 constexpr u32 PipelineKeyDiskVersion = 6u; // Per-stage spec_digest verification in disk `.key` blobs
 static_assert(PipelineKeyDiskVersion > PipelineKeyVersion);
-constexpr u32 ShaderOptDiskRevision = 104u; // Bumped when native shader / optimizer pass revisions change
+constexpr u32 ShaderOptDiskRevision = 105u; // Bumped when native shader / optimizer pass revisions change
 
 /// Computes an exact 64-bit FNV-1a digest over `(pgm_hash, hw_stage, sw_stage, uses_paged_buffers,
 /// normalized StageSpecialization)` including `paged` buffer bits. Never returns 0 (0 = unset).

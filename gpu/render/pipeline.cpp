@@ -1199,6 +1199,13 @@ GraphicsPipeline::GraphicsPipeline(
         static_cast<bool>(vs_mod) &&
         Shader::Backend::SPIRV::IsNativeShaderModule(
             static_cast<u64>(reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(vs_mod))));
+    const vk::ShaderModule ps_mod = modules.size() > u32(Shader::SwStage::Fragment)
+                                        ? modules[u32(Shader::SwStage::Fragment)]
+                                        : vk::ShaderModule{};
+    ps_native_replaced =
+        static_cast<bool>(ps_mod) &&
+        Shader::Backend::SPIRV::IsNativeShaderModule(
+            static_cast<u64>(reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(ps_mod))));
     has_motion_set1 = (key.motion_vectors != 0u);
     RebuildNativeStreamMeta();
     const auto debug_name = GetDebugString();
@@ -1687,9 +1694,13 @@ void GraphicsPipeline::RebuildNativeStreamMeta() noexcept {
     const Shader::Info* st_gs = stages[u32(Shader::SwStage::Geometry)];
     const Shader::Info* st_hs = stages[u32(Shader::SwStage::TessellationControl)];
     const Shader::Info* st_ds = stages[u32(Shader::SwStage::TessellationEval)];
+    const bool ps_ltb_safe =
+        st_ps && LightTileBatcher::IsBatchedLightAccPsHash(st_ps->pgm_hash) &&
+        (ps_native_replaced ||
+         Shader::Backend::SPIRV::IsSpvPatchedLightAccPsHash(st_ps->pgm_hash));
     if (st_vs && st_ps && !st_gs && !st_hs && !st_ds &&
         st_vs->pgm_hash == 0x000000008747a367ULL && !st_vs->uses_dma && !st_ps->uses_dma &&
-        LightTileBatcher::IsBatchedLightAccPsHash(st_ps->pgm_hash)) {
+        vs_native_replaced && ps_ltb_safe && (key.mrt_mask & 0xFFu) != 0u) {
         ns.flags |= NativeStreamMeta::kCullLight;
     }
     if (st_ps && (st_ps->pgm_hash == 0x00000000749e4f9eULL ||

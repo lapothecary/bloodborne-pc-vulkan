@@ -185,6 +185,7 @@ GX_HOST_IMPORT int32_t bb_direct_vk_skin_gbuf_submit_frame(const void* frame_pod
                                                            const void* light_mgr) noexcept;
 GX_HOST_IMPORT int32_t bb_direct_vk_skin_vel_mdi_active() noexcept;
 GX_HOST_IMPORT int32_t bb_direct_vk_skin_vel_submit_frame(const void* frame_pod) noexcept;
+GX_HOST_IMPORT void bb_direct_vk_gbuf_mdi_freeze_entity_states(uint32_t frame_id) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_submit_frame(const void* frame_pod) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_shadow_mdi_skip_enabled() noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_skip_enabled() noexcept;
@@ -489,6 +490,12 @@ inline bool SkinVelSubmitFrame(const void* frame_pod) noexcept {
         return false;
     }
     return bb_direct_vk_skin_vel_submit_frame(frame_pod) != 0;
+}
+
+inline void GbufMdiFreezeEntityStates(uint32_t frame_id) noexcept {
+    if (bb_direct_vk_gbuf_mdi_freeze_entity_states && frame_id != 0u) {
+        bb_direct_vk_gbuf_mdi_freeze_entity_states(frame_id);
+    }
 }
 
 inline bool GbufMdiSubmitFrame(const void* frame_pod) noexcept {

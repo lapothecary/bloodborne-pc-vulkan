@@ -235,6 +235,7 @@ private:
     bool prev_hiz_proxy_active_{false};
     u32 prev_hiz_inst_count_{0};
     u64 prev_hiz_state_hash_{0};
+    u64 prev_hiz_flip_{0};
     u32 prev_hiz_stationary_streak_{0};
     u64 hiz_build_gen_{0};
     u64 hiz_skip_hits_{0};

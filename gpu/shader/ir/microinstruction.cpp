@@ -84,6 +84,9 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::BufferAtomicSwap32:
     case Opcode::BufferAtomicCmpSwap32:
     case Opcode::BufferAtomicFCmpSwap32:
+    // GDS counter append/consume atomics (must survive DCE even when return value is unused).
+    case Opcode::DataAppend:
+    case Opcode::DataConsume:
     // Shared memory stores and atomics.
     case Opcode::WriteSharedU16:
     case Opcode::WriteSharedU32:

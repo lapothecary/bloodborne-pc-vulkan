@@ -281,35 +281,37 @@ void EmitUiEdgeStretch(EmitContext& ctx, Id skip_when = {}) {
     const Id unit = ctx.Constant(f32, 1.0f / 65535.0f);
     const Id ex = ctx.OpFMul(f32, ctx.OpConvertUToF(f32, ctx.OpShiftRightLogical(u32, param, ctx.ConstU32(16u))), unit);
     const Id ey = ctx.OpFMul(f32, ctx.OpConvertUToF(f32, ctx.OpShiftRightLogical(u32,
-        ctx.OpBitwiseAnd(u32, param, ctx.ConstU32(65534u)), ctx.ConstU32(1u))), ctx.Constant(f32, 1.0f / 32767.0f));
+        ctx.OpBitwiseAnd(u32, param, ctx.ConstU32(65532u)), ctx.ConstU32(2u))), ctx.Constant(f32, 1.0f / 16383.0f));
+    const Id full_band = ctx.OpINotEqual(b1, ctx.OpBitwiseAnd(u32, param, ctx.ConstU32(2u)), ctx.u32_zero_value);
     const Id y_down = ctx.OpINotEqual(b1, ctx.OpBitwiseAnd(u32, param, ctx.ConstU32(1u)), ctx.u32_zero_value);
     const Id position = ctx.OpLoad(ctx.F32[4], ctx.output_position);
     const Id x = ctx.OpCompositeExtract(f32, position, 0u);
     const Id y = ctx.OpCompositeExtract(f32, position, 1u);
     const Id w = ctx.OpFAbs(f32, ctx.OpCompositeExtract(f32, position, 3u));
-    // On the edge (within 0.002: a pixel of the 1080 lines, two of the 1920 columns) or past it.
+    // On the edge (within 0.003: ~2-3 px of the 1920 columns) or past it.
     const auto out = [&](Id v, Id edge) {
         return ctx.OpFOrdGreaterThanEqual(b1, ctx.OpFAbs(f32, v),
-            ctx.OpFMul(f32, w, ctx.OpFSub(f32, edge, ctx.Constant(f32, 0.002f))));
+            ctx.OpFMul(f32, w, ctx.OpFSub(f32, edge, ctx.Constant(f32, 0.003f))));
     };
-    // On the edge only (up to two pixels past it: Scaleform's anti-aliasing fringe): a band the
-    // movie draws from edge to edge of its screen (the subtitles' backdrop) has its inner vertices
-    // there. What the port moved to the edges (the HUD's groups) lies further out.
+    // On the edge only (up to 0.008 past it: Scaleform's anti-aliasing fringe & slight overscan):
+    // full-width bands (subtitle shadows, PREY SLAUGHTERED / YOU DIED banners) have their side
+    // vertices here, whereas HUD groups moved to ultrawide edges sit further out.
     const auto at = [&](Id v, Id edge) {
         return ctx.OpLogicalAnd(b1, out(v, edge),
             ctx.OpFOrdLessThanEqual(b1, ctx.OpFAbs(f32, v),
-                ctx.OpFMul(f32, w, ctx.OpFAdd(f32, edge, ctx.Constant(f32, 0.004f)))));
+                ctx.OpFMul(f32, w, ctx.OpFAdd(f32, edge, ctx.Constant(f32, 0.008f)))));
     };
-    // The band's vertices on a side edge only in the lower part of the screen (y past 0.4 of
-    // its half height: the subtitles), not anywhere: the HUD's groups moved toward the edges put
-    // some of their vertices on the 16:9 screen's edge by chance (a glyph, a frame), which went
-    // to the output's edge (white streaks across the HUD at 21:9). Top and bottom edges: corners
-    // only, for the same reason (the HUD moved up and down on taller outputs).
+    // Stretch full-16:9-width horizontal bands across the middle and lower screen (below top HUD
+    // groups at y < -0.50: PlayerHUD/HP/Vials/Echoes and co-op summon bars above y = -0.38):
+    // - 1D gradient LUTs (256x1) & untextured solid fills (full_band=1): y > -0.38 (covers
+    //   100% of dialogue/subtitle shadows AND centered boss/death banners without diagonal cutouts)
+    // - Other non-font/non-stencil UI draws: y > -0.30 (covers textured centered banners too)
     const Id towards_bottom = ctx.OpSelect(f32, y_down, y, ctx.OpFNegate(f32, y));
-    const Id lower = ctx.OpFOrdGreaterThan(b1, towards_bottom, ctx.OpFMul(f32, w, ctx.Constant(f32, 0.4f)));
+    const Id y_thresh = ctx.OpSelect(f32, full_band, ctx.Constant(f32, -0.38f), ctx.Constant(f32, -0.30f));
+    const Id band_y = ctx.OpFOrdGreaterThan(b1, towards_bottom, ctx.OpFMul(f32, w, y_thresh));
     const Id corner = ctx.OpLogicalAnd(b1, out(x, ex), out(y, ey));
     const Id snap_x = ctx.OpLogicalAnd(b1, on, ctx.OpLogicalOr(b1, corner,
-                                                               ctx.OpLogicalAnd(b1, lower, at(x, ex))));
+                                                               ctx.OpLogicalAnd(b1, band_y, at(x, ex))));
     const Id snap_y = ctx.OpLogicalAnd(b1, on, corner);
     // v * |w| / |v|: the output's edge on v's side.
     const auto snap = [&](Id v, Id when) {

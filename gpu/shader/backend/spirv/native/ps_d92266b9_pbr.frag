@@ -240,15 +240,11 @@ void main() {
         }
     }
 
-    if (dot(spec_acc, spec_acc) > 0.0 && ((push_data.buf_offsets2.y >> 24u) & 0x01u) != 0u) {
-        // Lagarde / Frostbite Specular Micro-Occlusion for directional sun/moon lighting
-        float raw_ao = clamp(float(eff_baked_z), 0.0, 1.0);
-        float ndotv = clamp(dot(V, N), 0.0, 1.0);
-        float spec_ao = clamp(exp2(log2(max(ndotv + raw_ao, 1e-6)) * exp2(fma(16.0, tex_mat.x, -17.0))) - 1.0 + raw_ao, 0.0, 1.0);
-        mediump float ao_scale = mix(1.0, spec_ao / max(raw_ao, 1e-4), 0.80);
-        spec_acc *= ao_scale;
-    }
-
+    // Note: Do NOT apply Lagarde/Frostbite IBL Specular Micro-Occlusion here.
+    // `tex_sh.z` is baked static directional shadow (DOL1.w), not ambient occlusion, and
+    // L1..L3 fill lights are unshadowed by `tex_sh.z`; dividing by `tex_sh.z` crushed
+    // L1..L3 specular by 80% with a sharp 5x texel cliff wherever `tex_sh.z == 0`
+    // (ambient/IBL specular AO is handled properly in ps_3fe9e964 using `tex_ao.x * tex_ao.y`).
     frag_color1 = vec4(spec_acc, 1.0);
     frag_color0 = vec4(diff_acc, 1.0);
 }

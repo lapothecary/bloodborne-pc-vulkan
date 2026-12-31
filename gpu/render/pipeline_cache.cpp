@@ -411,6 +411,7 @@ struct PipelineCache::FastSelect {
         u32 perm_idx = 0;
         const u32* last_fetch_code = nullptr;
         const CachedFetch* last_cached_fetch = nullptr;
+        u64 last_fetch_gen = 0;
         u64 last_fetch_ud_epoch = 0;
         u64 last_fetch_inv_epoch = 0;
         u64 last_motion_ud_epoch = 0;
@@ -477,6 +478,7 @@ struct PipelineCache::FastSelect {
     std::array<Entry, TableSize> entries{};
     std::unordered_map<const u32*, CachedFetch> fetch_map;
     std::array<std::pair<const u32*, const CachedFetch*>, 64> fetch_mru{};
+    u64 fetch_map_gen = 1;
     u64 use_clock = 0;
 
     u64 last_sig_epoch = 0;
@@ -581,6 +583,7 @@ void PipelineCache::InvalidateFastSelect() {
         }
         fast->fetch_map.clear();
         fast->fetch_mru.fill({});
+        ++fast->fetch_map_gen;
         fast->use_clock = 0;
         fast->last_sig_epoch = 0;
         fast->last_first_match = nullptr;
@@ -1719,6 +1722,7 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
             const Shader::Gcn::FetchShaderData* fdata = nullptr;
             if (info.has_fetch_shader) {
                 if (!st.last_cached_fetch || !st.last_fetch_code ||
+                    st.last_fetch_gen != f.fetch_map_gen ||
                     u32(info.fetch_shader_sgpr_base) + 1u >= ud_words) {
                     fast_bypass_ok = false;
                     break;
@@ -2048,7 +2052,9 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
             return nullptr;
         }
         if (fetch_cache_on) [[likely]] {
-            if (st_slot && st_slot->last_cached_fetch && !st_slot->last_cached_fetch->words.empty()) {
+            if (st_slot && st_slot->last_cached_fetch &&
+                st_slot->last_fetch_gen == f.fetch_map_gen &&
+                !st_slot->last_cached_fetch->words.empty()) {
                 if (st_slot->last_fetch_code == code) {
                     if (epoch_valid ||
                         std::memcmp(code, st_slot->last_cached_fetch->words.data(),
@@ -2071,6 +2077,7 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
                 if (st_slot) {
                     st_slot->last_fetch_code = code;
                     st_slot->last_cached_fetch = mru.second;
+                    st_slot->last_fetch_gen = f.fetch_map_gen;
                 }
                 return &mru.second->data;
             }
@@ -2083,6 +2090,7 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
                 if (st_slot) {
                     st_slot->last_fetch_code = code;
                     st_slot->last_cached_fetch = &it->second;
+                    st_slot->last_fetch_gen = f.fetch_map_gen;
                 }
                 return &it->second.data;
             }
@@ -2101,6 +2109,7 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
         if (f.fetch_map.size() >= 4096) {
             f.fetch_map.clear();
             f.fetch_mru.fill({});
+            ++f.fetch_map_gen;
             f.vs_memo.fetch = nullptr;
             f.last_vsharps_fetch = nullptr;
             f.last_vsharps_pipeline = nullptr;
@@ -2108,6 +2117,7 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
                 for (auto& s : e.stages) {
                     s.last_fetch_code = nullptr;
                     s.last_cached_fetch = nullptr;
+                    s.last_fetch_gen = 0;
                     s.last_verified_fetch = nullptr;
                     s.fast_vs_fetch = nullptr;
                     s.last_fetch_ud_epoch = 0;
@@ -2122,6 +2132,7 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
         if (st_slot) {
             st_slot->last_fetch_code = code;
             st_slot->last_cached_fetch = &slot;
+            st_slot->last_fetch_gen = f.fetch_map_gen;
         }
         return &slot.data;
     };
@@ -2186,13 +2197,15 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
             }
             if (info.has_fetch_shader) {
                 if (fetch_cache_on && epoch_valid && cur_inv_epoch != 0u && cur_ud_epoch != 0u &&
-                    st.last_cached_fetch && st.last_fetch_ud_epoch == cur_ud_epoch &&
+                    st.last_cached_fetch && st.last_fetch_gen == f.fetch_map_gen &&
+                    st.last_fetch_ud_epoch == cur_ud_epoch &&
                     st.last_fetch_inv_epoch == cur_inv_epoch) {
                     cur_fetch[i] = &st.last_cached_fetch->data;
                 } else {
                     const u32* inline_code = nullptr;
                     if (BbCpu2Opt::Enabled() && fetch_cache_on && epoch_valid &&
-                        st.last_cached_fetch && st.last_fetch_code && !Shader::guest_read_hook &&
+                        st.last_cached_fetch && st.last_fetch_gen == f.fetch_map_gen &&
+                        st.last_fetch_code && !Shader::guest_read_hook &&
                         u32(info.fetch_shader_sgpr_base) + 1u < info.user_data.size()) {
                         std::memcpy(&inline_code, &info.user_data[info.fetch_shader_sgpr_base],
                                     sizeof(inline_code));
@@ -3123,13 +3136,14 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     BB_SECTION(APipeline);
     used_prepared = nullptr;
     NoteDrawTarget(liverpool->regs);
-    if (prepared) {
+    const bool bisect_active = Shader::Backend::SPIRV::NativeShaderBisectEpoch() != 0u;
+    if (prepared && !bisect_active) {
         if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
             used_prepared = prepared;
             return pipeline;
         }
     }
-    const bool fast_select = FastSelectEnabled() && fast;
+    const bool fast_select = FastSelectEnabled() && fast && !bisect_active;
     const GraphicsPipeline* fast_pipeline = nullptr;
     if (fast_select) {
         PrintFastSelectStats();
@@ -3296,10 +3310,22 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
     compiler->Submit([this, job, key = selection.graphics_key, infos = selection.infos,
                       runtime_infos = selection.runtime_infos, fetch = selection.fetch_shader,
                       modules = selection.modules]() mutable {
+        struct AsyncCompletedGuard {
+            ~AsyncCompletedGuard() {
+                BbStats::shader_async_completed.fetch_add(1u, std::memory_order_release);
+            }
+        } completed_guard{};
         GraphicsPipeline::SerializationSupport sdata{};
-        auto pipeline = std::make_unique<GraphicsPipeline>(
-            instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos, runtime_infos,
-            fetch, modules, sdata, false);
+        std::unique_ptr<GraphicsPipeline> pipeline;
+        try {
+            pipeline = std::make_unique<GraphicsPipeline>(
+                instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos, runtime_infos,
+                fetch, modules, sdata, false);
+        } catch (const std::exception&) {
+            pipeline.reset();
+        } catch (...) {
+            pipeline.reset();
+        }
         {
             std::scoped_lock lk{job->mutex};
             job->pipeline = std::move(pipeline);
@@ -3307,7 +3333,6 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
             job->done = true;
             job->cv.notify_all();
         }
-        BbStats::shader_async_completed.fetch_add(1u, std::memory_order_relaxed);
     });
     sel.fetch_shader.reset();
     return nullptr;
@@ -5325,30 +5350,43 @@ bool PipelineCache::QueueAsyncSpvJob(DrawIndirectParams params, bool indirect) {
     BbStats::shader_async_submitted.fetch_add(1u, std::memory_order_relaxed);
 
     compiler->Submit([this, job]() mutable {
-        PipelineSelection wsel{};
-        wsel.regs = &job->regs_copy;
-        wsel.draw_indirect_params = job->params;
-        wsel.async_ctx = &job->ctx;
+        struct AsyncCompletedGuard {
+            ~AsyncCompletedGuard() {
+                BbStats::shader_async_completed.fetch_add(1u, std::memory_order_release);
+            }
+        } completed_guard{};
+        try {
+            PipelineSelection wsel{};
+            wsel.regs = &job->regs_copy;
+            wsel.draw_indirect_params = job->params;
+            wsel.async_ctx = &job->ctx;
 
-        const bool key_ok = RefreshGraphicsKey(wsel) && !job->ctx.failed;
-        if (key_ok) {
-            job->key = wsel.graphics_key;
-            job->stage_spec_digests = wsel.stage_spec_digests;
-            for (u32 s = 0; s < MaxShaderStages; ++s) {
-                job->stage_pgm_hashes[s] = wsel.infos[s] ? wsel.infos[s]->pgm_hash : 0;
+            const bool key_ok = RefreshGraphicsKey(wsel) && !job->ctx.failed;
+            if (key_ok) {
+                job->key = wsel.graphics_key;
+                job->stage_spec_digests = wsel.stage_spec_digests;
+                for (u32 s = 0; s < MaxShaderStages; ++s) {
+                    job->stage_pgm_hashes[s] = wsel.infos[s] ? wsel.infos[s]->pgm_hash : 0;
+                }
+                bool already_built = false;
+                {
+                    std::shared_lock gr_lk{graphics_pipelines_mutex};
+                    already_built = graphics_pipelines.contains(wsel.graphics_key);
+                }
+                if (!already_built) {
+                    job->pipeline = std::make_unique<GraphicsPipeline>(
+                        instance, scheduler, desc_heap, profile, wsel.graphics_key,
+                        *pipeline_cache, wsel.infos, wsel.runtime_infos, wsel.fetch_shader,
+                        wsel.modules, job->sdata, false);
+                }
+                job->ok = true;
             }
-            bool already_built = false;
-            {
-                std::shared_lock gr_lk{graphics_pipelines_mutex};
-                already_built = graphics_pipelines.contains(wsel.graphics_key);
-            }
-            if (!already_built) {
-                job->pipeline = std::make_unique<GraphicsPipeline>(
-                    instance, scheduler, desc_heap, profile, wsel.graphics_key, *pipeline_cache,
-                    wsel.infos, wsel.runtime_infos, wsel.fetch_shader, wsel.modules, job->sdata,
-                    false);
-            }
-            job->ok = true;
+        } catch (const std::exception&) {
+            job->ok = false;
+            job->pipeline.reset();
+        } catch (...) {
+            job->ok = false;
+            job->pipeline.reset();
         }
 
         {
@@ -5356,7 +5394,6 @@ bool PipelineCache::QueueAsyncSpvJob(DrawIndirectParams params, bool indirect) {
             completed_spv_jobs.push_back(std::move(job));
             has_completed_spv.store(true, std::memory_order_release);
         }
-        BbStats::shader_async_completed.fetch_add(1u, std::memory_order_relaxed);
     });
     return true;
 }

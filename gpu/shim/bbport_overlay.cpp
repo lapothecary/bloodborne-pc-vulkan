@@ -132,13 +132,18 @@ struct ShaderCompilePillState {
     std::uint32_t last_done = 0;
     std::uint32_t last_total = 0;
     std::uint32_t async_batch_base = 0;
+    std::uint32_t async_last_sub = 0;
+    std::uint32_t async_last_cmp = 0;
     long long async_burst_start_ns = 0;
+    long long async_last_progress_ns = 0;
     long long fade_until_ns = 0;
 };
+std::mutex compile_pill_mutex;
 ShaderCompilePillState compile_pill{};
 
 bool PollShaderCompilePill(long long now_ns, std::uint32_t& out_done, std::uint32_t& out_total,
                            float& out_alpha) {
+    std::scoped_lock lock{compile_pill_mutex};
     bool active_now = false;
     std::uint32_t cur_done = 0;
     std::uint32_t cur_total = 0;
@@ -165,11 +170,12 @@ bool PollShaderCompilePill(long long now_ns, std::uint32_t& out_done, std::uint3
             cur_total = t;
         }
     }
-    // 3. Runtime async PipelineCompiler bursts (only surface if >= 3 in-flight or active >= 120 ms)
+    // 3. Runtime async PipelineCompiler bursts (only surface if >= 3 in-flight or active >= 120 ms;
+    //    auto-expire after 15 s with zero progress so the pill can never stick permanently #100)
     {
-        const std::uint32_t sub = BbStats::shader_async_submitted.load(std::memory_order_relaxed);
-        const std::uint32_t cmp = BbStats::shader_async_completed.load(std::memory_order_relaxed);
-        const std::uint32_t pending = sub - cmp;
+        const std::uint32_t sub = BbStats::shader_async_submitted.load(std::memory_order_acquire);
+        const std::uint32_t cmp = BbStats::shader_async_completed.load(std::memory_order_acquire);
+        const std::uint32_t pending = (sub >= cmp) ? (sub - cmp) : 0u;
         if (pending == 0u) {
             if (compile_pill.async_burst_start_ns != 0) {
                 if (!active_now && compile_pill.showing) {
@@ -180,13 +186,26 @@ bool PollShaderCompilePill(long long now_ns, std::uint32_t& out_done, std::uint3
                     }
                 }
                 compile_pill.async_burst_start_ns = 0;
+                compile_pill.async_last_progress_ns = 0;
             }
             compile_pill.async_batch_base = cmp;
+            compile_pill.async_last_sub = sub;
+            compile_pill.async_last_cmp = cmp;
         } else {
             if (compile_pill.async_burst_start_ns == 0) {
                 compile_pill.async_burst_start_ns = now_ns;
+                compile_pill.async_last_progress_ns = now_ns;
+                compile_pill.async_last_sub = sub;
+                compile_pill.async_last_cmp = cmp;
+            } else if (sub != compile_pill.async_last_sub || cmp != compile_pill.async_last_cmp) {
+                compile_pill.async_last_progress_ns = now_ns;
+                compile_pill.async_last_sub = sub;
+                compile_pill.async_last_cmp = cmp;
             }
-            if (!active_now) {
+            constexpr long long kAsyncStallTimeoutNs = 15'000'000'000LL;
+            const bool stalled =
+                (now_ns - compile_pill.async_last_progress_ns) >= kAsyncStallTimeoutNs;
+            if (!active_now && !stalled) {
                 const std::uint32_t batch_total = sub - compile_pill.async_batch_base;
                 const std::uint32_t batch_done =
                     std::min(cmp - compile_pill.async_batch_base, batch_total);
@@ -2084,8 +2103,14 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
         float pill_alpha = 0.0f;
         if (PollShaderCompilePill(now_ns, pill_done, pill_total, pill_alpha) &&
             pill_alpha > 0.01f && pill_total > 0u) {
-            const char* label =
-                BbSettings::MenuText("Compiling shaders...", "Компиляция шейдеров...");
+            const unsigned pct =
+                std::min(100u, static_cast<unsigned>(
+                                   (static_cast<std::uint64_t>(pill_done) * 100ull) / pill_total));
+            char label_buf[96];
+            std::snprintf(label_buf, sizeof(label_buf), "%s (%u%%)",
+                          BbSettings::MenuText("Compiling shaders...", "Компиляция шейдеров..."),
+                          pct);
+            const char* label = label_buf;
             auto* draw = ImGui::GetForegroundDrawList();
             ImFont* ui_font = BbCoopHud::GrimoireFont();
             if (!ui_font) {

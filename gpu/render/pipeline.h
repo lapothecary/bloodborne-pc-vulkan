@@ -303,6 +303,12 @@ public:
         return vs_native_replaced;
     }
 
+    /// True iff this pipeline's compiled Fragment `VkShaderModule` was replaced by its native
+    /// Vulkan 1.3 GLSL shader (verified per-permutation, including after disk-cache reload).
+    [[nodiscard]] bool IsPsNativeReplaced() const noexcept {
+        return ps_native_replaced;
+    }
+
     /// Rebinds a single stage's Info pointer and refreshes `native_stream_meta` so cached
     /// `active_stages[]` pointers can never diverge from `Pipeline::stages[]`.
     void SetStageInfo(u32 sw_stage, const Shader::Info* info) noexcept override;
@@ -335,6 +341,7 @@ private:
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
     NativeStreamMeta native_stream_meta{};
     bool vs_native_replaced = false;
+    bool ps_native_replaced = false;
 };
 
 struct ClipDistanceShaderKey {

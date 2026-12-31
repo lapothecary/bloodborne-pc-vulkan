@@ -9537,6 +9537,13 @@ void Rasterizer::FinalizeDebugDrawBisectFrame() noexcept {
 void Rasterizer::NoteFrameStart() {
     FinalizeDebugDrawBisectFrame();
     if (pipeline_cache.FlushForLiveShaderBisect()) {
+        begin_memo.valid = false;
+        last_begin_memo_hit = false;
+        prepared_pass.valid = false;
+        native_stage_a_pass.valid = false;
+        if (native_consumer) {
+            native_consumer->InvalidatePassKeepDyn();
+        }
         if (stage_b_vertex_memo_keys) {
             stage_b_vertex_memo_keys->fill(0ULL);
         }
@@ -9589,7 +9596,6 @@ void Rasterizer::NoteFrameStart() {
     if (scene_occlusion_culler) {
         scene_occlusion_culler->OnFrameStart(instance, scheduler, camera_motion.get());
     }
-    InvalidateGdsMirror();
     if (HasPendingHleCopies()) {
         FlushPendingHleCopies(*this);
     }

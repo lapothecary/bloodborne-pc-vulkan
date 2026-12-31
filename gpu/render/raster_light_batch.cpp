@@ -309,6 +309,132 @@ bool BatchLogEnabled() noexcept {
     return on;
 }
 
+/// Minimum `cbLightAccLightParam` (`ssbo_2`) byte extent read by each batched `GXLightAcc` PS.
+/// Rejecting partial/truncated CPU shadow slices prevents Tile `k` from reading into Tile `k+1`'s
+/// `[z_bounds_min, z_bounds_max, 0, 0]` header and view-space light positions.
+[[nodiscard]] u32 MinSsbo2BytesForLightAccPs(u64 pgm_hash) noexcept {
+    switch (pgm_hash) {
+    // 1..12 Unshadowed Point Lights (Physical + Legacy, D + non-D: stride 64 B, max dw = 16*N - 2)
+    case 0x00000000370174f7ULL:
+    case 0x000000007cc2c044ULL:
+    case 0x0000000057a66dedULL:
+    case 0x000000006ab6cecbULL:
+        return 56u;
+    case 0x00000000600f86b0ULL:
+    case 0x00000000186d69d5ULL:
+    case 0x00000000dea6db05ULL:
+    case 0x00000000ecda90f6ULL:
+        return 120u;
+    case 0x0000000089f9ee3eULL:
+    case 0x00000000d22cbfd1ULL:
+    case 0x00000000c3eb1d3aULL:
+    case 0x00000000d776fb27ULL:
+        return 184u;
+    case 0x00000000149432ffULL:
+    case 0x000000003105494cULL:
+    case 0x0000000042bd4804ULL:
+    case 0x00000000c023d70fULL:
+        return 248u;
+    case 0x000000005de04266ULL:
+    case 0x00000000d75fe2ffULL:
+    case 0x00000000ba81fc0aULL:
+    case 0x00000000b47e0972ULL:
+        return 312u;
+    case 0x000000005d7150daULL:
+    case 0x0000000007d07cf3ULL:
+    case 0x000000003cd2ac34ULL:
+    case 0x00000000b3c63c01ULL:
+        return 376u;
+    case 0x000000008d5387d9ULL:
+    case 0x00000000f2531727ULL:
+    case 0x000000002aaa5cb1ULL:
+    case 0x0000000043d26ee3ULL:
+        return 440u;
+    case 0x00000000f81596cdULL:
+    case 0x00000000c6edb19aULL:
+    case 0x00000000e1610d5bULL:
+    case 0x00000000b464a1f2ULL:
+        return 504u;
+    case 0x000000000b2ace4cULL:
+    case 0x00000000b59b4c4eULL:
+    case 0x000000003aafbe57ULL:
+    case 0x00000000a422d554ULL:
+        return 568u;
+    case 0x00000000201cb43dULL:
+    case 0x00000000505ebdbeULL:
+    case 0x00000000db92e75cULL:
+    case 0x00000000428a80bfULL:
+        return 632u;
+    case 0x000000005f76eb3dULL:
+    case 0x0000000022b357f3ULL:
+    case 0x00000000093a99d8ULL:
+    case 0x00000000d3a7b5a0ULL:
+        return 696u;
+    case 0x00000000799bfa32ULL:
+    case 0x000000009f9ef267ULL:
+    case 0x0000000065ff4c81ULL:
+    case 0x00000000e4daeaaeULL:
+        return 760u;
+
+    // 1..4 Shadowed Point Lights (Physical + Legacy, D + non-D: stride 96 B, max dw = 24*N - 1)
+    case 0x00000000f40da260ULL:
+    case 0x00000000e96447c3ULL:
+    case 0x0000000098506debULL:
+    case 0x000000008aa6908eULL:
+        return 92u;
+    case 0x00000000b5b52d63ULL:
+    case 0x00000000a22c7f71ULL:
+    case 0x0000000007aa7c3eULL:
+    case 0x000000000a8a518bULL:
+        return 188u;
+    case 0x00000000bb2ac1cbULL:
+    case 0x000000006b42fc89ULL:
+    case 0x00000000ea36a1b0ULL:
+    case 0x000000005e210809ULL:
+        return 284u;
+    case 0x00000000205c82b3ULL:
+    case 0x000000000ef50047ULL:
+    case 0x0000000040727870ULL:
+    case 0x000000002994a496ULL:
+        return 380u;
+
+    // 1..4 Unshadowed & Shadowed Spot Lights (stride 128 B unshadowed / >= 128 B shadowed)
+    case 0x00000000bae5454eULL:
+    case 0x00000000bcf67c52ULL:
+    case 0x0000000082951fa5ULL:
+    case 0x000000008e4d8f54ULL:
+        return 128u;
+    case 0x00000000896e7242ULL:
+    case 0x00000000c12ac9e5ULL:
+    case 0x00000000294503baULL:
+    case 0x00000000e72d12aeULL:
+        return 256u;
+    case 0x0000000002cd8f9bULL:
+    case 0x0000000046323550ULL:
+    case 0x00000000761d2013ULL:
+    case 0x00000000c44db5d0ULL:
+        return 384u;
+    case 0x000000008ea5be99ULL:
+    case 0x000000001ac8be70ULL:
+    case 0x00000000376e0a37ULL:
+    case 0x000000007b33e949ULL:
+        return 512u;
+
+    // 1..4 Line Lights
+    case 0x0000000002aee188ULL:
+        return 64u;
+    case 0x00000000c37e6323ULL:
+        return 128u;
+    case 0x000000003b397883ULL:
+        return 192u;
+    case 0x00000000d3143e39ULL:
+        return 256u;
+
+    default:
+        return 64u;
+    }
+}
+
 } // namespace
 
 LightTileBatcher::LightTileBatcher()
@@ -674,9 +800,14 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
             return false;
         }
     }
+    const bool ps_ltb_safe =
+        ps != nullptr &&
+        (pipeline->IsPsNativeReplaced() ||
+         Shader::Backend::SPIRV::IsSpvPatchedLightAccPsHash(ps->pgm_hash)) &&
+        (pipeline->GetGraphicsKey().mrt_mask & 0xFFu) != 0u;
     if (!Enabled() || !rasterizer.OnStageA() || !rasterizer.constant_ring ||
         BbToggle::Disabled(BbToggle::ConstantRing) || !pipeline->IsVsNativeReplaced() ||
-        Shader::Backend::SPIRV::NativeShadersCustomRange()) {
+        !ps_ltb_safe || Shader::Backend::SPIRV::NativeShadersCustomRange()) {
         return false;
     }
     static const bool guest_in_place = VideoCore::GuestInPlace();
@@ -896,6 +1027,9 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
         // Fast-path 2: Stage-A CPU shadow (hits on almost all GXLightAcc `DEFAULT` CBs; when
         // `raw_sz <= shadow_rem`, `CopyBufferBatch` itself proved `>= raw_sz` valid bytes at `addr`,
         // skipping the 4 MiB `ExactBufferTable` L3 miss inside `ClampNativeGpuReadSize`).
+        // Never accept a partial shadow slice smaller than the V#'s own `raw_sz` (or `min_bytes`):
+        // truncating `ssbo2` causes Tile `k` to read straight into Tile `k+1`'s `[z_min, z_max, 0, 0]`
+        // header (`inv_r2 == 0`, negative view-space Z interpreted as diffuse color).
         u32 shadow_rem = 0u;
         u32 shadow_ver = 0u;
         if (const u8* sh = LookupCpuShadow(addr, min_bytes, &shadow_rem, &shadow_ver)) {
@@ -909,16 +1043,25 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
             if (VideoCore::DirectBuffers::IsNativeOwnedAddress(addr)) {
                 raw_sz = VideoCore::DirectBuffers::ClampNativeGpuReadSize(addr, raw_sz);
             }
-            const u64 bounded = (raw_sz >= min_bytes && raw_sz <= kMaxShadowBytes)
-                                    ? std::min<u64>(raw_sz, shadow_rem)
-                                    : u64(shadow_rem);
-            if (bounded >= min_bytes && bounded <= kMaxShadowBytes) {
-                out_size = static_cast<u32>(bounded);
+            if (raw_sz >= min_bytes && raw_sz <= kMaxShadowBytes) {
+                if (shadow_rem < raw_sz) {
+                    return nullptr;
+                }
+                out_size = static_cast<u32>(raw_sz);
                 if (out_write_ver) {
                     *out_write_ver = shadow_ver;
                 }
                 return sh;
             }
+            if (raw_sz > kMaxShadowBytes && shadow_rem >= min_bytes &&
+                shadow_rem <= kMaxShadowBytes) {
+                out_size = shadow_rem;
+                if (out_write_ver) {
+                    *out_write_ver = shadow_ver;
+                }
+                return sh;
+            }
+            return nullptr;
         }
         // Native-owned `DEFAULT` ConstantBuffers have stale guest RAM unless updated via
         // `CopyBufferBatch` (which `LookupCpuShadow` catches above).
@@ -946,11 +1089,12 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
     if (!vs_cb0_ptr) {
         return fail(fb_cb0);
     }
-    const u8* ssbo1_ptr = resolve_cb_bytes(ps_b0_sharp, 64u, ssbo1_bytes, &ssbo1_write_ver);
+    const u32 min_ssbo2_bytes = MinSsbo2BytesForLightAccPs(ps->pgm_hash);
+    const u8* ssbo1_ptr = resolve_cb_bytes(ps_b0_sharp, 108u, ssbo1_bytes, &ssbo1_write_ver);
     if (!ssbo1_ptr) {
         return fail(fb_ssbo1);
     }
-    const u8* ssbo2_ptr = resolve_cb_bytes(ps_b1_sharp, 16u, ssbo2_bytes);
+    const u8* ssbo2_ptr = resolve_cb_bytes(ps_b1_sharp, min_ssbo2_bytes, ssbo2_bytes);
     if (!ssbo2_ptr) {
         return fail(fb_ssbo2);
     }
@@ -1603,7 +1747,8 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
 
         const u64 vtx_bytes = g.vertices.size() * sizeof(TileVertex);
         const u64 ssbo1_alloc_bytes = Common::AlignUp<u64>(g.ssbo1_bytes, 16u);
-        const u64 ssbo2_bytes = g.ssbo2_dwords.size() * sizeof(u32);
+        const u64 ssbo2_payload_bytes = g.ssbo2_dwords.size() * sizeof(u32);
+        const u64 ssbo2_bytes = ssbo2_payload_bytes + 16u;
 
         const auto vtx_off = rasterizer.constant_ring->Allocate(vtx_bytes, 64u);
         const auto ssbo1_off = rasterizer.constant_ring->Allocate(ssbo1_alloc_bytes, cb_align);
@@ -1623,7 +1768,9 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
         }
         rasterizer.constant_ring->Flush(*ssbo1_off, ssbo1_alloc_bytes);
 
-        std::memcpy(rasterizer.constant_ring->Data(*ssbo2_off), g.ssbo2_dwords.data(), ssbo2_bytes);
+        u8* dst_s2 = rasterizer.constant_ring->Data(*ssbo2_off);
+        std::memcpy(dst_s2, g.ssbo2_dwords.data(), ssbo2_payload_bytes);
+        std::memset(dst_s2 + ssbo2_payload_bytes, 0, 16u);
         rasterizer.constant_ring->Flush(*ssbo2_off, ssbo2_bytes);
 
         // Build `vsharps_override` pointing directly into `ConstantRing` via `kConstRingVertexBase`.
@@ -1689,6 +1836,12 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
                     .ring = 0u,
                     .always_note = 0u,
                 };
+            }
+            for (u32 a = 1u; a < num_rings; ++a) {
+                for (u32 b = a; b > 0u && stage_rings[s][b].index < stage_rings[s][b - 1u].index;
+                     --b) {
+                    std::swap(stage_rings[s][b], stage_rings[s][b - 1u]);
+                }
             }
             stage_ovrs[s] = BatchedLightStageOverride{
                 .pgm_base = snap.pgm_base,

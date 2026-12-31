@@ -59,20 +59,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
                "FillBuffer address and size must be a multiple of 4 bytes");
     static const bool n1_native_bufs =
         gx_direct_vk::EnabledNativeVk(gx_direct_vk::kN1_NativeBuffers);
-    if (is_gds) {
-        if (gds_slice_used_by_cs && address + num_bytes <= kGdsSliceBytes) {
-            const u64 gds_total = buffer_cache.GetGdsBuffer()->SizeBytes();
-            gds_slice_offset = (gds_slice_offset + kGdsSliceBytes) & (gds_total - kGdsSliceBytes);
-            gds_slice_used_by_cs = false;
-            InvalidateGdsMirror();
-        }
-        const u64 first_dw = address / 4;
-        const u64 end_dw = (address + num_bytes + 3) / 4;
-        for (u64 dw = first_dw; dw < end_dw && dw < gds_dword_mirror.size(); ++dw) {
-            gds_dword_mirror[dw] = 0;
-        }
-    } else {
-        InvalidateGdsMirrorRange(address, num_bytes);
+    if (!is_gds) {
         if (texture_cache.ClearMeta(address)) {
             begin_memo.valid = false;
         }
@@ -100,7 +87,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
         }
     }
     const auto [buffer, offset] =
-        is_gds ? BufferSlice{buffer_cache.GetGdsBuffer(), gds_slice_offset + address}
+        is_gds ? BufferSlice{buffer_cache.GetGdsBuffer(), address}
                : buffer_cache.ObtainBuffer(address, num_bytes, true, false, GpuBarrierCoalesce());
     runtime.FillBuffer(buffer, offset, num_bytes, value);
 }
@@ -112,46 +99,6 @@ bool Rasterizer::DmaMayWriteOnCpu(VAddr dst, u32 num_bytes) {
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
     DrainDrawPipe();
-    if (dst_gds && !src_gds) {
-        if (num_bytes == 4 && (dst % 4) == 0 && (dst / 4) < gds_dword_mirror.size() && src != 0) {
-            if (gds_dword_mirror[dst / 4] == src) {
-                gds_slice_used_by_cs = false;
-                return;
-            }
-            if (gds_slice_used_by_cs && dst + num_bytes <= kGdsSliceBytes) {
-                const u64 gds_total = buffer_cache.GetGdsBuffer()->SizeBytes();
-                gds_slice_offset = (gds_slice_offset + kGdsSliceBytes) & (gds_total - kGdsSliceBytes);
-                gds_slice_used_by_cs = false;
-                InvalidateGdsMirror();
-            }
-            gds_dword_mirror[dst / 4] = src;
-        } else {
-            if (gds_slice_used_by_cs && dst + num_bytes <= kGdsSliceBytes) {
-                const u64 gds_total = buffer_cache.GetGdsBuffer()->SizeBytes();
-                gds_slice_offset = (gds_slice_offset + kGdsSliceBytes) & (gds_total - kGdsSliceBytes);
-                gds_slice_used_by_cs = false;
-                InvalidateGdsMirror();
-            }
-            const u64 first_dw = dst / 4;
-            const u64 end_dw = (dst + num_bytes + 3) / 4;
-            for (u64 dw = first_dw; dw < end_dw && dw < gds_dword_mirror.size(); ++dw) {
-                gds_dword_mirror[dw] = 0;
-            }
-        }
-    } else if (!dst_gds && src_gds) {
-        if (num_bytes == 4 && (src % 4) == 0 && (src / 4) < gds_dword_mirror.size() && dst != 0 &&
-            gds_dword_mirror[src / 4] == dst) {
-            return;
-        }
-        InvalidateGdsMirrorRange(dst, num_bytes);
-        if (num_bytes == 4 && (src % 4) == 0 && (src / 4) < gds_dword_mirror.size() && dst != 0) {
-            gds_dword_mirror[src / 4] = dst;
-        }
-    } else if (!dst_gds && !src_gds) {
-        InvalidateGdsMirrorRange(dst, num_bytes);
-    } else {
-        InvalidateGdsMirror();
-    }
     if (HasPendingHleCopies() &&
         ((!dst_gds && PendingHleCopiesConflict(dst, num_bytes, true)) ||
          (!src_gds && PendingHleCopiesConflict(src, num_bytes, false)))) {
@@ -173,7 +120,7 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
             u64 src_offset = 0;
             if (src_gds) {
                 src_buffer = buffer_cache.GetGdsBuffer();
-                src_offset = gds_slice_offset + src;
+                src_offset = src;
             } else {
                 u64 src_sz = num_bytes;
                 std::tie(src_buffer, src_offset) =
@@ -213,7 +160,7 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
     u64 src_offset = 0;
     if (src_gds) {
         src_buffer = gds;
-        src_offset = gds_slice_offset + src;
+        src_offset = src;
     } else if (n1_native_bufs) {
         u64 src_sz = num_bytes;
         std::tie(src_buffer, src_offset) = direct_buffers.TryResolveReadClamped(src, src_sz);
@@ -225,7 +172,7 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         std::tie(src_buffer, src_offset) = buffer_cache.ObtainBuffer(src, num_bytes, false, true);
     }
     const auto [dst_buffer, dst_offset] =
-        dst_gds ? BufferSlice{gds, gds_slice_offset + dst}
+        dst_gds ? BufferSlice{gds, dst}
                 : buffer_cache.ObtainBuffer(dst, num_bytes, true, true, GpuBarrierCoalesce());
     const vk::BufferCopy copy{.srcOffset = src_offset, .dstOffset = dst_offset, .size = num_bytes};
     runtime.CopyBuffer(src_buffer, dst_buffer, std::span{&copy, 1});
@@ -300,11 +247,6 @@ void Rasterizer::FlushPendingBufferCopies() {
 void Rasterizer::ExecuteDirectCopyBuffers(std::span<const DirectCopyRegion> regions) {
     if (regions.empty()) {
         return;
-    }
-    for (const auto& reg : regions) {
-        if (reg.byte_size != 0 && reg.dst_va != 0) {
-            InvalidateGdsMirrorRange(reg.dst_va, reg.byte_size);
-        }
     }
     if (HasPendingHleCopies()) {
         for (const auto& reg : regions) {
@@ -812,7 +754,6 @@ void Rasterizer::DirectFillBuffer(VAddr dst, u32 num_bytes, u32 value) {
     if (!dst || num_bytes == 0 || ((dst | num_bytes) % 4) != 0) {
         return;
     }
-    InvalidateGdsMirrorRange(dst, num_bytes);
     if (HasPendingHleCopies() && PendingHleCopiesConflict(dst, num_bytes, true)) {
         FlushPendingHleCopies(*this);
     }
@@ -2671,17 +2612,16 @@ bool Rasterizer::DrawCsmNormalShadow(const GraphicsPipeline* pipeline,
 
 u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {
     DrainDrawPipe();
+    auto* gds = const_cast<VideoCore::Buffer*>(buffer_cache.GetGdsBuffer());
+    gds->Invalidate(gds_offset, sizeof(u32));
     u32 value;
-    std::memcpy(&value,
-                buffer_cache.GetGdsBuffer()->mapped_data.data() + gds_slice_offset + gds_offset,
-                sizeof(value));
+    std::memcpy(&value, gds->mapped_data.data() + gds_offset, sizeof(value));
     return value;
 }
 
 bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
     InvalidateStageACpuShadow(addr, size);
     DrainDrawPipe();
-    InvalidateGdsMirrorRange(addr, size);
     if (!IsMapped(addr, size)) {
         return false; // the GPU does not use it
     }
@@ -2700,7 +2640,6 @@ void Rasterizer::NoteAssetWrite(VAddr addr, u64 size) {
 
 void Rasterizer::InvalidateAfterWrite(VAddr addr, u64 size) {
     InvalidateStageACpuShadow(addr, size);
-    InvalidateGdsMirrorRange(addr, size);
     if (VideoCore::WriteTracking() || !buffer_cache.IsRegionGpuModified(addr, size)) {
         InvalidateMemory(addr, size);
         return;
@@ -2720,7 +2659,6 @@ void Rasterizer::NoteCommandWrite(VAddr addr, const void* data, u64 size, bool r
     if (!recording_thread) {
         InvalidateStageACpuShadow(addr, size);
     }
-    InvalidateGdsMirrorRange(addr, size);
     if (VideoCore::WriteTracking() || !IsMapped(addr, size)) {
         return; // tracking catches it, or the GPU does not use it
     }
