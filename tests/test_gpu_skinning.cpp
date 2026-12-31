@@ -1915,31 +1915,74 @@ static void TestStep32EMaterialRetirementTombstone() {
 static void TestUnifiedDrawAndSkinGbufBisector() {
     // 1. Unified Draw & MDI Bisector backend routing:
     //    - OFF => all 3 backends (legacy, static_mdi, skin_mdi) MUST be false.
-    //    - ON  => strictly ONE backend is active for every filter 0..6:
-    //             0..4 (All / Legacy G-Buffer / VFX / Shadows / Decals 5-MRT) -> legacy ONLY
-    //             5 (Static World G-Buffer MDI) -> static_mdi ONLY
-    //             6 (Characters & NPC Skinned G-Buffer MDI) -> skin_mdi ONLY
+    //    - ON  =>
+    //        * 0..4 (All Legacy / Legacy G-Buffer / VFX / Shadows / Decals 5-MRT) -> legacy ONLY
+    //        * 5 (Static World G-Buffer MDI) -> static_mdi ONLY
+    //        * 6 (Characters & NPC Skinned G-Buffer MDI) -> skin_mdi ONLY
+    //        * 7 (ALL DRAWS Active Mode, force_legacy_all=false) -> ALL 3 backends simultaneously!
+    //        * 7 (ALL DRAWS Force Legacy, force_legacy_all=true) -> legacy ONLY
     {
         for (int f = -2; f <= 8; ++f) {
-            const auto off = BbUnifiedBisect::ComputeBackends(false, f);
-            assert(!off.legacy_enabled && !off.static_mdi_enabled && !off.skin_mdi_enabled);
+            const auto off0 = BbUnifiedBisect::ComputeBackends(false, f, false);
+            const auto off1 = BbUnifiedBisect::ComputeBackends(false, f, true);
+            assert(!off0.legacy_enabled && !off0.static_mdi_enabled && !off0.skin_mdi_enabled);
+            assert(!off1.legacy_enabled && !off1.static_mdi_enabled && !off1.skin_mdi_enabled);
         }
         for (int f = 0; f < BbUnifiedBisect::kFilterCount; ++f) {
-            const auto st = BbUnifiedBisect::ComputeBackends(true, f);
-            const int active_cnt = (st.legacy_enabled ? 1 : 0) + (st.static_mdi_enabled ? 1 : 0) +
-                                   (st.skin_mdi_enabled ? 1 : 0);
-            assert(active_cnt == 1);
-            if (f == BbUnifiedBisect::kFilterStaticGbufMdi) {
+            const auto st = BbUnifiedBisect::ComputeBackends(true, f, false);
+            if (f == BbUnifiedBisect::kFilterAllEverything) {
+                assert(st.legacy_enabled && st.static_mdi_enabled && st.skin_mdi_enabled);
+                const auto fl = BbUnifiedBisect::ComputeBackends(true, f, true);
+                assert(fl.legacy_enabled && !fl.static_mdi_enabled && !fl.skin_mdi_enabled);
+            } else if (f == BbUnifiedBisect::kFilterStaticGbufMdi) {
                 assert(st.static_mdi_enabled && !st.legacy_enabled && !st.skin_mdi_enabled);
             } else if (f == BbUnifiedBisect::kFilterSkinnedGbufMdi) {
                 assert(st.skin_mdi_enabled && !st.legacy_enabled && !st.static_mdi_enabled);
             } else {
                 assert(st.legacy_enabled && !st.static_mdi_enabled && !st.skin_mdi_enabled);
             }
-            // Combo bijection check across all 7 logical modes.
+            // Combo bijection check across all 8 logical modes.
             const int cidx = BbUnifiedBisect::FilterToComboIndex(f);
             assert(cidx >= 0 && cidx < BbUnifiedBisect::kFilterCount);
             assert(BbUnifiedBisect::ComboIndexToFilter(cidx) == f);
+        }
+        // Verify pure unified range splitting & ordinal classification across Legacy + Static + Skin.
+        {
+            // Legacy=10, Static=5, Skin=3 -> Total=18: [1..10]=Leg, [11..15]=Static, [16..18]=Skin.
+            constexpr auto all = BbUnifiedBisect::SplitUnifiedRange(1, 18, 10, 5, 3);
+            static_assert(all.leg_min == 1 && all.leg_max == 10);
+            static_assert(all.smdi_min == 1 && all.smdi_max == 5);
+            static_assert(all.skmdi_min == 1 && all.skmdi_max == 3);
+
+            constexpr auto empty = BbUnifiedBisect::SplitUnifiedRange(0, 0, 10, 5, 3);
+            static_assert(empty.leg_min == 0 && empty.smdi_min == 0 && empty.skmdi_min == 0);
+
+            constexpr auto cross = BbUnifiedBisect::SplitUnifiedRange(8, 16, 10, 5, 3);
+            static_assert(cross.leg_min == 8 && cross.leg_max == 10);
+            static_assert(cross.smdi_min == 1 && cross.smdi_max == 5);
+            static_assert(cross.skmdi_min == 1 && cross.skmdi_max == 1);
+
+            constexpr auto mdi_only = BbUnifiedBisect::SplitUnifiedRange(12, 18, 10, 5, 3);
+            static_assert(mdi_only.leg_min == 0 && mdi_only.leg_max == 0);
+            static_assert(mdi_only.smdi_min == 2 && mdi_only.smdi_max == 5);
+            static_assert(mdi_only.skmdi_min == 1 && mdi_only.skmdi_max == 3);
+
+            constexpr auto no_static = BbUnifiedBisect::SplitUnifiedRange(11, 13, 10, 0, 3);
+            static_assert(no_static.leg_min == 0 && no_static.smdi_min == 0);
+            static_assert(no_static.skmdi_min == 1 && no_static.skmdi_max == 3);
+
+            constexpr auto c_leg = BbUnifiedBisect::ClassifyUnifiedOrdinal(10, 10, 5, 3);
+            static_assert(c_leg.kind == BbUnifiedBisect::UnifiedBackendKind::Legacy &&
+                          c_leg.local_ordinal == 10);
+            constexpr auto c_smdi = BbUnifiedBisect::ClassifyUnifiedOrdinal(11, 10, 5, 3);
+            static_assert(c_smdi.kind == BbUnifiedBisect::UnifiedBackendKind::StaticMdi &&
+                          c_smdi.local_ordinal == 1);
+            constexpr auto c_skmdi = BbUnifiedBisect::ClassifyUnifiedOrdinal(18, 10, 5, 3);
+            static_assert(c_skmdi.kind == BbUnifiedBisect::UnifiedBackendKind::SkinnedMdi &&
+                          c_skmdi.local_ordinal == 3);
+            constexpr auto c_oob = BbUnifiedBisect::ClassifyUnifiedOrdinal(19, 10, 5, 3);
+            static_assert(c_oob.kind == BbUnifiedBisect::UnifiedBackendKind::None &&
+                          c_oob.local_ordinal == 0);
         }
         // Verify exact logical combo order: ALL DRAWS, Static MDI, Skinned MDI, Legacy G-Buf, Decals, VFX, Shadow, All Legacy.
         static_assert(BbUnifiedBisect::kFilterCount == 8);
@@ -1958,13 +2001,24 @@ static void TestUnifiedDrawAndSkinGbufBisector() {
         assert(!BbUnifiedBisect::IsMasterEnabled(cfg));
         assert(!BbUnifiedBisect::IsAllEverythingActive(cfg));
 
-        // ALL DRAWS (7): legacy backend on, respects active GPU-Driven toggles by default;
-        // opt-in Force Legacy activates `IsAllEverythingActive`; all temp skips reset on filter switch.
+        // ALL DRAWS (7): Active Mode enables all 3 backends simultaneously; Force Legacy switches
+        // to Legacy-only and clears ranges; all temp skips reset on filter switch.
         BbUnifiedBisect::ApplyMode(cfg, true, BbUnifiedBisect::kFilterAllEverything, true);
         assert(BbUnifiedBisect::IsAllDrawsFilterActive(cfg));
+        assert(BbUnifiedBisect::IsAllDrawsActiveMode(cfg));
         assert(!BbUnifiedBisect::IsAllEverythingActive(cfg));
-        cfg.dbg_bisect_all_force_legacy.store(true);
+        assert(cfg.dbg_draw_bisect.load() && cfg.dbg_gbuf_mdi_bisect_enable.load() &&
+               cfg.dbg_skin_gbuf_bisect_enable.load());
+        assert(cfg.dbg_gbuf_mdi_bisect_refresh.exchange(false));
+        assert(cfg.dbg_skin_gbuf_bisect_refresh.exchange(false));
+        cfg.dbg_bisect_all_min.store(1);
+        cfg.dbg_bisect_all_max.store(50);
+        BbUnifiedBisect::ApplyAllDrawsForceLegacy(cfg, true);
         assert(BbUnifiedBisect::IsAllEverythingActive(cfg));
+        assert(!BbUnifiedBisect::IsAllDrawsActiveMode(cfg));
+        assert(cfg.dbg_draw_bisect.load() && !cfg.dbg_gbuf_mdi_bisect_enable.load() &&
+               !cfg.dbg_skin_gbuf_bisect_enable.load());
+        assert(cfg.dbg_bisect_all_min.load() == 0 && cfg.dbg_bisect_all_max.load() == 0);
         cfg.dbg_bisect_skip_static_gbuf_mdi.store(true);
         cfg.dbg_bisect_skip_skin_gbuf_mdi.store(true);
         cfg.dbg_bisect_skip_clustered_lights.store(true);
@@ -2341,37 +2395,51 @@ static void TestSamplerLodBiasNoLeakPolicy() {
     fetch1.load_mask = 0x0Fu;
 
     // Plain color sample first, then explicit-LOD / cubemap sample on the SAME S#:
-    // must reuse binding 0 (zero descriptor binding shift) and merge no_lod_bias = true.
+    // must reuse binding 0 (zero descriptor binding shift), merge no_lod_bias = true,
+    // AND keep IsPureCubeClamp() == false because it is shared with a non-cube 2D texture.
     const u32 b0 = Shader::AddOrMergeSamplerResource(
         samplers, Shader::SamplerResource{.sharp_fetch = fetch0,
                                           .post_op = Shader::SharpFetchPostOp::None,
                                           .post_op_tsharp_dw3_off = Shader::UNKNOWN_LOCATION,
                                           .is_depth = false,
-                                          .no_lod_bias = false});
-    assert(b0 == 0u && samplers.size() == 1u && !samplers[0].no_lod_bias);
+                                          .no_lod_bias = false,
+                                          .cube_clamp_edge = false,
+                                          .used_non_cube = true});
+    assert(b0 == 0u && samplers.size() == 1u && !samplers[0].no_lod_bias &&
+           !samplers[0].IsPureCubeClamp());
 
     const u32 b0_merged = Shader::AddOrMergeSamplerResource(
         samplers, Shader::SamplerResource{.sharp_fetch = fetch0,
                                           .post_op = Shader::SharpFetchPostOp::None,
                                           .post_op_tsharp_dw3_off = Shader::UNKNOWN_LOCATION,
                                           .is_depth = false,
-                                          .no_lod_bias = true});
-    assert(b0_merged == 0u && samplers.size() == 1u && samplers[0].no_lod_bias);
+                                          .no_lod_bias = true,
+                                          .cube_clamp_edge = true,
+                                          .used_non_cube = false});
+    assert(b0_merged == 0u && samplers.size() == 1u && samplers[0].no_lod_bias &&
+           !samplers[0].IsPureCubeClamp());
 
-    // Reverse order on S# 1: explicit-LOD first, then plain sample -> binding 1 stays no_lod_bias.
+    // Reverse order on S# 1: pure cubemap first, then plain 2D sample -> binding 1 stays
+    // no_lod_bias == true, while IsPureCubeClamp() transitions true -> false on 2D merge.
     const u32 b1 = Shader::AddOrMergeSamplerResource(
         samplers, Shader::SamplerResource{.sharp_fetch = fetch1,
                                           .post_op = Shader::SharpFetchPostOp::None,
                                           .post_op_tsharp_dw3_off = Shader::UNKNOWN_LOCATION,
                                           .is_depth = false,
-                                          .no_lod_bias = true});
+                                          .no_lod_bias = true,
+                                          .cube_clamp_edge = true,
+                                          .used_non_cube = false});
+    assert(b1 == 1u && samplers[1].IsPureCubeClamp());
     const u32 b1_plain = Shader::AddOrMergeSamplerResource(
         samplers, Shader::SamplerResource{.sharp_fetch = fetch1,
                                           .post_op = Shader::SharpFetchPostOp::None,
                                           .post_op_tsharp_dw3_off = Shader::UNKNOWN_LOCATION,
                                           .is_depth = false,
-                                          .no_lod_bias = false});
-    assert(b1 == 1u && b1_plain == 1u && samplers.size() == 2u && samplers[1].no_lod_bias);
+                                          .no_lod_bias = false,
+                                          .cube_clamp_edge = false,
+                                          .used_non_cube = true});
+    assert(b1 == 1u && b1_plain == 1u && samplers.size() == 2u && samplers[1].no_lod_bias &&
+           !samplers[1].IsPureCubeClamp());
 
     // Depth compare sampler on fetch0 must still allocate a separate binding.
     const u32 b2_depth = Shader::AddOrMergeSamplerResource(
@@ -2381,7 +2449,7 @@ static void TestSamplerLodBiasNoLeakPolicy() {
                                           .is_depth = true,
                                           .no_lod_bias = false});
     assert(b2_depth == 2u && samplers.size() == 3u && samplers[2].is_depth &&
-           !samplers[2].no_lod_bias);
+           !samplers[2].no_lod_bias && !samplers[2].IsPureCubeClamp());
 
     // Distinct plain color sampler keeps no_lod_bias == false.
     Shader::SharpFetch<Gcn::Sampler> fetch2{};
@@ -2392,44 +2460,100 @@ static void TestSamplerLodBiasNoLeakPolicy() {
                                           .post_op = Shader::SharpFetchPostOp::None,
                                           .post_op_tsharp_dw3_off = Shader::UNKNOWN_LOCATION,
                                           .is_depth = false,
-                                          .no_lod_bias = false});
-    assert(b3_color == 3u && samplers.size() == 4u && !samplers[3].no_lod_bias);
+                                          .no_lod_bias = false,
+                                          .cube_clamp_edge = false,
+                                          .used_non_cube = true});
+    assert(b3_color == 3u && samplers.size() == 4u && !samplers[3].no_lod_bias &&
+           !samplers[3].IsPureCubeClamp());
 
-    // 2. Stage-B & MT variant selection + EffectiveLodBias invariants.
+    // Pure cubemap sampler sampled twice (e.g. Env0 + Env1 on `b9bb200e` S#2) stays pure.
+    Shader::SharpFetch<Gcn::Sampler> fetch3{};
+    fetch3.offsets = {16u, 17u, 18u, 19u};
+    fetch3.load_mask = 0x0Fu;
+    const u32 b4_cube0 = Shader::AddOrMergeSamplerResource(
+        samplers, Shader::SamplerResource{.sharp_fetch = fetch3,
+                                          .post_op = Shader::SharpFetchPostOp::None,
+                                          .post_op_tsharp_dw3_off = Shader::UNKNOWN_LOCATION,
+                                          .is_depth = false,
+                                          .no_lod_bias = true,
+                                          .cube_clamp_edge = true,
+                                          .used_non_cube = false});
+    const u32 b4_cube1 = Shader::AddOrMergeSamplerResource(
+        samplers, Shader::SamplerResource{.sharp_fetch = fetch3,
+                                          .post_op = Shader::SharpFetchPostOp::None,
+                                          .post_op_tsharp_dw3_off = Shader::UNKNOWN_LOCATION,
+                                          .is_depth = false,
+                                          .no_lod_bias = true,
+                                          .cube_clamp_edge = true,
+                                          .used_non_cube = false});
+    assert(b4_cube0 == 4u && b4_cube1 == 4u && samplers.size() == 5u && samplers[4].no_lod_bias &&
+           samplers[4].IsPureCubeClamp());
+
+    // 2. Stage-B & MT variant selection + EffectiveLodBias + ApplyCubeClampToEdge invariants.
     static_assert(SelectStageBVariant(false, false, false) == kStageBVariantGfxColor);
     static_assert(SelectStageBVariant(false, true, false) == kStageBVariantCsColor);
     static_assert(SelectStageBVariant(false, true, true) == kStageBVariantCsColor);
+    static_assert(SelectStageBVariant(false, true, true, true) == kStageBVariantCsColor);
     static_assert(SelectStageBVariant(true, false, false) == kStageBVariantDepth);
     static_assert(SelectStageBVariant(true, false, true) == kStageBVariantDepth);
+    static_assert(SelectStageBVariant(true, false, true, true) == kStageBVariantDepth);
     static_assert(SelectStageBVariant(true, true, true) == kStageBVariantDepth);
     static_assert(SelectStageBVariant(false, false, true) == kStageBVariantGfxColorUnbiased);
+    static_assert(SelectStageBVariant(false, false, true, true) == kStageBVariantGfxCubeClamp);
+    static_assert(SelectStageBVariant(false, false, false, true) == kStageBVariantGfxCubeClamp);
 
     static_assert(StageBVariantUsesLodBias(kStageBVariantGfxColor));
     static_assert(StageBVariantUsesLodBias(kStageBVariantCsColor));
     static_assert(!StageBVariantUsesLodBias(kStageBVariantDepth));
     static_assert(!StageBVariantUsesLodBias(kStageBVariantGfxColorUnbiased));
+    static_assert(!StageBVariantUsesLodBias(kStageBVariantGfxCubeClamp));
+    static_assert(!StageBVariantUsesCubeClamp(kStageBVariantGfxColor));
+    static_assert(!StageBVariantUsesCubeClamp(kStageBVariantCsColor));
+    static_assert(!StageBVariantUsesCubeClamp(kStageBVariantDepth));
+    static_assert(!StageBVariantUsesCubeClamp(kStageBVariantGfxColorUnbiased));
+    static_assert(StageBVariantUsesCubeClamp(kStageBVariantGfxCubeClamp));
 
     static_assert(SelectMtSlot(false, false) == kMtSlotGfxColor);
     static_assert(SelectMtSlot(true, false) == kMtSlotDepth);
     static_assert(SelectMtSlot(true, true) == kMtSlotDepth);
+    static_assert(SelectMtSlot(true, true, true) == kMtSlotDepth);
     static_assert(SelectMtSlot(false, true) == kMtSlotGfxColorUnbiased);
+    static_assert(SelectMtSlot(false, true, true) == kMtSlotGfxCubeClamp);
+    static_assert(SelectMtSlot(false, false, true) == kMtSlotGfxCubeClamp);
+    static_assert(!MtSlotUsesCubeClamp(kMtSlotGfxColor));
+    static_assert(!MtSlotUsesCubeClamp(kMtSlotDepth));
+    static_assert(!MtSlotUsesCubeClamp(kMtSlotGfxColorUnbiased));
+    static_assert(MtSlotUsesCubeClamp(kMtSlotGfxCubeClamp));
 
     assert(EffectiveLodBias(-1.58f, false, false) == -1.58f);
     assert(EffectiveLodBias(-1.58f, true, false) == 0.0f);
     assert(EffectiveLodBias(-1.58f, false, true) == 0.0f);
     assert(EffectiveLodBias(-2.58f, false, true) == 0.0f);
+    assert(EffectiveLodBias(-1.58f, false, false, true) == 0.0f);
 
-    // 3. Stage-B 4-variant cache isolation for same S# uid across bias changes (zero thrashing).
+    Gcn::Sampler wrap_s{};
+    wrap_s.clamp_x = Gcn::ClampMode::Wrap;
+    wrap_s.clamp_y = Gcn::ClampMode::Wrap;
+    wrap_s.clamp_z = Gcn::ClampMode::Mirror;
+    ApplyCubeClampToEdge(wrap_s, false);
+    assert(wrap_s.clamp_x == Gcn::ClampMode::Wrap && wrap_s.clamp_y == Gcn::ClampMode::Wrap &&
+           wrap_s.clamp_z == Gcn::ClampMode::Mirror);
+    ApplyCubeClampToEdge(wrap_s, true);
+    assert(wrap_s.clamp_x == Gcn::ClampMode::ClampLastTexel &&
+           wrap_s.clamp_y == Gcn::ClampMode::ClampLastTexel &&
+           wrap_s.clamp_z == Gcn::ClampMode::Mirror);
+
+    // 3. Stage-B 5-variant cache isolation for same S# uid across bias changes (zero thrashing).
     struct SimStageBSlot {
         u32 bias_bits = 0u;
-        std::array<u64, kStageBVariantCount> ticks{~0ULL, ~0ULL, ~0ULL, ~0ULL};
+        std::array<u64, kStageBVariantCount> ticks{~0ULL, ~0ULL, ~0ULL, ~0ULL, ~0ULL};
         std::array<u64, kStageBVariantCount> handles{};
     } slot;
     constexpr u64 kGen = 1u;
     const u32 bias_perf = std::bit_cast<u32>(-1.58f);
     const u32 bias_zero = std::bit_cast<u32>(0.0f);
 
-    // Populate biased color [0], depth [2], and unbiased IBL [3] on the same S# uid.
+    // Populate biased color [0], depth [2], unbiased [3], and cube-clamp [4] on the same S# uid.
     slot.bias_bits = bias_perf;
     slot.handles[kStageBVariantGfxColor] = 0x1001u;
     slot.ticks[kStageBVariantGfxColor] = kGen;
@@ -2437,19 +2561,23 @@ static void TestSamplerLodBiasNoLeakPolicy() {
     slot.ticks[kStageBVariantDepth] = kGen;
     slot.handles[kStageBVariantGfxColorUnbiased] = 0x1003u;
     slot.ticks[kStageBVariantGfxColorUnbiased] = kGen;
+    slot.handles[kStageBVariantGfxCubeClamp] = 0x1004u;
+    slot.ticks[kStageBVariantGfxCubeClamp] = kGen;
 
     auto is_hit = [&](u32 variant, u32 cur_bias_bits) -> bool {
         return slot.handles[variant] != 0u && slot.ticks[variant] == kGen &&
                (!StageBVariantUsesLodBias(variant) || slot.bias_bits == cur_bias_bits);
     };
 
-    // Unbiased [3] and depth [2] hit under ANY draw bias without invalidating [0].
+    // Unbiased [3], depth [2], and cube-clamp [4] hit under ANY draw bias without invalidating [0].
     assert(is_hit(kStageBVariantGfxColor, bias_perf));
     assert(is_hit(kStageBVariantGfxColorUnbiased, bias_perf));
     assert(is_hit(kStageBVariantGfxColorUnbiased, bias_zero));
+    assert(is_hit(kStageBVariantGfxCubeClamp, bias_perf));
+    assert(is_hit(kStageBVariantGfxCubeClamp, bias_zero));
     assert(is_hit(kStageBVariantDepth, bias_zero));
 
-    // When a biased draw switches bias (-1.58f -> 0.0f), only [0]/[1] invalidate; [2]/[3] survive.
+    // When a biased draw switches bias (-1.58f -> 0.0f), only [0]/[1] invalidate; [2]/[3]/[4] survive.
     assert(!is_hit(kStageBVariantGfxColor, bias_zero));
     slot.bias_bits = bias_zero;
     slot.handles[kStageBVariantGfxColor] = 0u;
@@ -2458,10 +2586,12 @@ static void TestSamplerLodBiasNoLeakPolicy() {
     slot.ticks[kStageBVariantCsColor] = ~0ULL;
     assert(is_hit(kStageBVariantDepth, bias_perf));
     assert(is_hit(kStageBVariantGfxColorUnbiased, bias_perf));
+    assert(is_hit(kStageBVariantGfxCubeClamp, bias_perf));
     assert(slot.handles[kStageBVariantGfxColorUnbiased] == 0x1003u);
+    assert(slot.handles[kStageBVariantGfxCubeClamp] == 0x1004u);
 
     std::printf(
-        "[test_gpu_skinning] 12. SamplerResource no_lod_bias & Unbiased Stage-B/MT Cache Isolation PASS\n");
+        "[test_gpu_skinning] 12. SamplerResource no_lod_bias, Pure-Cube Clamp & Stage-B/MT Cache Isolation PASS\n");
 }
 
 static void TestBbAvPlayerMovieAudioReadyWait() {

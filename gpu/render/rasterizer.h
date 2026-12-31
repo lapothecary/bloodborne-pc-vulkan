@@ -140,7 +140,8 @@ public:
     [[nodiscard]] vk::Sampler ResolveSamplerMt(const Gcn::Sampler& raw_ssharp, bool is_depth,
                                                float lod_bias, Gcn::BorderColorBuffer bc_base,
                                                u64* out_hits = nullptr,
-                                               bool no_lod_bias = false);
+                                               bool no_lod_bias = false,
+                                               bool cube_clamp_edge = false);
 
     struct MtShadowCullState {
         VAddr cb_addr{0};
@@ -930,13 +931,14 @@ private:
     void BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
                       Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
                       bool on_helper = false, const Gcn::Image* override_sharps = nullptr,
-                      bool bind_samplers = true);
+                      bool bind_samplers = true, u16 pure_cube_sampler_mask = 0u);
     void BindNativeTextures(const Shader::Info& stage,
                             std::span<const bb_native_stream::NativeSrvBinding> srvs,
                             std::span<const u32> samplers, u32 ta_bc_base,
                             Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
                             u32& out_srv_fast, u32& out_srv_slow, u32& out_smp_fast,
-                            u32& out_smp_slow, u32* out_srv_uid_miss = nullptr);
+                            u32& out_smp_slow, u32* out_srv_uid_miss = nullptr,
+                            u16 pure_cube_sampler_mask = 0u);
     /// Point 9 (P9.2 / P9.3 / P9.4): Single-pass Unified direct SRV + Sampler binder reading
     /// `T#`/`S#` straight from `stage_flat` using 32-byte `NativeSrvFastEntry`, precomputed
     /// `img_contig_mask`/`smp_contig_mask`, and lock-free `raw_sampler_mru`.
@@ -944,10 +946,12 @@ private:
                             u32 img_contig_mask, u16 smp_contig_mask,
                             Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
                             u32& out_srv_fast, u32& out_srv_slow, u32& out_smp_fast,
-                            u32& out_smp_slow, u32* out_first_srv_dw7 = nullptr);
+                            u32& out_smp_slow, u32* out_first_srv_dw7 = nullptr,
+                            u16 pure_cube_sampler_mask = 0u);
     void BindNativeSamplers(const Shader::Info& stage, std::span<const u32> samplers,
                             u32 ta_bc_base, Shader::Backend::Bindings& binding, u32& write_index,
-                            u32& out_smp_fast, u32& out_smp_slow);
+                            u32& out_smp_fast, u32& out_smp_slow,
+                            u16 pure_cube_sampler_mask = 0u);
     bool BindResources(const Pipeline* pipeline);
     /// The layout transition of an image a shader reads (or writes, `is_storage`); true when
     /// it records a barrier.
@@ -955,7 +959,8 @@ private:
                         const VideoCore::Image::Binding& binding, bool is_storage);
     void ForceAnisotropy(Gcn::Sampler& sharp, bool is_depth) const;
     void BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
-                      Shader::Backend::Bindings& binding, u32& write_index);
+                      Shader::Backend::Bindings& binding, u32& write_index,
+                      u16 pure_cube_sampler_mask = 0u);
     /// bbport: a stage's resolved textures remembered by its prepared T# hashes
     /// (TextureSetMemo): a hit only redoes the per-draw effects (binding flags, transitions).
     struct TextureSetEntry {
@@ -1068,7 +1073,8 @@ private:
     /// `native_sampler_cache` (zero `thread_local` / `texture_cache` mutations).
     bool TryBindTexturesFastOnHelper(const Shader::Info& stage, const PreparedStage* prepared,
                                      const u32* stage_flat, Gcn::BorderColorBuffer bc_base,
-                                     Shader::Backend::Bindings binding, u32 write_index);
+                                     Shader::Backend::Bindings binding, u32 write_index,
+                                     u16 pure_cube_sampler_mask = 0u);
     /// Whether every texture of `stage` takes the memoized path without refreshing, creating or
     /// redirecting anything that records commands or touches the buffer cache.
     bool TexturesBindableOnHelper(const Shader::Info& stage, const PreparedStage* prepared);
@@ -1257,9 +1263,9 @@ private:
         Gcn::BorderColorBuffer bc_base{};
         u8 forced_aniso = 16;
         bool forced_aniso_off = false;
-        // [0]=gfx_color, [1]=cs_color, [2]=depth, [3]=gfx_color_unbiased (bias=0, ignores bias_bits)
+        // [0]=gfx_color, [1]=cs_color, [2]=depth, [3]=gfx_color_unbiased, [4]=gfx_cube_clamp
         std::array<u64, SamplerLodBiasPolicy::kStageBVariantCount> touched_ticks{
-            ~0ULL, ~0ULL, ~0ULL, ~0ULL};
+            ~0ULL, ~0ULL, ~0ULL, ~0ULL, ~0ULL};
         std::array<vk::Sampler, SamplerLodBiasPolicy::kStageBVariantCount> handles{};
         std::array<vk::DescriptorImageInfo, SamplerLodBiasPolicy::kStageBVariantCount> desc_infos{};
     };
@@ -1297,15 +1303,14 @@ private:
         u32 bias_bits{0};
         std::array<u32, 4> tagged_words{};
         u64 bc_base_addr{0};
-        // [0]=gfx_color, [1]=depth, [2]=gfx_color_unbiased (bias=0, ignores bias_bits)
+        // [0]=gfx_color, [1]=depth, [2]=gfx_color_unbiased, [3]=gfx_cube_clamp
         std::array<VkSampler, SamplerLodBiasPolicy::kMtSlotCount> handles{
-            VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+            VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
         u32 evict_gen{~0u};
         u8 forced_aniso{16};
         u8 forced_aniso_off{0};
-        std::array<u8, 2> pad{};
     };
-    static_assert(sizeof(MtSamplerPublishEntry) == 64);
+    static_assert(sizeof(MtSamplerPublishEntry) == 128);
     std::unique_ptr<MtSamplerPublishEntry[]> mt_sampler_publish;
     std::unique_ptr<VkMtDirectRecorder> mt_direct_recorder;
     std::unique_ptr<Gcn::Regs> mt_stage_b_regs;
@@ -1435,6 +1440,7 @@ private:
             const u32* flat_ud;
             Shader::Backend::Bindings binding;
             u32 write_index;
+            u16 pure_cube_sampler_mask = 0u;
         };
         std::array<Stage, Shader::MaxStageTypes> stages;
         Gcn::BorderColorBuffer bc_base{};
@@ -1951,6 +1957,12 @@ private:
     void MaybeCaptureVolFogCsmInputs(const GraphicsPipeline* pipeline, const RenderState& state);
     void MaybeCaptureVolFogDirLightInputs(const GraphicsPipeline* pipeline,
                                           const RenderState& state);
+    std::array<VideoCore::ImageId, 6> last_gbuf_rt_ids_{};
+    std::array<vk::Format, 6> last_gbuf_rt_fmts_{};
+    VideoCore::ImageId last_gbuf_db_id_{};
+    u32 last_gbuf_w_{0u};
+    u32 last_gbuf_h_{0u};
+    void MaybeCaptureGbufRtCompare(const GraphicsPipeline* pipeline, const RenderState& state);
     struct DbgBisectMeshKey {
         u64 vs = 0;
         u64 ps = 0;

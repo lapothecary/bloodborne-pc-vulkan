@@ -65,6 +65,7 @@ struct Program {
         Shader::StageSpecialization spec;
         SpirvIoInfo spv_io{};
         u64 spec_digest = 0;
+        u16 pure_cube_sampler_mask = 0u;
     };
     static constexpr size_t MaxPermutations = 8;
     using ModuleList = boost::container::small_vector<Module, MaxPermutations>;
@@ -93,16 +94,20 @@ struct Program {
     }
 
     void AddPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
-                   SpirvIoInfo spv_io = {}, u64 spec_digest = 0) {
-        modules.push_back(Module{module, std::move(spec), spv_io, spec_digest});
+                   SpirvIoInfo spv_io = {}, u64 spec_digest = 0,
+                   u16 pure_cube_sampler_mask = 0u) {
+        modules.push_back(
+            Module{module, std::move(spec), spv_io, spec_digest, pure_cube_sampler_mask});
         min_next_perm_idx = std::max(min_next_perm_idx, modules.size());
     }
 
     /// At its index as cached: permutation hashes include the index.
     void InsertPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
-                      size_t perm_idx, SpirvIoInfo spv_io = {}, u64 spec_digest = 0) {
+                      size_t perm_idx, SpirvIoInfo spv_io = {}, u64 spec_digest = 0,
+                      u16 pure_cube_sampler_mask = 0u) {
         modules.resize(std::max(modules.size(), perm_idx + 1));
-        modules[perm_idx] = Module{module, std::move(spec), spv_io, spec_digest};
+        modules[perm_idx] =
+            Module{module, std::move(spec), spv_io, spec_digest, pure_cube_sampler_mask};
         min_next_perm_idx = std::max(min_next_perm_idx, perm_idx + 1);
     }
 };
@@ -121,6 +126,7 @@ struct PipelineSelection {
     std::array<const Shader::Info*, MaxShaderStages> infos{};
     std::array<vk::ShaderModule, MaxShaderStages> modules{};
     std::array<u64, MaxShaderStages> stage_spec_digests{};
+    std::array<u16, MaxShaderStages> stage_pure_cube_masks{};
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
@@ -286,9 +292,10 @@ public:
 
     const ComputePipeline* GetComputePipeline();
 
-    /// A stage's translation: its Info, module, fetch shader and permutation hash.
+    /// A stage's translation: its Info, module, fetch shader, permutation hash, spec digest, and
+    /// per-permutation pure-cube sampler mask.
     using Result = std::tuple<const Shader::Info*, vk::ShaderModule,
-                              std::optional<Shader::Gcn::FetchShaderData>, u64, u64>;
+                              std::optional<Shader::Gcn::FetchShaderData>, u64, u64, u16>;
     Result GetProgram(PipelineSelection& sel, Shader::HwStage stage, Shader::SwStage l_stage,
                       const Shader::ShaderParams& params, Shader::Backend::Bindings& binding,
                       Program* direct_program = nullptr);

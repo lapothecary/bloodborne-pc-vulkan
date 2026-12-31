@@ -323,14 +323,17 @@ void BindImage(const ResourceDiscovery& resource, const Info& info, Descriptors&
     }
     const SharpReference& ssharp = resource.sharps[1];
     const IR::Value& lod_source = ssharp.post_op_data.lod_prod;
+    const bool is_cube_sample =
+        image.IsCube() || (tsharp.post_op == SharpFetchPostOp::ConvertCubeTo2DArray);
     const u32 sampler_binding = descriptors.Add(SamplerResource{
         .sharp_fetch = FetchOf<::Gcn::Sampler>(ssharp),
         .post_op = ssharp.post_op,
         .post_op_tsharp_dw3_off =
             lod_source.IsEmpty() ? UNKNOWN_LOCATION : LocationOf(lod_source.Inst()),
         .is_depth = bool(flags.is_depth), // the compare opcodes
-        .no_lod_bias = bool(flags.has_lod) || desc.is_array ||
-                       (tsharp.post_op == SharpFetchPostOp::ConvertCubeTo2DArray),
+        .no_lod_bias = bool(flags.has_lod) || desc.is_array || is_cube_sample,
+        .cube_clamp_edge = is_cube_sample,
+        .used_non_cube = !is_cube_sample,
     });
     inst.SetArg(0, ir.Imm32(image_binding | sampler_binding << 16));
     if (inst.GetOpcode() == Opcode::ImageQueryLod) {

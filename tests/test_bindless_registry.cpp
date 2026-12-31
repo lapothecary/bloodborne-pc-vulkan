@@ -865,10 +865,12 @@ static void TestWave0BindlessLimitsAndAnisoHelper() {
     // Wave 0 P0-4: Binding 1 holds strictly the 4 immutable wrap samplers (0..3).
     static_assert(kBindlessMaxSamplersDefault == 4u);
 
-    // Wave 0 P0-4: Real player AF helper clamped strictly to hardware limit.
+    // Wave 0 P0-4 + PS4 native AF parity: `0`/`1` ("Off / Default") matches Bloodborne PS4's native
+    // 4x material sampler presets (`GXStatePresetCache` slots 8..15, 17 @ `0x21aeca0`), clamped to HW.
     assert(ResolveBindlessAnisoLevel(16, false, 16.0f) == 1.0f);
-    assert(ResolveBindlessAnisoLevel(0, true, 16.0f) == 1.0f);
-    assert(ResolveBindlessAnisoLevel(1, true, 16.0f) == 1.0f);
+    assert(ResolveBindlessAnisoLevel(0, true, 16.0f) == 4.0f);
+    assert(ResolveBindlessAnisoLevel(1, true, 16.0f) == 4.0f);
+    assert(ResolveBindlessAnisoLevel(0, true, 2.0f) == 2.0f);
     assert(ResolveBindlessAnisoLevel(4, true, 16.0f) == 4.0f);
     assert(ResolveBindlessAnisoLevel(8, true, 16.0f) == 8.0f);
     assert(ResolveBindlessAnisoLevel(16, true, 16.0f) == 16.0f);

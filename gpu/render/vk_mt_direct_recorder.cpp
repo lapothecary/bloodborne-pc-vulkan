@@ -1182,11 +1182,13 @@ Rasterizer::MtResolvedSrv VkMtDirectRecorder::ResolveSceneSrv(
 
 vk::Sampler VkMtDirectRecorder::ResolveSampler(u32 worker_id, const Gcn::Sampler& raw_ssharp,
                                                bool is_depth, float lod_bias,
-                                               Gcn::BorderColorBuffer bc_base, bool no_lod_bias) {
+                                               Gcn::BorderColorBuffer bc_base, bool no_lod_bias,
+                                               bool cube_clamp_edge) {
     WorkerSlot* w =
         (worker_id < kMaxWorkers) ? worker_ptrs[worker_id].load(std::memory_order_acquire) : nullptr;
     return rasterizer.ResolveSamplerMt(raw_ssharp, is_depth, lod_bias, bc_base,
-                                       w ? &w->local_stats.native_tex_hits : nullptr, no_lod_bias);
+                                       w ? &w->local_stats.native_tex_hits : nullptr, no_lod_bias,
+                                       cube_clamp_edge);
 }
 
 void VkMtDirectRecorder::PushGraphicsResources(
@@ -2799,7 +2801,8 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
     }
     if (FrameCapture::Active() || rasterizer.HostMarkersEnabled() ||
         VideoCore::BufferCache::LayerPagedActive() ||
-        BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed)) {
+        BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed) ||
+        BbDrawBisect::g_gbuf_rt_cmp_active.load(std::memory_order_relaxed)) {
         return false;
     }
 
@@ -4514,15 +4517,20 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                         }
 
                         // Samplers
-                        for (const auto& smp : stage->samplers) {
+                        const u16 stage_cube_mask =
+                            pso->StagePureCubeSamplerMask(stage->sw_stage);
+                        for (u32 si = 0; si < stage->samplers.size(); ++si) {
+                            const auto& smp = stage->samplers[si];
                             if (num_img_infos >= img_infos.size() ||
                                 num_desc_writes >= desc_writes.size()) {
                                 return abort_pass(MtBailReason::Other);
                             }
                             const Gcn::Sampler ssharp = smp.GetSharpDirect(flat_ud);
+                            const bool cube_clamp =
+                                si < 16u && ((stage_cube_mask >> si) & 1u) != 0u;
                             const vk::Sampler vk_smp = ResolveSampler(
                                 worker_id, ssharp, smp.is_depth, cur_ts.sampler_lod_bias,
-                                rregs.ta_bc_base, smp.no_lod_bias);
+                                rregs.ta_bc_base, smp.no_lod_bias, cube_clamp);
                             if (!vk_smp) {
                                 return abort_pass(MtBailReason::Target);
                             }

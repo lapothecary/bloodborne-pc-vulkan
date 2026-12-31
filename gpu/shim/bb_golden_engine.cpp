@@ -499,13 +499,14 @@ void GX_SYSV_ABI bb_direct_vk_local_shadow_timeslice_info(void* out_pod) noexcep
     BbGuestHooks::GetLocalShadowTimeSliceInfo(info);
     const auto& s = BbSettings::Get();
     const bool bisect_all = BbUnifiedBisect::IsAllEverythingActive(s);
+    const bool pair_or_force_sh = s.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed);
     const bool bisect_sh =
         s.dbg_draw_bisect.load(std::memory_order_relaxed) &&
         s.dbg_draw_filter.load(std::memory_order_relaxed) == BbUnifiedBisect::kFilterShadowPasses;
-    if (bisect_all || bisect_sh) {
+    if (bisect_all || bisect_sh || pair_or_force_sh) {
         info.stride = 1u;
-        info.flags |= 4u; // Bypass LocalShadowStaticCache & FullFaceCache during shadow/all bisection
-        if (bisect_all || s.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed)) {
+        info.flags |= 4u; // Bypass LocalShadowStaticCache & FullFaceCache during shadow/all/pair capture
+        if (bisect_all || pair_or_force_sh) {
             info.flags |= 8u; // Route static shadow draws through legacy CPU path (0-restart A/B)
         }
     }
@@ -688,9 +689,7 @@ int GX_SYSV_ABI bb_direct_vk_shadow_mdi_skip_enabled() noexcept {
     const bool force_legacy = s.dbg_shadow_mdi_force_legacy.load(std::memory_order_relaxed);
     const bool bisect_force_legacy =
         BbUnifiedBisect::IsAllEverythingActive(s) ||
-        (s.dbg_draw_bisect.load(std::memory_order_relaxed) &&
-         s.dbg_draw_filter.load(std::memory_order_relaxed) == BbUnifiedBisect::kFilterShadowPasses &&
-         s.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed));
+        s.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed);
     return Vulkan::IsShadowMdiSkipEffective(Vulkan::GetShadowMdiMode(), force_legacy,
                                             bisect_force_legacy)
                ? 1

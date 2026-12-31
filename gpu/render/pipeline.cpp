@@ -1032,6 +1032,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                                  SerializationSupport& sdata, bool preloading, bool allow_failure)
     : Pipeline{instance, scheduler, desc_heap, profile, true}, compute_key{compute_key_} {
     stages[u32(Shader::SwStage::Compute)] = &info;
+    stage_pure_cube_sampler_masks[u32(Shader::SwStage::Compute)] = info.PureCubeSamplerMask();
     const auto debug_name = GetDebugString();
     CreateLayouts(vk::ShaderStageFlagBits::eCompute, "Compute", debug_name,
                   preloading || allow_failure);
@@ -1207,6 +1208,10 @@ GraphicsPipeline::GraphicsPipeline(
         Shader::Backend::SPIRV::IsNativeShaderModule(
             static_cast<u64>(reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(ps_mod))));
     has_motion_set1 = (key.motion_vectors != 0u);
+    for (u32 s = 0; s < MaxShaderStages; ++s) {
+        stage_pure_cube_sampler_masks[s] =
+            this->stages[s] ? this->stages[s]->PureCubeSamplerMask() : 0u;
+    }
     RebuildNativeStreamMeta();
     const auto debug_name = GetDebugString();
     CreateLayouts(AllGraphicsStageBits, "Graphics", debug_name, preloading || allow_failure);
@@ -1555,6 +1560,18 @@ void GraphicsPipeline::RebindStageInfos(
     RebuildNativeStreamMeta();
 }
 
+void GraphicsPipeline::SetStagePureCubeSamplerMasks(
+    std::span<const u16, MaxShaderStages> masks) noexcept {
+    for (u32 s = 0; s < MaxShaderStages; ++s) {
+        stage_pure_cube_sampler_masks[s] = masks[s];
+    }
+    for (u32 slot = 0; slot < native_stream_meta.num_active_stages; ++slot) {
+        if (const auto* st = native_stream_meta.active_stages[slot]) {
+            native_stream_meta.smp_cube_clamp_mask[slot] = StagePureCubeSamplerMask(st->sw_stage);
+        }
+    }
+}
+
 void GraphicsPipeline::RebuildNativeStreamMeta() noexcept {
     auto& ns = native_stream_meta;
     ns = {};
@@ -1678,6 +1695,7 @@ void GraphicsPipeline::RebuildNativeStreamMeta() noexcept {
             }
         }
         ns.smp_contig_mask[slot] = s_contig;
+        ns.smp_cube_clamp_mask[slot] = StagePureCubeSamplerMask(st->sw_stage);
     }
     ns.total_desc = static_cast<u16>(total_d);
     ns.reject_reason = rej;

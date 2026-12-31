@@ -218,7 +218,8 @@ public:
     [[nodiscard]] vk::Sampler ResolveSampler(u32 worker_id, const Gcn::Sampler& raw_ssharp,
                                              bool is_depth, float lod_bias,
                                              Gcn::BorderColorBuffer bc_base,
-                                             bool no_lod_bias = false);
+                                             bool no_lod_bias = false,
+                                             bool cube_clamp_edge = false);
 
     /// Overload preserving Substep 4.1 signature (`worker_id = 0` when unspecified).
     [[nodiscard]] vk::ImageView ResolveSrv(const Gcn::Image& raw_sharp,
@@ -227,8 +228,10 @@ public:
     }
     [[nodiscard]] vk::Sampler ResolveSampler(const Gcn::Sampler& raw_ssharp, bool is_depth,
                                              float lod_bias, Gcn::BorderColorBuffer bc_base,
-                                             bool no_lod_bias = false) {
-        return ResolveSampler(0u, raw_ssharp, is_depth, lod_bias, bc_base, no_lod_bias);
+                                             bool no_lod_bias = false,
+                                             bool cube_clamp_edge = false) {
+        return ResolveSampler(0u, raw_ssharp, is_depth, lod_bias, bc_base, no_lod_bias,
+                              cube_clamp_edge);
     }
 
     /// Emits single-pass delta `vkCmdPushConstants` + `vkCmdPushDescriptorSetKHR` directly into

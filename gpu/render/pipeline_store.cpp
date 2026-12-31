@@ -1210,6 +1210,7 @@ struct PreloadComputeItem {
     u64 stage_spec_digest = 0;
     const Shader::Info* info = nullptr;
     vk::ShaderModule module{};
+    u16 pure_cube_sampler_mask = 0u;
     std::unique_ptr<ComputePipeline> built;
 };
 
@@ -1221,6 +1222,7 @@ struct PreloadGraphicsItem {
     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     std::array<vk::ShaderModule, MaxShaderStages> modules{};
+    std::array<u16, MaxShaderStages> stage_pure_cube_masks{};
     std::unique_ptr<GraphicsPipeline> built;
 };
 
@@ -1865,6 +1867,7 @@ void PipelineCache::WarmUp() {
         const Shader::Info* info = nullptr;
         vk::ShaderModule module{};
         u64 spec_digest = 0;
+        u16 pure_cube_sampler_mask = 0u;
         Shader::RuntimeInfo runtime_info{};
         Shader::Backend::Bindings start{};
         Program::SpirvIoInfo spv_io{};
@@ -1877,8 +1880,10 @@ void PipelineCache::WarmUp() {
     for (const size_t idx : valid_stage_indices) {
         auto& entry = loaded_stages[idx];
         const u64 pgm_hash = entry.program->info.pgm_hash;
+        const u16 perm_cube_mask = entry.program->info.PureCubeSamplerMask();
         const Shader::Backend::Bindings stage_start = entry.spec.start;
         vk::ShaderModule chosen_mod = entry.module;
+        u16 chosen_cube_mask = perm_cube_mask;
         auto [it_pgm, new_program] = program_cache.try_emplace(pgm_hash);
         if (new_program) {
             it_pgm.value() = std::move(entry.program);
@@ -1886,7 +1891,7 @@ void PipelineCache::WarmUp() {
             it_pgm.value()->info_template = std::make_unique<Shader::Info>(it_pgm.value()->info);
             DirectShaders::NoteProgramCreated(it_pgm.value()->info.pgm_hash, it_pgm.value().get());
             it_pgm.value()->InsertPermut(chosen_mod, std::move(entry.spec), entry.perm_idx,
-                                         entry.spv_io, entry.spec_digest);
+                                         entry.spv_io, entry.spec_digest, perm_cube_mask);
         } else {
             auto& existing = *it_pgm.value();
             if (entry.program->info.uses_paged_buffers && !existing.info.uses_paged_buffers) {
@@ -1903,6 +1908,7 @@ void PipelineCache::WarmUp() {
                     continue;
                 }
                 chosen_mod = modules[entry.perm_idx].module;
+                chosen_cube_mask = modules[entry.perm_idx].pure_cube_sampler_mask;
             } else {
                 const auto dup =
                     std::ranges::find(modules, entry.spec_digest, &Program::Module::spec_digest);
@@ -1919,9 +1925,10 @@ void PipelineCache::WarmUp() {
                         continue;
                     }
                     chosen_mod = dup->module;
+                    chosen_cube_mask = dup->pure_cube_sampler_mask;
                 } else {
                     existing.InsertPermut(chosen_mod, std::move(entry.spec), entry.perm_idx,
-                                          entry.spv_io, entry.spec_digest);
+                                          entry.spv_io, entry.spec_digest, perm_cube_mask);
                 }
             }
         }
@@ -1930,6 +1937,7 @@ void PipelineCache::WarmUp() {
                                     .info = &it_pgm.value()->info,
                                     .module = chosen_mod,
                                     .spec_digest = entry.spec_digest,
+                                    .pure_cube_sampler_mask = chosen_cube_mask,
                                     .runtime_info = entry.runtime_info,
                                     .start = stage_start,
                                     .spv_io = entry.spv_io,
@@ -1949,6 +1957,7 @@ void PipelineCache::WarmUp() {
         }
         item.info = it->second.info;
         item.module = it->second.module;
+        item.pure_cube_sampler_mask = it->second.pure_cube_sampler_mask;
         compute_items.push_back(std::move(item));
     }
     std::vector<PreloadGraphicsItem> graphics_items;
@@ -2008,6 +2017,7 @@ void PipelineCache::WarmUp() {
             }
             item.infos[stage] = it->second.info;
             item.modules[stage] = it->second.module;
+            item.stage_pure_cube_masks[stage] = it->second.pure_cube_sampler_mask;
             item.runtime_infos[stage] = it->second.runtime_info;
             if (it->second.fetch_shader) {
                 item.fetch_shader = it->second.fetch_shader;
@@ -2106,12 +2116,14 @@ void PipelineCache::WarmUp() {
                     item.built = std::make_unique<ComputePipeline>(
                         instance, scheduler, desc_heap, profile, worker_cache, item.key,
                         *item.info, item.module, item.sdata, true);
+                    item.built->SetComputePureCubeSamplerMask(item.pure_cube_sampler_mask);
                 } else {
                     auto& item = graphics_items[idx - num_compute];
                     item.built = std::make_unique<GraphicsPipeline>(
                         instance, scheduler, desc_heap, profile, item.key, worker_cache,
                         item.infos, item.runtime_infos, item.fetch_shader, item.modules,
                         item.sdata, true);
+                    item.built->SetStagePureCubeSamplerMasks(item.stage_pure_cube_masks);
                 }
             } catch (const std::exception& e) {
                 if (parallel_damaged.fetch_add(1, std::memory_order_relaxed) == 0) {
@@ -2400,6 +2412,7 @@ void PipelineCache::WarmUp() {
         for (const size_t sidx : valid_standalone) {
             auto& item = standalone_metas[sidx];
             const u64 pgm_hash = item.program->info.pgm_hash;
+            const u16 perm_cube_mask = item.program->info.PureCubeSamplerMask();
             auto [it_pgm, is_new] = program_cache.try_emplace(pgm_hash);
             if (is_new) {
                 it_pgm.value() = std::move(item.program);
@@ -2408,7 +2421,7 @@ void PipelineCache::WarmUp() {
                     std::make_unique<Shader::Info>(it_pgm.value()->info);
                 DirectShaders::NoteProgramCreated(pgm_hash, it_pgm.value().get());
                 it_pgm.value()->InsertPermut(item.module, std::move(item.spec), item.perm_idx,
-                                             item.spv_io, item.spec_digest);
+                                             item.spv_io, item.spec_digest, perm_cube_mask);
             } else {
                 auto& existing = *it_pgm.value();
                 if (item.program->info.uses_paged_buffers && !existing.info.uses_paged_buffers) {
@@ -2427,7 +2440,7 @@ void PipelineCache::WarmUp() {
                         instance.GetDevice().destroyShaderModule(item.module);
                     } else {
                         existing.InsertPermut(item.module, std::move(item.spec), item.perm_idx,
-                                              item.spv_io, item.spec_digest);
+                                              item.spv_io, item.spec_digest, perm_cube_mask);
                     }
                 }
             }

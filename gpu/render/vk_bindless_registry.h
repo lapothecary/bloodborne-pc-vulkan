@@ -218,6 +218,9 @@ public:
     /// RenderPass (calls `scheduler_.EndRendering()` + `scheduler_.Finish()` only on AF change).
     void SyncImmutableSamplersAf();
 
+    [[nodiscard]] float ActiveAnisoLevel() const noexcept { return active_aniso_level_; }
+    [[nodiscard]] static float ActiveAnisoLevelGlobal() noexcept;
+
     // ------------------------------------------------------------------------
     // Refcounted Material Table & G-Buffer Static Coverage Audit
     // ------------------------------------------------------------------------

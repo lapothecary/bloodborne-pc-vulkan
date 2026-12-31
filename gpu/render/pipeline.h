@@ -115,6 +115,20 @@ public:
         native_pso_id = id;
     }
 
+    [[nodiscard]] u16 StagePureCubeSamplerMask(Shader::SwStage sw_stage) const noexcept {
+        const u32 idx = static_cast<u32>(sw_stage);
+        return idx < stage_pure_cube_sampler_masks.size() ? stage_pure_cube_sampler_masks[idx] : 0u;
+    }
+
+    [[nodiscard]] bool IsPureCubeSampler(Shader::SwStage sw_stage, u32 sampler_idx) const noexcept {
+        return sampler_idx < 16u &&
+               ((StagePureCubeSamplerMask(sw_stage) >> sampler_idx) & 1u) != 0u;
+    }
+
+    void SetComputePureCubeSamplerMask(u16 mask) noexcept {
+        stage_pure_cube_sampler_masks[static_cast<u32>(Shader::SwStage::Compute)] = mask;
+    }
+
     using DescriptorWrites = std::vector<vk::WriteDescriptorSet>;
     /// Records the push data and the descriptors. `image_infos` and `buffer_infos`: the arrays
     /// the writes point into, if known (their descriptors are then copied for the recording
@@ -152,6 +166,7 @@ protected:
     vk::DescriptorUpdateTemplate desc_update_template{};
     u32 desc_template_slots{0};
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
+    std::array<u16, Shader::MaxStageTypes> stage_pure_cube_sampler_masks{};
     bool uses_push_descriptors{};
     bool has_motion_set1{};
     bool is_compute;
@@ -291,7 +306,10 @@ public:
         std::array<u32, Shader::Info::MaxUdSnapshots> img_contig_mask{}; ///< bit j => img j offsets[0..7] contiguous
         std::array<u32, Shader::Info::MaxUdSnapshots> buf_contig_mask{}; ///< bit b => non-special buf b offsets[0..3] contiguous, post_op==None
         std::array<u16, Shader::Info::MaxUdSnapshots> smp_contig_mask{}; ///< bit s => smp s offsets[0..3] contiguous, post_op==None
+        std::array<u16, Shader::Info::MaxUdSnapshots> smp_cube_clamp_mask{}; ///< bit s => per-permutation pure cubemap sampler
     };
+
+    void SetStagePureCubeSamplerMasks(std::span<const u16, MaxShaderStages> masks) noexcept;
 
     [[nodiscard]] const NativeStreamMeta& GetNativeStreamMeta() const noexcept {
         return native_stream_meta;

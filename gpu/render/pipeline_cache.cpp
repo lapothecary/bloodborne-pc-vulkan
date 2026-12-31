@@ -3255,6 +3255,7 @@ const GraphicsPipeline* PipelineCache::SelectGraphicsPipelineFull(const DrawIndi
                                                     sel.graphics_key, *pipeline_cache, sel.infos,
                                                     sel.runtime_infos, sel.fetch_shader,
                                                     sel.modules, sdata, false);
+    built->SetStagePureCubeSamplerMasks(sel.stage_pure_cube_masks);
     PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata, sel.stage_spec_digests);
     NoteDriverPipelineCacheDirty();
     const u64 sync_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3309,7 +3310,8 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
     BbStats::shader_async_submitted.fetch_add(1u, std::memory_order_relaxed);
     compiler->Submit([this, job, key = selection.graphics_key, infos = selection.infos,
                       runtime_infos = selection.runtime_infos, fetch = selection.fetch_shader,
-                      modules = selection.modules]() mutable {
+                      modules = selection.modules,
+                      pure_cube_masks = selection.stage_pure_cube_masks]() mutable {
         struct AsyncCompletedGuard {
             ~AsyncCompletedGuard() {
                 BbStats::shader_async_completed.fetch_add(1u, std::memory_order_release);
@@ -3321,6 +3323,7 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
             pipeline = std::make_unique<GraphicsPipeline>(
                 instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos, runtime_infos,
                 fetch, modules, sdata, false);
+            pipeline->SetStagePureCubeSamplerMasks(pure_cube_masks);
         } catch (const std::exception&) {
             pipeline.reset();
         } catch (...) {
@@ -3679,6 +3682,7 @@ const GraphicsPipeline* PipelineCache::SelectGraphicsPipelineMt(const Gcn::Regs&
                     instance, scheduler, desc_heap, profile, worker_state.sel.graphics_key,
                     *pipeline_cache, worker_state.sel.infos, worker_state.sel.runtime_infos,
                     worker_state.sel.fetch_shader, worker_state.sel.modules, sdata, false);
+                built->SetStagePureCubeSamplerMasks(worker_state.sel.stage_pure_cube_masks);
                 built->RebindStageInfos(canonical_infos);
                 PipelineStore::SaveGraphics(worker_state.sel.graphics_key, pipeline_hash, sdata,
                                             worker_state.sel.stage_spec_digests);
@@ -3889,6 +3893,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
                                                        *pipeline_cache, compute_key, *sel.infos[0],
                                                        sel.modules[0], sdata, false);
+        it.value()->SetComputePureCubeSamplerMask(sel.stage_pure_cube_masks[0]);
         PipelineStore::SaveCompute(compute_key, sdata, sel.stage_spec_digests[0]);
         NoteDriverPipelineCacheDirty();
         const u64 sync_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -4079,6 +4084,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);
     sel.stage_spec_digests.fill(0ULL);
+    sel.stage_pure_cube_masks.fill(0u);
 
     Shader::Backend::Bindings binding{};
     const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
@@ -4154,12 +4160,13 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
         }
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader;
         std::tie(sel.infos[out], sel.modules[out], fetch_shader, key.stage_hashes[out],
-                 sel.stage_spec_digests[out]) =
+                 sel.stage_spec_digests[out], sel.stage_pure_cube_masks[out]) =
             GetProgram(sel, stage_in, stage_out, params, binding, direct_pgm);
         if (!sel.infos[out]) {
             not_a_program |= !sel.worker; // its fetch shader does not decode (GetProgram)
             key.stage_hashes[out] = 0;
             sel.stage_spec_digests[out] = 0;
+            sel.stage_pure_cube_masks[out] = 0u;
             return false;
         }
         if (fetch_shader) {
@@ -4305,7 +4312,7 @@ bool PipelineCache::RefreshComputeKey() {
         }
     }
     std::tie(sel.infos[0], sel.modules[0], sel.fetch_shader, compute_key.value,
-             sel.stage_spec_digests[0]) =
+             sel.stage_spec_digests[0], sel.stage_pure_cube_masks[0]) =
         GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding, direct_pgm);
     return true;
 }
@@ -4489,7 +4496,7 @@ PipelineCache::Result PipelineCache::LookUpProgram(PipelineSelection& sel,
     worker.stages.push_back({program, &info, params.hash, hw_stage, info.pgm_base,
                              &info.flattened_ud_buf, info.sw_stage, static_cast<u32>(perm_idx)});
     return {&info, it->module, std::move(spec.fetch_shader_data),
-            HashCombine(params.hash, perm_idx), it->spec_digest};
+            HashCombine(params.hash, perm_idx), it->spec_digest, it->pure_cube_sampler_mask};
 }
 
 PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage hw_stage,
@@ -4521,8 +4528,9 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                                               binding, &spec, &spec_digest);
             spec.info = &new_program->info;
             const u64 perm_hash = HashCombine(params.hash, 0);
+            const u16 cube_mask0 = new_program->info.PureCubeSamplerMask();
             PipelineStore::SaveShaderMeta(new_program->info, spec, perm_hash, 0, spec_digest);
-            new_program->AddPermut(module, std::move(spec), {}, spec_digest);
+            new_program->AddPermut(module, std::move(spec), {}, spec_digest, cube_mask0);
             new_program->info_template = std::make_unique<Shader::Info>(new_program->info);
             Program* program = new_program.get();
             {
@@ -4534,7 +4542,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                 NoteFastProgram(program, hw_stage, sw_stage, params.Base(), params.hash, 0);
             }
             return {&program->info, module, program->modules[0].spec.fetch_shader_data, perm_hash,
-                    spec_digest};
+                    spec_digest, cube_mask0};
         }
         resolved = found.value().get();
         DirectShaders::AttachProgramToSlot(params.Base(), params.hash, resolved);
@@ -4602,15 +4610,18 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             program.info_template = std::make_unique<Shader::Info>(info);
         }
         compiled_spec.info = &info;
+        const u16 perm_cube_mask = new_info.PureCubeSamplerMask();
         PipelineStore::SaveShaderMeta(new_info, compiled_spec, HashCombine(params.hash, perm_idx),
                                       perm_idx, spec_digest);
-        program.InsertPermut(module, std::move(compiled_spec), perm_idx, {}, spec_digest);
+        program.InsertPermut(module, std::move(compiled_spec), perm_idx, {}, spec_digest,
+                             perm_cube_mask);
     }
     if (&sel == &this->sel) {
         NoteFastProgram(&program, hw_stage, sw_stage, params.Base(), params.hash, perm_idx);
     }
     return {&info, modules[perm_idx].module, modules[perm_idx].spec.fetch_shader_data,
-            HashCombine(params.hash, perm_idx), modules[perm_idx].spec_digest};
+            HashCombine(params.hash, perm_idx), modules[perm_idx].spec_digest,
+            modules[perm_idx].pure_cube_sampler_mask};
 }
 
 std::string PipelineCache::GetShaderName(HwStage stage, u64 hash, std::optional<size_t> perm) {
@@ -4707,7 +4718,8 @@ PipelineCache::Result PipelineCache::GetProgramAsyncWorker(PipelineSelection& se
                 cand_info.AddBindings(binding);
                 auto& stored = ctx.owned_infos.emplace_back(std::move(cand_info));
                 return {&stored, bs.module, std::move(cand_spec.fetch_shader_data),
-                        HashCombine(params.hash, bs.assumed_perm), bs.spec_digest};
+                        HashCombine(params.hash, bs.assumed_perm), bs.spec_digest,
+                        bs.info.PureCubeSamplerMask()};
             }
         }
     }
@@ -4737,6 +4749,7 @@ PipelineCache::Result PipelineCache::GetProgramAsyncWorker(PipelineSelection& se
         vk::ShaderModule hit_module{};
         size_t hit_perm = 0;
         u64 hit_digest = 0;
+        u16 hit_cube_mask = 0u;
         bool hit = false;
         {
             std::shared_lock lk{programs_mutex};
@@ -4749,6 +4762,7 @@ PipelineCache::Result PipelineCache::GetProgramAsyncWorker(PipelineSelection& se
                     hit_perm = static_cast<size_t>(std::distance(prog->modules.begin(), it));
                     hit_module = it->module;
                     hit_digest = it->spec_digest;
+                    hit_cube_mask = it->pure_cube_sampler_mask;
                     hit = true;
                 }
             }
@@ -4757,7 +4771,7 @@ PipelineCache::Result PipelineCache::GetProgramAsyncWorker(PipelineSelection& se
             local_info.AddBindings(binding);
             auto& stored = ctx.owned_infos.emplace_back(std::move(local_info));
             return {&stored, hit_module, std::move(spec.fetch_shader_data),
-                    HashCombine(params.hash, hit_perm), hit_digest};
+                    HashCombine(params.hash, hit_perm), hit_digest, hit_cube_mask};
         }
     }
 
@@ -4810,7 +4824,7 @@ PipelineCache::Result PipelineCache::GetProgramAsyncWorker(PipelineSelection& se
         .opt_spv = std::move(opt_spv),
     });
     return {&built.info, mod, std::move(fetch_copy), HashCombine(params.hash, assumed_perm),
-            spec_digest};
+            spec_digest, built.info.PureCubeSamplerMask()};
 }
 
 void PipelineCache::DrainCompletedAsyncSpvJobs() {
@@ -4882,7 +4896,8 @@ void PipelineCache::DrainCompletedAsyncSpvJobs() {
                 }
                 PipelineStore::SaveShaderMeta(new_prog->info, bs.spec, HashCombine(bs.hash, 0), 0,
                                               actual_digest);
-                new_prog->AddPermut(bs.module, std::move(bs.spec), {}, actual_digest);
+                new_prog->AddPermut(bs.module, std::move(bs.spec), {}, actual_digest,
+                                    new_prog->info.PureCubeSamplerMask());
                 bs.module = nullptr;
                 new_prog->info_template = std::make_unique<Shader::Info>(new_prog->info);
                 Program* raw_prog = new_prog.get();
@@ -4940,7 +4955,7 @@ void PipelineCache::DrainCompletedAsyncSpvJobs() {
                                                   HashCombine(bs.hash, actual_perm), actual_perm,
                                                   actual_digest);
                     prog.InsertPermut(bs.module, std::move(bs.spec), actual_perm, {},
-                                      actual_digest);
+                                      actual_digest, bs.info.PureCubeSamplerMask());
                     bs.module = nullptr;
                     added_any = true;
                 }
@@ -5378,6 +5393,7 @@ bool PipelineCache::QueueAsyncSpvJob(DrawIndirectParams params, bool indirect) {
                         instance, scheduler, desc_heap, profile, wsel.graphics_key,
                         *pipeline_cache, wsel.infos, wsel.runtime_infos, wsel.fetch_shader,
                         wsel.modules, job->sdata, false);
+                    job->pipeline->SetStagePureCubeSamplerMasks(wsel.stage_pure_cube_masks);
                 }
                 job->ok = true;
             }

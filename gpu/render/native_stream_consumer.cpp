@@ -975,7 +975,8 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 r.BindNativeTextures(
                     *stage, {srv_ptr, bh.num_srvs}, {smp_ptr, bh.num_samplers},
                     cur_dyn_.ta_bc_base, binding, r.set_write_index, r.needs_barrier,
-                    srv_fast, srv_slow, smp_fast, smp_slow, &srv_miss);
+                    srv_fast, srv_slow, smp_fast, smp_slow, &srv_miss,
+                    pipeline->StagePureCubeSamplerMask(stage->sw_stage));
                 total_.srv_fast_hits += srv_fast;
                 window_.srv_fast_hits += srv_fast;
                 total_.srv_slow_hits += srv_slow;
@@ -1568,6 +1569,12 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                     r.MaybeCaptureVolFogCsmInputs(pipeline, *active_state);
                 } else if (post_ps->pgm_hash == 0x00000000d92266b9ULL) [[unlikely]] {
                     r.MaybeCaptureVolFogDirLightInputs(pipeline, *active_state);
+                    if (BbDrawBisect::g_gbuf_rt_cmp_active.load(std::memory_order_relaxed))
+                        [[unlikely]] {
+                        r.MaybeCaptureGbufRtCompare(pipeline, *active_state);
+                        r.native_stage_a_pass.valid = false;
+                        r.native_stage_a_pass.has_dyn = false;
+                    }
                 } else if (post_ps->pgm_hash == 0x000000003fe9e964ULL) [[unlikely]] {
                     r.MaybeCaptureNativeSsrInputs(pipeline, *active_state);
                 }
@@ -2474,7 +2481,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
             r.BindDirectTextures(*stage, flat, cur_dyn_.ta_bc_base, ns.img_contig_mask[si],
                                  ns.smp_contig_mask[si], binding, r.set_write_index,
                                  r.needs_barrier, srv_fast, srv_slow, smp_fast, smp_slow,
-                                 first_dw7_out);
+                                 first_dw7_out, ns.smp_cube_clamp_mask[si]);
             total_.srv_fast_hits += srv_fast;
             window_.srv_fast_hits += srv_fast;
             total_.srv_slow_hits += srv_slow;
@@ -2976,6 +2983,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     }
     }
 
+    bool ended_rp_for_cmp = false;
     if (const auto* post_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         post_ps && active_state) {
         if (post_ps->pgm_hash == 0x00000000f55643deULL) [[unlikely]] {
@@ -2985,6 +2993,12 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
             r.MaybeCaptureVolFogCsmInputs(pipeline, *active_state);
         } else if (post_ps->pgm_hash == 0x00000000d92266b9ULL) [[unlikely]] {
             r.MaybeCaptureVolFogDirLightInputs(pipeline, *active_state);
+            if (BbDrawBisect::g_gbuf_rt_cmp_active.load(std::memory_order_relaxed)) [[unlikely]] {
+                r.MaybeCaptureGbufRtCompare(pipeline, *active_state);
+                r.native_stage_a_pass.valid = false;
+                r.native_stage_a_pass.has_dyn = false;
+                ended_rp_for_cmp = true;
+            }
         } else if (post_ps->pgm_hash == 0x000000003fe9e964ULL) [[unlikely]] {
             r.MaybeCaptureNativeSsrInputs(pipeline, *active_state);
         }
@@ -2997,7 +3011,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     }
 
     // Update pass memo so steady-pass draws skip `PrepareRenderState` / `BeginRendering`.
-    if (!is_clear_draw) {
+    if (!is_clear_draw && !ended_rp_for_cmp) {
         r.native_stage_a_pass.valid = true;
         r.native_stage_a_pass.has_dyn = true;
         r.native_stage_a_pass.cb_mask = cur_cb_mask;

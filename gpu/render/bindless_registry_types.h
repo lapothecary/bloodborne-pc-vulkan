@@ -72,14 +72,23 @@ inline constexpr uint32_t kBindlessMaxSamplersDefault = kBindlessReservedSampler
 inline constexpr uint32_t kBindlessMaxMaterialsDefault = 16384u;
 inline constexpr uint32_t kBindlessMaxMaterialsLowVram = 16384u;
 
-/// Resolves effective anisotropic filtering level (`1.0f` = disabled, else clamped `[1..hw_max]`)
-/// for Bindless immutable wrap samplers `0..3` from `BbSettings::anisotropic`.
+/// Bloodborne PS4's native scene material sampler anisotropy (`GXStatePresetCache` slots 8..15, 17
+/// at VMA `0x21aeca0` all initialize `filterMode = 8 (AnisoLinear)` with `maxAnisotropy = 4u`).
+/// When `BbSettings::anisotropic` is `0` or `1` ("Off / Default" override), Legacy `ForceAnisotropy`
+/// (`raster_textures.cpp:2221`) returns early and preserves the game's native 4x AF on scene
+/// materials; Bindless wrap samplers `0..3` must match that exact 4x floor instead of dropping to
+/// 1x trilinear (which blurs oblique roofs and mip-erodes thin alpha-cutout icicles vs Legacy).
+inline constexpr float kBindlessPs4NativeAniso = 4.0f;
+
+/// Resolves effective anisotropic filtering level (`1.0f` if HW unsupported, else clamped to
+/// `[1..hw_max]`) for Bindless immutable wrap samplers `0..3` from `BbSettings::anisotropic`.
 [[nodiscard]] constexpr float ResolveBindlessAnisoLevel(int setting_af, bool hw_supported,
                                                         float hw_max_aniso) noexcept {
-    if (!hw_supported || setting_af <= 1 || hw_max_aniso <= 1.0f) {
+    if (!hw_supported || hw_max_aniso <= 1.0f) {
         return 1.0f;
     }
-    const float req = static_cast<float>(setting_af);
+    const float req =
+        (setting_af <= 1) ? kBindlessPs4NativeAniso : static_cast<float>(setting_af);
     return (req < hw_max_aniso) ? req : hw_max_aniso;
 }
 
