@@ -48,6 +48,7 @@
 #include "render/vk_rt_accel.h"
 #include "render/vk_rt_emissive_pool.h"
 #include "render/vk_rt_hash_grid.h"
+#include "render/vk_rt_path_tracer.h"
 #include "render/vk_rt_restir_di.h"
 #include "render/vk_rt_gi.h"
 #include "render/vk_rt_reflections.h"
@@ -2911,7 +2912,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                            VkRtReflectionsPass* rt_reflections, VkRtGiPass* rt_gi,
                            VkRtEmissivePool* rt_emissive_pool,
                            VkRtRestirDiPass* rt_restir_di,
-                           VkRtRadianceHashGrid* rt_hash_grid) {
+                           VkRtRadianceHashGrid* rt_hash_grid,
+                           VkPathTracerPass* rt_path_tracer) {
     if (!EnsureInit()) {
         return false;
     }
@@ -3333,6 +3335,10 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         const int rt_restir_dbg =
             (BbSettings::EffectiveRtRestirDiMode() > 0) ? BbSettings::EffectiveRtRestirDiDebugMode()
                                                         : 0;
+        const int rt_pt_dbg =
+            (BbSettings::EffectiveRtPathTracerMode() > 0)
+                ? BbSettings::EffectiveRtPathTracerDebugMode()
+                : 0;
         const vk::ImageView dbg_depth_v = has_depth ? depth_view : VK_NULL_HANDLE;
         const vk::ImageLayout dbg_depth_l = depth_read_layout;
         bool xray_rendered = false;
@@ -3397,6 +3403,35 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                 if (xray_rendered && rt_hash_grid && hg_keys_buf) {
                     rt_hash_grid->NoteConsumerSubmitTick(scheduler.CurrentTick());
                 }
+            }
+        } else if (rt_pt_dbg >= 2 && rt_path_tracer && rt_path_tracer->ExecutedThisFrame()) {
+            const float pt_int = BbSettings::EffectiveRtPathTracerIntensity();
+            if (reduced_proxy) {
+                xray_rendered = rt_path_tracer->ExecuteDebugBlit(
+                    rt_pt_dbg, pt_int, hdr_image.info.pixel_format, src_hdr_view, src_hdr_img,
+                    src_hdr_layout, render_extent.width, render_extent.height, dbg_depth_v,
+                    dbg_depth_l);
+            } else {
+                runtime.Transit(&hdr_image, vk::ImageLayout::eColorAttachmentOptimal,
+                                vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                vk::AccessFlagBits2::eColorAttachmentWrite);
+                runtime.FlushBarriers();
+
+                VideoCore::TextureCache::ImageDesc rt_desc = hdr_desc;
+                rt_desc.view_info.mapping = vk::ComponentMapping{};
+                const vk::ImageView hdr_rt_view =
+                    *texture_cache.FindTexture(hdr_id, rt_desc).image_view;
+                xray_rendered = rt_path_tracer->ExecuteDebugBlit(
+                    rt_pt_dbg, pt_int, hdr_image.info.pixel_format, hdr_rt_view, VK_NULL_HANDLE,
+                    vk::ImageLayout::eColorAttachmentOptimal, render_extent.width,
+                    render_extent.height, dbg_depth_v, dbg_depth_l);
+
+                runtime.Transit(&hdr_image, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                vk::PipelineStageFlagBits2::eComputeShader |
+                                    vk::PipelineStageFlagBits2::eFragmentShader,
+                                vk::AccessFlagBits2::eShaderRead);
+                runtime.FlushBarriers();
+                src_hdr_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
             }
         } else if (rt_restir_dbg == 2 && rt_restir_di && rt_restir_di->ExecutedThisFrame()) {
             const float rdi_int = BbSettings::EffectiveRtRestirDiIntensity();
@@ -3552,7 +3587,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
              (rtao_dbg == 2 && rt_gi && rt_gi->RtaoExecutedThisFrame()) ||
              (rt_refl_dbg == 2 && rt_reflections && rt_reflections->ExecutedThisFrame()) ||
              (rt_gi_dbg == 2 && rt_gi && rt_gi->ExecutedThisFrame()) ||
-             (rt_restir_dbg == 1 && rt_restir_di && rt_restir_di->ExecutedThisFrame()));
+             (rt_restir_dbg == 1 && rt_restir_di && rt_restir_di->ExecutedThisFrame()) ||
+             (rt_pt_dbg == 1 && rt_path_tracer && rt_path_tracer->ExecutedThisFrame()));
         if (any_rt_split && render_extent.width >= 4u && render_extent.height >= 4u) {
             const u32 rw = render_extent.width;
             const u32 rh = render_extent.height;
@@ -3705,7 +3741,9 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
          BbSettings::EffectiveRtReflectionsDebugMode() != 0) ||
         (BbSettings::EffectiveRtGiMode() > 0 && BbSettings::EffectiveRtGiDebugMode() != 0) ||
         (BbSettings::EffectiveRtRestirDiMode() > 0 &&
-         BbSettings::EffectiveRtRestirDiDebugMode() != 0);
+         BbSettings::EffectiveRtRestirDiDebugMode() != 0) ||
+        (BbSettings::EffectiveRtPathTracerMode() > 0 &&
+         BbSettings::EffectiveRtPathTracerDebugMode() != 0);
     const bool dof_active =
         !rt_bvh_debug_on && dof_wanted && has_depth &&
         EnsureDofTargets(render_extent.width, render_extent.height, !can_fuse_postfx);

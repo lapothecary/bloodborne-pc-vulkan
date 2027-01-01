@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage PT-3B (v1.3.9-beta): Temporal ReSTIR GI Reservoir Reuse (`Ouyang et al. 2021`).
+//
+// Reads each half-res pixel's fresh 1st-bounce reservoir `gi_res_work[idx]` and reprojects
+// `P_ws` into previous frame's `gi_res_hist[prev_idx]` via exact `CameraMotion` matrices.
+// Updates `gi_res_work[idx]` strictly in-place (1-to-1 per thread -> 0 cross-pixel race!).
+// Strictly 0 `OpImageFetch`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+precision highp float;
+precision highp int;
+
+#include "rt_pt_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform RtPathTracerUbo {
+    vec4 cur_inv_view_row0;
+    vec4 cur_inv_view_row1;
+    vec4 cur_inv_view_row2;
+    vec4 cur_view_row0;
+    vec4 cur_view_row1;
+    vec4 cur_view_row2;
+    vec4 cur_proj;
+    vec4 prev_view_row0;
+    vec4 prev_view_row1;
+    vec4 prev_view_row2;
+    vec4 prev_proj;
+    vec4 jitter_inv_half;
+    vec4 prev_jitter_inv_full;
+    uvec4 dims;
+    uvec4 params0;
+    uvec4 params1;
+    vec4 tunings0;
+    vec4 tunings1;
+    vec4 tunings2;
+    uvec4 step_ctrl;
+} u;
+
+layout(set = 0, binding = 1) uniform utexture2D tex_gbuf_cur;
+layout(set = 0, binding = 2) uniform utexture2D tex_gbuf_prev;
+layout(set = 0, binding = 3) uniform sampler samp_point;
+layout(set = 0, binding = 4, std430) buffer GiResWorkBuf {
+    GpuRestirGiReservoir gi_res_work[];
+};
+layout(set = 0, binding = 5, std430) readonly buffer GiResHistBuf {
+    GpuRestirGiReservoir gi_res_hist[];
+};
+
+vec3 view_to_world_pos(vec3 pos_v) {
+    const vec4 pv = vec4(pos_v, 1.0);
+    return vec3(dot(u.cur_inv_view_row0, pv),
+                dot(u.cur_inv_view_row1, pv),
+                dot(u.cur_inv_view_row2, pv));
+}
+
+bool reproject_prev_uvz(vec3 P_ws, out vec2 out_uv, out float out_z) {
+    const vec4 pw = vec4(P_ws, 1.0);
+    const vec3 pv = vec3(dot(u.prev_view_row0, pw),
+                         dot(u.prev_view_row1, pw),
+                         dot(u.prev_view_row2, pw));
+    out_z = pv.z;
+    if (pv.z <= 0.05) {
+        out_uv = vec2(-1.0);
+        return false;
+    }
+    const vec2 ndc = vec2(pv.x * u.prev_proj.x, pv.y * u.prev_proj.y) / pv.z;
+    out_uv = ndc * 0.5 + 0.5 + u.prev_jitter_inv_full.xy;
+    return all(greaterThanEqual(out_uv, vec2(0.0))) && all(lessThan(out_uv, vec2(1.0)));
+}
+
+void main() {
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x >= u.dims.x || px.y >= u.dims.y) {
+        return;
+    }
+    if ((u.params0.x & kPtFlagHistValid) == 0u) {
+        return;
+    }
+
+    const vec2 uv = (vec2(px) + 0.5) * u.jitter_inv_half.zw;
+    const uvec2 gb_c = textureLod(usampler2D(tex_gbuf_cur, samp_point), uv, 0.0).rg;
+    float z_c, gloss_c;
+    vec3 N_c;
+    uint lset_c;
+    if (!pt_unpack_gbuf(gb_c, z_c, N_c, gloss_c, lset_c)) {
+        return;
+    }
+
+    const vec2 ndc = (uv - u.jitter_inv_half.xy) * 2.0 - 1.0;
+    const vec3 P_ws = view_to_world_pos(vec3(ndc.x * z_c / u.cur_proj.x,
+                                             ndc.y * z_c / u.cur_proj.y, z_c));
+    vec2 prev_uv;
+    float prev_z_exp;
+    if (!reproject_prev_uvz(P_ws, prev_uv, prev_z_exp)) {
+        return;
+    }
+
+    const ivec2 prev_px = clamp(ivec2(floor(prev_uv * vec2(u.dims.xy))),
+                                ivec2(0), ivec2(u.dims.xy) - ivec2(1));
+    const vec2 prev_center_uv = (vec2(prev_px) + 0.5) * u.jitter_inv_half.zw;
+    const uvec2 gb_p = textureLod(usampler2D(tex_gbuf_prev, samp_point), prev_center_uv, 0.0).rg;
+    float z_p, gloss_p;
+    vec3 N_p;
+    uint lset_p;
+    if (!pt_unpack_gbuf(gb_p, z_p, N_p, gloss_p, lset_p)) {
+        return;
+    }
+    if (abs(z_p - prev_z_exp) > max(prev_z_exp * 0.08, 0.12) || dot(N_c, N_p) < 0.78) {
+        return;
+    }
+
+    const uint idx = px.y * u.dims.x + px.x;
+    const uint prev_idx = uint(prev_px.y) * u.dims.x + uint(prev_px.x);
+    PtGiReservoir cur = pt_unpack_reservoir(gi_res_work[idx]);
+    PtGiReservoir prev = pt_unpack_reservoir(gi_res_hist[prev_idx]);
+
+    if ((prev.s.flags & kGiSampleFlagValid) == 0u || !(prev.M > 0.0)) {
+        return;
+    }
+
+    const float m_max = clamp(u.tunings1.z, 2.0, 20.0);
+    prev.M = min(prev.M, m_max);
+
+    const float p_cur = pt_gi_target_pdf(cur.s, P_ws, N_c);
+    const float p_prev = pt_gi_target_pdf(prev.s, P_ws, N_c);
+
+    // Combine current + temporal reservoir via weighted RIS (fast fire/torch reactivity via M_max)
+    const float w_cur = p_cur * cur.W * cur.M;
+    const float w_prev = p_prev * prev.W * prev.M;
+    const float w_sum = w_cur + w_prev;
+    const float m_tot = cur.M + prev.M;
+
+    if (w_sum <= 1e-7 || m_tot <= 0.0) {
+        return;
+    }
+
+    uint rng = pt_seed(px, u.params0.y, 17u);
+    PtGiReservoir out_r = cur;
+    float sel_p = p_cur;
+    if (pt_rand01(rng) * w_sum < w_prev) {
+        out_r.s = prev.s;
+        sel_p = p_prev;
+    }
+    out_r.M = min(m_tot, m_max + 1.0);
+    out_r.W = (sel_p > 1e-6) ? clamp((w_sum / m_tot) / sel_p, 0.0, 32.0) : 0.0;
+    gi_res_work[idx] = pt_pack_reservoir(out_r);
+}

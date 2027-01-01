@@ -329,6 +329,59 @@ add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_hash_grid_resolve_comp.h
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_hash_grid_resolve.comp
             ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_hash_grid_common.glsl VERBATIM)
 list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_hash_grid_resolve_comp.h)
+add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_pt_trace_comp.h
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
+    COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0 -o ${OWN_SHADER_DIR}/rt_pt_trace_comp.h
+            --vn RT_PT_TRACE_COMP -I${CMAKE_CURRENT_SOURCE_DIR}/render/shaders
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_trace.comp
+    COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OWN_SHADER_DIR}/rt_pt_trace_comp.h"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_trace.comp
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_common.glsl
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_common.glsl
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_hash_grid_common.glsl VERBATIM)
+list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_pt_trace_comp.h)
+add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_pt_restir_gi_temporal_comp.h
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
+    COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0 -o ${OWN_SHADER_DIR}/rt_pt_restir_gi_temporal_comp.h
+            --vn RT_PT_RESTIR_GI_TEMPORAL_COMP -I${CMAKE_CURRENT_SOURCE_DIR}/render/shaders
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_restir_gi_temporal.comp
+    COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OWN_SHADER_DIR}/rt_pt_restir_gi_temporal_comp.h"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_restir_gi_temporal.comp
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_common.glsl VERBATIM)
+list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_pt_restir_gi_temporal_comp.h)
+add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_pt_restir_gi_spatial_comp.h
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
+    COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0 -o ${OWN_SHADER_DIR}/rt_pt_restir_gi_spatial_comp.h
+            --vn RT_PT_RESTIR_GI_SPATIAL_COMP -I${CMAKE_CURRENT_SOURCE_DIR}/render/shaders
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_restir_gi_spatial.comp
+    COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OWN_SHADER_DIR}/rt_pt_restir_gi_spatial_comp.h"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_restir_gi_spatial.comp
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_common.glsl VERBATIM)
+list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_pt_restir_gi_spatial_comp.h)
+add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_pt_denoise_temporal_comp.h
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
+    COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0 -o ${OWN_SHADER_DIR}/rt_pt_denoise_temporal_comp.h
+            --vn RT_PT_DENOISE_TEMPORAL_COMP -I${CMAKE_CURRENT_SOURCE_DIR}/render/shaders
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_denoise_temporal.comp
+    COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OWN_SHADER_DIR}/rt_pt_denoise_temporal_comp.h"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_denoise_temporal.comp
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_common.glsl VERBATIM)
+list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_pt_denoise_temporal_comp.h)
+add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_pt_denoise_atrous_comp.h
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
+    COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0 -o ${OWN_SHADER_DIR}/rt_pt_denoise_atrous_comp.h
+            --vn RT_PT_DENOISE_ATROUS_COMP -I${CMAKE_CURRENT_SOURCE_DIR}/render/shaders
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_denoise_atrous.comp
+    COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OWN_SHADER_DIR}/rt_pt_denoise_atrous_comp.h"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_denoise_atrous.comp
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_common.glsl VERBATIM)
+list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_pt_denoise_atrous_comp.h)
+add_own_shader(render/shaders/rt_pt_composite.frag rt_pt_composite_frag)
 add_own_shader(render/shaders/rt_bvh_debug_blit.frag rt_bvh_debug_blit_frag)
 add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_shadows_moon_comp.h
     COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
@@ -1087,6 +1140,13 @@ target_include_directories(rt-hash-grid-test PRIVATE . shim ${SHADER_INCLUDE} th
 target_compile_options(rt-hash-grid-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
 target_link_libraries(rt-hash-grid-test PRIVATE bbgpu)
 add_dependencies(rt-hash-grid-test host_shaders)
+
+add_executable(rt-path-tracer-test EXCLUDE_FROM_ALL ../tests/test_rt_path_tracer.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(rt-path-tracer-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_compile_options(rt-path-tracer-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
+target_link_libraries(rt-path-tracer-test PRIVATE bbgpu)
+add_dependencies(rt-path-tracer-test host_shaders)
 
 add_executable(gpu-skinning-test EXCLUDE_FROM_ALL ../tests/test_gpu_skinning.cpp
     ../tests/test_gpu_runtime_stubs.cpp)

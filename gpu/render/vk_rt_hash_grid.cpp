@@ -104,7 +104,8 @@ bool VkRtRadianceHashGrid::IsActiveThisFrame() const noexcept {
     if (env_ov == 1) {
         return true;
     }
-    return BbSettings::EffectiveRtBvhDebugMode() == 7;
+    return BbSettings::EffectiveRtBvhDebugMode() == 7 ||
+           BbSettings::EffectiveRtPathTracerMode() > 0;
 }
 
 void VkRtRadianceHashGrid::OnFrameStart() noexcept {

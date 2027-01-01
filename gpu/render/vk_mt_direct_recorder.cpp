@@ -3375,7 +3375,10 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
             BbSettings::NativePostFxActive() ? 0x10u : 0x00u;
         const u8 align_sun_bit =
             BbSettings::EffectiveAlignSunMoon() ? 0x20u : 0x00u;
-        return static_cast<u8>((cam & 0x3u) | ((obj & 0x3u) << 2u) | native_bit | align_sun_bit);
+        const u8 pt_strip_env_bit =
+            (BbSettings::EffectiveRtPathTracerMode() > 0) ? 0x40u : 0x00u;
+        return static_cast<u8>((cam & 0x3u) | ((obj & 0x3u) << 2u) | native_bit | align_sun_bit |
+                               pt_strip_env_bit);
     }();
     const u8 baked_atten = BbSettings::EffectiveBakedLightmapAttenU8();
     const u8 mb_fps_q4 = rasterizer.FrameMbFpsQ4();

@@ -734,6 +734,15 @@ struct Values {
     std::atomic<int> dbg_rt_restir_di_mode{0};
     std::atomic<int> dbg_rt_restir_di_debug_mode{0};
     std::atomic<float> dbg_rt_restir_di_intensity{1.0f};
+    // Stage PT-3B Unified Multi-Bounce Path Tracer + ReSTIR GI (Insert -> Developer Debug only
+    // until PT-3C adds Path Tracing Low/Med/High to the main Ray Tracing selector; 0.00 ms & 0 B
+    // VRAM when Off; not persisted to bbport.ini).
+    //   mode: 0 = Off, 1 = Low, 2 = Medium, 3 = High.
+    //   debug_mode: 0 = Final, 1 = Split, 2 = Indirect Diffuse, 3 = Indirect Specular,
+    //               4 = Combined Indirect, 5 = Hash Bounce Source.
+    std::atomic<int> dbg_rt_path_tracer_mode{0};
+    std::atomic<int> dbg_rt_path_tracer_debug_mode{0};
+    std::atomic<float> dbg_rt_path_tracer_intensity{1.0f};
     // Bitmask bits: 0=Bloom, 1=DoF, 2=MotionBlur, 3=AutoExp, 4=Lut3D, 5=FusedPostFX,
     //               6=Vignette, 7=CA, 8=TrueBlack, 9=FireHeatHaze, 10=ForceSyncBloomRawHdr,
     //               11=DisableBloomLdsBlur.
@@ -910,8 +919,53 @@ void SetNativePostFxPipelineAvailable(bool available) noexcept;
     default: return "Off";
     }
 }
+/// Stage PT-3B Path Tracer mode (0=Off, 1=Low, 2=Medium, 3=High; 0 on non-RT GPUs).
+[[nodiscard]] inline int EffectiveRtPathTracerMode() noexcept {
+    static const int env_override = []() -> int {
+        const char* raw = std::getenv("BB_RT_PATH_TRACER");
+        if (!raw || raw[0] == '\0') return -1;
+        if (raw[0] == '0') return 0;
+        if (raw[0] == '1') return 1;
+        if (raw[0] == '2') return 2;
+        if (raw[0] == '3') return 3;
+        return -1;
+    }();
+    const auto& s = Get();
+    if (!s.hw_rt_available.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    if (env_override >= 0) {
+        return env_override;
+    }
+    const int v = s.dbg_rt_path_tracer_mode.load(std::memory_order_relaxed);
+    return (v < 0) ? 0 : (v > 3 ? 3 : v);
+}
+inline void SetRtPathTracerMode(int mode) noexcept {
+    const int clamped = (mode < 0) ? 0 : (mode > 3 ? 3 : mode);
+    Get().dbg_rt_path_tracer_mode.store(clamped, std::memory_order_relaxed);
+}
+[[nodiscard]] inline int EffectiveRtPathTracerDebugMode() noexcept {
+    const int v = Get().dbg_rt_path_tracer_debug_mode.load(std::memory_order_relaxed);
+    return (v < 0) ? 0 : (v > 5 ? 5 : v);
+}
+inline void SetRtPathTracerDebugMode(int mode) noexcept {
+    const int clamped = (mode < 0) ? 0 : (mode > 5 ? 5 : mode);
+    Get().dbg_rt_path_tracer_debug_mode.store(clamped, std::memory_order_relaxed);
+}
+[[nodiscard]] inline float EffectiveRtPathTracerIntensity() noexcept {
+    const float v = Get().dbg_rt_path_tracer_intensity.load(std::memory_order_relaxed);
+    if (!(v >= 0.20f)) return 0.20f;
+    return (v > 2.50f) ? 2.50f : v;
+}
+inline void SetRtPathTracerIntensity(float scale) noexcept {
+    const float clamped = !(scale >= 0.20f) ? 0.20f : (scale > 2.50f ? 2.50f : scale);
+    Get().dbg_rt_path_tracer_intensity.store(clamped, std::memory_order_relaxed);
+}
 /// Ambient Occlusion mode: 0 = Off, 1 = Default (classic PS4 SSAO), 2 = Enhanced.
 inline int EffectiveAoMode() noexcept {
+    if (EffectiveRtPathTracerMode() > 0) {
+        return 0; // Superseded by full hemisphere Path Tracing (saves RTAO/SSAO cost & VRAM)
+    }
     if (IsRtPresetManaged()) {
         return 2;
     }
@@ -952,6 +1006,9 @@ inline bool RtaoKillSwitchActive() noexcept {
 }
 /// Active Native Vulkan 1.3 Compute / Hardware RT AO algorithm (0=Off/Default, 1=VBAO, 2=XeGTAO, 3=RTAO).
 inline int EffectiveAoAlgorithm() noexcept {
+    if (EffectiveRtPathTracerMode() > 0) {
+        return 0; // Superseded by unified Path Tracer hemisphere occlusion
+    }
     const int preset = EffectiveRtPreset();
     if (preset == Values::RtPresetHybridLow) {
         return 2; // XeGTAO (fast raster AO; zero RTAO ray cost on Low tier)
@@ -986,8 +1043,8 @@ inline const char* EffectiveAoLogName() noexcept {
 }
 /// Native Vulkan 1.3 Compute Hi-Z SSR mode: 0 = Off, 1 = Standard (half-res), 2 = Ultra (full-res).
 inline int EffectiveSsrMode() noexcept {
-    if (IsRtPresetManaged()) {
-        return 0; // Superseded by RT Reflections under managed Ray Tracing presets
+    if (EffectiveRtPathTracerMode() > 0 || IsRtPresetManaged()) {
+        return 0; // Superseded by Path Tracer GGX Specular or RT Reflections
     }
     const auto& s = Get();
     if (!s.effects[6].load(std::memory_order_relaxed)) {
@@ -1163,6 +1220,10 @@ inline bool RtShadowsKillSwitchActive() noexcept {
     if (s.dbg_bisect_skip_rt_shadows.load(std::memory_order_relaxed)) {
         return 0;
     }
+    const int pt_mode = EffectiveRtPathTracerMode();
+    if (pt_mode > 0) {
+        return pt_mode; // Path Tracing uses RT Moon Shadows (local shadows handled by ReSTIR DI)
+    }
     const int preset = ClampRtPreset(s.rt_preset.load(std::memory_order_relaxed));
     if (preset == Values::RtPresetOff) {
         return 0;
@@ -1215,6 +1276,9 @@ inline bool RtReflectionsKillSwitchActive() noexcept {
     }
     if (s.dbg_bisect_skip_rt_reflections.load(std::memory_order_relaxed)) {
         return 0;
+    }
+    if (EffectiveRtPathTracerMode() > 0) {
+        return 0; // Superseded by unified Path Tracer GGX VNDF Specular + Hash Grid GI reflections
     }
     const int preset = ClampRtPreset(s.rt_preset.load(std::memory_order_relaxed));
     if (preset == Values::RtPresetOff) {
@@ -1273,6 +1337,9 @@ inline bool RtGiKillSwitchActive() noexcept {
     }
     if (s.dbg_bisect_skip_rt_gi.load(std::memory_order_relaxed)) {
         return 0;
+    }
+    if (EffectiveRtPathTracerMode() > 0) {
+        return 0; // Superseded by unified Path Tracer ReSTIR GI + Multi-Bounce Radiance Hash Grid
     }
     const int preset = ClampRtPreset(s.rt_preset.load(std::memory_order_relaxed));
     if (preset == Values::RtPresetOff) {
@@ -1351,12 +1418,18 @@ inline void SetRtGiDebugMode(int mode) noexcept {
     if (env_override >= 0) {
         return env_override != 0;
     }
+    if (EffectiveRtPathTracerMode() > 0) {
+        return true; // Path Tracing requires physically aligned Moon/Sun sky disc direction
+    }
     return Get().dbg_rt_align_sun_moon.load(std::memory_order_relaxed);
 }
 inline void SetAlignSunMoon(bool enabled) noexcept {
     Get().dbg_rt_align_sun_moon.store(enabled, std::memory_order_relaxed);
 }
 [[nodiscard]] inline float EffectiveBakedLightmapScale() noexcept {
+    if (EffectiveRtPathTracerMode() > 0) {
+        return 0.0f; // Path Tracing strips 100% of 2015 baked DOL1/DOL2 & L1..L3 fill lights
+    }
     const float v = Get().dbg_rt_baked_lightmap_scale.load(std::memory_order_relaxed);
     if (!(v >= 0.0f)) return 0.0f;
     return (v > 1.0f) ? 1.0f : v;
@@ -1382,6 +1455,9 @@ inline void SetBakedLightmapScale(float scale) noexcept {
     if (env_override >= 0) {
         return env_override;
     }
+    if (EffectiveRtPathTracerMode() > 0) {
+        return 2; // Path Tracing uses unified Full Direct + Emissive ReSTIR DI
+    }
     const int v = Get().dbg_rt_restir_di_mode.load(std::memory_order_relaxed);
     return (v < 0) ? 0 : (v > 2 ? 2 : v);
 }
@@ -1390,6 +1466,9 @@ inline void SetRtRestirDiMode(int mode) noexcept {
     Get().dbg_rt_restir_di_mode.store(clamped, std::memory_order_relaxed);
 }
 [[nodiscard]] inline int EffectiveRtRestirDiDebugMode() noexcept {
+    if (EffectiveRtPathTracerMode() > 0) {
+        return 0; // Path Tracer owns its own Split/X-Ray debug views
+    }
     const int v = Get().dbg_rt_restir_di_debug_mode.load(std::memory_order_relaxed);
     return (v < 0) ? 0 : (v > 2 ? 2 : v);
 }
@@ -1430,8 +1509,8 @@ inline constexpr int SsgiPercentMax = 200;
 inline constexpr int SsgiPercentDefault = 100;
 inline constexpr int SsgiPercentStep = 10;
 inline int EffectiveSsgiPercent() noexcept {
-    if (IsRtPresetManaged()) {
-        return 0; // Managed Ray Tracing presets control Global Illumination directly
+    if (EffectiveRtPathTracerMode() > 0 || IsRtPresetManaged()) {
+        return 0; // Superseded by Path Tracing or Managed Ray Tracing presets
     }
     const auto& s = Get();
     if (!s.ssgi_enabled.load(std::memory_order_relaxed)) {

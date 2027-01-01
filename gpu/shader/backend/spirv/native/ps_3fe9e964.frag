@@ -80,9 +80,13 @@ void main() {
     bool spec_ao_on = (((push_data.buf_offsets2.y >> 24u) & 0x01u) != 0u) && (raw_ao_prod > 0.0);
     // Byte 0 of buf_offsets2.y (`buf_offsets[36]`): dev test baked DOL1/DOL2 + flat IBL attenuation
     // (0 = 100% vanilla default; 255 = 0% baked diffuse lightmap/IBL for pure RT-GI lighting tests).
+    // Bit 22 of buf_offsets2.y (`buf_offsets[38] & 0x40`): PT-3B Path Tracer strips 100% of stale
+    // 2015 flat specular cubemap (`env_spec_scale = 0.0`) so Path Tracer owns 100% of specular IBL.
     const mediump float baked_scale =
         1.0 - float(push_data.buf_offsets2.y & 0xFFu) * (1.0 / 255.0);
-    const mediump float env_spec_scale = mix(0.25, 1.0, baked_scale);
+    const bool pt_strip_env_spec = (((push_data.buf_offsets2.y >> 22u) & 0x01u) != 0u);
+    const mediump float env_spec_scale =
+        pt_strip_env_spec ? 0.0 : mix(0.25, 1.0, baked_scale);
 
     mediump vec3 env_ssr = tex_env.xyz * env_spec_scale;
     mediump vec3 spec_ao_factor = ao_factor;

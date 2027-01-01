@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage PT-3B (v1.3.9-beta): Dual-Channel Temporal Accumulator (Diffuse Surface Reprojection +
+// Parallax Virtual-Hit Specular Reprojection + 3x3 Variance Color-Box Clamping).
+//
+// Preserves pure pre-spatial history in `dst_diff_cur` & `dst_spec_cur` (zero spatial blur
+// feedback across frames). Supports Low-tier checkerboard specular reconstruction cleanly.
+// Strictly 0 `OpImageFetch`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+precision highp float;
+precision highp int;
+
+#include "rt_pt_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform RtPathTracerUbo {
+    vec4 cur_inv_view_row0;
+    vec4 cur_inv_view_row1;
+    vec4 cur_inv_view_row2;
+    vec4 cur_view_row0;
+    vec4 cur_view_row1;
+    vec4 cur_view_row2;
+    vec4 cur_proj;
+    vec4 prev_view_row0;
+    vec4 prev_view_row1;
+    vec4 prev_view_row2;
+    vec4 prev_proj;
+    vec4 jitter_inv_half;
+    vec4 prev_jitter_inv_full;
+    uvec4 dims;
+    uvec4 params0;
+    uvec4 params1;
+    vec4 tunings0;
+    vec4 tunings1;
+    vec4 tunings2;
+    uvec4 step_ctrl;
+} u;
+
+layout(set = 0, binding = 1) uniform texture2D tex_raw_diff;
+layout(set = 0, binding = 2) uniform texture2D tex_raw_spec;
+layout(set = 0, binding = 3) uniform texture2D tex_diff_prev;
+layout(set = 0, binding = 4) uniform texture2D tex_spec_prev;
+layout(set = 0, binding = 5) uniform utexture2D tex_gbuf_cur;
+layout(set = 0, binding = 6) uniform utexture2D tex_gbuf_prev;
+layout(set = 0, binding = 7) uniform sampler samp_point;
+layout(set = 0, binding = 8) uniform sampler samp_linear;
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D dst_diff_cur;
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D dst_spec_cur;
+
+vec3 view_to_world_pos(vec3 pos_v) {
+    const vec4 pv = vec4(pos_v, 1.0);
+    return vec3(dot(u.cur_inv_view_row0, pv),
+                dot(u.cur_inv_view_row1, pv),
+                dot(u.cur_inv_view_row2, pv));
+}
+
+bool reproject_world_to_prev_uvz(vec3 P_ws, out vec2 out_uv, out float out_z) {
+    const vec4 pw = vec4(P_ws, 1.0);
+    const vec3 pv = vec3(dot(u.prev_view_row0, pw),
+                         dot(u.prev_view_row1, pw),
+                         dot(u.prev_view_row2, pw));
+    out_z = pv.z;
+    if (pv.z <= 0.05) {
+        out_uv = vec2(-1.0);
+        return false;
+    }
+    const vec2 ndc = vec2(pv.x * u.prev_proj.x, pv.y * u.prev_proj.y) / pv.z;
+    out_uv = ndc * 0.5 + 0.5 + u.prev_jitter_inv_full.xy;
+    return all(greaterThanEqual(out_uv, vec2(0.0))) && all(lessThan(out_uv, vec2(1.0)));
+}
+
+void main() {
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x >= u.dims.x || px.y >= u.dims.y) {
+        return;
+    }
+
+    const vec2 inv_h = u.jitter_inv_half.zw;
+    const vec2 uv = (vec2(px) + 0.5) * inv_h;
+    const uvec2 gb_c = textureLod(usampler2D(tex_gbuf_cur, samp_point), uv, 0.0).rg;
+
+    float z_c, gloss_c;
+    vec3 N_c;
+    uint lset_c;
+    if (!pt_unpack_gbuf(gb_c, z_c, N_c, gloss_c, lset_c)) {
+        imageStore(dst_diff_cur, ivec2(px), vec4(0.0));
+        imageStore(dst_spec_cur, ivec2(px), vec4(0.0));
+        return;
+    }
+
+    const vec4 raw_d = textureLod(sampler2D(tex_raw_diff, samp_point), uv, 0.0);
+    vec4 raw_s = textureLod(sampler2D(tex_raw_spec, samp_point), uv, 0.0);
+    const vec3 cur_diff = max(raw_d.rgb, vec3(0.0));
+    const float src_tag = raw_d.a;
+
+    // 3x3 neighborhood moments for variance-guided anti-ghosting & checkerboard spec fill
+    vec3 d_m1 = vec3(0.0);
+    vec3 d_m2 = vec3(0.0);
+    float d_wsum = 0.0;
+    vec3 s_m1 = vec3(0.0);
+    vec3 s_m2 = vec3(0.0);
+    float s_wsum = 0.0;
+    float s_hit_acc = 0.0;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            const vec2 nuv = clamp(uv + vec2(float(dx), float(dy)) * inv_h,
+                                   inv_h * 0.5, vec2(1.0) - inv_h * 0.5);
+            const uvec2 gb_n = textureLod(usampler2D(tex_gbuf_cur, samp_point), nuv, 0.0).rg;
+            float zn, gn;
+            vec3 Nn;
+            uint ln;
+            if (!pt_unpack_gbuf(gb_n, zn, Nn, gn, ln)) {
+                continue;
+            }
+            if (abs(zn - z_c) > max(z_c * 0.10, 0.14) || dot(N_c, Nn) < 0.72) {
+                continue;
+            }
+            const vec3 nd = max(textureLod(sampler2D(tex_raw_diff, samp_point), nuv, 0.0).rgb, vec3(0.0));
+            d_m1 += nd;
+            d_m2 += nd * nd;
+            d_wsum += 1.0;
+
+            const vec4 ns = textureLod(sampler2D(tex_raw_spec, samp_point), nuv, 0.0);
+            if (ns.a >= 0.0) {
+                const vec3 sv = max(ns.rgb, vec3(0.0));
+                s_m1 += sv;
+                s_m2 += sv * sv;
+                s_hit_acc += ns.a;
+                s_wsum += 1.0;
+            }
+        }
+    }
+
+    const vec3 d_mean = (d_wsum > 0.0) ? (d_m1 / d_wsum) : cur_diff;
+    const vec3 d_std = sqrt(max((d_wsum > 0.0 ? d_m2 / d_wsum : cur_diff * cur_diff) - d_mean * d_mean,
+                                vec3(0.0)));
+
+    // Checkerboard specular fill for Low mode (`raw_s.a < 0.0`)
+    const bool spec_skipped = (raw_s.a < 0.0);
+    vec3 cur_spec = max(raw_s.rgb, vec3(0.0));
+    float cur_hit_t = max(raw_s.a, 0.0);
+    if (spec_skipped && s_wsum > 0.0) {
+        cur_spec = s_m1 / s_wsum;
+        cur_hit_t = s_hit_acc / s_wsum;
+    }
+    const vec3 s_mean = (s_wsum > 0.0) ? (s_m1 / s_wsum) : cur_spec;
+    const vec3 s_std = sqrt(max((s_wsum > 0.0 ? s_m2 / s_wsum : cur_spec * cur_spec) - s_mean * s_mean,
+                                vec3(0.0)));
+
+    vec3 out_diff = cur_diff;
+    vec3 out_spec = cur_spec;
+
+    if ((u.params0.x & kPtFlagHistValid) != 0u) {
+        const vec2 ndc = (uv - u.jitter_inv_half.xy) * 2.0 - 1.0;
+        const vec3 P_ws = view_to_world_pos(vec3(ndc.x * z_c / u.cur_proj.x,
+                                                 ndc.y * z_c / u.cur_proj.y, z_c));
+        const vec3 cam_pos = vec3(u.cur_inv_view_row0.w, u.cur_inv_view_row1.w, u.cur_inv_view_row2.w);
+
+        // 1. Surface-motion temporal accumulation for Diffuse GI (2x2 bilateral tap)
+        vec2 prev_uv;
+        float prev_z_exp;
+        if (reproject_world_to_prev_uvz(P_ws, prev_uv, prev_z_exp)) {
+            const vec2 pcoord = prev_uv * vec2(u.dims.xy) - 0.5;
+            const vec2 p0 = floor(pcoord);
+            const vec2 pf = clamp(pcoord - p0, vec2(0.0), vec2(1.0));
+            const vec2 pmax = vec2(u.dims.xy) - vec2(1.0);
+            const vec2 pts[4] = vec2[4](
+                clamp(p0 + vec2(0.0, 0.0), vec2(0.0), pmax),
+                clamp(p0 + vec2(1.0, 0.0), vec2(0.0), pmax),
+                clamp(p0 + vec2(0.0, 1.0), vec2(0.0), pmax),
+                clamp(p0 + vec2(1.0, 1.0), vec2(0.0), pmax)
+            );
+            const float bw[4] = float[4](
+                (1.0 - pf.x) * (1.0 - pf.y), pf.x * (1.0 - pf.y),
+                (1.0 - pf.x) * pf.y,         pf.x * pf.y
+            );
+            vec3 h_diff = vec3(0.0);
+            vec3 h_spec_surf = vec3(0.0);
+            float hw = 0.0;
+            for (int i = 0; i < 4; ++i) {
+                const vec2 huv = (pts[i] + 0.5) * inv_h;
+                const uvec2 gbp = textureLod(usampler2D(tex_gbuf_prev, samp_point), huv, 0.0).rg;
+                float zp, gp;
+                vec3 Np;
+                uint lp;
+                if (!pt_unpack_gbuf(gbp, zp, Np, gp, lp)) {
+                    continue;
+                }
+                if (abs(zp - prev_z_exp) > max(prev_z_exp * 0.08, 0.14) || dot(N_c, Np) < 0.78) {
+                    continue;
+                }
+                const float w = bw[i];
+                h_diff += max(textureLod(sampler2D(tex_diff_prev, samp_point), huv, 0.0).rgb, vec3(0.0)) * w;
+                h_spec_surf += max(textureLod(sampler2D(tex_spec_prev, samp_point), huv, 0.0).rgb, vec3(0.0)) * w;
+                hw += w;
+            }
+            if (hw > 0.05) {
+                h_diff /= hw;
+                h_spec_surf /= hw;
+                const vec3 d_min = max(d_mean - d_std * 2.2, vec3(0.0));
+                const vec3 d_max = d_mean + d_std * 2.2 + vec3(0.02);
+                const vec3 h_d_clamped = clamp(h_diff, d_min, d_max);
+                out_diff = mix(h_d_clamped, cur_diff, 0.10);
+
+                // 2. Parallax Virtual-Hit Reprojection for Glossy Specular Reflections!
+                // Smooth mirrors reproject virtual reflection point `P_virt`; rough stone blends to surface.
+                vec3 h_spec = h_spec_surf;
+                if (gloss_c >= 0.45 && cur_hit_t > 0.25) {
+                    const vec3 V_dir = pt_safe_normalize(P_ws - cam_pos);
+                    const vec3 P_virt = P_ws + V_dir * min(cur_hit_t, 64.0);
+                    vec2 virt_uv;
+                    float virt_z;
+                    if (reproject_world_to_prev_uvz(P_virt, virt_uv, virt_z)) {
+                        const uvec2 gbv = textureLod(usampler2D(tex_gbuf_prev, samp_point), virt_uv, 0.0).rg;
+                        float zv, gv;
+                        vec3 Nv;
+                        uint lv;
+                        if (pt_unpack_gbuf(gbv, zv, Nv, gv, lv) &&
+                            abs(zv - prev_z_exp) <= max(prev_z_exp * 0.12, 0.22) &&
+                            dot(N_c, Nv) >= 0.85 && abs(gv - gloss_c) <= 0.22) {
+                            const vec3 hv = max(textureLod(sampler2D(tex_spec_prev, samp_linear),
+                                                           virt_uv, 0.0).rgb, vec3(0.0));
+                            const float mirror_w = smoothstep(0.45, 0.82, gloss_c);
+                            h_spec = mix(h_spec_surf, hv, mirror_w);
+                        }
+                    }
+                }
+                const vec3 s_min = max(s_mean - s_std * 2.4, vec3(0.0));
+                const vec3 s_max = s_mean + s_std * 2.4 + vec3(0.02);
+                const vec3 h_s_clamped = clamp(h_spec, s_min, s_max);
+                const float spec_alpha = spec_skipped ? 0.06 : mix(0.11, 0.18, gloss_c);
+                out_spec = mix(h_s_clamped, cur_spec, spec_alpha);
+            }
+        }
+    }
+
+    // Store source debug tag in `dst_diff_cur.a` (passes straight through A-Trous for Mode 5 X-Ray!)
+    // Store hit distance in `dst_spec_cur.a` for roughness-adaptive A-Trous weighting.
+    imageStore(dst_diff_cur, ivec2(px), vec4(max(out_diff, vec3(0.0)), src_tag));
+    imageStore(dst_spec_cur, ivec2(px), vec4(max(out_spec, vec3(0.0)), cur_hit_t));
+}

@@ -1,0 +1,689 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage PT-3B (v1.3.9-beta): Unified Multi-Bounce Path Tracer Primary Ray Shader (`VK_KHR_ray_query`).
+//
+// Executes per half-res pixel (`8x8` workgroups) combining:
+//   1. 1st-Bounce Cosine-Hemisphere Diffuse Ray (or 2-candidate Initial RIS on High) feeding
+//      `ReSTIR GI` (`gi_res_work[]`): evaluates Moon direct (w/ optional 2nd-bounce opaque shadow
+//      ray), 64 LDS Clustered Local Lights, Emissive hit radiance, AND live `VkRtRadianceHashGrid`
+//      (`PT-3A`) 2nd/3rd/infinite-bounce radiance lookup!
+//   2. 360-deg World Cache Feedback: subsampled 1st-bounce hits write directly into
+//      `VkRtRadianceHashGrid`'s `hg_accum[]` so even behind-camera rooms propagate multi-bounce GI!
+//   3. Glossy Specular Reflection Ray (`Heitz 2018 GGX VNDF`): replaces standalone RT Reflections
+//      with true multi-bounce GI reflections (reading `VkRtRadianceHashGrid` + Emissive + LDS
+//      lights + Moon shadow ray) and writes `(spec_rad, hit_t)` into `dst_raw_spec` for parallax
+//      virtual-hit temporal reprojection!
+//   4. Writes compact `RG32Uint` `dst_gbuf_cur` (`exact fp32 Z + oct16 N + gloss + lset`).
+//
+// Invariants:
+//   - Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & HDR10 safe.
+//   - Specialized on `constant_id = 7` (`kRtOmmActive`) for Ada hardware OMM traversal.
+//   - Strictly preserves Descriptor Set Contract `0 -> 1 [empty] -> 2 [Bindless]`.
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+precision highp float;
+precision highp int;
+
+#include "rt_common.glsl"
+#include "rt_pt_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct GpuClusteredLight {
+    vec4 pos_view_radius;      // +0x00: .xyz = View-space pos, .w = radius
+    vec4 pos_world_inv_r2;     // +0x10: .xyz = World-space pos, .w = 1/(r*r)
+    vec4 diff_color_spec_exp;  // +0x20: .rgb = diffuse color, .w = spec_power
+    vec4 spec_color_rim_scale; // +0x30: .rgb = specular color, .w = rim_scale
+    vec4 spot_dir_cos;         // +0x40: .xyz = spot axis (View), .w = cos(outer)
+    uvec4 meta;                // +0x50: [0]=type/flags/bucket/slot (bit 5 = muted)
+};
+
+struct RtTlasInstEntry {
+    vec4 row0;
+    vec4 row1;
+    vec4 row2;
+    uvec4 meta_as;
+};
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
+layout(set = 0, binding = 1, std430) readonly buffer RtMetaBuf {
+    RtInstanceMeta metas[];
+};
+layout(set = 0, binding = 2, std430) readonly buffer RtTlasInstBuf {
+    RtTlasInstEntry instances[];
+};
+layout(set = 0, binding = 3, std140) uniform RtPathTracerUbo {
+    vec4 cur_inv_view_row0;
+    vec4 cur_inv_view_row1;
+    vec4 cur_inv_view_row2;
+    vec4 cur_view_row0;
+    vec4 cur_view_row1;
+    vec4 cur_view_row2;
+    vec4 cur_proj;
+    vec4 prev_view_row0;
+    vec4 prev_view_row1;
+    vec4 prev_view_row2;
+    vec4 prev_proj;
+    vec4 jitter_inv_half;
+    vec4 prev_jitter_inv_full;
+    uvec4 dims;      // half_w, half_h, full_w, full_h
+    uvec4 params0;   // flags, frame_idx, light_count, dir_d0_dword_offset
+    uvec4 params1;   // fog_d0_dword_offset, max_local_lights, hash_cap_mask, spatial_taps
+    vec4 tunings0;   // max_ray_dist_m, spec_gloss_min, sky_scale, multi_bounce_gain
+    vec4 tunings1;   // firefly_diff, firefly_spec, temporal_m_max, spatial_radius_px
+    vec4 tunings2;   // cutout_max_dist_m, bounce_intensity, dark_floor, pad
+    uvec4 step_ctrl; // reserved, debug_mode, mode, pad
+} u;
+
+layout(set = 0, binding = 4) uniform texture2D tex_depth;
+layout(set = 0, binding = 5) uniform texture2D tex_normal;
+layout(set = 0, binding = 6) uniform texture2D tex_mat;
+layout(set = 0, binding = 7) uniform texture2D tex_g0;
+layout(set = 0, binding = 8) uniform texture2D tex_g2;
+layout(set = 0, binding = 9) uniform sampler samp_point;
+layout(set = 0, binding = 10, std430) readonly buffer ClusterLightsBuf {
+    GpuClusteredLight lights[];
+};
+layout(set = 0, binding = 11, std430) readonly buffer DirLightCbBuf {
+    uint data[];
+} dir_cb;
+layout(set = 0, binding = 12, std430) readonly buffer FogCbBuf {
+    uint data[];
+} fog_cb;
+layout(set = 0, binding = 13, std430) buffer HgKeysBuf {
+    uint hg_keys[];
+};
+layout(set = 0, binding = 14, std430) buffer HgAccumBuf {
+    uvec4 hg_accum[];
+};
+layout(set = 0, binding = 15, std430) readonly buffer HgResolvedBuf {
+    uvec4 hg_resolved[];
+};
+layout(set = 0, binding = 16, std430) writeonly buffer GiResWorkBuf {
+    GpuRestirGiReservoir gi_res_work[];
+};
+layout(set = 0, binding = 17, rgba16f) uniform writeonly image2D dst_raw_spec;
+layout(set = 0, binding = 18, rg32ui) uniform writeonly uimage2D dst_gbuf_cur;
+layout(set = 0, binding = 19, std430) buffer RtPtStatsBuf {
+    uint counters[8]; // [0]=diff_rays, [1]=spec_rays, [2]=hash_hits, [3]=hash_writes, [4]=sky_misses, [5]=spat_cfm, [6]=bounce_sh
+} stats_buf;
+
+layout(set = 2, binding = 0) uniform texture2D g_bindless_textures[];
+layout(set = 2, binding = 1) uniform sampler g_bindless_samplers[];
+layout(set = 2, binding = 2, std430) readonly buffer RtGpuMaterialTableBuf {
+    RtGpuMaterialEntry materials[];
+};
+
+#define BB_HG_ENABLE_READ
+#define BB_HG_ENABLE_WRITE
+#include "rt_hash_grid_common.glsl"
+
+shared vec4 sh_lpos[64];
+shared vec3 sh_lcol[64];
+shared uint sh_lcnt;
+shared uint sh_cnt[7];
+
+float safe_linear_z(float d_raw) {
+    const float denom = min(d_raw - u.cur_proj.z, -1e-8);
+    return u.cur_proj.w / denom;
+}
+
+vec3 view_to_world_pos(vec3 pos_v) {
+    const vec4 pv = vec4(pos_v, 1.0);
+    return vec3(dot(u.cur_inv_view_row0, pv),
+                dot(u.cur_inv_view_row1, pv),
+                dot(u.cur_inv_view_row2, pv));
+}
+
+vec3 xform_inst_pos(RtTlasInstEntry inst, vec3 p) {
+    const vec4 p4 = vec4(p, 1.0);
+    return vec3(dot(inst.row0, p4), dot(inst.row1, p4), dot(inst.row2, p4));
+}
+
+vec3 xform_inst_dir(RtTlasInstEntry inst, vec3 d) {
+    return vec3(dot(inst.row0.xyz, d), dot(inst.row1.xyz, d), dot(inst.row2.xyz, d));
+}
+
+vec3 dir_load_v3(uint dw) {
+    return vec3(uintBitsToFloat(dir_cb.data[dw]),
+                uintBitsToFloat(dir_cb.data[dw + 1u]),
+                uintBitsToFloat(dir_cb.data[dw + 2u]));
+}
+vec3 fog_load_v3(uint dw) {
+    return vec3(uintBitsToFloat(fog_cb.data[dw]),
+                uintBitsToFloat(fog_cb.data[dw + 1u]),
+                uintBitsToFloat(fog_cb.data[dw + 2u]));
+}
+
+void read_zone_lighting(uint lset, out vec3 L0_dir, out vec3 D0_col, out vec3 fog_sky_col) {
+    L0_dir = normalize(vec3(0.35, 0.78, -0.52));
+    D0_col = vec3(0.0);
+    fog_sky_col = vec3(0.045, 0.062, 0.095);
+
+    if ((u.params0.x & kPtFlagHasDirLight) != 0u) {
+        const uint sb1 = u.params0.w + lset * 72u;
+        const vec3 raw_l0 = dir_load_v3(sb1 + 0u);
+        if (dot(raw_l0, raw_l0) > 1e-6) {
+            L0_dir = pt_safe_normalize(raw_l0);
+            D0_col = clamp(dir_load_v3(sb1 + 16u), vec3(0.0), vec3(6.0));
+        }
+    }
+    if ((u.params0.x & kPtFlagHasFogCb) != 0u) {
+        const uint fb = u.params1.x + lset * 24u;
+        const vec3 fc1 = max(fog_load_v3(fb + 4u), vec3(0.0));
+        if (dot(fc1, fc1) > 1e-6) {
+            fog_sky_col = clamp(fc1, vec3(0.008), vec3(1.2));
+        }
+    }
+}
+
+vec3 reconstruct_geo_normal(vec2 uv, float dc, float zc, vec3 P_ws, vec3 V_ws, vec3 N_bump) {
+    const vec2 du = vec2(u.prev_jitter_inv_full.z, 0.0);
+    const vec2 dv = vec2(0.0, u.prev_jitter_inv_full.w);
+    const float dr = textureLod(sampler2D(tex_depth, samp_point), uv + du, 0.0).r;
+    const float dl = textureLod(sampler2D(tex_depth, samp_point), uv - du, 0.0).r;
+    const float dd = textureLod(sampler2D(tex_depth, samp_point), uv + dv, 0.0).r;
+    const float dt = textureLod(sampler2D(tex_depth, samp_point), uv - dv, 0.0).r;
+
+    const bool vr = (dr > 0.0 && dr < 0.99995);
+    const bool vl = (dl > 0.0 && dl < 0.99995);
+    const bool vd = (dd > 0.0 && dd < 0.99995);
+    const bool vt = (dt > 0.0 && dt < 0.99995);
+    const bool use_r = vr && (!vl || abs(dr - dc) <= abs(dl - dc));
+    const bool use_d = vd && (!vt || abs(dd - dc) <= abs(dt - dc));
+    const float dx = use_r ? dr : dl;
+    const float dy = use_d ? dd : dt;
+    if (!(dx > 0.0 && dx < 0.99995 && dy > 0.0 && dy < 0.99995)) {
+        return N_bump;
+    }
+    const float zx = safe_linear_z(dx);
+    const float zy = safe_linear_z(dy);
+    const float max_dz = max(zc * 0.035, 0.06);
+    if (abs(zx - zc) > max_dz || abs(zy - zc) > max_dz) {
+        return N_bump;
+    }
+    const vec2 uv_x = use_r ? (uv + du) : (uv - du);
+    const vec2 uv_y = use_d ? (uv + dv) : (uv - dv);
+    const vec2 ndcx = (uv_x - u.jitter_inv_half.xy) * 2.0 - 1.0;
+    const vec2 ndcy = (uv_y - u.jitter_inv_half.xy) * 2.0 - 1.0;
+    const vec3 Px = view_to_world_pos(vec3(ndcx.x * zx / u.cur_proj.x, ndcx.y * zx / u.cur_proj.y, zx));
+    const vec3 Py = view_to_world_pos(vec3(ndcy.x * zy / u.cur_proj.x, ndcy.y * zy / u.cur_proj.y, zy));
+    const vec3 e1 = use_r ? (Px - P_ws) : (P_ws - Px);
+    const vec3 e2 = use_d ? (Py - P_ws) : (P_ws - Py);
+    const vec3 c = cross(e1, e2);
+    const float cl2 = dot(c, c);
+    if (cl2 <= 1e-12) {
+        return N_bump;
+    }
+    vec3 ng = c * inversesqrt(cl2);
+    if (dot(ng, V_ws) < 0.0) {
+        ng = -ng;
+    }
+    return (dot(ng, N_bump) < 0.20) ? N_bump : ng;
+}
+
+vec3 clamp_above_geo(vec3 dir, vec3 N_geo, float min_nd) {
+    const float ndg = dot(dir, N_geo);
+    if (ndg < min_nd) {
+        return pt_safe_normalize(dir + N_geo * (min_nd + 0.02 - ndg));
+    }
+    return dir;
+}
+
+bool candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, float cand_t) {
+    const RtInstanceMeta m = metas[custom_idx];
+    if ((m.flags & RT_META_FLAG_CUTOUT) == 0u) {
+        return true;
+    }
+    if (cand_t > u.tunings2.x || (u.params0.x & kPtFlagHasBindless) == 0u ||
+        m.material_id == 0u || (m.flags & RT_META_FLAG_HAS_UV) == 0u) {
+        return true;
+    }
+    const uvec3 idx = rt_fetch_tri_indices(m, prim_id);
+    const vec3 bary = vec3(1.0 - bary_uv.x - bary_uv.y, bary_uv.x, bary_uv.y);
+    const vec2 uv0 = bary.x * rt_fetch_vtx_uv0(m, idx.x) +
+                     bary.y * rt_fetch_vtx_uv0(m, idx.y) +
+                     bary.z * rt_fetch_vtx_uv0(m, idx.z);
+    const RtGpuMaterialEntry mat = materials[m.material_id];
+    const uint diff_slot = rt_mat_tex_slot(mat, 0u);
+    const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
+    const uint safe_slot = (diff_slot < 32768u) ? diff_slot : 0u;
+    const vec2 uv_c = rt_xform_uv(mat.uv_scale01.xy, uv0);
+    const float mip_lod = clamp(log2(max(cand_t, 1.0)) * 0.75, 0.0, 4.0);
+    const float tex_a = textureLod(
+        sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx)]),
+        uv_c, mip_lod).a;
+    const float cutoff = (mat.alpha_cutoff > 1e-4) ? mat.alpha_cutoff : 0.35;
+    const float inst_alpha = float((m.mask_and_alpha >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
+    const float a = tex_a * max(inst_alpha, 0.001);
+    return (a > 0.0) && (a >= cutoff);
+}
+
+// Reconstructs world hit normal, Bindless albedo, and optional HDR emissive at a TLAS hit.
+void eval_hit_material(uint custom_idx, uint prim_id, vec2 bary_uv, vec3 ray_dir, float hit_t,
+                       bool is_spec_ray, out vec3 out_n_hit, out vec3 out_albedo,
+                       out vec3 out_emissive) {
+    const RtInstanceMeta m = metas[custom_idx];
+    const RtTlasInstEntry inst = instances[custom_idx];
+    const uvec3 idx = rt_fetch_tri_indices(m, prim_id);
+    const vec3 bary = vec3(1.0 - bary_uv.x - bary_uv.y, bary_uv.x, bary_uv.y);
+
+    const vec3 p0 = xform_inst_pos(inst, rt_fetch_vtx_pos(m, idx.x));
+    const vec3 p1 = xform_inst_pos(inst, rt_fetch_vtx_pos(m, idx.y));
+    const vec3 p2 = xform_inst_pos(inst, rt_fetch_vtx_pos(m, idx.z));
+    vec3 n_hit = pt_safe_normalize(cross(p1 - p0, p2 - p0));
+    if (dot(n_hit, -ray_dir) < 0.0) {
+        n_hit = -n_hit;
+    }
+    out_n_hit = n_hit;
+
+    out_albedo = vec3(0.28, 0.27, 0.26);
+    out_emissive = vec3(0.0);
+
+    if ((u.params0.x & kPtFlagHasBindless) != 0u && m.material_id != 0u) {
+        const RtGpuMaterialEntry mat = materials[m.material_id];
+        out_albedo = clamp(mat.albedo_scale.rgb, vec3(0.02), vec3(1.0));
+        if ((m.flags & RT_META_FLAG_HAS_UV) != 0u) {
+            const vec2 uv0 = bary.x * rt_fetch_vtx_uv0(m, idx.x) +
+                             bary.y * rt_fetch_vtx_uv0(m, idx.y) +
+                             bary.z * rt_fetch_vtx_uv0(m, idx.z);
+            const uint diff_slot = rt_mat_tex_slot(mat, 0u);
+            const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
+            if (diff_slot > 0u && diff_slot < 32768u) {
+                const vec2 uv_d = rt_xform_uv(mat.uv_scale01.xy, uv0);
+                const float lod = is_spec_ray ? clamp(log2(max(hit_t * 0.45, 1.0)), 0.0, 5.0)
+                                              : clamp(log2(max(hit_t * 1.1, 1.0)) + 1.0, 1.0, 6.0);
+                const vec3 tex_d = textureLod(
+                    sampler2D(g_bindless_textures[nonuniformEXT(diff_slot)],
+                              g_bindless_samplers[nonuniformEXT(samp_idx)]),
+                    uv_d, lod).rgb;
+                out_albedo = clamp(tex_d * mat.albedo_scale.rgb, vec3(0.01), vec3(1.0));
+            }
+            if ((m.flags & RT_META_FLAG_EMISSIVE) != 0u || (mat.flags & RT_MAT_FLAG_EMISSIVE) != 0u) {
+                const uint em_slot = rt_mat_tex_slot(mat, 10u);
+                if (em_slot > 0u && em_slot < 32768u) {
+                    const vec2 uv_e = rt_xform_uv(mat.uv_scale01.xy, uv0);
+                    const vec3 em_tex = max(textureLod(
+                        sampler2D(g_bindless_textures[nonuniformEXT(em_slot)],
+                                  g_bindless_samplers[nonuniformEXT(samp_idx)]),
+                        uv_e, 1.0).rgb, vec3(0.0));
+                    out_emissive = clamp(em_tex * 3.0, vec3(0.0), vec3(12.0));
+                }
+            }
+        }
+    }
+}
+
+// Shades a hit point `(P_hit, N_hit)` with Direct Moon (optional 2nd-bounce shadow ray),
+// 64 LDS Clustered local lights, Emissive emission, AND `VkRtRadianceHashGrid` infinite multi-bounce!
+vec3 shade_bounce_hit(vec3 P_hit, vec3 N_hit, vec3 ray_dir, float hit_t, vec3 raw_albedo,
+                      vec3 emissive_hit, vec3 L0_dir, vec3 D0_col, vec3 fog_sky_col,
+                      vec3 cam_pos, bool is_spec_ray, bool allow_shadow_ray,
+                      out bool out_hash_hit) {
+    out_hash_hit = false;
+    const vec3 bounce_alb = pt_calibrate_bounce_albedo(raw_albedo);
+
+    // 1. Direct Moon / Sun at bounce hit
+    vec3 direct = vec3(0.0);
+    vec3 spec_hit = vec3(0.0);
+    const float nl0 = max(dot(N_hit, L0_dir), 0.0);
+    if (nl0 > 0.02 && dot(D0_col, D0_col) > 1e-5) {
+        float vis0 = 1.0;
+        if (allow_shadow_ray && (u.params0.x & kPtFlagMoonShadowBounce) != 0u &&
+            (u.params0.x & kPtFlagSkipRayQuery) == 0u && hit_t < 36.0) {
+            rayQueryEXT sq;
+            const vec3 sh_orig = P_hit + N_hit * 0.06;
+            rayQueryInitializeEXT(sq, u_tlas,
+                                  gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                                  0x0Fu, sh_orig, rt_omm_ray_tmin(0.04), L0_dir, 48.0);
+            while (rayQueryProceedEXT(sq)) {}
+            atomicAdd(sh_cnt[6], 1u);
+            if (rayQueryGetIntersectionTypeEXT(sq, true) !=
+                gl_RayQueryCommittedIntersectionNoneEXT) {
+                vis0 = 0.0;
+            }
+        }
+        direct += D0_col * (nl0 * vis0);
+        if (is_spec_ray && vis0 > 0.5) {
+            const vec3 H0 = pt_safe_normalize(L0_dir - ray_dir);
+            const float nh = max(dot(N_hit, H0), 0.0);
+            const float nh2 = nh * nh;
+            const float nh4 = nh2 * nh2;
+            spec_hit += D0_col * (nh4 * nh4 * 0.22);
+        }
+    }
+
+    // 2. LDS-cached local clustered lights (top 64)
+    uint contrib = 0u;
+    for (uint li = 0u; li < sh_lcnt; ++li) {
+        const vec4 pw = sh_lpos[li];
+        const float inv_r2 = abs(pw.w);
+        const vec3 lv = pw.xyz - P_hit;
+        const float d2 = dot(lv, lv);
+        const float r_norm2 = d2 * inv_r2;
+        if (r_norm2 >= 1.0) {
+            continue;
+        }
+        const float inv_d = inversesqrt(max(d2, 1e-4));
+        const vec3 ld = lv * inv_d;
+        const float nl = max(dot(N_hit, ld), 0.0);
+        if (nl > 0.005) {
+            const float atten_lin = 1.0 - r_norm2;
+            const float atten = (atten_lin * atten_lin) / (1.0 + d2 * 0.22);
+            direct += sh_lcol[li] * (atten * nl);
+            if (is_spec_ray) {
+                const vec3 hl = pt_safe_normalize(ld - ray_dir);
+                const float nh = max(dot(N_hit, hl), 0.0);
+                const float nh4 = (nh * nh) * (nh * nh);
+                spec_hit += sh_lcol[li] * (atten * nh4 * nh4 * 0.16);
+            }
+            if (++contrib >= 8u) {
+                break;
+            }
+        }
+    }
+
+    // 3. Infinite Multi-Bounce Indirect at `P_hit` via PT-3A World-Space Radiance Hash Grid!
+    vec3 multi_bounce = vec3(0.0);
+    if ((u.params0.x & kPtFlagHasHashGridRead) != 0u) {
+        vec3 hg_rad;
+        uint hg_samp;
+        uint hg_tier;
+        if (hg_query_radiance(P_hit, N_hit, cam_pos, u.params1.z, hg_rad, hg_samp, hg_tier)) {
+            out_hash_hit = true;
+            atomicAdd(sh_cnt[2], 1u);
+            // Energy-conserving multi-bounce gain (strictly bounded < 1.0 -> zero runaway!)
+            const float mb_gain = clamp(u.tunings0.w, 0.0, 0.72);
+            multi_bounce = hg_rad * mb_gain;
+        } else {
+            // Cold-cache fallback on first 1-2 frames in a brand-new room (gentle hemisphere hint)
+            const float hemi = 0.35 + 0.65 * clamp(N_hit.y * 0.5 + 0.5, 0.0, 1.0);
+            multi_bounce = fog_sky_col * (0.28 * hemi * u.tunings0.z);
+        }
+    }
+
+    return bounce_alb * (direct + multi_bounce) + spec_hit + emissive_hit;
+}
+
+// Solid-angle normalized compact PtPhys fire/lantern glints along a specular reflection ray.
+vec3 eval_spec_bulb_glints(vec3 P_surf, vec3 R_ws, float hit_t, float rough) {
+    if (sh_lcnt == 0u) {
+        return vec3(0.0);
+    }
+    const float cone_ang = mix(0.036, 0.22, clamp(rough * rough, 0.0, 1.0));
+    const float max_t = min(hit_t, 42.0);
+    const float norm_e = 2.4 / (1.0 + rough * 2.5);
+    vec3 glints = vec3(0.0);
+    for (uint li = 0u; li < sh_lcnt; ++li) {
+        const vec4 pw = sh_lpos[li];
+        if (pw.w <= 0.0) {
+            continue; // Only compact physical PtPhys lights get direct bulb glints
+        }
+        const vec3 to_l = pw.xyz - P_surf;
+        const float t_proj = dot(to_l, R_ws);
+        if (t_proj > 0.14 && t_proj < max_t) {
+            const float gd2 = dot(to_l, to_l);
+            const float perp2 = max(gd2 - t_proj * t_proj, 0.0);
+            const float eff_r = 0.20 + t_proj * cone_ang;
+            const float norm2 = perp2 / (eff_r * eff_r);
+            if (norm2 < 1.0) {
+                const float spot = 1.0 - norm2;
+                const float falloff = 1.0 / (1.0 + 0.014 * t_proj * t_proj);
+                glints += sh_lcol[li] * (spot * spot * falloff * norm_e);
+            }
+        }
+    }
+    return glints;
+}
+
+// Traces one primary ray against `u_tlas` (`constant_id=7` OMM-aware alpha-cutout).
+bool trace_scene_ray(vec3 orig, vec3 dir, float max_t, out float out_t, out uint out_ci,
+                     out uint out_pi, out vec2 out_bary) {
+    out_t = max_t;
+    out_ci = 0u;
+    out_pi = 0u;
+    out_bary = vec2(0.0);
+    if ((u.params0.x & kPtFlagSkipRayQuery) != 0u) {
+        return false;
+    }
+    rayQueryEXT rq;
+    const uint rflags =
+        ((u.params0.x & kPtFlagCutoutOpaque) != 0u) ? gl_RayFlagsOpaqueEXT : gl_RayFlagsNoneEXT;
+    rayQueryInitializeEXT(rq, u_tlas, rflags, 0x0Fu, orig, rt_omm_ray_tmin(0.03), dir, max_t);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) ==
+            gl_RayQueryCandidateIntersectionTriangleEXT) {
+            const uint ci = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            const uint pi = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            const vec2 ba = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+            const float ct = rayQueryGetIntersectionTEXT(rq, false);
+            if (candidate_passes_cutout(ci, pi, ba, ct)) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        out_t = max(rayQueryGetIntersectionTEXT(rq, true), 0.02);
+        out_ci = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        out_pi = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        out_bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        return true;
+    }
+    return false;
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationIndex;
+    if (lid == 0u) {
+        sh_lcnt = 0u;
+    }
+    if (lid < 7u) {
+        sh_cnt[lid] = 0u;
+    }
+    barrier();
+
+    if ((u.params0.x & kPtFlagHasClusterLights) != 0u) {
+        const uint max_scan = min(min(u.params0.z, u.params1.y), 64u);
+        if (lid < max_scan) {
+            const uint lm0 = lights[lid].meta.x;
+            if ((lm0 & (1u << 5u)) == 0u) {
+                const uint slot = atomicAdd(sh_lcnt, 1u);
+                if (slot < 64u) {
+                    vec4 pw = lights[lid].pos_world_inv_r2;
+                    const bool allow_glint =
+                        (lm0 & 0xFu) == 0u && lights[lid].pos_view_radius.w <= 14.0;
+                    pw.w = allow_glint ? abs(pw.w) : -abs(pw.w);
+                    sh_lpos[slot] = pw;
+                    sh_lcol[slot] = clamp(lights[lid].diff_color_spec_exp.rgb, vec3(0.0), vec3(24.0));
+                }
+            }
+        }
+    }
+    barrier();
+
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x < u.dims.x && px.y < u.dims.y) {
+        const uint idx = px.y * u.dims.x + px.x;
+        const vec2 uv = (vec2(px) + 0.5) * u.jitter_inv_half.zw;
+        const float d_c = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
+
+        if (!(d_c > 0.0 && d_c < 0.99995)) {
+            PtGiReservoir empty_r;
+            empty_r.s.flags = 0u;
+            empty_r.M = 0.0;
+            gi_res_work[idx] = pt_pack_reservoir(empty_r);
+            imageStore(dst_raw_spec, ivec2(px), vec4(0.0));
+            imageStore(dst_gbuf_cur, ivec2(px), uvec4(0u));
+        } else {
+            const float z_c = safe_linear_z(d_c);
+            const vec2 ndc = (uv - u.jitter_inv_half.xy) * 2.0 - 1.0;
+            const vec3 P_vs = vec3(ndc.x * z_c / u.cur_proj.x, ndc.y * z_c / u.cur_proj.y, z_c);
+            const vec3 P_ws = view_to_world_pos(P_vs);
+            const vec3 cam_pos = vec3(u.cur_inv_view_row0.w, u.cur_inv_view_row1.w, u.cur_inv_view_row2.w);
+            const vec3 V_ws = pt_safe_normalize(cam_pos - P_ws);
+
+            const vec3 n_raw = textureLod(sampler2D(tex_normal, samp_point), uv, 0.0).rgb * 2.0 - 1.0;
+            vec3 N_ws = pt_safe_normalize(n_raw);
+            if (dot(N_ws, V_ws) < -0.1) {
+                N_ws = -N_ws;
+            }
+            const vec3 N_geo = reconstruct_geo_normal(uv, d_c, z_c, P_ws, V_ws, N_ws);
+            const float gloss_x = clamp(textureLod(sampler2D(tex_mat, samp_point), uv, 0.0).x, 0.0, 1.0);
+            const float lset_raw = clamp(textureLod(sampler2D(tex_g0, samp_point), uv, 0.0).w, 0.0, 1.0);
+            const uint lset = min(uint(lset_raw * 255.0 + 0.5), 63u);
+
+            imageStore(dst_gbuf_cur, ivec2(px),
+                       uvec4(pt_pack_gbuf(z_c, N_ws, gloss_x, lset), 0u, 0u));
+
+            vec3 L0_dir, D0_col, fog_sky_col;
+            read_zone_lighting(lset, L0_dir, D0_col, fog_sky_col);
+
+            const float bias = max(0.025, z_c * 0.0025);
+            const vec3 P_orig = P_ws + N_geo * bias;
+            const uint frame_idx = u.params0.y;
+            uint rng = pt_seed(px, frame_idx, 1u);
+
+            // =====================================================================
+            // 1. Diffuse 1st-Bounce Multi-Bounce Path (1 cand Low/Med, 2-cand RIS High)
+            // =====================================================================
+            const uint num_diff_cands = ((u.params0.x & kPtFlagTwoCandDiffRis) != 0u) ? 2u : 1u;
+            PtGiReservoir res;
+            res.s.pos_ws = vec3(0.0);
+            res.s.nrm_ws = vec3(0.0, 1.0, 0.0);
+            res.s.Lo = vec3(0.0);
+            res.s.hit_t = 0.0;
+            res.s.flags = 0u;
+            res.w_sum = 0.0;
+            res.W = 0.0;
+            res.M = 0.0;
+            float sel_p_hat = 0.0;
+
+            for (uint ci_cand = 0u; ci_cand < num_diff_cands; ++ci_cand) {
+                const vec2 xi = pt_blue_noise_2d(px, frame_idx, ci_cand);
+                const vec3 D_diff = clamp_above_geo(pt_sample_cosine_hemisphere(N_ws, xi), N_geo, 0.08);
+                atomicAdd(sh_cnt[0], 1u);
+
+                float hit_t;
+                uint hit_ci, hit_pi;
+                vec2 hit_bary;
+                PtGiSample cand;
+                if (trace_scene_ray(P_orig, D_diff, u.tunings0.x, hit_t, hit_ci, hit_pi, hit_bary)) {
+                    const vec3 P_hit = P_orig + D_diff * hit_t;
+                    vec3 N_hit, alb_hit, em_hit;
+                    eval_hit_material(hit_ci, hit_pi, hit_bary, D_diff, hit_t, false,
+                                      N_hit, alb_hit, em_hit);
+                    bool h_hit = false;
+                    const vec3 Lo = pt_compress_firefly(
+                        shade_bounce_hit(P_hit, N_hit, D_diff, hit_t, alb_hit, em_hit,
+                                         L0_dir, D0_col, fog_sky_col, cam_pos, false,
+                                         true, h_hit),
+                        u.tunings1.x);
+                    cand.pos_ws = P_hit;
+                    cand.nrm_ws = N_hit;
+                    cand.Lo = Lo;
+                    cand.hit_t = hit_t;
+                    cand.flags = kGiSampleFlagValid | (h_hit ? kGiSampleFlagHashHit : 0u);
+
+                    // 360-deg World Cache Feedback: inject 1/4 subsampled 1st-bounce hits into
+                    // `VkRtRadianceHashGrid` so behind-camera walls build multi-bounce GI!
+                    if (ci_cand == 0u && (u.params0.x & kPtFlagHasHashGridWrite) != 0u &&
+                        (((px.x + px.y + frame_idx) & 3u) == 0u)) {
+                        if (hg_insert_radiance(P_hit, N_hit, cam_pos, Lo, u.params1.z)) {
+                            atomicAdd(sh_cnt[3], 1u);
+                        }
+                    }
+                } else {
+                    const vec3 sky = pt_eval_sky_dome(D_diff, L0_dir, D0_col, fog_sky_col, u.tunings0.z);
+                    cand.pos_ws = D_diff;
+                    cand.nrm_ws = -D_diff;
+                    cand.Lo = sky;
+                    cand.hit_t = 1000.0;
+                    cand.flags = kGiSampleFlagValid | kGiSampleFlagSkyMiss;
+                    atomicAdd(sh_cnt[4], 1u);
+                }
+
+                // Exact ReSTIR GI (Ouyang et al. 2021):
+                // Integrand `f(w) = Lo * cos(theta) / pi`, target `p_hat = luma(Lo) * cos(theta)`,
+                // cosine-hemisphere proposal `q(w) = cos(theta) / pi` -> `w_i = p_hat / q = pi * luma(Lo)`.
+                const float ndl = max(dot(N_ws, D_diff), 0.05);
+                const float p_hat = max(pt_luma(cand.Lo) * ndl, 1e-4);
+                const float w_i = (p_hat / ndl) * kPtPi;
+                res.w_sum += w_i;
+                res.M += 1.0;
+                if (ci_cand == 0u || pt_rand01(rng) * res.w_sum < w_i) {
+                    res.s = cand;
+                    sel_p_hat = p_hat;
+                }
+            }
+            if ((res.s.flags & kGiSampleFlagValid) != 0u && sel_p_hat > 1e-6 && res.M > 0.0) {
+                res.W = clamp((res.w_sum / res.M) / sel_p_hat, 0.0, 32.0);
+            } else {
+                res.W = 0.0;
+            }
+            gi_res_work[idx] = pt_pack_reservoir(res);
+
+            // =====================================================================
+            // 2. Glossy Specular Reflection Ray (Heitz 2018 GGX VNDF + Hash Grid GI!)
+            // =====================================================================
+            const bool do_spec_checker = ((u.params0.x & kPtFlagCheckerSpec) != 0u);
+            const bool spec_parity_ok = !do_spec_checker || (((px.x + px.y + frame_idx) & 1u) == 0u);
+            vec3 spec_rad = vec3(0.0);
+            float spec_hit_t = 0.0;
+
+            if (gloss_x >= u.tunings0.y && spec_parity_ok) {
+                const float rough = clamp(1.0 - gloss_x, 0.03, 0.94);
+                const float alpha = clamp(rough * rough, 0.0025, 0.65);
+                const vec2 xi_s = pt_blue_noise_2d(px, frame_idx, 7u);
+                const vec3 H_ws = pt_sample_ggx_vndf(N_ws, V_ws, alpha, xi_s);
+                vec3 R_ws = reflect(-V_ws, H_ws);
+                if (dot(R_ws, N_geo) < 0.02) {
+                    R_ws = clamp_above_geo(reflect(-V_ws, N_geo), N_geo, 0.04);
+                }
+                atomicAdd(sh_cnt[1], 1u);
+
+                float s_t;
+                uint s_ci, s_pi;
+                vec2 s_bary;
+                if (trace_scene_ray(P_orig, R_ws, max(u.tunings0.x, 96.0), s_t, s_ci, s_pi, s_bary)) {
+                    const vec3 P_hit = P_orig + R_ws * s_t;
+                    vec3 N_hit, alb_hit, em_hit;
+                    eval_hit_material(s_ci, s_pi, s_bary, R_ws, s_t, true,
+                                      N_hit, alb_hit, em_hit);
+                    bool s_h_hit = false;
+                    const vec3 hit_col = shade_bounce_hit(
+                        P_hit, N_hit, R_ws, s_t, alb_hit, em_hit,
+                        L0_dir, D0_col, fog_sky_col, cam_pos, true,
+                        gloss_x >= 0.45, s_h_hit);
+                    spec_rad = pt_compress_firefly(
+                        hit_col + eval_spec_bulb_glints(P_ws, R_ws, s_t, rough), u.tunings1.y);
+                    spec_hit_t = s_t;
+                } else {
+                    const vec3 sky_s = pt_eval_sky_dome(R_ws, L0_dir, D0_col, fog_sky_col,
+                                                        u.tunings0.z * 1.15);
+                    spec_rad = pt_compress_firefly(
+                        sky_s + eval_spec_bulb_glints(P_ws, R_ws, 64.0, rough), u.tunings1.y);
+                    spec_hit_t = 100.0;
+                }
+            } else if (gloss_x >= u.tunings0.y && !spec_parity_ok) {
+                // Checkerboard skipped pixel on Low tier -> negative hit_t signals temporal fill
+                spec_hit_t = -1.0;
+            }
+            imageStore(dst_raw_spec, ivec2(px), vec4(max(spec_rad, vec3(0.0)), spec_hit_t));
+        }
+    }
+    barrier();
+
+    if (lid < 7u && sh_cnt[lid] > 0u) {
+        atomicAdd(stats_buf.counters[lid], sh_cnt[lid]);
+    }
+}

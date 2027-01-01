@@ -1949,6 +1949,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         &pipeline_cache);
     rt_hash_grid = std::make_unique<VkRtRadianceHashGrid>(
         instance, scheduler, runtime, *rt_accel, &pipeline_cache);
+    rt_path_tracer = std::make_unique<VkPathTracerPass>(
+        instance, scheduler, runtime, *rt_accel, rt_hash_grid.get(), bindless_registry.get(),
+        &pipeline_cache);
     rt_shadows = std::make_unique<VkRtShadowsPass>(
         instance, scheduler, *rt_accel, bindless_registry.get(), &pipeline_cache);
     rt_reflections = std::make_unique<VkRtReflectionsPass>(
@@ -4007,6 +4010,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         if (rt_hash_grid) {
             rt_hash_grid->ProcessFrameMaintenance();
+        }
+        if (rt_path_tracer) {
+            rt_path_tracer->ProcessFrameMaintenance();
         }
         if (rt_accel) {
             rt_accel->ProcessFrameMaintenance();
@@ -6877,6 +6883,63 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         proxy_h);
                 }
             }
+            const int rt_pt_mode =
+                (rt_path_tracer && rt_accel && rt_accel->IsHardwareSupported())
+                    ? BbSettings::EffectiveRtPathTracerMode()
+                    : 0;
+            if (rt_pt_mode > 0 && state.color_attachments[0].image_view &&
+                comp_img_count == 6u && native_ssr_inputs.valid &&
+                native_ssr_inputs.normal_view && native_ssr_inputs.gloss_view && camera_motion) {
+                const auto pt_cam = camera_motion->SnapshotForSsr();
+                if (pt_cam.valid) {
+                    ensure_color_ro(comp_ps_imgs[0], comp_ps_layouts[0]);
+                    ensure_color_ro(comp_ps_imgs[2], comp_ps_layouts[2]);
+                    for (u32 ci = 0u; ci < comp_img_count; ++ci) {
+                        if (comp_ps_imgs[ci] == native_ssr_inputs.normal_view) {
+                            native_ssr_inputs.normal_layout = comp_ps_layouts[ci];
+                        }
+                        if (comp_ps_imgs[ci] == native_ssr_inputs.gloss_view) {
+                            native_ssr_inputs.gloss_layout = comp_ps_layouts[ci];
+                        }
+                    }
+                    ensure_color_ro(native_ssr_inputs.normal_view, native_ssr_inputs.normal_layout,
+                                    native_ssr_inputs.img_ids[2], native_ssr_inputs.img_uids[2]);
+                    ensure_color_ro(native_ssr_inputs.gloss_view, native_ssr_inputs.gloss_layout,
+                                    native_ssr_inputs.img_ids[0], native_ssr_inputs.img_uids[0]);
+                    RtPathTracerFrameInputs pt_in{};
+                    pt_in.depth_view = comp_ps_imgs[1];
+                    pt_in.depth_layout = comp_ps_layouts[1];
+                    pt_in.normal_view = native_ssr_inputs.normal_view;
+                    pt_in.normal_layout = native_ssr_inputs.normal_layout;
+                    pt_in.mat_view = native_ssr_inputs.gloss_view;
+                    pt_in.mat_layout = native_ssr_inputs.gloss_layout;
+                    pt_in.g0_view = comp_ps_imgs[0];
+                    pt_in.g0_layout = comp_ps_layouts[0];
+                    pt_in.g2_view = comp_ps_imgs[2];
+                    pt_in.g2_layout = comp_ps_layouts[2];
+                    if (volfog_dir_capture_.valid && volfog_dir_capture_.ssbo1_info.buffer) {
+                        pt_in.dir_ssbo_info = volfog_dir_capture_.ssbo1_info;
+                        pt_in.dir_d0_dword_offset = volfog_dir_capture_.d0_dword_offset;
+                        pt_in.dir_valid = true;
+                    }
+                    if (ps_info_sort->buffers.size() >= 1u && !buffer_infos.empty() &&
+                        buffer_infos[0].buffer) {
+                        pt_in.fog_ssbo_info = buffer_infos[0];
+                        pt_in.fog_d0_dword_offset =
+                            static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
+                        pt_in.fog_valid = true;
+                    }
+                    pt_in.clustered_lights = clustered_light_pass.get();
+                    pt_in.cam = pt_cam;
+                    pt_in.bounce_intensity = BbSettings::EffectiveRtPathTracerIntensity();
+                    pt_in.debug_mode = BbSettings::EffectiveRtPathTracerDebugMode();
+                    (void)rt_path_tracer->Execute(cb0_img, state.color_attachments[0].image_view,
+                                                  pt_in, rt_pt_mode, proxy_img, proxy_w, proxy_h);
+                    InvalidateBoundGraphicsState();
+                    last_begin_memo_hit = false;
+                    begin_memo.valid = false;
+                }
+            }
             if (native_ssr_inputs.valid && state.color_attachments[0].image_view) {
                 const int rt_refl_mode =
                     (rt_reflections && rt_accel && rt_accel->IsHardwareSupported())
@@ -7126,8 +7189,10 @@ void Rasterizer::ScaleToTarget(const GraphicsPipeline* pipeline) {
             BbSettings::NativePostFxActive() ? 0x10u : 0x00u;
         const u8 align_sun_bit =
             BbSettings::EffectiveAlignSunMoon() ? 0x20u : 0x00u;
+        const u8 pt_strip_env_bit =
+            (BbSettings::EffectiveRtPathTracerMode() > 0) ? 0x40u : 0x00u;
         frame_mb_mask = static_cast<u8>((mb_cam & 0x3u) | ((mb_obj & 0x3u) << 2u) |
-                                        mb_native_bit | align_sun_bit);
+                                        mb_native_bit | align_sun_bit | pt_strip_env_bit);
         frame_baked_atten = BbSettings::EffectiveBakedLightmapAttenU8();
         frame_fx_mask_valid = true;
     }
@@ -7844,7 +7909,8 @@ void Rasterizer::MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline,
         (native_postfx && BbSettings::EffectiveSsgiPercent() > 0) ||
         (rt_gi && BbSettings::EffectiveRtGiMode() > 0) ||
         (rt_restir_di && BbSettings::EffectiveRtRestirDiMode() > 0) ||
-        (rt_hash_grid && rt_hash_grid->IsActiveThisFrame());
+        (rt_hash_grid && rt_hash_grid->IsActiveThisFrame()) ||
+        (rt_path_tracer && BbSettings::EffectiveRtPathTracerMode() > 0);
     const bool need_csm_nrm = Shader::Backend::SPIRV::NativeShadersEnabled();
     const bool need_clustered = clustered_light_pass_enabled_;
     if (!pipeline || (!need_ssr && !need_ssgi && !need_csm_nrm && !need_clustered) ||
@@ -10408,6 +10474,9 @@ void Rasterizer::NoteFrameStart() {
     }
     if (rt_hash_grid) {
         rt_hash_grid->OnFrameStart();
+    }
+    if (rt_path_tracer) {
+        rt_path_tracer->OnFrameStart();
     }
     if (rt_shadows) {
         rt_shadows->OnFrameStart();

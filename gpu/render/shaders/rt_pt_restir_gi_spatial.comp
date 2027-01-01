@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage PT-3B (v1.3.9-beta): Unbiased Bitterli (2022) Pairwise-MIS Spatial ReSTIR GI Reuse +
+// Opaque Confirmation Visibility Ray + Demodulated Diffuse Output.
+//
+// Reads temporally-merged neighbors from `gi_res_work[]`, applies exact solid-angle geometric
+// Jacobian + Pairwise MIS (zero corner fireflies / zero energy bias!), fires 1 fast opaque
+// confirmation visibility ray ONLY when a spatial neighbor wins (`is_sky == 0`, preventing thin-
+// wall light leaking), and writes:
+//   - `gi_res_hist[idx]`: final spatiotemporal reservoir for Frame N+1 temporal reuse!
+//   - `dst_raw_diff`: demodulated diffuse indirect irradiance `Lo * W` + source tag in `.a`.
+//
+// Strictly 0 `OpImageFetch`; specialized on `constant_id = 7` (`kRtOmmActive`).
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+
+precision highp float;
+precision highp int;
+
+#include "rt_pt_common.glsl"
+
+layout(constant_id = 7) const uint kRtOmmActive = 0u;
+float rt_omm_ray_tmin(float tmin) {
+    return (kRtOmmActive != 0u) ? tmin : (tmin + 1e-6);
+}
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
+layout(set = 0, binding = 1, std140) uniform RtPathTracerUbo {
+    vec4 cur_inv_view_row0;
+    vec4 cur_inv_view_row1;
+    vec4 cur_inv_view_row2;
+    vec4 cur_view_row0;
+    vec4 cur_view_row1;
+    vec4 cur_view_row2;
+    vec4 cur_proj;
+    vec4 prev_view_row0;
+    vec4 prev_view_row1;
+    vec4 prev_view_row2;
+    vec4 prev_proj;
+    vec4 jitter_inv_half;
+    vec4 prev_jitter_inv_full;
+    uvec4 dims;
+    uvec4 params0;
+    uvec4 params1;
+    vec4 tunings0;
+    vec4 tunings1;
+    vec4 tunings2;
+    uvec4 step_ctrl;
+} u;
+
+layout(set = 0, binding = 2) uniform utexture2D tex_gbuf_cur;
+layout(set = 0, binding = 3) uniform sampler samp_point;
+layout(set = 0, binding = 4, std430) readonly buffer GiResWorkBuf {
+    GpuRestirGiReservoir gi_res_work[];
+};
+layout(set = 0, binding = 5, std430) writeonly buffer GiResHistBuf {
+    GpuRestirGiReservoir gi_res_hist[];
+};
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D dst_raw_diff;
+layout(set = 0, binding = 7, std430) buffer RtPtStatsBuf {
+    uint counters[8];
+} stats_buf;
+
+shared uint sh_cfm_rays;
+
+vec3 view_to_world_pos(vec3 pos_v) {
+    const vec4 pv = vec4(pos_v, 1.0);
+    return vec3(dot(u.cur_inv_view_row0, pv),
+                dot(u.cur_inv_view_row1, pv),
+                dot(u.cur_inv_view_row2, pv));
+}
+
+vec3 reconstruct_pos_ws(uvec2 px, float z_lin) {
+    const vec2 uv = (vec2(px) + 0.5) * u.jitter_inv_half.zw;
+    const vec2 ndc = (uv - u.jitter_inv_half.xy) * 2.0 - 1.0;
+    return view_to_world_pos(vec3(ndc.x * z_lin / u.cur_proj.x,
+                                  ndc.y * z_lin / u.cur_proj.y, z_lin));
+}
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        sh_cfm_rays = 0u;
+    }
+    barrier();
+
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x < u.dims.x && px.y < u.dims.y) {
+        const uint idx = px.y * u.dims.x + px.x;
+        const vec2 uv = (vec2(px) + 0.5) * u.jitter_inv_half.zw;
+        const uvec2 gb_c = textureLod(usampler2D(tex_gbuf_cur, samp_point), uv, 0.0).rg;
+
+        float z_c, gloss_c;
+        vec3 N_c;
+        uint lset_c;
+        if (!pt_unpack_gbuf(gb_c, z_c, N_c, gloss_c, lset_c)) {
+            PtGiReservoir empty_r;
+            empty_r.s.flags = 0u;
+            empty_r.M = 0.0;
+            gi_res_hist[idx] = pt_pack_reservoir(empty_r);
+            imageStore(dst_raw_diff, ivec2(px), vec4(0.0, 0.0, 0.0, kPtSrcEmpty));
+        } else {
+            const vec3 P_c = reconstruct_pos_ws(px, z_c);
+            const PtGiReservoir r_c = pt_unpack_reservoir(gi_res_work[idx]);
+            const float p_cc = pt_gi_target_pdf(r_c.s, P_c, N_c);
+            const float M_c = max(r_c.M, 1.0);
+
+            const uint num_taps = clamp(u.params1.w, 0u, 4u);
+            const float rad_px = clamp(u.tunings1.w, 4.0, 22.0);
+            uint rng = pt_seed(px, u.params0.y, 43u);
+            const float base_ang = pt_rand01(rng) * 2.0 * kPtPi;
+
+            // Bitterli (2022) Pairwise MIS accumulation
+            float w_sum = 0.0;
+            float m_c_acc = 0.0;
+            float M_valid = M_c;
+            PtGiSample sel_s = r_c.s;
+            float sel_p = p_cc;
+            bool winner_is_neighbor = false;
+
+            const float inv_k = (num_taps > 0u) ? (1.0 / float(num_taps)) : 1.0;
+
+            for (uint t = 0u; t < num_taps; ++t) {
+                const float ang = base_ang + (float(t) + 0.5) * (2.0 * kPtPi * inv_k);
+                const float r_frac = 0.35 + 0.65 * sqrt(pt_rand01(rng));
+                const ivec2 off = ivec2(round(vec2(cos(ang), sin(ang)) * (rad_px * r_frac)));
+                const ivec2 npx_i = ivec2(px) + off;
+                if (npx_i.x < 0 || npx_i.y < 0 || npx_i.x >= int(u.dims.x) ||
+                    npx_i.y >= int(u.dims.y) || (off.x == 0 && off.y == 0)) {
+                    m_c_acc += inv_k;
+                    continue;
+                }
+                const uvec2 npx = uvec2(npx_i);
+                const vec2 nuv = (vec2(npx) + 0.5) * u.jitter_inv_half.zw;
+                const uvec2 gb_n = textureLod(usampler2D(tex_gbuf_cur, samp_point), nuv, 0.0).rg;
+                float z_n, gloss_n;
+                vec3 N_n;
+                uint lset_n;
+                if (!pt_unpack_gbuf(gb_n, z_n, N_n, gloss_n, lset_n) ||
+                    abs(z_n - z_c) > max(z_c * 0.10, 0.15) || dot(N_c, N_n) < 0.72) {
+                    m_c_acc += inv_k;
+                    continue;
+                }
+                const vec3 P_n = reconstruct_pos_ws(npx, z_n);
+                const PtGiReservoir r_n = pt_unpack_reservoir(gi_res_work[npx.y * u.dims.x + npx.x]);
+                if ((r_n.s.flags & kGiSampleFlagValid) == 0u || !(r_n.M > 0.0)) {
+                    m_c_acc += inv_k;
+                    continue;
+                }
+
+                const float M_n = min(r_n.M, 12.0);
+                const float J_n_to_c = pt_gi_jacobian(r_n.s, P_c, P_n);
+                const float p_nc = pt_gi_target_pdf(r_n.s, P_c, N_c) * J_n_to_c;
+                const float p_nn = max(pt_gi_target_pdf(r_n.s, P_n, N_n), 1e-6);
+
+                // Neighbor's pairwise MIS weight `m_n`
+                const float m_n = (p_nc > 1e-6)
+                                      ? ((M_n * p_nn) / max(M_n * p_nn + M_c * p_nc, 1e-7)) * inv_k
+                                      : 0.0;
+                const float w_n = m_n * p_nc * r_n.W;
+
+                // Canonical sample's reciprocal pairwise MIS share against neighbor `n`
+                const float J_c_to_n = pt_gi_jacobian(r_c.s, P_n, P_c);
+                const float p_cn = pt_gi_target_pdf(r_c.s, P_n, N_n) * J_c_to_n;
+                const float m_c_i =
+                    (p_cc > 1e-6) ? ((M_c * p_cc) / max(M_c * p_cc + M_n * p_cn, 1e-7)) : 1.0;
+                m_c_acc += m_c_i * inv_k;
+                M_valid += M_n;
+
+                if (w_n > 0.0) {
+                    w_sum += w_n;
+                    if (pt_rand01(rng) * w_sum < w_n) {
+                        sel_s = r_n.s;
+                        sel_p = pt_gi_target_pdf(r_n.s, P_c, N_c);
+                        winner_is_neighbor = true;
+                    }
+                }
+            }
+
+            // Add canonical sample with exact Pairwise MIS weight `m_c_acc`
+            const float w_c = max(m_c_acc, 0.0) * p_cc * r_c.W;
+            if (w_c > 0.0) {
+                w_sum += w_c;
+                if (pt_rand01(rng) * w_sum < w_c) {
+                    sel_s = r_c.s;
+                    sel_p = p_cc;
+                    winner_is_neighbor = false;
+                }
+            }
+
+            float final_W = (sel_p > 1e-6) ? clamp(w_sum / sel_p, 0.0, 32.0) : 0.0;
+
+            // Fast opaque confirmation visibility ray when a spatial neighbor won (blocks thin-wall leaks!)
+            if (winner_is_neighbor && final_W > 0.0 && (sel_s.flags & kGiSampleFlagValid) != 0u &&
+                (u.params0.x & kPtFlagSkipRayQuery) == 0u) {
+                const float bias = max(0.03, z_c * 0.0025);
+                const vec3 orig = P_c + N_c * bias;
+                vec3 rdir;
+                float rmax;
+                if ((sel_s.flags & kGiSampleFlagSkyMiss) != 0u) {
+                    rdir = pt_safe_normalize(sel_s.pos_ws);
+                    rmax = min(u.tunings0.x, 96.0);
+                } else {
+                    const vec3 to_s = sel_s.pos_ws - orig;
+                    const float d = length(to_s);
+                    rdir = to_s / max(d, 1e-4);
+                    rmax = max(d - 0.12, 0.04);
+                }
+                if (rmax > 0.05) {
+                    rayQueryEXT rq;
+                    rayQueryInitializeEXT(rq, u_tlas,
+                                          gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                                          0x0Fu, orig, rt_omm_ray_tmin(0.03), rdir, rmax);
+                    while (rayQueryProceedEXT(rq)) {}
+                    atomicAdd(sh_cfm_rays, 1u);
+                    if (rayQueryGetIntersectionTypeEXT(rq, true) !=
+                        gl_RayQueryCommittedIntersectionNoneEXT) {
+                        final_W = 0.0;
+                    }
+                }
+            }
+
+            // Store final spatiotemporal reservoir into `gi_res_hist[idx]` for next frame!
+            PtGiReservoir out_r;
+            out_r.s = sel_s;
+            out_r.W = final_W;
+            out_r.M = min(M_valid, clamp(u.tunings1.z, 2.0, 20.0));
+            out_r.w_sum = 0.0;
+            gi_res_hist[idx] = pt_pack_reservoir(out_r);
+
+            // Resolve unbiased demodulated diffuse irradiance: `f(w) * W = Lo * (cos(theta)/pi) * W`
+            vec3 irrad = vec3(0.0);
+            float src_tag = kPtSrcEmpty;
+            if ((sel_s.flags & kGiSampleFlagValid) != 0u && final_W > 0.0) {
+                const vec3 sel_dir = ((sel_s.flags & kGiSampleFlagSkyMiss) != 0u)
+                                         ? pt_safe_normalize(sel_s.pos_ws)
+                                         : pt_safe_normalize(sel_s.pos_ws - P_c);
+                const float sel_ndl = max(dot(N_c, sel_dir), 0.0);
+                irrad = pt_compress_firefly(sel_s.Lo * (sel_ndl * (1.0 / kPtPi) * final_W),
+                                            u.tunings1.x);
+                if ((sel_s.flags & kGiSampleFlagSkyMiss) != 0u) {
+                    src_tag = kPtSrcSkyDome;
+                } else if ((sel_s.flags & kGiSampleFlagHashHit) != 0u) {
+                    src_tag = kPtSrcHashBounce;
+                } else {
+                    src_tag = kPtSrcDirectHit;
+                }
+            }
+            imageStore(dst_raw_diff, ivec2(px), vec4(max(irrad, vec3(0.0)), src_tag));
+        }
+    }
+    barrier();
+
+    if (gl_LocalInvocationIndex == 0u && sh_cfm_rays > 0u) {
+        atomicAdd(stats_buf.counters[5], sh_cfm_rays);
+    }
+}

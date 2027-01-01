@@ -42,6 +42,7 @@
 #include "render/vk_rt_accel.h"
 #include "render/vk_rt_emissive_pool.h"
 #include "render/vk_rt_hash_grid.h"
+#include "render/vk_rt_path_tracer.h"
 #include "render/vk_rt_restir_di.h"
 #include "render/vk_rt_gi.h"
 #include "render/vk_rt_reflections.h"
@@ -2872,6 +2873,67 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                         }
                     }
                 }
+                {
+                    int pt_mode = BbSettings::EffectiveRtPathTracerMode();
+                    const char* pt_items[] = {
+                        BbSettings::MenuText("Off", "Выкл"),
+                        BbSettings::MenuText("Low (Half-Res 1B + Hash Read)",
+                                             "Низкий (1/2 Разр. 1 отскок + Хэш-кэш)"),
+                        BbSettings::MenuText("Medium (Half-Res 2B + Hash R/W + GGX)",
+                                             "Средний (1/2 Разр. 2 отскока + Хэш R/W + GGX)"),
+                        BbSettings::MenuText("High (2-Cand RIS + 2B Shadow + Hash R/W)",
+                                             "Высокий (2-Cand RIS + 2B Тени + Хэш R/W)"),
+                    };
+                    if (ImGui::Combo(
+                            BbSettings::MenuText("Test Path Tracer (PT-3B)##rt",
+                                                 "Тест Path Tracer (PT-3B)##rt"),
+                            &pt_mode, pt_items, 4)) {
+                        BbSettings::SetRtPathTracerMode(pt_mode);
+                    }
+                    Hint(BbSettings::MenuText(
+                        "Stage PT-3B Unified Multi-Bounce Path Tracer + ReSTIR GI (0.00 ms & 0 B "
+                        "VRAM when Off; not saved to ini). Automatically enables Align Sun/Moon, "
+                        "0% baked lightmaps + 0% flat specular IBL, ReSTIR DI Full Direct+Emissive, "
+                        "and Radiance Hash Grid while replacing separate RTAO, RT-GI, and RT Reflections.",
+                        "Этап PT-3B Единый многоотскоковый Path Tracer + ReSTIR GI (0.00 мс и 0 Б "
+                        "VRAM при Выкл; не сохраняется в ini). Автоматически включает Align Sun/Moon, "
+                        "0% запечки + 0% плоского IBL, ReSTIR DI и 3D Radiance Hash Grid, заменяя "
+                        "отдельные RTAO, RT-GI и RT Reflections."));
+                    if (pt_mode > 0) {
+                        int pt_dbg = BbSettings::EffectiveRtPathTracerDebugMode();
+                        const char* pt_dbg_items[] = {
+                            BbSettings::MenuText("Final", "Итоговый рендер"),
+                            BbSettings::MenuText("Split (Left: Direct Only | Right: Path Traced)",
+                                                 "Сплит (Слева: Только прямой | Справа: Path Tracing)"),
+                            BbSettings::MenuText("Indirect Diffuse GI Only",
+                                                 "Только непрямой Diffuse GI"),
+                            BbSettings::MenuText("Indirect Specular Reflections Only",
+                                                 "Только непрямые Specular отражения"),
+                            BbSettings::MenuText("Combined Indirect (Diffuse + Specular)",
+                                                 "Весь непрямой свет (Diffuse + Specular)"),
+                            BbSettings::MenuText("Multi-Bounce Source (Green=Hash, Blue=1B, Yel=Sky)",
+                                                 "Источник отскоков (Зел=Хэш, Син=1B, Жел=Небо)"),
+                        };
+                        if (ImGui::Combo(
+                                BbSettings::MenuText("Path Tracer Debug View##rt",
+                                                     "Отладка Path Tracer##rt"),
+                                &pt_dbg, pt_dbg_items, 6)) {
+                            BbSettings::SetRtPathTracerDebugMode(pt_dbg);
+                        }
+                        float pt_pct = BbSettings::EffectiveRtPathTracerIntensity() * 100.0f;
+                        ImGui::SetNextItemWidth(160.0f);
+                        if (ImGui::SliderFloat(
+                                BbSettings::MenuText("Path Tracer Bounce Intensity##rt",
+                                                     "Яркость отскоков PT##rt"),
+                                &pt_pct, 20.0f, 250.0f, "%.0f%%")) {
+                            BbSettings::SetRtPathTracerIntensity(pt_pct * 0.01f);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton(BbSettings::MenuText("100%##pt100", "100%##pt100"))) {
+                            BbSettings::SetRtPathTracerIntensity(1.0f);
+                        }
+                    }
+                }
             }
             if (rt_stats.active || rt_stats.TotalVramBytes() > 0u) {
                 const double vram_mib = static_cast<double>(rt_stats.TotalVramBytes()) / (1024.0 * 1024.0);
@@ -2964,6 +3026,19 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     rt_hg.TotalMs(), rt_hg.ms_inject, rt_hg.ms_resolve, rt_hg.active_cells,
                     rt_hg.capacity, rt_hg.OccupancyPct(), rt_hg.updated_cells, rt_hg.evicted_cells,
                     rt_hg.dropped_collisions, hg_mib);
+            }
+            const auto rt_pt = Vulkan::VkPathTracerPass::SnapshotStatsGlobal();
+            if (rt_pt.active || rt_pt.vram_bytes > 0u) {
+                const double pt_mib = static_cast<double>(rt_pt.vram_bytes) / (1024.0 * 1024.0);
+                const char* pt_tag = (rt_pt.mode >= 3u) ? "High" : (rt_pt.mode == 2u ? "Med" : "Low");
+                ImGui::TextDisabled(
+                    "RT Path Tracer [%s]: %.2f ms (Tr %.2f / RTp %.2f / RSp %.2f / DTp %.2f / "
+                    "AT %.2f / Cp %.2f) | Diff %u Spec %u (Hash %.0f%% Wr %u Cfm %u Sh2 %u) | VRAM: %.1f MiB",
+                    pt_tag, rt_pt.TotalMs(), rt_pt.ms_trace, rt_pt.ms_restir_temp,
+                    rt_pt.ms_restir_spat, rt_pt.ms_denoise_temp, rt_pt.ms_denoise_atrous,
+                    rt_pt.ms_composite, rt_pt.diff_rays, rt_pt.spec_rays, rt_pt.HashHitPct(),
+                    rt_pt.hash_writes, rt_pt.spatial_confirm_rays, rt_pt.bounce_shadow_rays,
+                    pt_mib);
             }
         }
         ImGui::Spacing();

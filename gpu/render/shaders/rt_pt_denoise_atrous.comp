@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage PT-3B (v1.3.9-beta): Unified Dual-Channel Joint-Bilateral A-Trous Denoiser.
+//
+// Filters BOTH Diffuse GI (`tex_diff_in -> dst_diff_out`) AND Roughness-Adaptive Glossy Specular
+// (`tex_spec_in -> dst_spec_out`) in a SINGLE shared compute dispatch (1x G-Buffer read instead
+// of 2x!). Mirror-sharp puddles keep tight narrow filter kernels so reflections stay razor-sharp,
+// while rough wet stone & diffuse GI receive smooth edge-preserving denoising.
+// Strictly 0 `OpImageFetch`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+precision highp float;
+precision highp int;
+
+#include "rt_pt_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform RtPathTracerUbo {
+    vec4 cur_inv_view_row0;
+    vec4 cur_inv_view_row1;
+    vec4 cur_inv_view_row2;
+    vec4 cur_view_row0;
+    vec4 cur_view_row1;
+    vec4 cur_view_row2;
+    vec4 cur_proj;
+    vec4 prev_view_row0;
+    vec4 prev_view_row1;
+    vec4 prev_view_row2;
+    vec4 prev_proj;
+    vec4 jitter_inv_half;
+    vec4 prev_jitter_inv_full;
+    uvec4 dims;
+    uvec4 params0;
+    uvec4 params1;
+    vec4 tunings0;
+    vec4 tunings1;
+    vec4 tunings2;
+    uvec4 step_ctrl;
+} u;
+
+layout(set = 0, binding = 1) uniform texture2D tex_diff_in;
+layout(set = 0, binding = 2) uniform texture2D tex_spec_in;
+layout(set = 0, binding = 3) uniform utexture2D tex_gbuf_cur;
+layout(set = 0, binding = 4) uniform sampler samp_point;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D dst_diff_out;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D dst_spec_out;
+
+layout(push_constant) uniform AtrousPush {
+    uint step_size;
+    uint pass_idx;
+    float phi_diff;
+    float phi_spec;
+} pc;
+
+void main() {
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x >= u.dims.x || px.y >= u.dims.y) {
+        return;
+    }
+
+    const vec2 inv_h = u.jitter_inv_half.zw;
+    const vec2 uv = (vec2(px) + 0.5) * inv_h;
+    const uvec2 gb_c = textureLod(usampler2D(tex_gbuf_cur, samp_point), uv, 0.0).rg;
+
+    float z_c, gloss_c;
+    vec3 N_c;
+    uint lset_c;
+    if (!pt_unpack_gbuf(gb_c, z_c, N_c, gloss_c, lset_c)) {
+        imageStore(dst_diff_out, ivec2(px), vec4(0.0));
+        imageStore(dst_spec_out, ivec2(px), vec4(0.0));
+        return;
+    }
+
+    const vec4 cd = textureLod(sampler2D(tex_diff_in, samp_point), uv, 0.0);
+    const vec4 cs = textureLod(sampler2D(tex_spec_in, samp_point), uv, 0.0);
+    const vec3 d_c = max(cd.rgb, vec3(0.0));
+    const vec3 s_c = max(cs.rgb, vec3(0.0));
+    const float ld_c = pt_luma(d_c);
+    const float ls_c = pt_luma(s_c);
+
+    // Mirror-sharp puddles (gloss >= 0.85) tighten specular blur on coarse passes (`step >= 2`)
+    const float rough_c = clamp(1.0 - gloss_c, 0.03, 0.96);
+    const float spec_radius_allow = smoothstep(0.06, 0.35, rough_c);
+    const bool filter_spec = (pc.step_size == 1u) || (spec_radius_allow > 0.12);
+
+    // Compact 3x3 cross + diagonal A-Trous kernel (9 taps = fast L1-resident compute)
+    const float kw[3] = float[3](0.25, 0.50, 0.25);
+    const float step_f = float(pc.step_size);
+    const float phi_d = max(pc.phi_diff * (0.25 + ld_c * 0.65), 0.06);
+    const float phi_s = max(pc.phi_spec * (0.20 + ls_c * 0.55) * mix(0.25, 1.0, rough_c), 0.04);
+
+    vec3 acc_d = d_c;
+    float wd_sum = 1.0;
+    vec3 acc_s = s_c;
+    float ws_sum = 1.0;
+
+    for (int oy = -1; oy <= 1; ++oy) {
+        for (int ox = -1; ox <= 1; ++ox) {
+            if (ox == 0 && oy == 0) {
+                continue;
+            }
+            const vec2 nuv = uv + vec2(float(ox), float(oy)) * (step_f * inv_h);
+            if (any(lessThan(nuv, vec2(0.0))) || any(greaterThanEqual(nuv, vec2(1.0)))) {
+                continue;
+            }
+            const uvec2 gb_n = textureLod(usampler2D(tex_gbuf_cur, samp_point), nuv, 0.0).rg;
+            float zn, gn;
+            vec3 Nn;
+            uint ln;
+            if (!pt_unpack_gbuf(gb_n, zn, Nn, gn, ln)) {
+                continue;
+            }
+            const float rel_dz = abs(zn - z_c) / max(z_c * 0.045, 0.08);
+            if (rel_dz > 3.2) {
+                continue;
+            }
+            const float nd = max(dot(N_c, Nn), 0.0);
+            if (nd < 0.60) {
+                continue;
+            }
+            const float k = kw[ox + 1] * kw[oy + 1];
+            const float w_geo = exp(-rel_dz * rel_dz * 1.4) * pow(nd, 16.0);
+
+            // Diffuse tap
+            const vec3 dn = max(textureLod(sampler2D(tex_diff_in, samp_point), nuv, 0.0).rgb, vec3(0.0));
+            const float w_ld = exp(-abs(pt_luma(dn) - ld_c) / phi_d);
+            const float wd = k * w_geo * w_ld;
+            acc_d += dn * wd;
+            wd_sum += wd;
+
+            // Specular tap (roughness & gloss edge-stopping!)
+            if (filter_spec) {
+                const float dg = abs(gn - gloss_c);
+                const float w_g = exp(-dg * dg * 48.0);
+                const float w_ns = pow(nd, mix(48.0, 12.0, rough_c));
+                const vec3 sn = max(textureLod(sampler2D(tex_spec_in, samp_point), nuv, 0.0).rgb, vec3(0.0));
+                const float w_ls = exp(-abs(pt_luma(sn) - ls_c) / phi_s);
+                const float ws = k * exp(-rel_dz * rel_dz * 1.8) * w_ns * w_g * w_ls *
+                                 ((pc.step_size == 1u) ? 1.0 : spec_radius_allow);
+                acc_s += sn * ws;
+                ws_sum += ws;
+            }
+        }
+    }
+
+    imageStore(dst_diff_out, ivec2(px), vec4(acc_d / max(wd_sum, 1e-6), cd.a));
+    imageStore(dst_spec_out, ivec2(px), vec4(acc_s / max(ws_sum, 1e-6), cs.a));
+}
