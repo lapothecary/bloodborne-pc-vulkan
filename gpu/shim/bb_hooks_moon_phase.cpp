@@ -148,8 +148,13 @@ constexpr std::size_t kRecentAlignedCount = 8u;
 std::array<RecentAlignedSlot, kRecentAlignedCount> g_sun_align_recent{};
 std::atomic<u32> g_sun_align_recent_cursor{0u};
 
+std::atomic<std::uint32_t> g_sun_align_stable_packed_map{0u};
+
 inline u32 ResolveActiveAreaIdForSunAlign() noexcept {
-    u32 packed = g_loc_packed_map.load(std::memory_order_relaxed);
+    u32 packed = g_sun_align_stable_packed_map.load(std::memory_order_relaxed);
+    if (packed == 0u) {
+        packed = g_loc_packed_map.load(std::memory_order_relaxed);
+    }
     if (packed == 0u) {
         packed = ReadCurrentPackedMapForHooks();
     }
@@ -496,6 +501,8 @@ bool NeedsVisualMoonPhaseTick() noexcept {
 void TickVisualMoonPhaseOnGameThread() noexcept {
     static bool was_loading_or_menu = true;
     static std::uint32_t last_packed_map = 0xFFFFFFFFu;
+    static std::uint32_t pending_seam_map = 0xFFFFFFFFu;
+    static int pending_seam_ticks = 0;
     static int applied_gparam_phase = -1; // effective visual phase 0..3 currently loaded in map
     static int last_moon_mode = BbSettings::MoonPhaseStoryDefault;
     static int last_fire_mode = BbSettings::DreamFireStoryDefault;
@@ -504,6 +511,7 @@ void TickVisualMoonPhaseOnGameThread() noexcept {
     static int tz_reload_wait_frames = 0;
     static std::uint64_t tz_reload_hits_before = 0ull;
     static int post_load_apply_ticks = 0;
+    static bool post_load_from_loading_screen = false;
     static int periodic_apply_ticks = 0;
 
     if (!g_moon_phase_hook_installed.load(std::memory_order_acquire)) {
@@ -536,10 +544,13 @@ void TickVisualMoonPhaseOnGameThread() noexcept {
                 : -1,
             std::memory_order_release);
         was_loading_or_menu = true;
+        pending_seam_map = 0xFFFFFFFFu;
+        pending_seam_ticks = 0;
         tz_reload_waiting = false;
         tz_reload_saw_busy = false;
         tz_reload_wait_frames = 0;
         post_load_apply_ticks = 0;
+        post_load_from_loading_screen = false;
         periodic_apply_ticks = 0;
         return;
     }
@@ -576,10 +587,34 @@ void TickVisualMoonPhaseOnGameThread() noexcept {
                                                                 : eff_sky_phase,
         std::memory_order_relaxed);
 
-    const bool entered_or_changed_map = was_loading_or_menu || (packed_map != last_packed_map);
+    // Debounce seamless adjacent-map seam oscillations (e.g. Tomb of Oedon m24_01 <-> Cathedral
+    // Ward m24_00 staircase where packed_map bounces 3x in 58 ms): require 20 stable ticks before
+    // treating a non-loading map ID flip as a real zone transition, and NEVER wipe StaticMeshRegistry
+    // on seamless walking (wiping StaticMeshRegistry mid-walk empties TLAS/GbufMDI and causes chaotic
+    // RT shadow/GI/reflection strobing + 15 ms hitches!).
+    bool seamless_map_changed = false;
+    if (!was_loading_or_menu && packed_map != last_packed_map) {
+        if (packed_map == pending_seam_map) {
+            if (++pending_seam_ticks >= 20) {
+                seamless_map_changed = true;
+                pending_seam_map = 0xFFFFFFFFu;
+                pending_seam_ticks = 0;
+            }
+        } else {
+            pending_seam_map = packed_map;
+            pending_seam_ticks = 1;
+        }
+    } else {
+        pending_seam_map = 0xFFFFFFFFu;
+        pending_seam_ticks = 0;
+    }
+
+    const bool entered_from_load = was_loading_or_menu;
+    const bool entered_or_changed_map = entered_from_load || seamless_map_changed;
     if (entered_or_changed_map) {
         was_loading_or_menu = false;
         last_packed_map = packed_map;
+        g_sun_align_stable_packed_map.store(packed_map, std::memory_order_relaxed);
         const int loaded_ov = g_moon_phase_last_loaded_phase.load(std::memory_order_relaxed);
         applied_gparam_phase = (loaded_ov >= 0 && loaded_ov <= 3) ? loaded_ov : real_story_phase;
         last_moon_mode = desired_moon;
@@ -591,20 +626,24 @@ void TickVisualMoonPhaseOnGameThread() noexcept {
             (desired_moon != BbSettings::MoonPhaseStoryDefault) ||
             (packed_map == BbMoonPhase::Vma::PackedMapHuntersDream &&
              desired_fire != BbSettings::DreamFireStoryDefault);
-        post_load_apply_ticks = any_override ? 65 : 0;
+        post_load_apply_ticks = any_override ? (entered_from_load ? 65 : 20) : 0;
+        post_load_from_loading_screen = entered_from_load;
         periodic_apply_ticks = 0;
         if (any_override && applied_gparam_phase == eff_gparam_phase) {
             const auto counts = ApplyVisualWorldOverrides(
                 packed_map, eff_sky_phase, eff_dream_sky_phase, desired_fire,
                 desired_moon != BbSettings::MoonPhaseStoryDefault,
                 desired_fire != BbSettings::DreamFireStoryDefault);
-            if (counts.sky_toggled > 0 || counts.obj_toggled > 0) {
-                Vulkan::StaticMeshRegistry::RequestAllEntitiesResyncGlobal();
+            if (entered_from_load) {
+                if (counts.obj_toggled > 0) {
+                    Vulkan::StaticMeshRegistry::RequestAllEntitiesResyncGlobal();
+                }
+                BbGoldenEngine::NoteDolStreamBurst(240u);
             }
-            BbGoldenEngine::NoteDolStreamBurst(240u);
             std::fprintf(stderr,
-                         "[bb-moon] Map enter: mode=%s dream_fire=%s eff_phase=%d map=0x%08x "
+                         "[bb-moon] Map enter (%s): mode=%s dream_fire=%s eff_phase=%d map=0x%08x "
                          "hook_hits=%llu sky_toggled=%d obj_toggled=%d sfx_toggled=%d fire_toggled=%d\n",
+                         entered_from_load ? "load" : "seam",
                          BbSettings::MoonPhaseOverrideIniValue(desired_moon),
                          BbSettings::DreamFireOverrideIniValue(desired_fire), eff_gparam_phase,
                          packed_map,
@@ -703,10 +742,12 @@ void TickVisualMoonPhaseOnGameThread() noexcept {
                 packed_map, eff_sky_phase, eff_dream_sky_phase, desired_fire,
                 desired_moon != BbSettings::MoonPhaseStoryDefault,
                 desired_fire != BbSettings::DreamFireStoryDefault);
-            if (counts.sky_toggled > 0 || counts.obj_toggled > 0) {
+            if (post_load_from_loading_screen && counts.obj_toggled > 0) {
                 Vulkan::StaticMeshRegistry::RequestAllEntitiesResyncGlobal();
             }
-            BbGoldenEngine::NoteDolStreamBurst(240u);
+            if (post_load_from_loading_screen) {
+                BbGoldenEngine::NoteDolStreamBurst(240u);
+            }
             periodic_apply_ticks = 0;
         }
     } else if (any_active_override && !tz_reload_waiting) {
