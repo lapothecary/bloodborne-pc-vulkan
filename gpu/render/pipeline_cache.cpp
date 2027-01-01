@@ -794,6 +794,12 @@ void PipelineCache::EnsurePrewarmDone() {
     }
 }
 
+void PipelineCache::WaitCompilerIdle() {
+    if (compiler) {
+        compiler->WaitIdle();
+    }
+}
+
 PipelineCache::~PipelineCache() {
     CancelAndJoinPrewarm();
     StopBackgroundAutoBake();
