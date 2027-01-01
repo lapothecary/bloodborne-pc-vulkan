@@ -86,8 +86,8 @@ inline constexpr u32 kRtReflDenoiseFlagQuarterAll = 1u << 5u; ///< Low: 2x2 Baye
 inline constexpr u32 kRtReflCompFlagSpecAo = 1u << 0u;
 inline constexpr u32 kRtReflCompFlagSplitRight = 1u << 1u; ///< Split debug: Left = Vanilla IBL | Right = RT Reflections
 
-/// Hard VRAM cap target for Stage 3B at 2560x1440 (`<= 120 MiB`).
-inline constexpr u64 kRtReflVramBudget1440pBytes = 120ull * 1024ull * 1024ull;
+/// Hard VRAM cap target for Stage 3B at 2560x1440 (`<= 148 MiB`, 100% zero-overflow OffHit queue).
+inline constexpr u64 kRtReflVramBudget1440pBytes = 148ull * 1024ull * 1024ull;
 
 /// Default minimum Bloodborne G-Buffer gloss thresholds for RT Reflections.
 /// Combined with the `tex_spec` F0 gate (`spec_score >= 0.24`), skips dark matte stone/brick walls
@@ -242,7 +242,8 @@ inline constexpr float kRtReflLowGlossMin = 0.52f;
 
 /// Computes exact Wavefront ray queue capacities for `(width, height)`:
 ///   - `ray_cap`: 100% zero-overflow capacity for all 2x1 checkerboard pixels (`(w+1)/2 * h`)
-///   - `off_cap`: compacted 16-byte `OffHitRecord` capacity (up to 262,144 off-screen hits @ 1440p)
+///   - `off_cap`: matches `ray_cap` 1:1 (100% zero-overflow even when 100% of a wet floor looks
+///     straight down at off-screen ceilings — eliminates random 16x16 tile overflow flashes!)
 [[nodiscard]] constexpr u32 ComputeRtReflRayListCap(u32 width, u32 height) noexcept {
     const u32 half_w = (width + 1u) >> 1u;
     const u32 cap = half_w * height;
@@ -250,11 +251,8 @@ inline constexpr float kRtReflLowGlossMin = 0.52f;
 }
 
 [[nodiscard]] constexpr u32 ComputeRtReflOffHitCap(u32 width, u32 height) noexcept {
-    const u32 q = ComputeRtReflRayListCap(width, height) >> 2u;
-    if (q < 16384u) {
-        return 16384u;
-    }
-    return (q > 262144u) ? 262144u : q;
+    const u32 cap = ComputeRtReflRayListCap(width, height);
+    return (cap > 16384u) ? cap : 16384u;
 }
 
 /// Computes exact image + Wavefront buffer VRAM footprint for `VkRtReflectionsPass` at `(w, h)`:

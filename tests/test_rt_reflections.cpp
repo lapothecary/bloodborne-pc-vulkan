@@ -120,14 +120,16 @@ static void TestPureCpuContractsAndBudget() {
         assert(ulen == 31u);
     }
 
-    // 4. Hard 1440p VRAM budget guard (`<= 120 MiB` with 100% 16-bit FP16 history)
+    // 4. Hard 1440p VRAM budget guard (`<= 148 MiB` with 100% zero-overflow OffHit queue)
+    assert(ComputeRtReflOffHitCap(2560u, 1440u) == ComputeRtReflRayListCap(2560u, 1440u));
     const u64 vram_1440p = EstimateRtReflVramBytes(2560u, 1440u);
     assert(vram_1440p > 100ULL * 1024ULL * 1024ULL);
     assert(vram_1440p <= kRtReflVramBudget1440pBytes);
 
     std::printf("[rt-reflections-test] Pure CPU ABI, env parser, packed aux & 1440p VRAM budget "
-                "(%.2f MiB <= 120 MiB) PASS\n",
-                static_cast<double>(vram_1440p) / (1024.0 * 1024.0));
+                "(%.2f MiB <= 148 MiB, off_cap=%u) PASS\n",
+                static_cast<double>(vram_1440p) / (1024.0 * 1024.0),
+                ComputeRtReflOffHitCap(2560u, 1440u));
 }
 
 static void CheckSpirvShader(const u32* words, size_t word_count, const char* name) {
