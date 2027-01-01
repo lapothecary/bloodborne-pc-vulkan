@@ -418,7 +418,8 @@ enum EffectsItemId : int {
     FxRtReflections = 21, ///< Hardware Ray-Traced Reflections (Off / Medium / High)
     FxRtGi = 22,          ///< Hardware RTAO + Hardware RT-GI (Off / Medium / High)
     FxRayTracing = 23,    ///< Unified Ray Tracing master preset (Off / Hybrid Low-Med-High / Custom)
-    TotalEffectsItems = 24,
+    FxDlssRr = 24,        ///< NVIDIA DLSS Ray Reconstruction toggle (shown when RTX RR supported)
+    TotalEffectsItems = 25,
 };
 inline bool IsEffectsLightSlider(int item_idx) noexcept {
     return item_idx >= FxPlayerLight && item_idx <= FxTorchLight;
@@ -441,6 +442,9 @@ inline int BuildVisibleEffectsList(int (&out)[TotalEffectsItems]) {
     int n = 0;
     // 1) Ray Tracing & Lighting (all 4 unified lighting pillars grouped contiguously right below Ray Tracing)
     out[n++] = FxRayTracing; // Unified Ray Tracing preset (Off / Hybrid Low-Med-High / Custom)
+    if (BbSettings::Get().dlss_rr_supported.load(std::memory_order_acquire)) {
+        out[n++] = FxDlssRr; // NVIDIA DLSS Ray Reconstruction (On/Off)
+    }
     out[n++] = FxSsao;       // Unified Ambient Occlusion (Off / Default / XeGTAO / VBAO / RTAO)
     out[n++] = FxDynShadows; // Unified Dynamic Shadows (Off / Default / Enhanced / RT Low-Med-High)
     out[n++] = FxSsr;        // Unified Reflections (Off / SSR Std-Ultra / RT Low-Med-High)
@@ -4647,6 +4651,10 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
      "Hardware Ray Tracing preset (Off / Hybrid / Path Tracing / Custom; auto-manages AO, Shadows, Reflections & GI)",
      "Пресет аппаратной трассировки лучей (Выкл / Гибрид / Path Tracing / Пользовательский; автоматически настраивает AO, тени, отражения и GI)",
      false},
+    {"DLSS Ray Reconstruction", "DLSS Реконструкция лучей",
+     "NVIDIA AI denoiser & ray reconstruction for Hybrid RT and Path Tracing (requires DLSS or DLAA)",
+     "AI-денойзер NVIDIA для гибридной трассировки и Path Tracing (требуется DLSS или DLAA)",
+     true},
 };
 
 inline int GetEffectsLightPercent(int item_idx) noexcept {
@@ -4709,6 +4717,7 @@ bool GetEffectsItemActive(int item_idx) {
     case FxRtReflections: return BbSettings::EffectiveRtReflectionsMode() > 0;
     case FxRtGi: return BbSettings::EffectiveGiUiIndex() > 0;
     case FxRayTracing: return BbSettings::EffectiveRtPreset() != BbSettings::Values::RtPresetOff;
+    case FxDlssRr: return s.dlss_ray_reconstruction.load(std::memory_order_relaxed);
     case FxHeatHaze: return s.fire_heat_haze.load();
     case FxFireFlicker: return s.realistic_fire_flicker.load();
     case FxCaStyle: return s.native_ca_mode.load() != 0;
@@ -4824,6 +4833,9 @@ void SetEffectsItemActive(int item_idx, bool active, bool commit = true) {
         case FxRayTracing:
             BbSettings::SetRtPreset(active ? BbSettings::Values::RtPresetHybridMedium
                                            : BbSettings::Values::RtPresetOff);
+            break;
+        case FxDlssRr:
+            s.dlss_ray_reconstruction.store(active, std::memory_order_relaxed);
             break;
         case FxHeatHaze: s.fire_heat_haze = active; break;
         case FxFireFlicker: s.realistic_fire_flicker = active; break;

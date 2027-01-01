@@ -23,6 +23,7 @@
 #include "bbgpu/shaders/rt_pt_restir_gi_spatial_comp.h"
 #include "bbgpu/shaders/rt_pt_restir_gi_temporal_comp.h"
 #include "bbgpu/shaders/rt_pt_trace_comp.h"
+#include "bbgpu/shaders/rt_pt_trace_spec_comp.h"
 #include "render/rt_path_tracer_types.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
@@ -110,6 +111,7 @@ int main() {
     TestPureCpuContracts();
 
     assert(ValidateSpirv("rt_pt_trace", RT_PT_TRACE_COMP, sizeof(RT_PT_TRACE_COMP)));
+    assert(ValidateSpirv("rt_pt_trace_spec", RT_PT_TRACE_SPEC_COMP, sizeof(RT_PT_TRACE_SPEC_COMP)));
     assert(ValidateSpirv("rt_pt_restir_gi_temporal", RT_PT_RESTIR_GI_TEMPORAL_COMP,
                          sizeof(RT_PT_RESTIR_GI_TEMPORAL_COMP)));
     assert(ValidateSpirv("rt_pt_restir_gi_spatial", RT_PT_RESTIR_GI_SPATIAL_COMP,

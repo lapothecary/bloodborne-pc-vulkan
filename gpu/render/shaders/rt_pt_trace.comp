@@ -111,10 +111,9 @@ layout(set = 0, binding = 15, std430) readonly buffer HgResolvedBuf {
 layout(set = 0, binding = 16, std430) writeonly buffer GiResWorkBuf {
     GpuRestirGiReservoir gi_res_work[];
 };
-layout(set = 0, binding = 17, rgba16f) uniform writeonly image2D dst_raw_spec;
-layout(set = 0, binding = 18, rg32ui) uniform writeonly uimage2D dst_gbuf_cur;
-layout(set = 0, binding = 19, std430) buffer RtPtStatsBuf {
-    uint counters[8]; // [0]=diff_rays, [1]=spec_rays, [2]=hash_hits, [3]=hash_writes, [4]=sky_misses, [5]=spat_cfm, [6]=bounce_sh
+layout(set = 0, binding = 17, rg32ui) uniform writeonly uimage2D dst_gbuf_cur;
+layout(set = 0, binding = 18, std430) buffer RtPtStatsBuf {
+    uint counters[8]; // [0]=diff_rays, [1]=spec_rays(spec pass), [2]=hash_hits, [3]=hash_writes, [4]=sky_misses, [5]=spat_cfm, [6]=bounce_sh
 } stats_buf;
 
 layout(set = 2, binding = 0) uniform texture2D g_bindless_textures[];
@@ -129,9 +128,8 @@ layout(set = 2, binding = 2, std430) readonly buffer RtGpuMaterialTableBuf {
 
 shared vec4 sh_lpos[128];
 shared vec3 sh_lcol[128];
-shared uint sh_glint_idx[32];
 shared uint sh_lcnt;
-shared uint sh_glint_cnt;
+shared uint sh_any_geo;
 shared uint sh_cnt[7];
 
 float safe_linear_z(float d_raw) {
@@ -271,9 +269,9 @@ bool candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, float 
     return (a > 0.0) && (a >= cutoff);
 }
 
-// Reconstructs world hit normal, Bindless albedo, and optional HDR emissive at a TLAS hit.
+// Reconstructs world hit normal, Bindless albedo, and optional HDR emissive at a diffuse TLAS hit.
 void eval_hit_material(uint custom_idx, uint prim_id, vec2 bary_uv, vec3 ray_dir, float hit_t,
-                       bool is_spec_ray, out vec3 out_n_hit, out vec3 out_albedo,
+                       out vec3 out_n_hit, out vec3 out_albedo,
                        out vec3 out_emissive, out bool out_hit_backface) {
     const RtInstanceMeta m = metas[custom_idx];
     const RtTlasInstEntry inst = instances[custom_idx];
@@ -304,8 +302,7 @@ void eval_hit_material(uint custom_idx, uint prim_id, vec2 bary_uv, vec3 ray_dir
             const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
             if (diff_slot > 0u && diff_slot < 32768u) {
                 const vec2 uv_d = rt_xform_uv(mat.uv_scale01.xy, uv0);
-                const float lod = is_spec_ray ? clamp(log2(max(hit_t * 0.45, 1.0)), 0.0, 5.0)
-                                              : clamp(log2(max(hit_t * 1.1, 1.0)) + 1.0, 1.0, 6.0);
+                const float lod = clamp(log2(max(hit_t * 1.1, 1.0)) + 1.0, 1.0, 6.0);
                 const vec3 tex_d = textureLod(
                     sampler2D(g_bindless_textures[nonuniformEXT(diff_slot)],
                               g_bindless_samplers[nonuniformEXT(samp_idx)]),
@@ -332,37 +329,34 @@ void eval_hit_material(uint custom_idx, uint prim_id, vec2 bary_uv, vec3 ray_dir
     }
 }
 
-// Shades a hit point `(P_hit, N_hit)` with Direct Moon (optional 2nd-bounce shadow ray),
+// Shades a diffuse bounce hit point `(P_hit, N_hit)` with Direct Moon (optional 2nd-bounce shadow),
 // up to 128 LDS Clustered local lights, Emissive emission, AND `VkRtRadianceHashGrid` multi-bounce!
-vec3 shade_bounce_hit(vec3 P_hit, vec3 N_hit, vec3 ray_dir, float hit_t, vec3 raw_albedo,
+vec3 shade_bounce_hit(vec3 P_hit, vec3 N_hit, float hit_t, vec3 raw_albedo,
                       vec3 emissive_hit, vec3 L0_dir, vec3 D0_col, vec3 fog_sky_col,
-                      vec3 cam_pos, bool is_spec_ray, bool allow_shadow_ray, bool hit_backface,
+                      vec3 cam_pos, bool allow_shadow_ray, bool hit_backface,
                       out bool out_hash_hit) {
     out_hash_hit = false;
     // Reject ultra-close backface self-intersections inside animated skinned/cloth meshes so
     // flipped inward normals never turn Hunter cloak/hood folds into bright white speckle lines!
-    if (!is_spec_ray && hit_backface && hit_t < 0.30) {
+    if (hit_backface && hit_t < 0.30) {
         return vec3(0.0);
     }
     const vec3 bounce_alb = pt_calibrate_bounce_albedo(raw_albedo);
 
     // 1. Direct Moon / Sun at bounce hit
     vec3 direct = vec3(0.0);
-    vec3 spec_hit = vec3(0.0);
     const float nl0 = max(dot(N_hit, L0_dir), 0.0);
     if (nl0 > 0.02 && dot(D0_col, D0_col) > 1e-5) {
         float vis0 = 1.0;
         const float moon_luma = pt_luma(bounce_alb * D0_col) * nl0;
-        const float sh2_max_hit_t = is_spec_ray ? 36.0 : 24.0;
         if (allow_shadow_ray && moon_luma > 0.006 &&
             (u.params0.x & kPtFlagMoonShadowBounce) != 0u &&
-            (u.params0.x & kPtFlagSkipRayQuery) == 0u && hit_t < sh2_max_hit_t) {
+            (u.params0.x & kPtFlagSkipRayQuery) == 0u && hit_t < 24.0) {
             rayQueryEXT sq;
             const vec3 sh_orig = P_hit + N_hit * 0.06;
-            const float sh2_ray_len = is_spec_ray ? 48.0 : 32.0;
             rayQueryInitializeEXT(sq, u_tlas,
                                   gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                                  0x0Fu, sh_orig, rt_omm_ray_tmin(0.04), L0_dir, sh2_ray_len);
+                                  0x0Fu, sh_orig, rt_omm_ray_tmin(0.04), L0_dir, 32.0);
             while (rayQueryProceedEXT(sq)) {}
             atomicAdd(sh_cnt[6], 1u);
             if (rayQueryGetIntersectionTypeEXT(sq, true) !=
@@ -371,16 +365,9 @@ vec3 shade_bounce_hit(vec3 P_hit, vec3 N_hit, vec3 ray_dir, float hit_t, vec3 ra
             }
         }
         direct += D0_col * (nl0 * vis0);
-        if (is_spec_ray && vis0 > 0.5) {
-            const vec3 H0 = pt_safe_normalize(L0_dir - ray_dir);
-            const float nh = max(dot(N_hit, H0), 0.0);
-            const float nh2 = nh * nh;
-            const float nh4 = nh2 * nh2;
-            spec_hit += D0_col * (nh4 * nh4 * 0.22);
-        }
     }
 
-    // 2. LDS-cached local clustered lights (top 64)
+    // 2. LDS-cached local clustered lights (up to 128)
     uint contrib = 0u;
     for (uint li = 0u; li < sh_lcnt; ++li) {
         const vec4 pw = sh_lpos[li];
@@ -398,12 +385,6 @@ vec3 shade_bounce_hit(vec3 P_hit, vec3 N_hit, vec3 ray_dir, float hit_t, vec3 ra
             const float atten_lin = 1.0 - r_norm2;
             const float atten = (atten_lin * atten_lin) / (1.0 + d2 * 0.22);
             direct += sh_lcol[li] * (atten * nl);
-            if (is_spec_ray) {
-                const vec3 hl = pt_safe_normalize(ld - ray_dir);
-                const float nh = max(dot(N_hit, hl), 0.0);
-                const float nh4 = (nh * nh) * (nh * nh);
-                spec_hit += sh_lcol[li] * (atten * nh4 * nh4 * 0.16);
-            }
             if (++contrib >= 8u) {
                 break;
             }
@@ -414,7 +395,7 @@ vec3 shade_bounce_hit(vec3 P_hit, vec3 N_hit, vec3 ray_dir, float hit_t, vec3 ra
     // Attenuate ultra-close diffuse self-crevice hits (< 35 cm) so animated cloth/armor creases
     // never pull bright world-cell radiance onto self-intersecting polygons.
     vec3 multi_bounce = vec3(0.0);
-    const float hg_dist_fade = is_spec_ray ? 1.0 : smoothstep(0.12, 0.38, hit_t);
+    const float hg_dist_fade = smoothstep(0.12, 0.38, hit_t);
     if ((u.params0.x & kPtFlagHasHashGridRead) != 0u && hg_dist_fade > 0.01) {
         vec3 hg_rad;
         uint hg_samp;
@@ -432,37 +413,7 @@ vec3 shade_bounce_hit(vec3 P_hit, vec3 N_hit, vec3 ray_dir, float hit_t, vec3 ra
         }
     }
 
-    return bounce_alb * (direct + multi_bounce) + spec_hit + emissive_hit;
-}
-
-// Solid-angle normalized compact PtPhys fire/lantern glints along a specular reflection ray.
-vec3 eval_spec_bulb_glints(vec3 P_surf, vec3 R_ws, float hit_t, float rough) {
-    const uint gcnt = min(sh_glint_cnt, 32u);
-    if (gcnt == 0u) {
-        return vec3(0.0);
-    }
-    const float cone_ang = mix(0.036, 0.22, clamp(rough * rough, 0.0, 1.0));
-    const float max_t = min(hit_t, 42.0);
-    const float norm_e = 2.4 / (1.0 + rough * 2.5);
-    vec3 glints = vec3(0.0);
-    for (uint gi = 0u; gi < gcnt; ++gi) {
-        const uint li = sh_glint_idx[gi];
-        const vec4 pw = sh_lpos[li];
-        const vec3 to_l = pw.xyz - P_surf;
-        const float t_proj = dot(to_l, R_ws);
-        if (t_proj > 0.14 && t_proj < max_t) {
-            const float gd2 = dot(to_l, to_l);
-            const float perp2 = max(gd2 - t_proj * t_proj, 0.0);
-            const float eff_r = 0.20 + t_proj * cone_ang;
-            const float norm2 = perp2 / (eff_r * eff_r);
-            if (norm2 < 1.0) {
-                const float spot = 1.0 - norm2;
-                const float falloff = 1.0 / (1.0 + 0.014 * t_proj * t_proj);
-                glints += sh_lcol[li] * (spot * spot * falloff * norm_e);
-            }
-        }
-    }
-    return glints;
+    return bounce_alb * (direct + multi_bounce) + emissive_hit;
 }
 
 // Traces one primary ray against `u_tlas` (`constant_id=7` OMM-aware alpha-cutout).
@@ -505,12 +456,39 @@ void main() {
     const uint lid = gl_LocalInvocationIndex;
     if (lid == 0u) {
         sh_lcnt = 0u;
-        sh_glint_cnt = 0u;
+        sh_any_geo = 0u;
     }
     if (lid < 7u) {
         sh_cnt[lid] = 0u;
     }
     barrier();
+
+    // Keep contiguous 8x4 per-warp spatial locality for G-Buffer fetches, BVH traversal, and
+    // HashGrid cache lines; early sky-tile skip avoids LDS light loading on pure-sky tiles.
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    const bool in_bounds = (px.x < u.dims.x && px.y < u.dims.y);
+    const uint idx = px.y * u.dims.x + px.x;
+    const vec2 uv = (vec2(px) + 0.5) * u.jitter_inv_half.zw;
+    float d_c = 1.0;
+    bool has_geo = false;
+    if (in_bounds) {
+        d_c = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
+        if (d_c > 0.0 && d_c < 0.99995) {
+            has_geo = true;
+            atomicOr(sh_any_geo, 1u);
+        } else {
+            PtGiReservoir empty_r;
+            empty_r.s.flags = 0u;
+            empty_r.M = 0.0;
+            gi_res_work[idx] = pt_pack_reservoir(empty_r);
+            imageStore(dst_gbuf_cur, ivec2(px), uvec4(0u));
+        }
+    }
+    barrier();
+
+    if (sh_any_geo == 0u) {
+        return;
+    }
 
     if ((u.params0.x & kPtFlagHasClusterLights) != 0u) {
         const uint max_scan = min(min(u.params0.z, u.params1.y), 128u);
@@ -519,222 +497,132 @@ void main() {
             if ((lm0 & (1u << 5u)) == 0u) {
                 const uint slot = atomicAdd(sh_lcnt, 1u);
                 if (slot < 128u) {
-                    vec4 pw = lights[li].pos_world_inv_r2;
-                    const bool allow_glint =
-                        (lm0 & 0xFu) == 0u && lights[li].pos_view_radius.w <= 14.0;
-                    pw.w = allow_glint ? abs(pw.w) : -abs(pw.w);
-                    sh_lpos[slot] = pw;
+                    sh_lpos[slot] = lights[li].pos_world_inv_r2;
                     sh_lcol[slot] = clamp(lights[li].diff_color_spec_exp.rgb, vec3(0.0), vec3(24.0));
-                    if (allow_glint) {
-                        const uint gslot = atomicAdd(sh_glint_cnt, 1u);
-                        if (gslot < 32u) {
-                            sh_glint_idx[gslot] = slot;
-                        }
-                    }
                 }
             }
         }
     }
     barrier();
 
-    // Keep contiguous 8x4 per-warp spatial locality for G-Buffer fetches, BVH traversal, and
-    // HashGrid cache lines; warp-aligned 8x4 checkerboard below achieves 100% Candidate-2 coherence
-    // without scattering lanes across stride-2 rows.
-    const uvec2 px = gl_GlobalInvocationID.xy;
-    if (px.x < u.dims.x && px.y < u.dims.y) {
-        const uint idx = px.y * u.dims.x + px.x;
-        const vec2 uv = (vec2(px) + 0.5) * u.jitter_inv_half.zw;
-        const float d_c = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
+    if (has_geo) {
+        const float z_c = safe_linear_z(d_c);
+        const vec2 ndc = (uv - u.jitter_inv_half.xy) * 2.0 - 1.0;
+        const vec3 P_vs = vec3(ndc.x * z_c / u.cur_proj.x, ndc.y * z_c / u.cur_proj.y, z_c);
+        const vec3 P_ws = view_to_world_pos(P_vs);
+        const vec3 cam_pos = vec3(u.cur_inv_view_row0.w, u.cur_inv_view_row1.w, u.cur_inv_view_row2.w);
+        const vec3 V_ws = pt_safe_normalize(cam_pos - P_ws);
 
-        if (!(d_c > 0.0 && d_c < 0.99995)) {
-            PtGiReservoir empty_r;
-            empty_r.s.flags = 0u;
-            empty_r.M = 0.0;
-            gi_res_work[idx] = pt_pack_reservoir(empty_r);
-            imageStore(dst_raw_spec, ivec2(px), vec4(0.0));
-            imageStore(dst_gbuf_cur, ivec2(px), uvec4(0u));
-        } else {
-            const float z_c = safe_linear_z(d_c);
-            const vec2 ndc = (uv - u.jitter_inv_half.xy) * 2.0 - 1.0;
-            const vec3 P_vs = vec3(ndc.x * z_c / u.cur_proj.x, ndc.y * z_c / u.cur_proj.y, z_c);
-            const vec3 P_ws = view_to_world_pos(P_vs);
-            const vec3 cam_pos = vec3(u.cur_inv_view_row0.w, u.cur_inv_view_row1.w, u.cur_inv_view_row2.w);
-            const vec3 V_ws = pt_safe_normalize(cam_pos - P_ws);
-
-            const vec3 n_raw = textureLod(sampler2D(tex_normal, samp_point), uv, 0.0).rgb * 2.0 - 1.0;
-            vec3 N_ws = pt_safe_normalize(n_raw);
-            if (dot(N_ws, V_ws) < -0.1) {
-                N_ws = -N_ws;
-            }
-            const vec3 N_geo = reconstruct_geo_normal(uv, d_c, z_c, P_ws, V_ws, N_ws);
-            const float gloss_x = clamp(textureLod(sampler2D(tex_mat, samp_point), uv, 0.0).x, 0.0, 1.0);
-            const float lset_raw = clamp(textureLod(sampler2D(tex_g0, samp_point), uv, 0.0).w, 0.0, 1.0);
-            const uint lset = min(uint(lset_raw * 255.0 + 0.5), 63u);
-
-            imageStore(dst_gbuf_cur, ivec2(px),
-                       uvec4(pt_pack_gbuf(z_c, N_ws, gloss_x, lset), 0u, 0u));
-
-            vec3 L0_dir, D0_col, fog_sky_col;
-            read_zone_lighting(lset, L0_dir, D0_col, fog_sky_col);
-
-            const float abs_ndv = clamp(abs(dot(N_geo, V_ws)), 0.0, 1.0);
-            const float graze_mul = mix(2.0, 1.0, smoothstep(0.10, 0.45, abs_ndv));
-            const float bias = max(0.030, z_c * 0.0028) * graze_mul;
-            const vec3 P_orig = P_ws + N_geo * bias;
-            const uint frame_idx = u.params0.y;
-            uint rng = pt_seed(px, frame_idx, 1u);
-
-            // =====================================================================
-            // 1. Diffuse 1st-Bounce Multi-Bounce Path
-            //    Low/Med: 1 spp + ReSTIR GI; High: workgroup-uniform 8x8 temporal checkerboard
-            //    2-cand Initial RIS (1.5 avg spp, 100% coherent across ALL 64 threads of the
-            //    workgroup -> zero warp divergence, zero final barrier() stall, and 100%
-            //    contiguous 8x4 spatial cache & BVH ray locality!).
-            // =====================================================================
-            const uint wg_parity = (gl_WorkGroupID.x ^ gl_WorkGroupID.y ^ frame_idx) & 1u;
-            const bool high_extra_cand =
-                ((u.params0.x & kPtFlagTwoCandDiffRis) != 0u) && (wg_parity == 0u);
-            const uint num_diff_cands = high_extra_cand ? 2u : 1u;
-            PtGiReservoir res;
-            res.s.pos_ws = vec3(0.0);
-            res.s.nrm_ws = vec3(0.0, 1.0, 0.0);
-            res.s.Lo = vec3(0.0);
-            res.s.hit_t = 0.0;
-            res.s.flags = 0u;
-            res.w_sum = 0.0;
-            res.W = 0.0;
-            res.M = 0.0;
-            float sel_p_hat = 0.0;
-
-            for (uint ci_cand = 0u; ci_cand < num_diff_cands; ++ci_cand) {
-                const vec2 xi = pt_blue_noise_2d(px, frame_idx, ci_cand);
-                const vec3 D_diff = clamp_above_geo(pt_sample_cosine_hemisphere(N_ws, xi), N_geo, 0.08);
-                atomicAdd(sh_cnt[0], 1u);
-
-                float hit_t;
-                uint hit_ci, hit_pi;
-                vec2 hit_bary;
-                PtGiSample cand;
-                if (trace_scene_ray(P_orig, D_diff, u.tunings0.x, hit_t, hit_ci, hit_pi, hit_bary)) {
-                    const vec3 P_hit = P_orig + D_diff * hit_t;
-                    vec3 N_hit, alb_hit, em_hit;
-                    bool hit_backface = false;
-                    eval_hit_material(hit_ci, hit_pi, hit_bary, D_diff, hit_t, false,
-                                      N_hit, alb_hit, em_hit, hit_backface);
-                    bool h_hit = false;
-                    const vec3 Lo = pt_compress_firefly(
-                        shade_bounce_hit(P_hit, N_hit, D_diff, hit_t, alb_hit, em_hit,
-                                         L0_dir, D0_col, fog_sky_col, cam_pos, false,
-                                         (ci_cand == 0u || hit_t < 16.0), hit_backface, h_hit),
-                        u.tunings1.x);
-                    cand.pos_ws = P_hit;
-                    cand.nrm_ws = N_hit;
-                    cand.Lo = Lo;
-                    cand.hit_t = hit_t;
-                    cand.flags = kGiSampleFlagValid | (h_hit ? kGiSampleFlagHashHit : 0u);
-
-                    // 360-deg World Cache Feedback: inject 1/4 subsampled 1st-bounce hits into
-                    // `VkRtRadianceHashGrid` (skip < 0.30 m self-hits / backfaces so character
-                    // cloaks never pollute static world radiance cells!).
-                    if (ci_cand == 0u && !hit_backface && hit_t >= 0.30 &&
-                        (u.params0.x & kPtFlagHasHashGridWrite) != 0u &&
-                        (((px.x + px.y + frame_idx) & 3u) == 0u)) {
-                        if (hg_insert_radiance(P_hit, N_hit, cam_pos, Lo, u.params1.z)) {
-                            atomicAdd(sh_cnt[3], 1u);
-                        }
-                    }
-                } else {
-                    const vec3 sky = pt_eval_sky_dome(D_diff, L0_dir, D0_col, fog_sky_col, u.tunings0.z);
-                    cand.pos_ws = D_diff;
-                    cand.nrm_ws = -D_diff;
-                    cand.Lo = sky;
-                    cand.hit_t = 1000.0;
-                    cand.flags = kGiSampleFlagValid | kGiSampleFlagSkyMiss;
-                    atomicAdd(sh_cnt[4], 1u);
-                }
-
-                // Exact ReSTIR GI (Ouyang et al. 2021):
-                // Integrand `f(w) = Lo * cos(theta) / pi`, target `p_hat = luma(Lo) * cos(theta)`,
-                // cosine-hemisphere proposal `q(w) = cos(theta) / pi` -> `w_i = p_hat / q = pi * luma(Lo)`.
-                // Clamping `ndl >= 0.12` and `W <= 12.0` prevents grazing-angle firefly spikes!
-                const float ndl = max(dot(N_ws, D_diff), 0.12);
-                const float p_hat = max(pt_luma(cand.Lo) * ndl, 1e-4);
-                const float w_i = (p_hat / ndl) * kPtPi;
-                res.w_sum += w_i;
-                res.M += 1.0;
-                if (ci_cand == 0u || pt_rand01(rng) * res.w_sum < w_i) {
-                    res.s = cand;
-                    sel_p_hat = p_hat;
-                }
-            }
-            if ((res.s.flags & kGiSampleFlagValid) != 0u && sel_p_hat > 1e-6 && res.M > 0.0) {
-                res.W = clamp((res.w_sum / res.M) / sel_p_hat, 0.0, 12.0);
-            } else {
-                res.W = 0.0;
-            }
-            gi_res_work[idx] = pt_pack_reservoir(res);
-
-            // =====================================================================
-            // 2. Glossy Specular Reflection Ray (Heitz 2018 GGX VNDF + Hash Grid GI!)
-            //    Skip matte cloth/clay/stone where Fresnel F_spec < 1.5% -> saves ~35-45% spec rays!
-            // =====================================================================
-            const bool do_spec_checker = ((u.params0.x & kPtFlagCheckerSpec) != 0u);
-            const bool spec_parity_ok = !do_spec_checker || (wg_parity == 0u);
-            // Bloodborne GBuffer0 (`tex_g0`) stores sqrt(F0) in UNORM -> F0 = tex_spec^2.
-            const vec3 tex_spec = max(textureLod(sampler2D(tex_g0, samp_point), uv, 0.0).rgb, vec3(0.0));
-            const float f0_peak = max(tex_spec.r, max(tex_spec.g, tex_spec.b));
-            const float om_nv = 1.0 - clamp(dot(N_ws, V_ws), 0.0, 1.0);
-            const float om2 = om_nv * om_nv;
-            const float fres_est = om2 * om2 * om_nv;
-            const float f_spec_peak =
-                f0_peak * f0_peak + (1.0 - f0_peak * f0_peak) * fres_est * (gloss_x * gloss_x);
-            const bool glossy_enough = (gloss_x >= u.tunings0.y) && (f_spec_peak >= 0.018);
-            vec3 spec_rad = vec3(0.0);
-            float spec_hit_t = 0.0;
-
-            if (glossy_enough && spec_parity_ok) {
-                const float rough = clamp(1.0 - gloss_x, 0.03, 0.94);
-                const float alpha = clamp(rough * rough, 0.0025, 0.65);
-                const vec2 xi_s = pt_blue_noise_2d(px, frame_idx, 7u);
-                const vec3 H_ws = pt_sample_ggx_vndf(N_ws, V_ws, alpha, xi_s);
-                vec3 R_ws = reflect(-V_ws, H_ws);
-                if (dot(R_ws, N_geo) < 0.02) {
-                    R_ws = clamp_above_geo(reflect(-V_ws, N_geo), N_geo, 0.04);
-                }
-                atomicAdd(sh_cnt[1], 1u);
-
-                float s_t;
-                uint s_ci, s_pi;
-                vec2 s_bary;
-                const float spec_max_t =
-                    mix(max(u.tunings0.x, 96.0), 32.0, smoothstep(0.30, 0.70, rough));
-                if (trace_scene_ray(P_orig, R_ws, spec_max_t, s_t, s_ci, s_pi, s_bary)) {
-                    const vec3 P_hit = P_orig + R_ws * s_t;
-                    vec3 N_hit, alb_hit, em_hit;
-                    bool s_backface = false;
-                    eval_hit_material(s_ci, s_pi, s_bary, R_ws, s_t, true,
-                                      N_hit, alb_hit, em_hit, s_backface);
-                    bool s_h_hit = false;
-                    const vec3 hit_col = shade_bounce_hit(
-                        P_hit, N_hit, R_ws, s_t, alb_hit, em_hit,
-                        L0_dir, D0_col, fog_sky_col, cam_pos, true,
-                        gloss_x >= 0.45, s_backface, s_h_hit);
-                    spec_rad = pt_compress_firefly(
-                        hit_col + eval_spec_bulb_glints(P_ws, R_ws, s_t, rough), u.tunings1.y);
-                    spec_hit_t = s_t;
-                } else {
-                    const vec3 sky_s = pt_eval_sky_dome(R_ws, L0_dir, D0_col, fog_sky_col,
-                                                        u.tunings0.z * 1.65);
-                    spec_rad = pt_compress_firefly(
-                        sky_s + eval_spec_bulb_glints(P_ws, R_ws, 64.0, rough), u.tunings1.y);
-                    spec_hit_t = 100.0;
-                }
-            } else if (glossy_enough && !spec_parity_ok) {
-                // Checkerboard skipped pixel on Low tier -> negative hit_t signals temporal fill
-                spec_hit_t = -1.0;
-            }
-            imageStore(dst_raw_spec, ivec2(px), vec4(max(spec_rad, vec3(0.0)), spec_hit_t));
+        const vec3 n_raw = textureLod(sampler2D(tex_normal, samp_point), uv, 0.0).rgb * 2.0 - 1.0;
+        vec3 N_ws = pt_safe_normalize(n_raw);
+        if (dot(N_ws, V_ws) < -0.1) {
+            N_ws = -N_ws;
         }
+        const vec3 N_geo = reconstruct_geo_normal(uv, d_c, z_c, P_ws, V_ws, N_ws);
+        const float gloss_x = clamp(textureLod(sampler2D(tex_mat, samp_point), uv, 0.0).x, 0.0, 1.0);
+        const float lset_raw = clamp(textureLod(sampler2D(tex_g0, samp_point), uv, 0.0).w, 0.0, 1.0);
+        const uint lset = min(uint(lset_raw * 255.0 + 0.5), 63u);
+
+        imageStore(dst_gbuf_cur, ivec2(px),
+                   uvec4(pt_pack_gbuf(z_c, N_ws, gloss_x, lset), 0u, 0u));
+
+        vec3 L0_dir, D0_col, fog_sky_col;
+        read_zone_lighting(lset, L0_dir, D0_col, fog_sky_col);
+
+        const float abs_ndv = clamp(abs(dot(N_geo, V_ws)), 0.0, 1.0);
+        const float graze_mul = mix(2.0, 1.0, smoothstep(0.10, 0.45, abs_ndv));
+        const float bias = max(0.030, z_c * 0.0028) * graze_mul;
+        const vec3 P_orig = P_ws + N_geo * bias;
+        const uint frame_idx = u.params0.y;
+        uint rng = pt_seed(px, frame_idx, 1u);
+
+        // =====================================================================
+        // 1st-Bounce Diffuse Multi-Bounce Path (Specular runs overlapped in rt_pt_trace_spec.comp)
+        //   Low/Med: 1 spp + ReSTIR GI; High: workgroup-uniform 8x8 temporal checkerboard
+        //   2-cand Initial RIS (1.5 avg spp, 0% divergence, 0% barrier stall, contiguous 8x4).
+        // =====================================================================
+        const uint wg_parity = (gl_WorkGroupID.x ^ gl_WorkGroupID.y ^ frame_idx) & 1u;
+        const bool high_extra_cand =
+            ((u.params0.x & kPtFlagTwoCandDiffRis) != 0u) && (wg_parity == 0u);
+        const uint num_diff_cands = high_extra_cand ? 2u : 1u;
+        PtGiReservoir res;
+        res.s.pos_ws = vec3(0.0);
+        res.s.nrm_ws = vec3(0.0, 1.0, 0.0);
+        res.s.Lo = vec3(0.0);
+        res.s.hit_t = 0.0;
+        res.s.flags = 0u;
+        res.w_sum = 0.0;
+        res.W = 0.0;
+        res.M = 0.0;
+        float sel_p_hat = 0.0;
+
+        for (uint ci_cand = 0u; ci_cand < num_diff_cands; ++ci_cand) {
+            const vec2 xi = pt_blue_noise_2d(px, frame_idx, ci_cand);
+            const vec3 D_diff = clamp_above_geo(pt_sample_cosine_hemisphere(N_ws, xi), N_geo, 0.08);
+            atomicAdd(sh_cnt[0], 1u);
+
+            float hit_t;
+            uint hit_ci, hit_pi;
+            vec2 hit_bary;
+            PtGiSample cand;
+            if (trace_scene_ray(P_orig, D_diff, u.tunings0.x, hit_t, hit_ci, hit_pi, hit_bary)) {
+                const vec3 P_hit = P_orig + D_diff * hit_t;
+                vec3 N_hit, alb_hit, em_hit;
+                bool hit_backface = false;
+                eval_hit_material(hit_ci, hit_pi, hit_bary, D_diff, hit_t,
+                                  N_hit, alb_hit, em_hit, hit_backface);
+                bool h_hit = false;
+                const vec3 Lo = pt_compress_firefly(
+                    shade_bounce_hit(P_hit, N_hit, hit_t, alb_hit, em_hit,
+                                     L0_dir, D0_col, fog_sky_col, cam_pos,
+                                     (ci_cand == 0u || hit_t < 16.0), hit_backface, h_hit),
+                    u.tunings1.x);
+                cand.pos_ws = P_hit;
+                cand.nrm_ws = N_hit;
+                cand.Lo = Lo;
+                cand.hit_t = hit_t;
+                cand.flags = kGiSampleFlagValid | (h_hit ? kGiSampleFlagHashHit : 0u);
+
+                // 360-deg World Cache Feedback: inject 1/4 subsampled 1st-bounce hits into
+                // `VkRtRadianceHashGrid` (skip < 0.30 m self-hits / backfaces so character
+                // cloaks never pollute static world radiance cells!).
+                if (ci_cand == 0u && !hit_backface && hit_t >= 0.30 &&
+                    (u.params0.x & kPtFlagHasHashGridWrite) != 0u &&
+                    (((px.x + px.y + frame_idx) & 3u) == 0u)) {
+                    if (hg_insert_radiance(P_hit, N_hit, cam_pos, Lo, u.params1.z)) {
+                        atomicAdd(sh_cnt[3], 1u);
+                    }
+                }
+            } else {
+                const vec3 sky = pt_eval_sky_dome(D_diff, L0_dir, D0_col, fog_sky_col, u.tunings0.z);
+                cand.pos_ws = D_diff;
+                cand.nrm_ws = -D_diff;
+                cand.Lo = sky;
+                cand.hit_t = 1000.0;
+                cand.flags = kGiSampleFlagValid | kGiSampleFlagSkyMiss;
+                atomicAdd(sh_cnt[4], 1u);
+            }
+
+            // Exact ReSTIR GI (Ouyang et al. 2021):
+            // Integrand `f(w) = Lo * cos(theta) / pi`, target `p_hat = luma(Lo) * cos(theta)`,
+            // cosine-hemisphere proposal `q(w) = cos(theta) / pi` -> `w_i = p_hat / q = pi * luma(Lo)`.
+            // Clamping `ndl >= 0.12` and `W <= 12.0` prevents grazing-angle firefly spikes!
+            const float ndl = max(dot(N_ws, D_diff), 0.12);
+            const float p_hat = max(pt_luma(cand.Lo) * ndl, 1e-4);
+            const float w_i = (p_hat / ndl) * kPtPi;
+            res.w_sum += w_i;
+            res.M += 1.0;
+            if (ci_cand == 0u || pt_rand01(rng) * res.w_sum < w_i) {
+                res.s = cand;
+                sel_p_hat = p_hat;
+            }
+        }
+        if ((res.s.flags & kGiSampleFlagValid) != 0u && sel_p_hat > 1e-6 && res.M > 0.0) {
+            res.W = clamp((res.w_sum / res.M) / sel_p_hat, 0.0, 12.0);
+        } else {
+            res.W = 0.0;
+        }
+        gi_res_work[idx] = pt_pack_reservoir(res);
     }
     barrier();
 

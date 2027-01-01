@@ -341,6 +341,18 @@ add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_pt_trace_comp.h
             ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_common.glsl
             ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_hash_grid_common.glsl VERBATIM)
 list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_pt_trace_comp.h)
+add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_pt_trace_spec_comp.h
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
+    COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0 -o ${OWN_SHADER_DIR}/rt_pt_trace_spec_comp.h
+            --vn RT_PT_TRACE_SPEC_COMP -I${CMAKE_CURRENT_SOURCE_DIR}/render/shaders
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_trace_spec.comp
+    COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OWN_SHADER_DIR}/rt_pt_trace_spec_comp.h"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_trace_spec.comp
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_pt_common.glsl
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_common.glsl
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_hash_grid_common.glsl VERBATIM)
+list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_pt_trace_spec_comp.h)
 add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_pt_restir_gi_temporal_comp.h
     COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
     COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0 -o ${OWN_SHADER_DIR}/rt_pt_restir_gi_temporal_comp.h

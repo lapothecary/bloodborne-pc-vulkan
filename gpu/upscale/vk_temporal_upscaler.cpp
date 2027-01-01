@@ -732,7 +732,15 @@ bool TemporalUpscaler::OnFrameStart() {
             const u32 active_rh = u32(BbSettings::Get().active_render_height.load());
             const u32 rw = active_rw > 0 ? active_rw : out_w;
             const u32 rh = active_rh > 0 ? active_rh : out_h;
-            frame_generation->WarmUp(rw, rh, out_w, out_h);
+            const bool hdr_out = BbSettings::Get().hdr_output.load(std::memory_order_relaxed);
+            const vk::Format warm_fmt =
+                (ui_format != vk::Format::eUndefined)
+                    ? ui_format
+                    : (hdr_out ? vk::Format::eA2B10G10R10UnormPack32 : vk::Format::eR8G8B8A8Unorm);
+            const bool warm_hdr =
+                (warm_fmt == vk::Format::eR16G16B16A16Sfloat) ||
+                (hdr_out && warm_fmt == vk::Format::eA2B10G10R10UnormPack32);
+            frame_generation->WarmUp(rw, rh, out_w, out_h, warm_fmt, warm_hdr);
         }
     }
     done_this_frame = false;
@@ -4594,7 +4602,9 @@ void TemporalUpscaler::CaptureFrameGenScene(vk::Image depth_image, vk::Format de
         .camera_far = 3000.0f,
         .vertical_fov = camera_motion.VerticalFov(),
         .reset = frame_reset,
-        .hdr = false,
+        .hdr = (ui_format == vk::Format::eR16G16B16A16Sfloat) ||
+               (BbSettings::Get().hdr_output.load(std::memory_order_relaxed) &&
+                ui_format == vk::Format::eA2B10G10R10UnormPack32),
         .camera_position = {},
         .camera_up = {},
         .camera_right = {},

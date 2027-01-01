@@ -236,14 +236,14 @@ void FrameGeneration::ResetHistory() {
 }
 
 void FrameGeneration::WarmUp(u32 render_width, u32 render_height, u32 width, u32 height,
-                             vk::Format format) {
+                             vk::Format format, bool hdr) {
     if (!Wanted() || render_width == 0 || render_height == 0 || width == 0 || height == 0) {
         return;
     }
     if (UseDlssg()) {
         Dlss* dlss = Dlss::Get();
         const Dlss::FgFeatureDesc desc{render_width, render_height, width, height, format, false,
-                                       false,        false};
+                                       false,        hdr};
         if (dlss && queued_dlssg_desc != desc) {
             scheduler.EndRendering();
             scheduler.Finish();
@@ -921,7 +921,12 @@ void FrameGeneration::Interpolate(vk::Image color, VAddr display) {
     dispatch.viewSpaceToMeters = 1.0f;
     dispatch.minLuminance = 0.0f;
     dispatch.maxLuminance = 1.0f;
-    dispatch.transferFunction = FFX_VK_PORTABLE_TRANSFER_FUNCTION_SRGB;
+    const FfxVkPortableTransferFunction fg_tf =
+        (scene.color_format == vk::Format::eR16G16B16A16Sfloat)
+            ? FFX_VK_PORTABLE_TRANSFER_FUNCTION_SCRGB
+            : (scene.hdr ? FFX_VK_PORTABLE_TRANSFER_FUNCTION_PQ
+                         : FFX_VK_PORTABLE_TRANSFER_FUNCTION_SRGB);
+    dispatch.transferFunction = fg_tf;
     dispatch.reset = reset ? VK_TRUE : VK_FALSE;
     dispatch.frameId = id;
 
@@ -965,7 +970,7 @@ void FrameGeneration::Interpolate(vk::Image color, VAddr display) {
     prepare.viewSpaceToMeters = 1.0f;
     prepare.minLuminance = 0.0f;
     prepare.maxLuminance = 1.0f;
-    prepare.transferFunction = FFX_VK_PORTABLE_TRANSFER_FUNCTION_SRGB;
+    prepare.transferFunction = fg_tf;
     prepare.cameraPosition = {scene.camera_position[0], scene.camera_position[1], scene.camera_position[2]};
     prepare.cameraUp = {scene.camera_up[0], scene.camera_up[1], scene.camera_up[2]};
     prepare.cameraRight = {scene.camera_right[0], scene.camera_right[1], scene.camera_right[2]};

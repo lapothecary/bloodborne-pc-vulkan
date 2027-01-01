@@ -2517,11 +2517,12 @@ int main() {
     assert(std::strcmp(BbSettings::RtPresetAutoLabel(BbSettings::Values::RtPresetPathHigh), "Auto: PT (High)") == 0);
     assert(BbSettings::EffectiveRtPathTracerMode() == 3);
     assert(BbSettings::EffectiveRtShadowsMode() == 3);
-    // Shadow Quality = Off suppresses Moon RT Shadows while keeping Path Tracing indirect active.
+    // P1-08: Path Tracing strips 100% of baked lightmaps, so Shadow Quality = Off is automatically
+    // elevated to Default (2) to keep Moon RT Shadows active and prevent indoor light flooding.
     s.shadow_quality.store(0, std::memory_order_relaxed);
     assert(BbSettings::EffectiveRtPathTracerMode() == 3);
-    assert(BbSettings::EffectiveRtShadowsMode() == 0);
-    assert(BbSettings::EffectiveDynamicShadowsMode() == 0);
+    assert(BbSettings::EffectiveShadowQuality() == 2);
+    assert(BbSettings::EffectiveRtShadowsMode() == 3);
     s.shadow_quality.store(2, std::memory_order_relaxed);
 
     // Persistence round-trip for Path Tracing: High
@@ -2861,6 +2862,20 @@ int main() {
         assert(!BbSettings::EffectiveDlssRrActive());
         BbSettings::SetRtReflectionsDebugMode(0);
         BbSettings::SetRtReflectionsMode(0);
+
+        // Batch 4 regression (P1-08): ShadowQuality=Off must NOT kill Moon RT Shadows under Path
+        // Tracing (0% baked lightmaps), while Hybrid RT still honors explicit ShadowQuality=Off.
+        s.shadow_quality = 0;
+        BbSettings::SetRtPreset(BbSettings::Values::RtPresetPathHigh);
+        assert(BbSettings::EffectiveShadowQuality() == 2);
+        assert(BbSettings::EffectiveRtShadowsMode() == 3);
+        BbSettings::SetRtPreset(BbSettings::Values::RtPresetHybridMedium);
+        assert(BbSettings::EffectiveShadowQuality() == 0);
+        assert(BbSettings::EffectiveRtShadowsMode() == 0);
+        BbSettings::SetRtPreset(BbSettings::Values::RtPresetOff);
+        assert(BbSettings::EffectiveShadowQuality() == 0);
+        assert(BbSettings::EffectiveRtShadowsMode() == 0);
+        s.shadow_quality = 2;
     }
 
     unlink(path);

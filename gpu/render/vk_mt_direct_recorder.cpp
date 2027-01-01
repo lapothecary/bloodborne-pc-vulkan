@@ -3348,7 +3348,7 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
     const bool dynamic_vertex_input = instance.IsVertexInputDynamicState();
     const u8 fx_mask = []() noexcept -> u8 {
         const auto& settings = BbSettings::Get();
-        const int sq = std::clamp(settings.shadow_quality.load(std::memory_order_relaxed), 0, 4);
+        const int sq = BbSettings::EffectiveShadowQuality();
         u8 m = 0;
         if (BbSettings::EffectiveAoMode() >= 2)                       m |= 0x01u;
         if (BbSettings::EffectiveContactShadows())                    m |= 0x02u;
@@ -3373,8 +3373,12 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
             std::clamp(settings.motion_blur_object.load(std::memory_order_relaxed), 0, 3));
         const u8 native_bit =
             BbSettings::NativePostFxActive() ? 0x10u : 0x00u;
+        // Release 2015 baked DOL1.w indoor roof occlusion (`tex_sh.z`) only when HW RT Moon
+        // Shadows covers the 0..172 m roof geometry; raster CSM fades at 13..18 m and leaks indoors.
         const u8 align_sun_bit =
-            BbSettings::EffectiveAlignSunMoon() ? 0x20u : 0x00u;
+            (BbSettings::EffectiveAlignSunMoon() && BbSettings::EffectiveRtShadowsMode() > 0)
+                ? 0x20u
+                : 0x00u;
         const u8 pt_strip_env_bit =
             (BbSettings::EffectiveRtPathTracerMode() > 0) ? 0x40u : 0x00u;
         return static_cast<u8>((cam & 0x3u) | ((obj & 0x3u) << 2u) | native_bit | align_sun_bit |

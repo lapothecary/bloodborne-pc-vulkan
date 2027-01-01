@@ -7239,7 +7239,7 @@ void Rasterizer::ScaleToTarget(const GraphicsPipeline* pipeline) {
     push_data.yoffset *= target_scale[1];
     if (!frame_fx_mask_valid) [[unlikely]] {
         const auto& settings = BbSettings::Get();
-        const int sq = std::clamp(settings.shadow_quality.load(std::memory_order_relaxed), 0, 4);
+        const int sq = BbSettings::EffectiveShadowQuality();
         u8 fx_mask = 0;
         if (BbSettings::EffectiveAoMode() >= 2)                       fx_mask |= 0x01u;
         if (BbSettings::EffectiveContactShadows())                    fx_mask |= 0x02u;

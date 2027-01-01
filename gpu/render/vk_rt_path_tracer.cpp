@@ -16,6 +16,7 @@
 #include "bbgpu/shaders/rt_pt_restir_gi_spatial_comp.h"
 #include "bbgpu/shaders/rt_pt_restir_gi_temporal_comp.h"
 #include "bbgpu/shaders/rt_pt_trace_comp.h"
+#include "bbgpu/shaders/rt_pt_trace_spec_comp.h"
 #include "common/logging/log.h"
 #include "render/pipeline_cache.h"
 #include "render/runtime.h"
@@ -317,19 +318,24 @@ void VkPathTracerPass::PollCompletedTimings() {
         slot.timing_pending = false;
 
         if (slot.stats_buf.mapped) {
+            constexpr u64 kStatsTotalBytes = 512u;
+            constexpr u64 kStatsSpecOffset = 256u;
             if (!slot.stats_buf.is_coherent) {
                 vmaInvalidateAllocation(instance_.GetAllocator(), slot.stats_buf.alloc, 0u,
-                                        sizeof(RtPathTracerGpuCounters));
+                                        kStatsTotalBytes);
             }
             RtPathTracerGpuCounters c{};
             std::memcpy(&c, slot.stats_buf.mapped, sizeof(c));
+            u32 spec_c[8]{};
+            std::memcpy(spec_c, static_cast<const u8*>(slot.stats_buf.mapped) + kStatsSpecOffset,
+                        sizeof(spec_c));
             stats_.diff_rays = c.diff_rays;
-            stats_.spec_rays = c.spec_rays;
-            stats_.hash_hits = c.hash_hits;
+            stats_.spec_rays = c.spec_rays + spec_c[0];
+            stats_.hash_hits = c.hash_hits + spec_c[1];
             stats_.hash_writes = c.hash_writes;
             stats_.sky_misses = c.sky_misses;
             stats_.spatial_confirm_rays = c.spatial_confirm_rays;
-            stats_.bounce_shadow_rays = c.bounce_shadow_rays;
+            stats_.bounce_shadow_rays = c.bounce_shadow_rays + spec_c[2];
         }
 
         if (slot.timing_pool) {
@@ -579,8 +585,8 @@ bool VkPathTracerPass::EnsureInitialized() {
     const auto cs = vk::ShaderStageFlagBits::eCompute;
     const auto fs = vk::ShaderStageFlagBits::eFragment;
 
-    // Trace Set 0 (20 bindings: 0..19)
-    const std::array<vk::DescriptorSetLayoutBinding, 20> b_tr{{
+    // Diffuse Trace Set 0 (19 bindings: 0..18)
+    const std::array<vk::DescriptorSetLayoutBinding, 19> b_tr{{
         {0u, vk::DescriptorType::eAccelerationStructureKHR, 1u, cs},
         {1u, vk::DescriptorType::eStorageBuffer, 1u, cs},
         {2u, vk::DescriptorType::eStorageBuffer, 1u, cs},
@@ -599,10 +605,30 @@ bool VkPathTracerPass::EnsureInitialized() {
         {15u, vk::DescriptorType::eStorageBuffer, 1u, cs},
         {16u, vk::DescriptorType::eStorageBuffer, 1u, cs},
         {17u, vk::DescriptorType::eStorageImage, 1u, cs},
-        {18u, vk::DescriptorType::eStorageImage, 1u, cs},
-        {19u, vk::DescriptorType::eStorageBuffer, 1u, cs},
+        {18u, vk::DescriptorType::eStorageBuffer, 1u, cs},
     }};
     trace_set0_dsl_ = make_dsl(b_tr.data(), static_cast<u32>(b_tr.size()));
+
+    // Specular Trace Set 0 (16 bindings: 0..15; read-only HashGrid, runs before Diffuse!)
+    const std::array<vk::DescriptorSetLayoutBinding, 16> b_sp{{
+        {0u, vk::DescriptorType::eAccelerationStructureKHR, 1u, cs},
+        {1u, vk::DescriptorType::eStorageBuffer, 1u, cs},
+        {2u, vk::DescriptorType::eStorageBuffer, 1u, cs},
+        {3u, vk::DescriptorType::eUniformBuffer, 1u, cs},
+        {4u, vk::DescriptorType::eSampledImage, 1u, cs},
+        {5u, vk::DescriptorType::eSampledImage, 1u, cs},
+        {6u, vk::DescriptorType::eSampledImage, 1u, cs},
+        {7u, vk::DescriptorType::eSampledImage, 1u, cs},
+        {8u, vk::DescriptorType::eSampler, 1u, cs},
+        {9u, vk::DescriptorType::eStorageBuffer, 1u, cs},
+        {10u, vk::DescriptorType::eStorageBuffer, 1u, cs},
+        {11u, vk::DescriptorType::eStorageBuffer, 1u, cs},
+        {12u, vk::DescriptorType::eStorageBuffer, 1u, cs},
+        {13u, vk::DescriptorType::eStorageBuffer, 1u, cs},
+        {14u, vk::DescriptorType::eStorageImage, 1u, cs},
+        {15u, vk::DescriptorType::eStorageBuffer, 1u, cs},
+    }};
+    spec_trace_set0_dsl_ = make_dsl(b_sp.data(), static_cast<u32>(b_sp.size()));
 
     // ReSTIR GI Temporal Set 0 (7 bindings: 0..6, binding 6 = per-vertex RG32UI Character Motion)
     const std::array<vk::DescriptorSetLayoutBinding, 7> b_rt{{
@@ -674,21 +700,22 @@ bool VkPathTracerPass::EnsureInitialized() {
     comp_set0_dsl_ = make_dsl(b_cp.data(), static_cast<u32>(b_cp.size()));
     empty_set1_dsl_ = make_dsl(nullptr, 0u);
 
-    if (!trace_set0_dsl_ || !restir_temp_set0_dsl_ || !restir_spat_set0_dsl_ ||
-        !denoise_temp_set0_dsl_ || !atrous_set0_dsl_ || !comp_set0_dsl_ || !empty_set1_dsl_) {
+    if (!trace_set0_dsl_ || !spec_trace_set0_dsl_ || !restir_temp_set0_dsl_ ||
+        !restir_spat_set0_dsl_ || !denoise_temp_set0_dsl_ || !atrous_set0_dsl_ ||
+        !comp_set0_dsl_ || !empty_set1_dsl_) {
         init_failed_ = true;
         return false;
     }
 
     // 3. Descriptor Pool & Ring Descriptor Sets
-    const u32 max_sets = kFramesInFlight * 9u + 2u;
+    const u32 max_sets = kFramesInFlight * 10u + 2u;
     const std::array<vk::DescriptorPoolSize, 6> psizes{{
-        {vk::DescriptorType::eAccelerationStructureKHR, kFramesInFlight * 2u},
-        {vk::DescriptorType::eUniformBuffer, kFramesInFlight * 7u},
-        {vk::DescriptorType::eStorageBuffer, kFramesInFlight * 18u},
-        {vk::DescriptorType::eSampledImage, kFramesInFlight * 46u},
+        {vk::DescriptorType::eAccelerationStructureKHR, kFramesInFlight * 3u},
+        {vk::DescriptorType::eUniformBuffer, kFramesInFlight * 8u},
+        {vk::DescriptorType::eStorageBuffer, kFramesInFlight * 26u},
+        {vk::DescriptorType::eSampledImage, kFramesInFlight * 52u},
         {vk::DescriptorType::eStorageImage, kFramesInFlight * 12u},
-        {vk::DescriptorType::eSampler, kFramesInFlight * 14u},
+        {vk::DescriptorType::eSampler, kFramesInFlight * 16u},
     }};
     auto [pr, pool] = dev.createDescriptorPoolUnique({
         .maxSets = max_sets,
@@ -713,6 +740,7 @@ bool VkPathTracerPass::EnsureInitialized() {
     for (u32 i = 0u; i < kFramesInFlight; ++i) {
         auto& sl_ref = ring_[i];
         sl_ref.trace_set0 = alloc_set(*trace_set0_dsl_);
+        sl_ref.spec_trace_set0 = alloc_set(*spec_trace_set0_dsl_);
         sl_ref.restir_temp_set0 = alloc_set(*restir_temp_set0_dsl_);
         sl_ref.restir_spat_set0 = alloc_set(*restir_spat_set0_dsl_);
         sl_ref.denoise_temp_set0 = alloc_set(*denoise_temp_set0_dsl_);
@@ -744,6 +772,7 @@ bool VkPathTracerPass::EnsurePipelines() {
     const vk::DescriptorSetLayout set2_l =
         (bindless_ && bindless_->IsAvailable()) ? bindless_->SetLayout() : *fallback_set2_dsl_;
     const std::array<vk::DescriptorSetLayout, 3> tr_dsls{*trace_set0_dsl_, *empty_set1_dsl_, set2_l};
+    const std::array<vk::DescriptorSetLayout, 3> sp_dsls{*spec_trace_set0_dsl_, *empty_set1_dsl_, set2_l};
     auto make_pl = [&](const vk::DescriptorSetLayout* dsls, u32 nd,
                        const vk::PushConstantRange* pc = nullptr) {
         auto [r, pl] = dev.createPipelineLayoutUnique({
@@ -766,13 +795,15 @@ bool VkPathTracerPass::EnsurePipelines() {
                                        sizeof(RtPathTracerCompPush)};
 
     trace_pipe_layout_ = make_pl(tr_dsls.data(), 3u);
+    spec_trace_pipe_layout_ = make_pl(sp_dsls.data(), 3u);
     restir_temp_pipe_layout_ = make_pl(&rt_l, 1u);
     restir_spat_pipe_layout_ = make_pl(&rs_l, 1u);
     denoise_temp_pipe_layout_ = make_pl(&dt_l, 1u);
     atrous_pipe_layout_ = make_pl(&at_l, 1u, &at_pcr);
     comp_pipe_layout_ = make_pl(&cp_l, 1u, &cp_pcr);
-    if (!trace_pipe_layout_ || !restir_temp_pipe_layout_ || !restir_spat_pipe_layout_ ||
-        !denoise_temp_pipe_layout_ || !atrous_pipe_layout_ || !comp_pipe_layout_) {
+    if (!trace_pipe_layout_ || !spec_trace_pipe_layout_ || !restir_temp_pipe_layout_ ||
+        !restir_spat_pipe_layout_ || !denoise_temp_pipe_layout_ || !atrous_pipe_layout_ ||
+        !comp_pipe_layout_) {
         return false;
     }
 
@@ -801,6 +832,8 @@ bool VkPathTracerPass::EnsurePipelines() {
     };
 
     trace_pipe_ = make_cp(RT_PT_TRACE_COMP, sizeof(RT_PT_TRACE_COMP), *trace_pipe_layout_, true);
+    spec_trace_pipe_ = make_cp(RT_PT_TRACE_SPEC_COMP, sizeof(RT_PT_TRACE_SPEC_COMP),
+                               *spec_trace_pipe_layout_, true);
     restir_temp_pipe_ = make_cp(RT_PT_RESTIR_GI_TEMPORAL_COMP, sizeof(RT_PT_RESTIR_GI_TEMPORAL_COMP),
                                 *restir_temp_pipe_layout_, false);
     restir_spat_pipe_ = make_cp(RT_PT_RESTIR_GI_SPATIAL_COMP, sizeof(RT_PT_RESTIR_GI_SPATIAL_COMP),
@@ -813,8 +846,8 @@ bool VkPathTracerPass::EnsurePipelines() {
     comp_vs_ = CreateShaderMod(dev, FULLSCREEN_VERT, sizeof(FULLSCREEN_VERT));
     comp_fs_ = CreateShaderMod(dev, RT_PT_COMPOSITE_FRAG, sizeof(RT_PT_COMPOSITE_FRAG));
 
-    if (!trace_pipe_ || !restir_temp_pipe_ || !restir_spat_pipe_ || !denoise_temp_pipe_ ||
-        !atrous_pipe_ || !comp_vs_ || !comp_fs_) {
+    if (!trace_pipe_ || !spec_trace_pipe_ || !restir_temp_pipe_ || !restir_spat_pipe_ ||
+        !denoise_temp_pipe_ || !atrous_pipe_ || !comp_vs_ || !comp_fs_) {
         return false;
     }
 
@@ -933,7 +966,7 @@ bool VkPathTracerPass::EnsureTargets(u32 full_w, u32 full_h) {
         auto& sl = ring_[i];
         sl.ubo = CreateOwnedBuffer(sizeof(RtPathTracerUbo), vk::BufferUsageFlagBits::eUniformBuffer,
                                    "RTPT:Ubo", true);
-        sl.stats_buf = CreateOwnedBuffer(sizeof(RtPathTracerGpuCounters),
+        sl.stats_buf = CreateOwnedBuffer(512u,
                                          vk::BufferUsageFlagBits::eStorageBuffer |
                                              vk::BufferUsageFlagBits::eTransferDst,
                                          "RTPT:Stats", true);
@@ -1145,6 +1178,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     const vk::DescriptorBufferInfo res_h_bi{vk::Buffer{gi_res_hist_.handle}, 0u, VK_WHOLE_SIZE};
     const vk::DescriptorBufferInfo st_bi{vk::Buffer{slot.stats_buf.handle}, 0u,
                                          sizeof(RtPathTracerGpuCounters)};
+    const vk::DescriptorBufferInfo st_spec_bi{vk::Buffer{slot.stats_buf.handle}, 256u, 32u};
 
     const vk::DescriptorImageInfo dep_ii{VK_NULL_HANDLE, in.depth_view, in.depth_layout};
     const vk::DescriptorImageInfo nrm_ii{VK_NULL_HANDLE, in.normal_view, in.normal_layout};
@@ -1175,7 +1209,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
         VK_NULL_HANDLE, has_obj_mv ? in.obj_motion_view : *gbuf_hist_[cur_h].view,
         has_obj_mv ? in.obj_motion_layout : vk::ImageLayout::eShaderReadOnlyOptimal};
 
-    std::array<vk::WriteDescriptorSet, 88> ws{};
+    std::array<vk::WriteDescriptorSet, 104> ws{};
     u32 wn = 0u;
     auto push_as = [&](vk::DescriptorSet ds, u32 b) {
         ws[wn++] = {.pNext = &tlas_as, .dstSet = ds, .dstBinding = b, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eAccelerationStructureKHR};
@@ -1187,7 +1221,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
         ws[wn++] = {.dstSet = ds, .dstBinding = b, .descriptorCount = 1u, .descriptorType = dt, .pImageInfo = ii};
     };
 
-    // Pass 1: Trace (20)
+    // Pass 1A: Diffuse Trace (19)
     push_as(slot.trace_set0, 0u);
     push_buf(slot.trace_set0, 1u, vk::DescriptorType::eStorageBuffer, &meta_bi);
     push_buf(slot.trace_set0, 2u, vk::DescriptorType::eStorageBuffer, &inst_bi);
@@ -1205,9 +1239,26 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     push_buf(slot.trace_set0, 14u, vk::DescriptorType::eStorageBuffer, &hg_acc_bi);
     push_buf(slot.trace_set0, 15u, vk::DescriptorType::eStorageBuffer, &hg_res_bi);
     push_buf(slot.trace_set0, 16u, vk::DescriptorType::eStorageBuffer, &res_w_bi);
-    push_img(slot.trace_set0, 17u, vk::DescriptorType::eStorageImage, &rspec_g);
-    push_img(slot.trace_set0, 18u, vk::DescriptorType::eStorageImage, &gb_cg);
-    push_buf(slot.trace_set0, 19u, vk::DescriptorType::eStorageBuffer, &st_bi);
+    push_img(slot.trace_set0, 17u, vk::DescriptorType::eStorageImage, &gb_cg);
+    push_buf(slot.trace_set0, 18u, vk::DescriptorType::eStorageBuffer, &st_bi);
+
+    // Pass 1A: Specular Trace (16; read-only HashGrid keys+resolved)
+    push_as(slot.spec_trace_set0, 0u);
+    push_buf(slot.spec_trace_set0, 1u, vk::DescriptorType::eStorageBuffer, &meta_bi);
+    push_buf(slot.spec_trace_set0, 2u, vk::DescriptorType::eStorageBuffer, &inst_bi);
+    push_buf(slot.spec_trace_set0, 3u, vk::DescriptorType::eUniformBuffer, &ubo_bi);
+    push_img(slot.spec_trace_set0, 4u, vk::DescriptorType::eSampledImage, &dep_ii);
+    push_img(slot.spec_trace_set0, 5u, vk::DescriptorType::eSampledImage, &nrm_ii);
+    push_img(slot.spec_trace_set0, 6u, vk::DescriptorType::eSampledImage, &mat_ii);
+    push_img(slot.spec_trace_set0, 7u, vk::DescriptorType::eSampledImage, &g0_ii);
+    push_img(slot.spec_trace_set0, 8u, vk::DescriptorType::eSampler, &sp_ii);
+    push_buf(slot.spec_trace_set0, 9u, vk::DescriptorType::eStorageBuffer, &lights_bi);
+    push_buf(slot.spec_trace_set0, 10u, vk::DescriptorType::eStorageBuffer, &dir_bi);
+    push_buf(slot.spec_trace_set0, 11u, vk::DescriptorType::eStorageBuffer, &fog_bi);
+    push_buf(slot.spec_trace_set0, 12u, vk::DescriptorType::eStorageBuffer, &hg_keys_bi);
+    push_buf(slot.spec_trace_set0, 13u, vk::DescriptorType::eStorageBuffer, &hg_res_bi);
+    push_img(slot.spec_trace_set0, 14u, vk::DescriptorType::eStorageImage, &rspec_g);
+    push_buf(slot.spec_trace_set0, 15u, vk::DescriptorType::eStorageBuffer, &st_spec_bi);
 
     // Pass 2: ReSTIR GI Temporal (7)
     push_buf(slot.restir_temp_set0, 0u, vk::DescriptorType::eUniformBuffer, &ubo_bi);
@@ -1305,6 +1356,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     const vk::Buffer st_h{slot.stats_buf.handle};
     const vk::Buffer res_w_h{gi_res_work_.handle};
     const vk::Buffer res_h_h{gi_res_hist_.handle};
+    const vk::Buffer hg_keys_h{hg_keys_bi.buffer};
     const u64 res_h_sz = gi_res_hist_.size_bytes;
 
     const vk::Image rdiff_img = raw_diff_.img.image;
@@ -1344,8 +1396,11 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
 
     const vk::DescriptorSet set2_ds = has_bindless ? bindless_->DescriptorSet() : fallback_set2_;
     const std::array<vk::DescriptorSet, 3> trace_sets{slot.trace_set0, empty_set1_, set2_ds};
+    const std::array<vk::DescriptorSet, 3> spec_sets{slot.spec_trace_set0, empty_set1_, set2_ds};
     const vk::Pipeline tr_p = *trace_pipe_;
     const vk::PipelineLayout tr_pl = *trace_pipe_layout_;
+    const vk::Pipeline sp_p = *spec_trace_pipe_;
+    const vk::PipelineLayout sp_pl = *spec_trace_pipe_layout_;
     const vk::Pipeline rt_p = *restir_temp_pipe_;
     const vk::PipelineLayout rt_pl = *restir_temp_pipe_layout_;
     const vk::DescriptorSet rt_ds = slot.restir_temp_set0;
@@ -1394,13 +1449,13 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
         runtime_.FlushBarriers();
     }
 
-    scheduler_.Record([qpool, st_h, need_prime, res_w_h, res_h_h, res_h_sz, num_atrous,
+    scheduler_.Record([qpool, st_h, hg_keys_h, need_prime, res_w_h, res_h_h, res_h_sz, num_atrous,
                        rdiff_img, rspec_img, dping_img, sping_img, dh_cur_img, dh_prv_img,
                        sh_cur_img, sh_prv_img, gb_cur_img, gb_prv_img, rdiff_old, rspec_old,
                        dping_old, sping_old, dh_cur_old, sh_cur_old, gb_cur_old, tr_p, tr_pl,
-                       trace_sets, rt_p, rt_pl, rt_ds, rs_p, rs_pl, rs_ds, dt_p, dt_pl, dt_ds,
-                       at_p, at_pl, at_ds, comp_pipe, cp_pl, cp_ds, comp_pc, hdr_view, w, h, gx,
-                       gy](vk::CommandBuffer cmd) {
+                       trace_sets, sp_p, sp_pl, spec_sets, rt_p, rt_pl, rt_ds, rs_p, rs_pl, rs_ds,
+                       dt_p, dt_pl, dt_ds, at_p, at_pl, at_ds, comp_pipe, cp_pl, cp_ds, comp_pc,
+                       hdr_view, w, h, gx, gy](vk::CommandBuffer cmd) {
         const auto cs_st = vk::PipelineStageFlagBits2::eComputeShader;
         const auto fs_st = vk::PipelineStageFlagBits2::eFragmentShader;
         const auto cs_wr = vk::AccessFlagBits2::eShaderStorageWrite;
@@ -1411,7 +1466,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
         if (qpool) {
             cmd.resetQueryPool(qpool, 0u, kQueriesPerFrame);
         }
-        cmd.fillBuffer(st_h, 0u, sizeof(RtPathTracerGpuCounters), 0u);
+        cmd.fillBuffer(st_h, 0u, 512u, 0u);
         if (need_prime) {
             cmd.fillBuffer(res_h_h, 0u, res_h_sz, 0u);
         }
@@ -1445,7 +1500,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
             .pImageMemoryBarriers = b0.data(),
         });
 
-        // Pass 1: Unified Diffuse + Specular GGX VNDF Tracer + Hash Grid R/W
+        // Pass 1: Diffuse GI Tracer + Hash Grid R/W
         if (qpool) cmd.writeTimestamp2(cs_st, qpool, 0u);
         cmd.bindPipeline(vk::PipelineBindPoint::eCompute, tr_p);
         cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, tr_pl, 0u,
@@ -1453,37 +1508,39 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
         cmd.dispatch(gx, gy, 1u);
         if (qpool) cmd.writeTimestamp2(cs_st, qpool, 1u);
 
-        const std::array<vk::ImageMemoryBarrier2, 2> b1{{
+        // Single merged barrier feeds BOTH ReSTIR Temporal (gb_cur, gi_res_work) AND Specular
+        // Tracer (hg_keys RAW) -> eliminates an extra full GPU compute drain barrier!
+        const vk::ImageMemoryBarrier2 b1_img =
             MakeImgBarrier(gb_cur_img, vk::ImageLayout::eGeneral,
-                           vk::ImageLayout::eShaderReadOnlyOptimal, cs_st | fs_st, cs_rd),
-            MakeImgBarrier(rspec_img, vk::ImageLayout::eGeneral,
-                           vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
+                           vk::ImageLayout::eShaderReadOnlyOptimal, cs_st | fs_st, cs_rd);
+        const std::array<vk::BufferMemoryBarrier2, 2> bb1{{
+            {.srcStageMask = cs_st, .srcAccessMask = cs_wr, .dstStageMask = cs_st, .dstAccessMask = ssbo_rw, .buffer = res_w_h, .offset = 0u, .size = VK_WHOLE_SIZE},
+            {.srcStageMask = cs_st, .srcAccessMask = cs_wr, .dstStageMask = cs_st, .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead, .buffer = hg_keys_h, .offset = 0u, .size = VK_WHOLE_SIZE},
         }};
-        const vk::BufferMemoryBarrier2 bb1{
-            .srcStageMask = cs_st,
-            .srcAccessMask = cs_wr,
-            .dstStageMask = cs_st,
-            .dstAccessMask = ssbo_rw,
-            .buffer = res_w_h,
-            .offset = 0u,
-            .size = VK_WHOLE_SIZE,
-        };
         cmd.pipelineBarrier2({
-            .bufferMemoryBarrierCount = 1u,
-            .pBufferMemoryBarriers = &bb1,
-            .imageMemoryBarrierCount = static_cast<u32>(b1.size()),
-            .pImageMemoryBarriers = b1.data(),
+            .bufferMemoryBarrierCount = static_cast<u32>(bb1.size()),
+            .pBufferMemoryBarriers = bb1.data(),
+            .imageMemoryBarrierCount = 1u,
+            .pImageMemoryBarriers = &b1_img,
         });
 
-        // Pass 2: Temporal ReSTIR GI (in-place on gi_res_work_)
+        // Pass 2 + Overlapped Specular Trace: 100% disjoint writes -> ZERO barrier between them!
+        // ALU/bandwidth-bound ReSTIR GI Temporal overlaps with RT-Core-bound GGX Specular on SMs.
         if (qpool) cmd.writeTimestamp2(cs_st, qpool, 2u);
         cmd.bindPipeline(vk::PipelineBindPoint::eCompute, rt_p);
         cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, rt_pl, 0u, 1u, &rt_ds, 0u, nullptr);
         cmd.dispatch(gx, gy, 1u);
+        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, sp_p);
+        cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, sp_pl, 0u,
+                               static_cast<u32>(spec_sets.size()), spec_sets.data(), 0u, nullptr);
+        cmd.dispatch(gx, gy, 1u);
         if (qpool) cmd.writeTimestamp2(cs_st, qpool, 3u);
 
-        const vk::ImageMemoryBarrier2 b2_img =
-            MakeImgBarrier(rdiff_img, rdiff_old, vk::ImageLayout::eGeneral, cs_st, cs_wr);
+        const std::array<vk::ImageMemoryBarrier2, 2> b2_imgs{{
+            MakeImgBarrier(rdiff_img, rdiff_old, vk::ImageLayout::eGeneral, cs_st, cs_wr),
+            MakeImgBarrier(rspec_img, vk::ImageLayout::eGeneral,
+                           vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
+        }};
         const std::array<vk::BufferMemoryBarrier2, 2> bb2{{
             {.srcStageMask = cs_st, .srcAccessMask = cs_wr, .dstStageMask = cs_st, .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead, .buffer = res_w_h, .offset = 0u, .size = VK_WHOLE_SIZE},
             {.srcStageMask = cs_st, .srcAccessMask = vk::AccessFlagBits2::eShaderStorageRead, .dstStageMask = cs_st, .dstAccessMask = cs_wr, .buffer = res_h_h, .offset = 0u, .size = VK_WHOLE_SIZE},
@@ -1491,8 +1548,8 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
         cmd.pipelineBarrier2({
             .bufferMemoryBarrierCount = static_cast<u32>(bb2.size()),
             .pBufferMemoryBarriers = bb2.data(),
-            .imageMemoryBarrierCount = 1u,
-            .pImageMemoryBarriers = &b2_img,
+            .imageMemoryBarrierCount = static_cast<u32>(b2_imgs.size()),
+            .pImageMemoryBarriers = b2_imgs.data(),
         });
 
         // Pass 3: Bitterli Pairwise-MIS Spatial ReSTIR GI + Opaque Confirmation Ray
@@ -2100,6 +2157,7 @@ VkPathTracerPass::SelfTestReport VkPathTracerPass::RunGpuSelfTest() {
         const vk::DescriptorBufferInfo rw_bi{vk::Buffer{gi_res_work_.handle}, 0u, VK_WHOLE_SIZE};
         const vk::DescriptorBufferInfo rh_bi{vk::Buffer{gi_res_hist_.handle}, 0u, VK_WHOLE_SIZE};
         const vk::DescriptorBufferInfo st_bi{vk::Buffer{slot.stats_buf.handle}, 0u, sizeof(RtPathTracerGpuCounters)};
+        const vk::DescriptorBufferInfo st_spec_bi{vk::Buffer{slot.stats_buf.handle}, 256u, 32u};
         const vk::DescriptorImageInfo dep_i{VK_NULL_HANDLE, *dep_img.view, vk::ImageLayout::eShaderReadOnlyOptimal};
         const vk::DescriptorImageInfo nrm_i{VK_NULL_HANDLE, *nrm_img.view, vk::ImageLayout::eShaderReadOnlyOptimal};
         const vk::DescriptorImageInfo mat_i{VK_NULL_HANDLE, *mat_img.view, vk::ImageLayout::eShaderReadOnlyOptimal};
@@ -2122,7 +2180,7 @@ VkPathTracerPass::SelfTestReport VkPathTracerPass::RunGpuSelfTest() {
         const vk::DescriptorImageInfo gb_cr{VK_NULL_HANDLE, *gbuf_hist_[cur_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
         const vk::DescriptorImageInfo gb_pr{VK_NULL_HANDLE, *gbuf_hist_[prev_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
 
-        std::array<vk::WriteDescriptorSet, 68> ws{};
+        std::array<vk::WriteDescriptorSet, 84> ws{};
         u32 wn = 0u;
         auto pb = [&](vk::DescriptorSet ds, u32 b, vk::DescriptorType dt, const vk::DescriptorBufferInfo* bi) {
             ws[wn++] = {.dstSet = ds, .dstBinding = b, .descriptorCount = 1u, .descriptorType = dt, .pBufferInfo = bi};
@@ -2147,9 +2205,25 @@ VkPathTracerPass::SelfTestReport VkPathTracerPass::RunGpuSelfTest() {
         pb(slot.trace_set0, 14u, vk::DescriptorType::eStorageBuffer, &hga_bi);
         pb(slot.trace_set0, 15u, vk::DescriptorType::eStorageBuffer, &hgr_bi);
         pb(slot.trace_set0, 16u, vk::DescriptorType::eStorageBuffer, &rw_bi);
-        pi(slot.trace_set0, 17u, vk::DescriptorType::eStorageImage, &rs_g);
-        pi(slot.trace_set0, 18u, vk::DescriptorType::eStorageImage, &gb_cg);
-        pb(slot.trace_set0, 19u, vk::DescriptorType::eStorageBuffer, &st_bi);
+        pi(slot.trace_set0, 17u, vk::DescriptorType::eStorageImage, &gb_cg);
+        pb(slot.trace_set0, 18u, vk::DescriptorType::eStorageBuffer, &st_bi);
+
+        ws[wn++] = {.pNext = &tas, .dstSet = slot.spec_trace_set0, .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eAccelerationStructureKHR};
+        pb(slot.spec_trace_set0, 1u, vk::DescriptorType::eStorageBuffer, &m_bi);
+        pb(slot.spec_trace_set0, 2u, vk::DescriptorType::eStorageBuffer, &i_bi);
+        pb(slot.spec_trace_set0, 3u, vk::DescriptorType::eUniformBuffer, &u_bi);
+        pi(slot.spec_trace_set0, 4u, vk::DescriptorType::eSampledImage, &dep_i);
+        pi(slot.spec_trace_set0, 5u, vk::DescriptorType::eSampledImage, &nrm_i);
+        pi(slot.spec_trace_set0, 6u, vk::DescriptorType::eSampledImage, &mat_i);
+        pi(slot.spec_trace_set0, 7u, vk::DescriptorType::eSampledImage, &g0_i);
+        pi(slot.spec_trace_set0, 8u, vk::DescriptorType::eSampler, &sp_i);
+        pb(slot.spec_trace_set0, 9u, vk::DescriptorType::eStorageBuffer, &l_bi);
+        pb(slot.spec_trace_set0, 10u, vk::DescriptorType::eStorageBuffer, &d_bi);
+        pb(slot.spec_trace_set0, 11u, vk::DescriptorType::eStorageBuffer, &d_bi);
+        pb(slot.spec_trace_set0, 12u, vk::DescriptorType::eStorageBuffer, &hgk_bi);
+        pb(slot.spec_trace_set0, 13u, vk::DescriptorType::eStorageBuffer, &hgr_bi);
+        pi(slot.spec_trace_set0, 14u, vk::DescriptorType::eStorageImage, &rs_g);
+        pb(slot.spec_trace_set0, 15u, vk::DescriptorType::eStorageBuffer, &st_spec_bi);
 
         pb(slot.restir_temp_set0, 0u, vk::DescriptorType::eUniformBuffer, &u_bi);
         pi(slot.restir_temp_set0, 1u, vk::DescriptorType::eSampledImage, &gb_cr);
@@ -2193,6 +2267,7 @@ VkPathTracerPass::SelfTestReport VkPathTracerPass::RunGpuSelfTest() {
         const u32 gx = (half_w_ + 7u) >> 3u;
         const u32 gy = (half_h_ + 7u) >> 3u;
         const std::array<vk::DescriptorSet, 3> tsets{slot.trace_set0, empty_set1_, fallback_set2_};
+        const std::array<vk::DescriptorSet, 3> ssets{slot.spec_trace_set0, empty_set1_, fallback_set2_};
         const vk::ImageLayout rd_old = raw_diff_.layout;
         const vk::ImageLayout rs_old = raw_spec_.layout;
         const vk::ImageLayout dp_old = diff_ping_.layout;
@@ -2207,7 +2282,7 @@ VkPathTracerPass::SelfTestReport VkPathTracerPass::RunGpuSelfTest() {
             const auto rd = vk::AccessFlagBits2::eShaderSampledRead;
             const auto rw = vk::AccessFlagBits2::eShaderStorageRead | wr;
 
-            cmd.fillBuffer(vk::Buffer{slot.stats_buf.handle}, 0u, sizeof(RtPathTracerGpuCounters), 0u);
+            cmd.fillBuffer(vk::Buffer{slot.stats_buf.handle}, 0u, 512u, 0u);
             if (fidx == 0u) {
                 cmd.fillBuffer(vk::Buffer{gi_res_hist_.handle}, 0u, gi_res_hist_.size_bytes, 0u);
             }
@@ -2232,23 +2307,29 @@ VkPathTracerPass::SelfTestReport VkPathTracerPass::RunGpuSelfTest() {
             cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *trace_pipe_layout_, 0u, 3u, tsets.data(), 0u, nullptr);
             cmd.dispatch(gx, gy, 1u);
 
-            const std::array<vk::ImageMemoryBarrier2, 2> ib1{{
-                MakeImgBarrier(gbuf_hist_[cur_h].img.image, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
-                MakeImgBarrier(raw_spec_.img.image, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+            const auto ib1 = MakeImgBarrier(gbuf_hist_[cur_h].img.image, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd);
+            const std::array<vk::BufferMemoryBarrier2, 2> bb1{{
+                {.srcStageMask = cs, .srcAccessMask = wr, .dstStageMask = cs, .dstAccessMask = rw, .buffer = vk::Buffer{gi_res_work_.handle}, .offset = 0u, .size = VK_WHOLE_SIZE},
+                {.srcStageMask = cs, .srcAccessMask = wr, .dstStageMask = cs, .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead, .buffer = vk::Buffer{hg_keys.handle}, .offset = 0u, .size = VK_WHOLE_SIZE},
             }};
-            const vk::BufferMemoryBarrier2 bb1{.srcStageMask = cs, .srcAccessMask = wr, .dstStageMask = cs, .dstAccessMask = rw, .buffer = vk::Buffer{gi_res_work_.handle}, .offset = 0u, .size = VK_WHOLE_SIZE};
-            cmd.pipelineBarrier2({.bufferMemoryBarrierCount = 1u, .pBufferMemoryBarriers = &bb1, .imageMemoryBarrierCount = 2u, .pImageMemoryBarriers = ib1.data()});
+            cmd.pipelineBarrier2({.bufferMemoryBarrierCount = 2u, .pBufferMemoryBarriers = bb1.data(), .imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &ib1});
 
             cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *restir_temp_pipe_);
             cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *restir_temp_pipe_layout_, 0u, 1u, &slot.restir_temp_set0, 0u, nullptr);
             cmd.dispatch(gx, gy, 1u);
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *spec_trace_pipe_);
+            cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *spec_trace_pipe_layout_, 0u, 3u, ssets.data(), 0u, nullptr);
+            cmd.dispatch(gx, gy, 1u);
 
-            const auto ib2 = MakeImgBarrier(raw_diff_.img.image, rd_old, vk::ImageLayout::eGeneral, cs, wr);
+            const std::array<vk::ImageMemoryBarrier2, 2> ib2{{
+                MakeImgBarrier(raw_diff_.img.image, rd_old, vk::ImageLayout::eGeneral, cs, wr),
+                MakeImgBarrier(raw_spec_.img.image, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, cs, rd),
+            }};
             const std::array<vk::BufferMemoryBarrier2, 2> bb2{{
                 {.srcStageMask = cs, .srcAccessMask = wr, .dstStageMask = cs, .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead, .buffer = vk::Buffer{gi_res_work_.handle}, .offset = 0u, .size = VK_WHOLE_SIZE},
                 {.srcStageMask = cs, .srcAccessMask = vk::AccessFlagBits2::eShaderStorageRead, .dstStageMask = cs, .dstAccessMask = wr, .buffer = vk::Buffer{gi_res_hist_.handle}, .offset = 0u, .size = VK_WHOLE_SIZE},
             }};
-            cmd.pipelineBarrier2({.bufferMemoryBarrierCount = 2u, .pBufferMemoryBarriers = bb2.data(), .imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &ib2});
+            cmd.pipelineBarrier2({.bufferMemoryBarrierCount = 2u, .pBufferMemoryBarriers = bb2.data(), .imageMemoryBarrierCount = 2u, .pImageMemoryBarriers = ib2.data()});
 
             cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *restir_spat_pipe_);
             cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *restir_spat_pipe_layout_, 0u, 1u, &slot.restir_spat_set0, 0u, nullptr);
@@ -2303,9 +2384,11 @@ VkPathTracerPass::SelfTestReport VkPathTracerPass::RunGpuSelfTest() {
 
         RtPathTracerGpuCounters c{};
         std::memcpy(&c, slot.stats_buf.mapped, sizeof(c));
+        u32 spec_c[8]{};
+        std::memcpy(spec_c, static_cast<const u8*>(slot.stats_buf.mapped) + 256u, sizeof(spec_c));
         rep.diff_rays += c.diff_rays;
-        rep.spec_rays += c.spec_rays;
-        rep.hash_hits += c.hash_hits;
+        rep.spec_rays += c.spec_rays + spec_c[0];
+        rep.hash_hits += c.hash_hits + spec_c[1];
         rep.hash_writes += c.hash_writes;
 
         auto fp16_to_f32 = [](u16 h) -> float {

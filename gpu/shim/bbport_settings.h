@@ -1324,6 +1324,17 @@ inline bool RtShadowsKillSwitchActive() noexcept {
     }();
     return killed;
 }
+[[nodiscard]] inline int EffectiveShadowQuality() noexcept {
+    const auto& s = Get();
+    const int raw = s.shadow_quality.load(std::memory_order_relaxed);
+    const int sq = (raw < 0) ? 0 : (raw > 4 ? 4 : raw);
+    // Path Tracing strips 100% of 2015 baked lightmaps and requires active Moon RT Shadows
+    // (at least Default); Hybrid RT still honors explicit Shadow Quality = Off (P1-08).
+    if (sq == 0 && EffectiveRtPathTracerMode() > 0) {
+        return 2;
+    }
+    return sq;
+}
 [[nodiscard]] inline int EffectiveRtShadowsMode() noexcept {
     if (RtShadowsKillSwitchActive()) {
         return 0;
@@ -1332,15 +1343,15 @@ inline bool RtShadowsKillSwitchActive() noexcept {
     if (!s.hw_rt_available.load(std::memory_order_acquire)) {
         return 0;
     }
-    if (s.shadow_quality.load(std::memory_order_relaxed) == 0) {
-        return 0;
-    }
     if (s.dbg_bisect_skip_rt_shadows.load(std::memory_order_relaxed)) {
         return 0;
     }
     const int pt_mode = EffectiveRtPathTracerMode();
     if (pt_mode > 0) {
         return pt_mode; // Path Tracing uses RT Moon Shadows (local shadows handled by ReSTIR DI)
+    }
+    if (EffectiveShadowQuality() == 0) {
+        return 0;
     }
     const int preset = ClampRtPreset(s.rt_preset.load(std::memory_order_relaxed));
     if (preset == Values::RtPresetOff) {

@@ -91,7 +91,7 @@ public:
     /// Pre-creates the FSR 3.1 Optical Flow + Frame Interpolation context (while in menu/loading)
     /// so entering 3D gameplay incurs zero pipeline-compile hitch on the first interpolated frame.
     void WarmUp(u32 render_width, u32 render_height, u32 width, u32 height,
-                vk::Format format = vk::Format::eR8G8B8A8Unorm);
+                vk::Format format = vk::Format::eR8G8B8A8Unorm, bool hdr = false);
 
     /// Presenter: interpolated frames before the last real one of `display` (General layout,
     /// the scene's format and size); consumed once. Returns the number of outputs written.

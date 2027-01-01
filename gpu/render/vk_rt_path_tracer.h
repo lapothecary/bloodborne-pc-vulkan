@@ -170,8 +170,9 @@ private:
 
     struct FrameRingSlot {
         OwnedBuffer ubo{};
-        OwnedBuffer stats_buf{};
+        OwnedBuffer stats_buf{}; // [0..31]=Diffuse+Spatial counters, [256..287]=Spec counters
         vk::DescriptorSet trace_set0{VK_NULL_HANDLE};
+        vk::DescriptorSet spec_trace_set0{VK_NULL_HANDLE};
         vk::DescriptorSet restir_temp_set0{VK_NULL_HANDLE};
         vk::DescriptorSet restir_spat_set0{VK_NULL_HANDLE};
         vk::DescriptorSet denoise_temp_set0{VK_NULL_HANDLE};
@@ -238,6 +239,7 @@ private:
     vk::UniqueSampler samp_linear_;
 
     vk::UniqueDescriptorSetLayout trace_set0_dsl_;
+    vk::UniqueDescriptorSetLayout spec_trace_set0_dsl_;
     vk::UniqueDescriptorSetLayout restir_temp_set0_dsl_;
     vk::UniqueDescriptorSetLayout restir_spat_set0_dsl_;
     vk::UniqueDescriptorSetLayout denoise_temp_set0_dsl_;
@@ -248,6 +250,7 @@ private:
     vk::DescriptorSet empty_set1_{VK_NULL_HANDLE};
 
     vk::UniquePipelineLayout trace_pipe_layout_;
+    vk::UniquePipelineLayout spec_trace_pipe_layout_;
     vk::UniquePipelineLayout restir_temp_pipe_layout_;
     vk::UniquePipelineLayout restir_spat_pipe_layout_;
     vk::UniquePipelineLayout denoise_temp_pipe_layout_;
@@ -255,6 +258,7 @@ private:
     vk::UniquePipelineLayout comp_pipe_layout_;
 
     vk::UniquePipeline trace_pipe_;
+    vk::UniquePipeline spec_trace_pipe_;
     vk::UniquePipeline restir_temp_pipe_;
     vk::UniquePipeline restir_spat_pipe_;
     vk::UniquePipeline denoise_temp_pipe_;
