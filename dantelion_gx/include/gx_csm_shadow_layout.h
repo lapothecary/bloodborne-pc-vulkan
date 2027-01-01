@@ -810,6 +810,7 @@ constexpr uint32_t kMatCbRegAlphaRefDw          = 20u;     // dw 20: g_AlphaRef 
 constexpr uint32_t kMatCbRegDitherScaleDw       = 21u;     // dw 21: dither_scale (cutout)
 constexpr uint32_t kMatCbRegAlphaPassDw         = 22u;     // dw 22: alpha_pass
 constexpr uint8_t kGbufStencilRefDefault        = 0x09u;   // pass_kind==0xf (bit3=8) | recv_shadow (bit0=1)
+constexpr uint8_t kMatExtraEmissive             = 16u;     // Bit 4 of mat_flags_extra: emissive material (Emi SPX / g_EmissiveTexture in slot 10)
 
 // ABI-exact mirrors of `Vulkan::StaticSubmeshRegDesc` / `Vulkan::StaticEntityRegHeader`
 // (byte-for-byte static_assert verified in `gpu/shim/bb_golden_engine.cpp`).

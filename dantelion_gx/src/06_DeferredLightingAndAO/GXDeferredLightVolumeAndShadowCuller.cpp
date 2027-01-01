@@ -1132,13 +1132,15 @@ static inline int mapTextureSemanticToMatSlot(const char16_t* semName,
             return 9; // kMatTexDetailBump
         }
         if (u16EqualsAscii(semName, "g_DOLTexture1") || u16EqualsAscii(semName, "g_GITexture") ||
-            u16EqualsAscii(semName, "g_RNMTexture1")) {
-            return 10; // kMatTexLightmapDol1
+            u16EqualsAscii(semName, "g_RNMTexture1") ||
+            u16EqualsAscii(semName, "g_EmissiveTexture")) {
+            return 10; // kMatTexLightmapDol1 (aliased to kMatTexEmissive on Emi materials; 0/47 emissive MTDs use DOL)
         }
-        if (u16EqualsAscii(semName, "g_DOLTexture2") || u16EqualsAscii(semName, "g_RNMTexture2")) {
-            return 11; // kMatTexLightmapDol2
+        if (u16EqualsAscii(semName, "g_DOLTexture2") || u16EqualsAscii(semName, "g_RNMTexture2") ||
+            u16EqualsAscii(semName, "g_EmissiveTexture2")) {
+            return 11; // kMatTexLightmapDol2 (aliased to layer-2 emissive on M[ARSN]_m_em.mtd)
         }
-        return -1; // Intentionally unmapped auxiliary texture (Displacement, Detail2, Emissive, BloodMask, etc.)
+        return -1; // Intentionally unmapped auxiliary texture (Displacement, Detail2, BloodMask, etc.)
     }
 
     // Fallback when `semanticName == nullptr` (missing-texture default entry from `0x2256524`/`0x2256590`).
@@ -1248,7 +1250,8 @@ static inline void extractMaterialTexturesFromResolvedMat(
     bool& outHasPlaceholder,
     uint64_t& outPlaceholderVa,
     bool& outUvScaleMismatchL0,
-    bool& outUvScaleMismatchL1) noexcept {
+    bool& outUvScaleMismatchL1,
+    bool& outHasEmissiveTex) noexcept {
     for (int i = 0; i < 12; ++i) {
         outTexAddrs[i] = 0ULL;
     }
@@ -1267,6 +1270,7 @@ static inline void extractMaterialTexturesFromResolvedMat(
     outPlaceholderVa = 0ULL;
     outUvScaleMismatchL0 = false;
     outUvScaleMismatchL1 = false;
+    outHasEmissiveTex = false;
     if (!isSaneGuestPtr(resolvedMat)) {
         ++ioDiag[0]; // bad_mat
         return;
@@ -1305,6 +1309,10 @@ static inline void extractMaterialTexturesFromResolvedMat(
         const auto* semName =
             *reinterpret_cast<const char16_t* const*>(entry + gx_csm::kMatTexEntrySemNameOffset);
         const int dstIdx = mapTextureSemanticToMatSlot(semName, texType, psSlot);
+        const bool isEmissiveSem =
+            isSaneGuestPtr(semName) &&
+            (u16EqualsAscii(semName, "g_EmissiveTexture") ||
+             u16EqualsAscii(semName, "g_EmissiveTexture2"));
         if (dstIdx < 0) {
             ++ioDiag[2]; // sem_miss
             if (__atomic_load_n(&g_bindless_sem_miss_done, __ATOMIC_RELAXED) == 0u) {
@@ -1380,6 +1388,10 @@ static inline void extractMaterialTexturesFromResolvedMat(
             setGroupWrap(2u, true);
         } else if (dstIdx == 10) {
             setGroupWrap(3u, true);
+            if (isEmissiveSem && entryScaleValid && ((slotUvSetMask & 1u) == 0u)) {
+                outUvScale01[0] = entrySx;
+                outUvScale01[1] = entrySy;
+            }
         }
         // Match `GameEngine_Material_BindTexturesOvr` (0x0e557f0): when `ovr != nullptr`, resolve
         // `ovr->vtbl[3](ovr, *(u32*)(entry + 0x28))` first, falling back to `slotObj -> svt[3]`
@@ -1454,6 +1466,9 @@ static inline void extractMaterialTexturesFromResolvedMat(
                                dataFmt == 35u || dataFmt == 36u || dataFmt == 37u || dataFmt == 41u);
         outTexAddrs[dstIdx] = guestVa;
         outPresentMask |= static_cast<uint16_t>(1u << dstIdx);
+        if (isEmissiveSem) {
+            outHasEmissiveTex = true;
+        }
         if (isSrgb) {
             outSrgbMask |= static_cast<uint16_t>(1u << dstIdx);
         }
@@ -1871,6 +1886,7 @@ static inline void classifyFlverGbufMaterial(
     uint32_t texSamplerWrapPack,
     const float uvScale01[4],
     const float uvScale23[4],
+    bool hasEmissiveTex,
     uint8_t& outBucket,
     uint8_t& outFbReason,
     uint8_t& outFlagsExtra,
@@ -2123,6 +2139,40 @@ static inline void classifyFlverGbufMaterial(
     }
     mixFloat(outAlphaRef);
 
+    // Unconditionally resolve SPX string so PT-2B emissive tagging (`kMatExtraEmissive`) catches
+    // every glowing map/prop shader (`GXFlver_ColDifSpcBumpEmiIblGlow.spx`, `GXFlver_EmiGlow.spx`,
+    // `GXFlver_ColDifSpcBumpEmiMulIblGlow.spx`) even when `M[A]_em.mtd` omits tangents or uses
+    // special stencil/layer flags, while leaving Tier 2 G-Buffer bucket classification untouched.
+    const char16_t* spxStr = nullptr;
+    size_t spxLen = 0u;
+    if (isSaneGuestPtr(flverMat)) {
+        const uint64_t len =
+            *reinterpret_cast<const uint64_t*>(flverMat + gx_csm::kFlverMatSpxStrLenOffset);
+        const uint64_t cap =
+            *reinterpret_cast<const uint64_t*>(flverMat + gx_csm::kFlverMatSpxStrCapOffset);
+        const char16_t* cand =
+            (len > 0u && len <= 256u)
+                ? ((cap >= 8u)
+                       ? *reinterpret_cast<const char16_t* const*>(
+                             flverMat + gx_csm::kFlverMatSpxStrDataOffset)
+                       : reinterpret_cast<const char16_t*>(
+                             flverMat + gx_csm::kFlverMatSpxStrDataOffset))
+                : nullptr;
+        if (isSaneGuestPtr(cand)) {
+            spxStr = cand;
+            spxLen = static_cast<size_t>(len);
+        }
+    }
+    const bool isEmissiveMat =
+        hasEmissiveTex || (spxStr != nullptr && u16ContainsAscii(spxStr, spxLen, "Emi"));
+    if (isEmissiveMat) {
+        outFlagsExtra |= gx_csm::kMatExtraEmissive;
+        if (!(outExtraParams[0] > 0.0f && std::isfinite(outExtraParams[0]))) {
+            outExtraParams[0] = 1.0f; // Default linear emissive glow multiplier for PT-2B
+        }
+        mix64(0xE115517EULL);
+    }
+
     // Sealed (`0x0e573d0` game_engine_adhoc_gx.cpp:4689-4699): normal opaque Main Scene G-Buffer
     // meshes write stencil 0x09 (0x08 | 0x01). Keep materials with custom stencil bits
     // (`resolvedMat[0x25/0x29] != 0` -> 0x02/0x04, or `flverMat[0x90] != 0` -> clears bit 0 -> 0x08)
@@ -2140,36 +2190,21 @@ static inline void classifyFlverGbufMaterial(
         outFbReason = 5u; // MissingAttrs
     } else if (specialStencilMat) {
         outFbReason = 7u; // Special per-material stencil bits (stay on legacy)
-    } else if (!isSaneGuestPtr(flverMat)) {
+    } else if (!spxStr) {
         outFbReason = 1u; // UnsupportedSpx
     } else {
-        const uint64_t len =
-            *reinterpret_cast<const uint64_t*>(flverMat + gx_csm::kFlverMatSpxStrLenOffset);
-        const uint64_t cap =
-            *reinterpret_cast<const uint64_t*>(flverMat + gx_csm::kFlverMatSpxStrCapOffset);
-        const char16_t* spx =
-            (len > 0u && len <= 256u)
-                ? ((cap >= 8u)
-                       ? *reinterpret_cast<const char16_t* const*>(
-                             flverMat + gx_csm::kFlverMatSpxStrDataOffset)
-                       : reinterpret_cast<const char16_t*>(
-                             flverMat + gx_csm::kFlverMatSpxStrDataOffset))
-                : nullptr;
-        if (!isSaneGuestPtr(spx)) {
-            outFbReason = 1u; // UnsupportedSpx
-        } else {
-            const size_t slen = static_cast<size_t>(len);
-            for (size_t i = 0u; i < slen; ++i) {
-                mix64(static_cast<uint16_t>(spx[i]));
-            }
-            gx_csm::ClassifyFlverSpxGbufBucket(spx, slen, attrsValidFor2LAlb, attrsValidFor2LFull,
-                                               uv1Offset, isCutoutMat, outBucket, outFbReason,
-                                               outFlagsExtra);
-            if ((outBucket >= 1u && outBucket <= 4u && uvScaleMismatchL0) ||
-                (outBucket == 3u && uvScaleMismatchL1)) {
-                outBucket = 0u;
-                outFbReason = 7u; // Other (independent spec/shin/norm1 UV scale -> stay on legacy)
-            }
+        for (size_t i = 0u; i < spxLen; ++i) {
+            mix64(static_cast<uint16_t>(spxStr[i]));
+        }
+        uint8_t spxFlagsExtra = 0u;
+        gx_csm::ClassifyFlverSpxGbufBucket(spxStr, spxLen, attrsValidFor2LAlb, attrsValidFor2LFull,
+                                           uv1Offset, isCutoutMat, outBucket, outFbReason,
+                                           spxFlagsExtra);
+        outFlagsExtra |= spxFlagsExtra;
+        if ((outBucket >= 1u && outBucket <= 4u && uvScaleMismatchL0) ||
+            (outBucket == 3u && uvScaleMismatchL1)) {
+            outBucket = 0u;
+            outFbReason = 7u; // Other (independent spec/shin/norm1 UV scale -> stay on legacy)
         }
     }
 
@@ -3099,11 +3134,13 @@ static bool extractSubmeshesFromModelRes(
         uint64_t matPlaceholderVa = 0ULL;
         bool matUvMismatchL0 = false;
         bool matUvMismatchL1 = false;
+        bool matHasEmissiveTex = false;
         extractMaterialTexturesFromResolvedMat(mat, ovrLod01, matTexAddrs, matTexSrgbMask,
                                                matTexPresentMask, matUvScale01, matUvScale23,
                                                matSamplerWrapPack, localTexDiag,
                                                matHasPlaceholder, matPlaceholderVa,
-                                               matUvMismatchL0, matUvMismatchL1);
+                                               matUvMismatchL0, matUvMismatchL1,
+                                               matHasEmissiveTex);
         uint8_t gbufBucket = 0u;
         uint8_t gbufFbReason = 0u;
         uint8_t matFlagsExtra = 0u;
@@ -3116,7 +3153,8 @@ static bool extractSubmeshesFromModelRes(
                                   hasUv0, attrsValidFor1L, attrsValidFor2LAlb, attrsValidFor2LFull,
                                   attrUv1Off, matUvMismatchL0, matUvMismatchL1,
                                   matTexAddrs, matTexSrgbMask, matTexPresentMask,
-                                  matSamplerWrapPack, matUvScale01, matUvScale23, gbufBucket,
+                                  matSamplerWrapPack, matUvScale01, matUvScale23,
+                                  matHasEmissiveTex, gbufBucket,
                                   gbufFbReason, matFlagsExtra, matKeyHash, matCbReg0, matCbReg1,
                                   matExtraParams, matAlphaRef);
         // Lazy LOD 2 texture-override snapshot (only evaluated when `ovrLod2 != ovrLod01` and
@@ -3284,18 +3322,20 @@ static bool extractSubmeshesFromModelRes(
                 uint64_t lod2PhVa = 0ULL;
                 bool lod2UvMismatchL0 = false;
                 bool lod2UvMismatchL1 = false;
+                bool lod2HasEmissiveTex = false;
                 extractMaterialTexturesFromResolvedMat(mat, ovrLod2, matTexAddrs2, matTexSrgbMask2,
                                                        matTexPresentMask2, matUvScale01_2,
                                                        matUvScale23_2, matSamplerWrapPack2,
                                                        localTexDiag, lod2Ph, lod2PhVa,
-                                                       lod2UvMismatchL0, lod2UvMismatchL1);
+                                                       lod2UvMismatchL0, lod2UvMismatchL1,
+                                                       lod2HasEmissiveTex);
                 classifyFlverGbufMaterial(
                     mat, flverMat, matFlags, info8c, numVbs, hasNormal, hasTangent, hasUv0,
                     attrsValidFor1L, attrsValidFor2LAlb, attrsValidFor2LFull, attrUv1Off,
                     lod2UvMismatchL0, lod2UvMismatchL1, matTexAddrs2, matTexSrgbMask2,
                     matTexPresentMask2, matSamplerWrapPack2, matUvScale01_2, matUvScale23_2,
-                    gbufBucket2, gbufFbReason2, matFlagsExtra2, matKeyHash2, matCbReg0_2,
-                    matCbReg1_2, matExtraParams2, matAlphaRef2);
+                    lod2HasEmissiveTex, gbufBucket2, gbufFbReason2, matFlagsExtra2, matKeyHash2,
+                    matCbReg0_2, matCbReg1_2, matExtraParams2, matAlphaRef2);
                 if (isRtOnlySubmesh) {
                     gbufBucket2 = 0u;
                 } else if (lod2Ph && gbufBucket2 >= 1u && gbufBucket2 <= 4u && !outHasPlaceholderTex) {

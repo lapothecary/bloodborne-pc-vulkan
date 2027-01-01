@@ -2623,13 +2623,109 @@ int main() {
         assert(std::fabs(res_cw_fixed.aligned_az_deg - (-70.2831f)) < 0.05f);
         assert(std::fabs(res_cw_fixed.aligned_el_deg - 19.9803f) < 0.05f);
 
-        // Central Yharnam Sunset (m24_01): vanilla (+107, +32) aligns toward Sun disc
+        // Central Yharnam Sunset (m24_01): vanilla (+107, +32) aligns toward Morning Sun disc
         BbMoonAlign::AnglesToVector(107.0f, 32.0f, v);
         const float eye_cy[3] = {-204.0f, -42.0f, 83.0f};
-        const auto res_cy_sun = BbMoonAlign::ResolveAlignedDirection(2401u, v, true, eye_cy);
+        const auto res_cy_sun = BbMoonAlign::ResolveAlignedDirection(2401u, v, true, eye_cy, 0.0f, 0.0f, 0);
         assert(res_cy_sun.matched && res_cy_sun.used_parallax);
         assert(std::fabs(res_cy_sun.aligned_az_deg - 74.0f) < 4.0f);
         assert(res_cy_sun.aligned_el_deg > 10.0f && res_cy_sun.aligned_el_deg < 22.0f);
+
+        // PT-2A Phase Disambiguation Tests (same vanilla LightSet angle -> different skybox discs!)
+        // 1) Central Yharnam (-20,+40) across Morning(0)/Evening(1) Sun vs Night(2)/BloodMoon(3) Moon
+        BbMoonAlign::AnglesToVector(-20.0f, 40.0f, v);
+        const auto cy_eve = BbMoonAlign::ResolveAlignedDirection(2401u, v, true, eye_cy, 0.0f, 0.0f, 1);
+        const auto cy_ngt = BbMoonAlign::ResolveAlignedDirection(2401u, v, true, eye_cy, 0.0f, 0.0f, 2);
+        const auto cy_bld = BbMoonAlign::ResolveAlignedDirection(2401u, v, true, eye_cy, 0.0f, 0.0f, 3);
+        assert(cy_eve.matched && cy_eve.used_parallax && cy_eve.aligned_az_deg > 60.0f);
+        assert(cy_ngt.matched && cy_ngt.used_parallax && cy_ngt.aligned_az_deg < -10.0f && cy_ngt.aligned_az_deg > -35.0f);
+        assert(cy_bld.matched && cy_bld.used_parallax && cy_bld.aligned_az_deg < -10.0f && cy_bld.aligned_az_deg > -35.0f);
+        assert(std::fabs(cy_ngt.aligned_el_deg - cy_bld.aligned_el_deg) > 0.3f);
+
+        // 2) Cathedral Ward (-53,+26) across Evening(1) Sun (+176° clamped to >=6°), Night(2) Moon, BloodMoon(3) Red Moon
+        BbMoonAlign::AnglesToVector(-53.0f, 26.0f, v);
+        const auto cw_eve = BbMoonAlign::ResolveAlignedDirection(2400u, v, true, eye_cw, 0.0f, 0.0f, 1);
+        const auto cw_ngt = BbMoonAlign::ResolveAlignedDirection(2400u, v, true, eye_cw, 0.0f, 0.0f, 2);
+        const auto cw_bld = BbMoonAlign::ResolveAlignedDirection(2400u, v, true, eye_cw, 0.0f, 0.0f, 3);
+        assert(cw_eve.matched && cw_eve.used_parallax && std::fabs(BbMoonAlign::AngleDiffDeg(cw_eve.aligned_az_deg, -176.0f)) < 12.0f);
+        assert(cw_eve.aligned_el_deg >= BbMoonAlign::kMinElevationDeg);
+        assert(cw_ngt.matched && cw_ngt.used_parallax && std::fabs(cw_ngt.aligned_el_deg - 24.1f) < 1.0f);
+        assert(cw_bld.matched && cw_bld.used_parallax && std::fabs(cw_bld.aligned_el_deg - 20.6f) < 1.0f);
+
+        // 3) Abandoned Old Workshop (m21_01): Day/Evening overcast (unmatched), Night(+88°), BloodMoon(-24°)
+        const float eye_aow[3] = {105.0f, -22.7f, 140.4f};
+        BbMoonAlign::AnglesToVector(-30.0f, 36.0f, v);
+        const auto aow_day = BbMoonAlign::ResolveAlignedDirection(2101u, v, true, eye_aow, 0.0f, 0.0f, 0);
+        const auto aow_ngt = BbMoonAlign::ResolveAlignedDirection(2101u, v, true, eye_aow, 0.0f, 0.0f, 2);
+        const auto aow_bld = BbMoonAlign::ResolveAlignedDirection(2101u, v, true, eye_aow, 0.0f, 0.0f, 3);
+        assert(!aow_day.matched);
+        assert(aow_ngt.matched && aow_ngt.used_parallax && aow_ngt.aligned_az_deg > 70.0f);
+        assert(aow_bld.matched && aow_bld.used_parallax && aow_bld.aligned_az_deg < -10.0f);
+
+        // 4) Hemwick Charnel Lane (m22_00): Day (-126,+21 -> Sun) vs Night (-126,+21 -> Moon)
+        const float eye_hem[3] = {-216.1f, -10.2f, 502.6f};
+        BbMoonAlign::AnglesToVector(-126.0f, 21.0f, v);
+        const auto hem_day = BbMoonAlign::ResolveAlignedDirection(2200u, v, true, eye_hem, 0.0f, 0.0f, 1);
+        const auto hem_ngt = BbMoonAlign::ResolveAlignedDirection(2200u, v, true, eye_hem, 0.0f, 0.0f, 2);
+        assert(hem_day.matched && hem_day.used_parallax && hem_day.aligned_az_deg < -110.0f);
+        assert(hem_ngt.matched && hem_ngt.used_parallax && hem_ngt.aligned_az_deg > 15.0f && hem_ngt.aligned_az_deg < 45.0f);
+
+        // 5) Old Yharnam (m23_00): Day (+150,+22 -> Sun +152°) vs Night (+47,+43 & +150,+22 -> Moon +58°)
+        const float eye_oy[3] = {21.1f, -58.2f, -16.2f};
+        BbMoonAlign::AnglesToVector(150.0f, 22.0f, v);
+        const auto oy_day = BbMoonAlign::ResolveAlignedDirection(2300u, v, true, eye_oy, 0.0f, 0.0f, 0);
+        const auto oy_ngt = BbMoonAlign::ResolveAlignedDirection(2300u, v, true, eye_oy, 0.0f, 0.0f, 2);
+        assert(oy_day.matched && oy_day.used_parallax && oy_day.aligned_az_deg > 140.0f);
+        assert(oy_ngt.matched && oy_ngt.used_parallax && oy_ngt.aligned_az_deg > 45.0f && oy_ngt.aligned_az_deg < 70.0f);
+
+        // 6) Upper Cathedral Ward (m24_02): Night (-23°) vs BloodMoon (-84°) on shared (-135,+48)
+        const float eye_ucw[3] = {-2.1f, -0.4f, 14.8f};
+        BbMoonAlign::AnglesToVector(-135.0f, 48.0f, v);
+        const auto ucw_ngt = BbMoonAlign::ResolveAlignedDirection(2402u, v, true, eye_ucw, 0.0f, 0.0f, 2);
+        const auto ucw_bld = BbMoonAlign::ResolveAlignedDirection(2402u, v, true, eye_ucw, 0.0f, 0.0f, 3);
+        assert(ucw_ngt.matched && ucw_ngt.used_parallax && std::fabs(ucw_ngt.aligned_az_deg - (-23.0f)) < 3.0f);
+        assert(ucw_bld.matched && ucw_bld.used_parallax && std::fabs(ucw_bld.aligned_az_deg - (-84.5f)) < 3.0f);
+
+        // 7) Yahar'gul (m28_00): Day overcast (unmatched), Night Hypogean Gaol (m009010), BloodMoon (o280021)
+        const float eye_yh[3] = {306.5f, -83.4f, -44.8f};
+        BbMoonAlign::AnglesToVector(-108.0f, 32.0f, v);
+        const auto yh_day = BbMoonAlign::ResolveAlignedDirection(2800u, v, true, eye_yh, 0.0f, 0.0f, 1);
+        const auto yh_ngt = BbMoonAlign::ResolveAlignedDirection(2800u, v, true, eye_yh, 0.0f, 0.0f, 2);
+        const auto yh_bld = BbMoonAlign::ResolveAlignedDirection(2800u, v, true, eye_yh, 0.0f, 0.0f, 3);
+        assert(!yh_day.matched);
+        assert(yh_ngt.matched && yh_ngt.used_parallax && yh_ngt.aligned_el_deg < 22.0f);
+        assert(yh_bld.matched && yh_bld.used_parallax && yh_bld.aligned_el_deg > 24.0f);
+
+        // 8) Remaining 16-map full world coverage check (m21_00, m25_00, m26_00, m27_00, m32_00, m33_00, m34_00, m35_00, m36_00)
+        struct MapProbe { std::uint32_t map; float gaz; float gel; float ex; float ey; float ez; bool expect_3d; };
+        const MapProbe kWorldProbes[] = {
+            {2100u,  111.0f, 24.0f,   -5.6f,   -5.6f,  -14.3f, true},
+            {2100u,  101.0f, 23.0f,   -5.6f,   -5.6f,  -14.3f, true},
+            {2500u,  -43.0f, 24.0f,    9.9f,    6.5f,  -15.2f, true},
+            {2600u,   34.0f, 33.0f,   85.8f, 1041.6f,  -17.2f, true},
+            {2700u,  -43.0f, 53.0f, -189.3f, -186.2f,  310.7f, true},
+            {3200u, -126.0f, 30.0f, -439.7f, -184.5f,  507.5f, true},
+            {3300u,  -53.0f, 14.0f,    0.4f, 1481.6f,  -36.3f, false},
+            {3300u,  -43.0f,  5.0f,    0.4f, 1481.6f,  -36.3f, false},
+            {3400u, -151.0f, 29.0f, -477.0f, 1490.5f, -500.6f, true},
+            {3400u, -167.0f, 29.0f, -470.4f, 1525.8f, -327.0f, true},
+            {3500u, -132.0f, 34.0f, -372.8f, 1582.8f, -823.9f, false},
+            {3600u, -155.0f, 30.0f, -609.2f, 1597.8f, -843.4f, true},
+            {3600u,  -90.0f, 38.0f, -695.0f, 1594.0f, -750.0f, true},
+            {3600u,  174.0f, 10.0f, -695.0f, 1594.0f, -750.0f, true},
+        };
+        for (const auto& p : kWorldProbes) {
+            float pv[3]{};
+            BbMoonAlign::AnglesToVector(p.gaz, p.gel, pv);
+            const float pe[3] = {p.ex, p.ey, p.ez};
+            const int ph = (p.map == 2100u && p.gaz < 105.0f) ? 3 : 2;
+            const auto r = BbMoonAlign::ResolveAlignedDirection(p.map, pv, true, pe, 0.0f, 0.0f, ph);
+            assert(r.matched);
+            assert(r.used_parallax == p.expect_3d);
+            assert(std::isfinite(r.aligned_dir[0]) && std::isfinite(r.aligned_dir[1]) && std::isfinite(r.aligned_dir[2]));
+            assert(r.aligned_el_deg >= BbMoonAlign::kMinElevationDeg - 1e-3f &&
+                   r.aligned_el_deg <= BbMoonAlign::kMaxElevationDeg + 1e-3f);
+        }
 
         // Custom indoor LightSet vector (straight down / unrelated angle) must stay untouched
         BbMoonAlign::AnglesToVector(12.0f, 82.0f, v);

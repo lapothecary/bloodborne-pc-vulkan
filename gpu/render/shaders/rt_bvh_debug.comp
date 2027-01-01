@@ -14,6 +14,7 @@
 //   3 = Alpha-Cutout & Masks   (live CandidateTriangle alpha-test + color-coded RtInstanceMask)
 //   4 = 360° Rear Mirror       (180-degree backward camera rays proving zero frustum/Hi-Z cull)
 //   5 = Smooth Normal / Term   (interpolated smooth normal + Estevez/Chiang/Kulla 2019 offset heat)
+//   6 = Emissive Lights (PT-2B)(extracted emissive mesh triangles + depth-occluded 3D fire/torch orbs)
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_ray_query : require
@@ -48,7 +49,39 @@ layout(set = 0, binding = 3, std140) uniform RtDebugUbo {
     float terminator_alpha;
     float pad0;
     float pad1;
+    vec4 moon_dir; // xyz = unit dir TOWARD Moon/Sun, w = 0(off) / 1(vanilla) / 2(aligned)
 } u;
+
+struct GpuEmissiveHeader {
+    uint total_count;
+    uint mesh_tri_count;
+    uint fire_count;
+    uint overflow_count;
+    float total_flux;
+    float mesh_flux;
+    float fire_flux;
+    float max_radiance;
+    uint cdf_count;
+    uint frame_index;
+    uint job_count;
+    uint flags;
+    vec4 cam_pos_radius;
+};
+
+struct GpuEmissiveLight {
+    vec4 v0_or_center;
+    vec4 e1_or_dir;
+    vec4 e2_or_ext;
+    vec4 radiance_nrm;
+};
+
+layout(set = 0, binding = 4, std430) readonly buffer RtDebugEmissiveHeaderBuf {
+    GpuEmissiveHeader em_hdr;
+};
+
+layout(set = 0, binding = 5, std430) readonly buffer RtDebugEmissiveLightsBuf {
+    GpuEmissiveLight em_lights[];
+};
 
 // Set 1 intentionally reserved for Character Motion Vectors.
 
@@ -67,7 +100,7 @@ vec4 rt_sample_bindless_diffuse(uint mat_idx, vec2 uv0, out float alpha_cutoff, 
     const RtGpuMaterialEntry mat = materials[mat_idx];
     const uint diff_slot = rt_mat_tex_slot(mat, 0u);
     const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
-    const uint safe_slot = (diff_slot < 16384u) ? diff_slot : 0u;
+    const uint safe_slot = (diff_slot < 32768u) ? diff_slot : 0u;
     const vec2 uv = rt_xform_uv(mat.uv_scale01.xy, uv0);
     // Strictly normalized `textureLod` (0 `OpImageFetch` — safe at every proxy resolution).
     const vec4 tex = textureLod(
@@ -77,6 +110,63 @@ vec4 rt_sample_bindless_diffuse(uint mat_idx, vec2 uv0, out float alpha_cutoff, 
     alpha_cutoff = (mat.alpha_cutoff > 1e-4) ? mat.alpha_cutoff : 0.35;
     valid_mat = true;
     return vec4(tex.rgb * max(mat.albedo_scale.rgb, vec3(0.05)), tex.a);
+}
+
+vec3 rt_sample_bindless_emissive(uint mat_idx, vec2 uv0) {
+    if ((u.flags & 1u) == 0u || mat_idx == 0u) {
+        return vec3(1.0, 0.75, 0.25);
+    }
+    const RtGpuMaterialEntry mat = materials[mat_idx];
+    const uint em_slot = rt_mat_tex_slot(mat, 10u);
+    const uint diff_slot = rt_mat_tex_slot(mat, 0u);
+    const bool has_em = (em_slot >= 4u && em_slot < 32768u && em_slot != 2u);
+    const uint use_slot = has_em ? em_slot : ((diff_slot < 32768u) ? diff_slot : 0u);
+    const uint samp_idx = has_em ? (rt_mat_sampler_slot(mat, 3u) & 3u)
+                                 : (rt_mat_sampler_slot(mat, 0u) & 3u);
+    const vec2 uv = rt_xform_uv(mat.uv_scale01.xy, uv0);
+    vec3 col = textureLod(
+        sampler2D(g_bindless_textures[nonuniformEXT(use_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx)]),
+        uv, 0.0).rgb;
+    if (!has_em) {
+        col *= max(mat.albedo_scale.rgb, vec3(0.05));
+    }
+    const float glow_scale = (mat.extra_params.x > 0.05) ? mat.extra_params.x : 1.0;
+    return max(col, vec3(0.0)) * glow_scale;
+}
+
+// Analytical ray vs vertical capsule (segment `(center - y*hh) .. (center + y*hh)` with radius `r`)
+// for depth-occluded 3D visualization of live fire plumes & torches in Mode 6.
+bool rt_intersect_vertical_capsule(vec3 ro, vec3 rd, vec3 center, float radius, float half_h,
+                                   float t_max, out float out_t, out vec3 out_nrm) {
+    // Approximate with closest point on vertical segment -> sphere hit (fast, exact silhouette).
+    const vec3 oc = ro - center;
+    // Project ray onto XZ plane to find closest approach t_axis along ray, then clamp segment Y.
+    const float a = dot(rd.xz, rd.xz);
+    float t_seg = 0.0;
+    if (a > 1e-6) {
+        t_seg = max(0.0, -dot(oc.xz, rd.xz) / a);
+    }
+    const float y_at = clamp(oc.y + rd.y * t_seg, -half_h, half_h);
+    const vec3 sc = center + vec3(0.0, y_at, 0.0);
+    const vec3 d = ro - sc;
+    const float b = dot(d, rd);
+    const float c = dot(d, d) - radius * radius;
+    const float disc = b * b - c;
+    if (disc < 0.0) {
+        return false;
+    }
+    const float sd = sqrt(disc);
+    float t = -b - sd;
+    if (t < 0.05) {
+        t = -b + sd;
+    }
+    if (t < 0.05 || t >= t_max) {
+        return false;
+    }
+    out_t = t;
+    out_nrm = rt_safe_normalize((ro + rd * t) - sc);
+    return true;
 }
 
 bool rt_candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv) {
@@ -153,6 +243,7 @@ void main() {
 
     const bool hit = (rayQueryGetIntersectionTypeEXT(rq, true) ==
                       gl_RayQueryCommittedIntersectionTriangleEXT);
+    float t_hit = u.max_dist;
 
     vec3 out_rgb = vec3(0.0);
     if (!hit) {
@@ -162,10 +253,32 @@ void main() {
             out_rgb = vec3(0.55, 0.02, 0.42);
         } else if (u.debug_mode == 4u) {
             out_rgb = vec3(0.04, 0.06, 0.14);
+        } else if (u.debug_mode == 6u) {
+            out_rgb = vec3(0.015, 0.022, 0.048);
+            // Visualize the live Sun/Moon directional light target disc on the sky dome:
+            //   gold halo ring = PT-2A `Align Sun/Moon` ON, pale blue ring = vanilla CSM angle.
+            if (u.moon_dir.w > 0.5) {
+                const vec3 mdir = rt_safe_normalize(u.moon_dir.xyz);
+                const float ca = clamp(dot(dir, mdir), -1.0, 1.0);
+                const float ang_deg = degrees(acos(ca));
+                const bool is_aligned = (u.moon_dir.w > 1.5);
+                const vec3 ring_col = is_aligned ? vec3(1.0, 0.84, 0.22) : vec3(0.45, 0.72, 1.0);
+                const vec3 core_col = is_aligned ? vec3(1.0, 0.96, 0.82) : vec3(0.75, 0.88, 1.0);
+                if (ang_deg < 3.0) {
+                    const float core = smoothstep(3.0, 1.6, ang_deg);
+                    out_rgb = mix(out_rgb, core_col * 1.15, core);
+                } else if (ang_deg >= 3.6 && ang_deg <= 4.25) {
+                    out_rgb = ring_col * 1.05;
+                } else if (ang_deg < 10.0) {
+                    const float glow = smoothstep(10.0, 3.0, ang_deg);
+                    out_rgb += ring_col * (glow * glow * 0.32);
+                }
+            }
         } else {
             out_rgb = vec3(0.02, 0.03, 0.06);
         }
     } else {
+        t_hit = rayQueryGetIntersectionTEXT(rq, true);
         const uint custom_idx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
         const uint prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
         const vec2 bary_uv = rayQueryGetIntersectionBarycentricsEXT(rq, true);
@@ -215,12 +328,85 @@ void main() {
             const float sky_fill = 0.35 + 0.45 * clamp(s.smooth_normal.y * 0.5 + 0.5, 0.0, 1.0) +
                                    0.20 * ndv;
             out_rgb = base * sky_fill;
-        } else {
+        } else if (u.debug_mode == 5u) {
             // Mode 5: Smooth Normal + Estevez/Chiang/Kulla 2019 Shadow Terminator Offset Heat
             const vec3 n_vis = clamp(s.smooth_normal * 0.5 + 0.5, 0.0, 1.0) * 0.45;
             const float off_mm = s.terminator_len * 1000.0;
             const float heat_w = clamp(off_mm / 3.0, 0.0, 0.85);
             out_rgb = mix(n_vis, rt_heatmap_mm(off_mm), heat_w);
+        } else {
+            // Mode 6: PT-2B Emissive Lights Visualizer
+            // Dimmed dark-atmospheric backdrop so extracted glowing windows/props pop immediately.
+            float cutoff = 0.35;
+            bool valid_mat = false;
+            const vec4 alb = rt_sample_bindless_diffuse(m.material_id, s.uv0, cutoff, valid_mat);
+            const vec3 base = valid_mat ? alb.rgb : vec3(0.25);
+            out_rgb = base * (0.045 + 0.095 * ndv);
+
+            if ((m.flags & RT_META_FLAG_EMISSIVE) != 0u) {
+                const vec3 em = rt_sample_bindless_emissive(m.material_id, s.uv0);
+                const float luma = dot(em, vec3(0.2126, 0.7152, 0.0722));
+                const float b_edge = min(min(1.0 - bary_uv.x - bary_uv.y, bary_uv.x), bary_uv.y);
+                const float wire = (b_edge < 0.035) ? 1.0 : 0.0;
+                if (luma >= 0.03) {
+                    // Active glowing emissive mesh surface: vivid radiance + bright cyan wireframe.
+                    out_rgb = mix(em * 1.35 + vec3(0.05, 0.22, 0.28), vec3(0.10, 0.95, 1.0),
+                                  wire * 0.65);
+                } else {
+                    // Non-glowing frame/muntin triangle on an emissive mesh: subtle teal tint.
+                    out_rgb = mix(out_rgb + vec3(0.02, 0.08, 0.12), vec3(0.06, 0.42, 0.55),
+                                  wire * 0.45);
+                }
+            }
+        }
+    }
+
+    // Mode 6 overlay: depth-occluded 3D glowing spheres/capsules for live fire plumes, torches,
+    // 2-MRT candle/headstone VFX (`src==3`), and live BTL Point/Spot lights (`src==4`).
+    if (u.debug_mode == 6u && (em_hdr.flags & 1u) != 0u && em_hdr.fire_count > 0u) {
+        const uint fire_begin = em_hdr.mesh_tri_count;
+        const uint fire_end = min(em_hdr.total_count, fire_begin + min(em_hdr.fire_count, 256u));
+        float best_t = t_hit;
+        vec3 fire_overlay = vec3(0.0);
+        float fire_alpha = 0.0;
+        for (uint fi = fire_begin; fi < fire_end; ++fi) {
+            const GpuEmissiveLight l = em_lights[fi];
+            const uint lf = floatBitsToUint(l.e2_or_ext.w);
+            if ((lf & 1u) == 0u) {
+                continue;
+            }
+            const vec3 center = l.v0_or_center.xyz;
+            const float radius = max(l.v0_or_center.w, 0.03);
+            const float half_h = max(l.e2_or_ext.y, 0.0);
+            float ft = 0.0;
+            vec3 fnrm = vec3(0.0, 1.0, 0.0);
+            if (rt_intersect_vertical_capsule(origin, dir, center, radius, half_h, best_t, ft,
+                                              fnrm)) {
+                best_t = ft;
+                const uint src_tag = (lf >> 1u) & 7u;
+                const float ndv_s = clamp(abs(dot(fnrm, -dir)), 0.0, 1.0);
+                const float fresnel = pow(1.0 - ndv_s, 1.6);
+                const vec3 norm_col = l.radiance_nrm.xyz / max(max(l.radiance_nrm.x,
+                                            max(l.radiance_nrm.y, l.radiance_nrm.z)), 1e-4);
+                if (src_tag == 4u) {
+                    // Live BTL PointLight / SpotLight: real light color core + vivid magenta rim ring
+                    fire_overlay = mix(norm_col * 0.80, vec3(0.95, 0.16, 0.88), 0.25 + 0.72 * fresnel);
+                    fire_alpha = 0.65 + 0.33 * fresnel;
+                } else if (src_tag == 3u) {
+                    // 2-MRT Emissive VFX (candles, headstone glow, Bath Messengers, magic):
+                    // preserve true hue (amber candles / cyan Bath / lilac headstones) without bloom blowout
+                    const float hot_core = pow(ndv_s, 3.0) * 0.32;
+                    fire_overlay = norm_col * (0.88 - 0.18 * fresnel) + vec3(hot_core);
+                    fire_alpha = 0.78 + 0.20 * fresnel;
+                } else {
+                    const vec3 rim = (src_tag == 2u) ? vec3(0.25, 0.95, 1.0) : vec3(1.0, 0.82, 0.22);
+                    fire_overlay = mix(norm_col * 0.85, rim, 0.22 + 0.62 * fresnel);
+                    fire_alpha = 0.72 + 0.26 * fresnel;
+                }
+            }
+        }
+        if (fire_alpha > 0.0) {
+            out_rgb = mix(out_rgb, fire_overlay, fire_alpha);
         }
     }
 

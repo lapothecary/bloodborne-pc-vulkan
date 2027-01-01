@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage PT-2B (v1.3.9-beta): GPU Emissive Mesh Triangle Extractor.
+//
+// Dispatched 1 workgroup (64 lanes) per emissive TLAS instance (`kRtMetaFlagEmissive`).
+// Fetches world-space triangle vertices via `rt_common.glsl` BDA + `VkAccelerationStructureInstanceKHR`
+// 3x4 world transform, samples `g_EmissiveTexture` (Bindless slot 10, strictly 0 `OpImageFetch`)
+// at 4 triangle points (centroid mip + 3 edge midpoints), rejects dark framing geometry, and
+// atomically appends glowing triangles into `GpuEmissiveLight[]`.
+//
+// Preserves Descriptor Set Contract `0 -> 1 -> 2`:
+//   - Set 0: `metas[]` (b0), `instances[]` (b1), `jobs[]` (b2), `header` (b3), `lights[]` (b4).
+//   - Set 1: Reserved empty layout (Character Motion Vectors).
+//   - Set 2: `BindlessRegistry` (`texture2D[]`, `sampler[]`, `GpuMaterialEntry[]`).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+#include "rt_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const float kPi = 3.14159265358979323846;
+const uint kBindlessFallbackBlack = 2u;
+const uint kBindlessMaxTex = 32768u;
+
+const uint kEmissiveFlagTwoSided = 1u << 4;
+
+struct RtTlasInstanceRaw {
+    vec4 row0;
+    vec4 row1;
+    vec4 row2;
+    uvec4 tail;
+};
+
+struct GpuEmissiveMeshJob {
+    uint meta_idx;
+    uint inst_idx;
+    uint prim_count;
+    uint flags;
+};
+
+struct GpuEmissiveHeader {
+    uint total_count;
+    uint mesh_tri_count;
+    uint fire_count;
+    uint overflow_count;
+    float total_flux;
+    float mesh_flux;
+    float fire_flux;
+    float max_radiance;
+    uint cdf_count;
+    uint frame_index;
+    uint job_count;
+    uint flags;
+    vec4 cam_pos_radius;
+};
+
+struct GpuEmissiveLight {
+    vec4 v0_or_center;
+    vec4 e1_or_dir;
+    vec4 e2_or_ext;
+    vec4 radiance_nrm;
+};
+
+layout(set = 0, binding = 0, scalar) readonly buffer RtInstanceMetaBuf {
+    RtInstanceMeta metas[];
+};
+
+layout(set = 0, binding = 1, scalar) readonly buffer RtTlasInstRawBuf {
+    RtTlasInstanceRaw instances[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer RtEmissiveJobBuf {
+    GpuEmissiveMeshJob jobs[];
+};
+
+layout(set = 0, binding = 3, std430) buffer RtEmissiveHeaderBuf {
+    GpuEmissiveHeader header;
+};
+
+layout(set = 0, binding = 4, std430) writeonly buffer RtEmissiveLightsBuf {
+    GpuEmissiveLight lights[];
+};
+
+// Set 1 intentionally reserved for Character Motion Vectors.
+
+layout(set = 2, binding = 0) uniform texture2D g_bindless_textures[];
+layout(set = 2, binding = 1) uniform sampler g_bindless_samplers[];
+layout(set = 2, binding = 2, std430) readonly buffer RtGpuMaterialTableBuf {
+    RtGpuMaterialEntry materials[];
+};
+
+layout(push_constant) uniform ExtractPush {
+    vec4 cam_pos_radius;
+    uint job_count;
+    uint max_mesh_lights;
+    uint flags; // bit 0 = has_bindless
+    float min_luma;
+} pc;
+
+vec3 xform_point(RtTlasInstanceRaw inst, vec3 p) {
+    return vec3(
+        dot(inst.row0.xyz, p) + inst.row0.w,
+        dot(inst.row1.xyz, p) + inst.row1.w,
+        dot(inst.row2.xyz, p) + inst.row2.w);
+}
+
+uint pack_oct_normal16(vec3 n) {
+    const vec3 nn = rt_safe_normalize(n);
+    const float l1 = abs(nn.x) + abs(nn.y) + abs(nn.z);
+    vec2 oct = nn.xy / max(l1, 1e-12);
+    if (nn.z < 0.0) {
+        oct = (1.0 - abs(oct.yx)) * vec2(oct.x >= 0.0 ? 1.0 : -1.0, oct.y >= 0.0 ? 1.0 : -1.0);
+    }
+    return packSnorm2x16(clamp(oct, vec2(-1.0), vec2(1.0)));
+}
+
+vec3 sample_emissive_tri_radiance(RtInstanceMeta m, vec2 uv0, vec2 uv1, vec2 uv2) {
+    if ((pc.flags & 1u) == 0u || m.material_id == 0u) {
+        return vec3(1.0);
+    }
+    const RtGpuMaterialEntry mat = materials[m.material_id];
+    const uint em_slot = rt_mat_tex_slot(mat, 10u);
+    const uint diff_slot = rt_mat_tex_slot(mat, 0u);
+    const bool has_em_tex = (em_slot >= 4u && em_slot < kBindlessMaxTex && em_slot != kBindlessFallbackBlack);
+    const uint use_slot = has_em_tex ? em_slot : ((diff_slot < kBindlessMaxTex) ? diff_slot : 0u);
+    const uint samp_idx = has_em_tex ? (rt_mat_sampler_slot(mat, 3u) & 3u)
+                                     : (rt_mat_sampler_slot(mat, 0u) & 3u);
+
+    const vec2 scale = mat.uv_scale01.xy;
+    const vec2 uvc = rt_xform_uv(scale, (uv0 + uv1 + uv2) * (1.0 / 3.0));
+    const vec2 uv01 = rt_xform_uv(scale, (uv0 + uv1) * 0.5);
+    const vec2 uv12 = rt_xform_uv(scale, (uv1 + uv2) * 0.5);
+    const vec2 uv20 = rt_xform_uv(scale, (uv2 + uv0) * 0.5);
+
+    // Strictly normalized `textureLod` (0 `OpImageFetch` — proxy-res & HDR10 safe).
+    // 4-tap mip-averaged sampling prevents black window muntins at the centroid from hiding
+    // glowing stained-glass panes while keeping bright highlights properly energy-averaged.
+    const vec3 c0 = textureLod(
+        sampler2D(g_bindless_textures[nonuniformEXT(use_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx)]),
+        uvc, 3.0).rgb;
+    const vec3 c1 = textureLod(
+        sampler2D(g_bindless_textures[nonuniformEXT(use_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx)]),
+        uv01, 2.0).rgb;
+    const vec3 c2 = textureLod(
+        sampler2D(g_bindless_textures[nonuniformEXT(use_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx)]),
+        uv12, 2.0).rgb;
+    const vec3 c3 = textureLod(
+        sampler2D(g_bindless_textures[nonuniformEXT(use_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx)]),
+        uv20, 2.0).rgb;
+
+    vec3 avg = max((c0 + c1 + c2 + c3) * 0.25, vec3(0.0));
+    if (!has_em_tex) {
+        avg *= max(mat.albedo_scale.rgb, vec3(0.05));
+    }
+    const float glow_scale = (mat.extra_params.x > 0.05) ? mat.extra_params.x : 1.0;
+    return avg * glow_scale;
+}
+
+void main() {
+    const uint job_idx = gl_WorkGroupID.x;
+    if (job_idx >= pc.job_count) {
+        return;
+    }
+    const GpuEmissiveMeshJob job = jobs[job_idx];
+    if (job.prim_count == 0u) {
+        return;
+    }
+
+    const RtInstanceMeta m = metas[job.meta_idx];
+    const RtTlasInstanceRaw inst = instances[job.inst_idx];
+    const bool is_skinned = (m.flags & RT_META_FLAG_SKINNED) != 0u;
+    const bool two_sided = ((job.flags & 1u) != 0u) || ((m.flags & RT_META_FLAG_CULL_NONE) != 0u);
+    const float max_dist_sq = pc.cam_pos_radius.w * pc.cam_pos_radius.w;
+    const uint light_flags = two_sided ? kEmissiveFlagTwoSided : 0u;
+
+    for (uint prim_id = gl_LocalInvocationID.x; prim_id < job.prim_count; prim_id += 64u) {
+        const uvec3 idx = rt_fetch_tri_indices(m, prim_id);
+        vec3 p0 = rt_fetch_vtx_pos(m, idx.x);
+        vec3 p1 = rt_fetch_vtx_pos(m, idx.y);
+        vec3 p2 = rt_fetch_vtx_pos(m, idx.z);
+        if (!is_skinned) {
+            p0 = xform_point(inst, p0);
+            p1 = xform_point(inst, p1);
+            p2 = xform_point(inst, p2);
+        }
+
+        const vec3 e1 = p1 - p0;
+        const vec3 e2 = p2 - p0;
+        const vec3 cr = cross(e1, e2);
+        const float dbl_area = length(cr);
+        const float area = 0.5 * dbl_area;
+        if (!(area > 1e-4) || area > 2500.0) {
+            continue;
+        }
+
+        const vec3 centroid_w = (p0 + p1 + p2) * (1.0 / 3.0);
+        const vec3 rel = centroid_w - pc.cam_pos_radius.xyz;
+        if (dot(rel, rel) > max_dist_sq) {
+            continue;
+        }
+
+        vec2 uv0 = vec2(0.0);
+        vec2 uv1 = vec2(0.0);
+        vec2 uv2 = vec2(0.0);
+        if ((m.flags & RT_META_FLAG_HAS_UV) != 0u) {
+            uv0 = rt_fetch_vtx_uv0(m, idx.x);
+            uv1 = rt_fetch_vtx_uv0(m, idx.y);
+            uv2 = rt_fetch_vtx_uv0(m, idx.z);
+        }
+
+        const vec3 le = sample_emissive_tri_radiance(m, uv0, uv1, uv2);
+        const float luma = dot(le, vec3(0.2126, 0.7152, 0.0722));
+        if (!(luma >= pc.min_luma)) {
+            continue;
+        }
+
+        const float flux = luma * area * kPi * (two_sided ? 2.0 : 1.0);
+        if (!(flux > 1e-6)) {
+            continue;
+        }
+
+        const uint dst = atomicAdd(header.mesh_tri_count, 1u);
+        if (dst >= pc.max_mesh_lights) {
+            atomicAdd(header.overflow_count, 1u);
+            continue;
+        }
+
+        const vec3 nrm = cr / max(dbl_area, 1e-12);
+        const uint oct_n = pack_oct_normal16(nrm);
+
+        GpuEmissiveLight out_l;
+        out_l.v0_or_center = vec4(p0, area);
+        out_l.e1_or_dir = vec4(e1, flux);
+        out_l.e2_or_ext = vec4(e2, uintBitsToFloat(light_flags));
+        out_l.radiance_nrm = vec4(le, uintBitsToFloat(oct_n));
+        lights[dst] = out_l;
+    }
+}

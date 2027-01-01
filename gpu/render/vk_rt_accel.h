@@ -27,6 +27,7 @@
 
 #include "common/types.h"
 #include "render/rt_accel_types.h"
+#include "render/rt_emissive_types.h"
 #include "render/vk_static_mesh_registry.h"
 #include "textures/image.h"
 #include "upscale/vk_camera_motion.h"
@@ -92,7 +93,9 @@ public:
     [[nodiscard]] bool ExecuteDebugView(u32 debug_mode, const CameraMotion::SsrCameraSnapshot& cam,
                                         vk::Format hdr_format, vk::ImageView hdr_rt_view,
                                         vk::Image proxy_img, vk::ImageLayout proxy_restore_layout,
-                                        u32 width, u32 height);
+                                        u32 width, u32 height,
+                                        vk::Buffer emissive_hdr_buf = VK_NULL_HANDLE,
+                                        vk::Buffer emissive_lights_buf = VK_NULL_HANDLE);
 
     /// Blits an external RT debug visualization view (e.g., Moon/Local RT shadow visibility)
     /// onto `hdr_rt_view` using the proxy-res & HDR10 safe `rt_bvh_debug_blit.frag` pipeline
@@ -109,6 +112,9 @@ public:
     [[nodiscard]] vk::Buffer ActiveMetaBuffer() const noexcept { return active_meta_buf_; }
     [[nodiscard]] vk::Buffer ActiveInstancesBuffer() const noexcept { return active_instances_buf_; }
     [[nodiscard]] u32 ActiveInstanceCount() const noexcept { return active_instance_count_; }
+    [[nodiscard]] const std::vector<GpuEmissiveMeshJob>& ActiveEmissiveMeshJobs() const noexcept {
+        return active_emissive_mesh_jobs_;
+    }
 
     /// Advances the active TLAS ring slot's and global RT submission ticks whenever a downstream RT
     /// consumer (Shadows, Reflections, RTAO, RT-GI) records `rayQueryEXT` work using `ActiveTlas()`
@@ -359,6 +365,10 @@ private:
     vk::UniqueImageView fallback_tex_view_;
     vk::UniqueSampler fallback_sampler_;
     OwnedBuffer fallback_mat_buf_{};
+    OwnedBuffer debug_dummy_emissive_buf_{};
+
+    // Reusable per-frame CPU emissive mesh jobs (only TLAS instances with `kRtMetaFlagEmissive`)
+    std::vector<GpuEmissiveMeshJob> active_emissive_mesh_jobs_;
 
     // Debug compute output image (`rgba16f`) + fullscreen normalized blit (`0 OpImageFetch`)
     VideoCore::HostImage debug_out_img_{};

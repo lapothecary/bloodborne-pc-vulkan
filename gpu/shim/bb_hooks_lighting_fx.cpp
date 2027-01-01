@@ -326,11 +326,16 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
             g_clustered_captured_rbp = r->rbp;
         }
         std::vector<Vulkan::WarmFireLight> warm_fire_lights;
+        std::vector<Vulkan::ScenePointLight> scene_point_lights;
+        const bool collect_scene_lights = Vulkan::FireHeatHazeTracker::RtEmissiveActive();
         if (count > 0u) {
             const u64 ptrs_addr = *reinterpret_cast<const u64*>(r->rbp - 0xc08ull);
             if (ptrs_addr >= 0x10000ull) {
                 constexpr u64 kPointLightAllocFn = ImageBase + 0xea0a20ull;
                 warm_fire_lights.reserve(std::min<u32>(count, 64u));
+                if (collect_scene_lights) {
+                    scene_point_lights.reserve(std::min<u32>(count, 128u));
+                }
                 for (u32 i = 0u; i < count; ++i) {
                     const u64 packed_addr = *reinterpret_cast<const u64*>(ptrs_addr + u64(i) * 8ull);
                     if (packed_addr < 0x10000ull) {
@@ -375,20 +380,33 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
                         warm_fire_lights.push_back(
                             Vulkan::WarmFireLight{pos_w[0], pos_w[1], pos_w[2], radius});
                     }
+                    if (collect_scene_lights && std::max({lr, lg, lb}) > 0.02f && radius > 0.1f &&
+                        scene_point_lights.size() < 256u) {
+                        scene_point_lights.push_back(Vulkan::ScenePointLight{
+                            pos_w[0], pos_w[1], pos_w[2], radius, lr, lg, lb, false});
+                    }
                 }
             }
         }
         Vulkan::FireHeatHazeTracker::Get().UpdateWarmFireLights(warm_fire_lights);
+        if (collect_scene_lights) {
+            Vulkan::FireHeatHazeTracker::Get().UpdateScenePointLights(scene_point_lights);
+        }
         return;
     }
 
     std::vector<Vulkan::WarmFireLight> warm_fire_lights;
+    std::vector<Vulkan::ScenePointLight> scene_point_lights;
+    const bool collect_scene_lights = Vulkan::FireHeatHazeTracker::RtEmissiveActive();
     auto publish_and_track = [&](Vulkan::ClusteredLightCpuSnapshot&& s) {
         if (!expect_empty) {
             g_clustered_captured_rbp = r->rbp;
         }
         if (fire_haze_on) {
             Vulkan::FireHeatHazeTracker::Get().UpdateWarmFireLights(warm_fire_lights);
+        }
+        if (collect_scene_lights) {
+            Vulkan::FireHeatHazeTracker::Get().UpdateScenePointLights(scene_point_lights);
         }
         g_clustered_last_snap_seq = Vulkan::PublishClusteredLightSnapshotGlobal(std::move(s));
     };
@@ -529,14 +547,20 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
                 const bool muted = !(energy > 1e-6f);
                 if (muted) {
                     ++snap.count_muted;
-                } else if (fire_haze_on && std::isfinite(pos_w[0]) && std::isfinite(pos_w[1]) &&
-                           std::isfinite(pos_w[2])) {
+                } else if ((fire_haze_on || collect_scene_lights) && std::isfinite(pos_w[0]) &&
+                           std::isfinite(pos_w[1]) && std::isfinite(pos_w[2])) {
                     const float lr = std::max(diff_exp[0], spec_luma[0]);
                     const float lg = std::max(diff_exp[1], spec_luma[1]);
                     const float lb = std::max(diff_exp[2], spec_luma[2]);
-                    if (Vulkan::FireHeatHazeTracker::IsWarmFirePointLight(lr, lg, lb, radius)) {
+                    if (fire_haze_on &&
+                        Vulkan::FireHeatHazeTracker::IsWarmFirePointLight(lr, lg, lb, radius)) {
                         warm_fire_lights.push_back(
                             Vulkan::WarmFireLight{pos_w[0], pos_w[1], pos_w[2], radius});
+                    }
+                    if (collect_scene_lights && std::max({lr, lg, lb}) > 0.02f && radius > 0.1f &&
+                        scene_point_lights.size() < 256u) {
+                        scene_point_lights.push_back(Vulkan::ScenePointLight{
+                            pos_w[0], pos_w[1], pos_w[2], radius, lr, lg, lb, false});
                     }
                 }
                 if (shadowed) {
@@ -670,6 +694,16 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
                 const float wx = pos_v_r[0] * iv[0] + pos_v_r[1] * iv[4] + pos_v_r[2] * iv[8] + iv[12];
                 const float wy = pos_v_r[0] * iv[1] + pos_v_r[1] * iv[5] + pos_v_r[2] * iv[9] + iv[13];
                 const float wz = pos_v_r[0] * iv[2] + pos_v_r[1] * iv[6] + pos_v_r[2] * iv[10] + iv[14];
+                if (collect_scene_lights && !muted && std::isfinite(wx) && std::isfinite(wy) &&
+                    std::isfinite(wz) && scene_point_lights.size() < 256u) {
+                    const float lr = std::max(diff_exp[0], spec_luma[0]);
+                    const float lg = std::max(diff_exp[1], spec_luma[1]);
+                    const float lb = std::max(diff_exp[2], spec_luma[2]);
+                    if (std::max({lr, lg, lb}) > 0.02f) {
+                        scene_point_lights.push_back(
+                            Vulkan::ScenePointLight{wx, wy, wz, radius, lr, lg, lb, true});
+                    }
+                }
 
                 Vulkan::GpuClusteredLight gl{};
                 gl.pos_view_radius[0] = pos_v_r[0];

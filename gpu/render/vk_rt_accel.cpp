@@ -21,6 +21,7 @@
 #include "render/vk_bindless_registry.h"
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_gpu_skinning.h"
+#include "shim/bbport_guest_hooks.h"
 #include "shim/bbport_settings.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
@@ -718,12 +719,14 @@ bool VkRtAccelManager::EnsureDebugPipelines() {
         return false;
     }
 
-    // Set 0: TLAS + RtInstanceMeta[] + rgba16f output + RtDebugUbo (4-slot frame ring).
-    const std::array<vk::DescriptorSetLayoutBinding, 4> set0_bindings{{
+    // Set 0: TLAS + RtInstanceMeta[] + rgba16f output + RtDebugUbo + EmissiveHeader + EmissiveLights[] (4-slot ring).
+    const std::array<vk::DescriptorSetLayoutBinding, 6> set0_bindings{{
         {0u, vk::DescriptorType::eAccelerationStructureKHR, 1u, vk::ShaderStageFlagBits::eCompute},
         {1u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
         {2u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
         {3u, vk::DescriptorType::eUniformBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
+        {4u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
+        {5u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
     }};
     debug_set0_dsl_ = Check<"create RT debug Set 0 DSL">(dev.createDescriptorSetLayoutUnique({
         .bindingCount = u32(set0_bindings.size()),
@@ -737,10 +740,24 @@ bool VkRtAccelManager::EnsureDebugPipelines() {
 
     const std::array<vk::DescriptorPoolSize, 4> pool_sizes{{
         {vk::DescriptorType::eAccelerationStructureKHR, kRtFramesInFlight},
-        {vk::DescriptorType::eStorageBuffer, kRtFramesInFlight},
+        {vk::DescriptorType::eStorageBuffer, kRtFramesInFlight * 3u},
         {vk::DescriptorType::eStorageImage, kRtFramesInFlight},
         {vk::DescriptorType::eUniformBuffer, kRtFramesInFlight},
     }};
+    if (debug_dummy_emissive_buf_.handle == VK_NULL_HANDLE) {
+        debug_dummy_emissive_buf_ = CreateOwnedBuffer(
+            sizeof(GpuEmissiveHeader), vk::BufferUsageFlagBits::eStorageBuffer,
+            /*host_visible=*/true, "RT:DebugDummyEmissive");
+        if (!debug_dummy_emissive_buf_.handle || !debug_dummy_emissive_buf_.mapped) {
+            debug_pipes_failed_ = true;
+            return false;
+        }
+        std::memset(debug_dummy_emissive_buf_.mapped, 0, sizeof(GpuEmissiveHeader));
+        if (!debug_dummy_emissive_buf_.is_coherent) {
+            vmaFlushAllocation(instance_.GetAllocator(), debug_dummy_emissive_buf_.alloc, 0u,
+                               sizeof(GpuEmissiveHeader));
+        }
+    }
     debug_desc_pool_ = Check<"create RT debug desc pool">(dev.createDescriptorPoolUnique({
         .maxSets = kRtFramesInFlight + 1u,
         .poolSizeCount = u32(pool_sizes.size()),
@@ -1089,6 +1106,7 @@ void VkRtAccelManager::ReleaseDisabledTargets(bool wait_idle) {
         fallback_tex_img_ = VideoCore::HostImage{};
         fallback_sampler_.reset();
         DestroyOwnedBufferNow(fallback_mat_buf_);
+        DestroyOwnedBufferNow(debug_dummy_emissive_buf_);
         omm_pipeline_.reset();
         omm_pipe_layout_.reset();
         omm_empty_pool_.reset();
@@ -1105,6 +1123,7 @@ void VkRtAccelManager::ReleaseDisabledTargets(bool wait_idle) {
     active_meta_buf_ = VK_NULL_HANDLE;
     active_instances_buf_ = VK_NULL_HANDLE;
     active_instance_count_ = 0u;
+    active_emissive_mesh_jobs_.clear();
     was_active_ = false;
     built_this_frame_ = false;
 
@@ -2160,6 +2179,7 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     // 3. Assemble 360-degree TLAS instances & matching 64-byte `RtInstanceMeta[]`.
     scratch_tlas_insts_.clear();
     scratch_tlas_metas_.clear();
+    active_emissive_mesh_jobs_.clear();
     const u32 max_tlas_insts = static_cast<u32>(
         std::min<u64>(kMaxRtTlasInstances, instance_.MaxAccelInstanceCount()));
 
@@ -2230,9 +2250,20 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
                          (mi.is_cull_none ? kRtMetaFlagCullNone : 0u) |
                          (mi.has_smooth_normal ? kRtMetaFlagHasSmoothNormal : 0u) |
                          (mi.has_uv ? kRtMetaFlagHasUv : 0u) |
-                         ((mi.uv_fmt == 14u) ? kRtMetaFlagUvPair : 0u);
+                         ((mi.uv_fmt == 14u) ? kRtMetaFlagUvPair : 0u) |
+                         (mi.is_emissive ? kRtMetaFlagEmissive : 0u);
             meta.max_vertex = (mi.max_vertex > 0u) ? (mi.max_vertex - 1u) : 0u;
             meta.mask_and_alpha = PackRtMaskAndAlpha(mask_bits, inst.inst_alpha);
+
+            if (mi.is_emissive && mi.index_count >= 3u &&
+                active_emissive_mesh_jobs_.size() < kMaxRtEmissiveMeshJobs) {
+                active_emissive_mesh_jobs_.push_back(GpuEmissiveMeshJob{
+                    .meta_idx = meta_idx,
+                    .inst_idx = meta_idx,
+                    .prim_count = mi.index_count / 3u,
+                    .flags = mi.is_cull_none ? 1u : 0u,
+                });
+            }
 
             scratch_tlas_insts_.push_back(vk_inst);
             scratch_tlas_metas_.push_back(meta);
@@ -2987,7 +3018,8 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
 bool VkRtAccelManager::ExecuteDebugView(u32 debug_mode, const CameraMotion::SsrCameraSnapshot& cam,
                                         vk::Format hdr_format, vk::ImageView hdr_rt_view,
                                         vk::Image proxy_img, vk::ImageLayout proxy_restore_layout,
-                                        u32 width, u32 height) {
+                                        u32 width, u32 height, vk::Buffer emissive_hdr_buf,
+                                        vk::Buffer emissive_lights_buf) {
     if (!hw_supported_ || debug_mode == 0u || !active_tlas_ || !cam.valid || !hdr_rt_view ||
         width == 0u || height == 0u) {
         return false;
@@ -3018,6 +3050,16 @@ bool VkRtAccelManager::ExecuteDebugView(u32 debug_mode, const CameraMotion::SsrC
     ubo.flags = has_bindless ? 1u : 0u;
     ubo.max_dist = 256.0f;
     ubo.terminator_alpha = kRtDefaultShadowTerminatorAlpha;
+    {
+        float mdir[3]{0.0f, 1.0f, 0.0f};
+        bool maligned = false;
+        if (BbGuestHooks::GetLiveSunMoonDir(mdir, maligned)) {
+            ubo.moon_dir[0] = mdir[0];
+            ubo.moon_dir[1] = mdir[1];
+            ubo.moon_dir[2] = mdir[2];
+            ubo.moon_dir[3] = maligned ? 2.0f : 1.0f;
+        }
+    }
     std::memcpy(slot.debug_ubo_buf.mapped, &ubo, sizeof(ubo));
     if (!slot.debug_ubo_buf.is_coherent) {
         vmaFlushAllocation(instance_.GetAllocator(), slot.debug_ubo_buf.alloc, 0u, sizeof(ubo));
@@ -3033,11 +3075,19 @@ bool VkRtAccelManager::ExecuteDebugView(u32 debug_mode, const CameraMotion::SsrC
                                                vk::ImageLayout::eGeneral};
     const vk::DescriptorBufferInfo ubo_info{vk::Buffer{slot.debug_ubo_buf.handle}, 0u,
                                             sizeof(RtDebugUbo)};
-    const std::array<vk::WriteDescriptorSet, 4> writes{{
+    const vk::Buffer em_hdr_h =
+        emissive_hdr_buf ? emissive_hdr_buf : vk::Buffer{debug_dummy_emissive_buf_.handle};
+    const vk::Buffer em_lights_h =
+        emissive_lights_buf ? emissive_lights_buf : vk::Buffer{debug_dummy_emissive_buf_.handle};
+    const vk::DescriptorBufferInfo em_hdr_info{em_hdr_h, 0u, VK_WHOLE_SIZE};
+    const vk::DescriptorBufferInfo em_lights_info{em_lights_h, 0u, VK_WHOLE_SIZE};
+    const std::array<vk::WriteDescriptorSet, 6> writes{{
         {.pNext = &as_write_info, .dstSet = slot.debug_set0, .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eAccelerationStructureKHR},
         {.dstSet = slot.debug_set0, .dstBinding = 1u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &meta_info},
         {.dstSet = slot.debug_set0, .dstBinding = 2u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &out_img_info},
         {.dstSet = slot.debug_set0, .dstBinding = 3u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &ubo_info},
+        {.dstSet = slot.debug_set0, .dstBinding = 4u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &em_hdr_info},
+        {.dstSet = slot.debug_set0, .dstBinding = 5u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &em_lights_info},
     }};
     dev.updateDescriptorSets(writes, {});
 
@@ -3773,11 +3823,15 @@ VkRtAccelManager::SelfTestReport VkRtAccelManager::RunGpuSelfTest() {
         const vk::DescriptorImageInfo oii{VK_NULL_HANDLE, *debug_out_view_,
                                           vk::ImageLayout::eGeneral};
         const vk::DescriptorBufferInfo ubi{vk::Buffer{slot.debug_ubo_buf.handle}, 0u, sizeof(ubo)};
-        const std::array<vk::WriteDescriptorSet, 4> ws{{
+        const vk::DescriptorBufferInfo emi{vk::Buffer{debug_dummy_emissive_buf_.handle}, 0u,
+                                           VK_WHOLE_SIZE};
+        const std::array<vk::WriteDescriptorSet, 6> ws{{
             {.pNext = &asw, .dstSet = slot.debug_set0, .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eAccelerationStructureKHR},
             {.dstSet = slot.debug_set0, .dstBinding = 1u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &mbi},
             {.dstSet = slot.debug_set0, .dstBinding = 2u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &oii},
             {.dstSet = slot.debug_set0, .dstBinding = 3u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &ubi},
+            {.dstSet = slot.debug_set0, .dstBinding = 4u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &emi},
+            {.dstSet = slot.debug_set0, .dstBinding = 5u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &emi},
         }};
         dev.updateDescriptorSets(ws, {});
 
@@ -4227,11 +4281,15 @@ VkRtAccelManager::SelfTestReport VkRtAccelManager::RunGpuSelfTest() {
                                                   vk::ImageLayout::eGeneral};
                 const vk::DescriptorBufferInfo ubi{vk::Buffer{slot.debug_ubo_buf.handle}, 0u,
                                                    sizeof(ubo)};
-                const std::array<vk::WriteDescriptorSet, 4> ws{{
+                const vk::DescriptorBufferInfo emi{vk::Buffer{debug_dummy_emissive_buf_.handle}, 0u,
+                                                   VK_WHOLE_SIZE};
+                const std::array<vk::WriteDescriptorSet, 6> ws{{
                     {.pNext = &asw, .dstSet = slot.debug_set0, .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eAccelerationStructureKHR},
                     {.dstSet = slot.debug_set0, .dstBinding = 1u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &mbi},
                     {.dstSet = slot.debug_set0, .dstBinding = 2u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &oii},
                     {.dstSet = slot.debug_set0, .dstBinding = 3u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &ubi},
+                    {.dstSet = slot.debug_set0, .dstBinding = 4u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &emi},
+                    {.dstSet = slot.debug_set0, .dstBinding = 5u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &emi},
                 }};
                 dev.updateDescriptorSets(ws, {});
 

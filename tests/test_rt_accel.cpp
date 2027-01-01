@@ -47,7 +47,7 @@ using namespace Vulkan;
 static void TestPureCpuContractsAndMath() {
     static_assert(sizeof(RtInstanceMeta) == 64u);
     static_assert(alignof(RtInstanceMeta) == 16u);
-    static_assert(sizeof(RtDebugUbo) == 96u);
+    static_assert(sizeof(RtDebugUbo) == 112u);
     static_assert(alignof(RtDebugUbo) == 16u);
     static_assert(sizeof(RtOmmBakePush) == 80u);
 
@@ -144,11 +144,12 @@ static void TestPureCpuContractsAndMath() {
                std::fabs(conc_off[2]) < 1e-6f);
     }
 
-    // 5. Debug mode clamp (`Off = 0 .. 5`)
+    // 5. Debug mode clamp (`Off = 0 .. 6`)
     assert(BbSettings::ClampRtBvhDebugMode(-1) == 0);
     assert(BbSettings::ClampRtBvhDebugMode(0) == 0);
     assert(BbSettings::ClampRtBvhDebugMode(5) == 5);
-    assert(BbSettings::ClampRtBvhDebugMode(99) == 5);
+    assert(BbSettings::ClampRtBvhDebugMode(6) == 6);
+    assert(BbSettings::ClampRtBvhDebugMode(99) == 6);
 
     // 6. Stage 2B coverage contracts: 256 submesh cap, dynamic RT SPX filter, and
     //    `kGpuSkinFlagRigidNrmW` multi-bone rigid `<Obj>` skinning (doors/gates/clockface).

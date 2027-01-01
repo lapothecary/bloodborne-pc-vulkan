@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage PT-2B (v1.3.9-beta): GPU Emissive Pool Merge & Normalized Flux-Weighted CDF Builder.
+//
+// Single-workgroup (256 lanes) parallel pass (< 0.01 ms for up to 8192 lights):
+//   1. Clamps GPU-extracted emissive mesh triangles (`header.mesh_tri_count`) and appends
+//      CPU-staged live 3D fire/torch sphere emitters (`fire_lights[0..fire_count-1]`).
+//   2. Computes exact per-block flux sums, parallel prefix-sum across 256 lanes, and writes
+//      normalized inclusive `cdf[0..total_count-1]` in `[0..1]` (`cdf[total_count-1] == 1.0`)
+//      ready for O(log N) importance sampling in PT-2C `ReSTIR DI`.
+//   3. Finalizes `GpuEmissiveHeader` totals (`total_count`, `mesh_tri_count`, `fire_count`,
+//      `total_flux`, `mesh_flux`, `fire_flux`, `max_radiance`, `cdf_count`).
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint kEmissiveFlagSphere = 1u << 0;
+
+struct GpuEmissiveHeader {
+    uint total_count;
+    uint mesh_tri_count;
+    uint fire_count;
+    uint overflow_count;
+    float total_flux;
+    float mesh_flux;
+    float fire_flux;
+    float max_radiance;
+    uint cdf_count;
+    uint frame_index;
+    uint job_count;
+    uint flags;
+    vec4 cam_pos_radius;
+};
+
+struct GpuEmissiveLight {
+    vec4 v0_or_center;
+    vec4 e1_or_dir;
+    vec4 e2_or_ext;
+    vec4 radiance_nrm;
+};
+
+layout(set = 0, binding = 0, std430) buffer RtEmissiveHeaderBuf {
+    GpuEmissiveHeader header;
+};
+
+layout(set = 0, binding = 1, std430) buffer RtEmissiveLightsBuf {
+    GpuEmissiveLight lights[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer RtEmissiveFireBuf {
+    GpuEmissiveLight fire_lights[];
+};
+
+layout(set = 0, binding = 3, std430) writeonly buffer RtEmissiveCdfBuf {
+    float cdf[];
+};
+
+layout(push_constant) uniform CdfPush {
+    uint fire_count;
+    uint max_total_lights;
+    uint frame_index;
+    uint job_count;
+} pc;
+
+shared float s_sum[256];
+shared float s_prefix[256];
+shared float s_mesh_flux[256];
+shared float s_fire_flux[256];
+shared float s_max_rad[256];
+shared uint s_mesh_cnt;
+shared uint s_fire_cnt;
+shared uint s_total_cnt;
+shared float s_total_flux;
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+
+    if (lid == 0u) {
+        const uint max_mesh = (pc.max_total_lights > pc.fire_count)
+                                  ? (pc.max_total_lights - pc.fire_count)
+                                  : 0u;
+        const uint raw_mesh = header.mesh_tri_count;
+        const uint clamped_mesh = min(raw_mesh, max_mesh);
+        const uint clamped_fire = min(pc.fire_count, pc.max_total_lights - clamped_mesh);
+        s_mesh_cnt = clamped_mesh;
+        s_fire_cnt = clamped_fire;
+        s_total_cnt = clamped_mesh + clamped_fire;
+    }
+    barrier();
+
+    const uint mesh_cnt = s_mesh_cnt;
+    const uint fire_cnt = s_fire_cnt;
+    const uint total_cnt = s_total_cnt;
+
+    // 1. Append live 3D fire/torch emitters tightly after mesh triangles.
+    for (uint fi = lid; fi < fire_cnt; fi += 256u) {
+        lights[mesh_cnt + fi] = fire_lights[fi];
+    }
+    barrier();
+
+    if (total_cnt == 0u) {
+        if (lid == 0u) {
+            header.total_count = 0u;
+            header.mesh_tri_count = 0u;
+            header.fire_count = 0u;
+            header.total_flux = 0.0;
+            header.mesh_flux = 0.0;
+            header.fire_flux = 0.0;
+            header.max_radiance = 0.0;
+            header.cdf_count = 0u;
+            header.frame_index = pc.frame_index;
+            header.job_count = pc.job_count;
+            header.flags = 1u;
+        }
+        return;
+    }
+
+    // 2. Contiguous per-lane slice sum so prefix offsets stay exact across all 8192 elements.
+    const uint block_sz = (total_cnt + 255u) / 256u;
+    const uint start = lid * block_sz;
+    const uint end = min(start + block_sz, total_cnt);
+
+    float local_sum = 0.0;
+    float local_mesh = 0.0;
+    float local_fire = 0.0;
+    float local_max_rad = 0.0;
+    for (uint i = start; i < end; ++i) {
+        const GpuEmissiveLight l = lights[i];
+        const float f = max(l.e1_or_dir.w, 0.0);
+        const uint lflags = floatBitsToUint(l.e2_or_ext.w);
+        const float rad = dot(max(l.radiance_nrm.xyz, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+        local_sum += f;
+        if ((lflags & kEmissiveFlagSphere) != 0u) {
+            local_fire += f;
+        } else {
+            local_mesh += f;
+        }
+        local_max_rad = max(local_max_rad, rad);
+    }
+
+    s_sum[lid] = local_sum;
+    s_prefix[lid] = local_sum;
+    s_mesh_flux[lid] = local_mesh;
+    s_fire_flux[lid] = local_fire;
+    s_max_rad[lid] = local_max_rad;
+    barrier();
+
+    // 3. Inclusive Hillis-Steele scan of `s_prefix[0..255]` + parallel reductions.
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+        const float prev_p = (lid >= offset) ? s_prefix[lid - offset] : 0.0;
+        barrier();
+        s_prefix[lid] += prev_p;
+        barrier();
+    }
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            s_mesh_flux[lid] += s_mesh_flux[lid + stride];
+            s_fire_flux[lid] += s_fire_flux[lid + stride];
+            s_max_rad[lid] = max(s_max_rad[lid], s_max_rad[lid + stride]);
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        s_total_flux = s_prefix[255];
+    }
+    barrier();
+
+    // 4. Write normalized inclusive prefix-sum CDF in [0..1].
+    const float total_flux = s_total_flux;
+    const float inv_flux = (total_flux > 1e-12) ? (1.0 / total_flux) : 0.0;
+    const float inv_cnt = 1.0 / float(total_cnt);
+    float running = (lid > 0u) ? s_prefix[lid - 1u] : 0.0;
+
+    for (uint i = start; i < end; ++i) {
+        running += max(lights[i].e1_or_dir.w, 0.0);
+        float cval = (inv_flux > 0.0) ? clamp(running * inv_flux, 0.0, 1.0)
+                                      : (float(i + 1u) * inv_cnt);
+        if (i + 1u == total_cnt) {
+            cval = 1.0;
+        }
+        cdf[i] = cval;
+    }
+
+    if (lid == 0u) {
+        header.total_count = total_cnt;
+        header.mesh_tri_count = mesh_cnt;
+        header.fire_count = fire_cnt;
+        header.total_flux = total_flux;
+        header.mesh_flux = s_mesh_flux[0];
+        header.fire_flux = s_fire_flux[0];
+        header.max_radiance = s_max_rad[0];
+        header.cdf_count = total_cnt;
+        header.frame_index = pc.frame_index;
+        header.job_count = pc.job_count;
+        header.flags = 1u;
+    }
+}

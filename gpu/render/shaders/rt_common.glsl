@@ -28,6 +28,9 @@ const uint RT_META_FLAG_HAS_SMOOTH_NORMAL = 1u << 4;
 const uint RT_META_FLAG_HAS_UV            = 1u << 5;
 const uint RT_META_FLAG_UV_PAIR           = 1u << 6;
 const uint RT_META_FLAG_UV_STREAM1        = 1u << 7;
+const uint RT_META_FLAG_EMISSIVE          = 1u << 8;
+
+const uint RT_MAT_FLAG_EMISSIVE           = 1u << 14;
 
 const uint RT_NORMAL_FMT_FLVER_U8X4 = 30u;
 const uint RT_NORMAL_FMT_SKIN_SN16  = 255u;

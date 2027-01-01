@@ -1992,6 +1992,7 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
                         if ((sm.mat_flags_extra & 2u) != 0u) m_flags |= kGpuMatFlagHasEnvMap;
                         if ((sm.mat_flags_extra & 4u) != 0u) m_flags |= kGpuMatFlagTwoLayer;
                         if ((sm.mat_flags_extra & 8u) != 0u) m_flags |= kGpuMatFlagHasDetailBump;
+                        if ((sm.mat_flags_extra & 16u) != 0u) m_flags |= kGpuMatFlagEmissive;
                         if (is_cull_none) m_flags |= kGpuMatFlagCullNone;
                         mat_entry.flags = m_flags;
                         mat_entry.flver_mat_flags = sm.flver_mat_flags;
@@ -2998,6 +2999,7 @@ bool StaticMeshRegistry::GetRtStaticMeshInfo(u32 mesh_id, u32 expected_chunk_gen
     out.has_uv =
         ((cold.uv_fmt == 14u || cold.uv_fmt == 38u) && ((cold.uv0_offset & 3u) == 0u) &&
          (static_cast<u32>(cold.uv0_offset) + 4u <= hot.vb_stride));
+    out.is_emissive = (((cold.reserved >> 24u) & 16u) != 0u);
     return true;
 }
 

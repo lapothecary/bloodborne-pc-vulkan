@@ -526,6 +526,7 @@ public:
         bool is_cull_none{false};
         bool has_smooth_normal{false};
         bool has_uv{false};
+        bool is_emissive{false};
     };
 
     struct RtStaticInstanceInfo {

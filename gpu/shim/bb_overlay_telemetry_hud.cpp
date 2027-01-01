@@ -35,6 +35,7 @@
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_gpu_skinning.h"
 #include "render/vk_rt_accel.h"
+#include "render/vk_rt_emissive_pool.h"
 #include "render/vk_rt_gi.h"
 #include "render/vk_rt_reflections.h"
 #include "render/vk_rt_shadows.h"
@@ -2280,6 +2281,19 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                     rt_gi.traced_rays, rt_gi.screen_hits, rt_gi.offscreen_hits, rt_gi.sky_misses,
                     static_cast<double>(rt_gi.vram_bytes) / (1024.0 * 1024.0));
                 hud_text += gi_line;
+            }
+            const auto rt_em = Vulkan::VkRtEmissivePool::SnapshotStatsGlobal();
+            if (rt_em.active || rt_em.vram_bytes > 0u) {
+                char em_line[288];
+                std::snprintf(
+                    em_line, sizeof(em_line),
+                    "RT Emissive: %.2f ms (Ext/CDF %.2f/%.2f) | Lights %u "
+                    "(Mesh %u [Jobs %u] Fire %u VFX %u Torch %u | BTL %u) | Flux %.1f | %.1f MiB\n",
+                    rt_em.TotalMs(), rt_em.ms_extract, rt_em.ms_cdf, rt_em.total_lights,
+                    rt_em.mesh_tris, rt_em.mesh_jobs, rt_em.fire_emitters, rt_em.vfx_emitters,
+                    rt_em.torch_emitters, rt_em.btl_lights, rt_em.total_flux,
+                    static_cast<double>(rt_em.vram_bytes) / (1024.0 * 1024.0));
+                hud_text += em_line;
             }
         }
         static const bool explicit_hud_file = [] {
@@ -4738,6 +4752,19 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
                                  ? (static_cast<double>(rt_gi.vram_bytes) / (1024.0 * 1024.0))
                                  : 0.0);
             }
+            const auto rt_em = Vulkan::VkRtEmissivePool::SnapshotStatsGlobal();
+            if (rt_em.active || rt_em.vram_bytes > 0u) {
+                AppendLogFmt(
+                    out,
+                    "[RTEmissive] %.2f ms (Ext=%.2f CDF=%.2f) | Lights=%u "
+                    "(Mesh=%u Jobs=%u Fire=%u VFX=%u Torch=%u BTL=%u Ovf=%u) | Flux=%.1f (Mesh=%.1f Fire=%.1f) | "
+                    "VRAM=%.1f MiB\n",
+                    rt_em.TotalMs(), rt_em.ms_extract, rt_em.ms_cdf, rt_em.total_lights,
+                    rt_em.mesh_tris, rt_em.mesh_jobs, rt_em.fire_emitters, rt_em.vfx_emitters,
+                    rt_em.torch_emitters, rt_em.btl_lights, rt_em.overflow_count, rt_em.total_flux,
+                    rt_em.mesh_flux, rt_em.fire_flux,
+                    static_cast<double>(rt_em.vram_bytes) / (1024.0 * 1024.0));
+            }
         }
     }
 
@@ -5491,14 +5518,20 @@ void FpsCounter() {
             const double vram_mib =
                 static_cast<double>(rt.TotalVramBytes()) / (1024.0 * 1024.0);
             if (rt.active || rt.TotalVramBytes() > 0u) {
+                const char* omm_tag =
+                    rt.omm_supported ? "ON"
+                                     : (rt.omm_disabled_by_env ? "OFF(env)" : "N/A");
                 ImGui::TextColored(
                     ImVec4(0.55f, 0.88f, 1.0f, 1.0f),
                     "RT BVH: %.2f ms (St %.2f / Refit %.2f / TLAS %.2f / Dbg %.2f) | "
-                    "BLAS St %u/%u Dyn %u | TLAS %u (O:%u C:%u S:%u P:%u) | %.1f MiB",
+                    "BLAS St %u/%u Dyn %u | OMM %s %u/%u (%.1f MiB) | "
+                    "TLAS %u (O:%u C:%u S:%u P:%u) | %.1f MiB",
                     rt.TotalMs(), rt.ms_static_build, rt.ms_dynamic_refit, rt.ms_tlas_build,
                     rt.ms_debug_view, rt.static_blas_compacted, rt.static_blas_total,
-                    rt.dynamic_blas_active, rt.tlas_total, rt.tlas_static_opaque,
-                    rt.tlas_static_cutout, rt.tlas_skinned, rt.tlas_dynamic_prop, vram_mib);
+                    rt.dynamic_blas_active, omm_tag, rt.static_omm_total, rt.static_cutout_total,
+                    static_cast<double>(rt.vram_omm_bytes) / (1024.0 * 1024.0), rt.tlas_total,
+                    rt.tlas_static_opaque, rt.tlas_static_cutout, rt.tlas_skinned,
+                    rt.tlas_dynamic_prop, vram_mib);
             } else {
                 ImGui::TextDisabled(
                     "RT BVH: Off (0.00 ms | 0.0 MiB | %s)",
@@ -5527,6 +5560,17 @@ void FpsCounter() {
                     "RT %.0f%% | %.1f MiB",
                     rt_rf.total_ms, rt_rf.pre_ms, rt_rf.trace_ms, rt_rf.temporal_ms,
                     rt_rf.atrous_ms, rt_rf.composite_ms, rt_rf.rt_fallback_pct, rf_mib);
+            }
+            const auto rt_em = Vulkan::VkRtEmissivePool::SnapshotStatsGlobal();
+            if (rt_em.active || rt_em.vram_bytes > 0u) {
+                const double em_mib = static_cast<double>(rt_em.vram_bytes) / (1024.0 * 1024.0);
+                ImGui::TextColored(
+                    ImVec4(1.0f, 0.80f, 0.42f, 1.0f),
+                    "RT Emissive: %.2f ms (Ext/CDF %.2f/%.2f) | Lights %u "
+                    "(M:%u F:%u V:%u T:%u BTL:%u) | %.1f MiB",
+                    rt_em.TotalMs(), rt_em.ms_extract, rt_em.ms_cdf, rt_em.total_lights,
+                    rt_em.mesh_tris, rt_em.fire_emitters, rt_em.vfx_emitters, rt_em.torch_emitters,
+                    rt_em.btl_lights, em_mib);
             }
         }
     }

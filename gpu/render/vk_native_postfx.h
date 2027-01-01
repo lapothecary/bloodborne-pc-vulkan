@@ -26,6 +26,7 @@ class Runtime;
 class Scheduler;
 class TemporalUpscaler;
 class VkRtAccelManager;
+class VkRtEmissivePool;
 class VkRtGiPass;
 class VkRtReflectionsPass;
 class VkRtShadowsPass;
@@ -55,7 +56,8 @@ public:
                  VkRtAccelManager* rt_accel = nullptr,
                  VkRtShadowsPass* rt_shadows = nullptr,
                  VkRtReflectionsPass* rt_reflections = nullptr,
-                 VkRtGiPass* rt_gi = nullptr);
+                 VkRtGiPass* rt_gi = nullptr,
+                 VkRtEmissivePool* rt_emissive_pool = nullptr);
 
     /// Runs Vulkan 1.3 SSGI v3 (Single-Pass 4-Mip LDS SPD + Real-Normal 24-tap HBIL + 2-Pass
     /// Depth+Normal A-Trous + Pure Additive Upsample) onto `hdr_image` right after `ps_32e47788`.

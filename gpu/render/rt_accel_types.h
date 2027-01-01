@@ -50,7 +50,8 @@ enum class RtBvhDebugMode : u32 {
     AlphaCutoutMasks = 3u,
     RearMirror360 = 4u,
     SmoothNormalTerminator = 5u,
-    Count = 6u,
+    EmissiveLights = 6u,
+    Count = 7u,
 };
 
 /// 8-bit Vulkan `VkAccelerationStructureInstanceKHR::mask` categories.
@@ -79,6 +80,7 @@ inline constexpr u32 kRtMetaFlagHasSmoothNormal = 1u << 4;
 inline constexpr u32 kRtMetaFlagHasUv           = 1u << 5;
 inline constexpr u32 kRtMetaFlagUvPair          = 1u << 6; ///< DXGI 14 (`S16x4`) vs DXGI 38 (`S16x2`)
 inline constexpr u32 kRtMetaFlagUvStream1       = 1u << 7; ///< Skinned/Static UV resides in `vb2_bda`
+inline constexpr u32 kRtMetaFlagEmissive        = 1u << 8; ///< PT-2B: Emissive map/prop mesh (`g_EmissiveTexture` in slot 10)
 
 /// 64-byte 16-byte-aligned per-TLAS-instance metadata descriptor indexed by
 /// `rayQueryGetIntersectionInstanceCustomIndexEXT(rq, committed)` (1:1 with `rt_common.glsl`).
@@ -127,7 +129,7 @@ static_assert(offsetof(RtInstanceMeta, reserved) == 0x3cu);
     return static_cast<u32>(mask_bits) | (a16 << 16u);
 }
 
-/// 96-byte UBO for `rt_bvh_debug.comp` (std140, Set 0 binding 3).
+/// 112-byte UBO for `rt_bvh_debug.comp` (std140, Set 0 binding 3).
 struct alignas(16) RtDebugUbo {
     float inv_view_row0[4]{1.0f, 0.0f, 0.0f, 0.0f}; ///< +0x00: View->World row 0 (X + camPos.x)
     float inv_view_row1[4]{0.0f, 1.0f, 0.0f, 0.0f}; ///< +0x10: View->World row 1 (Y + camPos.y)
@@ -141,11 +143,13 @@ struct alignas(16) RtDebugUbo {
     float terminator_alpha{kRtDefaultShadowTerminatorAlpha}; ///< +0x54
     float pad0{0.0f};                               ///< +0x58
     float pad1{0.0f};                               ///< +0x5c
+    float moon_dir[4]{0.0f, 1.0f, 0.0f, 0.0f};      ///< +0x60: xyz = unit dir TOWARD Moon/Sun, w = 0(off)/1(vanilla)/2(aligned)
 };
-static_assert(sizeof(RtDebugUbo) == 96u, "RtDebugUbo must be exactly 96 bytes");
+static_assert(sizeof(RtDebugUbo) == 112u, "RtDebugUbo must be exactly 112 bytes");
 static_assert(offsetof(RtDebugUbo, proj) == 0x30u);
 static_assert(offsetof(RtDebugUbo, width) == 0x40u);
 static_assert(offsetof(RtDebugUbo, max_dist) == 0x50u);
+static_assert(offsetof(RtDebugUbo, moon_dir) == 0x60u);
 
 /// 80-byte push constants for `rt_omm_bake.comp` (GPU compute Opacity Micromap 4-state baker).
 struct alignas(8) RtOmmBakePush {

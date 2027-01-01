@@ -1942,6 +1942,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     rt_accel = std::make_unique<VkRtAccelManager>(
         instance, scheduler, runtime, static_mesh_registry.get(), gpu_skinning_pass.get(),
         bindless_registry.get(), &pipeline_cache, &direct_buffers);
+    rt_emissive_pool = std::make_unique<VkRtEmissivePool>(
+        instance, scheduler, *rt_accel, bindless_registry.get(), &pipeline_cache);
     rt_shadows = std::make_unique<VkRtShadowsPass>(
         instance, scheduler, *rt_accel, bindless_registry.get(), &pipeline_cache);
     rt_reflections = std::make_unique<VkRtReflectionsPass>(
@@ -3991,6 +3993,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         if (rt_gi) {
             rt_gi->ProcessFrameMaintenance();
+        }
+        if (rt_emissive_pool) {
+            rt_emissive_pool->ProcessFrameMaintenance();
         }
         if (rt_accel) {
             rt_accel->ProcessFrameMaintenance();
@@ -10300,6 +10305,9 @@ void Rasterizer::NoteFrameStart() {
     }
     if (rt_accel) {
         rt_accel->OnFrameStart();
+    }
+    if (rt_emissive_pool) {
+        rt_emissive_pool->OnFrameStart();
     }
     if (rt_shadows) {
         rt_shadows->OnFrameStart();

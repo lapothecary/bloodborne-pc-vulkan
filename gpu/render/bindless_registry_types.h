@@ -180,6 +180,7 @@ inline constexpr uint32_t kGpuMatFlagHasEnvMap = 1u << 10;
 inline constexpr uint32_t kGpuMatFlagTwoLayer = 1u << 11;
 inline constexpr uint32_t kGpuMatFlagHasDetailBump = 1u << 12;
 inline constexpr uint32_t kGpuMatFlagCullNone = 1u << 13;
+inline constexpr uint32_t kGpuMatFlagEmissive = 1u << 14; ///< PT-2B: Emi SPX / g_EmissiveTexture in slot 10
 
 // Texture slot indices inside `GpuMaterialEntry::tex_slots[12]` (sealed from eboot 0x5360720).
 inline constexpr uint32_t kMatTexDiffuse0 = 0u;     // PS slot 0  (g_DiffuseTexture)
@@ -193,7 +194,8 @@ inline constexpr uint32_t kMatTexShininess1 = 7u;   // PS slot 9  (g_ShininessTe
 inline constexpr uint32_t kMatTexBlendMask = 8u;    // PS slot 14 (g_BlendMaskTexture, tex_type=9)
 inline constexpr uint32_t kMatTexDetailBump = 9u;   // PS slot 4  (g_DetailBumpmapTexture)
 inline constexpr uint32_t kMatTexLightmapDol1 = 10u; // PS slot 26 (g_DOLTexture1 / g_GITexture)
-inline constexpr uint32_t kMatTexLightmapDol2 = 11u; // PS slot 27 (g_DOLTexture2)
+inline constexpr uint32_t kMatTexEmissive = 10u;     // Aliased with DOL1 when kGpuMatFlagEmissive is set (0/47 emissive MTDs use DOL)
+inline constexpr uint32_t kMatTexLightmapDol2 = 11u; // PS slot 27 (g_DOLTexture2 / g_EmissiveTexture2)
 inline constexpr uint32_t kMatTexSlotCount = 12u;
 
 [[nodiscard]] constexpr uint16_t DefaultFallbackTexSlotForIndex(uint32_t tex_idx) noexcept {

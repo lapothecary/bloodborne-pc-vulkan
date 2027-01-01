@@ -14,6 +14,7 @@
 #include "bbport_game_menu.h"
 #include "bbport_guest_hooks.h"
 #include "bbport_lamp_bonfire.h"
+#include "bbport_moon_align.h"
 #include "bbport_sections.h"
 #include "bbport_settings.h"
 #include "bbport_system_info.h"
@@ -39,6 +40,7 @@
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_gpu_skinning.h"
 #include "render/vk_rt_accel.h"
+#include "render/vk_rt_emissive_pool.h"
 #include "render/vk_rt_gi.h"
 #include "render/vk_rt_reflections.h"
 #include "render/vk_rt_shadows.h"
@@ -2638,11 +2640,22 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                 BbSettings::MenuText("360° Rear Mirror", "Зеркало 360° назад (Rear Mirror)"),
                 BbSettings::MenuText("Smooth Normal / Terminator",
                                      "Гладкие нормали / Shadow Terminator"),
+                BbSettings::MenuText("Emissive Lights (PT-2B)",
+                                     "Светящиеся объекты (PT-2B)"),
             };
             if (ImGui::Combo(BbSettings::MenuText("RT BVH Debug View", "Отладка RT BVH (Рентген)"),
-                             &rt_dbg, rt_dbg_items, 6)) {
+                             &rt_dbg, rt_dbg_items, 7)) {
                 BbSettings::SetRtBvhDebugMode(rt_dbg);
             }
+            Hint(BbSettings::MenuText(
+                "Developer RT BVH X-Ray (0.00 ms / 0 B VRAM when Off). Inspects Static World BLAS, "
+                "Dynamic Skinned BLAS, Bindless Set 2 UV0/Albedo, Alpha-Cutout pass-through, "
+                "360-degree off-camera TLAS coverage, Shadow Terminator offset, and extracted "
+                "Emissive Lights (glowing windows, stained glass, live 3D fires & torches).",
+                "Рентген RT BVH для отладки (0.00 мс и 0 Б VRAM при Выкл). Показывает статические "
+                "и динамические BLAS, Bindless Set 2 текстуры, альфа-вырезы решёток/листвы, "
+                "360° покрытие TLAS за спиной камеры, смещение Shadow Terminator и извлечённые "
+                "источники света (окна, витражи, живой 3D-огонь и факелы)."));
             int rt_sh_dbg = BbSettings::EffectiveRtShadowsDebugMode();
             const char* rt_sh_dbg_items[] = {
                 BbSettings::MenuText("Off", "Выкл"),
@@ -2723,10 +2736,13 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                 if (align_sun_moon) {
                     bool hooks_ok = false, active = false, matched = false, parallax = false;
                     std::uint32_t map_id = 0u;
+                    int visual_phase = -1;
                     float vaz = 0.0f, vel = 0.0f, aaz = 0.0f, ael = 0.0f;
                     std::uint64_t calls = 0ull;
                     BbGuestHooks::GetSunMoonAlignTelemetry(hooks_ok, active, matched, parallax,
-                                                           map_id, vaz, vel, aaz, ael, calls);
+                                                           map_id, visual_phase, vaz, vel, aaz, ael,
+                                                           calls);
+                    const char* phase_lbl = BbMoonAlign::PhaseShortName(visual_phase);
                     if (!hooks_ok) {
                         ImGui::TextColored(
                             ImVec4(1.0f, 0.55f, 0.35f, 1.0f), "%s",
@@ -2735,14 +2751,14 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     } else if (matched) {
                         ImGui::TextColored(
                             ImVec4(0.45f, 0.95f, 0.55f, 1.0f),
-                            "CSM [m%02u_%02u]: (%.1f,%+.1f) -> (%.1f,%+.1f)%s",
-                            map_id / 100u, map_id % 100u, vaz, vel, aaz, ael,
+                            "CSM [m%02u_%02u/%s]: (%.1f,%+.1f) -> (%.1f,%+.1f)%s",
+                            map_id / 100u, map_id % 100u, phase_lbl, vaz, vel, aaz, ael,
                             parallax ? " [3D]" : "");
                     } else {
                         ImGui::TextColored(
                             ImVec4(1.0f, 0.82f, 0.35f, 1.0f),
-                            "CSM [m%02u_%02u]: Unmatched (%.1f,%+.1f) [vanilla]",
-                            map_id / 100u, map_id % 100u, vaz, vel);
+                            "CSM [m%02u_%02u/%s]: Unmatched (%.1f,%+.1f) [vanilla]",
+                            map_id / 100u, map_id % 100u, phase_lbl, vaz, vel);
                     }
                     float az_off = BbSettings::Get().dbg_rt_align_sun_az_offset.load(
                         std::memory_order_relaxed);
@@ -2799,13 +2815,6 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                         "100% (оригинал) до 0%, одновременно передавая небо и отскоки света в RT-GI."));
                 }
             }
-            Hint(BbSettings::MenuText(
-                "Developer RT BVH X-Ray (0.00 ms / 0 B VRAM when Off). Inspects Static World BLAS, "
-                "Dynamic Skinned BLAS, Bindless Set 2 UV0/Albedo, Alpha-Cutout pass-through, "
-                "360-degree off-camera TLAS coverage, and Shadow Terminator offset.",
-                "Рентген RT BVH для отладки (0.00 мс и 0 Б VRAM при Выкл). Показывает статические "
-                "и динамические BLAS, Bindless Set 2 текстуры, альфа-вырезы решёток/листвы, "
-                "360° покрытие TLAS за спиной камеры и смещение Shadow Terminator."));
             if (rt_stats.active || rt_stats.TotalVramBytes() > 0u) {
                 const double vram_mib = static_cast<double>(rt_stats.TotalVramBytes()) / (1024.0 * 1024.0);
                 ImGui::TextDisabled(
@@ -2865,6 +2874,16 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     rt_gi.trace_ms, rt_gi.temporal_ms, rt_gi.atrous_ms, rt_gi.composite_ms,
                     rt_gi.traced_rays, rt_gi.screen_hits, rt_gi.offscreen_hits, rt_gi.sky_misses,
                     gi_mib);
+            }
+            const auto rt_em = Vulkan::VkRtEmissivePool::SnapshotStatsGlobal();
+            if (rt_em.active || rt_em.vram_bytes > 0u) {
+                const double em_mib = static_cast<double>(rt_em.vram_bytes) / (1024.0 * 1024.0);
+                ImGui::TextDisabled(
+                    "RT Emissive: %.2f ms (Ext %.2f / CDF %.2f) | Lights %u "
+                    "(Mesh %u [Jobs %u] / Fire %u / VFX %u / Torch %u | BTL %u) | Flux %.1f | VRAM: %.1f MiB",
+                    rt_em.TotalMs(), rt_em.ms_extract, rt_em.ms_cdf, rt_em.total_lights,
+                    rt_em.mesh_tris, rt_em.mesh_jobs, rt_em.fire_emitters, rt_em.vfx_emitters,
+                    rt_em.torch_emitters, rt_em.btl_lights, rt_em.total_flux, em_mib);
             }
         }
         ImGui::Spacing();

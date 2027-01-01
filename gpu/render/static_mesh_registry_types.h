@@ -1336,7 +1336,7 @@ struct StaticSubmeshRegDesc {
     uint8_t color_offset{0xFFu};   ///< Vertex color byte offset (0xFF = absent)
     uint8_t pso_bucket_id{0};      ///< Tier 2 `GbufPsoBucket` (0=Fallback, 1=1L, 2=2LAlb, 3=2LFull, 4=Cutout)
     uint8_t gbuf_fallback_reason{0}; ///< Tier 2 `GbufFallbackReason` when pso_bucket_id == 0
-    uint8_t mat_flags_extra{0};    ///< Bit 0=Lightmap, 1=EnvMap, 2=TwoLayer, 3=DetailBump
+    uint8_t mat_flags_extra{0};    ///< Bit 0=Lightmap, 1=EnvMap, 2=TwoLayer, 3=DetailBump, 4=Emissive
     uint32_t mat_key_hash{0};      ///< Deterministic `GXFlverMaterial` identity + CB hash
     float local_aabb_min[3]{0, 0, 0};
     float local_aabb_max[3]{0, 0, 0};

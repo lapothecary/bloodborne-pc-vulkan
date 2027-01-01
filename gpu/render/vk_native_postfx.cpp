@@ -46,6 +46,7 @@
 #include "render/vk_fire_heat_haze.h"
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_rt_accel.h"
+#include "render/vk_rt_emissive_pool.h"
 #include "render/vk_rt_gi.h"
 #include "render/vk_rt_reflections.h"
 #include "render/vk_rt_shadows.h"
@@ -2905,7 +2906,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                            u64 live_scene_depth_uid, const CameraMotion* camera_motion,
                            u8 pass2e_fps_q4, VkVolumetricFog* volumetric_fog,
                            VkRtAccelManager* rt_accel, VkRtShadowsPass* rt_shadows,
-                           VkRtReflectionsPass* rt_reflections, VkRtGiPass* rt_gi) {
+                           VkRtReflectionsPass* rt_reflections, VkRtGiPass* rt_gi,
+                           VkRtEmissivePool* rt_emissive_pool) {
     if (!EnsureInit()) {
         return false;
     }
@@ -3328,14 +3330,24 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         const vk::ImageLayout dbg_depth_l = depth_read_layout;
         bool xray_rendered = false;
 
+        if (rt_emissive_pool) {
+            rt_emissive_pool->ProcessFrameMaintenance();
+        }
         if (rt_dbg_mode > 0 && camera_motion) {
             const auto cam = camera_motion->SnapshotForSsr();
             if (cam.valid && rt_accel->BuildFrame(cam)) {
+                vk::Buffer em_hdr_buf = VK_NULL_HANDLE;
+                vk::Buffer em_lights_buf = VK_NULL_HANDLE;
+                if (rt_emissive_pool && rt_emissive_pool->IsActiveThisFrame() &&
+                    rt_emissive_pool->BuildFrame(cam)) {
+                    em_hdr_buf = rt_emissive_pool->ActiveHeaderBuffer();
+                    em_lights_buf = rt_emissive_pool->ActiveLightsBuffer();
+                }
                 if (reduced_proxy) {
                     xray_rendered = rt_accel->ExecuteDebugView(
                         static_cast<u32>(rt_dbg_mode), cam, hdr_image.info.pixel_format,
                         src_hdr_view, src_hdr_img, src_hdr_layout, render_extent.width,
-                        render_extent.height);
+                        render_extent.height, em_hdr_buf, em_lights_buf);
                 } else {
                     runtime.Transit(&hdr_image, vk::ImageLayout::eColorAttachmentOptimal,
                                     vk::PipelineStageFlagBits2::eColorAttachmentOutput,
@@ -3349,7 +3361,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                     xray_rendered = rt_accel->ExecuteDebugView(
                         static_cast<u32>(rt_dbg_mode), cam, hdr_image.info.pixel_format,
                         hdr_rt_view, VK_NULL_HANDLE, vk::ImageLayout::eColorAttachmentOptimal,
-                        render_extent.width, render_extent.height);
+                        render_extent.width, render_extent.height, em_hdr_buf, em_lights_buf);
 
                     runtime.Transit(&hdr_image, vk::ImageLayout::eShaderReadOnlyOptimal,
                                     vk::PipelineStageFlagBits2::eComputeShader |
@@ -3358,6 +3370,14 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                     runtime.FlushBarriers();
                     src_hdr_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
                 }
+                if (xray_rendered && rt_emissive_pool && em_hdr_buf) {
+                    rt_emissive_pool->NoteConsumerSubmitTick(scheduler.CurrentTick());
+                }
+            }
+        } else if (rt_emissive_pool && rt_emissive_pool->IsActiveThisFrame() && camera_motion) {
+            const auto cam = camera_motion->SnapshotForSsr();
+            if (cam.valid && rt_accel->BuildFrame(cam)) {
+                (void)rt_emissive_pool->BuildFrame(cam);
             }
         } else if (rt_sh_dbg >= 3 && rt_shadows) {
             const vk::ImageView dbg_src = (rt_sh_dbg == 3) ? rt_shadows->MoonVisView()
@@ -3659,7 +3679,9 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     u32 fire_haze_plume_count = 0u;
     FireHeatHazeUbo fire_haze_ubo{};
     if (!fire_haze_wanted) {
-        FireHeatHazeTracker::Get().Clear();
+        if (!FireHeatHazeTracker::RtEmissiveActive()) {
+            FireHeatHazeTracker::Get().Clear();
+        }
     } else if (has_depth && camera_motion && fire_haze_copy_pipeline && fire_haze_plume_pipeline) {
         const auto cam_snap = camera_motion->SnapshotForSsr();
         if (cam_snap.valid) {

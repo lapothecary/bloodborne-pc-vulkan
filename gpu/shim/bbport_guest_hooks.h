@@ -150,11 +150,15 @@ void TickVisualMoonPhaseOnGameThread() noexcept;
 
 /// Snapshot live telemetry for the experimental Sun/Moon directional light alignment toggle.
 void GetSunMoonAlignTelemetry(bool& hooks_installed, bool& active, bool& matched,
-                              bool& used_parallax, std::uint32_t& map_id,
+                              bool& used_parallax, std::uint32_t& map_id, int& visual_phase,
                               float& vanilla_az, float& vanilla_el,
                               float& aligned_az, float& aligned_el,
                               std::uint64_t& aligned_calls) noexcept;
 
 /// Called directly from native C++20 `dantelion_gx` `sub_229cb70` (CSM) to align `lightDir`.
 bool AlignCsmSunDirOnCpu1(float dir4[4]) noexcept;
+
+/// Returns the current frame's live unit directional light vector pointing TOWARD the Sun/Moon
+/// on the sky (works both when `Align Sun/Moon` is ON and OFF).
+bool GetLiveSunMoonDir(float out_dir[3], bool& out_aligned) noexcept;
 } // namespace BbGuestHooks

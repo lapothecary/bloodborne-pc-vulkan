@@ -105,14 +105,35 @@ std::atomic<bool> g_sun_align_hooks_installed{false};
 std::atomic<bool> g_sun_align_matched{false};
 std::atomic<bool> g_sun_align_parallax{false};
 std::atomic<u32> g_sun_align_map_id{0u};
+std::atomic<int> g_sun_align_live_phase{-1};      // updated lock-free from TickVisualMoonPhaseOnGameThread
+std::atomic<int> g_sun_align_telemetry_phase{-1}; // last phase published with active CSM telemetry
 std::atomic<float> g_sun_align_vaz{0.0f};
 std::atomic<float> g_sun_align_vel{0.0f};
 std::atomic<float> g_sun_align_aaz{0.0f};
 std::atomic<float> g_sun_align_ael{0.0f};
 std::atomic<u64> g_sun_align_calls{0ull};
+std::atomic<float> g_live_csm_dir_x{0.0f};
+std::atomic<float> g_live_csm_dir_y{1.0f};
+std::atomic<float> g_live_csm_dir_z{0.0f};
+std::atomic<bool> g_live_csm_dir_valid{false};
+std::atomic<bool> g_live_csm_dir_aligned{false};
+
+inline void PublishLiveSunMoonDir(const float dir[3], bool aligned) noexcept {
+    const float len = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+    if (!(len > 1e-4f) || !std::isfinite(len)) {
+        return;
+    }
+    const float inv = 1.0f / len;
+    g_live_csm_dir_x.store(dir[0] * inv, std::memory_order_relaxed);
+    g_live_csm_dir_y.store(dir[1] * inv, std::memory_order_relaxed);
+    g_live_csm_dir_z.store(dir[2] * inv, std::memory_order_relaxed);
+    g_live_csm_dir_aligned.store(aligned, std::memory_order_relaxed);
+    g_live_csm_dir_valid.store(true, std::memory_order_release);
+}
 
 struct RecentAlignedSlot {
     std::atomic<u32> map_id{0u};
+    std::atomic<int> phase{-1};
     std::atomic<bool> valid{false};
     std::atomic<bool> parallax{false};
     std::atomic<float> dx{0.0f};
@@ -135,6 +156,15 @@ inline u32 ResolveActiveAreaIdForSunAlign() noexcept {
     return BbMoonAlign::PackedMapToAreaId(packed);
 }
 
+inline int ResolveActiveVisualPhaseForSunAlign() noexcept {
+    const int ov = BbSettings::ClampMoonPhaseOverride(
+        BbSettings::Get().moon_phase_override.load(std::memory_order_relaxed));
+    if (ov >= BbSettings::MoonPhaseMorning && ov <= BbSettings::MoonPhaseBloodMoon) {
+        return ov - 1;
+    }
+    return g_sun_align_live_phase.load(std::memory_order_relaxed);
+}
+
 inline bool ResolveActiveEyeForSunAlign(float out_eye[3]) noexcept {
     if (g_loc_has_pos.load(std::memory_order_relaxed)) {
         out_eye[0] = g_loc_px.load(std::memory_order_relaxed);
@@ -145,12 +175,14 @@ inline bool ResolveActiveEyeForSunAlign(float out_eye[3]) noexcept {
     return ReadLocalPlayerPhysicsPosForHooks(out_eye[0], out_eye[1], out_eye[2]);
 }
 
-void RecordAlignedLightSetSlot(u32 map_id, const BbMoonAlign::ResolveResult& res) noexcept {
+void RecordAlignedLightSetSlot(u32 map_id, int visual_phase,
+                               const BbMoonAlign::ResolveResult& res) noexcept {
     const u32 idx = g_sun_align_recent_cursor.fetch_add(1u, std::memory_order_relaxed) %
                     static_cast<u32>(kRecentAlignedCount);
     auto& slot = g_sun_align_recent[idx];
     slot.valid.store(false, std::memory_order_release);
     slot.map_id.store(map_id, std::memory_order_relaxed);
+    slot.phase.store(visual_phase, std::memory_order_relaxed);
     slot.parallax.store(res.used_parallax, std::memory_order_relaxed);
     slot.dx.store(res.aligned_dir[0], std::memory_order_relaxed);
     slot.dy.store(res.aligned_dir[1], std::memory_order_relaxed);
@@ -163,9 +195,10 @@ void RecordAlignedLightSetSlot(u32 map_id, const BbMoonAlign::ResolveResult& res
     g_sun_align_calls.fetch_add(1ull, std::memory_order_relaxed);
 }
 
-void PublishCsmActiveTelemetry(u32 map_id, bool matched, bool parallax, float vaz, float vel,
-                               float aaz, float ael) noexcept {
+void PublishCsmActiveTelemetry(u32 map_id, int visual_phase, bool matched, bool parallax, float vaz,
+                               float vel, float aaz, float ael) noexcept {
     g_sun_align_map_id.store(map_id, std::memory_order_relaxed);
+    g_sun_align_telemetry_phase.store(visual_phase, std::memory_order_relaxed);
     g_sun_align_matched.store(matched, std::memory_order_relaxed);
     g_sun_align_parallax.store(parallax, std::memory_order_relaxed);
     g_sun_align_vaz.store(vaz, std::memory_order_relaxed);
@@ -186,13 +219,14 @@ void PS4_SYSV_ABI SunMoonLightSetHook(u64 /*user*/, const Core::GuestRegisterSna
     std::memcpy(game_dir, ls + BbMoonAlign::Vma::kLightSetDir0Off, sizeof(game_dir));
 
     const u32 map_id = ResolveActiveAreaIdForSunAlign();
+    const int visual_phase = ResolveActiveVisualPhaseForSunAlign();
     float eye[3]{0.0f, 0.0f, 0.0f};
     const bool has_eye = ResolveActiveEyeForSunAlign(eye);
 
     const float az_off = BbSettings::Get().dbg_rt_align_sun_az_offset.load(std::memory_order_relaxed);
     const float el_off = BbSettings::Get().dbg_rt_align_sun_el_offset.load(std::memory_order_relaxed);
-    const auto res =
-        BbMoonAlign::ResolveAlignedDirection(map_id, game_dir, has_eye, eye, az_off, el_off);
+    const auto res = BbMoonAlign::ResolveAlignedDirection(map_id, game_dir, has_eye, eye, az_off,
+                                                          el_off, visual_phase);
     if (!res.matched) {
         return;
     }
@@ -201,23 +235,31 @@ void PS4_SYSV_ABI SunMoonLightSetHook(u64 /*user*/, const Core::GuestRegisterSna
     std::memcpy(ls + BbMoonAlign::Vma::kLightSetDir0XOff, &res.aligned_dir[0], sizeof(float));
     std::memcpy(ls + BbMoonAlign::Vma::kLightSetDir0ZOff, &res.aligned_dir[2], sizeof(float));
     std::memcpy(ls + BbMoonAlign::Vma::kLightSetDir0YOff, &res.aligned_dir[1], sizeof(float));
-    RecordAlignedLightSetSlot(map_id, res);
+    RecordAlignedLightSetSlot(map_id, visual_phase, res);
 }
 
 bool AlignCsmSunDirImpl(float csm_dir[4]) noexcept {
-    if (!BbSettings::EffectiveAlignSunMoon() || !csm_dir) {
+    if (!csm_dir || !std::isfinite(csm_dir[0]) || !std::isfinite(csm_dir[1]) ||
+        !std::isfinite(csm_dir[2])) {
         return false;
     }
-    if (!std::isfinite(csm_dir[0]) || !std::isfinite(csm_dir[1]) || !std::isfinite(csm_dir[2])) {
+    if (!BbSettings::EffectiveAlignSunMoon()) {
+        PublishLiveSunMoonDir(csm_dir, false);
         return false;
     }
 
     const u32 map_id = ResolveActiveAreaIdForSunAlign();
+    const int visual_phase = ResolveActiveVisualPhaseForSunAlign();
 
     // Non-blended CSM copied `[rax+0x40]` directly: check if `SunMoonLightSetHook` already
-    // aligned this exact vector so we never double-align and always report the real active CSM.
+    // aligned this exact vector for the same map & phase so we never double-align and always
+    // react in 1 frame when the player switches Moon Phase live.
     for (const auto& slot : g_sun_align_recent) {
         if (!slot.valid.load(std::memory_order_acquire)) {
+            continue;
+        }
+        if (slot.map_id.load(std::memory_order_relaxed) != map_id ||
+            slot.phase.load(std::memory_order_relaxed) != visual_phase) {
             continue;
         }
         const float lx = slot.dx.load(std::memory_order_relaxed);
@@ -225,7 +267,9 @@ bool AlignCsmSunDirImpl(float csm_dir[4]) noexcept {
         const float lz = slot.dz.load(std::memory_order_relaxed);
         const float d = csm_dir[0] * lx + csm_dir[1] * ly + csm_dir[2] * lz;
         if (d > 0.9998f) {
-            PublishCsmActiveTelemetry(map_id, true, slot.parallax.load(std::memory_order_relaxed),
+            PublishLiveSunMoonDir(csm_dir, true);
+            PublishCsmActiveTelemetry(map_id, visual_phase, true,
+                                      slot.parallax.load(std::memory_order_relaxed),
                                       slot.vaz.load(std::memory_order_relaxed),
                                       slot.vel.load(std::memory_order_relaxed),
                                       slot.aaz.load(std::memory_order_relaxed),
@@ -239,27 +283,26 @@ bool AlignCsmSunDirImpl(float csm_dir[4]) noexcept {
     const bool has_eye = ResolveActiveEyeForSunAlign(eye);
     const float az_off = BbSettings::Get().dbg_rt_align_sun_az_offset.load(std::memory_order_relaxed);
     const float el_off = BbSettings::Get().dbg_rt_align_sun_el_offset.load(std::memory_order_relaxed);
-    const auto res =
-        BbMoonAlign::ResolveAlignedDirection(map_id, csm_dir, has_eye, eye, az_off, el_off);
+    const auto res = BbMoonAlign::ResolveAlignedDirection(map_id, csm_dir, has_eye, eye, az_off,
+                                                          el_off, visual_phase);
     if (res.matched) {
         csm_dir[0] = res.aligned_dir[0];
         csm_dir[1] = res.aligned_dir[1];
         csm_dir[2] = res.aligned_dir[2];
         csm_dir[3] = 0.0f;
-        RecordAlignedLightSetSlot(map_id, res);
-        PublishCsmActiveTelemetry(map_id, true, res.used_parallax, res.vanilla_az_deg,
+        PublishLiveSunMoonDir(csm_dir, true);
+        RecordAlignedLightSetSlot(map_id, visual_phase, res);
+        PublishCsmActiveTelemetry(map_id, visual_phase, true, res.used_parallax, res.vanilla_az_deg,
                                   res.vanilla_el_deg, res.aligned_az_deg, res.aligned_el_deg);
         return true;
     }
-    PublishCsmActiveTelemetry(map_id, false, false, res.vanilla_az_deg, res.vanilla_el_deg,
-                              res.vanilla_az_deg, res.vanilla_el_deg);
+    PublishLiveSunMoonDir(csm_dir, false);
+    PublishCsmActiveTelemetry(map_id, visual_phase, false, false, res.vanilla_az_deg,
+                              res.vanilla_el_deg, res.vanilla_az_deg, res.vanilla_el_deg);
     return false;
 }
 
 void PS4_SYSV_ABI SunMoonCsmHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
-    if (!BbSettings::EffectiveAlignSunMoon()) {
-        return;
-    }
     if (!r || r->rbp < BbMoonAlign::Vma::kCsmStackDirNegOff + 0x10000ull) {
         return;
     }
@@ -528,6 +571,10 @@ void TickVisualMoonPhaseOnGameThread() noexcept {
          desired_moon <= BbSettings::MoonPhaseBloodMoon)
             ? (desired_moon - 1)
             : (QueryRealStoryDreamEndgameSky() ? 3 : 0);
+    g_sun_align_live_phase.store(
+        (packed_map == BbMoonPhase::Vma::PackedMapHuntersDream) ? eff_dream_sky_phase
+                                                                : eff_sky_phase,
+        std::memory_order_relaxed);
 
     const bool entered_or_changed_map = was_loading_or_menu || (packed_map != last_packed_map);
     if (entered_or_changed_map) {
@@ -679,7 +726,7 @@ void TickVisualMoonPhaseOnGameThread() noexcept {
 }
 
 void GetSunMoonAlignTelemetry(bool& hooks_installed, bool& active, bool& matched,
-                              bool& used_parallax, std::uint32_t& map_id,
+                              bool& used_parallax, std::uint32_t& map_id, int& visual_phase,
                               float& vanilla_az, float& vanilla_el,
                               float& aligned_az, float& aligned_el,
                               std::uint64_t& aligned_calls) noexcept {
@@ -688,6 +735,7 @@ void GetSunMoonAlignTelemetry(bool& hooks_installed, bool& active, bool& matched
     matched = Detail::g_sun_align_matched.load(std::memory_order_relaxed);
     used_parallax = Detail::g_sun_align_parallax.load(std::memory_order_relaxed);
     map_id = Detail::g_sun_align_map_id.load(std::memory_order_relaxed);
+    visual_phase = Detail::g_sun_align_telemetry_phase.load(std::memory_order_relaxed);
     vanilla_az = Detail::g_sun_align_vaz.load(std::memory_order_relaxed);
     vanilla_el = Detail::g_sun_align_vel.load(std::memory_order_relaxed);
     aligned_az = Detail::g_sun_align_aaz.load(std::memory_order_relaxed);
@@ -697,6 +745,18 @@ void GetSunMoonAlignTelemetry(bool& hooks_installed, bool& active, bool& matched
 
 bool AlignCsmSunDirOnCpu1(float dir4[4]) noexcept {
     return Detail::AlignCsmSunDirImpl(dir4);
+}
+
+bool GetLiveSunMoonDir(float out_dir[3], bool& out_aligned) noexcept {
+    if (!out_dir || !Detail::g_live_csm_dir_valid.load(std::memory_order_acquire)) {
+        out_aligned = false;
+        return false;
+    }
+    out_dir[0] = Detail::g_live_csm_dir_x.load(std::memory_order_relaxed);
+    out_dir[1] = Detail::g_live_csm_dir_y.load(std::memory_order_relaxed);
+    out_dir[2] = Detail::g_live_csm_dir_z.load(std::memory_order_relaxed);
+    out_aligned = Detail::g_live_csm_dir_aligned.load(std::memory_order_relaxed);
+    return true;
 }
 
 } // namespace BbGuestHooks

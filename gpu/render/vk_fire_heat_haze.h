@@ -42,14 +42,38 @@ struct WarmFireLight {
     float radius = 0.0f;
 };
 
+/// Active BTL / Clustered PointLight or SpotLight captured on CPU 1 for PT-2B Mode 6 debug overlay.
+struct ScenePointLight {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float radius = 1.0f;
+    float r = 1.0f;
+    float g = 1.0f;
+    float b = 1.0f;
+    bool is_spot = false;
+};
+
+/// Live 3D fire / torch / 2-MRT glowing VFX emitter exported to `VkRtEmissivePool` (PT-2B -> PT-2C).
+struct EmissiveFireEmitter {
+    float center[3]{0.0f, 0.0f, 0.0f};
+    float radius{0.25f};
+    float half_height{0.35f};
+    float radiance[3]{8.0f, 3.0f, 0.55f};
+    u32 kind{1u}; ///< 1 = FirePlume, 2 = Torch, 3 = VfxGlow (2-MRT candles/headstones/magic)
+};
+
 class FireHeatHazeTracker {
 public:
     static constexpr u32 kMaxPlumes = 32u;
 
     static constexpr u64 kFfxFireVsA = 0x000000004cd21a0fULL;
     static constexpr u64 kFfxFireVsB = 0x000000004dde1a10ULL;
+    static constexpr u64 kFfxQuadVs  = 0x0000000041ae600fULL;
     static constexpr u64 kFfxFirePsFull = 0x00000000d729c469ULL;
     static constexpr u64 kFfxFirePsHalf = 0x0000000020739372ULL;
+    static constexpr u64 kFfxEmissiveQuadPs = 0x00000000898dabb3ULL; // 2-MRT bloom VFX (candles/headstones/lanterns)
+    static constexpr u64 kFfxEmissiveTessPs = 0x0000000044a82ffbULL; // 2-MRT bloom tessellated VFX (wisps/magic)
     static constexpr u64 kVanillaDistortVs = 0x0000000065dd13b5ULL;
     static constexpr u64 kVanillaDistortPs = 0x000000000150b093ULL;
 
@@ -64,8 +88,20 @@ public:
         return vs_hash == kVanillaDistortVs && ps_hash == kVanillaDistortPs;
     }
 
+    [[nodiscard]] static constexpr bool IsEmissiveVfxQuadDraw(u64 vs_hash, u64 ps_hash) noexcept {
+        return vs_hash == kFfxQuadVs &&
+               (ps_hash == kFfxEmissiveQuadPs || ps_hash == kFfxFirePsFull ||
+                ps_hash == kFfxFirePsHalf);
+    }
+
+    [[nodiscard]] static constexpr bool IsEmissiveVfxTessDraw(u64 vs_hash, u64 ps_hash) noexcept {
+        return (vs_hash == kFfxFireVsA || vs_hash == kFfxFireVsB) &&
+               ps_hash == kFfxEmissiveTessPs;
+    }
+
     [[nodiscard]] static constexpr bool IsTrackedDraw(u64 vs_hash, u64 ps_hash) noexcept {
-        return IsFireFlameDraw(vs_hash, ps_hash) || IsVanillaDistortDraw(vs_hash, ps_hash);
+        return IsFireFlameDraw(vs_hash, ps_hash) || IsVanillaDistortDraw(vs_hash, ps_hash) ||
+               IsEmissiveVfxQuadDraw(vs_hash, ps_hash) || IsEmissiveVfxTessDraw(vs_hash, ps_hash);
     }
 
     /// True for genuinely warm orange-amber linear HDR fire PointLights (bonfires, braziers,
@@ -104,8 +140,22 @@ public:
     /// wisps (e.g. corpse item loot drops) never spawn false thermal heat haze.
     void UpdateWarmFireLights(std::span<const WarmFireLight> lights) noexcept;
 
-    /// True when bonfire 3D heat haze tracking should inspect fire draws (NativePostFX + Fire Heat Haze).
+    /// Updates all active non-muted local BTL PointLights & SpotLights captured on CPU 1 when
+    /// `RtEmissiveActive()` is true (used strictly by PT-2B Mode 6 visualizer).
+    void UpdateScenePointLights(std::span<const ScenePointLight> lights) noexcept;
+
+    /// Copies active BTL PointLights & SpotLights within `max_dist_m` of `cam_eye`.
+    u32 SnapshotScenePointLights(const float (&cam_eye)[3], float max_dist_m,
+                                 std::vector<ScenePointLight>& out, u32 max_count) noexcept;
+
+    /// True when bonfire 3D fire tracking should inspect fire draws (either visual Fire Heat Haze
+    /// OR `VkRtEmissivePool` PT-2B emitter extraction is active).
     [[nodiscard]] static bool Active() noexcept;
+
+    /// Enables or disables 3D fire/torch tracking for `VkRtEmissivePool` independently of visual
+    /// `Fire Heat Haze` distortion (0 extra heat-haze GPU pass when Fire Heat Haze is Off).
+    static void SetRtEmissiveActive(bool active) noexcept;
+    [[nodiscard]] static bool RtEmissiveActive() noexcept;
 
     /// True on frames scheduled to rescan fire vertex buffers (~60 Hz cadence; skipped frames reuse
     /// temporally smoothed plumes projected with the live camera for 0-frame camera lag).
@@ -130,14 +180,22 @@ public:
                           const std::array<float, 4>& proj,
                           std::array<GpuFireHeatPlume, kMaxPlumes>& out_plumes) noexcept;
 
-    /// Clears staged and tracked state (e.g. when Fire Heat Haze is turned Off).
+    /// Exports temporally smoothed 3D fire plumes and live torches within `max_dist_m` of
+    /// `cam_eye` (360-degree omnidirectional, zero frustum culling) for `VkRtEmissivePool`.
+    u32 SnapshotEmissiveLights(const float (&cam_eye)[3], float max_dist_m,
+                               std::vector<EmissiveFireEmitter>& out, u32 max_count) noexcept;
+
+    /// Clears staged and tracked state (e.g. when both Fire Heat Haze and RT Emissive Pool are Off).
     void Clear() noexcept;
 
 private:
+    void UpdateTrackingLocked() noexcept;
+
     struct RawParticle {
         float x, y, z;
         float half_w, half_h;
         float energy;
+        float col_r, col_g, col_b;
         bool is_large_core;
         bool strongly_warm;
     };
@@ -155,25 +213,58 @@ private:
         float fade = 0.0f;
         float vanilla_suppress = 1.0f;
         float missing_sec = 0.0f;
+        float color_rgb[3]{1.0f, 0.38f, 0.07f};
+        float energy = 1.0f;
         u32 seen_frames = 0;
         bool is_large_core = false;
+        bool matched_this_frame = false;
+    };
+
+    struct TrackedTorch {
+        std::array<float, 3> pos{};
+        float fade = 1.0f;
+        float missing_sec = 0.0f;
+        bool matched_this_frame = false;
+    };
+
+    struct RawVfxGlow {
+        float x, y, z;
+        float radius;
+        float r, g, b;
+        float energy;
+    };
+
+    struct TrackedVfxGlow {
+        std::array<float, 3> pos{};
+        float radius = 0.12f;
+        float half_h = 0.10f;
+        float color_rgb[3]{1.0f, 0.72f, 0.35f};
+        float energy = 1.0f;
+        float fade = 0.0f;
+        float missing_sec = 0.0f;
+        u32 seen_frames = 0;
         bool matched_this_frame = false;
     };
 
     std::mutex stage_mu_;
     std::vector<RawParticle> stage_particles_;
     std::vector<VanillaHazeCenter> stage_vanilla_;
+    std::vector<RawVfxGlow> stage_vfx_glow_;
 
     std::mutex lights_mu_;
     std::vector<WarmFireLight> warm_lights_;
+    std::vector<ScenePointLight> scene_point_lights_;
     bool has_warm_lights_snapshot_ = false;
 
     std::mutex track_mu_;
     std::vector<TrackedPlume> tracked_;
+    std::vector<TrackedTorch> tracked_torches_;
+    std::vector<TrackedVfxGlow> tracked_vfx_glows_;
     u32 next_id_ = 1u;
     u64 last_ns_ = 0u;
     u64 last_frame_ns_ = 0u;
     std::atomic<bool> scan_this_frame_{true};
+    static std::atomic<bool> s_rt_emissive_active_;
 };
 
 } // namespace Vulkan
