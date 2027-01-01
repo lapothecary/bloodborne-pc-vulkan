@@ -251,9 +251,10 @@ bool trace_visibility_ray(vec3 origin, vec3 target_pos, float r_core, bool is_me
         return true;
     }
     const float dist = sqrt(d2);
-    // Stop cleanly before the emitter's own glass/lantern/candle geometry so stained-glass panes
-    // and lantern cages do not falsely self-occlude their own emitted light.
-    const float end_margin = is_mesh_tri ? 0.16 : max(r_core * 1.25 + 0.06, 0.14);
+    // Stop cleanly before the emitter's own glass/lantern/candle geometry while clamping
+    // proportionally to distance so tiny candles 15-20 cm away still cast crisp real shadows.
+    const float end_margin =
+        is_mesh_tri ? min(0.16, dist * 0.40) : min(max(r_core * 1.15 + 0.03, 0.055), dist * 0.45);
     const float t_max = dist - end_margin;
     const float t_min = rt_omm_ray_tmin(0.015);
     if (!(t_max > t_min)) {
@@ -355,9 +356,11 @@ bool sample_emissive_candidate(uint em_count, float total_flux, vec3 P_ws, inout
             gain *= 1.25;
             r_core = clamp(rad * 1.10, 0.16, 0.35);
         } else {
-            // VfxGlow (urn candles, candelabras, glowing headstones, Bath Messengers)
+            // VfxGlow (urn candles, candelabras, glowing headstones, Bath Messengers):
+            // keep real physical flame radius (4-12 cm) so adjacent thin candlesticks never
+            // jitter across each other or trigger abrupt end_margin shadow cliffs.
             gain *= 1.45;
-            r_core = clamp(rad * 1.25, 0.14, 0.32);
+            r_core = clamp(rad * 0.90, 0.04, 0.12);
         }
         out_s.emission = le * ((area * 0.25) * gain);
         out_s.light_nrm = vec3(0.0, 1.0, 0.0);
@@ -471,18 +474,26 @@ bool sample_btl_candidate(uvec2 cluster, vec3 P_v, vec3 P_ws, inout uint rng,
     return true;
 }
 
-// Applies physical area-disk jitter ONCE to the single RIS winning sample (for non-mesh emitters)
-// right before shooting its visibility ray -> preserves soft penumbras while cutting 7x-11x trig!
+// Applies distance-clamped physical area-disk jitter ONCE to the single RIS winning sample
+// right before shooting its visibility ray: keeps creamy soft penumbras on walls/floors while
+// preventing tiny candle flames from teleporting across adjacent candlesticks!
 void jitter_winning_sample_pos(vec3 P_ws, inout RestirSample s, inout uint rng) {
     if ((s.flags & kSampleFlagMeshTri) != 0u) {
         return;
     }
-    const vec3 to_p = rt_safe_normalize(P_ws - s.pos_ws);
+    const vec3 delta = P_ws - s.pos_ws;
+    const float dist = length(delta);
+    if (!(dist > 1e-4)) {
+        return;
+    }
+    const vec3 to_p = delta / dist;
     vec3 t1, t2;
     build_onb(to_p, t1, t2);
     const float phi = 6.2831853 * restir_rand01(rng);
-    const float rr = s.r_core * 0.72 * sqrt(restir_rand01(rng));
-    const float fwd = ((s.flags & kSampleFlagIsBtl) != 0u) ? 0.0 : (s.r_core * 0.20);
+    const float max_j = min(s.r_core * 0.45, dist * 0.12);
+    const float rr = max_j * sqrt(restir_rand01(rng));
+    const float fwd =
+        ((s.flags & kSampleFlagIsBtl) != 0u) ? 0.0 : min(s.r_core * 0.10, dist * 0.06);
     s.pos_ws += (t1 * cos(phi) + t2 * sin(phi)) * rr + to_p * fwd;
 }
 

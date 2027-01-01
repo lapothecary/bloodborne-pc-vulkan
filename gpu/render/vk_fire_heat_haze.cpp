@@ -952,9 +952,10 @@ void FireHeatHazeTracker::UpdateTrackingLocked() noexcept {
                     const float dy = p.y - c.sy * inv;
                     const float dz = p.z - c.sz * inv;
                     const float d2_xz = dx * dx + dz * dz;
-                    // Tight clustering (<= 0.26 m XZ, <= 0.36 m Y): keeps individual candle stands
-                    // and candelabra groups distinct instead of fusing entire pew rows into giant blobs.
-                    if (d2_xz <= 0.26f * 0.26f && std::abs(dy) <= 0.36f) {
+                    // Tight clustering (<= 0.16 m XZ, <= 0.24 m Y): keeps adjacent floor candles
+                    // distinct instead of merging neighboring flames into a drifting centroid
+                    // inside a candlestick.
+                    if (d2_xz <= 0.16f * 0.16f && std::abs(dy) <= 0.24f) {
                         const float score = d2_xz + 0.5f * dy * dy;
                         if (score < best_d2) {
                             best_d2 = score;
@@ -982,16 +983,16 @@ void FireHeatHazeTracker::UpdateTrackingLocked() noexcept {
             for (auto& tv : tracked_vfx_glows_) {
                 tv.matched_this_frame = false;
             }
-            const float sm_pos = 1.0f - std::exp(-dt_sec / 0.10f);
-            const float sm_dim = 1.0f - std::exp(-dt_sec / 0.18f);
+            const float sm_pos = 1.0f - std::exp(-dt_sec / 0.16f);
+            const float sm_dim = 1.0f - std::exp(-dt_sec / 0.22f);
             for (const auto& c : vclusters) {
                 const float inv = 1.0f / static_cast<float>(c.count);
                 const float cx = c.sx * inv;
                 const float cy = c.sy * inv;
                 const float cz = c.sz * inv;
                 const float rad = std::clamp(
-                    0.28f * std::max(c.max_x - c.min_x, c.max_z - c.min_z), 0.03f, 0.11f);
-                const float hh = std::clamp(0.22f * (c.max_y - c.min_y), 0.015f, 0.09f);
+                    0.24f * std::max(c.max_x - c.min_x, c.max_z - c.min_z), 0.025f, 0.075f);
+                const float hh = std::clamp(0.18f * (c.max_y - c.min_y), 0.012f, 0.065f);
                 const float cr = c.sr * inv;
                 const float cg = c.sg * inv;
                 const float cb = c.sb * inv;

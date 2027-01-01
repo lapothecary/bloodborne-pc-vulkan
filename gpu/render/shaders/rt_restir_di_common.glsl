@@ -277,17 +277,17 @@ void restir_eval_sample_pbr(vec3 P_ws, vec3 N_ws, vec3 V_ws, float gloss, float 
         }
     } else {
         const float win = (1.0 - q) * (1.0 - q);
-        const float rc = max(s.r_core, 0.14);
-        const float d2_eff = max(d2, rc * rc);
+        const float rc = max(s.r_core, 0.10);
+        const float d2_eff = d2 + rc * rc;
         if (is_omni) {
             atten_d = win / d2_eff;
-            atten_s = win / max(d2, max(rc * rc, 0.25));
+            atten_s = win / (d2 + max(rc * rc, 0.16));
         } else {
             // Emissive mesh triangles (stained glass / Yharnam windows): symmetric cosine
             // foreshortening handles mirrored FLVER instances cleanly while TLAS blocks back-walls.
             const float cos_l = max(abs(dot(s.light_nrm, -L)), 0.15);
             atten_d = (cos_l * win) / d2_eff;
-            atten_s = (cos_l * win) / max(d2, 0.36);
+            atten_s = (cos_l * win) / (d2 + 0.25);
         }
     }
 
@@ -358,8 +358,8 @@ float restir_eval_target_pdf_fast(vec3 P_ws, vec3 N_ws, float trans, RestirSampl
         }
     } else {
         const float win = (1.0 - q) * (1.0 - q);
-        const float rc = max(s.r_core, 0.14);
-        const float d2_eff = max(d2, rc * rc);
+        const float rc = max(s.r_core, 0.10);
+        const float d2_eff = d2 + rc * rc;
         if (is_omni) {
             atten_d = win / d2_eff;
         } else {

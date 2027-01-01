@@ -128,6 +128,21 @@ static void TestPureCpuContractsAndMath() {
         const float sph_f = ComputeSphereEmissiveFlux(1.0f, 1.0f, 1.0f, 0.5f, 0.0f);
         // Area = 4 * pi * 0.25 = pi, Flux = 1.0 * pi * pi = pi^2
         assert(std::fabs(sph_f - (kRtEmissivePi * kRtEmissivePi)) < 1e-3f);
+
+        // Fire/Torch <-> BTL proximity deduplication (Bonfires & Torches deduped; VfxGlow never!)
+        const float p_bonfire[3] = {10.0f, 1.0f, 20.0f};
+        assert(ShouldDedupEmissiveAgainstBtl(1u, p_bonfire, 10.6f, 1.9f, 20.5f, 2.0f, 1.0f, 0.3f,
+                                             false));
+        assert(!ShouldDedupEmissiveAgainstBtl(1u, p_bonfire, 13.0f, 1.0f, 20.0f, 2.0f, 1.0f, 0.3f,
+                                              false));
+        assert(!ShouldDedupEmissiveAgainstBtl(1u, p_bonfire, 10.2f, 1.0f, 20.0f, 0.2f, 0.4f, 2.0f,
+                                              false)); // Cold blue BTL != fire
+        assert(!ShouldDedupEmissiveAgainstBtl(1u, p_bonfire, 10.2f, 1.0f, 20.0f, 2.0f, 1.0f, 0.3f,
+                                              true)); // Spot != bonfire
+        assert(ShouldDedupEmissiveAgainstBtl(2u, p_bonfire, 10.5f, 1.3f, 20.2f, 1.5f, 0.8f, 0.2f,
+                                             false)); // Torch within 1.15 m
+        assert(!ShouldDedupEmissiveAgainstBtl(3u, p_bonfire, 10.0f, 1.0f, 20.0f, 2.0f, 1.0f, 0.3f,
+                                              false)); // VfxGlow candles NEVER deduped!
     }
 
     // 4. Normalized prefix CDF + O(log N) binary-search importance sampling

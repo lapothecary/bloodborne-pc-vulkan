@@ -282,4 +282,32 @@ inline bool BuildNormalizedPrefixCdfCpu(const float* fluxes, u32 count, float* o
     return lo;
 }
 
+/// Pure-CPU proximity deduplication test between `FireHeatHazeTracker` `FirePlume`/`Torch`
+/// emitters and live warm BTL point lights in `Full Direct + Emissive` / Path Tracing mode:
+/// prevents double-lighting bonfires (e.g. Forbidden Woods / Central Yharnam) when FromSoftware
+/// already placed a live BTL light inside the flame, while NEVER deduplicating `VfxGlow` candles
+/// or emissive mesh windows and preserving distant fires that exceed the BTL light budget.
+[[nodiscard]] inline bool ShouldDedupEmissiveAgainstBtl(u32 em_kind, const float (&em_pos)[3],
+                                                        float btl_x, float btl_y, float btl_z,
+                                                        float btl_r, float btl_g, float btl_b,
+                                                        bool btl_is_spot) noexcept {
+    if (btl_is_spot) {
+        return false;
+    }
+    const float max_r = (em_kind == 1u) ? 1.85f : ((em_kind == 2u) ? 1.15f : 0.0f);
+    if (!(max_r > 0.0f)) {
+        return false;
+    }
+    const float peak = std::max({btl_r, btl_g, btl_b});
+    if (!(peak > 0.05f) || btl_r < btl_b * 0.90f) {
+        return false;
+    }
+    const float dx = em_pos[0] - btl_x;
+    const float dy = em_pos[1] - btl_y;
+    const float dz = em_pos[2] - btl_z;
+    // Allow slightly more vertical slack (bonfire BTL bulb often floats 0.4-0.9 m above embers).
+    const float d2 = dx * dx + (dy * 0.70f) * (dy * 0.70f) + dz * dz;
+    return d2 <= (max_r * max_r);
+}
+
 } // namespace Vulkan

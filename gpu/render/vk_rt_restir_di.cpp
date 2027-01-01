@@ -1152,7 +1152,7 @@ bool VkRtRestirDiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
 
     ubo.ctrl0[0] = uflags;
     ubo.ctrl0[1] = cur_frame;
-    ubo.ctrl0[2] = 8u;  // Initial RIS candidates (M=8 x M_hist=20 x 4 spatial = 640 eff. samples!)
+    ubo.ctrl0[2] = 12u; // Initial RIS candidates (M=12 x M_hist=20 x 4 spatial = 960 eff. samples!)
     ubo.ctrl0[3] = 20u; // Temporal history M cap
 
     ubo.cluster_params[0] = kClusterTilesX;

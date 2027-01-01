@@ -96,7 +96,8 @@ bool trace_confirm_visibility(vec3 origin, vec3 target_pos, float r_core, bool i
         return true;
     }
     const float dist = sqrt(d2);
-    const float end_margin = is_mesh_tri ? 0.16 : max(r_core * 1.25 + 0.06, 0.14);
+    const float end_margin =
+        is_mesh_tri ? min(0.16, dist * 0.40) : min(max(r_core * 1.15 + 0.03, 0.055), dist * 0.45);
     const float t_max = dist - end_margin;
     const float t_min = rt_omm_ray_tmin(0.015);
     if (!(t_max > t_min)) {
@@ -170,7 +171,12 @@ void main() {
                 for (uint k = 0u; k < 3u; ++k) {
                     const float ang = base_ang + float(k) * 2.0943951 +
                                       (restir_rand01(rng) - 0.5) * 0.70;
-                    const float rr = radius_px * sqrt((float(k) + restir_rand01(rng)) * 0.3333333);
+                    // Tap 0 uses a tight 1.2..2.5 px micro-radius so 2-pixel thin candlesticks,
+                    // chains, and weapons still find same-surface neighbors; taps 1-2 span radius_px.
+                    const float rr =
+                        (k == 0u)
+                            ? mix(1.2, min(2.5, radius_px * 0.45), restir_rand01(rng))
+                            : (radius_px * sqrt((float(k) + restir_rand01(rng)) * 0.3333333));
                     const ivec2 np = clamp(ivec2(px) + ivec2(round(vec2(cos(ang), sin(ang)) * rr)),
                                            ivec2(0), max_p);
                     if (np == ivec2(px)) {

@@ -652,6 +652,12 @@ bool VkRtEmissivePool::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     scratch_fire_gpu_.clear();
     const bool debug_mode6 = (BbSettings::EffectiveRtBvhDebugMode() ==
                               static_cast<int>(RtBvhDebugMode::EmissiveLights));
+    const bool dedup_btl_fires = (BbSettings::EffectiveRtRestirDiMode() == 2);
+    scratch_btl_lights_.clear();
+    if (debug_mode6 || dedup_btl_fires) {
+        FireHeatHazeTracker::Get().SnapshotScenePointLights(
+            cam_eye, kRtEmissiveExtractRadiusM, scratch_btl_lights_, 160u);
+    }
     const u32 btl_reserve = debug_mode6 ? 96u : 0u;
     const u32 max_em_spheres = kMaxRtEmissiveFireLights - btl_reserve;
     const u32 fire_raw_cnt = FireHeatHazeTracker::Get().SnapshotEmissiveLights(
@@ -662,6 +668,19 @@ bool VkRtEmissivePool::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     u32 btl_cnt = 0u;
     scratch_fire_gpu_.reserve(fire_raw_cnt + btl_reserve);
     for (const auto& em : scratch_fire_emitters_) {
+        if (dedup_btl_fires && (em.kind == 1u || em.kind == 2u)) {
+            bool dup = false;
+            for (const auto& bl : scratch_btl_lights_) {
+                if (ShouldDedupEmissiveAgainstBtl(em.kind, em.center, bl.x, bl.y, bl.z, bl.r,
+                                                  bl.g, bl.b, bl.is_spot)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+        }
         const float flux = ComputeSphereEmissiveFlux(
             em.radiance[0], em.radiance[1], em.radiance[2], em.radius, em.half_height);
         if (!(flux > 1e-6f)) {
@@ -703,10 +722,10 @@ bool VkRtEmissivePool::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     // by PT-2C `ReSTIR DI`), giving full 100% visibility of placed Bloodborne lamps in Mode 6.
     if (debug_mode6 && scratch_fire_gpu_.size() < kMaxRtEmissiveFireLights) {
         const u32 room = kMaxRtEmissiveFireLights - static_cast<u32>(scratch_fire_gpu_.size());
-        scratch_btl_lights_.clear();
-        FireHeatHazeTracker::Get().SnapshotScenePointLights(
-            cam_eye, kRtEmissiveExtractRadiusM, scratch_btl_lights_, room);
         for (const auto& bl : scratch_btl_lights_) {
+            if (btl_cnt >= room) {
+                break;
+            }
             const float peak = std::max({bl.r, bl.g, bl.b});
             if (!(peak > 0.01f)) {
                 continue;
