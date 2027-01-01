@@ -467,11 +467,15 @@ void main() {
     }
     barrier();
 
-    // Collaboratively preload up to 48 unmuted local lights into LDS (64x fewer global reads!).
+    // Collaboratively preload compact physical point lights (`PtPhys`, radius <= 14 m) for
+    // mid-air bulb glints — excludes wide invisible `PtLeg` room fills & `Spot` lights!
     if ((u.params0.x & kFlagHasClusterLights) != 0u) {
         const uint max_scan = min(min(u.params0.z, u.params1.w), 48u);
         if (lidx < max_scan) {
-            if ((lights[lidx].meta.x & (1u << 5u)) == 0u) {
+            const uint lm0 = lights[lidx].meta.x;
+            const bool is_unmuted = (lm0 & (1u << 5u)) == 0u;
+            const bool is_phys_pt = (lm0 & 0xFu) == 0u && lights[lidx].pos_view_radius.w <= 14.0;
+            if (is_unmuted && is_phys_pt) {
                 const uint slot = atomicAdd(sh_lcnt, 1u);
                 if (slot < 48u) {
                     sh_lpos[slot] = lights[lidx].pos_world_inv_r2;
@@ -540,7 +544,7 @@ void main() {
             analyze_surface_normals(uv, d_c, P_ws, V_ws, N_ws, N_geo, N_ray, var_n);
             const float ndotv = max(dot(N_ray, V_ws), 0.0);
             const float rough = clamp(1.0 - gloss_x, 0.02, 0.95);
-            const float alpha_eff = clamp(rough * rough * 0.25 + var_n * 0.06, 0.001, 0.085);
+            const float alpha_eff = clamp(rough * rough * 0.48 + var_n * 0.08, 0.001, 0.20);
 
             const float f_cyc = float(u.params0.y & 63u);
             const float u1 = fract(52.9829189 * fract(dot(vec2(px) + vec2(0.5),

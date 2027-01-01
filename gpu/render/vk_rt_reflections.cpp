@@ -1698,8 +1698,8 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
                           ? 14.0f
                           : ((rmode == RtReflectionsMode::Medium) ? 8.0f : 6.0f);
     tubo.tunings[1] = (rmode == RtReflectionsMode::High)
-                          ? 38.0f
-                          : ((rmode == RtReflectionsMode::Medium) ? 28.0f : 20.0f);
+                          ? 128.0f
+                          : ((rmode == RtReflectionsMode::Medium) ? 96.0f : 64.0f);
     tubo.tunings[2] = (rmode == RtReflectionsMode::High)
                           ? 30.0f
                           : ((rmode == RtReflectionsMode::Medium) ? 24.0f : 16.0f);

@@ -223,10 +223,17 @@ void main() {
     if ((u.params0.x & kFlagHasClusterLights) != 0u) {
         const uint max_scan = min(min(u.params0.z, u.params1.w), 48u);
         if (lid < max_scan) {
-            if ((lights[lid].meta.x & (1u << 5u)) == 0u) {
+            const uint lm0 = lights[lid].meta.x;
+            if ((lm0 & (1u << 5u)) == 0u) {
                 const uint slot = atomicAdd(sh_lcnt, 1u);
                 if (slot < 48u) {
-                    sh_lpos[slot] = lights[lid].pos_world_inv_r2;
+                    vec4 pw = lights[lid].pos_world_inv_r2;
+                    // Positive `.w` = compact physical `PtPhys` (eligible for bulb glints + shading);
+                    // negative `.w` = wide invisible `PtLeg` room fill / `Spot` (surface shading only!).
+                    const bool allow_glint =
+                        (lm0 & 0xFu) == 0u && lights[lid].pos_view_radius.w <= 14.0;
+                    pw.w = allow_glint ? abs(pw.w) : -abs(pw.w);
+                    sh_lpos[slot] = pw;
                     sh_lcol[slot] = clamp(lights[lid].diff_color_spec_exp.rgb, vec3(0.0), vec3(24.0));
                 }
             }
@@ -285,6 +292,7 @@ void main() {
     }
 
     vec3 albedo = vec3(0.28, 0.26, 0.25);
+    vec3 emissive_hit = vec3(0.0);
     if ((u.params0.x & kFlagHasBindless) != 0u && m.material_id != 0u) {
         vec2 uv0 = vec2(0.0);
         if ((m.flags & RT_META_FLAG_HAS_UV) != 0u) {
@@ -296,13 +304,27 @@ void main() {
         const RtGpuMaterialEntry mat = materials[m.material_id];
         const uint diff_slot = rt_mat_tex_slot(mat, 0u);
         const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
-        const uint safe_slot = (diff_slot < 16384u) ? diff_slot : 0u;
+        const uint safe_slot = (diff_slot < 32768u) ? diff_slot : 0u;
         const vec2 muv = rt_xform_uv(mat.uv_scale01.xy, uv0);
         const vec3 tex_rgb = textureLod(
             sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
                       g_bindless_samplers[nonuniformEXT(samp_idx)]),
             muv, tex_mip).rgb;
         albedo = tex_rgb * max(mat.albedo_scale.rgb, vec3(0.05));
+        if ((m.flags & RT_META_FLAG_EMISSIVE) != 0u) {
+            const uint em_slot = rt_mat_tex_slot(mat, 10u);
+            const bool has_em_tex = (em_slot >= 4u && em_slot < 32768u);
+            vec3 em_rgb = albedo;
+            if (has_em_tex) {
+                const uint em_smp = rt_mat_sampler_slot(mat, 3u) & 3u;
+                em_rgb = max(textureLod(
+                    sampler2D(g_bindless_textures[nonuniformEXT(em_slot)],
+                              g_bindless_samplers[nonuniformEXT(em_smp)]),
+                    muv, tex_mip).rgb, vec3(0.0));
+            }
+            const float glow_scale = (mat.extra_params.x > 0.05) ? mat.extra_params.x : 1.0;
+            emissive_hit = em_rgb * glow_scale;
+        }
     }
 
     const float lset_raw = clamp(textureLod(sampler2D(tex_g0, samp_point), uv, 0.0).w, 0.0, 1.0);
@@ -356,10 +378,11 @@ void main() {
             const vec4 pw_ir2 = sh_lpos[li];
             const vec3 lcol = sh_lcol[li];
             // A. Diffuse + subtle specular highlight at P_hit
+            const float inv_r2 = abs(pw_ir2.w);
             if (contrib < 6u) {
                 const vec3 lv = pw_ir2.xyz - P_hit;
                 const float d2 = dot(lv, lv);
-                const float r_norm2 = d2 * pw_ir2.w;
+                const float r_norm2 = d2 * inv_r2;
                 if (r_norm2 < 1.0) {
                     const float inv_d = inversesqrt(max(d2, 1e-4));
                     const vec3 ld = lv * inv_d;
@@ -377,8 +400,8 @@ void main() {
                     }
                 }
             }
-            // B. Solid-angle normalized occluded flame/lantern glint along ray in front of P_hit
-            {
+            // B. Solid-angle normalized occluded flame/lantern glint ONLY for compact PtPhys lights
+            if (pw_ir2.w > 0.0) {
                 const vec3 to_l = pw_ir2.xyz - P_surf;
                 const float t_proj = dot(to_l, R_ws);
                 if (t_proj > 0.14 && t_proj < max_t) {
@@ -410,7 +433,8 @@ void main() {
     const vec3 sky_amb = max(fog_sky_col * 1.45, D0_col * 0.24);
     const vec3 ambient = (sky_amb + env_hint * 0.42) * hemi;
 
-    const vec3 shaded = soft_compress_firefly(albedo * (direct + ambient) + spec_hit, 18.0);
+    const vec3 shaded =
+        soft_compress_firefly(albedo * (direct + ambient) + spec_hit + emissive_hit, 18.0);
     const vec3 final_rad = soft_compress_firefly(shaded + glints, 18.0);
 
     imageStore(dst_raw_refl, ivec2(px), vec4(max(final_rad, vec3(0.0)), 0.0));
