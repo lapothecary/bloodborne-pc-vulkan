@@ -2244,6 +2244,54 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
             cmdbuf.resetQueryPool(qpool, 0u, kQueriesPerFrame);
         }
 
+        // Inter-frame Wavefront hazard guard: `indirect_ctrl_` and the three Wavefront work-lists
+        // are single-buffered across frames-in-flight. Ensure Frame N's `dispatchIndirect`
+        // (`shade_p`, `trace_*`, `ssr_p`) and compute SSBO reads/writes finish before Frame N+1
+        // zeroes `indirect_ctrl_` via `eTransfer` or writes Pass 1 work-lists (prevents Ada
+        // `Xid 13: SKEDCHECK36_DEPENDENCE_COUNTER_UNDERFLOW` when heavy `shade_p` overlaps N+1).
+        const std::array<vk::BufferMemoryBarrier2, 4> pre_fill_bs{{
+            {
+                .srcStageMask = ind_st | cs_st,
+                .srcAccessMask = ind_rd | cs_rw,
+                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer | cs_st,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite | cs_rw,
+                .buffer = ctrl_buf_h,
+                .offset = 0u,
+                .size = sizeof(RtReflIndirectCtrl),
+            },
+            {
+                .srcStageMask = cs_st,
+                .srcAccessMask = cs_rw,
+                .dstStageMask = cs_st,
+                .dstAccessMask = cs_rw,
+                .buffer = tlist_buf_h,
+                .offset = 0u,
+                .size = VK_WHOLE_SIZE,
+            },
+            {
+                .srcStageMask = cs_st,
+                .srcAccessMask = cs_rw,
+                .dstStageMask = cs_st,
+                .dstAccessMask = cs_rw,
+                .buffer = rlist_buf_h,
+                .offset = 0u,
+                .size = VK_WHOLE_SIZE,
+            },
+            {
+                .srcStageMask = cs_st,
+                .srcAccessMask = cs_rw,
+                .dstStageMask = cs_st,
+                .dstAccessMask = cs_rw,
+                .buffer = ohits_buf_h,
+                .offset = 0u,
+                .size = VK_WHOLE_SIZE,
+            },
+        }};
+        cmdbuf.pipelineBarrier2({
+            .bufferMemoryBarrierCount = u32(pre_fill_bs.size()),
+            .pBufferMemoryBarriers = pre_fill_bs.data(),
+        });
+
         // Zero per-frame atomic ray counters & Wavefront indirect control header on GPU.
         cmdbuf.fillBuffer(stats_buf_h, 0u, sizeof(RtReflGpuCounters), 0u);
         cmdbuf.fillBuffer(ctrl_buf_h, 0u, sizeof(RtReflIndirectCtrl), 0u);
@@ -2370,7 +2418,7 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
             cmdbuf.dispatchIndirect(ctrl_buf_h, 0u);
 
             const std::array<vk::BufferMemoryBarrier2, 2> b_ssr_done{{
-                {.srcStageMask = cs_st, .srcAccessMask = cs_wr, .dstStageMask = cs_st, .dstAccessMask = cs_rw, .buffer = ctrl_buf_h, .offset = 0u, .size = VK_WHOLE_SIZE},
+                {.srcStageMask = ind_st | cs_st, .srcAccessMask = ind_rd | cs_rw, .dstStageMask = cs_st, .dstAccessMask = cs_rw, .buffer = ctrl_buf_h, .offset = 0u, .size = VK_WHOLE_SIZE},
                 {.srcStageMask = cs_st, .srcAccessMask = cs_wr, .dstStageMask = cs_st, .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead, .buffer = rlist_buf_h, .offset = 0u, .size = VK_WHOLE_SIZE},
             }};
             cmdbuf.pipelineBarrier2({
@@ -2400,6 +2448,18 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
         cmdbuf.dispatchIndirect(ctrl_buf_h, 16u);
         if (qpool) {
             cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, qpool, 5u);
+        }
+        // Serialize `trace_op_p`'s atomic `ctrl.off_hit_cnt` / `off_hits[]` writes against
+        // `trace_cu_p`'s `eDrawIndirect` read on the same 64-byte `ctrl_buf_h` cacheline.
+        const std::array<vk::BufferMemoryBarrier2, 2> b_op_to_cu{{
+            {.srcStageMask = ind_st | cs_st, .srcAccessMask = ind_rd | cs_rw, .dstStageMask = ind_st | cs_st, .dstAccessMask = ind_rd | cs_rw, .buffer = ctrl_buf_h, .offset = 0u, .size = VK_WHOLE_SIZE},
+            {.srcStageMask = cs_st, .srcAccessMask = cs_wr, .dstStageMask = cs_st, .dstAccessMask = cs_rw, .buffer = ohits_buf_h, .offset = 0u, .size = VK_WHOLE_SIZE},
+        }};
+        cmdbuf.pipelineBarrier2({
+            .bufferMemoryBarrierCount = u32(b_op_to_cu.size()),
+            .pBufferMemoryBarriers = b_op_to_cu.data(),
+        });
+        if (qpool) {
             cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eComputeShader, qpool, 6u);
         }
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, trace_cu_p);
@@ -2409,7 +2469,7 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
         }
 
         const std::array<vk::BufferMemoryBarrier2, 2> b_trace_to_prep1{{
-            {.srcStageMask = cs_st, .srcAccessMask = cs_wr, .dstStageMask = cs_st, .dstAccessMask = cs_rw, .buffer = ctrl_buf_h, .offset = 0u, .size = VK_WHOLE_SIZE},
+            {.srcStageMask = ind_st | cs_st, .srcAccessMask = ind_rd | cs_rw, .dstStageMask = cs_st, .dstAccessMask = cs_rw, .buffer = ctrl_buf_h, .offset = 0u, .size = VK_WHOLE_SIZE},
             {.srcStageMask = cs_st, .srcAccessMask = cs_wr, .dstStageMask = cs_st, .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead, .buffer = ohits_buf_h, .offset = 0u, .size = VK_WHOLE_SIZE},
         }};
         cmdbuf.pipelineBarrier2({
@@ -3359,6 +3419,14 @@ VkRtReflectionsPass::SelfTestReport VkRtReflectionsPass::RunGpuSelfTest() {
             const vk::Buffer rlist_h{rt_ray_list_.handle};
             const vk::Buffer ohits_h{off_hits_.handle};
 
+            const std::array<vk::BufferMemoryBarrier2, 4> pre_fill{{
+                {.srcStageMask = ind_st | cs, .srcAccessMask = ind_rd | rw, .dstStageMask = vk::PipelineStageFlagBits2::eTransfer | cs, .dstAccessMask = vk::AccessFlagBits2::eTransferWrite | rw, .buffer = ctrl_h, .offset = 0u, .size = sizeof(RtReflIndirectCtrl)},
+                {.srcStageMask = cs, .srcAccessMask = rw, .dstStageMask = cs, .dstAccessMask = rw, .buffer = tlist_h, .offset = 0u, .size = VK_WHOLE_SIZE},
+                {.srcStageMask = cs, .srcAccessMask = rw, .dstStageMask = cs, .dstAccessMask = rw, .buffer = rlist_h, .offset = 0u, .size = VK_WHOLE_SIZE},
+                {.srcStageMask = cs, .srcAccessMask = rw, .dstStageMask = cs, .dstAccessMask = rw, .buffer = ohits_h, .offset = 0u, .size = VK_WHOLE_SIZE},
+            }};
+            cmdbuf.pipelineBarrier2({.bufferMemoryBarrierCount = u32(pre_fill.size()), .pBufferMemoryBarriers = pre_fill.data()});
+
             cmdbuf.fillBuffer(vk::Buffer{slot.stats_buf.handle}, 0u, sizeof(RtReflGpuCounters), 0u);
             cmdbuf.fillBuffer(ctrl_h, 0u, sizeof(RtReflIndirectCtrl), 0u);
             const std::array<vk::BufferMemoryBarrier2, 2> zbs{{
@@ -3425,7 +3493,7 @@ VkRtReflectionsPass::SelfTestReport VkRtReflectionsPass::RunGpuSelfTest() {
                 cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *ssr_pipe_layout_, 0u, slot.ssr_set0, {});
                 cmdbuf.dispatchIndirect(ctrl_h, 0u);
                 const std::array<vk::BufferMemoryBarrier2, 2> sb{{
-                    {.srcStageMask = cs, .srcAccessMask = wr, .dstStageMask = cs, .dstAccessMask = rw, .buffer = ctrl_h, .offset = 0u, .size = VK_WHOLE_SIZE},
+                    {.srcStageMask = ind_st | cs, .srcAccessMask = ind_rd | rw, .dstStageMask = cs, .dstAccessMask = rw, .buffer = ctrl_h, .offset = 0u, .size = VK_WHOLE_SIZE},
                     {.srcStageMask = cs, .srcAccessMask = wr, .dstStageMask = cs, .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead, .buffer = rlist_h, .offset = 0u, .size = VK_WHOLE_SIZE},
                 }};
                 cmdbuf.pipelineBarrier2({.bufferMemoryBarrierCount = u32(sb.size()), .pBufferMemoryBarriers = sb.data()});
@@ -3439,11 +3507,16 @@ VkRtReflectionsPass::SelfTestReport VkRtReflectionsPass::RunGpuSelfTest() {
             cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *trace_pipe_layout_, 0u, tsets, {});
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *trace_opaque_pipe_);
             cmdbuf.dispatchIndirect(ctrl_h, 16u);
+            const std::array<vk::BufferMemoryBarrier2, 2> op_cu{{
+                {.srcStageMask = ind_st | cs, .srcAccessMask = ind_rd | rw, .dstStageMask = ind_st | cs, .dstAccessMask = ind_rd | rw, .buffer = ctrl_h, .offset = 0u, .size = VK_WHOLE_SIZE},
+                {.srcStageMask = cs, .srcAccessMask = wr, .dstStageMask = cs, .dstAccessMask = rw, .buffer = ohits_h, .offset = 0u, .size = VK_WHOLE_SIZE},
+            }};
+            cmdbuf.pipelineBarrier2({.bufferMemoryBarrierCount = u32(op_cu.size()), .pBufferMemoryBarriers = op_cu.data()});
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *trace_cutout_pipe_);
             cmdbuf.dispatchIndirect(ctrl_h, 32u);
 
             const std::array<vk::BufferMemoryBarrier2, 2> tb{{
-                {.srcStageMask = cs, .srcAccessMask = wr, .dstStageMask = cs, .dstAccessMask = rw, .buffer = ctrl_h, .offset = 0u, .size = VK_WHOLE_SIZE},
+                {.srcStageMask = ind_st | cs, .srcAccessMask = ind_rd | rw, .dstStageMask = cs, .dstAccessMask = rw, .buffer = ctrl_h, .offset = 0u, .size = VK_WHOLE_SIZE},
                 {.srcStageMask = cs, .srcAccessMask = wr, .dstStageMask = cs, .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead, .buffer = ohits_h, .offset = 0u, .size = VK_WHOLE_SIZE},
             }};
             cmdbuf.pipelineBarrier2({.bufferMemoryBarrierCount = u32(tb.size()), .pBufferMemoryBarriers = tb.data()});
