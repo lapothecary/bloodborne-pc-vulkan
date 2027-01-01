@@ -250,7 +250,9 @@ bool candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, float 
                   g_bindless_samplers[nonuniformEXT(samp_idx)]),
         uv, mip_lod).a;
     const float cutoff = (mat.alpha_cutoff > 1e-4) ? mat.alpha_cutoff : 0.35;
-    return alpha >= cutoff;
+    const float inst_alpha = float((m.mask_and_alpha >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
+    const float a = alpha * max(inst_alpha, 0.001);
+    return (a > 0.0) && (a >= cutoff);
 }
 #endif
 

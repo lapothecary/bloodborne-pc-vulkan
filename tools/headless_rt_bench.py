@@ -517,6 +517,12 @@ def main() -> int:
 
     ab_before = set((REPO_ROOT / "logs").glob("ab_snapshots_*.txt"))
 
+    # Rule #23 invariant: snapshot user's `bbport.ini` before launch and restore byte-for-byte on
+    # exit so temporary headless benchmark settings (`fps_cap=60`, `rt_preset`, `dlss_rr`) NEVER
+    # leak into `bbport.ini` when `quit=1` triggers graceful shutdown save.
+    ini_path = REPO_ROOT / "bbport.ini"
+    ini_backup = ini_path.read_bytes() if ini_path.exists() else None
+
     env = os.environ.copy()
     env.update(
         {
@@ -528,6 +534,7 @@ def main() -> int:
             "BB_AUTOBENCH_CMD": str(cmd_path),
             "BB_FINAL_DUMP_TRIGGER": str(trig_path),
             "BB_DUMP_DIR": str(raw_dir),
+            "BB_FPS_LIMIT": "60" if args.mode == "quiet" else ("170" if args.mode == "cap170_fg" else "0"),
         }
     )
 
@@ -660,6 +667,11 @@ def main() -> int:
     finally:
         gs_fp.close()
         cleanup_processes()
+        if ini_backup is not None:
+            try:
+                ini_path.write_bytes(ini_backup)
+            except OSError:
+                pass
 
     # Detect cold-PSO driver background `[vkrt] Analysis` skew (EXP-06)
     gs_text = gs_log_path.read_text(encoding="utf-8", errors="replace") if gs_log_path.exists() else ""

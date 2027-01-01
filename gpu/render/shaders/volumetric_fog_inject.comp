@@ -309,7 +309,7 @@ void main() {
     float jz = 0.5;
     const bool disable_jitter = (flg & kFlagDisableJitter) != 0u;
     if (!disable_jitter) {
-        const uint fi = u.grid_dims.w & 63u;
+        const uint fi = u.grid_dims.w & 1023u;
         const vec2 seed = vec2(gid.xy) + vec2(float(gid.z) * 17.0, float(gid.z) * 31.0);
         const float ign0 = fract(52.9829189 * fract(dot(seed, vec2(0.06711056, 0.00583715))));
         const float ign1 = fract(52.9829189 * fract(dot(seed + vec2(5.588238, 13.71923),

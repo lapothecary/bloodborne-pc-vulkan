@@ -51,7 +51,8 @@ enum class RtBvhDebugMode : u32 {
     RearMirror360 = 4u,
     SmoothNormalTerminator = 5u,
     EmissiveLights = 6u,
-    Count = 7u,
+    RadianceHashGrid = 7u,
+    Count = 8u,
 };
 
 /// 8-bit Vulkan `VkAccelerationStructureInstanceKHR::mask` categories.

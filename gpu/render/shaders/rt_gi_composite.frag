@@ -131,10 +131,9 @@ void main() {
 
     const vec3 gi_irr = max((w_sum > 1e-4) ? (acc / w_sum) : best_val, vec3(0.0));
 
-    // Bloodborne PBR diffuse bounce reflectance (preserves true blacks while lifting dark Gothic
-    // stone/wood/cloth cleanly into physical bounce readability).
-    const vec3 g0_rgb = textureLod(sampler2D(tex_g0, samp_linear), uv, 0.0).rgb;
-    const vec3 g2_rgb = textureLod(sampler2D(tex_g2, samp_linear), uv, 0.0).rgb;
+    // Bloodborne PBR diffuse bounce reflectance (point-sampled to avoid G-Buffer silhouette bleed).
+    const vec3 g0_rgb = textureLod(sampler2D(tex_g0, samp_point), uv, 0.0).rgb;
+    const vec3 g2_rgb = textureLod(sampler2D(tex_g2, samp_point), uv, 0.0).rgb;
     const vec3 F0 = g0_rgb * g0_rgb;
     const vec3 diff_albedo = max(g2_rgb * max(vec3(1.0) - F0, vec3(0.0)), vec3(0.0));
     const vec3 bounce_albedo = mix(diff_albedo, sqrt(diff_albedo) * 0.68, 0.45);

@@ -415,8 +415,10 @@ bool VkRtEmissivePool::EnsurePipelines() {
         },
         .layout = *cdf_pipe_layout_,
     };
-    auto ext_res = dev.createComputePipelineUnique(VK_NULL_HANDLE, ext_ci);
-    auto cdf_res = dev.createComputePipelineUnique(VK_NULL_HANDLE, cdf_ci);
+    const vk::PipelineCache vk_cache =
+        pipeline_cache_ ? pipeline_cache_->GetVkPipelineCache() : vk::PipelineCache{};
+    auto ext_res = dev.createComputePipelineUnique(vk_cache, ext_ci);
+    auto cdf_res = dev.createComputePipelineUnique(vk_cache, cdf_ci);
     dev.destroyShaderModule(ext_mod);
     dev.destroyShaderModule(cdf_mod);
     if (ext_res.result != vk::Result::eSuccess || cdf_res.result != vk::Result::eSuccess) {

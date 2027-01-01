@@ -610,11 +610,11 @@ void main() {
             // cosine-hemisphere proposal `q(w) = cos(theta) / pi` -> `w_i = p_hat / q = pi * luma(Lo)`.
             // Clamping `ndl >= 0.12` and `W <= 12.0` prevents grazing-angle firefly spikes!
             const float ndl = max(dot(N_ws, D_diff), 0.12);
-            const float p_hat = max(pt_luma(cand.Lo) * ndl, 1e-4);
+            const float p_hat = pt_luma(cand.Lo) * ndl;
             const float w_i = (p_hat / ndl) * kPtPi;
             res.w_sum += w_i;
             res.M += 1.0;
-            if (ci_cand == 0u || pt_rand01(rng) * res.w_sum < w_i) {
+            if (ci_cand == 0u || (w_i > 0.0 && pt_rand01(rng) * res.w_sum < w_i)) {
                 res.s = cand;
                 sel_p_hat = p_hat;
             }
