@@ -226,6 +226,10 @@ bool IsValidWarpDestinationId(std::int32_t bonfire_id) noexcept;
 // Computes the exact ChrDataModule (+0x200) bitmask requested by `t`.
 std::uint16_t ComputeDesiredChrFlags(const ToggleState& t) noexcept;
 
+// Converts safe offline cheat toggles to/from `BbSettings::CheatToggleBit` (strips `fly`/`no_map_hit`).
+std::uint32_t ToggleStateToSavedMask(const ToggleState& t) noexcept;
+ToggleState ToggleStateFromSavedMask(std::uint32_t mask) noexcept;
+
 // Returns true iff native DisableMapHit (No Map Hit / noclip) should be active in-engine.
 // Strictly gated on Flight so disabling Fly never leaves the player falling through floors.
 bool ShouldEnableNoMapHit(const ToggleState& t) noexcept;

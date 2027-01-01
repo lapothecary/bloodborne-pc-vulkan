@@ -386,6 +386,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         }
     } else if (key == "cheats.fly_hotkey") {
         SetFlyHotkey(value);
+    } else if (key == "cheats.saved_toggles") {
+        v.saved_cheat_toggles_mask.store(ParseSavedCheatToggles(value), std::memory_order_relaxed);
     } else if (key == "upscaler") {
         for (int u = 0; u < UpscalerCount; ++u) {
             if (value == UpscalerName(u)) {
@@ -1333,6 +1335,81 @@ void SetFlyHotkey(const std::string& value) {
     fly_hotkey_str = std::move(trimmed);
 }
 
+uint32_t ParseSavedCheatToggles(std::string_view value) noexcept {
+    constexpr std::pair<std::string_view, uint32_t> kMap[] = {
+        {"god_mode", CheatToggleBit::GodMode},
+        {"no_damage", CheatToggleBit::NoDamage},
+        {"no_hit", CheatToggleBit::NoHit},
+        {"inf_stamina", CheatToggleBit::InfStamina},
+        {"inf_consumables", CheatToggleBit::InfConsumables},
+        {"one_shot_kill", CheatToggleBit::OneShotKill},
+        {"freeze_echoes", CheatToggleBit::FreezeEchoes},
+        {"stealth", CheatToggleBit::Stealth},
+        {"freeze_ai", CheatToggleBit::FreezeAi},
+        {"no_enemy_attack", CheatToggleBit::NoEnemyAttack},
+        {"unlock_all_lamps", CheatToggleBit::UnlockAllLamps},
+    };
+    uint32_t mask = 0u;
+    std::size_t pos = 0u;
+    while (pos < value.size()) {
+        std::size_t comma = value.find(',', pos);
+        if (comma == std::string_view::npos) {
+            comma = value.size();
+        }
+        std::string_view tok = value.substr(pos, comma - pos);
+        pos = comma + 1u;
+        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t' || tok.front() == '\r' ||
+                                tok.front() == '\n')) {
+            tok.remove_prefix(1u);
+        }
+        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t' || tok.back() == '\r' ||
+                                tok.back() == '\n')) {
+            tok.remove_suffix(1u);
+        }
+        if (tok.empty() || tok == "None" || tok == "none" || tok == "Off" || tok == "off" ||
+            tok == "0") {
+            continue;
+        }
+        for (const auto& [name, bit] : kMap) {
+            if (tok == name) {
+                mask |= bit;
+                break;
+            }
+        }
+    }
+    return mask & CheatToggleBit::AllSafeMask;
+}
+
+std::string FormatSavedCheatToggles(uint32_t mask) {
+    constexpr std::pair<const char*, uint32_t> kMap[] = {
+        {"god_mode", CheatToggleBit::GodMode},
+        {"no_damage", CheatToggleBit::NoDamage},
+        {"no_hit", CheatToggleBit::NoHit},
+        {"inf_stamina", CheatToggleBit::InfStamina},
+        {"inf_consumables", CheatToggleBit::InfConsumables},
+        {"one_shot_kill", CheatToggleBit::OneShotKill},
+        {"freeze_echoes", CheatToggleBit::FreezeEchoes},
+        {"stealth", CheatToggleBit::Stealth},
+        {"freeze_ai", CheatToggleBit::FreezeAi},
+        {"no_enemy_attack", CheatToggleBit::NoEnemyAttack},
+        {"unlock_all_lamps", CheatToggleBit::UnlockAllLamps},
+    };
+    mask &= CheatToggleBit::AllSafeMask;
+    if (mask == 0u) {
+        return "None";
+    }
+    std::string out;
+    for (const auto& [name, bit] : kMap) {
+        if ((mask & bit) != 0u) {
+            if (!out.empty()) {
+                out.push_back(',');
+            }
+            out += name;
+        }
+    }
+    return out.empty() ? std::string("None") : out;
+}
+
 const char* GameLanguageCode(int index) {
     if (index < 0 || index >= GameLanguageCount) {
         return "auto";
@@ -2099,6 +2176,8 @@ void Save() {
         const std::string fhk = GetFlyHotkey();
         put("cheats.fly_hotkey", fhk.empty() ? std::string("None") : fhk);
     }
+    put("cheats.saved_toggles",
+        FormatSavedCheatToggles(v.saved_cheat_toggles_mask.load(std::memory_order_relaxed)));
     put("aa_mode", AaModeName(v.aa_mode));
     put("upscaler", UpscalerName(v.upscaler == UpscalerTaa ? UpscalerOff : v.upscaler.load()));
     put("preset", std::to_string(v.preset.load()));

@@ -12,6 +12,9 @@
 // Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & HDR10 safe.
 #version 460
 #extension GL_EXT_ray_query : require
+#if defined(RT_OMM_2STATE) && RT_OMM_2STATE
+#extension GL_EXT_opacity_micromap : require
+#endif
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
@@ -118,6 +121,7 @@ shared uint sh_glint_idx[32];
 shared uint sh_lcnt;
 shared uint sh_glint_cnt;
 shared uint sh_any_spec;
+shared uint sh_max_cam_dist_u;
 shared uint sh_cnt[3];
 
 float safe_linear_z(float d_raw) {
@@ -484,8 +488,13 @@ bool trace_spec_ray(vec3 orig, vec3 dir, float max_t, out float out_t, out uint 
         return false;
     }
     rayQueryEXT rq;
+    const bool force_opaque = ((u.params0.x & kPtFlagCutoutOpaque) != 0u);
+#if defined(RT_OMM_2STATE) && RT_OMM_2STATE
     const uint rflags =
-        ((u.params0.x & kPtFlagCutoutOpaque) != 0u) ? gl_RayFlagsOpaqueEXT : gl_RayFlagsNoneEXT;
+        force_opaque ? gl_RayFlagsOpaqueEXT : gl_RayFlagsForceOpacityMicromap2StateEXT;
+#else
+    const uint rflags = force_opaque ? gl_RayFlagsOpaqueEXT : gl_RayFlagsNoneEXT;
+#endif
     rayQueryInitializeEXT(rq, u_tlas, rflags, 0x0Fu, orig, rt_omm_ray_tmin(0.03), dir, max_t);
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) ==
@@ -515,6 +524,7 @@ void main() {
         sh_any_spec = 0u;
         sh_lcnt = 0u;
         sh_glint_cnt = 0u;
+        sh_max_cam_dist_u = 0u;
     }
     if (lid < 3u) {
         sh_cnt[lid] = 0u;
@@ -575,6 +585,7 @@ void main() {
                 if (want_trace) {
                     trace_me = true;
                     atomicOr(sh_any_spec, 1u);
+                    atomicMax(sh_max_cam_dist_u, floatBitsToUint(length(P_ws - cam_pos)));
                 } else {
                     const float skip_t = glossy_enough ? -1.0 : 0.0;
                     imageStore(dst_raw_spec, ivec2(px), vec4(0.0, 0.0, 0.0, skip_t));
@@ -590,23 +601,30 @@ void main() {
         return;
     }
 
+    const float tile_spec_reach = uintBitsToFloat(sh_max_cam_dist_u) + u.tunings0.x;
     if ((u.params0.x & kPtFlagHasClusterLights) != 0u) {
         const uint max_scan = min(min(u.params0.z, u.params1.y), 128u);
         for (uint li = lid; li < max_scan; li += 64u) {
             const uint lm0 = lights[li].meta.x;
             if ((lm0 & (1u << 5u)) == 0u) {
-                const uint slot = atomicAdd(sh_lcnt, 1u);
-                if (slot < 128u) {
-                    vec4 pw = lights[li].pos_world_inv_r2;
-                    const bool allow_glint =
-                        (lm0 & 0xFu) == 0u && lights[li].pos_view_radius.w <= 14.0;
-                    pw.w = allow_glint ? abs(pw.w) : -abs(pw.w);
-                    sh_lpos[slot] = pw;
-                    sh_lcol[slot] = clamp(lights[li].diff_color_spec_exp.rgb, vec3(0.0), vec3(24.0));
-                    if (allow_glint) {
-                        const uint gslot = atomicAdd(sh_glint_cnt, 1u);
-                        if (gslot < 32u) {
-                            sh_glint_idx[gslot] = slot;
+                vec4 pw = lights[li].pos_world_inv_r2;
+                const float lr = max(lights[li].pos_view_radius.w, 0.1);
+                const float max_d = tile_spec_reach + lr;
+                const vec3 to_l = pw.xyz - cam_pos;
+                if (dot(to_l, to_l) <= max_d * max_d) {
+                    const uint slot = atomicAdd(sh_lcnt, 1u);
+                    if (slot < 128u) {
+                        const bool allow_glint =
+                            (lm0 & 0xFu) == 0u && lights[li].pos_view_radius.w <= 14.0;
+                        pw.w = allow_glint ? abs(pw.w) : -abs(pw.w);
+                        sh_lpos[slot] = pw;
+                        sh_lcol[slot] =
+                            clamp(lights[li].diff_color_spec_exp.rgb, vec3(0.0), vec3(24.0));
+                        if (allow_glint) {
+                            const uint gslot = atomicAdd(sh_glint_cnt, 1u);
+                            if (gslot < 32u) {
+                                sh_glint_idx[gslot] = slot;
+                            }
                         }
                     }
                 }

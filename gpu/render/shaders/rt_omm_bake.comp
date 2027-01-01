@@ -134,6 +134,9 @@ uint omm_classify_micro_tri(uint safe_slot, uint samp_idx, vec2 tex_sz_f, float 
 
     float a_min = min(min(min(a0, a1), min(a2, a3)), min(min(a4, a5), ac));
     float a_max = max(max(max(a0, a1), max(a2, a3)), max(max(a4, a5), ac));
+    // 7-tap interior average gives accurate area-coverage classification for 2-state hardware OMM
+    // (`ForceOpacityMicromap2StateEXT`) at zero extra texture fetches.
+    const float a_avg = (a0 + a1 + a2 + a3 + a4 + a5 + ac) * (1.0 / 7.0);
 
     // If the micro-triangle spans more than ~2 texels, also consult the hardware box-filtered
     // mipmap pyramid at the footprint's scale so thin opaque wires or pinhole gaps sitting
@@ -142,7 +145,7 @@ uint omm_classify_micro_tri(uint safe_slot, uint samp_idx, vec2 tex_sz_f, float 
     if (large_footprint) {
         if (max_mip_f < 0.5) {
             // Unmipped texture covering > 2 texels: cannot prove interior uniformity -> Unknown.
-            return (ac >= cutoff) ? OMM_STATE_UNKNOWN_OPAQUE : OMM_STATE_UNKNOWN_TRANSPARENT;
+            return (a_avg >= cutoff) ? OMM_STATE_UNKNOWN_OPAQUE : OMM_STATE_UNKNOWN_TRANSPARENT;
         }
         const float box_lod = clamp(raw_mip, 0.0, max_mip_f);
         const float box_lod_hi = clamp(raw_mip + 1.0, 0.0, max_mip_f);
@@ -158,7 +161,8 @@ uint omm_classify_micro_tri(uint safe_slot, uint samp_idx, vec2 tex_sz_f, float 
         if (a_min >= max(cutoff + 0.15, 0.985)) {
             return OMM_STATE_OPAQUE;
         }
-        return (ac >= cutoff) ? OMM_STATE_UNKNOWN_OPAQUE : OMM_STATE_UNKNOWN_TRANSPARENT;
+        const float cov = 0.5 * (a_avg + ab0);
+        return (cov >= cutoff) ? OMM_STATE_UNKNOWN_OPAQUE : OMM_STATE_UNKNOWN_TRANSPARENT;
     }
 
     // Small footprint (<= 2 texels): 7 taps cover all corners, midpoints, and centroid.
@@ -170,7 +174,7 @@ uint omm_classify_micro_tri(uint safe_slot, uint samp_idx, vec2 tex_sz_f, float 
     if (a_min >= hi_thresh) {
         return OMM_STATE_OPAQUE;
     }
-    return (ac >= cutoff) ? OMM_STATE_UNKNOWN_OPAQUE : OMM_STATE_UNKNOWN_TRANSPARENT;
+    return (a_avg >= cutoff) ? OMM_STATE_UNKNOWN_OPAQUE : OMM_STATE_UNKNOWN_TRANSPARENT;
 }
 
 void main() {

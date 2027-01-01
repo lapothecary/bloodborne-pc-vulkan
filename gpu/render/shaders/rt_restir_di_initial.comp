@@ -15,6 +15,9 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_ray_query : require
+#if defined(RT_OMM_2STATE) && RT_OMM_2STATE
+#extension GL_EXT_opacity_micromap : require
+#endif
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_scalar_block_layout : require
@@ -223,7 +226,7 @@ bool rt_candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, flo
     if ((m.flags & RT_META_FLAG_CUTOUT) == 0u) {
         return true;
     }
-    if (cand_t > 10.0 || (u.ctrl0.x & kUboFlagHasBindless) == 0u || m.material_id == 0u ||
+    if (cand_t > 6.0 || (u.ctrl0.x & kUboFlagHasBindless) == 0u || m.material_id == 0u ||
         (m.flags & RT_META_FLAG_HAS_UV) == 0u) {
         return true;
     }
@@ -268,8 +271,14 @@ bool trace_visibility_ray(vec3 origin, vec3 target_pos, float r_core, bool is_me
 
     const vec3 dir = delta / dist;
     rayQueryEXT rq;
+#if defined(RT_OMM_2STATE) && RT_OMM_2STATE
+    const uint vis_flags =
+        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsForceOpacityMicromap2StateEXT;
+#else
+    const uint vis_flags = gl_RayFlagsTerminateOnFirstHitEXT;
+#endif
     rayQueryInitializeEXT(
-        rq, u_tlas, gl_RayFlagsTerminateOnFirstHitEXT,
+        rq, u_tlas, vis_flags,
         RT_MASK_STATIC_OPAQUE | RT_MASK_STATIC_CUTOUT | RT_MASK_SKINNED | RT_MASK_DYNAMIC_PROP,
         origin, t_min, dir, t_max);
     while (rayQueryProceedEXT(rq)) {
@@ -388,7 +397,12 @@ bool eval_btl_cluster_entry(uint k, uvec2 cluster, vec3 P_v, vec3 P_ws, out Rest
         }
     }
 
-    const float r_emit = clamp(sqrt(radius) * 0.045, 0.05, 0.22);
+    // Large omni bonfires/braziers (`radius >= 5 m`) sit inside crossed wooden logs/cages (~0.35 m):
+    // scale `r_emit` proportionally so bonfire rays clear their own inner sticks without self-
+    // shadowing 50% of their solid angle, while tiny candles/lanterns stay razor-tight (`0.05-0.14 m`).
+    const float r_emit = (!is_spot && radius >= 5.0)
+                             ? clamp(sqrt(radius) * 0.080, 0.08, 0.34)
+                             : clamp(sqrt(radius) * 0.045, 0.05, 0.18);
 
     const vec3 diff_c = max(bl.diff_color_spec_exp.rgb, vec3(0.0));
     const vec3 spec_c = max(bl.spec_color_rim_scale.rgb, vec3(0.0));

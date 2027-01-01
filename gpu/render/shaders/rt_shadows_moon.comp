@@ -19,6 +19,9 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_ray_query : require
+#if defined(RT_OMM_2STATE) && RT_OMM_2STATE
+#extension GL_EXT_opacity_micromap : require
+#endif
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_scalar_block_layout : require
@@ -117,7 +120,7 @@ bool rt_candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, flo
     if ((m.flags & RT_META_FLAG_CUTOUT) == 0u) {
         return true;
     }
-    if (cand_t > 48.0 || (u.flags & kMoonFlagHasBindless) == 0u || m.material_id == 0u ||
+    if (cand_t > 20.0 || (u.flags & kMoonFlagHasBindless) == 0u || m.material_id == 0u ||
         (m.flags & RT_META_FLAG_HAS_UV) == 0u) {
         return true;
     }
@@ -462,8 +465,17 @@ void main() {
     const vec3 ray_origin = P_ws + N_bias_dir * n_bias + V_ws * (n_bias * 0.24) + L_ws * 0.003;
     const float t_min = mix(0.005, 0.022, graze2);
 
+    const bool force_opaque = ((u.flags & kMoonFlagCutoutOpaque) != 0u);
+#if defined(RT_OMM_2STATE) && RT_OMM_2STATE
+    // Hardware 2-state OMM resolves 64-micro-tri foliage/fences inside fixed-function RT Cores
+    // (0 shader any-hit exits!). Strictly mutually exclusive with `gl_RayFlagsOpaqueEXT`.
     const uint rq_flags = gl_RayFlagsTerminateOnFirstHitEXT |
-                          (((u.flags & kMoonFlagCutoutOpaque) != 0u) ? gl_RayFlagsOpaqueEXT : 0u);
+                          (force_opaque ? gl_RayFlagsOpaqueEXT
+                                        : gl_RayFlagsForceOpacityMicromap2StateEXT);
+#else
+    const uint rq_flags =
+        gl_RayFlagsTerminateOnFirstHitEXT | (force_opaque ? gl_RayFlagsOpaqueEXT : 0u);
+#endif
     rayQueryEXT rq;
     rayQueryInitializeEXT(rq, u_tlas, rq_flags, 0xFFu, ray_origin, rt_omm_ray_tmin(t_min), ray_dir,
                           ray_tmax);

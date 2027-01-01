@@ -351,6 +351,9 @@ struct Values {
     std::atomic<int> god_menu_theme{GodMenuThemeNative};
     /// Item Spawner catalog layout: Grid (Matrix icons, default) or List (rows + icons).
     std::atomic<int> spawner_view_mode{SpawnerViewGrid};
+    /// Persisted offline-only safe cheat toggle bitmask (`cheats.saved_toggles` in bbport.ini).
+    /// Strictly excludes `fly` and `no_map_hit` so players never boot mid-air or clipping floors.
+    std::atomic<uint32_t> saved_cheat_toggles_mask{0u};
     std::atomic<int> upscaler{UpscalerOff};
     std::atomic<int> aa_mode{AaFxaa};
     std::atomic<bool> aa_mode_chosen{false};
@@ -1944,6 +1947,25 @@ void SetNetworkPassword(const std::string& password);
 /// empty = disabled; intentionally kept inside Cheats tab rather than System -> Controls).
 std::string GetFlyHotkey();
 void SetFlyHotkey(const std::string& value);
+
+/// Safe offline cheat toggle bitmask helpers (`cheats.saved_toggles` in bbport.ini).
+namespace CheatToggleBit {
+inline constexpr uint32_t GodMode        = 1u << 0;
+inline constexpr uint32_t NoDamage       = 1u << 1;
+inline constexpr uint32_t NoHit          = 1u << 2;
+inline constexpr uint32_t InfStamina     = 1u << 3;
+inline constexpr uint32_t InfConsumables = 1u << 4;
+inline constexpr uint32_t OneShotKill    = 1u << 5;
+inline constexpr uint32_t FreezeEchoes   = 1u << 6;
+inline constexpr uint32_t Stealth        = 1u << 7;
+inline constexpr uint32_t FreezeAi       = 1u << 8;
+inline constexpr uint32_t NoEnemyAttack  = 1u << 9;
+inline constexpr uint32_t UnlockAllLamps = 1u << 10;
+inline constexpr uint32_t AllSafeMask    = (1u << 11) - 1u;
+} // namespace CheatToggleBit
+
+uint32_t ParseSavedCheatToggles(std::string_view value) noexcept;
+std::string FormatSavedCheatToggles(uint32_t mask);
 
 /// Language code table (`jajp`..`zhcn`, matching scripts/patches.py GAME_LANGUAGES).
 inline constexpr int GameLanguageCount = 21;

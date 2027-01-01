@@ -20,6 +20,9 @@
 //   - Strictly preserves Descriptor Set Contract `0 -> 1 [empty] -> 2 [Bindless]`.
 #version 460
 #extension GL_EXT_ray_query : require
+#if defined(RT_OMM_2STATE) && RT_OMM_2STATE
+#extension GL_EXT_opacity_micromap : require
+#endif
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
@@ -130,6 +133,7 @@ shared vec4 sh_lpos[128];
 shared vec3 sh_lcol[128];
 shared uint sh_lcnt;
 shared uint sh_any_geo;
+shared uint sh_max_cam_dist_u;
 shared uint sh_cnt[7];
 
 float safe_linear_z(float d_raw) {
@@ -430,8 +434,13 @@ bool trace_scene_ray(vec3 orig, vec3 dir, float max_t, out float out_t, out uint
         return false;
     }
     rayQueryEXT rq;
+    const bool force_opaque = ((u.params0.x & kPtFlagCutoutOpaque) != 0u);
+#if defined(RT_OMM_2STATE) && RT_OMM_2STATE
     const uint rflags =
-        ((u.params0.x & kPtFlagCutoutOpaque) != 0u) ? gl_RayFlagsOpaqueEXT : gl_RayFlagsNoneEXT;
+        force_opaque ? gl_RayFlagsOpaqueEXT : gl_RayFlagsForceOpacityMicromap2StateEXT;
+#else
+    const uint rflags = force_opaque ? gl_RayFlagsOpaqueEXT : gl_RayFlagsNoneEXT;
+#endif
     rayQueryInitializeEXT(rq, u_tlas, rflags, 0x0Fu, orig, rt_omm_ray_tmin(0.03), dir, max_t);
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) ==
@@ -460,6 +469,7 @@ void main() {
     if (lid == 0u) {
         sh_lcnt = 0u;
         sh_any_geo = 0u;
+        sh_max_cam_dist_u = 0u;
     }
     if (lid < 7u) {
         sh_cnt[lid] = 0u;
@@ -473,12 +483,19 @@ void main() {
     const uint idx = px.y * u.dims.x + px.x;
     const vec2 uv = (vec2(px) + 0.5) * u.jitter_inv_half.zw;
     float d_c = 1.0;
+    float z_c = 0.0;
+    vec3 P_vs = vec3(0.0);
     bool has_geo = false;
     if (in_bounds) {
         d_c = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
         if (d_c > 0.0 && d_c < 0.99995) {
             has_geo = true;
             atomicOr(sh_any_geo, 1u);
+            z_c = safe_linear_z(d_c);
+            const vec2 ndc_t = (uv - u.jitter_inv_half.xy) * 2.0 - 1.0;
+            P_vs = vec3(ndc_t.x * z_c / u.cur_proj.x, ndc_t.y * z_c / u.cur_proj.y, z_c);
+            // Strictly positive IEEE-754 float -> unsigned int max matches exact Euclidean dist max.
+            atomicMax(sh_max_cam_dist_u, floatBitsToUint(length(P_vs)));
         } else {
             PtGiReservoir empty_r;
             empty_r.s.flags = 0u;
@@ -493,15 +510,26 @@ void main() {
         return;
     }
 
+    const float diff_max_ray_t = min(u.tunings0.x, 64.0);
+    const vec3 cam_pos_wg = vec3(u.cur_inv_view_row0.w, u.cur_inv_view_row1.w, u.cur_inv_view_row2.w);
+    const float tile_reach = uintBitsToFloat(sh_max_cam_dist_u) + diff_max_ray_t;
+
     if ((u.params0.x & kPtFlagHasClusterLights) != 0u) {
         const uint max_scan = min(min(u.params0.z, u.params1.y), 128u);
         for (uint li = lid; li < max_scan; li += 64u) {
             const uint lm0 = lights[li].meta.x;
             if ((lm0 & (1u << 5u)) == 0u) {
-                const uint slot = atomicAdd(sh_lcnt, 1u);
-                if (slot < 128u) {
-                    sh_lpos[slot] = lights[li].pos_world_inv_r2;
-                    sh_lcol[slot] = clamp(lights[li].diff_color_spec_exp.rgb, vec3(0.0), vec3(24.0));
+                const vec4 pw = lights[li].pos_world_inv_r2;
+                const float lr = max(lights[li].pos_view_radius.w, 0.1);
+                const float max_d = tile_reach + lr;
+                const vec3 to_l = pw.xyz - cam_pos_wg;
+                if (dot(to_l, to_l) <= max_d * max_d) {
+                    const uint slot = atomicAdd(sh_lcnt, 1u);
+                    if (slot < 128u) {
+                        sh_lpos[slot] = pw;
+                        sh_lcol[slot] =
+                            clamp(lights[li].diff_color_spec_exp.rgb, vec3(0.0), vec3(24.0));
+                    }
                 }
             }
         }
@@ -509,11 +537,8 @@ void main() {
     barrier();
 
     if (has_geo) {
-        const float z_c = safe_linear_z(d_c);
-        const vec2 ndc = (uv - u.jitter_inv_half.xy) * 2.0 - 1.0;
-        const vec3 P_vs = vec3(ndc.x * z_c / u.cur_proj.x, ndc.y * z_c / u.cur_proj.y, z_c);
         const vec3 P_ws = view_to_world_pos(P_vs);
-        const vec3 cam_pos = vec3(u.cur_inv_view_row0.w, u.cur_inv_view_row1.w, u.cur_inv_view_row2.w);
+        const vec3 cam_pos = cam_pos_wg;
         const vec3 V_ws = pt_safe_normalize(cam_pos - P_ws);
 
         const vec3 n_raw = textureLod(sampler2D(tex_normal, samp_point), uv, 0.0).rgb * 2.0 - 1.0;
@@ -568,7 +593,7 @@ void main() {
             uint hit_ci, hit_pi;
             vec2 hit_bary;
             PtGiSample cand;
-            if (trace_scene_ray(P_orig, D_diff, u.tunings0.x, hit_t, hit_ci, hit_pi, hit_bary)) {
+            if (trace_scene_ray(P_orig, D_diff, diff_max_ray_t, hit_t, hit_ci, hit_pi, hit_bary)) {
                 const vec3 P_hit = P_orig + D_diff * hit_t;
                 vec3 N_hit, alb_hit, em_hit;
                 bool hit_backface = false;

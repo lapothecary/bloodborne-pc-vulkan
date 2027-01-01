@@ -1127,6 +1127,18 @@ void PatchImage(unsigned char* image, u64 size) {
     }
     g_lamp_hook_ready.store(lamp_hook_ok, std::memory_order_release);
     g_hooks_ready.store(ok, std::memory_order_release);
+    if (ok && !IsOnlineBlocked()) {
+        const u32 saved_mask =
+            BbSettings::Get().saved_cheat_toggles_mask.load(std::memory_order_relaxed) &
+            BbSettings::CheatToggleBit::AllSafeMask;
+        if (saved_mask != 0u) {
+            std::scoped_lock lock{g_mutex};
+            g_desired = ToggleStateFromSavedMask(saved_mask);
+            g_needs_tick.store(true, std::memory_order_release);
+            const std::string desc = BbSettings::FormatSavedCheatToggles(saved_mask);
+            std::fprintf(stderr, "[bb-cheats] restored saved offline toggles: %s\n", desc.c_str());
+        }
+    }
     std::fprintf(stderr, "[bb-cheats] 1.09 hooks %s (lamp_hook=%s, base=0x%llx)\n",
                  ok ? "verified" : "MISMATCH — disabled",
                  lamp_hook_ok ? "ok" : "off",
@@ -1802,7 +1814,12 @@ void TickOnGameThread() noexcept {
 
 void SetToggles(const ToggleState& desired) {
     if (IsOnlineBlocked()) {
-        DisableAll();
+        {
+            std::scoped_lock lock{g_mutex};
+            g_desired = ToggleState{};
+            g_needs_tick.store(true, std::memory_order_release);
+        }
+        g_want_refresh.store(true, std::memory_order_release);
         SetLastMessage("Cheats are disabled while Online Co-op is active.",
                        "Читы отключены во время сетевого коопа.", true);
         return;
@@ -1811,6 +1828,11 @@ void SetToggles(const ToggleState& desired) {
         std::scoped_lock lock{g_mutex};
         g_desired = desired;
         g_needs_tick.store(true, std::memory_order_release);
+    }
+    const u32 saved_mask = ToggleStateToSavedMask(desired);
+    if (BbSettings::Get().saved_cheat_toggles_mask.exchange(
+            saved_mask, std::memory_order_relaxed) != saved_mask) {
+        BbSettings::Save();
     }
     g_want_refresh.store(true, std::memory_order_release);
 }
@@ -1828,9 +1850,48 @@ void DisableAll() {
         g_pending_arrival_tp.reset();
         g_needs_tick.store(true, std::memory_order_release);
     }
+    if (!IsOnlineBlocked() &&
+        BbSettings::Get().saved_cheat_toggles_mask.exchange(0u, std::memory_order_relaxed) != 0u) {
+        BbSettings::Save();
+    }
     g_want_refresh.store(true, std::memory_order_release);
     SetLastMessage("All cheats disabled and native flags restored.",
                    "Все читы выключены, флаги движка сброшены.", false);
+}
+
+u32 ToggleStateToSavedMask(const ToggleState& t) noexcept {
+    using namespace BbSettings::CheatToggleBit;
+    u32 mask = 0u;
+    if (t.god_mode)         mask |= GodMode;
+    if (t.no_damage)        mask |= NoDamage;
+    if (t.no_hit)           mask |= NoHit;
+    if (t.inf_stamina)      mask |= InfStamina;
+    if (t.inf_consumables)  mask |= InfConsumables;
+    if (t.one_shot_kill)    mask |= OneShotKill;
+    if (t.freeze_echoes)    mask |= FreezeEchoes;
+    if (t.stealth)          mask |= Stealth;
+    if (t.freeze_ai)        mask |= FreezeAi;
+    if (t.no_enemy_attack)  mask |= NoEnemyAttack;
+    if (t.unlock_all_lamps) mask |= UnlockAllLamps;
+    // Intentionally omit `fly` and `no_map_hit` so restarts never spawn mid-air or clipping floors.
+    return mask;
+}
+
+ToggleState ToggleStateFromSavedMask(u32 mask) noexcept {
+    using namespace BbSettings::CheatToggleBit;
+    ToggleState t{};
+    t.god_mode         = (mask & GodMode) != 0u;
+    t.no_damage        = (mask & NoDamage) != 0u;
+    t.no_hit           = (mask & NoHit) != 0u;
+    t.inf_stamina      = (mask & InfStamina) != 0u;
+    t.inf_consumables  = (mask & InfConsumables) != 0u;
+    t.one_shot_kill    = (mask & OneShotKill) != 0u;
+    t.freeze_echoes    = (mask & FreezeEchoes) != 0u;
+    t.stealth          = (mask & Stealth) != 0u;
+    t.freeze_ai        = (mask & FreezeAi) != 0u;
+    t.no_enemy_attack  = (mask & NoEnemyAttack) != 0u;
+    t.unlock_all_lamps = (mask & UnlockAllLamps) != 0u;
+    return t;
 }
 
 bool QueueSetInsight(s32 target_insight) {

@@ -12,6 +12,7 @@
 #include "bbgpu/shaders/rt_restir_di_atrous_comp.h"
 #include "bbgpu/shaders/rt_restir_di_composite_frag.h"
 #include "bbgpu/shaders/rt_restir_di_initial_comp.h"
+#include "bbgpu/shaders/rt_restir_di_initial_omm2_comp.h"
 #include "bbgpu/shaders/rt_restir_di_spatial_comp.h"
 #include "bbgpu/shaders/rt_restir_di_temporal_comp.h"
 #include "common/logging/log.h"
@@ -768,8 +769,11 @@ bool VkRtRestirDiPass::EnsurePipelines() {
         return std::move(res.value);
     };
 
-    initial_pipe_ = make_cs(RT_RESTIR_DI_INITIAL_COMP, sizeof(RT_RESTIR_DI_INITIAL_COMP),
-                            *initial_pipe_layout_, "RtRestirDi:Initial", &omm_spec);
+    const bool use_omm2 = instance_.IsOpacityMicromapSupported();
+    initial_pipe_ = make_cs(
+        use_omm2 ? RT_RESTIR_DI_INITIAL_OMM2_COMP : RT_RESTIR_DI_INITIAL_COMP,
+        use_omm2 ? sizeof(RT_RESTIR_DI_INITIAL_OMM2_COMP) : sizeof(RT_RESTIR_DI_INITIAL_COMP),
+        *initial_pipe_layout_, "RtRestirDi:Initial", &omm_spec);
     spatial_pipe_ = make_cs(RT_RESTIR_DI_SPATIAL_COMP, sizeof(RT_RESTIR_DI_SPATIAL_COMP),
                             *spatial_pipe_layout_, "RtRestirDi:Spatial", &omm_spec);
     temporal_pipe_ = make_cs(RT_RESTIR_DI_TEMPORAL_COMP, sizeof(RT_RESTIR_DI_TEMPORAL_COMP),

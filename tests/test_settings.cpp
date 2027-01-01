@@ -2876,6 +2876,23 @@ int main() {
         assert(BbSettings::EffectiveShadowQuality() == 0);
         assert(BbSettings::EffectiveRtShadowsMode() == 0);
         s.shadow_quality = 2;
+
+        // Offline cheat toggle persistence round-trip (`cheats.saved_toggles`, strips fly/noclip).
+        using namespace BbSettings::CheatToggleBit;
+        const uint32_t cheat_mask = GodMode | FreezeAi | Stealth | NoEnemyAttack | UnlockAllLamps;
+        assert(BbSettings::ParseSavedCheatToggles("god_mode, freeze_ai, fly, no_map_hit, stealth") ==
+               (GodMode | FreezeAi | Stealth));
+        assert(BbSettings::ParseSavedCheatToggles("None") == 0u);
+        s.saved_cheat_toggles_mask.store(cheat_mask, std::memory_order_relaxed);
+        BbSettings::Save();
+        assert(Read(path).find("cheats.saved_toggles=god_mode,stealth,freeze_ai,no_enemy_attack,unlock_all_lamps\n") !=
+               std::string::npos);
+        s.saved_cheat_toggles_mask.store(0u, std::memory_order_relaxed);
+        BbSettings::Load();
+        assert(s.saved_cheat_toggles_mask.load(std::memory_order_relaxed) == cheat_mask);
+        s.saved_cheat_toggles_mask.store(0u, std::memory_order_relaxed);
+        BbSettings::Save();
+        assert(Read(path).find("cheats.saved_toggles=None\n") != std::string::npos);
     }
 
     unlink(path);

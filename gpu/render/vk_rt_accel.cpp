@@ -2235,9 +2235,9 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
                                       VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR)
                                 : 0u;
 #ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
-            // If an OMM-backed cutout instance is distance-fading (`inst_alpha < 0.99`), bypass
-            // its hardware OMM for this instance so `rt_candidate_passes_cutout` evaluates live alpha.
-            if (it->second.has_omm && inst.inst_alpha < 0.99f) {
+            // Keep hardware OMM active on mild LOD/distance fades (`>= 0.50`) so distant forest
+            // trees never drop back to slow software any-hit; only bypass for deep transparency.
+            if (it->second.has_omm && inst.inst_alpha < 0.50f) {
                 vk_inst.flags |= static_cast<VkGeometryInstanceFlagsKHR>(
                     vk::GeometryInstanceFlagBitsKHR::eDisableOpacityMicromapsEXT);
             }

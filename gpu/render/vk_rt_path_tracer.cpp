@@ -16,7 +16,9 @@
 #include "bbgpu/shaders/rt_pt_restir_gi_spatial_comp.h"
 #include "bbgpu/shaders/rt_pt_restir_gi_temporal_comp.h"
 #include "bbgpu/shaders/rt_pt_trace_comp.h"
+#include "bbgpu/shaders/rt_pt_trace_omm2_comp.h"
 #include "bbgpu/shaders/rt_pt_trace_spec_comp.h"
+#include "bbgpu/shaders/rt_pt_trace_spec_omm2_comp.h"
 #include "common/logging/log.h"
 #include "render/pipeline_cache.h"
 #include "render/runtime.h"
@@ -833,9 +835,14 @@ bool VkPathTracerPass::EnsurePipelines() {
         return (r == vk::Result::eSuccess) ? std::move(p) : vk::UniquePipeline{};
     };
 
-    trace_pipe_ = make_cp(RT_PT_TRACE_COMP, sizeof(RT_PT_TRACE_COMP), *trace_pipe_layout_, true);
-    spec_trace_pipe_ = make_cp(RT_PT_TRACE_SPEC_COMP, sizeof(RT_PT_TRACE_SPEC_COMP),
-                               *spec_trace_pipe_layout_, true);
+    const bool use_omm2 = instance_.IsOpacityMicromapSupported();
+    trace_pipe_ = make_cp(use_omm2 ? RT_PT_TRACE_OMM2_COMP : RT_PT_TRACE_COMP,
+                          use_omm2 ? sizeof(RT_PT_TRACE_OMM2_COMP) : sizeof(RT_PT_TRACE_COMP),
+                          *trace_pipe_layout_, true);
+    spec_trace_pipe_ =
+        make_cp(use_omm2 ? RT_PT_TRACE_SPEC_OMM2_COMP : RT_PT_TRACE_SPEC_COMP,
+                use_omm2 ? sizeof(RT_PT_TRACE_SPEC_OMM2_COMP) : sizeof(RT_PT_TRACE_SPEC_COMP),
+                *spec_trace_pipe_layout_, true);
     restir_temp_pipe_ = make_cp(RT_PT_RESTIR_GI_TEMPORAL_COMP, sizeof(RT_PT_RESTIR_GI_TEMPORAL_COMP),
                                 *restir_temp_pipe_layout_, false);
     restir_spat_pipe_ = make_cp(RT_PT_RESTIR_GI_SPATIAL_COMP, sizeof(RT_PT_RESTIR_GI_SPATIAL_COMP),
@@ -1141,7 +1148,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     ubo.tunings1[1] = BbSettings::EffectiveRtPtFireflySpec();               // firefly_spec
     ubo.tunings1[2] = (mode >= 3) ? 12.0f : 10.0f;                          // temporal_m_max
     ubo.tunings1[3] = (mode >= 3) ? 14.0f : 12.0f;                          // spatial_radius_px
-    ubo.tunings2[0] = (mode >= 3) ? 16.0f : ((mode == 2) ? 12.0f : 8.0f);   // cutout_max_dist_m
+    ubo.tunings2[0] = (mode >= 3) ? 8.0f : ((mode == 2) ? 6.0f : 4.0f);     // cutout_max_dist_m
     ubo.tunings2[1] = in.bounce_intensity;
     ubo.tunings2[2] = dark_floor;                                           // dark_floor
     ubo.step_ctrl[1] = static_cast<u32>(in.debug_mode);

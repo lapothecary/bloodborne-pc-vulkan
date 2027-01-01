@@ -11,6 +11,7 @@
 #include "bbgpu/shaders/rt_shadows_atrous_comp.h"
 #include "bbgpu/shaders/rt_shadows_local_comp.h"
 #include "bbgpu/shaders/rt_shadows_moon_comp.h"
+#include "bbgpu/shaders/rt_shadows_moon_omm2_comp.h"
 #include "bbgpu/shaders/rt_shadows_temporal_comp.h"
 #include "common/alignment.h"
 #include "render/pipeline_cache.h"
@@ -888,8 +889,10 @@ bool VkRtShadowsPass::EnsurePipelines() {
         return std::move(res.value);
     };
 
-    moon_pipeline_ =
-        make_cs(RT_SHADOWS_MOON_COMP, *moon_pipe_layout_, "RTShadows:Moon", &omm_spec_info);
+    const std::span<const u32> moon_spv =
+        instance_.IsOpacityMicromapSupported() ? std::span<const u32>{RT_SHADOWS_MOON_OMM2_COMP}
+                                               : std::span<const u32>{RT_SHADOWS_MOON_COMP};
+    moon_pipeline_ = make_cs(moon_spv, *moon_pipe_layout_, "RTShadows:Moon", &omm_spec_info);
     local_pipeline_ =
         make_cs(RT_SHADOWS_LOCAL_COMP, *local_pipe_layout_, "RTShadows:Local", &omm_spec_info);
     temporal_pipeline_ =
