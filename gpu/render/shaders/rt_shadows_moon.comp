@@ -117,7 +117,7 @@ bool rt_candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, flo
     if ((m.flags & RT_META_FLAG_CUTOUT) == 0u) {
         return true;
     }
-    if (cand_t > 32.0 || (u.flags & kMoonFlagHasBindless) == 0u || m.material_id == 0u ||
+    if (cand_t > 48.0 || (u.flags & kMoonFlagHasBindless) == 0u || m.material_id == 0u ||
         (m.flags & RT_META_FLAG_HAS_UV) == 0u) {
         return true;
     }

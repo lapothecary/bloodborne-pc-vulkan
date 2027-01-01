@@ -56,7 +56,7 @@ void PublishRtShadowsStatsGlobal(const RtShadowsStatsSnapshot& s) noexcept {
 
 struct RtShadowDiagEnv {
     bool moon_trace{true};
-    bool moon_hybrid{true};
+    bool moon_hybrid{false};
     bool local_trace{true};
     bool cutout_opaque{false};
     u32 local_max_rays_override{0u};
@@ -66,11 +66,15 @@ struct RtShadowDiagEnv {
     static const RtShadowDiagEnv env = [] {
         RtShadowDiagEnv e{};
         e.moon_trace = ParseRtBoolEnv(std::getenv("BB_RT_MOON_TRACE"), true);
-        e.moon_hybrid = ParseRtBoolEnv(std::getenv("BB_RT_MOON_HYBRID"), true);
+        // Pure 100% hardware RT Moon rays by default (OMM-accelerated coherent parallel rays):
+        // Bloodborne's tight 2015 CSM Cascade 0/1 frustum clips tall trees/cathedrals and causes
+        // a camera-following horizontal shadow front right at `vz == split0` (~10-14 m).
+        // Opt-in legacy hybrid pre-classification remains available via `BB_RT_MOON_HYBRID=1`.
+        e.moon_hybrid = ParseRtBoolEnv(std::getenv("BB_RT_MOON_HYBRID"), false);
         e.local_trace = ParseRtBoolEnv(std::getenv("BB_RT_LOCAL_TRACE"), true);
         e.cutout_opaque = ParseRtBoolEnv(std::getenv("BB_RT_CUTOUT_OPAQUE"), false);
         e.local_max_rays_override = ParseRtLocalMaxRaysEnv(std::getenv("BB_RT_LOCAL_MAX_RAYS"));
-        if (!e.moon_trace || !e.moon_hybrid || !e.local_trace || e.cutout_opaque ||
+        if (!e.moon_trace || e.moon_hybrid || !e.local_trace || e.cutout_opaque ||
             e.local_max_rays_override != 0u) {
             std::printf("[RTShadows:DiagEnv] moon_trace=%d moon_hybrid=%d local_trace=%d "
                         "cutout_opaque=%d local_max_rays=%u\n",
