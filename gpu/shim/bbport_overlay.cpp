@@ -1405,6 +1405,41 @@ bool TryHandleDebugHotkeys(const SDL_Event& event) {
         ShowToast(msg);
         return true;
     }
+    if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F5 &&
+        (!menu_open.load(std::memory_order_relaxed) || !ImGui::GetIO().WantTextInput)) {
+        auto& s = BbSettings::Get();
+        if (s.hw_rt_available.load(std::memory_order_acquire)) {
+            const int cur = BbSettings::EffectiveRtPreset();
+            int next = BbSettings::Values::RtPresetHybridHigh;
+            const char* label =
+                BbSettings::MenuText("Ray Tracing: Hybrid High", "Трассировка: Гибрид (Высокий)");
+            if (cur == BbSettings::Values::RtPresetOff) {
+                next = BbSettings::Values::RtPresetHybridHigh;
+                label = BbSettings::MenuText("Ray Tracing: Hybrid High",
+                                             "Трассировка: Гибрид (Высокий)");
+            } else if (cur >= BbSettings::Values::RtPresetPathLow &&
+                       cur <= BbSettings::Values::RtPresetPathHigh) {
+                next = BbSettings::Values::RtPresetOff;
+                label = BbSettings::MenuText("Ray Tracing: Off (Vanilla)",
+                                             "Трассировка: Выкл (Ванилла)");
+            } else {
+                next = BbSettings::Values::RtPresetPathHigh;
+                label = BbSettings::MenuText("Ray Tracing: Path Tracing High",
+                                             "Трассировка: Path Tracing (Высокий)");
+            }
+            BbSettings::SetRtPreset(next);
+            BbSettings::SetRtBvhDebugMode(0);
+            BbSettings::SetRtShadowsDebugMode(0);
+            BbSettings::SetRtaoDebugMode(0);
+            BbSettings::SetRtReflectionsDebugMode(0);
+            BbSettings::SetRtGiDebugMode(0);
+            BbSettings::SetRtPathTracerDebugMode(0);
+            BbGuestHooks::ApplyGameEffects();
+            BbSysInfo::LogSettingsIfChanged();
+            ShowToast(label, 2.0f);
+            return true;
+        }
+    }
     const bool match_add = MatchesHotkeyBinding(BbSettings::KeyAdditionalDebug, event);
     const bool match_dbg = MatchesHotkeyBinding(BbSettings::KeyDebug, event) ||
                            (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F10);
