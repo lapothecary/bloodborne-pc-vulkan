@@ -237,14 +237,18 @@ vec3 pt_calibrate_bounce_albedo(vec3 raw_alb) {
 // Calibrated Gothic Night Sky Dome strictly decoupled from surface bounce gain.
 vec3 pt_eval_sky_dome(vec3 dir_ws, vec3 L0_dir, vec3 D0_col, vec3 fog_sky_col, float sky_scale) {
     const float up = clamp(dir_ws.y, -0.25, 1.0);
-    const float zenith_t = smoothstep(-0.10, 0.78, up);
-    const vec3 horizon = max(fog_sky_col * 0.95, vec3(0.015, 0.022, 0.036));
-    const vec3 zenith = max(fog_sky_col * 0.55 + D0_col * 0.06, vec3(0.010, 0.016, 0.030));
+    const float zenith_t = smoothstep(-0.08, 0.72, up);
+    // Horizon carries atmospheric fog scatter; upper sky carries Bloodborne's moonlit nocturnal
+    // skylight so upward-facing wrought-iron filigree, leather folds, and wet cobblestones reflect
+    // crisp cool moonlight instead of collapsing into flat dark gray.
+    const vec3 horizon = max(fog_sky_col * 0.90, vec3(0.018, 0.026, 0.042));
+    const vec3 zenith = max(fog_sky_col * 1.15 + D0_col * 0.14, vec3(0.042, 0.062, 0.095));
     vec3 sky = mix(horizon, zenith, zenith_t);
     const float moon_cos = max(dot(dir_ws, L0_dir), 0.0);
     const float m2 = moon_cos * moon_cos;
     const float m8 = m2 * m2 * m2 * m2;
-    sky += D0_col * (m8 * 0.18 + m2 * 0.035);
+    const float m32 = m8 * m8 * m8 * m8;
+    sky += D0_col * (m32 * 0.65 + m8 * 0.28 + m2 * 0.06);
     return max(sky * sky_scale, vec3(0.0));
 }
 

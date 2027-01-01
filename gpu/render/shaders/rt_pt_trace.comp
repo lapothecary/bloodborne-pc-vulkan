@@ -312,7 +312,7 @@ void eval_hit_material(uint custom_idx, uint prim_id, vec2 bary_uv, vec3 ray_dir
             }
             if ((m.flags & RT_META_FLAG_EMISSIVE) != 0u || (mat.flags & RT_MAT_FLAG_EMISSIVE) != 0u) {
                 const uint em_slot = rt_mat_tex_slot(mat, 10u);
-                if (em_slot > 0u && em_slot < 32768u) {
+                if (em_slot >= 4u && em_slot < 32768u) {
                     const vec2 uv_e = rt_xform_uv(mat.uv_scale01.xy, uv0);
                     const vec3 em_tex = max(textureLod(
                         sampler2D(g_bindless_textures[nonuniformEXT(em_slot)],
@@ -658,7 +658,8 @@ void main() {
             // =====================================================================
             const bool do_spec_checker = ((u.params0.x & kPtFlagCheckerSpec) != 0u);
             const bool spec_parity_ok = !do_spec_checker || (((px.x + px.y + frame_idx) & 1u) == 0u);
-            const vec3 tex_spec = max(textureLod(sampler2D(tex_g2, samp_point), uv, 0.0).rgb, vec3(0.0));
+            // Bloodborne GBuffer0 (`tex_g0`) stores sqrt(F0) in UNORM -> F0 = tex_spec^2.
+            const vec3 tex_spec = max(textureLod(sampler2D(tex_g0, samp_point), uv, 0.0).rgb, vec3(0.0));
             const float f0_peak = max(tex_spec.r, max(tex_spec.g, tex_spec.b));
             const float om_nv = 1.0 - clamp(dot(N_ws, V_ws), 0.0, 1.0);
             const float om2 = om_nv * om_nv;
@@ -699,7 +700,7 @@ void main() {
                     spec_hit_t = s_t;
                 } else {
                     const vec3 sky_s = pt_eval_sky_dome(R_ws, L0_dir, D0_col, fog_sky_col,
-                                                        u.tunings0.z * 1.15);
+                                                        u.tunings0.z * 1.65);
                     spec_rad = pt_compress_firefly(
                         sky_s + eval_spec_bulb_glints(P_ws, R_ws, 64.0, rough), u.tunings1.y);
                     spec_hit_t = 100.0;

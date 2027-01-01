@@ -2906,6 +2906,58 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     }
                 }
                 {
+                    // Quick A/B comparison bar + Jitter health guard for DLAA/DLSS-RR calibration.
+                    {
+                        static int s_last_rt_ab_preset = BbSettings::Values::RtPresetPathHigh;
+                        const int cur_rt_preset = BbSettings::EffectiveRtPreset();
+                        if (cur_rt_preset != BbSettings::Values::RtPresetOff) {
+                            s_last_rt_ab_preset = cur_rt_preset;
+                        }
+                        if (BbSettings::TemporalMotionNeeded() &&
+                            !s.jitter.load(std::memory_order_relaxed)) {
+                            ImGui::TextColored(
+                                ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "%s",
+                                BbSettings::MenuText(
+                                    "WARNING: Camera Jitter is OFF (degrades DLAA / DLSS-RR)!",
+                                    "ВНИМАНИЕ: Jitter камеры ВЫКЛ (портит DLAA / DLSS-RR)!"));
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton(BbSettings::MenuText("Enable Jitter##rtjit",
+                                                                        "Включить Jitter##rtjit"))) {
+                                Store(s.jitter, true, true);
+                                BbSysInfo::LogSettingsIfChanged();
+                            }
+                        }
+                        const char* ab_lbl =
+                            (cur_rt_preset != BbSettings::Values::RtPresetOff)
+                                ? BbSettings::MenuText("A/B: Switch to Vanilla (Off)##rtab",
+                                                       "A/B: Переключить на Ваниллу (Выкл)##rtab")
+                                : BbSettings::MenuText("A/B: Restore Last RT/PT##rtab",
+                                                       "A/B: Вернуть последний RT/PT##rtab");
+                        if (ImGui::SmallButton(ab_lbl)) {
+                            const int target_p =
+                                (cur_rt_preset != BbSettings::Values::RtPresetOff)
+                                    ? BbSettings::Values::RtPresetOff
+                                    : s_last_rt_ab_preset;
+                            BbSettings::SetRtPreset(target_p);
+                            BbGuestHooks::ApplyGameEffects();
+                            BbSettings::Save();
+                            BbSysInfo::LogSettingsIfChanged();
+                        }
+                        if (s.dlss_rr_supported.load(std::memory_order_acquire) &&
+                            BbSettings::EffectiveUpscaler() == BbSettings::UpscalerDlss) {
+                            ImGui::SameLine();
+                            const bool rr_on =
+                                s.dlss_ray_reconstruction.load(std::memory_order_relaxed);
+                            if (ImGui::SmallButton(
+                                    rr_on ? BbSettings::MenuText("DLSS-RR: ON -> Off##rtabrr",
+                                                                 "DLSS-RR: ВКЛ -> Выкл##rtabrr")
+                                          : BbSettings::MenuText("DLSS-RR: OFF -> On##rtabrr",
+                                                                 "DLSS-RR: ВЫКЛ -> Вкл##rtabrr"))) {
+                                Store(s.dlss_ray_reconstruction, !rr_on, true);
+                                BbSysInfo::LogSettingsIfChanged();
+                            }
+                        }
+                    }
                     int pt_mode = BbSettings::EffectiveRtPathTracerMode();
                     const char* pt_items[] = {
                         BbSettings::MenuText("Off", "Выкл"),
@@ -2974,6 +3026,153 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                         ImGui::SameLine();
                         if (ImGui::SmallButton(BbSettings::MenuText("100%##pt100", "100%##pt100"))) {
                             BbSettings::SetRtPathTracerIntensity(1.0f);
+                        }
+
+                        if (ImGui::TreeNode(BbSettings::MenuText(
+                                "PT Live Calibration & Tuning##rtcal",
+                                "Живая калибровка Path Tracing##rtcal"))) {
+                            float spec_pct = BbSettings::EffectiveRtPtSpecIntensity() * 100.0f;
+                            ImGui::SetNextItemWidth(160.0f);
+                            if (ImGui::SliderFloat(
+                                    BbSettings::MenuText("Specular Reflection Scale##rtcal",
+                                                         "Яркость отражений (Spec)##rtcal"),
+                                    &spec_pct, 0.0f, 250.0f, "%.0f%%")) {
+                                s.dbg_rt_pt_spec_intensity.store(spec_pct * 0.01f,
+                                                                 std::memory_order_relaxed);
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("100%##ptsp100")) {
+                                s.dbg_rt_pt_spec_intensity.store(1.0f, std::memory_order_relaxed);
+                            }
+
+                            float sky_s = BbSettings::EffectiveRtPtSkyScale();
+                            ImGui::SetNextItemWidth(160.0f);
+                            if (ImGui::SliderFloat(
+                                    BbSettings::MenuText("Sky Dome Bounce Scale##rtcal",
+                                                         "Яркость неба в PT##rtcal"),
+                                    &sky_s, 0.0f, 2.0f, "%.2f")) {
+                                s.dbg_rt_pt_sky_scale.store(sky_s, std::memory_order_relaxed);
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("0.78##ptskydef")) {
+                                s.dbg_rt_pt_sky_scale.store(0.78f, std::memory_order_relaxed);
+                            }
+
+                            bool mb_auto =
+                                s.dbg_rt_pt_multibounce_gain.load(std::memory_order_relaxed) < 0.0f;
+                            if (ImGui::Checkbox(BbSettings::MenuText("Auto##ptmbauto",
+                                                                     "Авто##ptmbauto"),
+                                                &mb_auto)) {
+                                s.dbg_rt_pt_multibounce_gain.store(
+                                    mb_auto ? -1.0f
+                                            : BbSettings::EffectiveRtPtMultiBounceGain(pt_mode),
+                                    std::memory_order_relaxed);
+                            }
+                            ImGui::SameLine();
+                            float mb_pct = BbSettings::EffectiveRtPtMultiBounceGain(pt_mode) * 100.0f;
+                            ImGui::BeginDisabled(mb_auto);
+                            ImGui::SetNextItemWidth(140.0f);
+                            if (ImGui::SliderFloat(
+                                    BbSettings::MenuText("Hash Multi-Bounce Gain##rtcal",
+                                                         "Отскок Hash Grid (2B+)##rtcal"),
+                                    &mb_pct, 0.0f, 72.0f, "%.0f%%")) {
+                                s.dbg_rt_pt_multibounce_gain.store(mb_pct * 0.01f,
+                                                                   std::memory_order_relaxed);
+                            }
+                            ImGui::EndDisabled();
+
+                            float floor_v = BbSettings::EffectiveRtPtDarkFloor();
+                            ImGui::SetNextItemWidth(160.0f);
+                            if (ImGui::SliderFloat(
+                                    BbSettings::MenuText("Dark Tunnel Floor##rtcal",
+                                                         "Пол яркости в пещерах##rtcal"),
+                                    &floor_v, 0.0f, 0.040f, "%.3f")) {
+                                s.dbg_rt_pt_dark_floor.store(floor_v, std::memory_order_relaxed);
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("0.008##ptflrdef")) {
+                                s.dbg_rt_pt_dark_floor.store(0.008f, std::memory_order_relaxed);
+                            }
+
+                            bool sg_auto =
+                                s.dbg_rt_pt_spec_gloss_min.load(std::memory_order_relaxed) < 0.0f;
+                            if (ImGui::Checkbox(BbSettings::MenuText("Auto##ptsgauto",
+                                                                     "Авто##ptsgauto"),
+                                                &sg_auto)) {
+                                s.dbg_rt_pt_spec_gloss_min.store(
+                                    sg_auto ? -1.0f
+                                            : BbSettings::EffectiveRtPtSpecGlossMin(pt_mode),
+                                    std::memory_order_relaxed);
+                            }
+                            ImGui::SameLine();
+                            float sg_v = BbSettings::EffectiveRtPtSpecGlossMin(pt_mode);
+                            ImGui::BeginDisabled(sg_auto);
+                            ImGui::SetNextItemWidth(140.0f);
+                            if (ImGui::SliderFloat(
+                                    BbSettings::MenuText("Spec Gloss Cutoff##rtcal",
+                                                         "Порог глянца Spec##rtcal"),
+                                    &sg_v, 0.10f, 0.70f, "%.2f")) {
+                                s.dbg_rt_pt_spec_gloss_min.store(sg_v, std::memory_order_relaxed);
+                            }
+                            ImGui::EndDisabled();
+
+                            float ff_d = BbSettings::EffectiveRtPtFireflyDiff();
+                            ImGui::SetNextItemWidth(160.0f);
+                            if (ImGui::SliderFloat(
+                                    BbSettings::MenuText("Firefly Clamp (Diff)##rtcal",
+                                                         "Клэмп светлячков (Diff)##rtcal"),
+                                    &ff_d, 0.5f, 12.0f, "%.1f")) {
+                                s.dbg_rt_pt_firefly_diff.store(ff_d, std::memory_order_relaxed);
+                            }
+                            float ff_s = BbSettings::EffectiveRtPtFireflySpec();
+                            ImGui::SetNextItemWidth(160.0f);
+                            if (ImGui::SliderFloat(
+                                    BbSettings::MenuText("Firefly Clamp (Spec)##rtcal",
+                                                         "Клэмп светлячков (Spec)##rtcal"),
+                                    &ff_s, 1.0f, 40.0f, "%.1f")) {
+                                s.dbg_rt_pt_firefly_spec.store(ff_s, std::memory_order_relaxed);
+                            }
+
+                            const int cur_at = BbSettings::EffectiveRtPtAtrousOverride();
+                            int at_idx = (cur_at == 0) ? 1 : (cur_at == 1 ? 2 : (cur_at == 3 ? 3 : 0));
+                            const char* at_items[4] = {
+                                BbSettings::MenuText("Auto (RR=1 / Off=3)",
+                                                     "Авто (RR=1 / Выкл=3)"),
+                                BbSettings::MenuText("0 Passes (Raw -> DLSS-RR)",
+                                                     "0 проходов (Сырой -> DLSS-RR)"),
+                                BbSettings::MenuText("1 Pass (Light)", "1 проход (Лёгкий)"),
+                                BbSettings::MenuText("3 Passes (Full)", "3 прохода (Полный)"),
+                            };
+                            if (ImGui::Combo(
+                                    BbSettings::MenuText("PT A-Trous Denoiser##rtcal",
+                                                         "Проходы шумодава A-Trous##rtcal"),
+                                    &at_idx, at_items, 4)) {
+                                static constexpr int kAtVals[4] = {-1, 0, 1, 3};
+                                s.dbg_rt_pt_atrous_override.store(kAtVals[at_idx],
+                                                                  std::memory_order_relaxed);
+                            }
+
+                            int sh2_m = BbSettings::EffectiveRtPtSh2Mode();
+                            const char* sh2_items[3] = {
+                                BbSettings::MenuText("Auto (On Med/High)", "Авто (Вкл Med/High)"),
+                                BbSettings::MenuText("Force Off (Faster Trace)",
+                                                     "Выкл (Быстрее Trace)"),
+                                BbSettings::MenuText("Force On (2B Shadows)",
+                                                     "Вкл (Тени 2-го отскока)"),
+                            };
+                            if (ImGui::Combo(
+                                    BbSettings::MenuText("2nd-Bounce Shadow Rays (Sh2)##rtcal",
+                                                         "Тени 2-го отскока (Sh2)##rtcal"),
+                                    &sh2_m, sh2_items, 3)) {
+                                s.dbg_rt_pt_sh2_mode.store(sh2_m, std::memory_order_relaxed);
+                            }
+
+                            if (ImGui::SmallButton(BbSettings::MenuText(
+                                    "Reset All PT Calibration##rtcalrst",
+                                    "Сбросить всю калибровку PT##rtcalrst"))) {
+                                BbSettings::ResetRtPathTracerCalibration();
+                            }
+                            ImGui::TreePop();
                         }
                     }
                     if (s.dlss_rr_supported.load(std::memory_order_acquire)) {
@@ -3100,12 +3299,13 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                                                             : (rt_pt.mode == 1u ? "Low" : "Off"));
                 ImGui::TextDisabled(
                     "RT Path Tracing [%s]: %.2f ms (Tr %.2f / RTp %.2f / RSp %.2f / DTp %.2f / "
-                    "AT %.2f / Cp %.2f) | Diff %u Spec %u (Hash %.0f%% Wr %u Cfm %u Sh2 %u) | VRAM: %.1f MiB",
+                    "AT %.2f / Cp %.2f) | Diff %u Spec %u (HashGeo %.0f%% [All %.0f%% Sky %.0f%%] "
+                    "Wr %u Cfm %u Sh2 %u) | VRAM: %.1f MiB",
                     pt_tag, rt_pt.TotalMs(), rt_pt.ms_trace, rt_pt.ms_restir_temp,
                     rt_pt.ms_restir_spat, rt_pt.ms_denoise_temp, rt_pt.ms_denoise_atrous,
-                    rt_pt.ms_composite, rt_pt.diff_rays, rt_pt.spec_rays, rt_pt.HashHitPct(),
-                    rt_pt.hash_writes, rt_pt.spatial_confirm_rays, rt_pt.bounce_shadow_rays,
-                    pt_mib);
+                    rt_pt.ms_composite, rt_pt.diff_rays, rt_pt.spec_rays, rt_pt.HashGeoHitPct(),
+                    rt_pt.HashHitPct(), rt_pt.SkyMissPct(), rt_pt.hash_writes,
+                    rt_pt.spatial_confirm_rays, rt_pt.bounce_shadow_rays, pt_mib);
             }
         }
         ImGui::Spacing();

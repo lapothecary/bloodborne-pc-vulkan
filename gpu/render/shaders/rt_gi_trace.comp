@@ -401,7 +401,10 @@ void main() {
             const vec3 N_geo = reconstruct_geo_normal(uv, d_c, z_c, P_ws, V_ws, N_ws);
 
             const float g0_a = textureLod(sampler2D(tex_g0, samp_point), uv, 0.0).a;
-            const uint lset = uint(clamp(int(floor(g0_a * 255.0 + 0.5)), 0, 255));
+            uint lset = uint(clamp(int(floor(g0_a * 255.0 + 0.5)), 0, 255));
+            if (lset >= 64u) {
+                lset = 0u;
+            }
             vec3 L0_dir, D0_col, L1_dir, D1_col, fog_sky_col;
             read_zone_lighting(lset, L0_dir, D0_col, L1_dir, D1_col, fog_sky_col);
 

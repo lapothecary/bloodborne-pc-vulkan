@@ -724,7 +724,7 @@ bool TemporalUpscaler::OnFrameStart() {
     }
     if (frame_generation) {
         if (!fg_wanted_now) {
-            frame_generation->ResetHistory();
+            frame_generation->ReleaseResources();
         } else {
             const u32 out_w = Scaled() ? target_width : 1920u;
             const u32 out_h = Scaled() ? target_height : 1080u;
@@ -4938,7 +4938,7 @@ void TemporalUpscaler::CaptureDlssRrGuides(vk::ImageView depth_view, vk::ImageLa
                                            u32 render_h) {
     rr_guides_ready = false;
     rr_guides_has_hit_dist = false;
-    if (!WantsDlssRr() || !depth_view || !normal_view || !mat_view || !g0_view || render_w == 0u ||
+    if (!WantsDlssRr() || !depth_view || !normal_view || !mat_view || !g2_view || render_w == 0u ||
         render_h == 0u) {
         return;
     }
@@ -4981,7 +4981,7 @@ void TemporalUpscaler::CaptureDlssRrGuides(vk::ImageView depth_view, vk::ImageLa
     pc.width = render_w;
     pc.height = render_h;
     const bool has_spec_hit = bool(spec_hit_view);
-    const bool has_spec_f0 = bool(g2_view);
+    const bool has_spec_f0 = bool(g0_view);
     pc.flags = (has_spec_hit ? 1u : 0u) | (has_spec_f0 ? 2u : 0u);
 
     const vk::Image img_d = vk::Image(rr_diff_albedo_image);
@@ -4992,8 +4992,8 @@ void TemporalUpscaler::CaptureDlssRrGuides(vk::ImageView depth_view, vk::ImageLa
     const vk::ImageView v_s = *rr_spec_albedo_view;
     const vk::ImageView v_n = *rr_normal_rough_view;
     const vk::ImageView v_h = *rr_spec_hit_view;
-    const vk::ImageView v_g2_safe = has_spec_f0 ? g2_view : g0_view;
-    const vk::ImageLayout l_g2_safe = has_spec_f0 ? g2_layout : g0_layout;
+    const vk::ImageView v_g0_safe = has_spec_f0 ? g0_view : g2_view;
+    const vk::ImageLayout l_g0_safe = has_spec_f0 ? g0_layout : g2_layout;
     const vk::ImageView v_hit_safe = has_spec_hit ? spec_hit_view : depth_view;
     const vk::ImageLayout l_hit_safe =
         has_spec_hit ? vk::ImageLayout::eShaderReadOnlyOptimal : depth_layout;
@@ -5042,8 +5042,8 @@ void TemporalUpscaler::CaptureDlssRrGuides(vk::ImageView depth_view, vk::ImageLa
             {.imageView = depth_view, .imageLayout = depth_layout},
             {.imageView = normal_view, .imageLayout = normal_layout},
             {.imageView = mat_view, .imageLayout = mat_layout},
-            {.imageView = g0_view, .imageLayout = g0_layout},
-            {.imageView = v_g2_safe, .imageLayout = l_g2_safe},
+            {.imageView = v_g0_safe, .imageLayout = l_g0_safe},
+            {.imageView = g2_view, .imageLayout = g2_layout},
             {.imageView = v_hit_safe, .imageLayout = l_hit_safe},
             {.sampler = pt_s},
             {.sampler = ln_s},
@@ -5130,12 +5130,12 @@ bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource
             rr_frame.normals = {vk::Image(rr_normal_rough_image), *rr_normal_rough_view,
                                 vk::Format::eR16G16B16A16Sfloat,
                                 vk::ImageAspectFlagBits::eColor, w, h};
+            rr_frame.has_matrices =
+                camera_motion.ComputeDlssRrMatrices(rr_frame.world_to_view, rr_frame.view_to_clip);
             if (rr_guides_has_hit_dist && rr_spec_hit_image && rr_spec_hit_view) {
                 rr_frame.specular_hit_distance = {vk::Image(rr_spec_hit_image), *rr_spec_hit_view,
                                                   vk::Format::eR16Sfloat,
                                                   vk::ImageAspectFlagBits::eColor, w, h};
-                rr_frame.has_matrices = camera_motion.ComputeDlssRrMatrices(
-                    rr_frame.world_to_view, rr_frame.view_to_clip);
             }
             rr_frame.output = {vk::Image(output_image), *output_view,
                                vk::Format::eR16G16B16A16Sfloat, vk::ImageAspectFlagBits::eColor,

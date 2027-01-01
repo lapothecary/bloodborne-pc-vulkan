@@ -755,6 +755,17 @@ struct Values {
     //               4 = Combined Indirect, 5 = Hash Bounce Source.
     std::atomic<int> dbg_rt_path_tracer_debug_mode{0};
     std::atomic<float> dbg_rt_path_tracer_intensity{1.0f};
+    // Live RT/PT calibration knobs (Insert -> Developer Debug -> PT Live Calibration; runtime-only,
+    // not persisted to bbport.ini). Negative values on Auto-capable knobs mean "tier default".
+    std::atomic<float> dbg_rt_pt_spec_intensity{1.0f};     ///< 0.00..2.50 (default 1.00)
+    std::atomic<float> dbg_rt_pt_sky_scale{0.78f};         ///< 0.00..2.00 (default 0.78)
+    std::atomic<float> dbg_rt_pt_multibounce_gain{-1.0f};  ///< <0=Auto (0.58/0.45), 0.00..0.72
+    std::atomic<float> dbg_rt_pt_dark_floor{0.008f};       ///< 0.000..0.040 (default 0.008)
+    std::atomic<float> dbg_rt_pt_spec_gloss_min{-1.0f};    ///< <0=Auto (0.34/0.28/0.24), 0.10..0.70
+    std::atomic<float> dbg_rt_pt_firefly_diff{2.8f};       ///< 0.50..12.0 (default 2.8)
+    std::atomic<float> dbg_rt_pt_firefly_spec{12.0f};      ///< 1.00..40.0 (default 12.0)
+    std::atomic<int> dbg_rt_pt_atrous_override{-1};        ///< -1=Auto, 0=Raw, 1=1-pass, 3=3-pass
+    std::atomic<int> dbg_rt_pt_sh2_mode{0};                ///< 0=Auto, 1=Force Off, 2=Force On
     // Bitmask bits: 0=Bloom, 1=DoF, 2=MotionBlur, 3=AutoExp, 4=Lut3D, 5=FusedPostFX,
     //               6=Vignette, 7=CA, 8=TrueBlack, 9=FireHeatHaze, 10=ForceSyncBloomRawHdr,
     //               11=DisableBloomLdsBlur.
@@ -992,6 +1003,75 @@ inline void SetRtPathTracerDebugMode(int mode) noexcept {
 inline void SetRtPathTracerIntensity(float scale) noexcept {
     const float clamped = !(scale >= 0.20f) ? 0.20f : (scale > 2.50f ? 2.50f : scale);
     Get().dbg_rt_path_tracer_intensity.store(clamped, std::memory_order_relaxed);
+}
+[[nodiscard]] inline float EffectiveRtPtSpecIntensity() noexcept {
+    const float v = Get().dbg_rt_pt_spec_intensity.load(std::memory_order_relaxed);
+    return !(v >= 0.0f) ? 0.0f : (v > 2.50f ? 2.50f : v);
+}
+[[nodiscard]] inline float EffectiveRtPtSkyScale() noexcept {
+    const float v = Get().dbg_rt_pt_sky_scale.load(std::memory_order_relaxed);
+    return !(v >= 0.0f) ? 0.0f : (v > 2.00f ? 2.00f : v);
+}
+[[nodiscard]] inline float EffectiveRtPtMultiBounceGain(int mode) noexcept {
+    const float v = Get().dbg_rt_pt_multibounce_gain.load(std::memory_order_relaxed);
+    if (v < 0.0f) {
+        return (mode >= 2) ? 0.58f : 0.45f;
+    }
+    return (v > 0.72f) ? 0.72f : v;
+}
+[[nodiscard]] inline float EffectiveRtPtDarkFloor() noexcept {
+    const float v = Get().dbg_rt_pt_dark_floor.load(std::memory_order_relaxed);
+    return !(v >= 0.0f) ? 0.0f : (v > 0.040f ? 0.040f : v);
+}
+[[nodiscard]] inline float EffectiveRtPtSpecGlossMin(int mode) noexcept {
+    const float v = Get().dbg_rt_pt_spec_gloss_min.load(std::memory_order_relaxed);
+    if (v < 0.0f) {
+        return (mode >= 3) ? 0.24f : ((mode == 2) ? 0.28f : 0.34f);
+    }
+    return (v < 0.10f) ? 0.10f : (v > 0.70f ? 0.70f : v);
+}
+[[nodiscard]] inline float EffectiveRtPtFireflyDiff() noexcept {
+    const float v = Get().dbg_rt_pt_firefly_diff.load(std::memory_order_relaxed);
+    return !(v >= 0.50f) ? 0.50f : (v > 12.0f ? 12.0f : v);
+}
+[[nodiscard]] inline float EffectiveRtPtFireflySpec() noexcept {
+    const float v = Get().dbg_rt_pt_firefly_spec.load(std::memory_order_relaxed);
+    return !(v >= 1.00f) ? 1.00f : (v > 40.0f ? 40.0f : v);
+}
+[[nodiscard]] inline int EffectiveRtPtAtrousOverride() noexcept {
+    const int v = Get().dbg_rt_pt_atrous_override.load(std::memory_order_relaxed);
+    return (v == 0 || v == 1 || v == 3) ? v : -1;
+}
+[[nodiscard]] inline int EffectiveRtPtSh2Mode() noexcept {
+    const int v = Get().dbg_rt_pt_sh2_mode.load(std::memory_order_relaxed);
+    return (v == 1 || v == 2) ? v : 0;
+}
+inline void ResetRtPathTracerCalibration() noexcept {
+    auto& s = Get();
+    s.dbg_rt_path_tracer_intensity.store(1.0f, std::memory_order_relaxed);
+    s.dbg_rt_pt_spec_intensity.store(1.0f, std::memory_order_relaxed);
+    s.dbg_rt_pt_sky_scale.store(0.78f, std::memory_order_relaxed);
+    s.dbg_rt_pt_multibounce_gain.store(-1.0f, std::memory_order_relaxed);
+    s.dbg_rt_pt_dark_floor.store(0.008f, std::memory_order_relaxed);
+    s.dbg_rt_pt_spec_gloss_min.store(-1.0f, std::memory_order_relaxed);
+    s.dbg_rt_pt_firefly_diff.store(2.8f, std::memory_order_relaxed);
+    s.dbg_rt_pt_firefly_spec.store(12.0f, std::memory_order_relaxed);
+    s.dbg_rt_pt_atrous_override.store(-1, std::memory_order_relaxed);
+    s.dbg_rt_pt_sh2_mode.store(0, std::memory_order_relaxed);
+}
+[[nodiscard]] inline bool HasCustomRtPathTracerCalibration() noexcept {
+    const auto& s = Get();
+    auto diff = [](float a, float b) noexcept { return (a - b) > 1e-4f || (b - a) > 1e-4f; };
+    return diff(s.dbg_rt_path_tracer_intensity.load(std::memory_order_relaxed), 1.0f) ||
+           diff(s.dbg_rt_pt_spec_intensity.load(std::memory_order_relaxed), 1.0f) ||
+           diff(s.dbg_rt_pt_sky_scale.load(std::memory_order_relaxed), 0.78f) ||
+           s.dbg_rt_pt_multibounce_gain.load(std::memory_order_relaxed) >= 0.0f ||
+           diff(s.dbg_rt_pt_dark_floor.load(std::memory_order_relaxed), 0.008f) ||
+           s.dbg_rt_pt_spec_gloss_min.load(std::memory_order_relaxed) >= 0.0f ||
+           diff(s.dbg_rt_pt_firefly_diff.load(std::memory_order_relaxed), 2.8f) ||
+           diff(s.dbg_rt_pt_firefly_spec.load(std::memory_order_relaxed), 12.0f) ||
+           s.dbg_rt_pt_atrous_override.load(std::memory_order_relaxed) >= 0 ||
+           s.dbg_rt_pt_sh2_mode.load(std::memory_order_relaxed) != 0;
 }
 /// Stage PT-4A: Effective DLSS-RR model preset (0=Auto/Default, 4=D, 5=E, 6=F).
 [[nodiscard]] inline int EffectiveDlssRrPreset() noexcept {

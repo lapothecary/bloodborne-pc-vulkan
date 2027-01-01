@@ -280,6 +280,20 @@ void VkPathTracerPass::RetireImageDeferred(u64 retire_tick, OwnedImage& im) {
     im = {};
 }
 
+void VkPathTracerPass::RetireQueryPoolDeferred(u64 retire_tick, vk::UniqueQueryPool& qp) {
+    if (!qp) {
+        return;
+    }
+    if (retire_tick == 0u || scheduler_.IsFree(retire_tick)) {
+        qp.reset();
+        return;
+    }
+    DeferredItem item{};
+    item.retire_tick = retire_tick;
+    item.query_pool = std::move(qp);
+    deferred_.push_back(std::move(item));
+}
+
 void VkPathTracerPass::DrainDeferredDeletions(bool force_all) {
     while (!deferred_.empty()) {
         auto& front = deferred_.front();
@@ -288,6 +302,7 @@ void VkPathTracerPass::DrainDeferredDeletions(bool force_all) {
         }
         DestroyOwnedBufferNow(front.buffer);
         DestroyOwnedImageNow(front.image);
+        front.query_pool.reset();
         deferred_.pop_front();
     }
 }
@@ -387,9 +402,10 @@ void VkPathTracerPass::ReleaseDisabledTargets(bool wait_idle) {
         RetireImageDeferred(retire_tick, gbuf_hist_[i]);
     }
     for (auto& slot : ring_) {
-        RetireBufferDeferred(retire_tick, slot.ubo);
-        RetireBufferDeferred(retire_tick, slot.stats_buf);
-        slot.timing_pool.reset();
+        const u64 slot_tick = wait_idle ? 0u : std::max(retire_tick, slot.last_used_tick);
+        RetireBufferDeferred(slot_tick, slot.ubo);
+        RetireBufferDeferred(slot_tick, slot.stats_buf);
+        RetireQueryPoolDeferred(slot_tick, slot.timing_pool);
         slot.timing_pending = false;
         slot.last_used_tick = 0u;
     }
@@ -1032,7 +1048,9 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
         }
     }
     if (hist_valid) flags |= kRtPtFlagHistValid;
-    if (mode >= 2) flags |= kRtPtFlagMoonShadowBounce;
+    const int sh2_override = BbSettings::EffectiveRtPtSh2Mode();
+    const bool enable_sh2 = (sh2_override == 2) || (sh2_override == 0 && mode >= 2);
+    if (enable_sh2) flags |= kRtPtFlagMoonShadowBounce;
     if (mode >= 3) flags |= kRtPtFlagTwoCandDiffRis;
     if (mode == 1) flags |= kRtPtFlagCheckerSpec | kRtPtFlagCutoutOpaque;
     const bool has_obj_mv = bool(in.obj_motion_view);
@@ -1072,17 +1090,22 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     ubo.params1[1] = (mode >= 3) ? 64u : ((mode == 2) ? 48u : 32u);
     ubo.params1[2] = kRtHashGridCapacityMask;
     ubo.params1[3] = (mode >= 2) ? 4u : 3u;
+    const float spec_gloss_min = BbSettings::EffectiveRtPtSpecGlossMin(mode);
+    const float sky_scale = BbSettings::EffectiveRtPtSkyScale();
+    const float mb_gain = BbSettings::EffectiveRtPtMultiBounceGain(mode);
+    const float dark_floor = BbSettings::EffectiveRtPtDarkFloor();
+    const float spec_intensity = BbSettings::EffectiveRtPtSpecIntensity();
     ubo.tunings0[0] = (mode >= 3) ? 128.0f : ((mode == 2) ? 96.0f : 64.0f); // max_ray_dist_m
-    ubo.tunings0[1] = (mode >= 3) ? 0.24f : ((mode == 2) ? 0.28f : 0.34f);  // spec_gloss_min (rough lobes blended into ReSTIR GI)
-    ubo.tunings0[2] = 0.42f;                                                // calibrated Gothic sky
-    ubo.tunings0[3] = (mode >= 2) ? 0.58f : 0.45f;                          // multi_bounce_gain
-    ubo.tunings1[0] = 2.8f;                                                 // firefly_diff (matches proven Hybrid RT-GI anti-speckle ceiling)
-    ubo.tunings1[1] = 12.0f;                                                // firefly_spec
+    ubo.tunings0[1] = spec_gloss_min;                                       // spec_gloss_min
+    ubo.tunings0[2] = sky_scale;                                            // calibrated Gothic sky
+    ubo.tunings0[3] = mb_gain;                                              // multi_bounce_gain
+    ubo.tunings1[0] = BbSettings::EffectiveRtPtFireflyDiff();               // firefly_diff
+    ubo.tunings1[1] = BbSettings::EffectiveRtPtFireflySpec();               // firefly_spec
     ubo.tunings1[2] = (mode >= 3) ? 12.0f : 10.0f;                          // temporal_m_max
     ubo.tunings1[3] = (mode >= 3) ? 14.0f : 12.0f;                          // spatial_radius_px
     ubo.tunings2[0] = (mode >= 3) ? 16.0f : ((mode == 2) ? 12.0f : 8.0f);   // cutout_max_dist_m
     ubo.tunings2[1] = in.bounce_intensity;
-    ubo.tunings2[2] = 0.008f;                                               // dark_floor
+    ubo.tunings2[2] = dark_floor;                                           // dark_floor
     ubo.step_ctrl[1] = static_cast<u32>(in.debug_mode);
     ubo.step_ctrl[2] = static_cast<u32>(mode);
 
@@ -1235,9 +1258,25 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     bind_at(slot.atrous_set0[1], &dping_r, &sping_r, &rdiff_g, &rspec_g);
     bind_at(slot.atrous_set0[2], &rdiff_r, &rspec_r, &dping_g, &sping_g);
 
-    // Pass 6: Composite (10)
-    push_img(slot.comp_set0, 0u, vk::DescriptorType::eSampledImage, &dping_r);
-    push_img(slot.comp_set0, 1u, vk::DescriptorType::eSampledImage, &sping_r);
+    static const u32 rr_atrous_env = []() -> u32 {
+        const char* env = std::getenv("BB_PT_RR_ATROUS");
+        if (env && env[0] == '3') return 3u;
+        if (env && env[0] == '0') return 0u;
+        return 1u;
+    }();
+    const bool rr_light_atrous = BbStats::dlss_rr_active.load(std::memory_order_relaxed) &&
+                                 in.debug_mode <= 1;
+    const int atrous_ov = BbSettings::EffectiveRtPtAtrousOverride();
+    const u32 num_atrous =
+        (atrous_ov >= 0) ? static_cast<u32>(atrous_ov)
+                         : ((mode == 1) ? 1u : (rr_light_atrous ? rr_atrous_env : 3u));
+    last_atrous_passes_ = num_atrous;
+
+    // Pass 6: Composite (10) — read temporal history directly when A-Trous is bypassed (0 passes).
+    push_img(slot.comp_set0, 0u, vk::DescriptorType::eSampledImage,
+             (num_atrous == 0u) ? &dh_cr : &dping_r);
+    push_img(slot.comp_set0, 1u, vk::DescriptorType::eSampledImage,
+             (num_atrous == 0u) ? &sh_cr : &sping_r);
     push_img(slot.comp_set0, 2u, vk::DescriptorType::eSampledImage, &gb_cr);
     push_img(slot.comp_set0, 3u, vk::DescriptorType::eSampledImage, &dep_ii);
     push_img(slot.comp_set0, 4u, vk::DescriptorType::eSampledImage, &nrm_ii);
@@ -1262,18 +1301,6 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     const vk::QueryPool qpool = slot.timing_pool ? *slot.timing_pool : vk::QueryPool{};
     const bool need_prime = !targets_primed_;
     targets_primed_ = true;
-    // DLSS Ray Reconstruction is itself the denoiser and expects noisy, un-blurred input (NVIDIA
-    // DLSS-RR Integration Guide). Pre-blurring with 3 A-Trous passes smears detail and makes the
-    // final RR image look soapy, so only 1 light cleanup pass runs while RR is active
-    // (`BB_PT_RR_ATROUS=3` restores the full chain for A/B comparisons).
-    static const u32 rr_atrous_override = []() -> u32 {
-        const char* env = std::getenv("BB_PT_RR_ATROUS");
-        if (env && env[0] == '3') return 3u;
-        return 1u;
-    }();
-    const bool rr_light_atrous = BbStats::dlss_rr_active.load(std::memory_order_relaxed) &&
-                                 in.debug_mode <= 1;
-    const u32 num_atrous = (mode == 1) ? 1u : (rr_light_atrous ? rr_atrous_override : 3u);
 
     const vk::Buffer st_h{slot.stats_buf.handle};
     const vk::Buffer res_w_h{gi_res_work_.handle};
@@ -1302,8 +1329,10 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     // Deterministic end-of-frame layouts tracked on producer thread
     raw_diff_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     raw_spec_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
-    diff_ping_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
-    spec_ping_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    if (num_atrous > 0u) {
+        diff_ping_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+        spec_ping_.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    }
     diff_hist_[cur_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     spec_hist_[cur_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     gbuf_hist_[cur_h].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
@@ -1345,8 +1374,13 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     comp_pc.jitter_y = in.cam.jitter[1] / float(h);
     comp_pc.bounce_intensity = in.bounce_intensity;
     comp_pc.max_dist = 140.0f;
-    comp_pc.dark_floor = 0.008f;
-    comp_pc.flags = kRtPtCompFlagHasDepth |
+    comp_pc.dark_floor = dark_floor;
+    const u32 gloss_min_u8 = static_cast<u32>(
+        std::clamp(static_cast<int>(spec_gloss_min * 255.0f + 0.5f), 1, 255));
+    const u32 spec_scale_u8 = static_cast<u32>(
+        std::clamp(static_cast<int>(spec_intensity * 100.0f + 0.5f), 0, 255));
+    comp_pc.flags = kRtPtCompFlagHasDepth | kRtPtCompFlagHasSpecScale |
+                    (gloss_min_u8 << 8u) | (spec_scale_u8 << 16u) |
                     ((in.debug_mode == static_cast<int>(RtPathTracerDebugMode::Split))
                          ? kRtPtCompFlagSplitRight
                          : 0u);
@@ -1486,72 +1520,89 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
         cmd.dispatch(gx, gy, 1u);
         if (qpool) cmd.writeTimestamp2(cs_st, qpool, 7u);
 
-        const std::array<vk::ImageMemoryBarrier2, 4> b4{{
-            MakeImgBarrier(dh_cur_img, vk::ImageLayout::eGeneral,
-                           vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
-            MakeImgBarrier(sh_cur_img, vk::ImageLayout::eGeneral,
-                           vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
-            MakeImgBarrier(dping_img, dping_old, vk::ImageLayout::eGeneral, cs_st, cs_wr),
-            MakeImgBarrier(sping_img, sping_old, vk::ImageLayout::eGeneral, cs_st, cs_wr),
-        }};
-        cmd.pipelineBarrier2({
-            .imageMemoryBarrierCount = static_cast<u32>(b4.size()),
-            .pImageMemoryBarriers = b4.data(),
-        });
+        // Pass 5: Unified Dual-Channel Joint-Bilateral A-Trous (0=Raw, 1=Light/RR, 3=Full)
+        if (num_atrous == 0u) {
+            const std::array<vk::ImageMemoryBarrier2, 2> b4_raw{{
+                MakeImgBarrier(dh_cur_img, vk::ImageLayout::eGeneral,
+                               vk::ImageLayout::eShaderReadOnlyOptimal, fs_st | cs_st, cs_rd),
+                MakeImgBarrier(sh_cur_img, vk::ImageLayout::eGeneral,
+                               vk::ImageLayout::eShaderReadOnlyOptimal, fs_st | cs_st, cs_rd),
+            }};
+            cmd.pipelineBarrier2({
+                .imageMemoryBarrierCount = static_cast<u32>(b4_raw.size()),
+                .pImageMemoryBarriers = b4_raw.data(),
+            });
+            if (qpool) {
+                cmd.writeTimestamp2(cs_st, qpool, 8u);
+                cmd.writeTimestamp2(cs_st, qpool, 9u);
+            }
+        } else {
+            const std::array<vk::ImageMemoryBarrier2, 4> b4{{
+                MakeImgBarrier(dh_cur_img, vk::ImageLayout::eGeneral,
+                               vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
+                MakeImgBarrier(sh_cur_img, vk::ImageLayout::eGeneral,
+                               vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
+                MakeImgBarrier(dping_img, dping_old, vk::ImageLayout::eGeneral, cs_st, cs_wr),
+                MakeImgBarrier(sping_img, sping_old, vk::ImageLayout::eGeneral, cs_st, cs_wr),
+            }};
+            cmd.pipelineBarrier2({
+                .imageMemoryBarrierCount = static_cast<u32>(b4.size()),
+                .pImageMemoryBarriers = b4.data(),
+            });
 
-        // Pass 5: Unified Dual-Channel Joint-Bilateral A-Trous (1 pass Low, 3 passes Med/High)
-        if (qpool) cmd.writeTimestamp2(cs_st, qpool, 8u);
-        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, at_p);
+            if (qpool) cmd.writeTimestamp2(cs_st, qpool, 8u);
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, at_p);
 
-        const RtPathTracerAtrousPush at0_pc{1u, 0u, 1.35f, 1.85f};
-        cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, at_pl, 0u, 1u, &at_ds[0], 0u, nullptr);
-        cmd.pushConstants(at_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(at0_pc), &at0_pc);
-        cmd.dispatch(gx, gy, 1u);
+            const RtPathTracerAtrousPush at0_pc{1u, 0u, 1.35f, 1.85f};
+            cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, at_pl, 0u, 1u, &at_ds[0], 0u, nullptr);
+            cmd.pushConstants(at_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(at0_pc), &at0_pc);
+            cmd.dispatch(gx, gy, 1u);
 
-        if (num_atrous >= 3u) {
-            const std::array<vk::ImageMemoryBarrier2, 4> ba1{{
+            if (num_atrous >= 3u) {
+                const std::array<vk::ImageMemoryBarrier2, 4> ba1{{
+                    MakeImgBarrier(dping_img, vk::ImageLayout::eGeneral,
+                                   vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
+                    MakeImgBarrier(sping_img, vk::ImageLayout::eGeneral,
+                                   vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
+                    MakeImgBarrier(rdiff_img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                   vk::ImageLayout::eGeneral, cs_st, cs_wr),
+                    MakeImgBarrier(rspec_img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                   vk::ImageLayout::eGeneral, cs_st, cs_wr),
+                }};
+                cmd.pipelineBarrier2({.imageMemoryBarrierCount = 4u, .pImageMemoryBarriers = ba1.data()});
+
+                const RtPathTracerAtrousPush at1_pc{2u, 1u, 1.15f, 1.45f};
+                cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, at_pl, 0u, 1u, &at_ds[1], 0u, nullptr);
+                cmd.pushConstants(at_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(at1_pc), &at1_pc);
+                cmd.dispatch(gx, gy, 1u);
+
+                const std::array<vk::ImageMemoryBarrier2, 4> ba2{{
+                    MakeImgBarrier(rdiff_img, vk::ImageLayout::eGeneral,
+                                   vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
+                    MakeImgBarrier(rspec_img, vk::ImageLayout::eGeneral,
+                                   vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
+                    MakeImgBarrier(dping_img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                   vk::ImageLayout::eGeneral, cs_st, cs_wr),
+                    MakeImgBarrier(sping_img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                   vk::ImageLayout::eGeneral, cs_st, cs_wr),
+                }};
+                cmd.pipelineBarrier2({.imageMemoryBarrierCount = 4u, .pImageMemoryBarriers = ba2.data()});
+
+                const RtPathTracerAtrousPush at2_pc{4u, 2u, 0.95f, 1.10f};
+                cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, at_pl, 0u, 1u, &at_ds[2], 0u, nullptr);
+                cmd.pushConstants(at_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(at2_pc), &at2_pc);
+                cmd.dispatch(gx, gy, 1u);
+            }
+            if (qpool) cmd.writeTimestamp2(cs_st, qpool, 9u);
+
+            const std::array<vk::ImageMemoryBarrier2, 2> b5{{
                 MakeImgBarrier(dping_img, vk::ImageLayout::eGeneral,
-                               vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
+                               vk::ImageLayout::eShaderReadOnlyOptimal, fs_st | cs_st, cs_rd),
                 MakeImgBarrier(sping_img, vk::ImageLayout::eGeneral,
-                               vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
-                MakeImgBarrier(rdiff_img, vk::ImageLayout::eShaderReadOnlyOptimal,
-                               vk::ImageLayout::eGeneral, cs_st, cs_wr),
-                MakeImgBarrier(rspec_img, vk::ImageLayout::eShaderReadOnlyOptimal,
-                               vk::ImageLayout::eGeneral, cs_st, cs_wr),
+                               vk::ImageLayout::eShaderReadOnlyOptimal, fs_st | cs_st, cs_rd),
             }};
-            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 4u, .pImageMemoryBarriers = ba1.data()});
-
-            const RtPathTracerAtrousPush at1_pc{2u, 1u, 1.15f, 1.45f};
-            cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, at_pl, 0u, 1u, &at_ds[1], 0u, nullptr);
-            cmd.pushConstants(at_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(at1_pc), &at1_pc);
-            cmd.dispatch(gx, gy, 1u);
-
-            const std::array<vk::ImageMemoryBarrier2, 4> ba2{{
-                MakeImgBarrier(rdiff_img, vk::ImageLayout::eGeneral,
-                               vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
-                MakeImgBarrier(rspec_img, vk::ImageLayout::eGeneral,
-                               vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
-                MakeImgBarrier(dping_img, vk::ImageLayout::eShaderReadOnlyOptimal,
-                               vk::ImageLayout::eGeneral, cs_st, cs_wr),
-                MakeImgBarrier(sping_img, vk::ImageLayout::eShaderReadOnlyOptimal,
-                               vk::ImageLayout::eGeneral, cs_st, cs_wr),
-            }};
-            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 4u, .pImageMemoryBarriers = ba2.data()});
-
-            const RtPathTracerAtrousPush at2_pc{4u, 2u, 0.95f, 1.10f};
-            cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, at_pl, 0u, 1u, &at_ds[2], 0u, nullptr);
-            cmd.pushConstants(at_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(at2_pc), &at2_pc);
-            cmd.dispatch(gx, gy, 1u);
+            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 2u, .pImageMemoryBarriers = b5.data()});
         }
-        if (qpool) cmd.writeTimestamp2(cs_st, qpool, 9u);
-
-        const std::array<vk::ImageMemoryBarrier2, 2> b5{{
-            MakeImgBarrier(dping_img, vk::ImageLayout::eGeneral,
-                           vk::ImageLayout::eShaderReadOnlyOptimal, fs_st | cs_st, cs_rd),
-            MakeImgBarrier(sping_img, vk::ImageLayout::eGeneral,
-                           vk::ImageLayout::eShaderReadOnlyOptimal, fs_st | cs_st, cs_rd),
-        }};
-        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 2u, .pImageMemoryBarriers = b5.data()});
 
         // Pass 6: Full-Res Joint-Bilateral Bloodborne PBR Additive Composite
         if (qpool) cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eColorAttachmentOutput, qpool, 10u);
@@ -1624,8 +1675,16 @@ bool VkPathTracerPass::ExecuteDebugBlit(int debug_mode, float bounce_intensity,
     const vk::Device dev = instance_.GetDevice();
     const bool has_dep = (fallback_depth_view != VK_NULL_HANDLE);
 
-    const vk::DescriptorImageInfo dping_r{VK_NULL_HANDLE, *diff_ping_.view, vk::ImageLayout::eShaderReadOnlyOptimal};
-    const vk::DescriptorImageInfo sping_r{VK_NULL_HANDLE, *spec_ping_.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo dping_r{
+        VK_NULL_HANDLE,
+        (last_atrous_passes_ == 0u && diff_hist_[cur_h].view) ? *diff_hist_[cur_h].view
+                                                              : *diff_ping_.view,
+        vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo sping_r{
+        VK_NULL_HANDLE,
+        (last_atrous_passes_ == 0u && spec_hist_[cur_h].view) ? *spec_hist_[cur_h].view
+                                                              : *spec_ping_.view,
+        vk::ImageLayout::eShaderReadOnlyOptimal};
     const vk::DescriptorImageInfo gb_cr{VK_NULL_HANDLE, *gbuf_hist_[cur_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
     const vk::DescriptorImageInfo dep_ii{
         VK_NULL_HANDLE, has_dep ? fallback_depth_view : *dummy_rgba_img_.view,
@@ -1944,7 +2003,8 @@ VkPathTracerPass::SelfTestReport VkPathTracerPass::RunGpuSelfTest() {
         cmd.buildAccelerationStructuresKHR(1u, &blas_binfo, &brp);
         const vk::MemoryBarrier2 b_as{
             .srcStageMask = vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
-            .srcAccessMask = vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
+            .srcAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+                             vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
             .dstStageMask = vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
             .dstAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR |
                              vk::AccessFlagBits2::eAccelerationStructureWriteKHR,

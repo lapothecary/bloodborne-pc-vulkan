@@ -2058,9 +2058,11 @@ VkRtRestirDiPass::SelfTestReport VkRtRestirDiPass::RunGpuSelfTest() {
         cmd.buildAccelerationStructuresKHR(1u, &blas_rec, &bp);
         const vk::MemoryBarrier2 mb{
             .srcStageMask = vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
-            .srcAccessMask = vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
+            .srcAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+                             vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
             .dstStageMask = vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
-            .dstAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR,
+            .dstAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+                             vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
         };
         cmd.pipelineBarrier2({.memoryBarrierCount = 1u, .pMemoryBarriers = &mb});
         const auto* tp = &tlas_rng;

@@ -343,6 +343,9 @@ void VkRtReflectionsPass::BatchTransitionImages(vk::CommandBuffer cmdbuf,
         } else if (s.image->layout == vk::ImageLayout::eTransferDstOptimal) {
             src_stage = vk::PipelineStageFlagBits2::eTransfer;
             src_access = vk::AccessFlagBits2::eTransferWrite;
+        } else if (s.image->layout == vk::ImageLayout::eTransferSrcOptimal) {
+            src_stage = vk::PipelineStageFlagBits2::eTransfer;
+            src_access = vk::AccessFlagBits2::eTransferRead;
         }
         if (count >= barriers.size()) {
             cmdbuf.pipelineBarrier2({
@@ -3103,9 +3106,11 @@ VkRtReflectionsPass::SelfTestReport VkRtReflectionsPass::RunGpuSelfTest() {
         cmdbuf.buildAccelerationStructuresKHR(1u, &blas_bgi, &blas_rng_p);
         const vk::MemoryBarrier2 b2t{
             .srcStageMask = vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
-            .srcAccessMask = vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
+            .srcAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+                             vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
             .dstStageMask = vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
-            .dstAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR,
+            .dstAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+                             vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
         };
         cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1u, .pMemoryBarriers = &b2t});
         cmdbuf.buildAccelerationStructuresKHR(1u, &tlas_bgi, &tlas_rng_p);

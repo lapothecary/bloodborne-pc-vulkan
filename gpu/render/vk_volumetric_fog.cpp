@@ -393,7 +393,8 @@ bool VkVolumetricFog::EnsureTargets() {
         .arrayLayers = 1u,
         .samples = vk::SampleCountFlagBits::e1,
         .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst |
+                 vk::ImageUsageFlagBits::eDepthStencilAttachment,
         .initialLayout = vk::ImageLayout::eUndefined,
     });
     dummy_depth_view_ = Check<"create volfog dummy depth view">(device.createImageViewUnique({
@@ -756,6 +757,24 @@ bool VkVolumetricFog::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vie
         const vk::ImageSubresourceRange color_rng{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
         const vk::ImageSubresourceRange depth_rng{vk::ImageAspectFlagBits::eDepth, 0u, 1u, 0u, 1u};
 
+        // Ensure prior in-flight compute reads / transfer writes on ubo_b complete before update.
+        const vk::BufferMemoryBarrier2 ubo_war{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                            vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eUniformRead |
+                             vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = ubo_b,
+            .offset = 0u,
+            .size = sizeof(ubo),
+        };
+        cmdbuf.pipelineBarrier2({
+            .bufferMemoryBarrierCount = 1u,
+            .pBufferMemoryBarriers = &ubo_war,
+        });
         cmdbuf.updateBuffer(ubo_b, 0u, sizeof(ubo), &ubo);
 
         std::array<vk::BufferMemoryBarrier2, 3> buf_pre{};
@@ -1306,6 +1325,23 @@ bool VkVolumetricFog::RunComputeValidationReadback(
         const vk::ImageSubresourceRange color_rng{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
         const vk::ImageSubresourceRange depth_rng{vk::ImageAspectFlagBits::eDepth, 0u, 1u, 0u, 1u};
 
+        const vk::BufferMemoryBarrier2 ubo_war{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                            vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eUniformRead |
+                             vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = ubo_b,
+            .offset = 0u,
+            .size = sizeof(ubo),
+        };
+        cmdbuf.pipelineBarrier2({
+            .bufferMemoryBarrierCount = 1u,
+            .pBufferMemoryBarriers = &ubo_war,
+        });
         cmdbuf.updateBuffer(ubo_b, 0u, sizeof(ubo), &ubo);
         cmdbuf.fillBuffer(dummy_sb, 0u, 256u, 0u);
         cmdbuf.fillBuffer(scene_state_b, 0u, sizeof(VolFogSceneState), 0u);

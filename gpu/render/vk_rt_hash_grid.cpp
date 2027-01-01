@@ -581,6 +581,9 @@ bool VkRtRadianceHashGrid::ExecuteScreenInject(VideoCore::Image* hdr_image, vk::
     if (!slot.ubo.mapped || !slot.stats_buf.handle || !keys_buf_.handle) {
         return false;
     }
+    if (slot.last_used_tick != 0u && !scheduler_.IsFree(slot.last_used_tick)) {
+        scheduler_.Wait(slot.last_used_tick);
+    }
 
     // Detect camera teleport / map warp (> 12 m single-frame jump) to avoid stale cross-map voxels.
     const float cx = in.cam.inv_view[3];
@@ -605,8 +608,8 @@ bool VkRtRadianceHashGrid::ExecuteScreenInject(VideoCore::Image* hdr_image, vk::
     std::memcpy(ubo.inv_view_row1, &in.cam.inv_view[4], 16u);
     std::memcpy(ubo.inv_view_row2, &in.cam.inv_view[8], 16u);
     std::memcpy(ubo.cur_proj, in.cam.proj.data(), 16u);
-    ubo.jitter_inv_dims[0] = in.cam.jitter[0];
-    ubo.jitter_inv_dims[1] = in.cam.jitter[1];
+    ubo.jitter_inv_dims[0] = in.cam.jitter[0] / float(full_w);
+    ubo.jitter_inv_dims[1] = in.cam.jitter[1] / float(full_h);
     ubo.jitter_inv_dims[2] = 1.0f / float(inj_w);
     ubo.jitter_inv_dims[3] = 1.0f / float(inj_h);
     ubo.dims_ctrl[0] = inj_w;
@@ -837,6 +840,9 @@ bool VkRtRadianceHashGrid::ExecuteResolveOnly(const CameraMotion::SsrCameraSnaps
     auto& slot = ring_[slot_idx];
     if (!slot.ubo.mapped || !keys_buf_.handle) {
         return false;
+    }
+    if (slot.last_used_tick != 0u && !scheduler_.IsFree(slot.last_used_tick)) {
+        scheduler_.Wait(slot.last_used_tick);
     }
 
     const u32 cur_frame = ++frame_idx_;

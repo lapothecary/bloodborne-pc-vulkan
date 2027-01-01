@@ -2336,11 +2336,12 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                 std::snprintf(
                     pt_line, sizeof(pt_line),
                     "RT Path Tracing [%s]: %.2f ms (Tr/RT/RS/DT/AT/Cp %.2f/%.2f/%.2f/%.2f/%.2f/%.2f) | "
-                    "D:%u S:%u Hash:%.0f%% Wr:%u Cfm:%u | %.1f MiB\n",
+                    "D:%u S:%u HashGeo:%.0f%% (All:%.0f%% Sky:%.0f%%) Wr:%u Cfm:%u | %.1f MiB\n",
                     pt_tag, rt_pt.TotalMs(), rt_pt.ms_trace, rt_pt.ms_restir_temp,
                     rt_pt.ms_restir_spat, rt_pt.ms_denoise_temp, rt_pt.ms_denoise_atrous,
-                    rt_pt.ms_composite, rt_pt.diff_rays, rt_pt.spec_rays, rt_pt.HashHitPct(),
-                    rt_pt.hash_writes, rt_pt.spatial_confirm_rays,
+                    rt_pt.ms_composite, rt_pt.diff_rays, rt_pt.spec_rays, rt_pt.HashGeoHitPct(),
+                    rt_pt.HashHitPct(), rt_pt.SkyMissPct(), rt_pt.hash_writes,
+                    rt_pt.spatial_confirm_rays,
                     static_cast<double>(rt_pt.vram_bytes) / (1024.0 * 1024.0));
                 hud_text += pt_line;
             }
@@ -4857,12 +4858,31 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
                 AppendLogFmt(
                     out,
                     "[RTPathTracing] mode=%s %.2f ms (Tr=%.2f RTp=%.2f RSp=%.2f DTp=%.2f AT=%.2f "
-                    "Cp=%.2f) | Diff=%u Spec=%u Hash=%.0f%% (Wr=%u Cfm=%u Sh2=%u) | VRAM=%.1f MiB\n",
+                    "Cp=%.2f) | Diff=%u Spec=%u HashGeo=%.0f%% (All=%.0f%% Sky=%.0f%% Wr=%u Cfm=%u "
+                    "Sh2=%u) | VRAM=%.1f MiB\n",
                     pt_tag, rt_pt.TotalMs(), rt_pt.ms_trace, rt_pt.ms_restir_temp,
                     rt_pt.ms_restir_spat, rt_pt.ms_denoise_temp, rt_pt.ms_denoise_atrous,
-                    rt_pt.ms_composite, rt_pt.diff_rays, rt_pt.spec_rays, rt_pt.HashHitPct(),
-                    rt_pt.hash_writes, rt_pt.spatial_confirm_rays, rt_pt.bounce_shadow_rays,
+                    rt_pt.ms_composite, rt_pt.diff_rays, rt_pt.spec_rays, rt_pt.HashGeoHitPct(),
+                    rt_pt.HashHitPct(), rt_pt.SkyMissPct(), rt_pt.hash_writes,
+                    rt_pt.spatial_confirm_rays, rt_pt.bounce_shadow_rays,
                     static_cast<double>(rt_pt.vram_bytes) / (1024.0 * 1024.0));
+                if (BbSettings::HasCustomRtPathTracerCalibration()) {
+                    const int m = static_cast<int>(rt_pt.mode);
+                    AppendLogFmt(
+                        out,
+                        "[PT-Tune] Bounce=%.0f%% Spec=%.0f%% Sky=%.2f HashMB=%.0f%% Floor=%.3f "
+                        "GlossMin=%.2f FF=(%.1f/%.1f) AT=%d Sh2=%d\n",
+                        BbSettings::EffectiveRtPathTracerIntensity() * 100.0f,
+                        BbSettings::EffectiveRtPtSpecIntensity() * 100.0f,
+                        BbSettings::EffectiveRtPtSkyScale(),
+                        BbSettings::EffectiveRtPtMultiBounceGain(m) * 100.0f,
+                        BbSettings::EffectiveRtPtDarkFloor(),
+                        BbSettings::EffectiveRtPtSpecGlossMin(m),
+                        BbSettings::EffectiveRtPtFireflyDiff(),
+                        BbSettings::EffectiveRtPtFireflySpec(),
+                        BbSettings::EffectiveRtPtAtrousOverride(),
+                        BbSettings::EffectiveRtPtSh2Mode());
+                }
             }
         }
     }
@@ -5905,9 +5925,206 @@ void WakeTelemetrySensors() noexcept {
     AsyncTelemetryWorker::Get().WakeForSensors();
 }
 
+namespace {
+
+void PollAutobenchHarness() noexcept {
+    static const char* cmd_path_env = std::getenv("BB_AUTOBENCH_CMD");
+    if (!cmd_path_env || cmd_path_env[0] == '\0') {
+        return;
+    }
+    static std::uint32_t tick_n = 0u;
+    static std::uint32_t in_world_frames = 0u;
+    ++tick_n;
+
+    const std::string loc_suffix = BbGuestHooks::CurrentLocationTelemetrySuffix();
+    const bool loading_now = BbFastLoad::IsLoadingBurstActive();
+    const bool in_world = !loc_suffix.empty() && !loading_now;
+    if (in_world) {
+        ++in_world_frames;
+    } else if (loc_suffix.empty()) {
+        in_world_frames = 0u;
+    }
+
+    const std::string cmd_path{cmd_path_env};
+    const std::string status_path = cmd_path + ".status";
+    const std::string status_tmp = cmd_path + ".status.tmp";
+    const std::string ack_path = cmd_path + ".ack";
+    const std::string ack_tmp = cmd_path + ".ack.tmp";
+
+    auto write_status = [&]() {
+        int ab_state = 0;
+        std::uint32_t ab_prog = 0, ab_tgt = 120, ab_last_id = 0;
+        bool ab_has_txt = false;
+        GetAbTelemetrySnapshotUiState(ab_state, ab_prog, ab_tgt, ab_last_id, ab_has_txt);
+        const auto& s = BbSettings::Get();
+        const std::string full_loc = BbGuestHooks::CurrentLocationLabel() + loc_suffix;
+        if (std::FILE* fp = std::fopen(status_tmp.c_str(), "wb")) {
+            std::fprintf(
+                fp,
+                "in_world=%d\nin_world_frames=%u\nloc=%s\nab_state=%d\nab_last_id=%u\n"
+                "gpu_prof_active=%d\nrt_preset=%s\ndlss_rr=%d\ndlss_rr_live=%d\njitter=%d\n"
+                "world_freeze=%d\n",
+                in_world ? 1 : 0, in_world_frames, full_loc.c_str(), ab_state, ab_last_id,
+                Vulkan::GpuProfiler::IsManualCaptureActive() ? 1 : 0,
+                BbSettings::RtPresetName(BbSettings::EffectiveRtPreset()),
+                s.dlss_ray_reconstruction.load(std::memory_order_relaxed) ? 1 : 0,
+                BbStats::dlss_rr_active.load(std::memory_order_relaxed) ? 1 : 0,
+                s.jitter.load(std::memory_order_relaxed) ? 1 : 0,
+                BbCheats::IsWorldFreezeAbLive() ? 1 : 0);
+            std::fclose(fp);
+            std::rename(status_tmp.c_str(), status_path.c_str());
+        }
+    };
+
+    if ((tick_n % 15u) == 1u) {
+        write_status();
+    }
+    if ((tick_n % 6u) != 0u) {
+        return;
+    }
+
+    std::FILE* fp = std::fopen(cmd_path.c_str(), "rb");
+    if (!fp) {
+        return;
+    }
+    std::string content;
+    char buf[512];
+    while (std::fgets(buf, sizeof(buf), fp)) {
+        content += buf;
+    }
+    std::fclose(fp);
+    std::remove(cmd_path.c_str());
+
+    auto& s = BbSettings::Get();
+    std::string seq_str = "0";
+    bool apply_fx = false;
+    bool trigger_ab = false;
+    bool trigger_gpu = false;
+    bool trigger_quit = false;
+
+    std::size_t pos = 0u;
+    while (pos < content.size()) {
+        std::size_t eol = content.find('\n', pos);
+        if (eol == std::string::npos) {
+            eol = content.size();
+        }
+        std::string line = content.substr(pos, eol - pos);
+        pos = eol + 1u;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+            line.pop_back();
+        }
+        const std::size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        const std::string k = line.substr(0u, eq);
+        const std::string v = line.substr(eq + 1u);
+        if (k == "seq") {
+            seq_str = v;
+        } else if (k == "rt_preset") {
+            int p = BbSettings::Values::RtPresetOff;
+            if (v == "hybrid_low") p = BbSettings::Values::RtPresetHybridLow;
+            else if (v == "hybrid_med" || v == "hybrid_medium") p = BbSettings::Values::RtPresetHybridMedium;
+            else if (v == "hybrid_high") p = BbSettings::Values::RtPresetHybridHigh;
+            else if (v == "path_low") p = BbSettings::Values::RtPresetPathLow;
+            else if (v == "path_med" || v == "path_medium") p = BbSettings::Values::RtPresetPathMedium;
+            else if (v == "path_high") p = BbSettings::Values::RtPresetPathHigh;
+            else if (v == "custom") p = BbSettings::Values::RtPresetCustom;
+            BbSettings::SetRtPreset(p);
+            apply_fx = true;
+        } else if (k == "upscaler") {
+            int u = BbSettings::UpscalerOff;
+            if (v == "fsr3") u = BbSettings::UpscalerFsr3;
+            else if (v == "fsr4") u = BbSettings::UpscalerFsr4;
+            else if (v == "fsr411") u = BbSettings::UpscalerFsr411;
+            else if (v == "taa") u = BbSettings::UpscalerTaa;
+            else if (v == "dlss") u = BbSettings::UpscalerDlss;
+            s.upscaler.store(u, std::memory_order_relaxed);
+        } else if (k == "preset") {
+            s.preset.store(std::clamp(std::atoi(v.c_str()), 0, 4), std::memory_order_relaxed);
+        } else if (k == "dlss_rr") {
+            s.dlss_ray_reconstruction.store(std::atoi(v.c_str()) != 0, std::memory_order_relaxed);
+        } else if (k == "dlss_rr_preset") {
+            const int p = std::atoi(v.c_str());
+            s.dlss_rr_preset.store((p == 4 || p == 5 || p == 6) ? p : 0, std::memory_order_relaxed);
+        } else if (k == "jitter") {
+            s.jitter.store(std::atoi(v.c_str()) != 0, std::memory_order_relaxed);
+        } else if (k == "fg") {
+            s.frame_generation.store(std::clamp(std::atoi(v.c_str()), 0, 4),
+                                     std::memory_order_relaxed);
+        } else if (k == "fps_cap") {
+            s.fps_limit_auto.store(false, std::memory_order_relaxed);
+            s.fps_limit.store(std::clamp(std::atoi(v.c_str()), 0, 500),
+                              std::memory_order_relaxed);
+        } else if (k == "world_freeze") {
+            s.dbg_freeze_world_ab.store(std::atoi(v.c_str()) != 0, std::memory_order_relaxed);
+        } else if (k == "pt_reset") {
+            if (std::atoi(v.c_str()) != 0) {
+                BbSettings::ResetRtPathTracerCalibration();
+            }
+        } else if (k == "pt_bounce") {
+            BbSettings::SetRtPathTracerIntensity(std::strtof(v.c_str(), nullptr));
+        } else if (k == "pt_spec") {
+            s.dbg_rt_pt_spec_intensity.store(std::strtof(v.c_str(), nullptr),
+                                             std::memory_order_relaxed);
+        } else if (k == "pt_sky") {
+            s.dbg_rt_pt_sky_scale.store(std::strtof(v.c_str(), nullptr), std::memory_order_relaxed);
+        } else if (k == "pt_mb") {
+            s.dbg_rt_pt_multibounce_gain.store(std::strtof(v.c_str(), nullptr),
+                                               std::memory_order_relaxed);
+        } else if (k == "pt_floor") {
+            s.dbg_rt_pt_dark_floor.store(std::strtof(v.c_str(), nullptr),
+                                         std::memory_order_relaxed);
+        } else if (k == "pt_gloss") {
+            s.dbg_rt_pt_spec_gloss_min.store(std::strtof(v.c_str(), nullptr),
+                                             std::memory_order_relaxed);
+        } else if (k == "pt_ff_diff") {
+            s.dbg_rt_pt_firefly_diff.store(std::strtof(v.c_str(), nullptr),
+                                           std::memory_order_relaxed);
+        } else if (k == "pt_ff_spec") {
+            s.dbg_rt_pt_firefly_spec.store(std::strtof(v.c_str(), nullptr),
+                                           std::memory_order_relaxed);
+        } else if (k == "pt_atrous") {
+            s.dbg_rt_pt_atrous_override.store(std::atoi(v.c_str()), std::memory_order_relaxed);
+        } else if (k == "pt_sh2") {
+            s.dbg_rt_pt_sh2_mode.store(std::atoi(v.c_str()), std::memory_order_relaxed);
+        } else if (k == "snap_ab") {
+            trigger_ab = (std::atoi(v.c_str()) != 0);
+        } else if (k == "snap_gpu") {
+            trigger_gpu = (std::atoi(v.c_str()) != 0);
+        } else if (k == "quit") {
+            trigger_quit = (std::atoi(v.c_str()) != 0);
+        }
+    }
+
+    if (apply_fx) {
+        BbGuestHooks::ApplyGameEffects();
+    }
+    BbSysInfo::LogSettingsIfChanged();
+    if (trigger_ab) {
+        StartAbTelemetrySnapshot();
+    }
+    if (trigger_gpu) {
+        Vulkan::GpuProfiler::RequestManualCapture(/*per_draw=*/true);
+    }
+    write_status();
+
+    if (std::FILE* afp = std::fopen(ack_tmp.c_str(), "wb")) {
+        std::fprintf(afp, "seq=%s\n", seq_str.c_str());
+        std::fclose(afp);
+        std::rename(ack_tmp.c_str(), ack_path.c_str());
+    }
+    if (trigger_quit) {
+        RequestCleanWindowQuit();
+    }
+}
+
+} // namespace
+
 void TickTelemetryAndHud() {
     UpdateHudBreakdown(g_hud);
     TickAbTelemetrySnapshot(g_hud);
+    PollAutobenchHarness();
 }
 
 } // namespace BbOverlay::Detail

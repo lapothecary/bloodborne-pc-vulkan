@@ -24,6 +24,7 @@
 #include "bbport_cursor.h"
 #include "bbport_frame_rate.h"
 #include "bbport_game_menu.h"
+#include "bbport_guest_hooks.h"
 #include "bbport_overlay.h"
 #include "bbport_remo_seam.h"
 #include "bbport_settings.h"
@@ -128,7 +129,36 @@ extern "C" void bbgpu_filter_pad(uint32_t* buttons, uint8_t* sticks) {
         }
     }
     BbCheats::FilterPadInput(buttons, sticks);
+
+    // Optional headless autonomous benchmark autoload (`BB_AUTOBENCH_AUTOLOAD=1`):
+    // pulses Cross on title / main menu to enter Continue, then permanently disarms as soon
+    // as an in-world position is active so the character stands completely still.
+    static const bool autobench_autoload = [] {
+        const char* env = std::getenv("BB_AUTOBENCH_AUTOLOAD");
+        return env && env[0] == '1';
+    }();
+    if (autobench_autoload && buttons) {
+        static std::atomic<bool> autoload_disarmed{false};
+        if (!autoload_disarmed.load(std::memory_order_relaxed)) {
+            if (!BbGuestHooks::CurrentLocationTelemetrySuffix().empty()) {
+                autoload_disarmed.store(true, std::memory_order_relaxed);
+            } else {
+                const std::uint64_t ms = BbFrameRate::NowMonotonicNs() / 1'000'000ull;
+                if (((ms / 150ull) % 6ull) == 0ull) {
+                    *buttons |= 0x4000u; // Cross
+                }
+            }
+        }
+    }
 }
+
+namespace BbOverlay::Detail {
+void RequestCleanWindowQuit() noexcept {
+    SDL_Event ev{};
+    ev.type = SDL_EVENT_QUIT;
+    SDL_PushEvent(&ev);
+}
+} // namespace BbOverlay::Detail
 
 namespace Frontend {
 

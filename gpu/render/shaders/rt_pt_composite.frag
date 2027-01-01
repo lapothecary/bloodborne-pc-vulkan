@@ -40,11 +40,12 @@ layout(push_constant) uniform CompPush {
     float bounce_intensity;
     float max_dist;
     float dark_floor;
-    uint flags; // bit0=SplitRight, bits[4:1]=debug_mode (0..5), bit5=HasDepth
+    uint flags; // bit0=SplitRight, bits[4:1]=debug_mode (0..5), bit5=HasDepth, bits[15:8]=spec_gloss_min_u8, bits[23:16]=spec_scale_pct, bit24=HasSpecScale
 } pc;
 
-const uint kCompFlagSplitRight = 1u << 0u;
-const uint kCompFlagHasDepth   = 1u << 5u;
+const uint kCompFlagSplitRight   = 1u << 0u;
+const uint kCompFlagHasDepth     = 1u << 5u;
+const uint kCompFlagHasSpecScale = 1u << 24u;
 
 float safe_linear_z(float d_raw) {
     const float denom = min(d_raw - pc.cur_proj.z, -1e-8);
@@ -213,9 +214,9 @@ void main() {
         return;
     }
 
-    // Full-Res Bloodborne PBR Albedo + Exact Schlick Fresnel Modulation
-    const vec3 albedo = max(textureLod(sampler2D(tex_g0, samp_point), uv, 0.0).rgb, vec3(0.0));
-    const vec3 tex_spec = max(textureLod(sampler2D(tex_g2, samp_point), uv, 0.0).rgb, vec3(0.0));
+    // Full-Res Bloodborne PBR Specular `sqrt(F0)` (`tex_g0`) + Diffuse Albedo (`tex_g2`) Modulation
+    const vec3 tex_spec = max(textureLod(sampler2D(tex_g0, samp_point), uv, 0.0).rgb, vec3(0.0));
+    const vec3 raw_albedo = max(textureLod(sampler2D(tex_g2, samp_point), uv, 0.0).rgb, vec3(0.0));
     const float gloss_x = clamp(textureLod(sampler2D(tex_mat, samp_point), uv, 0.0).x, 0.0, 1.0);
 
     const vec2 ndc = (uv - vec2(pc.jitter_x, pc.jitter_y)) * 2.0 - 1.0;
@@ -226,20 +227,39 @@ void main() {
     const float NdotV = clamp(dot(N_c, V_ws), 0.0, 1.0);
 
     // Exact ps_3fe9e964.frag Schlick Fresnel curve (squared sRGB F0 + gloss^2 grazing term)
+    // and Bloodborne (1 - F0) diffuse energy conservation (matches ps_d92266b9_pbr & RT-GI/ReSTIR DI).
     const float om = 1.0 - NdotV;
     const float om2 = om * om;
     const float fresnel = om2 * om2 * om;
     const vec3 spec_sq = tex_spec * tex_spec;
     const float gloss_sq = gloss_x * gloss_x;
     const vec3 spec_fresnel = spec_sq + ((-spec_sq * fresnel + fresnel) * gloss_sq);
+    const vec3 diff_albedo = max(raw_albedo * max(vec3(1.0) - spec_sq, vec3(0.0)), vec3(0.0));
 
     // Subtle dark-tunnel navigation floor (0.8% of albedo) so pitch-black unlit caves remain legible.
-    // Smoothly blend matte/rough specular lobes (`gloss < 0.42`) into our silky-smooth ReSTIR GI
-    // irradiance so culling noisy 1-spp rough specular rays has zero seam & preserves full grazing Fresnel.
-    const float spec_traced_w = smoothstep(0.22, 0.42, gloss_x);
+    // Smoothly blend matte/rough specular lobes into ReSTIR GI irradiance using the exact
+    // `spec_gloss_min` (packed in pc.flags[15:8]) and `f_spec_peak` culling cutoffs from
+    // `rt_pt_trace.comp` so culled rough/matte pixels never exhibit a black specular seam.
+    const uint gloss_min_u8 = (pc.flags >> 8u) & 0xFFu;
+    const float gloss_lo = (gloss_min_u8 > 0u) ? (float(gloss_min_u8) * (1.0 / 255.0)) : 0.24;
+    const float f_spec_peak = max(spec_fresnel.r, max(spec_fresnel.g, spec_fresnel.b));
+    const float spec_traced_w =
+        smoothstep(gloss_lo, min(gloss_lo + 0.16, 0.95), gloss_x) *
+        smoothstep(0.018, 0.032, f_spec_peak);
+    const float spec_scale =
+        ((pc.flags & kCompFlagHasSpecScale) != 0u)
+            ? (float((pc.flags >> 16u) & 0xFFu) * 0.01)
+            : 1.0;
+    // Full-res normal-map micro-relief modulation on upsampled specular lobes: restores crisp
+    // upward-facing moonlight catchlights on carved iron filigree, leather cloak folds, and wet
+    // cobblestones while staying strictly multiplicative (zero artificial light in dark caves).
+    const vec3 R_full = reflect(-V_ws, N_c);
+    const float r_up = clamp(R_full.y * 0.5 + 0.5, 0.0, 1.0);
+    const float spec_micro = mix(0.62, 1.48, r_up * r_up);
+    const float spec_micro_eff = mix(spec_micro, 1.0, spec_traced_w * 0.50);
     const vec3 eff_spec_rad = mix(diff_irrad * pc.bounce_intensity, spec_rad, spec_traced_w);
-    const vec3 diff_contrib = albedo * (diff_irrad * pc.bounce_intensity + vec3(pc.dark_floor));
-    const vec3 spec_contrib = spec_fresnel * eff_spec_rad;
+    const vec3 diff_contrib = diff_albedo * (diff_irrad * pc.bounce_intensity + vec3(pc.dark_floor));
+    const vec3 spec_contrib = spec_fresnel * eff_spec_rad * (spec_scale * spec_micro_eff);
     const vec3 final_hdr = max((diff_contrib + spec_contrib) * dist_fade, vec3(0.0));
 
     frag_color0 = vec4(final_hdr, 0.0);

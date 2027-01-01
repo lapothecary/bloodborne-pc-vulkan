@@ -150,26 +150,63 @@ bool FrameGeneration::Wanted() const {
     return supported && !failed;
 }
 
+bool FrameGeneration::HasLiveResources() const noexcept {
+    if (context != nullptr || queued_dlssg_desc.has_value() || active_backend != 0 ||
+        bool(depth_copy) || bool(hudless) || bool(depth_copy_view) || bool(hudless_view)) {
+        return true;
+    }
+    for (const auto& t : targets) {
+        if (bool(t.image) || bool(t.view)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void FrameGeneration::ReleaseResources() {
+    if (!HasLiveResources()) {
+        ResetHistory();
+        return;
+    }
+    Destroy();
+}
+
 void FrameGeneration::Destroy() {
-    bool finished = false;
-    if (context) {
+    const bool had_resources = HasLiveResources();
+    if (had_resources) {
         scheduler.Finish();
-        finished = true;
+    }
+    if (context) {
         ffxVkPortableFrameGenerationContextDestroy(context);
         context = nullptr;
     }
     if (Dlss* dlss = Dlss::Get()) {
-        if (!finished) {
-            scheduler.Finish();
-            finished = true;
+        if (had_resources) {
+            dlss->ReleaseFgFeature();
         }
-        dlss->ReleaseFgFeature();
     }
     queued_dlssg_desc.reset();
+    active_backend = 0;
+    context_render_w = context_render_h = context_w = context_h = 0;
+    context_format = vk::Format{};
+    scene_captured = false;
+    hudless_ready = false;
+    reset_next = true;
     depth_copy_view.reset();
+    depth_copy.Destroy();
+    depth_copy_format = vk::Format{};
+    depth_copy_w = depth_copy_h = 0;
     hudless_view.reset();
+    hudless.Destroy();
+    hudless_format = vk::Format{};
+    hudless_w = hudless_h = 0;
+    std::scoped_lock lock{targets_mutex};
     for (auto& t : targets) {
         t.view.reset();
+        t.image.Destroy();
+        t.format = vk::Format{};
+        t.width = t.height = 0;
+        t.frame = 0;
         t.ready = false;
     }
     ready_count = 0;

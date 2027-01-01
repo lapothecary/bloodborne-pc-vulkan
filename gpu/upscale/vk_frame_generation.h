@@ -84,6 +84,10 @@ public:
     /// pending scene/output and forces a clean history reset on the next 3D frame.
     void ResetHistory();
 
+    /// Releases FSR 3.1 / DLSS-G context and offscreen FG images when Frame Generation is disabled
+    /// live (no-op when already idle so per-frame overhead is zero).
+    void ReleaseResources();
+
     /// Pre-creates the FSR 3.1 Optical Flow + Frame Interpolation context (while in menu/loading)
     /// so entering 3D gameplay incurs zero pipeline-compile hitch on the first interpolated frame.
     void WarmUp(u32 render_width, u32 render_height, u32 width, u32 height,
@@ -103,6 +107,7 @@ public:
 
 private:
     bool UseDlssg() const;
+    bool HasLiveResources() const noexcept;
     bool EnsureContext(u32 render_width, u32 render_height, u32 width, u32 height, vk::Format format);
     bool EnsureTargetSlot(u32 slot);
     void Destroy();

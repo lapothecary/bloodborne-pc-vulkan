@@ -165,6 +165,7 @@ private:
         u64 retire_tick{0u};
         OwnedImage image{};
         OwnedBuffer buffer{};
+        vk::UniqueQueryPool query_pool{};
     };
 
     struct FrameRingSlot {
@@ -211,6 +212,7 @@ private:
     void DestroyOwnedImageNow(OwnedImage& im) noexcept;
     void RetireImageDeferred(u64 retire_tick, OwnedImage& im);
     void RetireBufferDeferred(u64 retire_tick, OwnedBuffer& b);
+    void RetireQueryPoolDeferred(u64 retire_tick, vk::UniqueQueryPool& qp);
     void DrainDeferredDeletions(bool force_all);
     void PollCompletedTimings();
     void PublishStats() const noexcept;
@@ -292,6 +294,7 @@ private:
     CameraMotion::SsrCameraSnapshot last_cam_{};
     bool has_prev_cam_{false};
     u32 hist_slot_{0u};
+    u32 last_atrous_passes_{3u};
     u32 frame_idx_{0u};
     u64 last_submit_tick_{0u};
     u64 total_vram_bytes_{0u};

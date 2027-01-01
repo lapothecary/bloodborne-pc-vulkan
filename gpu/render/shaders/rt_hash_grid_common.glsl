@@ -101,16 +101,31 @@ bool hg_insert_radiance_tier(vec3 pos_ws, vec3 nrm_ws, vec3 rad_rgb, uint tier, 
     const uint gf = uint(clamped.g * kHgFixedScale + 0.5);
     const uint bf = uint(clamped.b * kHgFixedScale + 0.5);
 
+    // Two-pass eviction-safe open-addressed insert:
+    // Pass 1 scans all kHgMaxProbes slots for an existing key32 (preventing duplicates when
+    // earlier probes were evicted to 0u in rt_hash_grid_resolve.comp) while recording first_empty.
+    uint first_empty = kHgMaxProbes;
     for (uint p = 0u; p < kHgMaxProbes; ++p) {
+        const uint slot = (bucket + p) & cap_mask;
+        const uint cur = hg_keys[slot];
+        if (cur == key32) {
+            atomicAdd(hg_accum[slot].x, rf);
+            atomicAdd(hg_accum[slot].y, gf);
+            atomicAdd(hg_accum[slot].z, bf);
+            atomicAdd(hg_accum[slot].w, 1u);
+            return true;
+        }
+        if (cur == 0u && first_empty == kHgMaxProbes) {
+            first_empty = p;
+        }
+    }
+    // Pass 2 claims the earliest empty slot (or merges if a concurrent thread claimed key32).
+    for (uint p = first_empty; p < kHgMaxProbes; ++p) {
         const uint slot = (bucket + p) & cap_mask;
         uint cur = hg_keys[slot];
         if (cur == 0u) {
             const uint prev = atomicCompSwap(hg_keys[slot], 0u, key32);
-            if (prev == 0u || prev == key32) {
-                cur = key32;
-            } else {
-                cur = prev;
-            }
+            cur = (prev == 0u) ? key32 : prev;
         }
         if (cur == key32) {
             atomicAdd(hg_accum[slot].x, rf);
@@ -143,12 +158,11 @@ bool hg_lookup_tier(vec3 pos_ws, vec3 nrm_ws, uint tier, uint cap_mask,
     uint key32;
     hg_world_to_cell_key(pos_ws, nrm_ws, tier, cap_mask, bucket, key32);
 
+    // Scan all kHgMaxProbes slots (single 32-byte L1 line) without early exit on 0u so cells
+    // sitting beyond an evicted probe slot remain reachable.
     for (uint p = 0u; p < kHgMaxProbes; ++p) {
         const uint slot = (bucket + p) & cap_mask;
         const uint cur = hg_keys[slot];
-        if (cur == 0u) {
-            return false;
-        }
         if (cur == key32) {
             const uvec4 v = hg_resolved[slot];
             const uint n_samp = v.w & 0xFFFFu;

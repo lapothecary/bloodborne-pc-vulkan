@@ -62,9 +62,10 @@ inline constexpr u32 kRtPtFlagHasObjMotion     = 1u << 12u;
 inline constexpr u32 kRtPtFlagDebugSourceTag   = 1u << 13u;
 
 /// `RtPathTracerCompPush::flags` bitmask.
-inline constexpr u32 kRtPtCompFlagSplitRight = 1u << 0u;
-inline constexpr u32 kRtPtCompFlagDebugMask  = 0x0Fu << 1u; // bits [4:1] = RtPathTracerDebugMode
-inline constexpr u32 kRtPtCompFlagHasDepth   = 1u << 5u;
+inline constexpr u32 kRtPtCompFlagSplitRight   = 1u << 0u;
+inline constexpr u32 kRtPtCompFlagDebugMask    = 0x0Fu << 1u; // bits [4:1] = RtPathTracerDebugMode
+inline constexpr u32 kRtPtCompFlagHasDepth     = 1u << 5u;
+inline constexpr u32 kRtPtCompFlagHasSpecScale = 1u << 24u;
 
 /// Compact 32-byte world-space `ReSTIR GI` reservoir (`2 x uvec4`, `alignof == 16`):
 ///   - `w0.xyz`: exact fp32 world-space 1st-bounce sample position `x_s` (or ray dir if sky miss)
@@ -184,6 +185,23 @@ struct RtPathTracerStatsSnapshot {
     [[nodiscard]] float HashHitPct() const noexcept {
         const u32 denom = diff_rays + spec_rays;
         return (denom > 0u) ? (100.0f * static_cast<float>(hash_hits) / static_cast<float>(denom))
+                            : 0.0f;
+    }
+
+    /// True Hash Grid hit rate over geometry hits only (excluding open sky misses).
+    [[nodiscard]] float HashGeoHitPct() const noexcept {
+        const u32 total = diff_rays + spec_rays;
+        const u32 geo_hits = (total > sky_misses) ? (total - sky_misses) : 0u;
+        if (geo_hits == 0u) {
+            return 0.0f;
+        }
+        const float pct = 100.0f * static_cast<float>(hash_hits) / static_cast<float>(geo_hits);
+        return (pct > 100.0f) ? 100.0f : pct;
+    }
+
+    [[nodiscard]] float SkyMissPct() const noexcept {
+        const u32 total = diff_rays + spec_rays;
+        return (total > 0u) ? (100.0f * static_cast<float>(sky_misses) / static_cast<float>(total))
                             : 0.0f;
     }
 };

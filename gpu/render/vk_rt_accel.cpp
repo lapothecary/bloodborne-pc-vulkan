@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_set>
 
@@ -16,6 +17,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "render/pipeline_cache.h"
+#include "render/rt_hash_grid_types.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_bindless_registry.h"
@@ -134,11 +136,20 @@ bool VkRtAccelManager::IsActiveThisFrame() const noexcept {
     if (!hw_supported_) {
         return false;
     }
-    return BbSettings::EffectiveRtBvhDebugMode() != 0 ||
+    static const bool force_emissive = [] {
+        const char* raw = std::getenv("BB_RT_EMISSIVE");
+        return raw && raw[0] == '1' && raw[1] == '\0';
+    }();
+    static const bool force_hash_grid =
+        (ParseRtHashGridEnvOverride(std::getenv("BB_RT_HASH_GRID")) == 1);
+    return force_emissive || force_hash_grid ||
+           BbSettings::EffectiveRtBvhDebugMode() != 0 ||
            BbSettings::EffectiveRtShadowsMode() != 0 ||
            BbSettings::EffectiveRtReflectionsMode() != 0 ||
            BbSettings::EffectiveRtaoEnabled() ||
-           BbSettings::EffectiveRtGiMode() != 0;
+           BbSettings::EffectiveRtGiMode() != 0 ||
+           BbSettings::EffectiveRtRestirDiMode() != 0 ||
+           BbSettings::EffectiveRtPathTracerMode() != 0;
 }
 
 RtStatsSnapshot VkRtAccelManager::SnapshotStatsGlobal() noexcept {

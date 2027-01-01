@@ -97,6 +97,7 @@ std::string CopyLastAbTelemetrySnapshot();
 void AbSnapshotNotePresent(float ms) noexcept;
 void WakeTelemetrySensors() noexcept;
 void TickTelemetryAndHud();
+void RequestCleanWindowQuit() noexcept;
 void FpsCounter();
 ImU32 SwapchainCol32(u8 r, u8 g, u8 b, float alpha);
 
