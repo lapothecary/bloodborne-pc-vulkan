@@ -355,6 +355,8 @@ private:
     // The pipeline cache on disk (pipeline_store.cpp).
     void WarmUp();
     bool InitDriverPipelineCache(bool load_from_store, size_t* loaded_bytes = nullptr);
+    bool AllowBackgroundDriverCacheSave() const noexcept;
+    void WaitCompilerIdle();
     void SaveDriverPipelineCache();
     void NoteDriverPipelineCacheDirty();
     void SaveProfile();

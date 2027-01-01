@@ -22,7 +22,7 @@ struct StageSpecialization;
 namespace Vulkan::PipelineStore {
 
 /// Increment the one whose layout changes.
-constexpr u32 ShaderBinaryVersion = 28u; // Ultrawide EmitUiEdgeStretch full-band threshold fix (#101)
+constexpr u32 ShaderBinaryVersion = 29u; // Ultrawide EmitUiEdgeStretch full-height 1D gradient banner fix (#101)
 /// RecipeCatalog (`.bbrc`) only stores `StageSpecialization` (not `InfoPersistent`/`SamplerResource`),
 /// so `ShaderMetaVersion` remains 7u and `PipelineKeyVersion` remains 5u to keep all shipped `.bbrc`
 /// recipes valid, while disk-only versions rebuild local cache blobs with exact `spec_digest` checks.

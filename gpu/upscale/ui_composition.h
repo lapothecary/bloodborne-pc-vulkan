@@ -59,10 +59,10 @@ inline std::array<float, 2> ScreenEdges(uint32_t output_width, uint32_t output_h
 // are moved to the output's corners by the vertex shader (push constant motion_param:
 //   bits 16..31: edge_x (16-bit normalized 0..1)
 //   bits  2..15: edge_y (14-bit normalized 0..1, ~0.06 px at 1080p)
-//   bit       1: full_width_band (1 for untextured solid fills & 1D gradient LUTs like 256x1
-//                subtitle/boss-banner backdrops — extends vertical edge-stretch threshold up
-//                to y_ndc > -0.38 so centered banners and upper subtitle rows never shear into
-//                triangular cutouts on ultrawide while keeping top-corner HUD untouched)
+//   bit       1: full_width_band (1 strictly for 1D gradient LUT textures like 256x1 used by
+//                subtitle shadows and upper/centered PREY SLAUGHTERED / BLOOD ECHOES RETRIEVED /
+//                YOU DIED banners — extends vertical edge-stretch threshold up to y_ndc > -0.95
+//                across the entire screen height without ever affecting HUD bars or icons)
 //   bit       0: y_down (set when clip space +y is the bottom of the screen, viewport yscale > 0)
 // EmitUiEdgeStretch). 0: none.
 inline uint32_t EdgeParam(float edge_x, float edge_y, bool y_down, bool full_width_band = false) {

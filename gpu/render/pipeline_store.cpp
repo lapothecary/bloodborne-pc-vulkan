@@ -1119,6 +1119,23 @@ bool PipelineCache::InitDriverPipelineCache(bool load_from_store, size_t* loaded
     return false;
 }
 
+bool PipelineCache::AllowBackgroundDriverCacheSave() const noexcept {
+    // Intel's Windows Vulkan driver (`igvk64.dll`, Xe / Arc / Lunar Lake) has a thread-safety
+    // crash in `vkGetPipelineCacheData()` (`+0x398` null deref) whenever another thread
+    // concurrently compiles pipelines into the same `VkPipelineCache`, and its cache blob can
+    // exceed 500 MiB. Defer driver cache saves strictly to clean shutdown (`Sync()` / destructor)
+    // once all compiler & prewarm threads are idle.
+    if (instance.GetDriverID() == vk::DriverId::eIntelProprietaryWindows) {
+        return false;
+    }
+#ifdef _WIN32
+    if (instance.GetVendorID() == 0x8086u) {
+        return false;
+    }
+#endif
+    return true;
+}
+
 void PipelineCache::SaveDriverPipelineCache() {
     std::scoped_lock lk{driver_cache_save_mutex};
     if (!pipeline_cache || !Store().IsOpened() ||
@@ -1143,7 +1160,8 @@ void PipelineCache::NoteDriverPipelineCacheDirty() {
         return;
     }
     driver_cache_dirty.store(true, std::memory_order_relaxed);
-    if (!Store().IsOpened() || driver_cache_save_inflight.load(std::memory_order_acquire)) {
+    if (!Store().IsOpened() || !AllowBackgroundDriverCacheSave() ||
+        driver_cache_save_inflight.load(std::memory_order_acquire)) {
         return;
     }
     const auto now_sec = static_cast<u32>(
@@ -2565,7 +2583,8 @@ void PipelineCache::WarmUp() {
         const char* exp_env = std::getenv("BB_EXPORT_RECIPES");
         if ((sync_env && sync_env[0] == '1') || (exp_env && exp_env[0] == '1')) {
             SaveDriverPipelineCache();
-        } else if (!driver_cache_save_inflight.exchange(true, std::memory_order_acq_rel)) {
+        } else if (AllowBackgroundDriverCacheSave() &&
+                   !driver_cache_save_inflight.exchange(true, std::memory_order_acq_rel)) {
             last_driver_cache_save_sec = static_cast<u32>(
                 std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now().time_since_epoch())
@@ -2631,6 +2650,7 @@ void PipelineCache::Sync() {
         }
     }
     StopBackgroundAutoBake();
+    WaitCompilerIdle();
     if (driver_cache_save_thread.joinable()) {
         driver_cache_save_thread.join();
     }

@@ -1279,7 +1279,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                     (cds && cds->stencil_enable && ((pipe_pay.pad & 2u) != 0u));
                 if (!clip_dis && !st_active) {
                     bool big_tex = false;
-                    bool full_band = (ps_first_srv_dw7 == 0u);
+                    bool full_band = false;
                     if (ps_first_srv_dw7 != 0u) {
                         const u16 uid = static_cast<u16>(ps_first_srv_dw7 & 0xFFFFu);
                         const u8 gen8 = static_cast<u8>((ps_first_srv_dw7 >> 16) & 0xFFu);
@@ -2717,7 +2717,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         const bool st_active = (cds && cds->stencil_enable && cur_svalid);
         if (!clip_dis && !st_active) {
             bool big_tex = false;
-            bool full_band = (ps_first_srv_dw7 == 0u);
+            bool full_band = false;
             if (ps_first_srv_dw7 != 0u) {
                 const u16 uid = static_cast<u16>(ps_first_srv_dw7 & 0xFFFFu);
                 const u8 gen8 = static_cast<u8>((ps_first_srv_dw7 >> 16) & 0xFFu);

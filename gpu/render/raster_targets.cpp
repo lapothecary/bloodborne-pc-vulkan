@@ -1672,7 +1672,7 @@ void Rasterizer::UiEdgeStretch(const GraphicsPipeline* pipeline) {
         return;
     }
     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    bool full_band = (!ps || ps->images.empty());
+    bool full_band = false;
     if (ps && !ps->images.empty()) {
         const auto texture = ps->images[0].GetSharp(*ps);
         const u32 tw = u32(texture.width) + 1u;

@@ -301,13 +301,14 @@ void EmitUiEdgeStretch(EmitContext& ctx, Id skip_when = {}) {
             ctx.OpFOrdLessThanEqual(b1, ctx.OpFAbs(f32, v),
                 ctx.OpFMul(f32, w, ctx.OpFAdd(f32, edge, ctx.Constant(f32, 0.008f)))));
     };
-    // Stretch full-16:9-width horizontal bands across the middle and lower screen (below top HUD
-    // groups at y < -0.50: PlayerHUD/HP/Vials/Echoes and co-op summon bars above y = -0.38):
-    // - 1D gradient LUTs (256x1) & untextured solid fills (full_band=1): y > -0.38 (covers
-    //   100% of dialogue/subtitle shadows AND centered boss/death banners without diagonal cutouts)
-    // - Other non-font/non-stencil UI draws: y > -0.30 (covers textured centered banners too)
+    // Stretch full-16:9-width horizontal bands cleanly across ultrawide outputs:
+    // - 1D gradient LUTs (e.g. 256x1 shadow strips behind subtitles, PREY SLAUGHTERED, BLOOD
+    //   ECHOES RETRIEVED, YOU DIED, NIGHTMARE SLAIN — full_band=1): y > -0.95 covers upper-screen
+    //   boss/echo banners (`y_ndc ~ -0.71..-0.33`) and lower subtitles without diagonal cutouts,
+    //   while never matching top-corner HUD sprites or untextured divider lines.
+    // - Other non-font/non-stencil UI draws (full_band=0): y > -0.30 keeps top-corner HUD safe.
     const Id towards_bottom = ctx.OpSelect(f32, y_down, y, ctx.OpFNegate(f32, y));
-    const Id y_thresh = ctx.OpSelect(f32, full_band, ctx.Constant(f32, -0.38f), ctx.Constant(f32, -0.30f));
+    const Id y_thresh = ctx.OpSelect(f32, full_band, ctx.Constant(f32, -0.95f), ctx.Constant(f32, -0.30f));
     const Id band_y = ctx.OpFOrdGreaterThan(b1, towards_bottom, ctx.OpFMul(f32, w, y_thresh));
     const Id corner = ctx.OpLogicalAnd(b1, out(x, ex), out(y, ey));
     const Id snap_x = ctx.OpLogicalAnd(b1, on, ctx.OpLogicalOr(b1, corner,
