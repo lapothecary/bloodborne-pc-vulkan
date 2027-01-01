@@ -131,6 +131,7 @@ layout(set = 0, binding = 17, r32ui) uniform writeonly uimage2D dst_curr_gbuf;
 layout(set = 0, binding = 18, std430) buffer RestirStatsBuf {
     uint counters[8]; // [0]=traced, [1]=visible, [2]=confirm, [3]=emissive_wins, [4]=btl_wins
 } stats_buf;
+layout(set = 0, binding = 19) uniform utexture2D tex_obj_motion;
 
 // Set 1 intentionally reserved for Character Motion Vectors.
 
@@ -222,7 +223,7 @@ bool rt_candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, flo
     if ((m.flags & RT_META_FLAG_CUTOUT) == 0u) {
         return true;
     }
-    if (cand_t > 16.0 || (u.ctrl0.x & kUboFlagHasBindless) == 0u || m.material_id == 0u ||
+    if (cand_t > 10.0 || (u.ctrl0.x & kUboFlagHasBindless) == 0u || m.material_id == 0u ||
         (m.flags & RT_META_FLAG_HAS_UV) == 0u) {
         return true;
     }
@@ -514,6 +515,7 @@ void main() {
 
             uint rng = restir_seed(px, u.ctrl0.y, 1337u);
             RestirReservoir R = restir_empty_reservoir();
+            bool cur_shadowed = false;
 
             const bool full_mode = (u.ctrl0.x & kUboFlagFullDirectMode) != 0u &&
                                    (u.ctrl0.x & kUboFlagHasBtlClustered) != 0u &&
@@ -687,7 +689,7 @@ void main() {
                 }
 
                 // Finalize exact unbiased initial reservoir weight (`W = w_sum / p_sel`, M = 1).
-                if ((R.s.flags & kSampleFlagValid) != 0u && R.w_sum > 0.0) {
+                if ((R.s.flags & kSampleFlagValid) != 0u && R.w_sum > 0.0045) {
                     const float p_sel = restir_eval_target_pdf_fast(P_ws, N_ws, trans, R.s);
                     if (p_sel > 1e-8) {
                         R.W = min(R.w_sum / p_sel, u.tunings.w);
@@ -702,16 +704,27 @@ void main() {
                         const vec3 N_geo = reconstruct_geo_normal(
                             uv, d_c, z_c, P_ws, rt_safe_normalize(cam_pos - P_ws), N_ws);
 
-                        // 2. Single Hardware Visibility Ray for the RIS winner.
-                        const float surf_bias = clamp(z_c * 0.0025 + 0.014, 0.014, 0.09);
-                        const vec3 ray_orig = P_ws + N_geo * surf_bias;
-                        const bool is_mesh = (R.s.flags & kSampleFlagMeshTri) != 0u;
-                        loc_traced = 1u;
-                        if (trace_visibility_ray(ray_orig, R.s.pos_ws, R.s.r_core, is_mesh)) {
-                            loc_vis = 1u;
-                        } else {
-                            // Unbiased ReSTIR visibility zeroing (keep M=1 so shadow edges stay crisp).
+                        // Pre-cull strictly back-facing opaque geometric triangles before spending a
+                        // hardware ray query that is guaranteed to self-occlude immediately.
+                        const vec3 to_l = R.s.pos_ws - P_ws;
+                        const float l_d2 = dot(to_l, to_l);
+                        if (trans <= 0.001 && l_d2 > 1e-4 &&
+                            dot(N_geo, to_l) <= -0.025 * sqrt(l_d2)) {
                             R.W = 0.0;
+                            cur_shadowed = true;
+                        } else {
+                            // 2. Single Hardware Visibility Ray for the RIS winner.
+                            const float surf_bias = clamp(z_c * 0.0025 + 0.014, 0.014, 0.09);
+                            const vec3 ray_orig = P_ws + N_geo * surf_bias;
+                            const bool is_mesh = (R.s.flags & kSampleFlagMeshTri) != 0u;
+                            loc_traced = 1u;
+                            if (trace_visibility_ray(ray_orig, R.s.pos_ws, R.s.r_core, is_mesh)) {
+                                loc_vis = 1u;
+                            } else {
+                                // Unbiased ReSTIR visibility zeroing (keep M=1 so shadow edges stay crisp).
+                                R.W = 0.0;
+                                cur_shadowed = true;
+                            }
                         }
                     } else {
                         R.W = 0.0;
@@ -723,7 +736,7 @@ void main() {
                 }
             }
 
-            // 3. Fused Temporal Reservoir Reuse (reprojected via CameraMotion, zero extra pass).
+            // 3. Fused Temporal Reservoir Reuse (CameraMotion + per-vertex ObjectMotion).
             if ((u.ctrl0.x & kUboFlagHistValid) != 0u &&
                 (u.ctrl0.x & kUboFlagSkipTemporal) == 0u && z_c <= u.tunings.z) {
                 const vec4 pv4 = vec4(P_v, 1.0);
@@ -733,7 +746,32 @@ void main() {
                 if (prev_v.z > 0.05) {
                     const vec2 prev_ndc =
                         vec2(prev_v.x * u.prev_proj.x, prev_v.y * u.prev_proj.y) / prev_v.z;
-                    const vec2 prev_uv = prev_ndc * 0.5 + 0.5 + u.jitter_params.zw;
+                    vec2 prev_uv = prev_ndc * 0.5 + 0.5 + u.jitter_params.zw;
+                    bool is_dynamic = false;
+                    if ((u.ctrl0.x & kUboFlagHasObjMotion) != 0u) {
+                        const uvec2 obj_raw =
+                            textureLod(usampler2D(tex_obj_motion, samp_point), uv, 0.0).rg;
+                        const float obj_depth = uintBitsToFloat(obj_raw.y);
+                        const float depth_thresh = max(1e-5, (u.cur_proj.z - d_c) * 0.025);
+                        if (obj_depth >= 0.0 && abs(obj_depth - d_c) < depth_thresh) {
+                            const vec2 obj_mv = unpackHalf2x16(obj_raw.x);
+                            if (!any(isnan(obj_mv)) && !any(isinf(obj_mv))) {
+                                const vec2 cam_mv_px =
+                                    (prev_uv - u.jitter_params.zw - (uv - u.jitter_params.xy)) /
+                                    max(u.inv_dims.zw, vec2(1e-6));
+                                const float self_len = length(obj_mv - cam_mv_px);
+                                if (self_len <= 64.0) {
+                                    const vec2 cand_uv = uv + obj_mv * u.inv_dims.zw +
+                                                         u.jitter_params.zw - u.jitter_params.xy;
+                                    if (all(greaterThanEqual(cand_uv, vec2(0.0))) &&
+                                        all(lessThan(cand_uv, vec2(1.0)))) {
+                                        prev_uv = cand_uv;
+                                        is_dynamic = (self_len > 0.35);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (prev_uv.x > 0.002 && prev_uv.x < 0.998 &&
                         prev_uv.y > 0.002 && prev_uv.y < 0.998) {
                         const ivec2 base_p = ivec2(floor(prev_uv * vec2(u.dims.xy)));
@@ -742,6 +780,8 @@ void main() {
                             ivec2(0, 0), ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
                         int best_idx = -1;
                         float best_err = 1e9;
+                        const float max_rel_dz = is_dynamic ? 0.15 : 0.10;
+                        const float min_nd = is_dynamic ? 0.60 : 0.72;
                         for (int si = 0; si < 5; ++si) {
                             const ivec2 cand_p = clamp(base_p + search[si], ivec2(0), max_p);
                             const vec2 puv = (vec2(cand_p) + 0.5) * u.inv_dims.xy;
@@ -754,7 +794,7 @@ void main() {
                             }
                             const float rel_dz = abs(z_p - prev_v.z) / max(prev_v.z, 0.25);
                             const float nd = dot(N_ws, N_p);
-                            if (rel_dz < 0.10 && nd > 0.72) {
+                            if (rel_dz < max_rel_dz && nd > min_nd) {
                                 const float err = rel_dz + (1.0 - nd) * 0.35;
                                 if (err < best_err) {
                                     best_err = err;
@@ -770,8 +810,25 @@ void main() {
                             RestirReservoir prev_R =
                                 restir_unpack_reservoir(prev_reservoirs[uint(best_idx)]);
                             if (prev_R.M > 0u) {
-                                const uint max_hm = clamp(u.ctrl0.w, 1u, 32u);
-                                const uint clamped_pm = min(prev_R.M, max_hm);
+                                uint max_hm = clamp(u.ctrl0.w, 1u, 32u);
+                                if (is_dynamic) {
+                                    max_hm = min(max_hm, 4u);
+                                }
+                                uint clamped_pm = min(prev_R.M, max_hm);
+
+                                // Dynamic shadow anti-ghosting (P1-04): if the current RIS winner
+                                // was just proven occluded, immediately reject temporal reuse of
+                                // the same emitter (0 extra rays!) and cap alternate-light history
+                                // so moving shadows never lag for 15+ frames.
+                                if (cur_shadowed && (prev_R.s.flags & kSampleFlagValid) != 0u &&
+                                    prev_R.W > 0.0) {
+                                    const vec3 dp = prev_R.s.pos_ws - R.s.pos_ws;
+                                    if (dot(dp, dp) < 0.36) {
+                                        prev_R.W = 0.0;
+                                    } else {
+                                        clamped_pm = min(clamped_pm, 2u);
+                                    }
+                                }
 
                                 // Combine current (R) and temporal (prev_R) into merged reservoir.
                                 RestirReservoir merged = restir_empty_reservoir();

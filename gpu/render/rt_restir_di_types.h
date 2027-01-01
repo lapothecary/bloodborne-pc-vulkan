@@ -62,6 +62,7 @@ inline constexpr u32 kRestirDiUboFlagSkipRayQuery     = 1u << 7u;
 inline constexpr u32 kRestirDiUboFlagSkipTemporal     = 1u << 8u;
 inline constexpr u32 kRestirDiUboFlagSkipSpatial      = 1u << 9u;
 inline constexpr u32 kRestirDiUboFlagSkipAtrous       = 1u << 10u;
+inline constexpr u32 kRestirDiUboFlagHasObjMotion     = 1u << 11u;
 
 // `RtRestirDiCompPush::flags` bitfield.
 inline constexpr u32 kRestirDiCompFlagSplitRight    = 1u << 0u;

@@ -554,8 +554,8 @@ bool VkRtRestirDiPass::EnsurePipelines() {
     const auto cs = vk::ShaderStageFlagBits::eCompute;
     const auto fs = vk::ShaderStageFlagBits::eFragment;
 
-    // Pass 1: Initial RIS + Visibility + Temporal (19 bindings)
-    const std::array<vk::DescriptorSetLayoutBinding, 19> init_b{{
+    // Pass 1: Initial RIS + Visibility + Temporal (20 bindings)
+    const std::array<vk::DescriptorSetLayoutBinding, 20> init_b{{
         {0u, vk::DescriptorType::eAccelerationStructureKHR, 1u, cs},
         {1u, vk::DescriptorType::eStorageBuffer, 1u, cs},
         {2u, vk::DescriptorType::eUniformBuffer, 1u, cs},
@@ -575,6 +575,7 @@ bool VkRtRestirDiPass::EnsurePipelines() {
         {16u, vk::DescriptorType::eStorageBuffer, 1u, cs},
         {17u, vk::DescriptorType::eStorageImage, 1u, cs},
         {18u, vk::DescriptorType::eStorageBuffer, 1u, cs},
+        {19u, vk::DescriptorType::eSampledImage, 1u, cs},
     }};
     initial_set0_dsl_ = Check<"create ReSTIR DI initial DSL">(
         dev.createDescriptorSetLayoutUnique({
@@ -602,8 +603,8 @@ bool VkRtRestirDiPass::EnsurePipelines() {
             .pBindings = spat_b.data(),
         }));
 
-    // Pass 3: Post-Shading RGBA16F Temporal Accumulation (10 bindings)
-    const std::array<vk::DescriptorSetLayoutBinding, 10> tmp_b{{
+    // Pass 3: Post-Shading RGBA16F Temporal Accumulation (11 bindings)
+    const std::array<vk::DescriptorSetLayoutBinding, 11> tmp_b{{
         {0u, vk::DescriptorType::eUniformBuffer, 1u, cs},
         {1u, vk::DescriptorType::eSampledImage, 1u, cs},
         {2u, vk::DescriptorType::eSampledImage, 1u, cs},
@@ -614,6 +615,7 @@ bool VkRtRestirDiPass::EnsurePipelines() {
         {7u, vk::DescriptorType::eSampler, 1u, cs},
         {8u, vk::DescriptorType::eStorageImage, 1u, cs},
         {9u, vk::DescriptorType::eStorageImage, 1u, cs},
+        {10u, vk::DescriptorType::eSampledImage, 1u, cs},
     }};
     temporal_set0_dsl_ = Check<"create ReSTIR DI temporal DSL">(
         dev.createDescriptorSetLayoutUnique({
@@ -1149,6 +1151,8 @@ bool VkRtRestirDiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     if (EnvBoolFalse("BB_RT_RESTIR_DI_TEMPORAL")) uflags |= kRestirDiUboFlagSkipTemporal;
     if (EnvBoolFalse("BB_RT_RESTIR_DI_SPATIAL")) uflags |= kRestirDiUboFlagSkipSpatial;
     if (EnvBoolFalse("BB_RT_RESTIR_DI_ATROUS")) uflags |= kRestirDiUboFlagSkipAtrous;
+    const bool has_obj_mv = bool(in.obj_motion_view);
+    if (has_obj_mv) uflags |= kRestirDiUboFlagHasObjMotion;
 
     ubo.ctrl0[0] = uflags;
     ubo.ctrl0[1] = cur_frame;
@@ -1251,8 +1255,11 @@ bool VkRtRestirDiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     const vk::DescriptorImageInfo sp_g{VK_NULL_HANDLE, *spec_ping_.view, vk::ImageLayout::eGeneral};
     const vk::DescriptorImageInfo sp_r{VK_NULL_HANDLE, *spec_ping_.view,
                                        vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo obj_mv_ii{
+        VK_NULL_HANDLE, has_obj_mv ? in.obj_motion_view : *gbuf_hist_[prev_h].view,
+        has_obj_mv ? in.obj_motion_layout : vk::ImageLayout::eShaderReadOnlyOptimal};
 
-    std::array<vk::WriteDescriptorSet, 78> writes{};
+    std::array<vk::WriteDescriptorSet, 80> writes{};
     u32 wn = 0u;
     auto pi = [&](vk::DescriptorSet ds, u32 b, vk::DescriptorType t,
                   const vk::DescriptorImageInfo* ii) {
@@ -1289,6 +1296,7 @@ bool VkRtRestirDiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     pb(slot.initial_set0, 16u, vk::DescriptorType::eStorageBuffer, &curr_res_bi);
     pi(slot.initial_set0, 17u, vk::DescriptorType::eStorageImage, &gb_cg);
     pb(slot.initial_set0, 18u, vk::DescriptorType::eStorageBuffer, &stats_bi);
+    pi(slot.initial_set0, 19u, vk::DescriptorType::eSampledImage, &obj_mv_ii);
 
     // Pass 2: Spatial + Opaque Confirm + PBR (11 bindings, set 0 only)
     writes[wn++] = {
@@ -1320,6 +1328,7 @@ bool VkRtRestirDiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     pi(slot.temporal_set0, 7u, vk::DescriptorType::eSampler, &sp_ii);
     pi(slot.temporal_set0, 8u, vk::DescriptorType::eStorageImage, &dh_cg);
     pi(slot.temporal_set0, 9u, vk::DescriptorType::eStorageImage, &sh_cg);
+    pi(slot.temporal_set0, 10u, vk::DescriptorType::eSampledImage, &obj_mv_ii);
 
     // Pass 4: 3-Pass Joint-Bilateral A-Trous:
     //   Pass 0 (step=1): hist[cur] -> ping
@@ -2207,7 +2216,7 @@ VkRtRestirDiPass::SelfTestReport VkRtRestirDiPass::RunGpuSelfTest() {
         const vk::DescriptorImageInfo sp_g{VK_NULL_HANDLE, *spec_ping_.view, vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo sp_r{VK_NULL_HANDLE, *spec_ping_.view, vk::ImageLayout::eShaderReadOnlyOptimal};
 
-        std::array<vk::WriteDescriptorSet, 70> ws{};
+        std::array<vk::WriteDescriptorSet, 74> ws{};
         u32 wn = 0u;
         auto pi = [&](vk::DescriptorSet ds, u32 b, vk::DescriptorType t, const vk::DescriptorImageInfo* ii) {
             ws[wn++] = {.dstSet = ds, .dstBinding = b, .descriptorCount = 1u, .descriptorType = t, .pImageInfo = ii};
@@ -2236,6 +2245,7 @@ VkRtRestirDiPass::SelfTestReport VkRtRestirDiPass::RunGpuSelfTest() {
         pb(slot.initial_set0, 16u, vk::DescriptorType::eStorageBuffer, &cr_bi);
         pi(slot.initial_set0, 17u, vk::DescriptorType::eStorageImage, &gb_cg);
         pb(slot.initial_set0, 18u, vk::DescriptorType::eStorageBuffer, &st_bi);
+        pi(slot.initial_set0, 19u, vk::DescriptorType::eSampledImage, &gb_pr);
 
         ws[wn++] = {.pNext = &as_w, .dstSet = slot.spatial_set0, .dstBinding = 0u, .descriptorCount = 1u,
                     .descriptorType = vk::DescriptorType::eAccelerationStructureKHR};
@@ -2260,6 +2270,7 @@ VkRtRestirDiPass::SelfTestReport VkRtRestirDiPass::RunGpuSelfTest() {
         pi(slot.temporal_set0, 7u, vk::DescriptorType::eSampler, &sp_ii);
         pi(slot.temporal_set0, 8u, vk::DescriptorType::eStorageImage, &dh_cg);
         pi(slot.temporal_set0, 9u, vk::DescriptorType::eStorageImage, &sh_cg);
+        pi(slot.temporal_set0, 10u, vk::DescriptorType::eSampledImage, &gb_pr);
 
         pb(slot.atrous_set0[0], 0u, vk::DescriptorType::eUniformBuffer, &ubo_bi);
         pi(slot.atrous_set0[0], 1u, vk::DescriptorType::eSampledImage, &dh_cr);

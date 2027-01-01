@@ -6768,6 +6768,18 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     rdi_in.g0_layout = comp_ps_layouts[0];
                     rdi_in.g2_view = comp_ps_imgs[2];
                     rdi_in.g2_layout = comp_ps_layouts[2];
+                    if (object_motion) {
+                        scheduler.EndRendering();
+                        const u32 mv_w = proxy_img ? proxy_w : cb0_img.info.size.width;
+                        const u32 mv_h = proxy_img ? proxy_h : cb0_img.info.size.height;
+                        bool obj_mv_valid = false;
+                        const vk::ImageView obj_mv_v =
+                            object_motion->PrepareRead(mv_w, mv_h, obj_mv_valid);
+                        if (obj_mv_valid && obj_mv_v) {
+                            rdi_in.obj_motion_view = obj_mv_v;
+                            rdi_in.obj_motion_layout = vk::ImageLayout::eGeneral;
+                        }
+                    }
                     rdi_in.clustered_lights = clustered_light_pass.get();
                     rdi_in.cam = cam;
                     rdi_in.intensity = BbSettings::EffectiveRtRestirDiIntensity();

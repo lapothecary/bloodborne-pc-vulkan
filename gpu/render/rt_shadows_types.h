@@ -49,6 +49,7 @@ inline constexpr float kRtShadowMoonTanHalfAngle = 0.0062f;
 ///   - Local: raw(2) + atrous(2) + hist[2](4*2) + meta[2](2*2) = 16 B/px
 ///   - Gbuf:  gbuf_hist[2](4*2)                                =  8 B/px
 ///   - Total = 40 B/px -> 140.63 MiB at 2560x1440 (<= 150 MiB target with 100% 16-bit FP16 history).
+inline constexpr u64 kRtShadowMoonTargetBytesPerPixel = 24ULL;
 inline constexpr u64 kRtShadowTargetBytesPerPixel = 40ULL;
 
 /// Parses `BB_RT_SHADOWS` environment override:

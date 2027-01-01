@@ -151,9 +151,10 @@ private:
     static constexpr u32 FrameSlots = 4;
     static constexpr u32 ParamsPerFrame = 8192;
     // Positions (device local): two halves (current/previous frame) of vec4; element 0 is reserved.
-    // Compact 2M-vertex profile (~64 MiB) on <= 6.5 GiB GPUs saves 64 MiB DeviceLocal (refs #81).
-    static constexpr u32 DefaultPositionsPerFrame = 4u << 20;
-    static constexpr u32 CompactPositionsPerFrame = 2u << 20;
+    // 2M verts/frame (~64 MiB) covers >65x typical moving skinned vertices; compact 1M (~32 MiB)
+    // on <= 6.5 GiB GPUs saves VRAM without exhausting history (P1-10).
+    static constexpr u32 DefaultPositionsPerFrame = 2u << 20;
+    static constexpr u32 CompactPositionsPerFrame = 1u << 20;
     static constexpr u32 IdleReclaimFrames = 60;
     u32 positions_per_frame = DefaultPositionsPerFrame;
     mutable std::mutex mt_mutex;

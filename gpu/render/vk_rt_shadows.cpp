@@ -907,7 +907,7 @@ bool VkRtShadowsPass::EnsureTargets(u32 width, u32 height) {
     if (width == 0u || height == 0u) {
         return false;
     }
-    if (target_w_ == width && target_h_ == height && moon_atrous_.view && local_atrous_.view) {
+    if (target_w_ == width && target_h_ == height && moon_atrous_.view) {
         return true;
     }
     const u64 retire_tick = std::max(last_submit_tick_, scheduler_.CurrentTick());
@@ -926,7 +926,7 @@ bool VkRtShadowsPass::EnsureTargets(u32 width, u32 height) {
     RetireImageDeferred(retire_tick, gbuf_hist_[0]);
     RetireImageDeferred(retire_tick, gbuf_hist_[1]);
 
-    // Total 40 B/px -> 140.63 MiB at 2560x1440 (<= 150 MiB, with 100% 16-bit FP16 history!).
+    // Moon + G-Buffer targets only (24 B/px; local_* 16 B/px allocated lazily in ExecuteLocalShadows).
     moon_raw_ = CreateOwnedImage(width, height, vk::Format::eR8G8Unorm, "RTShadows:MoonRaw");
     moon_hist_[0] = CreateOwnedImage(width, height, vk::Format::eR16G16Sfloat, "RTShadows:MoonHist0");
     moon_hist_[1] = CreateOwnedImage(width, height, vk::Format::eR16G16Sfloat, "RTShadows:MoonHist1");
@@ -934,26 +934,15 @@ bool VkRtShadowsPass::EnsureTargets(u32 width, u32 height) {
     moon_meta_[1] = CreateOwnedImage(width, height, vk::Format::eR8G8Unorm, "RTShadows:MoonMeta1");
     moon_atrous_ = CreateOwnedImage(width, height, vk::Format::eR8G8Unorm, "RTShadows:MoonATrous");
 
-    local_raw_ = CreateOwnedImage(width, height, vk::Format::eR8G8Unorm, "RTShadows:LocalRaw");
-    local_hist_[0] = CreateOwnedImage(width, height, vk::Format::eR16G16Sfloat, "RTShadows:LocalHist0");
-    local_hist_[1] = CreateOwnedImage(width, height, vk::Format::eR16G16Sfloat, "RTShadows:LocalHist1");
-    local_meta_[0] = CreateOwnedImage(width, height, vk::Format::eR8G8Unorm, "RTShadows:LocalMeta0");
-    local_meta_[1] = CreateOwnedImage(width, height, vk::Format::eR8G8Unorm, "RTShadows:LocalMeta1");
-    local_atrous_ = CreateOwnedImage(width, height, vk::Format::eR8G8Unorm, "RTShadows:LocalATrous");
-
     gbuf_hist_[0] = CreateOwnedImage(width, height, vk::Format::eR32Uint, "RTShadows:GbufHist0");
     gbuf_hist_[1] = CreateOwnedImage(width, height, vk::Format::eR32Uint, "RTShadows:GbufHist1");
 
     // Pre-transition ping-pong history & meta images in ONE single batched barrier (100% by-value).
-    const std::array<vk::Image, 10> init_ro_imgs{{
+    const std::array<vk::Image, 6> init_ro_imgs{{
         moon_hist_[0].img.image,
         moon_hist_[1].img.image,
         moon_meta_[0].img.image,
         moon_meta_[1].img.image,
-        local_hist_[0].img.image,
-        local_hist_[1].img.image,
-        local_meta_[0].img.image,
-        local_meta_[1].img.image,
         gbuf_hist_[0].img.image,
         gbuf_hist_[1].img.image,
     }};
@@ -961,17 +950,13 @@ bool VkRtShadowsPass::EnsureTargets(u32 width, u32 height) {
     moon_hist_[1].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     moon_meta_[0].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     moon_meta_[1].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
-    local_hist_[0].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
-    local_hist_[1].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
-    local_meta_[0].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
-    local_meta_[1].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     gbuf_hist_[0].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     gbuf_hist_[1].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     scheduler_.EndRendering();
     scheduler_.Record([init_ro_imgs](vk::CommandBuffer cmdbuf) {
         const auto ro_st = vk::PipelineStageFlagBits2::eComputeShader;
         const auto ro_ac = vk::AccessFlagBits2::eShaderRead;
-        std::array<vk::ImageMemoryBarrier2, 10> bars{};
+        std::array<vk::ImageMemoryBarrier2, 6> bars{};
         u32 n = 0u;
         for (vk::Image img : init_ro_imgs) {
             if (!img) continue;
@@ -1000,6 +985,82 @@ bool VkRtShadowsPass::EnsureTargets(u32 width, u32 height) {
     gbuf_hist_primed_ = false;
     has_prev_cam_ = false;
     return true;
+}
+
+bool VkRtShadowsPass::EnsureLocalTargets(u32 width, u32 height) {
+    if (width == 0u || height == 0u) {
+        return false;
+    }
+    if (local_atrous_.view && local_atrous_.width == width && local_atrous_.height == height) {
+        return true;
+    }
+    const u64 retire_tick = std::max(last_submit_tick_, scheduler_.CurrentTick());
+    RetireImageDeferred(retire_tick, local_raw_);
+    RetireImageDeferred(retire_tick, local_hist_[0]);
+    RetireImageDeferred(retire_tick, local_hist_[1]);
+    RetireImageDeferred(retire_tick, local_meta_[0]);
+    RetireImageDeferred(retire_tick, local_meta_[1]);
+    RetireImageDeferred(retire_tick, local_atrous_);
+
+    local_raw_ = CreateOwnedImage(width, height, vk::Format::eR8G8Unorm, "RTShadows:LocalRaw");
+    local_hist_[0] = CreateOwnedImage(width, height, vk::Format::eR16G16Sfloat, "RTShadows:LocalHist0");
+    local_hist_[1] = CreateOwnedImage(width, height, vk::Format::eR16G16Sfloat, "RTShadows:LocalHist1");
+    local_meta_[0] = CreateOwnedImage(width, height, vk::Format::eR8G8Unorm, "RTShadows:LocalMeta0");
+    local_meta_[1] = CreateOwnedImage(width, height, vk::Format::eR8G8Unorm, "RTShadows:LocalMeta1");
+    local_atrous_ = CreateOwnedImage(width, height, vk::Format::eR8G8Unorm, "RTShadows:LocalATrous");
+
+    const std::array<vk::Image, 4> init_ro_imgs{{
+        local_hist_[0].img.image,
+        local_hist_[1].img.image,
+        local_meta_[0].img.image,
+        local_meta_[1].img.image,
+    }};
+    local_hist_[0].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    local_hist_[1].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    local_meta_[0].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    local_meta_[1].layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    scheduler_.EndRendering();
+    scheduler_.Record([init_ro_imgs](vk::CommandBuffer cmdbuf) {
+        const auto ro_st = vk::PipelineStageFlagBits2::eComputeShader;
+        const auto ro_ac = vk::AccessFlagBits2::eShaderRead;
+        std::array<vk::ImageMemoryBarrier2, 4> bars{};
+        u32 n = 0u;
+        for (vk::Image img : init_ro_imgs) {
+            if (!img) continue;
+            bars[n++] = vk::ImageMemoryBarrier2{
+                .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
+                .srcAccessMask = vk::AccessFlagBits2::eNone,
+                .dstStageMask = ro_st,
+                .dstAccessMask = ro_ac,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = img,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u},
+            };
+        }
+        if (n > 0u) {
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = n, .pImageMemoryBarriers = bars.data()});
+        }
+    });
+    local_hist_primed_ = false;
+    return true;
+}
+
+void VkRtShadowsPass::ReleaseLocalTargets() {
+    if (!local_atrous_.view && !local_raw_.view) {
+        return;
+    }
+    const u64 retire_tick = std::max(last_submit_tick_, scheduler_.CurrentTick());
+    RetireImageDeferred(retire_tick, local_raw_);
+    RetireImageDeferred(retire_tick, local_hist_[0]);
+    RetireImageDeferred(retire_tick, local_hist_[1]);
+    RetireImageDeferred(retire_tick, local_meta_[0]);
+    RetireImageDeferred(retire_tick, local_meta_[1]);
+    RetireImageDeferred(retire_tick, local_atrous_);
+    local_hist_primed_ = false;
+    local_ran_this_frame_ = false;
 }
 
 void VkRtShadowsPass::OnFrameStart() noexcept {
@@ -1275,6 +1336,10 @@ void VkRtShadowsPass::ProcessFrameMaintenance() {
             PublishStats();
         }
         return;
+    }
+    if (local_atrous_.view && BbSettings::EffectiveRtRestirDiMode() >= 2 &&
+        BbSettings::EffectiveRtRestirDiDebugMode() != 1) {
+        ReleaseLocalTargets();
     }
     DrainDeferredDeletions(/*force_all=*/false);
     PollCompletedTimings();
@@ -1750,7 +1815,8 @@ bool VkRtShadowsPass::ExecuteLocalShadows(const RtShadowsLocalInputs& in,
     if (rt_light_cnt == 0u) {
         return false;
     }
-    if (!EnsureInitialized() || !EnsureTargets(in.width, in.height)) {
+    if (!EnsureInitialized() || !EnsureTargets(in.width, in.height) ||
+        !EnsureLocalTargets(in.width, in.height)) {
         return false;
     }
     PollCompletedTimings();
@@ -2649,9 +2715,8 @@ VkRtShadowsPass::SelfTestReport VkRtShadowsPass::RunGpuSelfTest() {
                              ", cb_lit2=" + std::to_string(lit2) + ")";
         return rep;
     }
-    // Verify 40 B/px target budget (`32x32 * 40 = 40960 B` + ~9.5 KiB UBOs -> <= 54 KiB, well under
-    // 150 MiB at 2560x1440!).
-    const u64 expected_img_bytes = u64(kW) * u64(kH) * kRtShadowTargetBytesPerPixel;
+    // Verify 24 B/px Moon+Gbuf lazy target budget (`local_*` stays 0 B until ExecuteLocalShadows!).
+    const u64 expected_img_bytes = u64(kW) * u64(kH) * kRtShadowMoonTargetBytesPerPixel;
     if (rep.vram_while_active_bytes < expected_img_bytes ||
         rep.vram_while_active_bytes > expected_img_bytes + 16384ULL ||
         rep.vram_after_release_bytes != 0u) {

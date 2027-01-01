@@ -129,7 +129,9 @@ layout(set = 2, binding = 2, std430) readonly buffer RtGpuMaterialTableBuf {
 
 shared vec4 sh_lpos[128];
 shared vec3 sh_lcol[128];
+shared uint sh_glint_idx[32];
 shared uint sh_lcnt;
+shared uint sh_glint_cnt;
 shared uint sh_cnt[7];
 
 float safe_linear_z(float d_raw) {
@@ -350,13 +352,17 @@ vec3 shade_bounce_hit(vec3 P_hit, vec3 N_hit, vec3 ray_dir, float hit_t, vec3 ra
     const float nl0 = max(dot(N_hit, L0_dir), 0.0);
     if (nl0 > 0.02 && dot(D0_col, D0_col) > 1e-5) {
         float vis0 = 1.0;
-        if (allow_shadow_ray && (u.params0.x & kPtFlagMoonShadowBounce) != 0u &&
-            (u.params0.x & kPtFlagSkipRayQuery) == 0u && hit_t < 36.0) {
+        const float moon_luma = pt_luma(bounce_alb * D0_col) * nl0;
+        const float sh2_max_hit_t = is_spec_ray ? 36.0 : 24.0;
+        if (allow_shadow_ray && moon_luma > 0.006 &&
+            (u.params0.x & kPtFlagMoonShadowBounce) != 0u &&
+            (u.params0.x & kPtFlagSkipRayQuery) == 0u && hit_t < sh2_max_hit_t) {
             rayQueryEXT sq;
             const vec3 sh_orig = P_hit + N_hit * 0.06;
+            const float sh2_ray_len = is_spec_ray ? 48.0 : 32.0;
             rayQueryInitializeEXT(sq, u_tlas,
                                   gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                                  0x0Fu, sh_orig, rt_omm_ray_tmin(0.04), L0_dir, 48.0);
+                                  0x0Fu, sh_orig, rt_omm_ray_tmin(0.04), L0_dir, sh2_ray_len);
             while (rayQueryProceedEXT(sq)) {}
             atomicAdd(sh_cnt[6], 1u);
             if (rayQueryGetIntersectionTypeEXT(sq, true) !=
@@ -431,18 +437,17 @@ vec3 shade_bounce_hit(vec3 P_hit, vec3 N_hit, vec3 ray_dir, float hit_t, vec3 ra
 
 // Solid-angle normalized compact PtPhys fire/lantern glints along a specular reflection ray.
 vec3 eval_spec_bulb_glints(vec3 P_surf, vec3 R_ws, float hit_t, float rough) {
-    if (sh_lcnt == 0u) {
+    const uint gcnt = min(sh_glint_cnt, 32u);
+    if (gcnt == 0u) {
         return vec3(0.0);
     }
     const float cone_ang = mix(0.036, 0.22, clamp(rough * rough, 0.0, 1.0));
     const float max_t = min(hit_t, 42.0);
     const float norm_e = 2.4 / (1.0 + rough * 2.5);
     vec3 glints = vec3(0.0);
-    for (uint li = 0u; li < sh_lcnt; ++li) {
+    for (uint gi = 0u; gi < gcnt; ++gi) {
+        const uint li = sh_glint_idx[gi];
         const vec4 pw = sh_lpos[li];
-        if (pw.w <= 0.0) {
-            continue; // Only compact physical PtPhys lights get direct bulb glints
-        }
         const vec3 to_l = pw.xyz - P_surf;
         const float t_proj = dot(to_l, R_ws);
         if (t_proj > 0.14 && t_proj < max_t) {
@@ -500,6 +505,7 @@ void main() {
     const uint lid = gl_LocalInvocationIndex;
     if (lid == 0u) {
         sh_lcnt = 0u;
+        sh_glint_cnt = 0u;
     }
     if (lid < 7u) {
         sh_cnt[lid] = 0u;
@@ -519,12 +525,21 @@ void main() {
                     pw.w = allow_glint ? abs(pw.w) : -abs(pw.w);
                     sh_lpos[slot] = pw;
                     sh_lcol[slot] = clamp(lights[li].diff_color_spec_exp.rgb, vec3(0.0), vec3(24.0));
+                    if (allow_glint) {
+                        const uint gslot = atomicAdd(sh_glint_cnt, 1u);
+                        if (gslot < 32u) {
+                            sh_glint_idx[gslot] = slot;
+                        }
+                    }
                 }
             }
         }
     }
     barrier();
 
+    // Keep contiguous 8x4 per-warp spatial locality for G-Buffer fetches, BVH traversal, and
+    // HashGrid cache lines; warp-aligned 8x4 checkerboard below achieves 100% Candidate-2 coherence
+    // without scattering lanes across stride-2 rows.
     const uvec2 px = gl_GlobalInvocationID.xy;
     if (px.x < u.dims.x && px.y < u.dims.y) {
         const uint idx = px.y * u.dims.x + px.x;
@@ -571,12 +586,14 @@ void main() {
 
             // =====================================================================
             // 1. Diffuse 1st-Bounce Multi-Bounce Path
-            //    Low/Med: 1 spp + ReSTIR GI; High: checkerboard 2-cand Initial RIS (1.5 avg spp,
-            //    shared across all 4 neighbors in Spatial ReSTIR GI -> same quality, -25% rays!)
+            //    Low/Med: 1 spp + ReSTIR GI; High: workgroup-uniform 8x8 temporal checkerboard
+            //    2-cand Initial RIS (1.5 avg spp, 100% coherent across ALL 64 threads of the
+            //    workgroup -> zero warp divergence, zero final barrier() stall, and 100%
+            //    contiguous 8x4 spatial cache & BVH ray locality!).
             // =====================================================================
+            const uint wg_parity = (gl_WorkGroupID.x ^ gl_WorkGroupID.y ^ frame_idx) & 1u;
             const bool high_extra_cand =
-                ((u.params0.x & kPtFlagTwoCandDiffRis) != 0u) &&
-                (((px.x ^ px.y ^ frame_idx) & 1u) == 0u);
+                ((u.params0.x & kPtFlagTwoCandDiffRis) != 0u) && (wg_parity == 0u);
             const uint num_diff_cands = high_extra_cand ? 2u : 1u;
             PtGiReservoir res;
             res.s.pos_ws = vec3(0.0);
@@ -608,7 +625,7 @@ void main() {
                     const vec3 Lo = pt_compress_firefly(
                         shade_bounce_hit(P_hit, N_hit, D_diff, hit_t, alb_hit, em_hit,
                                          L0_dir, D0_col, fog_sky_col, cam_pos, false,
-                                         true, hit_backface, h_hit),
+                                         (ci_cand == 0u || hit_t < 16.0), hit_backface, h_hit),
                         u.tunings1.x);
                     cand.pos_ws = P_hit;
                     cand.nrm_ws = N_hit;
@@ -662,7 +679,7 @@ void main() {
             //    Skip matte cloth/clay/stone where Fresnel F_spec < 1.5% -> saves ~35-45% spec rays!
             // =====================================================================
             const bool do_spec_checker = ((u.params0.x & kPtFlagCheckerSpec) != 0u);
-            const bool spec_parity_ok = !do_spec_checker || (((px.x + px.y + frame_idx) & 1u) == 0u);
+            const bool spec_parity_ok = !do_spec_checker || (wg_parity == 0u);
             // Bloodborne GBuffer0 (`tex_g0`) stores sqrt(F0) in UNORM -> F0 = tex_spec^2.
             const vec3 tex_spec = max(textureLod(sampler2D(tex_g0, samp_point), uv, 0.0).rgb, vec3(0.0));
             const float f0_peak = max(tex_spec.r, max(tex_spec.g, tex_spec.b));
@@ -689,7 +706,9 @@ void main() {
                 float s_t;
                 uint s_ci, s_pi;
                 vec2 s_bary;
-                if (trace_scene_ray(P_orig, R_ws, max(u.tunings0.x, 96.0), s_t, s_ci, s_pi, s_bary)) {
+                const float spec_max_t =
+                    mix(max(u.tunings0.x, 96.0), 32.0, smoothstep(0.30, 0.70, rough));
+                if (trace_scene_ray(P_orig, R_ws, spec_max_t, s_t, s_ci, s_pi, s_bary)) {
                     const vec3 P_hit = P_orig + R_ws * s_t;
                     vec3 N_hit, alb_hit, em_hit;
                     bool s_backface = false;

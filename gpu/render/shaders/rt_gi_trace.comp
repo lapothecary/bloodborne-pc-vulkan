@@ -176,7 +176,7 @@ bool rt_candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, flo
     const RtGpuMaterialEntry mat = materials[m.material_id];
     const uint diff_slot = rt_mat_tex_slot(mat, 0u);
     const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
-    const uint safe_slot = (diff_slot < 16384u) ? diff_slot : 0u;
+    const uint safe_slot = (diff_slot < 32768u) ? diff_slot : 0u;
     const vec2 uv_c = rt_xform_uv(mat.uv_scale01.xy, uv0);
     const float mip_lod = clamp(log2(max(cand_t, 1.0)) * 0.75, 0.0, 4.0);
     const float tex_a = textureLod(
@@ -490,7 +490,7 @@ void main() {
                             const RtGpuMaterialEntry mat = materials[m.material_id];
                             const uint diff_slot = rt_mat_tex_slot(mat, 0u);
                             const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
-                            if (diff_slot < 16384u) {
+                            if (diff_slot < 32768u) {
                                 const vec2 uv_h = rt_xform_uv(mat.uv_scale01.xy, hs.uv0);
                                 const float mip_h = clamp(2.0 + log2(max(hit_t, 1.0)), 2.0, 5.0);
                                 const vec3 raw_alb = textureLod(

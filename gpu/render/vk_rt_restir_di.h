@@ -59,6 +59,8 @@ struct RtRestirDiFrameInputs {
     vk::ImageLayout g0_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
     vk::ImageView g2_view{};
     vk::ImageLayout g2_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::ImageView obj_motion_view{};
+    vk::ImageLayout obj_motion_layout{vk::ImageLayout::eGeneral};
     const VkClusteredLightPass* clustered_lights{nullptr};
     CameraMotion::SsrCameraSnapshot cam{};
     float intensity{1.0f};

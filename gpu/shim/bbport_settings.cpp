@@ -2027,7 +2027,9 @@ bool TemporalMotionNeeded() noexcept {
     const auto& v = Get();
     return EffectiveUpscaler() != UpscalerOff ||
            v.aa_mode.load(std::memory_order_relaxed) == AaSmaaT2x ||
-           EffectiveFrameGen() != FrameGenOff;
+           EffectiveFrameGen() != FrameGenOff ||
+           EffectiveRtPathTracerMode() > 0 ||
+           EffectiveRtRestirDiMode() > 0;
 }
 
 void SetNativePostFxPipelineAvailable(bool available) noexcept {

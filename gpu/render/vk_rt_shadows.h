@@ -186,6 +186,8 @@ private:
     bool EnsureInitialized();
     bool EnsurePipelines();
     bool EnsureTargets(u32 width, u32 height);
+    bool EnsureLocalTargets(u32 width, u32 height);
+    void ReleaseLocalTargets();
     bool EnsureFallbackSet2();
 
     [[nodiscard]] OwnedBuffer CreateOwnedBuffer(u64 size_bytes, vk::BufferUsageFlags usage,

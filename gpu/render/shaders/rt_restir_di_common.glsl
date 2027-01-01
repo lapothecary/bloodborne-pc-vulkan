@@ -34,6 +34,7 @@ const uint kUboFlagSkipRayQuery    = 1u << 7u;
 const uint kUboFlagSkipTemporal    = 1u << 8u;
 const uint kUboFlagSkipSpatial     = 1u << 9u;
 const uint kUboFlagSkipAtrous      = 1u << 10u;
+const uint kUboFlagHasObjMotion    = 1u << 11u;
 
 const uint kEmissiveFlagSphere     = 1u << 0u;
 const uint kEmissiveFlagTwoSided   = 1u << 4u;

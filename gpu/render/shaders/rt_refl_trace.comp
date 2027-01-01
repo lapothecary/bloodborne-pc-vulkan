@@ -243,7 +243,7 @@ bool candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, float 
     const RtGpuMaterialEntry mat = materials[m.material_id];
     const uint diff_slot = rt_mat_tex_slot(mat, 0u);
     const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
-    const uint safe_slot = (diff_slot < 16384u) ? diff_slot : 0u;
+    const uint safe_slot = (diff_slot < 32768u) ? diff_slot : 0u;
     const vec2 uv = rt_xform_uv(mat.uv_scale01.xy, uv0);
     const float alpha = textureLod(
         sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],

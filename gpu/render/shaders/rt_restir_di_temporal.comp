@@ -15,6 +15,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 const uint kUboFlagHistValid    = 1u << 4u;
 const uint kUboFlagSkipTemporal = 1u << 8u;
+const uint kUboFlagHasObjMotion = 1u << 11u;
 
 layout(set = 0, binding = 0, std140) uniform RtRestirDiUbo {
     vec4 cur_inv_view_row0;
@@ -46,6 +47,7 @@ layout(set = 0, binding = 6) uniform utexture2D tex_prev_gbuf;  // R32Uint (z16|
 layout(set = 0, binding = 7) uniform sampler samp_point;
 layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D dst_diff_hist;
 layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D dst_spec_hist;
+layout(set = 0, binding = 10) uniform utexture2D tex_obj_motion;
 
 vec3 oct_decode(vec2 f) {
     vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
@@ -186,7 +188,33 @@ void main() {
         if (prev_v.z > 0.05) {
             const vec2 prev_ndc =
                 vec2(prev_v.x * u.prev_proj.x, prev_v.y * u.prev_proj.y) / prev_v.z;
-            const vec2 prev_uv = prev_ndc * 0.5 + 0.5 + u.jitter_params.zw;
+            vec2 prev_uv = prev_ndc * 0.5 + 0.5 + u.jitter_params.zw;
+            bool is_dynamic = false;
+            if ((u.ctrl0.x & kUboFlagHasObjMotion) != 0u) {
+                const uvec2 obj_raw =
+                    textureLod(usampler2D(tex_obj_motion, samp_point), uv, 0.0).rg;
+                const float obj_depth = uintBitsToFloat(obj_raw.y);
+                const float d_c = u.cur_proj.z + u.cur_proj.w / max(z_c, 0.01);
+                const float depth_thresh = max(1e-5, (u.cur_proj.z - d_c) * 0.025);
+                if (obj_depth >= 0.0 && abs(obj_depth - d_c) < depth_thresh) {
+                    const vec2 obj_mv = unpackHalf2x16(obj_raw.x);
+                    if (!any(isnan(obj_mv)) && !any(isinf(obj_mv))) {
+                        const vec2 cam_mv_px =
+                            (prev_uv - u.jitter_params.zw - (uv - u.jitter_params.xy)) /
+                            max(u.inv_dims.zw, vec2(1e-6));
+                        const float self_len = length(obj_mv - cam_mv_px);
+                        if (self_len <= 64.0) {
+                            const vec2 cand_uv = uv + obj_mv * u.inv_dims.zw +
+                                                 u.jitter_params.zw - u.jitter_params.xy;
+                            if (all(greaterThanEqual(cand_uv, vec2(0.0))) &&
+                                all(lessThan(cand_uv, vec2(1.0)))) {
+                                prev_uv = cand_uv;
+                                is_dynamic = (self_len > 0.35);
+                            }
+                        }
+                    }
+                }
+            }
             if (prev_uv.x > 0.002 && prev_uv.x < 0.998 &&
                 prev_uv.y > 0.002 && prev_uv.y < 0.998) {
                 const vec2 pcoord = prev_uv * vec2(u.dims.xy) - 0.5;
@@ -207,6 +235,8 @@ void main() {
                 vec3 hs_acc = vec3(0.0);
                 float len_acc = 0.0;
                 float w_acc = 0.0;
+                const float max_rel_dz = is_dynamic ? 0.15 : 0.10;
+                const float min_nd = is_dynamic ? 0.60 : 0.70;
 
                 for (int i = 0; i < 4; ++i) {
                     const vec2 puv = (vec2(pts[i]) + 0.5) * u.inv_dims.xy;
@@ -218,7 +248,7 @@ void main() {
                     }
                     const float rel_dz = abs(z_p - prev_v.z) / max(prev_v.z, 0.25);
                     const float nd = max(dot(N_c, N_p), 0.0);
-                    if (rel_dz > 0.10 || nd < 0.70) {
+                    if (rel_dz > max_rel_dz || nd < min_nd) {
                         continue;
                     }
                     const vec4 prev_d4 = textureLod(sampler2D(tex_prev_diff, samp_point), puv, 0.0);
@@ -257,8 +287,8 @@ void main() {
                         prev_s *= 0.65;
                     }
 
-                    const float max_hist_d = 16.0;
-                    const float max_hist_s = 10.0;
+                    const float max_hist_d = is_dynamic ? 4.0 : 16.0;
+                    const float max_hist_s = is_dynamic ? 3.0 : 10.0;
                     out_len = min(prev_len + 1.0, max_hist_d);
                     const float alpha_d = max(1.0 / out_len, 1.0 / max_hist_d);
                     const float alpha_s = max(1.0 / min(out_len, max_hist_s), 1.0 / max_hist_s);
