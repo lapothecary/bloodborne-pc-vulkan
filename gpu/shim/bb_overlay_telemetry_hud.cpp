@@ -2342,6 +2342,18 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                     static_cast<double>(rt_pt.vram_bytes) / (1024.0 * 1024.0));
                 hud_text += pt_line;
             }
+            if (BbStats::dlss_rr_active.load(std::memory_order_relaxed)) {
+                char rr_line[160];
+                const int rrp = BbStats::dlss_rr_preset_used.load(std::memory_order_relaxed);
+                const char* rrp_s = rrp == 6 ? "F(RR2)" : (rrp == 5 ? "E" : (rrp == 4 ? "D" : "Auto"));
+                std::snprintf(
+                    rr_line, sizeof(rr_line),
+                    "DLSS Ray Reconstruction: Active (Preset %s | Guides %.1f MiB)\n",
+                    rrp_s,
+                    double(BbStats::dlss_rr_guide_vram_bytes.load(std::memory_order_relaxed)) /
+                        (1024.0 * 1024.0));
+                hud_text += rr_line;
+            }
         }
         static const bool explicit_hud_file = [] {
             const char* e = std::getenv("BB_HUD_FILE");
@@ -5058,14 +5070,13 @@ void FpsCounter() {
                : aa_mode == BbSettings::AaSmaa                 ? "SMAA 1x"
                : s.effects[4].load(std::memory_order_relaxed)  ? "FXAA"
                                                                : "Off");
-    char upscaler_str[48];
+    char upscaler_str[56];
+    const bool rr_on = (eff_up == BbSettings::UpscalerDlss) &&
+                       BbStats::dlss_rr_active.load(std::memory_order_relaxed);
     const bool rcas_on = s.sharpen.load(std::memory_order_relaxed) &&
                          s.sharpness.load(std::memory_order_relaxed) > 0.01f;
-    if (rcas_on) {
-        std::snprintf(upscaler_str, sizeof(upscaler_str), "%s+RCAS", base_aa_str);
-    } else {
-        std::snprintf(upscaler_str, sizeof(upscaler_str), "%s", base_aa_str);
-    }
+    std::snprintf(upscaler_str, sizeof(upscaler_str), "%s%s%s", base_aa_str,
+                  rr_on ? "+RR" : "", rcas_on ? "+RCAS" : "");
 
     const bool xray = s.show_additional_debug.load(std::memory_order_relaxed);
     ImGui::SetWindowFontScale(0.82f);

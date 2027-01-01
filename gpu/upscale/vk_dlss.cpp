@@ -179,10 +179,12 @@ struct Dlss::Impl {
     std::vector<std::string> instance_extensions, device_extensions;
     std::optional<FeatureDesc> feature;
     std::optional<FgFeatureDesc> fg_feature;
-    std::string problem, fg_problem;
+    std::optional<RrFeatureDesc> rr_feature;
+    std::string problem, fg_problem, rr_problem;
     bool eligible{true}, instance_ready{}, device_ready{}, initialized{}, available{};
     bool fg_available{};
     u32 fg_max_multi_frame{};
+    bool rr_available{};
     mutable std::mutex init_mutex;
     std::atomic<bool> init_done{false};
     std::jthread init_thread;
@@ -198,10 +200,11 @@ struct Dlss::Impl {
     }
 
     void Disable(std::string_view reason) {
-        eligible = available = fg_available = false;
+        eligible = available = fg_available = rr_available = false;
         fg_max_multi_frame = 0;
         problem = reason;
         fg_problem = reason;
+        rr_problem = reason;
         std::printf("DLSS: unavailable (%.*s)\n", int(reason.size()), reason.data());
     }
 };
@@ -442,6 +445,10 @@ void Dlss::Initialize(vk::Instance instance, vk::PhysicalDevice physical, vk::De
             BbSettings::ConfigureDlssgSupport(
                 false, 0,
                 impl->problem.empty() ? "DLSS-G requires NVIDIA RTX 40+ GPU" : impl->problem.c_str());
+            BbSettings::ConfigureDlssRrSupport(
+                false,
+                impl->problem.empty() ? "DLSS Ray Reconstruction requires NVIDIA RTX GPU"
+                                      : impl->problem.c_str());
         }
         return;
     }
@@ -454,6 +461,7 @@ void Dlss::Initialize(vk::Instance instance, vk::PhysicalDevice physical, vk::De
             p->Disable("NVIDIA NGX initialization failed (update the GPU driver)");
             BbSettings::ConfigureDlssSupport(false, p->problem.c_str());
             BbSettings::ConfigureDlssgSupport(false, 0, p->problem.c_str());
+            BbSettings::ConfigureDlssRrSupport(false, p->problem.c_str());
         } else {
             p->available = true;
             std::printf("DLSS: ready\n");
@@ -475,6 +483,21 @@ void Dlss::Initialize(vk::Instance instance, vk::PhysicalDevice physical, vk::De
             } else {
                 p->fg_problem = "DLSS bridge ABI 1 does not support DLSS-G";
                 BbSettings::ConfigureDlssgSupport(false, 0, p->fg_problem.c_str());
+            }
+            if (p->api->abi >= 3 && p->api->RrAvailable) {
+                if (p->api->RrAvailable()) {
+                    p->rr_available = true;
+                    p->rr_problem.clear();
+                    std::printf("DLSS-RR: ready (Ray Reconstruction Transformer)\n");
+                    BbSettings::ConfigureDlssRrSupport(true, "");
+                } else {
+                    p->rr_problem =
+                        "DLSS Ray Reconstruction requires NVIDIA RTX GPU, driver support, and DLSS-D runtime";
+                    BbSettings::ConfigureDlssRrSupport(false, p->rr_problem.c_str());
+                }
+            } else {
+                p->rr_problem = "DLSS bridge ABI < 3 does not support DLSS Ray Reconstruction";
+                BbSettings::ConfigureDlssRrSupport(false, p->rr_problem.c_str());
             }
         }
         p->init_done.store(true, std::memory_order_release);
@@ -506,6 +529,11 @@ u32 Dlss::FgMaxMultiFrame() const {
     return impl->fg_available ? impl->fg_max_multi_frame : 0u;
 }
 
+bool Dlss::RrAvailable() const {
+    impl->WaitInit();
+    return impl->rr_available;
+}
+
 std::string Dlss::Problem() const {
     impl->WaitInit();
     return impl->problem;
@@ -514,6 +542,11 @@ std::string Dlss::Problem() const {
 std::string Dlss::FgProblem() const {
     impl->WaitInit();
     return impl->fg_problem;
+}
+
+std::string Dlss::RrProblem() const {
+    impl->WaitInit();
+    return impl->rr_problem;
 }
 
 bool Dlss::HasFeature(const FeatureDesc& desc) const {
@@ -656,6 +689,86 @@ void Dlss::ReleaseFgFeature() {
     }
 }
 
+bool Dlss::HasRrFeature(const RrFeatureDesc& desc) const {
+    return impl->rr_feature && *impl->rr_feature == desc;
+}
+
+bool Dlss::CreateRrFeature(vk::CommandBuffer command, const RrFeatureDesc& desc) {
+    impl->WaitInit();
+    if (!impl->rr_available || !impl->api || impl->api->abi < 3 || !impl->api->RrCreate) {
+        return false;
+    }
+    impl->rr_feature.reset();
+    BbDlssRrFeature feature{desc.input_width,
+                            desc.input_height,
+                            desc.output_width,
+                            desc.output_height,
+                            desc.quality,
+                            0,
+                            static_cast<uint32_t>(std::max(0, desc.preset)),
+                            desc.hdr ? 1 : 0,
+                            desc.roughness_packed ? 1 : 0};
+    if (!impl->api->RrCreate(command, &feature)) {
+        if (desc.preset != 0) {
+            feature.preset = 0;
+            if (!impl->api->RrCreate(command, &feature)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    impl->rr_feature = desc;
+    const char* preset_lbl = feature.preset == 6   ? "RR2 F"
+                             : feature.preset == 5 ? "Transformer E"
+                             : feature.preset == 4 ? "Transformer D"
+                                                   : "Auto/Transformer";
+    std::printf("Upscaler: DLSS-RR feature %ux%u -> %ux%u (quality %d, preset %u %s)\n",
+                desc.input_width, desc.input_height, desc.output_width, desc.output_height,
+                desc.quality, feature.preset, preset_lbl);
+    return true;
+}
+
+bool Dlss::EvaluateRr(vk::CommandBuffer command, const RrFrame& frame) {
+    if (!impl->rr_available || !impl->rr_feature || !impl->api || impl->api->abi < 3 ||
+        !impl->api->RrEvaluate) {
+        return false;
+    }
+    BbDlssRrEvaluate parameters{};
+    parameters.color = ToDlssImage(frame.color);
+    parameters.depth = ToDlssImage(frame.depth);
+    parameters.motion = ToDlssImage(frame.motion);
+    parameters.diffuse_albedo = ToDlssImage(frame.diffuse_albedo);
+    parameters.specular_albedo = ToDlssImage(frame.specular_albedo);
+    parameters.normals = ToDlssImage(frame.normals);
+    if (frame.roughness.image) {
+        parameters.roughness = ToDlssImage(frame.roughness);
+    }
+    if (frame.specular_hit_distance.image) {
+        parameters.specular_hit_distance = ToDlssImage(frame.specular_hit_distance);
+    }
+    parameters.output = ToDlssImage(frame.output);
+    parameters.jitter_x = frame.jitter_x;
+    parameters.jitter_y = frame.jitter_y;
+    parameters.reset = frame.reset ? 1 : 0;
+    parameters.frame_ms = frame.frame_ms;
+    parameters.has_matrices = frame.has_matrices ? 1 : 0;
+    if (frame.has_matrices) {
+        std::memcpy(parameters.world_to_view, frame.world_to_view.data(),
+                    sizeof(parameters.world_to_view));
+        std::memcpy(parameters.view_to_clip, frame.view_to_clip.data(),
+                    sizeof(parameters.view_to_clip));
+    }
+    return impl->api->RrEvaluate(command, &parameters) != 0;
+}
+
+void Dlss::ReleaseRrFeature() {
+    impl->rr_feature.reset();
+    if (impl->api && impl->api->abi >= 3 && impl->api->RrRelease) {
+        impl->api->RrRelease();
+    }
+}
+
 void Dlss::Shutdown() {
     {
         std::scoped_lock lk{impl->init_mutex};
@@ -666,8 +779,10 @@ void Dlss::Shutdown() {
     impl->available = false;
     impl->fg_available = false;
     impl->fg_max_multi_frame = 0;
+    impl->rr_available = false;
     impl->feature.reset();
     impl->fg_feature.reset();
+    impl->rr_feature.reset();
     if (impl->api && impl->initialized) {
         impl->api->Shutdown();
         impl->initialized = false;
@@ -699,10 +814,16 @@ bool Dlss::FgAvailable() const {
 u32 Dlss::FgMaxMultiFrame() const {
     return 0;
 }
+bool Dlss::RrAvailable() const {
+    return false;
+}
 std::string Dlss::Problem() const {
     return {};
 }
 std::string Dlss::FgProblem() const {
+    return {};
+}
+std::string Dlss::RrProblem() const {
     return {};
 }
 bool Dlss::HasFeature(const FeatureDesc&) const {
@@ -725,6 +846,16 @@ bool Dlss::EvaluateFg(vk::CommandBuffer, const FgFrame&) {
     return false;
 }
 void Dlss::ReleaseFgFeature() {}
+bool Dlss::HasRrFeature(const RrFeatureDesc&) const {
+    return false;
+}
+bool Dlss::CreateRrFeature(vk::CommandBuffer, const RrFeatureDesc&) {
+    return false;
+}
+bool Dlss::EvaluateRr(vk::CommandBuffer, const RrFrame&) {
+    return false;
+}
+void Dlss::ReleaseRrFeature() {}
 
 #endif
 

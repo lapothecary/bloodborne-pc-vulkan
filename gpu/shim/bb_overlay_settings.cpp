@@ -1098,6 +1098,29 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
             "трассировка пути (ReSTIR DI + многоотскоковый ReSTIR GI + 3D Radiance Hash Grid + GGX "
             "отражения + физическое Солнце/Луна + 0% запечки). Пользовательский: ручная настройка."));
     }
+    if (s.dlss_rr_supported.load(std::memory_order_acquire)) {
+        bool rr_on = s.dlss_ray_reconstruction.load(std::memory_order_relaxed);
+        const bool rr_live = BbStats::dlss_rr_active.load(std::memory_order_relaxed);
+        const bool dlss_on = BbSettings::EffectiveUpscaler() == BbSettings::UpscalerDlss;
+        const char* rr_lbl =
+            rr_live ? BbSettings::MenuText("DLSS Ray Reconstruction (Active)",
+                                           "DLSS Ray Reconstruction (Активно)")
+                    : (rr_on && !dlss_on
+                           ? BbSettings::MenuText("DLSS Ray Reconstruction (Needs DLSS/DLAA)",
+                                                  "DLSS Ray Reconstruction (Нужен DLSS/DLAA)")
+                           : BbSettings::MenuText("DLSS Ray Reconstruction",
+                                                  "DLSS Ray Reconstruction"));
+        if (ImGui::Checkbox(rr_lbl, &rr_on)) {
+            Store(s.dlss_ray_reconstruction, rr_on, true);
+        }
+        Hint(BbSettings::MenuText(
+            "NVIDIA DLSS 3.5 / 4 Transformer Ray Reconstruction (DLSS-D). Replaces handcrafted "
+            "denoisers with a unified neural denoiser + upscaler whenever DLSS/DLAA and Hybrid RT "
+            "or Path Tracing are active, sharpening reflections, contact shadows, and fine details.",
+            "NVIDIA DLSS 3.5 / 4 Transformer Ray Reconstruction (DLSS-D). Заменяет ручные шумодавы "
+            "единой нейросетью при активных DLSS/DLAA и Ray Tracing / Path Tracing — делает "
+            "отражения, тени и мелкие детали значительно чётче."));
+    }
     {
         const char* ao_labels[5] = {
             BbSettings::MenuText("Off", "Выкл"),
@@ -2951,6 +2974,28 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                         if (ImGui::SmallButton(BbSettings::MenuText("100%##pt100", "100%##pt100"))) {
                             BbSettings::SetRtPathTracerIntensity(1.0f);
                         }
+                    }
+                    if (s.dlss_rr_supported.load(std::memory_order_acquire)) {
+                        const int cur_rrp = BbSettings::EffectiveDlssRrPreset();
+                        int rrp_idx = (cur_rrp == 4) ? 1 : (cur_rrp == 5 ? 2 : (cur_rrp == 6 ? 3 : 0));
+                        const char* rrp_items[4] = {
+                            "Auto / Default (Latest Transformer)",
+                            "Preset D (Transformer)",
+                            "Preset E (Latest Transformer)",
+                            "Preset F (RR2 Model)",
+                        };
+                        if (ImGui::Combo("DLSS-RR Model Preset##rt", &rrp_idx, rrp_items, 4)) {
+                            static constexpr int kRrpVals[4] = {0, 4, 5, 6};
+                            Store(s.dlss_rr_preset, kRrpVals[rrp_idx], true);
+                        }
+                        const bool rr_live = BbStats::dlss_rr_active.load(std::memory_order_relaxed);
+                        const double rr_mib =
+                            double(BbStats::dlss_rr_guide_vram_bytes.load(std::memory_order_relaxed)) /
+                            (1024.0 * 1024.0);
+                        ImGui::TextDisabled("DLSS-RR: %s | Preset=%d | Guides VRAM: %.1f MiB",
+                                            rr_live ? "ACTIVE" : "Idle",
+                                            BbStats::dlss_rr_preset_used.load(std::memory_order_relaxed),
+                                            rr_mib);
                     }
                 }
             }

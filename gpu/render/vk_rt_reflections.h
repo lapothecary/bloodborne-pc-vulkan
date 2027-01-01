@@ -101,6 +101,8 @@ public:
     /// Current frame's denoised reflection view (`B10G11R11F` in `eShaderReadOnlyOptimal`) —
     /// also exposed as the clean Stage 3B Iter 2 hook point for forward water (`#93` `e3021062`).
     [[nodiscard]] vk::ImageView FinalReflView() const noexcept;
+    /// Current frame's reflection history view (`RGBA16F` in `eShaderReadOnlyOptimal`, `.a = world hit distance`).
+    [[nodiscard]] vk::ImageView SpecularHitDistView() const noexcept;
     [[nodiscard]] bool ExecutedThisFrame() const noexcept { return ran_this_frame_; }
 
     /// Exact live VRAM footprint across all owned RT Reflections images & buffers (`0 B` when Off).

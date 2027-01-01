@@ -643,6 +643,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.dream_fire_override = ParseDreamFireOverride(value);
     } else if (key == "dlss_preset") {
         v.dlss_preset = (i == 0 || i == 5 || i == 6 || (i >= 10 && i <= 13)) ? i : 11;
+    } else if (key == "dlss_ray_reconstruction" || key == "dlss_rr") {
+        v.dlss_ray_reconstruction = (i != 0);
+    } else if (key == "dlss_rr_preset") {
+        v.dlss_rr_preset = (i == 4 || i == 5 || i == 6) ? i : 0;
     } else if (key == "upscaler_mip_bias" || key == "dlss_mip_offset" || key == "dlss_mip_bias") {
         std::string lower = value;
         for (char& ch : lower) {
@@ -1678,6 +1682,8 @@ void Load() {
         {"BB_LOW_LATENCY", "low_latency"},
         {"BB_UPSCALER_MIP_BIAS", "upscaler_mip_bias"},
         {"BB_DLSS_MIP_OFFSET", "upscaler_mip_bias"},
+        {"BB_DLSS_RR", "dlss_ray_reconstruction"},
+        {"BB_DLSS_RR_PRESET", "dlss_rr_preset"},
         {"BB_AUDIO_MODE", "audio_mode"},
     };
     // Native Vulkan 1.3 PostFX is the default base renderer across all profiles (1:1 visual parity
@@ -1881,6 +1887,17 @@ void ConfigureDlssgSupport(bool available, int max_multi_frame, const char* prob
             }
         }
     }
+}
+
+void ConfigureDlssRrSupport(bool available, const char* problem) {
+    static std::mutex dlss_rr_cfg_mutex;
+    std::scoped_lock lk{dlss_rr_cfg_mutex};
+    auto& v = Get();
+    v.dlss_rr_supported.store(available, std::memory_order_release);
+    static std::string kept_rr;
+    kept_rr = problem ? problem : "";
+    v.dlss_rr_problem.store(available || kept_rr.empty() ? nullptr : kept_rr.c_str(),
+                            std::memory_order_release);
 }
 
 int EffectiveFrameGen() {
@@ -2184,6 +2201,10 @@ void Save() {
     put("moon_phase_override", MoonPhaseOverrideIniValue(v.moon_phase_override.load()));
     put("dream_fire_override", DreamFireOverrideIniValue(v.dream_fire_override.load()));
     put("dlss_preset", std::to_string(v.dlss_preset.load()));
+    put("dlss_ray_reconstruction", flag(v.dlss_ray_reconstruction.load()));
+    if (const int rrp = v.dlss_rr_preset.load(); rrp != 0) {
+        put("dlss_rr_preset", std::to_string(rrp));
+    }
     {
         const float mb = v.upscaler_mip_bias.load();
         put("upscaler_mip_bias",

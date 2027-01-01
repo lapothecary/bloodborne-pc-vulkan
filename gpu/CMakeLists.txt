@@ -491,6 +491,7 @@ add_own_shader(upscale/shaders/taa_sharpen.comp taa_sharpen_ldr_comp LDR_OUTPUT=
 add_own_shader(upscale/shaders/taa_sharpen.comp taa_sharpen_ldr_in_comp LDR_OUTPUT=1 LDR_INPUT=1)
 add_own_shader(upscale/shaders/fsr4_color.comp fsr4_decode_comp)
 add_own_shader(upscale/shaders/fsr4_color.comp fsr4_encode_comp ENCODE=1)
+add_own_shader(upscale/shaders/dlss_rr_guide_prep.comp dlss_rr_guide_prep_comp)
 add_own_shader(upscale/shaders/fsr4_reactive.comp fsr4_reactive_comp)
 # SMAA 1x Ultra / SMAA T2x for aa_mode=smaa / smaa_t2x (upscale/vk_smaa.cpp; third_party/smaa, MIT)
 # and native Vulkan FXAA 3.11 Quality for aa_mode=fxaa under NativePostFX.
@@ -1147,6 +1148,13 @@ target_include_directories(rt-path-tracer-test PRIVATE . shim ${SHADER_INCLUDE} 
 target_compile_options(rt-path-tracer-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
 target_link_libraries(rt-path-tracer-test PRIVATE bbgpu)
 add_dependencies(rt-path-tracer-test host_shaders)
+
+add_executable(dlss-rr-test EXCLUDE_FROM_ALL ../tests/test_dlss_rr.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(dlss-rr-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_compile_options(dlss-rr-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
+target_link_libraries(dlss-rr-test PRIVATE bbgpu)
+add_dependencies(dlss-rr-test host_shaders)
 
 add_executable(gpu-skinning-test EXCLUDE_FROM_ALL ../tests/test_gpu_skinning.cpp
     ../tests/test_gpu_runtime_stubs.cpp)

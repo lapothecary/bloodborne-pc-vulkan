@@ -1,0 +1,152 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage PT-4A (v1.3.9-beta): NVIDIA DLSS 3.5 / 4 Ray Reconstruction G-Buffer Guide Prep.
+//
+// Converts Bloodborne's live full-render-res G-Buffer into 100% NVIDIA DLSS-RR spec guide buffers:
+//   - dst_diff_albedo  (RGBA16F linear): Diffuse Albedo (sky = 0.5, 0.5, 0.5 per §3.4.1)
+//   - dst_spec_albedo  (RGBA16F linear): EnvBRDFApprox2(F0, roughness^2, NoV) (sky = 0 per §3.4.2 & App.)
+//   - dst_normal_rough (RGBA16F packed): xyz = World Normal [-1,1], w = Linear Roughness (sky = 0 per §3.4.3-4)
+//   - dst_spec_hit     (R16F world m):   World-space Specular Hit Distance (sky = 65504.0 per §3.4.9)
+//
+// Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/DLAA & HDR10 safe.
+#version 460
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D tex_depth;
+layout(set = 0, binding = 1) uniform texture2D tex_normal;
+layout(set = 0, binding = 2) uniform texture2D tex_mat;
+layout(set = 0, binding = 3) uniform texture2D tex_g0;
+layout(set = 0, binding = 4) uniform texture2D tex_g2;
+layout(set = 0, binding = 5) uniform texture2D tex_spec_hit;
+layout(set = 0, binding = 6) uniform sampler samp_point;
+layout(set = 0, binding = 7) uniform sampler samp_linear;
+
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D dst_diff_albedo;
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D dst_spec_albedo;
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D dst_normal_rough;
+layout(set = 0, binding = 11, r16f) uniform writeonly image2D dst_spec_hit;
+
+layout(push_constant) uniform GuidePrepPush {
+    vec4 inv_view_row0;
+    vec4 inv_view_row1;
+    vec4 inv_view_row2;
+    vec4 proj;
+    vec2 inv_res;
+    vec2 jitter;
+    uint width;
+    uint height;
+    uint flags; // bit0=HasSpecHitDist, bit1=HasSpecF0Tex
+    uint pad0;
+} pc;
+
+const uint kRrGuideFlagHasSpecHit = 1u << 0u;
+const uint kRrGuideFlagHasSpecF0  = 1u << 1u;
+
+float safe_linear_z(float d_raw) {
+    const float denom = min(d_raw - pc.proj.z, -1e-8);
+    return pc.proj.w / denom;
+}
+
+vec3 view_to_world_pos(vec3 pos_v) {
+    const vec4 pv = vec4(pos_v, 1.0);
+    return vec3(dot(pc.inv_view_row0, pv),
+                dot(pc.inv_view_row1, pv),
+                dot(pc.inv_view_row2, pv));
+}
+
+// Verbatim NVIDIA DLSS-RR Integration Guide Appendix (Ray Tracing Gems, Ch. 32) EnvBRDFApprox2.
+// Written with explicit row dot products to avoid any HLSL/GLSL matrix-order ambiguity.
+vec3 env_brdf_approx2(vec3 spec_f0, float alpha, float nov_in) {
+    const float NoV = abs(nov_in);
+    const vec4 X = vec4(1.0, NoV, NoV * NoV, NoV * NoV * NoV);
+    const vec4 Y = vec4(1.0, alpha, alpha * alpha, alpha * alpha * alpha);
+
+    // M1 * X.xy (row-major HLSL rows)
+    const vec2 m1_x = vec2(dot(vec2(0.99044, -1.28514), X.xy),
+                           dot(vec2(1.29678, -0.755907), X.xy));
+    // M2 * X.xyw
+    const vec3 m2_x = vec3(dot(vec3(1.0, 2.92338, 59.4188), X.xyw),
+                           dot(vec3(20.3225, -27.0302, 222.592), X.xyw),
+                           dot(vec3(121.563, 626.13, 316.627), X.xyw));
+    // M3 * X.xy
+    const vec2 m3_x = vec2(dot(vec2(0.0365463, 3.32707), X.xy),
+                           dot(vec2(9.0632, -9.04756), X.xy));
+    // M4 * X.xzw
+    const vec3 m4_x = vec3(dot(vec3(1.0, 3.59685, -1.36772), X.xzw),
+                           dot(vec3(9.04401, -16.3174, 9.22949), X.xzw),
+                           dot(vec3(5.56589, 19.7886, -20.2123), X.xzw));
+
+    const float denom_b = max(dot(m2_x, Y.xyw), 1e-6);
+    const float denom_s = max(dot(m4_x, Y.xyw), 1e-6);
+    float bias = dot(m1_x, Y.xy) / denom_b;
+    const float scale = dot(m3_x, Y.xy) / denom_s;
+    bias *= clamp(spec_f0.g * 50.0, 0.0, 1.0);
+    return spec_f0 * max(scale, 0.0) + vec3(max(bias, 0.0));
+}
+
+void main() {
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x >= pc.width || px.y >= pc.height) {
+        return;
+    }
+
+    const vec2 uv = (vec2(px) + 0.5) * pc.inv_res;
+    const float d_c = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
+
+    // Sky / far-plane pixels: exact NVIDIA DLSS-RR Integration Guide defaults (§3.4.1-4, §3.4.9).
+    if (!(d_c > 0.0 && d_c < 0.99995)) {
+        imageStore(dst_diff_albedo, ivec2(px), vec4(0.5, 0.5, 0.5, 1.0));
+        imageStore(dst_spec_albedo, ivec2(px), vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(dst_normal_rough, ivec2(px), vec4(0.0, 0.0, 0.0, 0.0));
+        imageStore(dst_spec_hit, ivec2(px), vec4(65504.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    const vec3 n_raw = textureLod(sampler2D(tex_normal, samp_point), uv, 0.0).rgb * 2.0 - 1.0;
+    const float n_len2 = dot(n_raw, n_raw);
+    const vec3 N_ws = (n_len2 > 1e-8) ? (n_raw * inversesqrt(n_len2)) : vec3(0.0, 1.0, 0.0);
+
+    const float gloss = clamp(textureLod(sampler2D(tex_mat, samp_point), uv, 0.0).x, 0.0, 1.0);
+    const float roughness = clamp(1.0 - gloss, 0.04, 1.0);
+
+    // Bloodborne RT2 (`tex_g0`) is bound via sRGB view -> already linear diffuse albedo.
+    const vec3 diff_albedo = clamp(textureLod(sampler2D(tex_g0, samp_point), uv, 0.0).rgb,
+                                   vec3(0.0), vec3(1.0));
+
+    // Bloodborne RT3 (`tex_g2`) stores sqrt(F0) in UNORM -> exact linear F0 = spec * spec.
+    vec3 f0 = vec3(0.04);
+    if ((pc.flags & kRrGuideFlagHasSpecF0) != 0u) {
+        const vec3 tex_spec = clamp(textureLod(sampler2D(tex_g2, samp_point), uv, 0.0).rgb,
+                                    vec3(0.0), vec3(1.0));
+        f0 = tex_spec * tex_spec;
+    }
+
+    const float z_c = safe_linear_z(d_c);
+    const vec2 ndc = (uv - pc.jitter) * 2.0 - 1.0;
+    const vec3 P_ws = view_to_world_pos(vec3(ndc.x * z_c / pc.proj.x,
+                                             ndc.y * z_c / pc.proj.y, z_c));
+    const vec3 cam_pos = vec3(pc.inv_view_row0.w, pc.inv_view_row1.w, pc.inv_view_row2.w);
+    const vec3 V_dir = cam_pos - P_ws;
+    const float v_len2 = dot(V_dir, V_dir);
+    const vec3 V_ws = (v_len2 > 1e-10) ? (V_dir * inversesqrt(v_len2)) : vec3(0.0, 0.0, 1.0);
+    const float NoV = clamp(dot(N_ws, V_ws), 0.001, 1.0);
+
+    const vec3 spec_albedo = clamp(env_brdf_approx2(f0, roughness * roughness, NoV),
+                                   vec3(0.0), vec3(1.0));
+
+    float hit_dist = 0.0;
+    if ((pc.flags & kRrGuideFlagHasSpecHit) != 0u && gloss >= 0.24) {
+        const float h_raw = textureLod(sampler2D(tex_spec_hit, samp_point), uv, 0.0).a;
+        if (h_raw > 0.001 && !isnan(h_raw) && !isinf(h_raw)) {
+            hit_dist = clamp(h_raw, 0.01, 65504.0);
+        }
+    }
+
+    imageStore(dst_diff_albedo, ivec2(px), vec4(diff_albedo, 1.0));
+    imageStore(dst_spec_albedo, ivec2(px), vec4(spec_albedo, 1.0));
+    imageStore(dst_normal_rough, ivec2(px), vec4(N_ws, roughness));
+    imageStore(dst_spec_hit, ivec2(px), vec4(hit_dist, 0.0, 0.0, 0.0));
+}

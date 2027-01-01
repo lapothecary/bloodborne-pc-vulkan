@@ -7016,6 +7016,47 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     last_begin_memo_hit = false;
                     begin_memo.valid = false;
                 }
+                // Stage PT-4A: Capture NVIDIA DLSS 3.5/4 Ray Reconstruction G-Buffer guide buffers
+                // while RT0..RT3 + Depth + optional Specular Hit Distance are live in read-only layout.
+                if (upscaler && upscaler->WantsDlssRr() && comp_img_count >= 3u &&
+                    comp_ps_imgs[0] && comp_ps_imgs[1] && native_ssr_inputs.normal_view &&
+                    native_ssr_inputs.gloss_view) {
+                    ensure_color_ro(comp_ps_imgs[0], comp_ps_layouts[0]);
+                    if (comp_ps_imgs[2]) {
+                        ensure_color_ro(comp_ps_imgs[2], comp_ps_layouts[2]);
+                    }
+                    for (u32 ci = 0u; ci < comp_img_count; ++ci) {
+                        if (!comp_ps_imgs[ci]) {
+                            continue;
+                        }
+                        if (comp_ps_imgs[ci] == native_ssr_inputs.normal_view) {
+                            native_ssr_inputs.normal_layout = comp_ps_layouts[ci];
+                        }
+                        if (comp_ps_imgs[ci] == native_ssr_inputs.gloss_view) {
+                            native_ssr_inputs.gloss_layout = comp_ps_layouts[ci];
+                        }
+                    }
+                    ensure_color_ro(native_ssr_inputs.normal_view, native_ssr_inputs.normal_layout,
+                                    native_ssr_inputs.img_ids[2], native_ssr_inputs.img_uids[2]);
+                    ensure_color_ro(native_ssr_inputs.gloss_view, native_ssr_inputs.gloss_layout,
+                                    native_ssr_inputs.img_ids[0], native_ssr_inputs.img_uids[0]);
+                    vk::ImageView rr_hit_view{};
+                    if (rt_path_tracer && rt_path_tracer->ExecutedThisFrame()) {
+                        rr_hit_view = rt_path_tracer->SpecularHitDistView();
+                    } else if (rt_reflections && rt_reflections->ExecutedThisFrame()) {
+                        rr_hit_view = rt_reflections->SpecularHitDistView();
+                    }
+                    const u32 rr_w = proxy_img ? proxy_w : cb0_img.info.size.width;
+                    const u32 rr_h = proxy_img ? proxy_h : cb0_img.info.size.height;
+                    upscaler->CaptureDlssRrGuides(
+                        comp_ps_imgs[1], comp_ps_layouts[1], native_ssr_inputs.normal_view,
+                        native_ssr_inputs.normal_layout, native_ssr_inputs.gloss_view,
+                        native_ssr_inputs.gloss_layout, comp_ps_imgs[0], comp_ps_layouts[0],
+                        comp_ps_imgs[2], comp_ps_layouts[2], rr_hit_view, rr_w, rr_h);
+                    InvalidateBoundGraphicsState();
+                    last_begin_memo_hit = false;
+                    begin_memo.valid = false;
+                }
                 native_ssr_inputs.valid = false;
             }
             if (volumetric_fog && state.color_attachments[0].image_view) {

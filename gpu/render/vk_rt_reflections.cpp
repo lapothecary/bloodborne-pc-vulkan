@@ -1536,6 +1536,12 @@ vk::ImageView VkRtReflectionsPass::FinalReflView() const noexcept {
     return (ran_this_frame_ && refl_raw_.view) ? *refl_raw_.view : vk::ImageView{};
 }
 
+vk::ImageView VkRtReflectionsPass::SpecularHitDistView() const noexcept {
+    const u32 cur_h = hist_slot_ & 1u;
+    return (ran_this_frame_ && refl_hist_[cur_h].view) ? *refl_hist_[cur_h].view
+                                                       : vk::ImageView{};
+}
+
 bool VkRtReflectionsPass::ComputeHistoryValid(const CameraMotion::SsrCameraSnapshot& cam, u32 width,
                                               u32 height, float out_reproject[12],
                                               float& out_cam_speed) noexcept {

@@ -135,6 +135,9 @@ public:
         const std::array<float, 12>& prev_inv_view,
         const std::array<float, 4>& prev_proj) noexcept;
     bool ComputeDlssgMatrices(DlssgMatrices& out) const noexcept;
+    /// Row-major left-multiply World -> View and View -> Clip (+Y up) matrices for NVIDIA DLSS-RR.
+    bool ComputeDlssRrMatrices(std::array<float, 16>& world_to_view,
+                               std::array<float, 16>& view_to_clip) const noexcept;
     /// bbport: the matrices and jitter of the motion of this frame, printed with an upscaler dump
     /// (BB_DUMP_TRIGGER) for offline checks of the vectors.
     void PrintState(int frame) const;

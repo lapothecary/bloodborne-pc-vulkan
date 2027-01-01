@@ -107,6 +107,12 @@ public:
         vk::ImageLayout fallback_depth_layout = vk::ImageLayout::eShaderReadOnlyOptimal);
 
     [[nodiscard]] bool ExecutedThisFrame() const noexcept { return ran_this_frame_; }
+    /// Current frame's specular history view (`RGBA16F` in `eShaderReadOnlyOptimal`, `.a = world hit distance`).
+    [[nodiscard]] vk::ImageView SpecularHitDistView() const noexcept {
+        const u32 cur_h = hist_slot_ & 1u;
+        return (ran_this_frame_ && spec_hist_[cur_h].view) ? *spec_hist_[cur_h].view
+                                                           : vk::ImageView{};
+    }
     [[nodiscard]] u64 TotalAllocatedVramBytes() const noexcept { return total_vram_bytes_; }
 
     /// Thread-safe telemetry snapshot for F9 HUD, Insert -> Developer Debug, and `ab_snapshots`.

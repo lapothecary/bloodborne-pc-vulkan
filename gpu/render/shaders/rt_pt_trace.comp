@@ -650,7 +650,7 @@ void main() {
             const float fres_est = om2 * om2 * om_nv;
             const float f_spec_peak =
                 f0_peak * f0_peak + (1.0 - f0_peak * f0_peak) * fres_est * (gloss_x * gloss_x);
-            const bool glossy_enough = (gloss_x >= u.tunings0.y) && (f_spec_peak >= 0.015);
+            const bool glossy_enough = (gloss_x >= u.tunings0.y) && (f_spec_peak >= 0.018);
             vec3 spec_rad = vec3(0.0);
             float spec_hit_t = 0.0;
 

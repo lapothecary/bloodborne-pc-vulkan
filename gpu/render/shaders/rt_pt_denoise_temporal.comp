@@ -228,10 +228,11 @@ void main() {
                         }
                     }
                 }
-                const vec3 s_min = max(s_mean - s_std * 2.4, vec3(0.0));
-                const vec3 s_max = s_mean + s_std * 2.4 + vec3(0.02);
+                const float s_box = mix(3.0, 2.2, gloss_c);
+                const vec3 s_min = max(s_mean - s_std * s_box, vec3(0.0));
+                const vec3 s_max = s_mean + s_std * s_box + vec3(0.025);
                 const vec3 h_s_clamped = clamp(h_spec, s_min, s_max);
-                const float spec_alpha = spec_skipped ? 0.06 : mix(0.11, 0.18, gloss_c);
+                const float spec_alpha = spec_skipped ? 0.055 : mix(0.075, 0.16, gloss_c);
                 out_spec = mix(h_s_clamped, cur_spec, spec_alpha);
             }
         }

@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define BBPORT_DLSS_BRIDGE_ABI 2
+#define BBPORT_DLSS_BRIDGE_ABI 3
 
 typedef void (*BbDlssLogFn)(int warning, const char* message);
 
@@ -96,6 +96,37 @@ typedef struct BbDlssFgEvaluate {
     float clip_to_lens_clip[16];
 } BbDlssFgEvaluate;
 
+typedef struct BbDlssRrFeature {
+    uint32_t input_width;
+    uint32_t input_height;
+    uint32_t output_width;
+    uint32_t output_height;
+    int32_t quality;          // 0 DLAA, 1 Quality, 2 Balanced, 3 Performance, 4 Ultra Performance
+    int32_t depth_inverted;   // 0 standard depth, 1 reversed depth
+    uint32_t preset;          // NVSDK_NGX_RayReconstruction_Hint_Render_Preset (0 Default, 4 D, 5 E, 6 F)
+    int32_t hdr;              // 1: linear HDR color, 0: tonemapped color
+    int32_t roughness_packed; // 1: roughness in normals.w (Packed), 0: separate roughness image
+} BbDlssRrFeature;
+
+typedef struct BbDlssRrEvaluate {
+    BbDlssImage color;                 // sampled, linear HDR noisy scene color
+    BbDlssImage depth;                 // sampled, hardware depth
+    BbDlssImage motion;                // sampled, render-resolution pixels, current to previous
+    BbDlssImage diffuse_albedo;        // sampled, linear diffuse albedo (non-sRGB)
+    BbDlssImage specular_albedo;       // sampled, linear specular albedo (EnvBRDFApprox2, non-sRGB)
+    BbDlssImage normals;               // sampled, world-space normals [-1,1] (+ roughness in .w if packed)
+    BbDlssImage roughness;             // optional sampled linear roughness (unused if roughness_packed=1)
+    BbDlssImage specular_hit_distance; // optional sampled world-space specular hit distance (R16F)
+    BbDlssImage output;                // storage, general layout
+    float jitter_x;
+    float jitter_y;
+    int32_t reset;
+    float frame_ms;
+    int32_t has_matrices;              // 1 if world_to_view & view_to_clip are populated
+    float world_to_view[16];           // Row-major left-multiply World -> View
+    float view_to_clip[16];            // Row-major left-multiply View -> Clip (+Y up)
+} BbDlssRrEvaluate;
+
 typedef struct BbDlssApi {
     uint32_t abi;
     // wchar_t paths (NGX's type): the directory with NVIDIA's DLSS library, and a writable data
@@ -121,6 +152,11 @@ typedef struct BbDlssApi {
     int32_t (*FgCreate)(VkCommandBuffer command, const BbDlssFgFeature* feature);
     int32_t (*FgEvaluate)(VkCommandBuffer command, const BbDlssFgEvaluate* evaluate);
     void (*FgRelease)(void);
+    // ABI 3 additions: DLSS-D Ray Reconstruction (NVSDK_NGX_Feature_RayReconstruction).
+    int32_t (*RrAvailable)(void);
+    int32_t (*RrCreate)(VkCommandBuffer command, const BbDlssRrFeature* feature);
+    int32_t (*RrEvaluate)(VkCommandBuffer command, const BbDlssRrEvaluate* evaluate);
+    void (*RrRelease)(void);
 } BbDlssApi;
 
 typedef const BbDlssApi* (*BbDlssGetApiFn)(void);

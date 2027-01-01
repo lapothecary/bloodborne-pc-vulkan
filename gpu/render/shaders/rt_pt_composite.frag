@@ -233,9 +233,13 @@ void main() {
     const float gloss_sq = gloss_x * gloss_x;
     const vec3 spec_fresnel = spec_sq + ((-spec_sq * fresnel + fresnel) * gloss_sq);
 
-    // Subtle dark-tunnel navigation floor (0.8% of albedo) so pitch-black unlit caves remain legible
+    // Subtle dark-tunnel navigation floor (0.8% of albedo) so pitch-black unlit caves remain legible.
+    // Smoothly blend matte/rough specular lobes (`gloss < 0.42`) into our silky-smooth ReSTIR GI
+    // irradiance so culling noisy 1-spp rough specular rays has zero seam & preserves full grazing Fresnel.
+    const float spec_traced_w = smoothstep(0.22, 0.42, gloss_x);
+    const vec3 eff_spec_rad = mix(diff_irrad * pc.bounce_intensity, spec_rad, spec_traced_w);
     const vec3 diff_contrib = albedo * (diff_irrad * pc.bounce_intensity + vec3(pc.dark_floor));
-    const vec3 spec_contrib = spec_fresnel * spec_rad;
+    const vec3 spec_contrib = spec_fresnel * eff_spec_rad;
     const vec3 final_hdr = max((diff_contrib + spec_contrib) * dist_fade, vec3(0.0));
 
     frag_color0 = vec4(final_hdr, 0.0);

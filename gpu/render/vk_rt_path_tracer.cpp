@@ -1068,7 +1068,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     ubo.params1[2] = kRtHashGridCapacityMask;
     ubo.params1[3] = (mode >= 2) ? 4u : 3u;
     ubo.tunings0[0] = (mode >= 3) ? 128.0f : ((mode == 2) ? 96.0f : 64.0f); // max_ray_dist_m
-    ubo.tunings0[1] = (mode >= 3) ? 0.15f : ((mode == 2) ? 0.20f : 0.26f);  // spec_gloss_min (culls matte cloth/clay)
+    ubo.tunings0[1] = (mode >= 3) ? 0.24f : ((mode == 2) ? 0.28f : 0.34f);  // spec_gloss_min (rough lobes blended into ReSTIR GI)
     ubo.tunings0[2] = 0.42f;                                                // calibrated Gothic sky
     ubo.tunings0[3] = (mode >= 2) ? 0.58f : 0.45f;                          // multi_bounce_gain
     ubo.tunings1[0] = 6.5f;                                                 // firefly_diff
@@ -1252,7 +1252,17 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     const vk::QueryPool qpool = slot.timing_pool ? *slot.timing_pool : vk::QueryPool{};
     const bool need_prime = !targets_primed_;
     targets_primed_ = true;
-    const u32 num_atrous = (mode == 1) ? 1u : 3u;
+    // Stage PT-4A synergy: while NVIDIA DLSS Ray Reconstruction is actively denoising the final
+    // frame at native output resolution, trim handcrafted A-Trous from 3 passes down to 1 light
+    // half-res cleanup pass (saves ~0.18 ms & avoids over-smoothing before Transformer RR).
+    static const u32 rr_atrous_override = []() -> u32 {
+        const char* env = std::getenv("BB_PT_RR_ATROUS");
+        if (env && env[0] == '3') return 3u;
+        return 1u;
+    }();
+    const bool rr_light_atrous = BbStats::dlss_rr_active.load(std::memory_order_relaxed) &&
+                                 in.debug_mode <= 1;
+    const u32 num_atrous = (mode == 1) ? 1u : (rr_light_atrous ? rr_atrous_override : 3u);
 
     const vk::Buffer st_h{slot.stats_buf.handle};
     const vk::Buffer res_w_h{gi_res_work_.handle};
@@ -1482,7 +1492,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
         if (qpool) cmd.writeTimestamp2(cs_st, qpool, 8u);
         cmd.bindPipeline(vk::PipelineBindPoint::eCompute, at_p);
 
-        const RtPathTracerAtrousPush at0_pc{1u, 0u, 1.35f, 0.95f};
+        const RtPathTracerAtrousPush at0_pc{1u, 0u, 1.35f, 1.85f};
         cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, at_pl, 0u, 1u, &at_ds[0], 0u, nullptr);
         cmd.pushConstants(at_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(at0_pc), &at0_pc);
         cmd.dispatch(gx, gy, 1u);
@@ -1500,7 +1510,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
             }};
             cmd.pipelineBarrier2({.imageMemoryBarrierCount = 4u, .pImageMemoryBarriers = ba1.data()});
 
-            const RtPathTracerAtrousPush at1_pc{2u, 1u, 1.15f, 0.80f};
+            const RtPathTracerAtrousPush at1_pc{2u, 1u, 1.15f, 1.45f};
             cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, at_pl, 0u, 1u, &at_ds[1], 0u, nullptr);
             cmd.pushConstants(at_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(at1_pc), &at1_pc);
             cmd.dispatch(gx, gy, 1u);
@@ -1517,7 +1527,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
             }};
             cmd.pipelineBarrier2({.imageMemoryBarrierCount = 4u, .pImageMemoryBarriers = ba2.data()});
 
-            const RtPathTracerAtrousPush at2_pc{4u, 2u, 0.95f, 0.65f};
+            const RtPathTracerAtrousPush at2_pc{4u, 2u, 0.95f, 1.10f};
             cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, at_pl, 0u, 1u, &at_ds[2], 0u, nullptr);
             cmd.pushConstants(at_pl, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(at2_pc), &at2_pc);
             cmd.dispatch(gx, gy, 1u);

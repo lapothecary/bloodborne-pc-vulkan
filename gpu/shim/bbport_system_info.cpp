@@ -18,6 +18,7 @@
 
 #include "bbport_frame_rate.h"
 #include "bbport_settings.h"
+#include "bbport_toggles.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -350,12 +351,18 @@ std::string FormatActiveUpscalerLabel() {
                : aa_mode == BbSettings::AaSmaa                ? "SMAA 1x"
                : s.effects[4].load(std::memory_order_relaxed) ? "FXAA"
                                                               : "Off");
+    const bool rr_on = (eff_up == BbSettings::UpscalerDlss) &&
+                       BbStats::dlss_rr_active.load(std::memory_order_relaxed);
     const bool rcas_on = s.sharpen.load(std::memory_order_relaxed) &&
                          s.sharpness.load(std::memory_order_relaxed) > 0.01f;
-    if (rcas_on) {
-        return std::string(base_aa_str) + " + RCAS";
+    std::string out(base_aa_str);
+    if (rr_on) {
+        out += " + RR";
     }
-    return std::string(base_aa_str);
+    if (rcas_on) {
+        out += " + RCAS";
+    }
+    return out;
 }
 
 namespace {
@@ -429,6 +436,7 @@ std::string BuildActiveSettingsLine() {
     const char* rt_sh_str = BbSettings::RtTierLogName(BbSettings::EffectiveRtShadowsMode());
     const char* rt_rf_str = BbSettings::RtTierLogName(BbSettings::EffectiveRtReflectionsMode());
     const char* rt_gi_str = BbSettings::RtTierLogName(BbSettings::EffectiveRtGiMode());
+    const char* dlss_rr_str = BbSettings::EffectiveDlssRrActive() ? "On" : "Off";
     const int vol_fog_mode = BbSettings::EffectiveVolumetricFogMode();
     const char* vol_fog_str = (vol_fog_mode >= 2) ? "Atmospheric" : (vol_fog_mode == 1 ? "Subtle" : "Off");
     const int ssr_mode = BbSettings::EffectiveSsrMode();
@@ -461,14 +469,14 @@ std::string BuildActiveSettingsLine() {
     const int voice_v = std::clamp(s.voice_volume.load(std::memory_order_relaxed), 0, 10);
     const int ui_sfx_on = s.ui_sfx.load(std::memory_order_relaxed) ? 1 : 0;
 
-    char buf[704];
+    char buf[720];
     std::snprintf(
         buf, sizeof(buf),
-        "Active Settings: %dx%d -> %dx%d (%s, %s, %s, LL %s) | Up: %s (%s, P=%d, Jit=%d, FG=%s, ObjMotion=%s) | "
+        "Active Settings: %dx%d -> %dx%d (%s, %s, %s, LL %s) | Up: %s (%s, P=%d, RR=%s, Jit=%d, FG=%s, ObjMotion=%s) | "
         "PostFX: %s (DoF=%d MB=%d/%d Bloom=%d%% Haze=%d Flick=%d CA=%d%%/%s) | "
         "AO=%s DynSh=%s RT=%s PT=%s RTSh=%s RTRefl=%s RTGI=%s VolFog=%s SSR=%s SSGI=%d%% PCSS=%d HDR=%s PL=%d/%d/%d/%d%% TQ=%d SQ=%d AF=%dx Cloth=%s | Vol(BGM=%d SE=%d V=%d UI=%d)",
         rw, rh, out.width, out.height, win_str, vsync_str, cap_str, ll_str, up_label.c_str(), preset_str,
-        dlss_p, jitter_on, fg_str, obj_motion_str, nat_pfx ? "Native" : "Yebis2", dof_on, mb_cam, mb_obj, bloom_pct,
+        dlss_p, dlss_rr_str, jitter_on, fg_str, obj_motion_str, nat_pfx ? "Native" : "Yebis2", dof_on, mb_cam, mb_obj, bloom_pct,
         haze_on, flick_on, ca_pct, ca_mode_str, ao_str, dyn_sh_str, rt_preset_str, rt_pt_str, rt_sh_str, rt_rf_str, rt_gi_str, vol_fog_str, ssr_str, ssgi_pct, pcss_on, hdr_buf,
         pl_pct, coop_pct, lant_pct, torch_pct, tq, sq, af, cloth_str,
         bgm_v, se_v, voice_v, ui_sfx_on);

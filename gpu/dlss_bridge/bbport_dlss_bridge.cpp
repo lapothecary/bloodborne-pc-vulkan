@@ -22,6 +22,7 @@
 #include <nvsdk_ngx_helpers_vk.h>
 #include <nvsdk_ngx_helpers_dlssg.h>
 #include <nvsdk_ngx_helpers_dlssg_vk.h>
+#include <nvsdk_ngx_helpers_dlssd_vk.h>
 
 namespace {
 
@@ -41,6 +42,7 @@ struct State {
     NVSDK_NGX_FeatureCommonInfo common{};
     NVSDK_NGX_FeatureDiscoveryInfo discovery{};
     NVSDK_NGX_FeatureDiscoveryInfo fg_discovery{};
+    NVSDK_NGX_FeatureDiscoveryInfo rr_discovery{};
     std::vector<VkExtensionProperties> instance_extensions;
     std::vector<VkExtensionProperties> device_extensions;
     NVSDK_NGX_Parameter* capabilities{};
@@ -50,12 +52,17 @@ struct State {
     NVSDK_NGX_Parameter* fg_parameters{};
     NVSDK_NGX_Handle* fg_feature{};
     BbDlssFgFeature fg_feature_desc{};
+    NVSDK_NGX_Parameter* rr_parameters{};
+    NVSDK_NGX_Handle* rr_feature{};
+    BbDlssRrFeature rr_feature_desc{};
     VkDevice device{};
     bool configured{};
     bool initialized{};
     bool fg_device_eligible{};
     bool fg_available{};
     uint32_t fg_max_multi_frame{};
+    bool rr_device_eligible{};
+    bool rr_available{};
 } state;
 
 void AppendUniqueExtensions(std::vector<VkExtensionProperties>& out, const VkExtensionProperties* list,
@@ -134,11 +141,14 @@ int32_t ConfigureEx(const wchar_t* const* dll_directories, uint32_t dll_director
     state.common.LoggingInfo = {NgxLog, NVSDK_NGX_LOGGING_LEVEL_OFF, false};
     state.discovery = MakeDiscovery(NVSDK_NGX_Feature_SuperSampling);
     state.fg_discovery = MakeDiscovery(NVSDK_NGX_Feature_FrameGeneration);
+    state.rr_discovery = MakeDiscovery(NVSDK_NGX_Feature_RayReconstruction);
     state.instance_extensions.clear();
     state.device_extensions.clear();
     state.fg_device_eligible = false;
     state.fg_available = false;
     state.fg_max_multi_frame = 0;
+    state.rr_device_eligible = false;
+    state.rr_available = false;
     state.configured = true;
     return 1;
 }
@@ -170,6 +180,17 @@ int32_t InstanceExtensions(uint32_t* count, const VkExtensionProperties** extens
         AppendUniqueExtensions(state.instance_extensions, fg_required, fg_count);
     } else {
         Log(0, "DLSS-G instance extension query skipped: 0x%08x", static_cast<unsigned>(fg_res));
+    }
+
+    // Non-fatal DLSS-RR instance extension query so DLSS-SR remains active if DLSS-D is missing.
+    uint32_t rr_count{};
+    VkExtensionProperties* rr_required{};
+    const auto rr_res = NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements(
+        &state.rr_discovery, &rr_count, &rr_required);
+    if (NVSDK_NGX_SUCCEED(rr_res)) {
+        AppendUniqueExtensions(state.instance_extensions, rr_required, rr_count);
+    } else {
+        Log(0, "DLSS-RR instance extension query skipped: 0x%08x", static_cast<unsigned>(rr_res));
     }
 
     *count = static_cast<uint32_t>(state.instance_extensions.size());
@@ -224,6 +245,29 @@ int32_t DeviceExtensions(VkInstance instance, VkPhysicalDevice physical, uint32_
     } else {
         Log(0, "DLSS-G unavailable on this GPU/driver (req 0x%08x, support 0x%x)",
             static_cast<unsigned>(fg_req_res), static_cast<unsigned>(fg_support.FeatureSupported));
+    }
+
+    // Query DLSS-RR device requirements non-fatally so DLSS-SR/FG keep working if DLSS-D is absent.
+    state.rr_device_eligible = false;
+    NVSDK_NGX_FeatureRequirement rr_support{};
+    const auto rr_req_res = NVSDK_NGX_VULKAN_GetFeatureRequirements(
+        instance, physical, &state.rr_discovery, &rr_support);
+    if (NVSDK_NGX_SUCCEED(rr_req_res) &&
+        rr_support.FeatureSupported == NVSDK_NGX_FeatureSupportResult_Supported) {
+        uint32_t rr_count{};
+        VkExtensionProperties* rr_required{};
+        const auto rr_ext_res = NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements(
+            instance, physical, &state.rr_discovery, &rr_count, &rr_required);
+        if (NVSDK_NGX_SUCCEED(rr_ext_res)) {
+            AppendUniqueExtensions(state.device_extensions, rr_required, rr_count);
+            state.rr_device_eligible = true;
+        } else {
+            Log(1, "DLSS-RR device extension query failed: 0x%08x",
+                static_cast<unsigned>(rr_ext_res));
+        }
+    } else {
+        Log(0, "DLSS-RR unavailable on this GPU/driver (req 0x%08x, support 0x%x)",
+            static_cast<unsigned>(rr_req_res), static_cast<unsigned>(rr_support.FeatureSupported));
     }
 
     *count = static_cast<uint32_t>(state.device_extensions.size());
@@ -286,6 +330,27 @@ int32_t Initialize(VkInstance instance, VkPhysicalDevice physical, VkDevice devi
                 static_cast<unsigned>(fg_init_result));
         }
     }
+
+    state.rr_available = false;
+    if (state.rr_device_eligible) {
+        int rr_avail{}, rr_needs_driver{}, rr_init_result{};
+        NVSDK_NGX_Parameter_GetI(state.capabilities,
+                                 NVSDK_NGX_Parameter_SuperSamplingDenoising_Available, &rr_avail);
+        NVSDK_NGX_Parameter_GetI(state.capabilities,
+                                 NVSDK_NGX_Parameter_SuperSamplingDenoising_NeedsUpdatedDriver,
+                                 &rr_needs_driver);
+        NVSDK_NGX_Parameter_GetI(state.capabilities,
+                                 NVSDK_NGX_Parameter_SuperSamplingDenoising_FeatureInitResult,
+                                 &rr_init_result);
+        if (rr_needs_driver) {
+            Log(1, "DLSS-RR needs a newer NVIDIA driver");
+        } else if (rr_avail) {
+            state.rr_available = true;
+        } else {
+            Log(0, "DLSS-RR capability disabled (available=%d, init=0x%08x)", rr_avail,
+                static_cast<unsigned>(rr_init_result));
+        }
+    }
     return 1;
 }
 
@@ -319,6 +384,22 @@ void FgReleaseLocked() {
 void FgRelease() {
     std::lock_guard lock(state.ngx_mutex);
     FgReleaseLocked();
+}
+
+void RrReleaseLocked() {
+    if (state.rr_feature) {
+        NVSDK_NGX_VULKAN_ReleaseFeature(state.rr_feature);
+        state.rr_feature = nullptr;
+    }
+    if (state.rr_parameters) {
+        NVSDK_NGX_VULKAN_DestroyParameters(state.rr_parameters);
+        state.rr_parameters = nullptr;
+    }
+}
+
+void RrRelease() {
+    std::lock_guard lock(state.ngx_mutex);
+    RrReleaseLocked();
 }
 
 int32_t CreateFeature(VkCommandBuffer command, const BbDlssFeature* desc) {
@@ -548,8 +629,129 @@ int32_t FgEvaluate(VkCommandBuffer command, const BbDlssFgEvaluate* evaluate) {
                : 0;
 }
 
+int32_t RrAvailable() {
+    std::lock_guard lock(state.ngx_mutex);
+    return state.rr_available ? 1 : 0;
+}
+
+int32_t RrCreate(VkCommandBuffer command, const BbDlssRrFeature* desc) {
+    std::lock_guard lock(state.ngx_mutex);
+    if (!state.initialized || !state.capabilities || !state.rr_available || !desc)
+        return 0;
+    RrReleaseLocked();
+    if (!Check("DLSS-RR parameter allocation",
+               NVSDK_NGX_VULKAN_AllocateParameters(&state.rr_parameters)))
+        return 0;
+    for (const char* key : {NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA,
+                            NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality,
+                            NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced,
+                            NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance,
+                            NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance,
+                            NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraQuality})
+        NVSDK_NGX_Parameter_SetUI(state.rr_parameters, key, desc->preset);
+
+    static constexpr std::array qualities{
+        NVSDK_NGX_PerfQuality_Value_DLAA, NVSDK_NGX_PerfQuality_Value_MaxQuality,
+        NVSDK_NGX_PerfQuality_Value_Balanced, NVSDK_NGX_PerfQuality_Value_MaxPerf,
+        NVSDK_NGX_PerfQuality_Value_UltraPerformance};
+
+    NVSDK_NGX_DLSSD_Create_Params settings{};
+    settings.InDenoiseMode = NVSDK_NGX_DLSS_Denoise_Mode_DLUnified;
+    settings.InRoughnessMode = desc->roughness_packed ? NVSDK_NGX_DLSS_Roughness_Mode_Packed
+                                                      : NVSDK_NGX_DLSS_Roughness_Mode_Unpacked;
+    settings.InUseHWDepth = NVSDK_NGX_DLSS_Depth_Type_HW;
+    settings.InWidth = desc->input_width;
+    settings.InHeight = desc->input_height;
+    settings.InTargetWidth = desc->output_width;
+    settings.InTargetHeight = desc->output_height;
+    settings.InPerfQualityValue = qualities[std::clamp(desc->quality, 0, 4)];
+    // Note: AutoExposure is intentionally omitted for DLSS-RR per NVIDIA DLSS-RR Integration Guide §3.7.
+    settings.InFeatureCreateFlags =
+        NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
+        (desc->depth_inverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0) |
+        (desc->hdr ? NVSDK_NGX_DLSS_Feature_Flags_IsHDR : 0);
+    settings.InEnableOutputSubrects = false;
+
+    const auto result = NGX_VULKAN_CREATE_DLSSD_EXT1(state.device, command, 1, 1, &state.rr_feature,
+                                                     state.rr_parameters, &settings);
+    if (!Check("DLSS-RR feature creation", result) || !state.rr_feature) {
+        state.rr_feature = nullptr;
+        return 0;
+    }
+    state.rr_feature_desc = *desc;
+    Log(0, "DLSS-RR %ux%u -> %ux%u, quality %d, preset %u, %s roughness%s", desc->input_width,
+        desc->input_height, desc->output_width, desc->output_height, desc->quality, desc->preset,
+        desc->roughness_packed ? "packed" : "unpacked", desc->hdr ? ", HDR input" : "");
+    return 1;
+}
+
+int32_t RrEvaluate(VkCommandBuffer command, const BbDlssRrEvaluate* evaluate) {
+    std::lock_guard lock(state.ngx_mutex);
+    if (!state.rr_feature || !state.rr_parameters || !evaluate)
+        return 0;
+
+    auto color = Wrap(evaluate->color, false);
+    auto depth = Wrap(evaluate->depth, false);
+    auto motion = Wrap(evaluate->motion, false);
+    auto diffuse_albedo = Wrap(evaluate->diffuse_albedo, false);
+    auto specular_albedo = Wrap(evaluate->specular_albedo, false);
+    auto normals = Wrap(evaluate->normals, false);
+    auto output = Wrap(evaluate->output, true);
+
+    NVSDK_NGX_Resource_VK roughness{};
+    const bool has_roughness = !state.rr_feature_desc.roughness_packed &&
+                               evaluate->roughness.image != VK_NULL_HANDLE;
+    if (has_roughness) {
+        roughness = Wrap(evaluate->roughness, false);
+    }
+
+    NVSDK_NGX_Resource_VK spec_hit{};
+    const bool has_spec_hit = evaluate->specular_hit_distance.image != VK_NULL_HANDLE;
+    if (has_spec_hit) {
+        spec_hit = Wrap(evaluate->specular_hit_distance, false);
+    }
+
+    float world_to_view[16]{};
+    float view_to_clip[16]{};
+    const bool has_mats = evaluate->has_matrices != 0;
+    if (has_mats) {
+        std::memcpy(world_to_view, evaluate->world_to_view, sizeof(world_to_view));
+        std::memcpy(view_to_clip, evaluate->view_to_clip, sizeof(view_to_clip));
+    }
+
+    NVSDK_NGX_VK_DLSSD_Eval_Params params{};
+    params.pInDiffuseAlbedo = &diffuse_albedo;
+    params.pInSpecularAlbedo = &specular_albedo;
+    params.pInNormals = &normals;
+    params.pInRoughness = has_roughness ? &roughness : nullptr;
+    params.pInColor = &color;
+    params.pInOutput = &output;
+    params.pInDepth = &depth;
+    params.pInMotionVectors = &motion;
+    params.pInSpecularHitDistance = has_spec_hit ? &spec_hit : nullptr;
+    params.pInWorldToViewMatrix = has_mats ? world_to_view : nullptr;
+    params.pInViewToClipMatrix = has_mats ? view_to_clip : nullptr;
+    params.InRenderSubrectDimensions = {state.rr_feature_desc.input_width,
+                                        state.rr_feature_desc.input_height};
+    params.InJitterOffsetX = evaluate->jitter_x;
+    params.InJitterOffsetY = evaluate->jitter_y;
+    params.InReset = evaluate->reset;
+    params.InMVScaleX = 1.0f;
+    params.InMVScaleY = 1.0f;
+    params.InPreExposure = 1.0f;
+    params.InExposureScale = 1.0f;
+    params.InFrameTimeDeltaInMsec = evaluate->frame_ms;
+
+    return Check("DLSS-RR evaluation",
+                 NGX_VULKAN_EVALUATE_DLSSD_EXT(command, state.rr_feature, state.rr_parameters,
+                                               &params))
+               ? 1
+               : 0;
+}
+
 void Shutdown() {
     std::lock_guard lock(state.ngx_mutex);
+    RrReleaseLocked();
     FgReleaseLocked();
     ReleaseFeatureLocked();
     if (state.capabilities) {
@@ -564,6 +766,8 @@ void Shutdown() {
     state.fg_available = false;
     state.fg_device_eligible = false;
     state.fg_max_multi_frame = 0;
+    state.rr_available = false;
+    state.rr_device_eligible = false;
 }
 
 const BbDlssApi api{BBPORT_DLSS_BRIDGE_ABI,
@@ -579,7 +783,11 @@ const BbDlssApi api{BBPORT_DLSS_BRIDGE_ABI,
                     FgAvailable,
                     FgCreate,
                     FgEvaluate,
-                    FgRelease};
+                    FgRelease,
+                    RrAvailable,
+                    RrCreate,
+                    RrEvaluate,
+                    RrRelease};
 
 } // namespace
 

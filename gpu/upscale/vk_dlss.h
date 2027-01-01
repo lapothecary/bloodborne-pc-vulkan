@@ -41,12 +41,14 @@ public:
     [[nodiscard]] bool Available() const;
     [[nodiscard]] bool FgAvailable() const;
     [[nodiscard]] u32 FgMaxMultiFrame() const;
+    [[nodiscard]] bool RrAvailable() const;
     /// Non-blocking boot check: true when NVIDIA RTX + NGX bridge/extensions are present
     /// (background `bb:DlssInit` may still be finalizing NGX initialization).
     [[nodiscard]] bool EligibleForBoot() const noexcept;
     /// Why DLSS cannot run on this system (empty when it can, or before device creation).
     [[nodiscard]] std::string Problem() const;
     [[nodiscard]] std::string FgProblem() const;
+    [[nodiscard]] std::string RrProblem() const;
 
     struct Resource {
         vk::Image image;
@@ -94,6 +96,23 @@ public:
         std::array<float, 16> camera_view_to_clip{}, clip_to_camera_view{}, clip_to_prev_clip{},
             prev_clip_to_clip{}, clip_to_lens_clip{};
     };
+    struct RrFeatureDesc {
+        u32 input_width, input_height, output_width, output_height;
+        int quality;
+        bool hdr;
+        int preset = 0; ///< NVSDK_NGX_RayReconstruction_Hint_Render_Preset: 0=Auto/Default, 4=D, 5=E, 6=F
+        bool roughness_packed = true;
+        bool operator==(const RrFeatureDesc&) const = default;
+    };
+    struct RrFrame {
+        Resource color, depth, motion, diffuse_albedo, specular_albedo, normals, roughness{},
+            specular_hit_distance{}, output;
+        float jitter_x{}, jitter_y{};
+        bool reset{};
+        float frame_ms{16.6f};
+        bool has_matrices{};
+        std::array<float, 16> world_to_view{}, view_to_clip{};
+    };
 
     /// DLSS quality mode for an output/render size ratio (0 DLAA .. 4 Ultra Performance).
     static int QualityForScale(float scale);
@@ -108,6 +127,12 @@ public:
     bool CreateFgFeature(vk::CommandBuffer command, const FgFeatureDesc& desc);
     bool EvaluateFg(vk::CommandBuffer command, const FgFrame& frame);
     void ReleaseFgFeature();
+
+    [[nodiscard]] bool HasRrFeature(const RrFeatureDesc& desc) const;
+    /// Records the DLSS-RR feature creation. The GPU must be done with any previous one.
+    bool CreateRrFeature(vk::CommandBuffer command, const RrFeatureDesc& desc);
+    bool EvaluateRr(vk::CommandBuffer command, const RrFrame& frame);
+    void ReleaseRrFeature();
 
 private:
     Dlss();

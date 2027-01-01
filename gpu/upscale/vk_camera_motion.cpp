@@ -372,6 +372,23 @@ bool CameraMotion::ComputeDlssgMatrices(DlssgMatrices& out) const noexcept {
     return out.valid;
 }
 
+bool CameraMotion::ComputeDlssRrMatrices(std::array<float, 16>& world_to_view,
+                                         std::array<float, 16>& view_to_clip) const noexcept {
+    if (!current.valid) {
+        world_to_view = {};
+        view_to_clip = {};
+        return false;
+    }
+    std::array<float, 16> pinv{};
+    if (!BuildProjPair(current.proj, view_to_clip, pinv)) {
+        world_to_view = {};
+        view_to_clip = {};
+        return false;
+    }
+    world_to_view = TransposeAffine3x4ToRowMat4(current.view);
+    return AllFinite16(world_to_view) && AllFinite16(view_to_clip);
+}
+
 vk::ImageView CameraMotion::ObjectMotionView() const noexcept {
     return object_motion && object_motion->Enabled() ? object_motion->View() : vk::ImageView{};
 }

@@ -422,6 +422,13 @@ struct Values {
     /// DLSS (gpu/dlss_bridge, NVIDIA RTX) is ready, or why not (null before the device exists).
     std::atomic<bool> dlss_supported{false};
     std::atomic<const char*> dlss_problem{nullptr};
+    /// NVIDIA DLSS 3.5 / 4 Ray Reconstruction (DLSS-D) runtime support (set by Dlss::Initialize).
+    std::atomic<bool> dlss_rr_supported{false};
+    std::atomic<const char*> dlss_rr_problem{nullptr};
+    /// Enable DLSS Ray Reconstruction automatically whenever DLSS/DLAA + Hardware RT/Path Tracing are active.
+    std::atomic<bool> dlss_ray_reconstruction{true};
+    /// DLSS-RR model preset hint: 0 = Auto/Default (latest Transformer/RR2), 4 = D, 5 = E, 6 = F.
+    std::atomic<int> dlss_rr_preset{0};
     /// Control input mode & prompt style: 0 = Auto, 1 = Keyboard & Mouse, 2 = Gamepad (PS), 3 = Gamepad (Xbox).
     std::atomic<int> control_type{ControlAuto};
     /// Mouse cursor behavior inside in-game menus: 0 = Auto, 1 = On, 2 = Off.
@@ -839,6 +846,8 @@ void ConfigureUpscalerSupport(bool fsr4, bool fsr411);
 void ConfigureDlssSupport(bool available, const char* problem);
 /// After NGX init: DLSS-G availability & max generated frames (1=2x, 3=4x).
 void ConfigureDlssgSupport(bool available, int max_multi_frame, const char* problem);
+/// After NGX init: DLSS-D Ray Reconstruction availability.
+void ConfigureDlssRrSupport(bool available, const char* problem);
 /// After device creation: active native Vulkan low-latency backend (Reflex / Anti-Lag 2 / None).
 void ConfigureLowLatencySupport(int backend);
 /// Caps unchosen Texture/Shadow defaults gently on <= 4.5 GiB VRAM GPUs to prevent paging stalls.
@@ -988,6 +997,12 @@ inline void SetRtPathTracerIntensity(float scale) noexcept {
     const float clamped = !(scale >= 0.20f) ? 0.20f : (scale > 2.50f ? 2.50f : scale);
     Get().dbg_rt_path_tracer_intensity.store(clamped, std::memory_order_relaxed);
 }
+/// Stage PT-4A: Effective DLSS-RR model preset (0=Auto/Default, 4=D, 5=E, 6=F).
+[[nodiscard]] inline int EffectiveDlssRrPreset() noexcept {
+    const int p = Get().dlss_rr_preset.load(std::memory_order_relaxed);
+    return (p == 4 || p == 5 || p == 6) ? p : 0;
+}
+
 /// Ambient Occlusion mode: 0 = Off, 1 = Default (classic PS4 SSAO), 2 = Enhanced.
 inline int EffectiveAoMode() noexcept {
     if (EffectiveRtPathTracerMode() > 0) {
@@ -1506,6 +1521,36 @@ inline void SetRtRestirDiMode(int mode) noexcept {
 inline void SetRtRestirDiDebugMode(int mode) noexcept {
     const int clamped = (mode < 0) ? 0 : (mode > 2 ? 2 : mode);
     Get().dbg_rt_restir_di_debug_mode.store(clamped, std::memory_order_relaxed);
+}
+/// Stage PT-4A: True whenever DLSS Ray Reconstruction should denoise+reconstruct the frame
+/// (requires DLSS/DLAA + DLSS-RR runtime + user toggle + any active HW RT/Path Tracing pass,
+/// and automatically yields during raw X-Ray debug views so diagnostic buffers stay untouched).
+[[nodiscard]] inline bool EffectiveDlssRrActive() noexcept {
+    const auto& s = Get();
+    if (!s.dlss_rr_supported.load(std::memory_order_acquire) ||
+        !s.dlss_ray_reconstruction.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (EffectiveUpscaler() != UpscalerDlss) {
+        return false;
+    }
+    const bool any_rt =
+        (EffectiveRtPathTracerMode() > 0) || (EffectiveRtShadowsMode() > 0) ||
+        EffectiveRtaoEnabled() || (EffectiveRtReflectionsMode() > 0) ||
+        (EffectiveRtGiMode() > 0) || (EffectiveRtRestirDiMode() > 0);
+    if (!any_rt) {
+        return false;
+    }
+    if (EffectiveRtBvhDebugMode() != 0 ||
+        (EffectiveRtPathTracerMode() > 0 && EffectiveRtPathTracerDebugMode() >= 2) ||
+        (EffectiveRtReflectionsMode() > 0 && EffectiveRtReflectionsDebugMode() >= 3) ||
+        (EffectiveRtGiMode() > 0 && EffectiveRtGiDebugMode() >= 2) ||
+        (EffectiveRtRestirDiMode() > 0 && EffectiveRtRestirDiDebugMode() >= 2) ||
+        (EffectiveRtShadowsMode() > 0 && EffectiveRtShadowsDebugMode() >= 2) ||
+        (EffectiveRtaoEnabled() && EffectiveRtaoDebugMode() >= 2)) {
+        return false;
+    }
+    return true;
 }
 [[nodiscard]] inline float EffectiveRtRestirDiIntensity() noexcept {
     const float v = Get().dbg_rt_restir_di_intensity.load(std::memory_order_relaxed);

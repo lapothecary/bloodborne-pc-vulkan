@@ -88,7 +88,8 @@ void main() {
     const float kw[3] = float[3](0.25, 0.50, 0.25);
     const float step_f = float(pc.step_size);
     const float phi_d = max(pc.phi_diff * (0.25 + ld_c * 0.65), 0.06);
-    const float phi_s = max(pc.phi_spec * (0.20 + ls_c * 0.55) * mix(0.25, 1.0, rough_c), 0.04);
+    const float rough_phi = mix(0.22, 1.35, smoothstep(0.08, 0.72, rough_c));
+    const float phi_s = max(pc.phi_spec * (0.25 + ls_c * 0.65) * rough_phi, 0.05);
 
     vec3 acc_d = d_c;
     float wd_sum = 1.0;
@@ -129,14 +130,14 @@ void main() {
             acc_d += dn * wd;
             wd_sum += wd;
 
-            // Specular tap (roughness & gloss edge-stopping!)
+            // Specular tap (roughness & gloss edge-stopping; relaxed on rough stone, razor-tight on puddles)
             if (filter_spec) {
                 const float dg = abs(gn - gloss_c);
-                const float w_g = exp(-dg * dg * 48.0);
-                const float w_ns = pow(nd, mix(48.0, 12.0, rough_c));
+                const float w_g = exp(-dg * dg * mix(56.0, 18.0, rough_c));
+                const float w_ns = pow(nd, mix(48.0, 8.0, rough_c));
                 const vec3 sn = max(textureLod(sampler2D(tex_spec_in, samp_point), nuv, 0.0).rgb, vec3(0.0));
                 const float w_ls = exp(-abs(pt_luma(sn) - ls_c) / phi_s);
-                const float ws = k * exp(-rel_dz * rel_dz * 1.8) * w_ns * w_g * w_ls *
+                const float ws = k * exp(-rel_dz * rel_dz * 1.6) * w_ns * w_g * w_ls *
                                  ((pc.step_size == 1u) ? 1.0 : spec_radius_allow);
                 acc_s += sn * ws;
                 ws_sum += ws;

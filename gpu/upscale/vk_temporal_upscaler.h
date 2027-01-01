@@ -146,6 +146,20 @@ public:
                                    bool src_is_guest_hdr, VideoCore::ImageId out_id,
                                    vk::Format out_format, vk::Extent2D out_extent_guest);
 
+    /// Stage PT-4A: True when NVIDIA DLSS 3.5/4 Ray Reconstruction should capture G-Buffer guides
+    /// and replace standard DLSS-SR with unified neural denoising + upscaling this frame.
+    [[nodiscard]] bool WantsDlssRr() const;
+    /// Stage PT-4A: Converts live Deferred G-Buffer (`RT0..RT3 + Depth + optional Specular Hit
+    /// Distance`) into NVIDIA-spec linear DLSS-RR guide buffers (`RGBA16F` Diffuse Albedo,
+    /// `RGBA16F` EnvBRDF Specular Albedo, `RGBA16F` World Normal + Roughness, `R16F` Hit Distance).
+    /// Strictly 0.00 ms and 0 B VRAM whenever `WantsDlssRr()` is false.
+    void CaptureDlssRrGuides(vk::ImageView depth_view, vk::ImageLayout depth_layout,
+                             vk::ImageView normal_view, vk::ImageLayout normal_layout,
+                             vk::ImageView mat_view, vk::ImageLayout mat_layout,
+                             vk::ImageView g0_view, vk::ImageLayout g0_layout,
+                             vk::ImageView g2_view, vk::ImageLayout g2_layout,
+                             vk::ImageView spec_hit_view, u32 render_w, u32 render_h);
+
     /// Start of a frame in the command stream (display pass).
     bool OnFrameStart();
     bool RasterScaling() const;
@@ -384,6 +398,7 @@ private:
     int applied_preset = -1;
     int applied_upscaler = -1;
     int applied_dlss_preset = -1;
+    int applied_dlss_rr_preset = -1;
     int applied_aa_mode = -1;
     bool dispatched_last_frame = false;
     bool last_active = false, last_jitter = false;
@@ -485,6 +500,28 @@ private:
     u32 fg_motion_w = 0, fg_motion_h = 0;
     bool fsr4_failed = false;
     bool dlss_failed = false;
+    bool dlss_rr_failed = false;
+    bool dlss_rr_feature_live = false;
+    bool dlss_sr_feature_live = false;
+    // Stage PT-4A: Lazily allocated NVIDIA DLSS-RR G-Buffer guide buffers (strictly 0 B when Off).
+    void EnsureDlssRrGuideResources(u32 w, u32 h);
+    void ReleaseDlssRrGuideResources(bool wait_idle = true);
+    VideoCore::HostImage rr_diff_albedo_image;
+    VideoCore::HostImage rr_spec_albedo_image;
+    VideoCore::HostImage rr_normal_rough_image;
+    VideoCore::HostImage rr_spec_hit_image;
+    vk::UniqueImageView rr_diff_albedo_view;
+    vk::UniqueImageView rr_spec_albedo_view;
+    vk::UniqueImageView rr_normal_rough_view;
+    vk::UniqueImageView rr_spec_hit_view;
+    vk::UniqueDescriptorSetLayout rr_guide_desc_layout;
+    vk::UniquePipelineLayout rr_guide_pipeline_layout;
+    vk::UniquePipeline rr_guide_pipeline;
+    vk::UniqueSampler rr_point_sampler;
+    vk::UniqueSampler rr_linear_sampler;
+    u32 rr_guides_w = 0, rr_guides_h = 0;
+    bool rr_guides_ready = false;
+    bool rr_guides_has_hit_dist = false;
     VideoCore::HostImage motion_image;
     VideoCore::HostImage output_image;
     vk::UniqueImageView motion_view;

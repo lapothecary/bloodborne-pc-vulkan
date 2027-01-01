@@ -247,7 +247,7 @@ jobs:
           cp -a launcher/bbport_updater.py launcher/bloodborne.png "$stage/launcher/"
           cp -a launcher_v2/ui "$stage/launcher/ui"
           cp -a out/bb-launcher out/bb-vulkan out/bb-gpu-capabilities \
-                out/libbbport_dlss.so out/libnvidia-ngx-dlss.so.310.9.1 out/libnvidia-ngx-dlssg.so.310.9.16 \
+                out/libbbport_dlss.so out/libnvidia-ngx-dlss*.so.* \
                 "$stage/out/"
           cp -a out/gpu/*.so* "$stage/out/gpu/"
           cp -a out/server "$stage/out/"

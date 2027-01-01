@@ -32,6 +32,7 @@
 #include "bbgpu/shaders/fsr4_decode_comp.h"
 #include "bbgpu/shaders/fsr4_encode_comp.h"
 #include "bbgpu/shaders/fsr4_reactive_comp.h"
+#include "bbgpu/shaders/dlss_rr_guide_prep_comp.h"
 #include "vulkan/shader_module.h"
 #include "upscale/vk_camera_motion.h"
 #include "upscale/fsr411/fsr411.h"
@@ -300,7 +301,10 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
 }
 
 TemporalUpscaler::~TemporalUpscaler() {
-    if (resources_ready || extra_sharpen_image || extra_sharpen_ldr_image) scheduler.Finish();
+    if (resources_ready || extra_sharpen_image || extra_sharpen_ldr_image || rr_diff_albedo_image) {
+        scheduler.Finish();
+    }
+    ReleaseDlssRrGuideResources(/*wait_idle=*/false);
     if (context) {
         scheduler.Finish();
         ffxVkPortableUpscaleContextDestroy(context);
@@ -536,6 +540,7 @@ bool TemporalUpscaler::OnFrameStart() {
         failed = false;
         fsr4_failed = false;
         dlss_failed = false;
+        dlss_rr_failed = false;
         taa_size_fallback = false;
         taa_fallback_logged = false;
     }
@@ -583,9 +588,21 @@ bool TemporalUpscaler::OnFrameStart() {
         fsr4 = std::make_unique<Fsr4Upscaler>(instance, scheduler);
         if (BbSettings::IsFsr4(upscaler)) BbSettings::Get().fsr4_problem = nullptr;
     }
-    if (applied_upscaler != upscaler || applied_dlss_preset != dlss_preset) {
+    const int dlss_rr_preset = BbSettings::EffectiveDlssRrPreset();
+    if (applied_upscaler != upscaler || applied_dlss_preset != dlss_preset ||
+        applied_dlss_rr_preset != dlss_rr_preset) {
         fsr4_failed = false; // retry after a menu change
         dlss_failed = false;
+        dlss_rr_failed = false;
+    }
+    applied_dlss_rr_preset = dlss_rr_preset;
+    rr_guides_ready = false;
+    rr_guides_has_hit_dist = false;
+    if (!WantsDlssRr()) {
+        BbStats::dlss_rr_active.store(false, std::memory_order_relaxed);
+        if (rr_diff_albedo_image || dlss_rr_feature_live) {
+            ReleaseDlssRrGuideResources(/*wait_idle=*/true);
+        }
     }
     // Dynamic scene resolution scaling (live preset switching) works on all GPUs.
     // On GPUs without D32S8 blit support, UI depth is cleared instead of copied from scene.
@@ -757,8 +774,11 @@ bool TemporalUpscaler::OnFrameStart() {
     // CameraMotion::OnDisplayPass has already cleared Depth(). Use the context's render
     // size, which survives the frame boundary (Performance 960 -> 1920 needs 32 phases).
     const u32 active_w = u32(BbSettings::Get().active_render_width.load());
-    const u32 phases = Scaled() ? Motion::JitterPhases(active_w ? active_w : render_width, target_width)
+    u32 phases = Scaled() ? Motion::JitterPhases(active_w ? active_w : render_width, target_width)
         : Motion::JitterPhases(scene_targets.Size().width, 1920);
+    if (WantsDlssRr() && phases < 32u) {
+        phases = 32u; // NVIDIA DLSS-RR Integration Guide §3.6: >= 32 Halton jitter phases
+    }
     jitter_index = jitter_index % phases + 1;
     jitter = {Halton(jitter_index, 2) - 0.5f, Halton(jitter_index, 3) - 0.5f};
     mt_jitter_state.store(PackMtJitterState(next_eff_flips, jitter_index, phases, true),
@@ -894,8 +914,10 @@ TemporalUpscaler::PrePostHdrResult TemporalUpscaler::RunPrePostHdr(
     GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Aa_Upscaler);
     if (auto* profiler = GpuProfiler::Get()) {
         const auto eff = BbSettings::EffectiveUpscaler();
+        const bool rr_lbl = (eff == BbSettings::UpscalerDlss) && WantsDlssRr() && rr_guides_ready;
         const char* label =
-            eff == BbSettings::UpscalerDlss     ? "upscaler RunPrePostHdr (DLSS/DLAA) [Linear HDR]"
+            rr_lbl                              ? "upscaler RunPrePostHdr (DLSS-RR) [Linear HDR]"
+            : eff == BbSettings::UpscalerDlss   ? "upscaler RunPrePostHdr (DLSS/DLAA) [Linear HDR]"
             : eff == BbSettings::UpscalerFsr411 ? "upscaler RunPrePostHdr (FSR 4.1.1) [Linear HDR]"
             : eff == BbSettings::UpscalerFsr4   ? "upscaler RunPrePostHdr (FSR 4) [Linear HDR]"
             : eff == BbSettings::UpscalerTaa    ? "upscaler RunPrePostHdr (TAA) [Linear HDR]"
@@ -1287,6 +1309,7 @@ void TemporalUpscaler::ReleaseUpscalerResources() {
     if (had_resources) {
         scheduler.Finish();
     }
+    ReleaseDlssRrGuideResources(/*wait_idle=*/!had_resources);
     resources_ready = false;
     resources_fsr4 = false;
     resources_taa = false;
@@ -4751,11 +4774,392 @@ bool TemporalUpscaler::UseDlss() const {
            !dlss_failed;
 }
 
+bool TemporalUpscaler::WantsDlssRr() const {
+    if (!UseDlss() || dlss_rr_failed || !BbSettings::EffectiveDlssRrActive()) {
+        return false;
+    }
+    const Dlss* dlss = Dlss::Get();
+    return dlss && dlss->RrAvailable();
+}
+
+void TemporalUpscaler::EnsureDlssRrGuideResources(u32 w, u32 h) {
+    if (w == 0u || h == 0u) {
+        return;
+    }
+    const auto device = instance.GetDevice();
+    if (!rr_guide_pipeline) {
+        std::array<vk::DescriptorSetLayoutBinding, 12> bindings{};
+        for (u32 i = 0; i < 6; ++i) {
+            bindings[i] = {.binding = i,
+                           .descriptorType = vk::DescriptorType::eSampledImage,
+                           .descriptorCount = 1,
+                           .stageFlags = vk::ShaderStageFlagBits::eCompute};
+        }
+        for (u32 i = 6; i < 8; ++i) {
+            bindings[i] = {.binding = i,
+                           .descriptorType = vk::DescriptorType::eSampler,
+                           .descriptorCount = 1,
+                           .stageFlags = vk::ShaderStageFlagBits::eCompute};
+        }
+        for (u32 i = 8; i < 12; ++i) {
+            bindings[i] = {.binding = i,
+                           .descriptorType = vk::DescriptorType::eStorageImage,
+                           .descriptorCount = 1,
+                           .stageFlags = vk::ShaderStageFlagBits::eCompute};
+        }
+        rr_guide_desc_layout = Check(device.createDescriptorSetLayoutUnique({
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = u32(bindings.size()),
+            .pBindings = bindings.data(),
+        }));
+        const vk::PushConstantRange push{
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            .offset = 0,
+            .size = 96u,
+        };
+        rr_guide_pipeline_layout = Check(device.createPipelineLayoutUnique({
+            .setLayoutCount = 1,
+            .pSetLayouts = &*rr_guide_desc_layout,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &push,
+        }));
+        const auto module = CompileSPV(DLSS_RR_GUIDE_PREP_COMP, device);
+        rr_guide_pipeline = Check(device.createComputePipelineUnique(
+            {}, vk::ComputePipelineCreateInfo{
+                    .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
+                              .module = module,
+                              .pName = "main"},
+                    .layout = *rr_guide_pipeline_layout,
+                }));
+        device.destroyShaderModule(module);
+        rr_point_sampler = Check(device.createSamplerUnique({
+            .magFilter = vk::Filter::eNearest,
+            .minFilter = vk::Filter::eNearest,
+            .mipmapMode = vk::SamplerMipmapMode::eNearest,
+            .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+        }));
+        rr_linear_sampler = Check(device.createSamplerUnique({
+            .magFilter = vk::Filter::eLinear,
+            .minFilter = vk::Filter::eLinear,
+            .mipmapMode = vk::SamplerMipmapMode::eLinear,
+            .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+        }));
+    }
+    if (rr_diff_albedo_image && rr_guides_w == w && rr_guides_h == h) {
+        return;
+    }
+    if (rr_diff_albedo_image) {
+        scheduler.WaitSubmittedWork();
+    }
+    const auto allocator = instance.GetAllocator();
+    const auto make_img = [&](VideoCore::HostImage& img, vk::UniqueImageView& view, vk::Format fmt) {
+        view.reset();
+        img = VideoCore::HostImage(device, allocator);
+        img.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = fmt,
+            .extent = {w, h, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        view = Check(device.createImageViewUnique({
+            .image = vk::Image(img),
+            .viewType = vk::ImageViewType::e2D,
+            .format = fmt,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        }));
+    };
+    make_img(rr_diff_albedo_image, rr_diff_albedo_view, vk::Format::eR16G16B16A16Sfloat);
+    make_img(rr_spec_albedo_image, rr_spec_albedo_view, vk::Format::eR16G16B16A16Sfloat);
+    make_img(rr_normal_rough_image, rr_normal_rough_view, vk::Format::eR16G16B16A16Sfloat);
+    make_img(rr_spec_hit_image, rr_spec_hit_view, vk::Format::eR16Sfloat);
+    rr_guides_w = w;
+    rr_guides_h = h;
+    // 3 * RGBA16F (8 B/px) + 1 * R16F (2 B/px) = 26 B/px.
+    const u64 guide_bytes = u64(w) * u64(h) * 26ull;
+    BbStats::dlss_rr_guide_vram_bytes.store(guide_bytes, std::memory_order_relaxed);
+    std::printf("DLSS-RR: guide buffers %ux%u (%.1f MiB)\n", w, h,
+                double(guide_bytes) / (1024.0 * 1024.0));
+}
+
+void TemporalUpscaler::ReleaseDlssRrGuideResources(bool wait_idle) {
+    const bool had_any = bool(rr_diff_albedo_image) || bool(rr_spec_albedo_image) ||
+                         bool(rr_normal_rough_image) || bool(rr_spec_hit_image) ||
+                         dlss_rr_feature_live;
+    if (!had_any) {
+        BbStats::dlss_rr_guide_vram_bytes.store(0ull, std::memory_order_relaxed);
+        BbStats::dlss_rr_active.store(false, std::memory_order_relaxed);
+        return;
+    }
+    if (wait_idle) {
+        scheduler.WaitSubmittedWork();
+    }
+    if (dlss_rr_feature_live) {
+        if (Dlss* dlss = Dlss::Get()) {
+            dlss->ReleaseRrFeature();
+        }
+        dlss_rr_feature_live = false;
+    }
+    rr_diff_albedo_view.reset();
+    rr_spec_albedo_view.reset();
+    rr_normal_rough_view.reset();
+    rr_spec_hit_view.reset();
+    rr_diff_albedo_image = VideoCore::HostImage{};
+    rr_spec_albedo_image = VideoCore::HostImage{};
+    rr_normal_rough_image = VideoCore::HostImage{};
+    rr_spec_hit_image = VideoCore::HostImage{};
+    rr_guides_w = rr_guides_h = 0;
+    rr_guides_ready = false;
+    rr_guides_has_hit_dist = false;
+    BbStats::dlss_rr_guide_vram_bytes.store(0ull, std::memory_order_relaxed);
+    BbStats::dlss_rr_active.store(false, std::memory_order_relaxed);
+}
+
+void TemporalUpscaler::CaptureDlssRrGuides(vk::ImageView depth_view, vk::ImageLayout depth_layout,
+                                           vk::ImageView normal_view, vk::ImageLayout normal_layout,
+                                           vk::ImageView mat_view, vk::ImageLayout mat_layout,
+                                           vk::ImageView g0_view, vk::ImageLayout g0_layout,
+                                           vk::ImageView g2_view, vk::ImageLayout g2_layout,
+                                           vk::ImageView spec_hit_view, u32 render_w,
+                                           u32 render_h) {
+    rr_guides_ready = false;
+    rr_guides_has_hit_dist = false;
+    if (!WantsDlssRr() || !depth_view || !normal_view || !mat_view || !g0_view || render_w == 0u ||
+        render_h == 0u) {
+        return;
+    }
+    const auto cam = camera_motion.SnapshotForSsr();
+    if (!cam.valid) {
+        return;
+    }
+    scheduler.EndRendering();
+    EnsureDlssRrGuideResources(render_w, render_h);
+    if (!rr_guide_pipeline || !rr_diff_albedo_view || !rr_spec_albedo_view ||
+        !rr_normal_rough_view || !rr_spec_hit_view) {
+        return;
+    }
+
+    struct GuidePrepPush {
+        float inv_view_row0[4];
+        float inv_view_row1[4];
+        float inv_view_row2[4];
+        float proj[4];
+        float inv_res[2];
+        float jitter_uv[2];
+        u32 width;
+        u32 height;
+        u32 flags;
+        u32 pad0;
+    };
+    static_assert(sizeof(GuidePrepPush) == 96u);
+
+    GuidePrepPush pc{};
+    for (int i = 0; i < 4; ++i) {
+        pc.inv_view_row0[i] = cam.inv_view[i];
+        pc.inv_view_row1[i] = cam.inv_view[4 + i];
+        pc.inv_view_row2[i] = cam.inv_view[8 + i];
+        pc.proj[i] = cam.proj[i];
+    }
+    pc.inv_res[0] = 1.0f / float(render_w);
+    pc.inv_res[1] = 1.0f / float(render_h);
+    pc.jitter_uv[0] = cam.jitter[0] / float(render_w);
+    pc.jitter_uv[1] = cam.jitter[1] / float(render_h);
+    pc.width = render_w;
+    pc.height = render_h;
+    const bool has_spec_hit = bool(spec_hit_view);
+    const bool has_spec_f0 = bool(g2_view);
+    pc.flags = (has_spec_hit ? 1u : 0u) | (has_spec_f0 ? 2u : 0u);
+
+    const vk::Image img_d = vk::Image(rr_diff_albedo_image);
+    const vk::Image img_s = vk::Image(rr_spec_albedo_image);
+    const vk::Image img_n = vk::Image(rr_normal_rough_image);
+    const vk::Image img_h = vk::Image(rr_spec_hit_image);
+    const vk::ImageView v_d = *rr_diff_albedo_view;
+    const vk::ImageView v_s = *rr_spec_albedo_view;
+    const vk::ImageView v_n = *rr_normal_rough_view;
+    const vk::ImageView v_h = *rr_spec_hit_view;
+    const vk::ImageView v_g2_safe = has_spec_f0 ? g2_view : g0_view;
+    const vk::ImageLayout l_g2_safe = has_spec_f0 ? g2_layout : g0_layout;
+    const vk::ImageView v_hit_safe = has_spec_hit ? spec_hit_view : depth_view;
+    const vk::ImageLayout l_hit_safe =
+        has_spec_hit ? vk::ImageLayout::eShaderReadOnlyOptimal : depth_layout;
+    const vk::Sampler pt_s = *rr_point_sampler;
+    const vk::Sampler ln_s = *rr_linear_sampler;
+    const vk::Pipeline pipe = *rr_guide_pipeline;
+    const vk::PipelineLayout playout = *rr_guide_pipeline_layout;
+
+    GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Aa_Upscaler);
+    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        const auto make_b = [](vk::Image image, vk::ImageLayout old_l,
+                               vk::PipelineStageFlags2 src_s, vk::AccessFlags2 src_a,
+                               vk::ImageLayout new_l, vk::PipelineStageFlags2 dst_s,
+                               vk::AccessFlags2 dst_a) {
+            return vk::ImageMemoryBarrier2{
+                .srcStageMask = src_s,
+                .srcAccessMask = src_a,
+                .dstStageMask = dst_s,
+                .dstAccessMask = dst_a,
+                .oldLayout = old_l,
+                .newLayout = new_l,
+                .image = image,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            };
+        };
+        const auto all = vk::PipelineStageFlagBits2::eAllCommands;
+        const auto cs = vk::PipelineStageFlagBits2::eComputeShader;
+        const std::array<vk::ImageMemoryBarrier2, 4> pre{{
+            make_b(img_d, vk::ImageLayout::eUndefined, all,
+                   vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+                   vk::ImageLayout::eGeneral, cs, vk::AccessFlagBits2::eShaderWrite),
+            make_b(img_s, vk::ImageLayout::eUndefined, all,
+                   vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+                   vk::ImageLayout::eGeneral, cs, vk::AccessFlagBits2::eShaderWrite),
+            make_b(img_n, vk::ImageLayout::eUndefined, all,
+                   vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+                   vk::ImageLayout::eGeneral, cs, vk::AccessFlagBits2::eShaderWrite),
+            make_b(img_h, vk::ImageLayout::eUndefined, all,
+                   vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+                   vk::ImageLayout::eGeneral, cs, vk::AccessFlagBits2::eShaderWrite),
+        }};
+        cmdbuf.pipelineBarrier2(
+            {.imageMemoryBarrierCount = u32(pre.size()), .pImageMemoryBarriers = pre.data()});
+
+        const std::array<vk::DescriptorImageInfo, 12> infos{{
+            {.imageView = depth_view, .imageLayout = depth_layout},
+            {.imageView = normal_view, .imageLayout = normal_layout},
+            {.imageView = mat_view, .imageLayout = mat_layout},
+            {.imageView = g0_view, .imageLayout = g0_layout},
+            {.imageView = v_g2_safe, .imageLayout = l_g2_safe},
+            {.imageView = v_hit_safe, .imageLayout = l_hit_safe},
+            {.sampler = pt_s},
+            {.sampler = ln_s},
+            {.imageView = v_d, .imageLayout = vk::ImageLayout::eGeneral},
+            {.imageView = v_s, .imageLayout = vk::ImageLayout::eGeneral},
+            {.imageView = v_n, .imageLayout = vk::ImageLayout::eGeneral},
+            {.imageView = v_h, .imageLayout = vk::ImageLayout::eGeneral},
+        }};
+        std::array<vk::WriteDescriptorSet, 12> writes{};
+        for (u32 i = 0; i < 12; ++i) {
+            writes[i] = {
+                .dstBinding = i,
+                .descriptorCount = 1,
+                .descriptorType = i < 6   ? vk::DescriptorType::eSampledImage
+                                  : i < 8 ? vk::DescriptorType::eSampler
+                                          : vk::DescriptorType::eStorageImage,
+                .pImageInfo = &infos[i],
+            };
+        }
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, playout, 0, writes);
+        cmdbuf.pushConstants(playout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
+        cmdbuf.dispatch((render_w + 7u) / 8u, (render_h + 7u) / 8u, 1u);
+
+        const std::array<vk::ImageMemoryBarrier2, 4> post{{
+            make_b(img_d, vk::ImageLayout::eGeneral, cs, vk::AccessFlagBits2::eShaderWrite,
+                   vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead),
+            make_b(img_s, vk::ImageLayout::eGeneral, cs, vk::AccessFlagBits2::eShaderWrite,
+                   vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead),
+            make_b(img_n, vk::ImageLayout::eGeneral, cs, vk::AccessFlagBits2::eShaderWrite,
+                   vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead),
+            make_b(img_h, vk::ImageLayout::eGeneral, cs, vk::AccessFlagBits2::eShaderWrite,
+                   vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead),
+        }};
+        cmdbuf.pipelineBarrier2(
+            {.imageMemoryBarrierCount = u32(post.size()), .pImageMemoryBarriers = post.data()});
+    });
+
+    rr_guides_ready = true;
+    rr_guides_has_hit_dist = has_spec_hit;
+}
+
 bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource& color,
                                   const Dlss::Resource& depth, u32 w, u32 h, u32 ow, u32 oh,
                                   float frame_ms, bool hdr) {
     Dlss* dlss = Dlss::Get();
     const auto& s_dlss = BbSettings::Get();
+    const float sign = BbToggle::Disabled(1u << 26) ? -1.0f : 1.0f;
+    const int quality = Dlss::QualityForScale(float(ow) / float(w));
+
+    // Stage PT-4A: Unified NVIDIA DLSS 3.5 / 4 Ray Reconstruction path when DLSS/DLAA + RT/PT are
+    // active and full-render-res G-Buffer guides were prepared this frame.
+    const bool try_rr =
+        WantsDlssRr() && hdr && rr_guides_ready && rr_guides_w == w && rr_guides_h == h &&
+        bool(rr_diff_albedo_image) && bool(rr_spec_albedo_image) && bool(rr_normal_rough_image);
+    if (try_rr) {
+        const int rr_preset = BbSettings::EffectiveDlssRrPreset();
+        const Dlss::RrFeatureDesc rr_desc{w, h, ow, oh, quality, hdr, rr_preset,
+                                          /*roughness_packed=*/true};
+        bool rr_ok = true;
+        if (!dlss->HasRrFeature(rr_desc)) {
+            scheduler.WaitSubmittedWork();
+            if (dlss_sr_feature_live) {
+                dlss->ReleaseFeature();
+                dlss_sr_feature_live = false;
+            }
+            dlss->ReleaseRrFeature();
+            rr_ok = dlss->CreateRrFeature(cmdbuf, rr_desc);
+            dlss_rr_feature_live = rr_ok;
+            reset = true;
+        }
+        if (rr_ok) {
+            Dlss::RrFrame rr_frame{};
+            rr_frame.color = color;
+            rr_frame.depth = depth;
+            rr_frame.motion = {vk::Image(motion_image), *motion_view, vk::Format::eR16G16Sfloat,
+                               vk::ImageAspectFlagBits::eColor, w, h};
+            rr_frame.diffuse_albedo = {vk::Image(rr_diff_albedo_image), *rr_diff_albedo_view,
+                                       vk::Format::eR16G16B16A16Sfloat,
+                                       vk::ImageAspectFlagBits::eColor, w, h};
+            rr_frame.specular_albedo = {vk::Image(rr_spec_albedo_image), *rr_spec_albedo_view,
+                                        vk::Format::eR16G16B16A16Sfloat,
+                                        vk::ImageAspectFlagBits::eColor, w, h};
+            rr_frame.normals = {vk::Image(rr_normal_rough_image), *rr_normal_rough_view,
+                                vk::Format::eR16G16B16A16Sfloat,
+                                vk::ImageAspectFlagBits::eColor, w, h};
+            if (rr_guides_has_hit_dist && rr_spec_hit_image && rr_spec_hit_view) {
+                rr_frame.specular_hit_distance = {vk::Image(rr_spec_hit_image), *rr_spec_hit_view,
+                                                  vk::Format::eR16Sfloat,
+                                                  vk::ImageAspectFlagBits::eColor, w, h};
+                rr_frame.has_matrices = camera_motion.ComputeDlssRrMatrices(
+                    rr_frame.world_to_view, rr_frame.view_to_clip);
+            }
+            rr_frame.output = {vk::Image(output_image), *output_view,
+                               vk::Format::eR16G16B16A16Sfloat, vk::ImageAspectFlagBits::eColor,
+                               ow, oh};
+            rr_frame.jitter_x = sign * jitter[0];
+            rr_frame.jitter_y = sign * jitter[1];
+            rr_frame.reset = reset;
+            rr_frame.frame_ms = frame_ms;
+            rr_ok = dlss->EvaluateRr(cmdbuf, rr_frame);
+        }
+        if (rr_ok) {
+            BbStats::dlss_rr_active.store(true, std::memory_order_relaxed);
+            BbStats::dlss_rr_preset_used.store(rr_preset, std::memory_order_relaxed);
+            return true;
+        }
+        std::printf("Upscaler: DLSS-RR failed; falling back to standard DLSS Super Resolution\n");
+        dlss_rr_failed = true;
+        // Defer ReleaseRrFeature() to OnFrameStart() after this command buffer finishes executing.
+        BbStats::dlss_rr_active.store(false, std::memory_order_relaxed);
+        reset = true;
+    } else {
+        BbStats::dlss_rr_active.store(false, std::memory_order_relaxed);
+        if (dlss_rr_feature_live) {
+            scheduler.WaitSubmittedWork();
+            dlss->ReleaseRrFeature();
+            dlss_rr_feature_live = false;
+            reset = true;
+        }
+    }
+
     const int dlss_preset = [&] {
         const int p = std::max(0, s_dlss.dlss_preset.load());
         if (s_dlss.upscaler.load() == BbSettings::UpscalerOff) {
@@ -4765,20 +5169,18 @@ bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource
         }
         return p;
     }();
-    const Dlss::FeatureDesc desc{w, h, ow, oh, Dlss::QualityForScale(float(ow) / float(w)), hdr,
-                                 dlss_preset};
+    const Dlss::FeatureDesc desc{w, h, ow, oh, quality, hdr, dlss_preset};
     bool ok = true;
     if (!dlss->HasFeature(desc)) {
         // The previous feature may still be in use by submitted work; `cmdbuf` stays open.
         scheduler.WaitSubmittedWork();
         dlss->ReleaseFeature();
         ok = dlss->CreateFeature(cmdbuf, desc);
+        dlss_sr_feature_live = ok;
         reset = true;
     }
     if (ok) {
         // The jitter and motion vectors FSR 3 gets: render pixels, current to previous.
-        const float sign = BbToggle::Disabled(1u << 26) ? -1.0f : 1.0f;
-        const auto& settings = BbSettings::Get();
         ok = dlss->Evaluate(cmdbuf, {
             .color = color,
             .depth = depth,

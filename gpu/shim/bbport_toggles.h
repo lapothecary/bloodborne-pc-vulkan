@@ -443,4 +443,8 @@ inline std::atomic<int> fg_backend{0}; ///< 0 = Off, 1 = FSR 3.1, 2 = DLSS-G
 inline std::atomic<std::uint64_t> fg_interpolated_frames{0};
 inline std::atomic<std::uint64_t> fg_hudless_frames{0};
 inline std::atomic<std::uint64_t> fg_total_dispatches{0};
+/// NVIDIA DLSS 3.5 / 4 Ray Reconstruction live status & guide VRAM telemetry (PT-4A).
+inline std::atomic<bool> dlss_rr_active{false};
+inline std::atomic<int> dlss_rr_preset_used{0};
+inline std::atomic<std::uint64_t> dlss_rr_guide_vram_bytes{0};
 } // namespace BbStats
