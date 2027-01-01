@@ -1947,6 +1947,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     rt_restir_di = std::make_unique<VkRtRestirDiPass>(
         instance, scheduler, runtime, *rt_accel, *rt_emissive_pool, bindless_registry.get(),
         &pipeline_cache);
+    rt_hash_grid = std::make_unique<VkRtRadianceHashGrid>(
+        instance, scheduler, runtime, *rt_accel, &pipeline_cache);
     rt_shadows = std::make_unique<VkRtShadowsPass>(
         instance, scheduler, *rt_accel, bindless_registry.get(), &pipeline_cache);
     rt_reflections = std::make_unique<VkRtReflectionsPass>(
@@ -4002,6 +4004,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         if (rt_restir_di) {
             rt_restir_di->ProcessFrameMaintenance();
+        }
+        if (rt_hash_grid) {
+            rt_hash_grid->ProcessFrameMaintenance();
         }
         if (rt_accel) {
             rt_accel->ProcessFrameMaintenance();
@@ -6838,6 +6843,40 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 last_begin_memo_hit = false;
                 begin_memo.valid = false;
             }
+            if (rt_hash_grid && rt_hash_grid->IsActiveThisFrame() &&
+                state.color_attachments[0].image_view && comp_img_count >= 2u &&
+                native_ssr_inputs.valid && native_ssr_inputs.normal_view && camera_motion) {
+                const auto hg_cam = camera_motion->SnapshotForSsr();
+                if (hg_cam.valid) {
+                    for (u32 ci = 0u; ci < comp_img_count; ++ci) {
+                        if (comp_ps_imgs[ci] == native_ssr_inputs.normal_view) {
+                            native_ssr_inputs.normal_layout = comp_ps_layouts[ci];
+                        }
+                        if (comp_ps_imgs[ci] == native_ssr_inputs.gloss_view) {
+                            native_ssr_inputs.gloss_layout = comp_ps_layouts[ci];
+                        }
+                    }
+                    ensure_color_ro(native_ssr_inputs.normal_view, native_ssr_inputs.normal_layout,
+                                    native_ssr_inputs.img_ids[2], native_ssr_inputs.img_uids[2]);
+                    if (native_ssr_inputs.gloss_view) {
+                        ensure_color_ro(native_ssr_inputs.gloss_view,
+                                        native_ssr_inputs.gloss_layout,
+                                        native_ssr_inputs.img_ids[0],
+                                        native_ssr_inputs.img_uids[0]);
+                    }
+                    RtHashGridFrameInputs hg_in{};
+                    hg_in.depth_view = comp_ps_imgs[1];
+                    hg_in.depth_layout = comp_ps_layouts[1];
+                    hg_in.normal_view = native_ssr_inputs.normal_view;
+                    hg_in.normal_layout = native_ssr_inputs.normal_layout;
+                    hg_in.mat_view = native_ssr_inputs.gloss_view;
+                    hg_in.mat_layout = native_ssr_inputs.gloss_layout;
+                    hg_in.cam = hg_cam;
+                    (void)rt_hash_grid->ExecuteScreenInject(
+                        &cb0_img, state.color_attachments[0].image_view, hg_in, proxy_img, proxy_w,
+                        proxy_h);
+                }
+            }
             if (native_ssr_inputs.valid && state.color_attachments[0].image_view) {
                 const int rt_refl_mode =
                     (rt_reflections && rt_accel && rt_accel->IsHardwareSupported())
@@ -7804,7 +7843,8 @@ void Rasterizer::MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline,
     const bool need_ssgi =
         (native_postfx && BbSettings::EffectiveSsgiPercent() > 0) ||
         (rt_gi && BbSettings::EffectiveRtGiMode() > 0) ||
-        (rt_restir_di && BbSettings::EffectiveRtRestirDiMode() > 0);
+        (rt_restir_di && BbSettings::EffectiveRtRestirDiMode() > 0) ||
+        (rt_hash_grid && rt_hash_grid->IsActiveThisFrame());
     const bool need_csm_nrm = Shader::Backend::SPIRV::NativeShadersEnabled();
     const bool need_clustered = clustered_light_pass_enabled_;
     if (!pipeline || (!need_ssr && !need_ssgi && !need_csm_nrm && !need_clustered) ||
@@ -10365,6 +10405,9 @@ void Rasterizer::NoteFrameStart() {
     }
     if (rt_restir_di) {
         rt_restir_di->OnFrameStart();
+    }
+    if (rt_hash_grid) {
+        rt_hash_grid->OnFrameStart();
     }
     if (rt_shadows) {
         rt_shadows->OnFrameStart();

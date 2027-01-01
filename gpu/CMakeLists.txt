@@ -260,7 +260,8 @@ add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_bvh_debug_comp.h
     COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OWN_SHADER_DIR}/rt_bvh_debug_comp.h"
             -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_bvh_debug.comp
-            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_common.glsl VERBATIM)
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_common.glsl
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_hash_grid_common.glsl VERBATIM)
 list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_bvh_debug_comp.h)
 add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_omm_bake_comp.h
     COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
@@ -308,6 +309,26 @@ list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_restir_di_spatial_comp.h)
 add_own_shader(render/shaders/rt_restir_di_temporal.comp rt_restir_di_temporal_comp)
 add_own_shader(render/shaders/rt_restir_di_atrous.comp rt_restir_di_atrous_comp)
 add_own_shader(render/shaders/rt_restir_di_composite.frag rt_restir_di_composite_frag)
+add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_hash_grid_inject_screen_comp.h
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
+    COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0 -o ${OWN_SHADER_DIR}/rt_hash_grid_inject_screen_comp.h
+            --vn RT_HASH_GRID_INJECT_SCREEN_COMP -I${CMAKE_CURRENT_SOURCE_DIR}/render/shaders
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_hash_grid_inject_screen.comp
+    COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OWN_SHADER_DIR}/rt_hash_grid_inject_screen_comp.h"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_hash_grid_inject_screen.comp
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_hash_grid_common.glsl VERBATIM)
+list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_hash_grid_inject_screen_comp.h)
+add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_hash_grid_resolve_comp.h
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
+    COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0 -o ${OWN_SHADER_DIR}/rt_hash_grid_resolve_comp.h
+            --vn RT_HASH_GRID_RESOLVE_COMP -I${CMAKE_CURRENT_SOURCE_DIR}/render/shaders
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_hash_grid_resolve.comp
+    COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OWN_SHADER_DIR}/rt_hash_grid_resolve_comp.h"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_hash_grid_resolve.comp
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_hash_grid_common.glsl VERBATIM)
+list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_hash_grid_resolve_comp.h)
 add_own_shader(render/shaders/rt_bvh_debug_blit.frag rt_bvh_debug_blit_frag)
 add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_shadows_moon_comp.h
     COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
@@ -1059,6 +1080,13 @@ target_include_directories(rt-restir-di-test PRIVATE . shim ${SHADER_INCLUDE} th
 target_compile_options(rt-restir-di-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
 target_link_libraries(rt-restir-di-test PRIVATE bbgpu)
 add_dependencies(rt-restir-di-test host_shaders)
+
+add_executable(rt-hash-grid-test EXCLUDE_FROM_ALL ../tests/test_rt_hash_grid.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(rt-hash-grid-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_compile_options(rt-hash-grid-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
+target_link_libraries(rt-hash-grid-test PRIVATE bbgpu)
+add_dependencies(rt-hash-grid-test host_shaders)
 
 add_executable(gpu-skinning-test EXCLUDE_FROM_ALL ../tests/test_gpu_skinning.cpp
     ../tests/test_gpu_runtime_stubs.cpp)

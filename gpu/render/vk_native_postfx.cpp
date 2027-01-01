@@ -47,6 +47,7 @@
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_rt_accel.h"
 #include "render/vk_rt_emissive_pool.h"
+#include "render/vk_rt_hash_grid.h"
 #include "render/vk_rt_restir_di.h"
 #include "render/vk_rt_gi.h"
 #include "render/vk_rt_reflections.h"
@@ -2909,7 +2910,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                            VkRtAccelManager* rt_accel, VkRtShadowsPass* rt_shadows,
                            VkRtReflectionsPass* rt_reflections, VkRtGiPass* rt_gi,
                            VkRtEmissivePool* rt_emissive_pool,
-                           VkRtRestirDiPass* rt_restir_di) {
+                           VkRtRestirDiPass* rt_restir_di,
+                           VkRtRadianceHashGrid* rt_hash_grid) {
     if (!EnsureInit()) {
         return false;
     }
@@ -3355,11 +3357,17 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                     em_hdr_buf = rt_emissive_pool->ActiveHeaderBuffer();
                     em_lights_buf = rt_emissive_pool->ActiveLightsBuffer();
                 }
+                vk::Buffer hg_keys_buf = VK_NULL_HANDLE;
+                vk::Buffer hg_res_buf = VK_NULL_HANDLE;
+                if (rt_dbg_mode == 7 && rt_hash_grid && rt_hash_grid->ExecutedThisFrame()) {
+                    hg_keys_buf = rt_hash_grid->ActiveKeysBuffer();
+                    hg_res_buf = rt_hash_grid->ActiveResolvedBuffer();
+                }
                 if (reduced_proxy) {
                     xray_rendered = rt_accel->ExecuteDebugView(
                         static_cast<u32>(rt_dbg_mode), cam, hdr_image.info.pixel_format,
                         src_hdr_view, src_hdr_img, src_hdr_layout, render_extent.width,
-                        render_extent.height, em_hdr_buf, em_lights_buf);
+                        render_extent.height, em_hdr_buf, em_lights_buf, hg_keys_buf, hg_res_buf);
                 } else {
                     runtime.Transit(&hdr_image, vk::ImageLayout::eColorAttachmentOptimal,
                                     vk::PipelineStageFlagBits2::eColorAttachmentOutput,
@@ -3373,7 +3381,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                     xray_rendered = rt_accel->ExecuteDebugView(
                         static_cast<u32>(rt_dbg_mode), cam, hdr_image.info.pixel_format,
                         hdr_rt_view, VK_NULL_HANDLE, vk::ImageLayout::eColorAttachmentOptimal,
-                        render_extent.width, render_extent.height, em_hdr_buf, em_lights_buf);
+                        render_extent.width, render_extent.height, em_hdr_buf, em_lights_buf,
+                        hg_keys_buf, hg_res_buf);
 
                     runtime.Transit(&hdr_image, vk::ImageLayout::eShaderReadOnlyOptimal,
                                     vk::PipelineStageFlagBits2::eComputeShader |
@@ -3384,6 +3393,9 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                 }
                 if (xray_rendered && rt_emissive_pool && em_hdr_buf) {
                     rt_emissive_pool->NoteConsumerSubmitTick(scheduler.CurrentTick());
+                }
+                if (xray_rendered && rt_hash_grid && hg_keys_buf) {
+                    rt_hash_grid->NoteConsumerSubmitTick(scheduler.CurrentTick());
                 }
             }
         } else if (rt_restir_dbg == 2 && rt_restir_di && rt_restir_di->ExecutedThisFrame()) {

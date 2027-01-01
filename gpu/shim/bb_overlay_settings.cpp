@@ -41,6 +41,7 @@
 #include "render/vk_gpu_skinning.h"
 #include "render/vk_rt_accel.h"
 #include "render/vk_rt_emissive_pool.h"
+#include "render/vk_rt_hash_grid.h"
 #include "render/vk_rt_restir_di.h"
 #include "render/vk_rt_gi.h"
 #include "render/vk_rt_reflections.h"
@@ -2643,9 +2644,11 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                      "Гладкие нормали / Shadow Terminator"),
                 BbSettings::MenuText("Emissive Lights (PT-2B)",
                                      "Светящиеся объекты (PT-2B)"),
+                BbSettings::MenuText("Radiance Hash Grid (PT-3A)",
+                                     "Мировой кэш света Hash Grid (PT-3A)"),
             };
             if (ImGui::Combo(BbSettings::MenuText("RT BVH Debug View", "Отладка RT BVH (Рентген)"),
-                             &rt_dbg, rt_dbg_items, 7)) {
+                             &rt_dbg, rt_dbg_items, 8)) {
                 BbSettings::SetRtBvhDebugMode(rt_dbg);
             }
             Hint(BbSettings::MenuText(
@@ -2951,6 +2954,16 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     rt_rdi.ms_temporal, rt_rdi.ms_atrous, rt_rdi.ms_composite, rt_rdi.traced_rays,
                     rt_rdi.VisiblePct(), rt_rdi.spatial_confirm_rays, rt_rdi.emissive_wins,
                     rt_rdi.btl_wins, rdi_mib);
+            }
+            const auto rt_hg = Vulkan::VkRtRadianceHashGrid::SnapshotStatsGlobal();
+            if (rt_hg.active || rt_hg.vram_bytes > 0u) {
+                const double hg_mib = static_cast<double>(rt_hg.vram_bytes) / (1024.0 * 1024.0);
+                ImGui::TextDisabled(
+                    "RT Hash Grid: %.2f ms (Inj %.2f / Res %.2f) | Cells %u/%u (%.1f%% | Upd %u | "
+                    "Evict %u | Drop %u) | VRAM: %.1f MiB",
+                    rt_hg.TotalMs(), rt_hg.ms_inject, rt_hg.ms_resolve, rt_hg.active_cells,
+                    rt_hg.capacity, rt_hg.OccupancyPct(), rt_hg.updated_cells, rt_hg.evicted_cells,
+                    rt_hg.dropped_collisions, hg_mib);
             }
         }
         ImGui::Spacing();

@@ -144,12 +144,13 @@ static void TestPureCpuContractsAndMath() {
                std::fabs(conc_off[2]) < 1e-6f);
     }
 
-    // 5. Debug mode clamp (`Off = 0 .. 6`)
+    // 5. Debug mode clamp (`Off = 0 .. 7`)
     assert(BbSettings::ClampRtBvhDebugMode(-1) == 0);
     assert(BbSettings::ClampRtBvhDebugMode(0) == 0);
     assert(BbSettings::ClampRtBvhDebugMode(5) == 5);
     assert(BbSettings::ClampRtBvhDebugMode(6) == 6);
-    assert(BbSettings::ClampRtBvhDebugMode(99) == 6);
+    assert(BbSettings::ClampRtBvhDebugMode(7) == 7);
+    assert(BbSettings::ClampRtBvhDebugMode(99) == 7);
 
     // 6. Stage 2B coverage contracts: 256 submesh cap, dynamic RT SPX filter, and
     //    `kGpuSkinFlagRigidNrmW` multi-bone rigid `<Obj>` skinning (doors/gates/clockface).

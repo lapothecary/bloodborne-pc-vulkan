@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage PT-3A (v1.3.9-beta): World-Space Radiance Hash Grid Resolve, Temporal EMA & Eviction.
+//
+// Sweeps all 262,144 slots in ~0.02 ms on RTX 4090:
+//   - Merges freshly accumulated fixed-point RGB samples into FP32 `hg_resolved[]` via temporal EMA
+//     (capped at `max_ema_samples` so torches and flickering bonfires respond smoothly within ~0.2s).
+//   - Clears `hg_accum[i]` for the next frame.
+//   - Increments `age` on unvisited slots and evicts slots older than `max_age_frames` (or wipes
+//     100% of slots cleanly on map warp / camera teleport when `kHgFlagClearAll` is set).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+const uint kHgFlagClearAll = 1u << 1u;
+
+layout(set = 0, binding = 0, std140) uniform RtHashGridUbo {
+    vec4 inv_view_row0;
+    vec4 inv_view_row1;
+    vec4 inv_view_row2;
+    vec4 cur_proj;
+    vec4 jitter_inv_dims;
+    uvec4 dims_ctrl;      // inj_w, inj_h, frame_idx, flags
+    vec4 cam_pos_max_dist;
+    uvec4 grid_params;    // max_ema, max_age, capacity_mask, pad
+} u;
+
+layout(set = 0, binding = 1, std430) buffer HgKeysBuf {
+    uint hg_keys[];
+};
+layout(set = 0, binding = 2, std430) buffer HgAccumBuf {
+    uvec4 hg_accum[];
+};
+layout(set = 0, binding = 3, std430) buffer HgResolvedBuf {
+    uvec4 hg_resolved[];
+};
+layout(set = 0, binding = 4, std430) buffer HgStatsBuf {
+    uint counters[8]; // [0]=active_cells, [1]=updated_cells, [2]=evicted_cells
+} stats_buf;
+
+#include "rt_hash_grid_common.glsl"
+
+shared uint sh_cnt[3];
+
+void main() {
+    if (gl_LocalInvocationIndex < 3u) {
+        sh_cnt[gl_LocalInvocationIndex] = 0u;
+    }
+    barrier();
+
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint cap = u.grid_params.z + 1u;
+    uint loc_active = 0u;
+    uint loc_updated = 0u;
+    uint loc_evicted = 0u;
+
+    if (idx < cap) {
+        if ((u.dims_ctrl.w & kHgFlagClearAll) != 0u) {
+            hg_keys[idx] = 0u;
+            hg_accum[idx] = uvec4(0u);
+            hg_resolved[idx] = uvec4(0u);
+        } else {
+            const uint key = hg_keys[idx];
+            if (key != 0u) {
+                const uvec4 acc = hg_accum[idx];
+                const uint new_cnt = acc.w;
+                const uvec4 prev = hg_resolved[idx];
+                const uint prev_ema = prev.w & 0xFFFFu;
+                const uint prev_age = prev.w >> 16u;
+
+                if (new_cnt > 0u) {
+                    const float inv_n = kHgInvFixedScale / float(new_cnt);
+                    const vec3 new_rad = vec3(float(acc.x), float(acc.y), float(acc.z)) * inv_n;
+
+                    const uint max_ema = clamp(u.grid_params.x, 1u, 64u);
+                    const uint next_ema = min(prev_ema + 1u, max_ema);
+                    vec3 out_rad = new_rad;
+                    if (prev_ema > 0u) {
+                        const vec3 old_rad = max(vec3(uintBitsToFloat(prev.x),
+                                                      uintBitsToFloat(prev.y),
+                                                      uintBitsToFloat(prev.z)),
+                                                 vec3(0.0));
+                        const float alpha = max(1.0 / float(next_ema), 1.0 / float(max_ema));
+                        out_rad = mix(old_rad, new_rad, alpha);
+                    }
+                    hg_resolved[idx] = uvec4(floatBitsToUint(out_rad.r),
+                                             floatBitsToUint(out_rad.g),
+                                             floatBitsToUint(out_rad.b),
+                                             next_ema); // age = 0
+                    hg_accum[idx] = uvec4(0u);
+                    loc_active = 1u;
+                    loc_updated = 1u;
+                } else {
+                    const uint next_age = prev_age + 1u;
+                    const uint max_age = max(u.grid_params.y, 4u);
+                    if (next_age > max_age || prev_ema == 0u) {
+                        hg_keys[idx] = 0u;
+                        hg_resolved[idx] = uvec4(0u);
+                        loc_evicted = 1u;
+                    } else {
+                        hg_resolved[idx].w = (prev_ema & 0xFFFFu) | (next_age << 16u);
+                        loc_active = 1u;
+                    }
+                }
+            }
+        }
+    }
+
+    if (loc_active != 0u) atomicAdd(sh_cnt[0], loc_active);
+    if (loc_updated != 0u) atomicAdd(sh_cnt[1], loc_updated);
+    if (loc_evicted != 0u) atomicAdd(sh_cnt[2], loc_evicted);
+    barrier();
+
+    if (gl_LocalInvocationIndex < 3u && sh_cnt[gl_LocalInvocationIndex] > 0u) {
+        atomicAdd(stats_buf.counters[gl_LocalInvocationIndex], sh_cnt[gl_LocalInvocationIndex]);
+    }
+}

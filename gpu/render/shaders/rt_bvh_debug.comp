@@ -15,6 +15,7 @@
 //   4 = 360° Rear Mirror       (180-degree backward camera rays proving zero frustum/Hi-Z cull)
 //   5 = Smooth Normal / Term   (interpolated smooth normal + Estevez/Chiang/Kulla 2019 offset heat)
 //   6 = Emissive Lights (PT-2B)(extracted emissive mesh triangles + depth-occluded 3D fire/torch orbs)
+//   7 = Radiance Hash Grid     (PT-3A 3-tier world-space multi-bounce radiance cache X-Ray)
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_ray_query : require
@@ -82,6 +83,17 @@ layout(set = 0, binding = 4, std430) readonly buffer RtDebugEmissiveHeaderBuf {
 layout(set = 0, binding = 5, std430) readonly buffer RtDebugEmissiveLightsBuf {
     GpuEmissiveLight em_lights[];
 };
+
+layout(set = 0, binding = 6, std430) readonly buffer HgKeysBuf {
+    uint hg_keys[];
+};
+
+layout(set = 0, binding = 7, std430) readonly buffer HgResolvedBuf {
+    uvec4 hg_resolved[];
+};
+
+#define BB_HG_ENABLE_READ 1
+#include "rt_hash_grid_common.glsl"
 
 // Set 1 intentionally reserved for Character Motion Vectors.
 
@@ -334,7 +346,7 @@ void main() {
             const float off_mm = s.terminator_len * 1000.0;
             const float heat_w = clamp(off_mm / 3.0, 0.0, 0.85);
             out_rgb = mix(n_vis, rt_heatmap_mm(off_mm), heat_w);
-        } else {
+        } else if (u.debug_mode == 6u) {
             // Mode 6: PT-2B Emissive Lights Visualizer
             // Dimmed dark-atmospheric backdrop so extracted glowing windows/props pop immediately.
             float cutoff = 0.35;
@@ -357,6 +369,26 @@ void main() {
                     out_rgb = mix(out_rgb + vec3(0.02, 0.08, 0.12), vec3(0.06, 0.42, 0.55),
                                   wire * 0.45);
                 }
+            }
+        } else {
+            // Mode 7: PT-3A World-Space Multi-Scale Radiance Hash Grid X-Ray
+            if ((u.flags & 4u) != 0u) {
+                vec3 cached_rad = vec3(0.0);
+                uint n_samp = 0u;
+                uint tier = 0u;
+                const vec3 hit_ws = origin + dir * t_hit;
+                if (hg_query_radiance(hit_ws, s.smooth_normal, origin, kHgCapacityMask,
+                                      cached_rad, n_samp, tier)) {
+                    // Tone-protected linear display so roaring bonfires stay legible without bloom blowout.
+                    const float lum = dot(cached_rad, vec3(0.2126, 0.7152, 0.0722));
+                    const float scale = (lum > 1.5) ? ((1.5 + 1.5 * (lum - 1.5) / (1.5 + (lum - 1.5))) / lum) : 1.0;
+                    out_rgb = cached_rad * (scale * 0.72);
+                } else {
+                    // Uncached / occluded cell: dim indigo shading so cache coverage jumps out clearly.
+                    out_rgb = vec3(0.02, 0.035, 0.09) * (0.35 + 0.65 * ndv);
+                }
+            } else {
+                out_rgb = vec3(0.03, 0.03, 0.06) * (0.35 + 0.65 * ndv);
             }
         }
     }

@@ -95,7 +95,9 @@ public:
                                         vk::Image proxy_img, vk::ImageLayout proxy_restore_layout,
                                         u32 width, u32 height,
                                         vk::Buffer emissive_hdr_buf = VK_NULL_HANDLE,
-                                        vk::Buffer emissive_lights_buf = VK_NULL_HANDLE);
+                                        vk::Buffer emissive_lights_buf = VK_NULL_HANDLE,
+                                        vk::Buffer hg_keys_buf = VK_NULL_HANDLE,
+                                        vk::Buffer hg_resolved_buf = VK_NULL_HANDLE);
 
     /// Blits an external RT debug visualization view (e.g., Moon/Local RT shadow visibility)
     /// onto `hdr_rt_view` using the proxy-res & HDR10 safe `rt_bvh_debug_blit.frag` pipeline

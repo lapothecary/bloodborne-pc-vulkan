@@ -36,6 +36,7 @@
 #include "render/vk_gpu_skinning.h"
 #include "render/vk_rt_accel.h"
 #include "render/vk_rt_emissive_pool.h"
+#include "render/vk_rt_hash_grid.h"
 #include "render/vk_rt_restir_di.h"
 #include "render/vk_rt_gi.h"
 #include "render/vk_rt_reflections.h"
@@ -2309,6 +2310,19 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                     rt_rdi.VisiblePct(), rt_rdi.spatial_confirm_rays, rt_rdi.emissive_wins,
                     rt_rdi.btl_wins, static_cast<double>(rt_rdi.vram_bytes) / (1024.0 * 1024.0));
                 hud_text += rdi_line;
+            }
+            const auto rt_hg = Vulkan::VkRtRadianceHashGrid::SnapshotStatsGlobal();
+            if (rt_hg.active || rt_hg.vram_bytes > 0u) {
+                char hg_line[256];
+                std::snprintf(
+                    hg_line, sizeof(hg_line),
+                    "RT Hash Grid: %.2f ms (Inj/Res %.2f/%.2f) | Cells %u/%u (%.1f%% Upd %u Ev %u "
+                    "Drp %u) | %.1f MiB\n",
+                    rt_hg.TotalMs(), rt_hg.ms_inject, rt_hg.ms_resolve, rt_hg.active_cells,
+                    rt_hg.capacity, rt_hg.OccupancyPct(), rt_hg.updated_cells, rt_hg.evicted_cells,
+                    rt_hg.dropped_collisions,
+                    static_cast<double>(rt_hg.vram_bytes) / (1024.0 * 1024.0));
+                hud_text += hg_line;
             }
         }
         static const bool explicit_hud_file = [] {
@@ -4791,6 +4805,17 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
                     rt_rdi.ms_composite, rt_rdi.traced_rays, rt_rdi.VisiblePct(),
                     rt_rdi.spatial_confirm_rays, rt_rdi.emissive_wins, rt_rdi.btl_wins,
                     static_cast<double>(rt_rdi.vram_bytes) / (1024.0 * 1024.0));
+            }
+            const auto rt_hg = Vulkan::VkRtRadianceHashGrid::SnapshotStatsGlobal();
+            if (rt_hg.active || rt_hg.vram_bytes > 0u) {
+                AppendLogFmt(
+                    out,
+                    "[RTHashGrid] %.2f ms (Inj=%.2f Res=%.2f) | Cells=%u/%u (%.1f%% Upd=%u "
+                    "Evict=%u Drop=%u) | VRAM=%.1f MiB\n",
+                    rt_hg.TotalMs(), rt_hg.ms_inject, rt_hg.ms_resolve, rt_hg.active_cells,
+                    rt_hg.capacity, rt_hg.OccupancyPct(), rt_hg.updated_cells, rt_hg.evicted_cells,
+                    rt_hg.dropped_collisions,
+                    static_cast<double>(rt_hg.vram_bytes) / (1024.0 * 1024.0));
             }
         }
     }

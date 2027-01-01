@@ -39,6 +39,7 @@ class CommandProcessor;
 #include "render/vk_native_ssr.h"
 #include "render/vk_rt_accel.h"
 #include "render/vk_rt_emissive_pool.h"
+#include "render/vk_rt_hash_grid.h"
 #include "render/vk_rt_restir_di.h"
 #include "render/vk_rt_gi.h"
 #include "render/vk_rt_reflections.h"
@@ -2024,6 +2025,7 @@ private:
     std::unique_ptr<VkRtAccelManager> rt_accel;                       ///< Stage 2 (v1.3.9) Hardware RT BLAS/TLAS & BVH Debug View
     std::unique_ptr<VkRtEmissivePool> rt_emissive_pool;               ///< Stage PT-2B (v1.3.9) Unified Emissive Mesh + Fire Light Pool & GPU CDF
     std::unique_ptr<VkRtRestirDiPass> rt_restir_di;                   ///< Stage PT-2C (v1.3.9) Spatiotemporal ReSTIR Direct Illumination
+    std::unique_ptr<VkRtRadianceHashGrid> rt_hash_grid;               ///< Stage PT-3A (v1.3.9) World-Space Multi-Scale Radiance Hash Grid
     std::unique_ptr<VkRtShadowsPass> rt_shadows;                      ///< Stage 3A (v1.3.9) Hardware RT Moon & Unlimited Local Shadows
     std::unique_ptr<VkRtReflectionsPass> rt_reflections;              ///< Stage 3B (v1.3.9) Hardware RT Reflections (Adaptive RT / Full RT)
     std::unique_ptr<VkRtGiPass> rt_gi;                                ///< Stage 3C+3D (v1.3.9) Hardware RTAO + Hardware RT-GI

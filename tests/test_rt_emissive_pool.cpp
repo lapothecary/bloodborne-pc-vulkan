@@ -155,7 +155,8 @@ static void TestPureCpuContractsAndMath() {
     {
         assert(BbSettings::ClampRtBvhDebugMode(-1) == 0);
         assert(BbSettings::ClampRtBvhDebugMode(6) == 6);
-        assert(BbSettings::ClampRtBvhDebugMode(99) == 6);
+        assert(BbSettings::ClampRtBvhDebugMode(7) == 7);
+        assert(BbSettings::ClampRtBvhDebugMode(99) == 7);
 
         FireHeatHazeTracker::SetRtEmissiveActive(false);
         assert(!FireHeatHazeTracker::RtEmissiveActive());

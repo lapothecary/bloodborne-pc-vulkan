@@ -2746,7 +2746,8 @@ void Rasterizer::DirectNativePostProcess(const BbCp::DirectVk::NativePostProcess
     if (native_postfx->Execute(args, upscaler.get(), last_scene_depth_id, last_scene_depth_uid,
                                camera_motion.get(), FrameMbFpsQ4(), volumetric_fog.get(),
                                rt_accel.get(), rt_shadows.get(), rt_reflections.get(),
-                               rt_gi.get(), rt_emissive_pool.get(), rt_restir_di.get())) {
+                               rt_gi.get(), rt_emissive_pool.get(), rt_restir_di.get(),
+                               rt_hash_grid.get())) {
         InvalidateBoundGraphicsState();
     }
 }
