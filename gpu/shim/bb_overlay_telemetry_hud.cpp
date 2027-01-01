@@ -6097,6 +6097,19 @@ void PollAutobenchHarness() noexcept {
             BbSettings::SetRtPathTracerDebugMode(std::atoi(v.c_str()));
         } else if (k == "rt_refl_debug") {
             BbSettings::SetRtReflectionsDebugMode(std::atoi(v.c_str()));
+        } else if (k == "warp_lamp") {
+            const int bid = std::atoi(v.c_str());
+            if (bid > 0) {
+                (void)BbCheats::QueueWarpToLamp(bid);
+            }
+        } else if (k == "teleport") {
+            BbCheats::TeleportTarget parsed{};
+            if (BbCheats::ParseTeleportInput(v.c_str(), parsed)) {
+                (void)BbCheats::QueueTeleportToPosition(
+                    parsed.x, parsed.y, parsed.z, parsed.has_map ? parsed.packed_map : 0u, 0,
+                    parsed.has_cam, parsed.cam_yaw_deg, parsed.cam_pitch_deg, parsed.has_char_rot,
+                    parsed.char_rot_deg);
+            }
         } else if (k == "snap_ab") {
             trigger_ab = (std::atoi(v.c_str()) != 0);
         } else if (k == "snap_gpu") {

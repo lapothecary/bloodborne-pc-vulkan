@@ -498,6 +498,25 @@ def get_suite(suite_name: str) -> list[BenchStep]:
                 settle_s=3.0,
             ),
         ]
+    if suite_name == "travel_test":
+        return [
+            BenchStep(
+                "01_warp_hunters_dream",
+                {
+                    "warp_lamp": "2102950",
+                },
+                settle_s=5.0,
+                capture_ab=False,
+            ),
+            BenchStep(
+                "02_cross_map_coord_bonfire",
+                {
+                    "teleport": "[m24_01] | Pos=(-252.12, -35.15, 37.72) Cam=(yaw=122.29, pitch=+6.96, rot=-57.23)",
+                },
+                settle_s=6.5,
+                capture_ab=False,
+            ),
+        ]
     raise SystemExit(f"Unknown suite: {suite_name}")
 
 
@@ -674,7 +693,7 @@ def main() -> int:
     ap.add_argument(
         "--suite",
         default="batch1_cal",
-        choices=["batch1_cal", "rr_atrous", "vanilla_vs_pt", "sky_cal", "cross_vendor_audit", "spec_debug", "brightness_diag"],
+        choices=["batch1_cal", "rr_atrous", "vanilla_vs_pt", "sky_cal", "cross_vendor_audit", "spec_debug", "brightness_diag", "travel_test"],
     )
     ap.add_argument(
         "--mode",
@@ -798,6 +817,14 @@ def main() -> int:
             send_cmd(cmd_path, ack_path, seq, step.params, proc)
             seq += 1
             time.sleep(step.settle_s)
+            st_step = wait_for_status(
+                status_path,
+                lambda s: s.get("in_world") == "1",
+                timeout_s=35.0,
+                proc=proc,
+                label=f"in_world after {step.name}",
+            )
+            print(f"  loc: {st_step.get('loc', 'unknown')}")
 
             png_path = out_dir / f"{step.name}.png"
             img_stats = capture_png(trig_path, raw_dir, png_path, proc)

@@ -2,6 +2,7 @@
 // Native offline Cheats & Trainer module for Bloodborne 1.09 (CUSA03173).
 #include "bbport_cheats.h"
 #include "bb_guest_mem.h"
+#include "bb_world_state.h"
 
 #include <algorithm>
 #include <array>
@@ -400,18 +401,9 @@ bool IsNowLoadingScreenOpen(u64 base) noexcept {
     if (base == 0) {
         return false;
     }
-    u8 open_flag = 0u;
-    if (SafeRead(base + BbFastLoad::Vma::NowLoadingOpenFlag, open_flag) && open_flag != 0u) {
-        return true;
-    }
-    u64 menu_man = 0u;
-    u32 load_state = 0u;
-    if (SafeRead(base + BbFastLoad::Vma::MenuManPtr, menu_man) && menu_man >= 0x10000ull &&
-        SafeReadAt(menu_man, BbFastLoad::Vma::MenuMan_LoadingStateOff, load_state) &&
-        load_state != 0u) {
-        return true;
-    }
-    return false;
+    const u64 img_size = g_image_size.load(std::memory_order_acquire);
+    return BbWorldState::IsLoadingScreenActiveNow(static_cast<std::uintptr_t>(base),
+                                                  static_cast<std::size_t>(img_size));
 }
 
 void SetLastMessage(std::string en, std::string ru, bool is_error) {
