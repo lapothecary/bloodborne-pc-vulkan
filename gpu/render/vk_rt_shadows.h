@@ -44,7 +44,9 @@ struct RtShadowsMoonInputs {
     u32 b0_dword_offset{0u};
     u32 b1_dword_offset{0u};
     vk::ImageView depth_view{};
+    vk::ImageLayout depth_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
     vk::ImageView normal_view{};
+    vk::ImageLayout normal_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
     vk::ImageView csm_atlas_view{};
     vk::ImageLayout csm_atlas_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
     u32 csm_atlas_width{4096u};
@@ -60,8 +62,11 @@ struct RtShadowsLocalInputs {
     vk::DescriptorBufferInfo ssbo1_info{}; ///< cbSceneParam of `ps_3fe9e964` (`InvProj` + `View 3x3`)
     u32 d0_dword_offset{0u};
     vk::ImageView depth_view{};
+    vk::ImageLayout depth_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
     vk::ImageView normal_view{};
+    vk::ImageLayout normal_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
     vk::ImageView mat_view{};
+    vk::ImageLayout mat_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
     u32 width{0u};
     u32 height{0u};
     bool y_flip{true};

@@ -1262,13 +1262,13 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     const vk::QueryPool qpool = slot.timing_pool ? *slot.timing_pool : vk::QueryPool{};
     const bool need_prime = !targets_primed_;
     targets_primed_ = true;
-    // Stage PT-4A synergy: while NVIDIA DLSS Ray Reconstruction is actively denoising the final
-    // frame at native output resolution, trim handcrafted A-Trous from 3 passes down to 1 light
-    // half-res cleanup pass (saves ~0.18 ms & avoids over-smoothing before Transformer RR).
+    // Keep full 3-pass half-res A-Trous by default even under DLSS-RR so reduced-res (e.g. DLSS
+    // Balanced 753x424) half-res GI/ReSTIR blocks never feed coarse 2x2 blotches into Transformer
+    // RR (optional `BB_PT_RR_ATROUS=1` override preserved for benchmarking).
     static const u32 rr_atrous_override = []() -> u32 {
         const char* env = std::getenv("BB_PT_RR_ATROUS");
-        if (env && env[0] == '3') return 3u;
-        return 1u;
+        if (env && env[0] == '1') return 1u;
+        return 3u;
     }();
     const bool rr_light_atrous = BbStats::dlss_rr_active.load(std::memory_order_relaxed) &&
                                  in.debug_mode <= 1;

@@ -2287,31 +2287,32 @@ bool Rasterizer::PrepareCsmNormalShadow(const GraphicsPipeline* pipeline,
         }
         csm_normal_view = resolved_nrm_view;
         csm_normal_layout = proxy_layout;
-        return true;
-    }
-    bool owns_view = false;
-    for (const auto vid : nrm_img->backing->image_view_ids) {
-        if (*texture_cache.GetImageView(vid).image_view == resolved_nrm_view) {
-            owns_view = true;
-            break;
+    } else {
+        bool owns_view = false;
+        for (const auto vid : nrm_img->backing->image_view_ids) {
+            if (*texture_cache.GetImageView(vid).image_view == resolved_nrm_view) {
+                owns_view = true;
+                break;
+            }
         }
+        if (!owns_view) {
+            return false;
+        }
+        if (nrm_img->backing->state.layout != vk::ImageLayout::eShaderReadOnlyOptimal) {
+            runtime.Transit(nrm_img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                            vk::PipelineStageFlagBits2::eFragmentShader |
+                                vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlagBits2::eShaderRead);
+            runtime.FlushBarriers();
+            out_flushed_barrier = true;
+        }
+        csm_normal_view = resolved_nrm_view;
+        csm_normal_layout = nrm_img->backing->state.layout;
     }
-    if (!owns_view) {
-        return false;
-    }
-    if (nrm_img->backing->state.layout != vk::ImageLayout::eShaderReadOnlyOptimal) {
-        runtime.Transit(nrm_img, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        vk::PipelineStageFlagBits2::eFragmentShader |
-                            vk::PipelineStageFlagBits2::eComputeShader,
-                        vk::AccessFlagBits2::eShaderRead);
-        runtime.FlushBarriers();
-        out_flushed_barrier = true;
-    }
-    csm_normal_view = resolved_nrm_view;
-    csm_normal_layout = nrm_img->backing->state.layout;
 
     // Stage 3A (RT Shadows): trace Moon soft RT shadows + SVGF denoiser cleanly outside any
-    // RenderPass on the main scene right before `DrawCsmNormalShadow` opens its pass.
+    // RenderPass on the main scene (BOTH Native AND reduced-proxy DLSS/FSR/XeSS!) right before
+    // `DrawCsmNormalShadow` opens its pass.
     if (rt_shadows && rt_accel && rt_accel->IsHardwareSupported() &&
         BbSettings::EffectiveRtShadowsMode() > 0 && camera_motion) {
         const auto base_sz = scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
@@ -2337,6 +2338,7 @@ bool Rasterizer::PrepareCsmNormalShadow(const GraphicsPipeline* pipeline,
                            w.descriptorType == vk::DescriptorType::eSampledImage &&
                            w.pImageInfo) {
                     min.depth_view = w.pImageInfo->imageView;
+                    min.depth_layout = w.pImageInfo->imageLayout;
                     fmask |= 4u;
                 } else if (w.dstBinding == 3u &&
                            w.descriptorType == vk::DescriptorType::eSampledImage &&
@@ -2351,6 +2353,7 @@ bool Rasterizer::PrepareCsmNormalShadow(const GraphicsPipeline* pipeline,
                 min.b0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
                 min.b1_dword_offset = static_cast<u32>(push_data.buf_offsets[1]) >> 2u;
                 min.normal_view = csm_normal_view;
+                min.normal_layout = csm_normal_layout;
                 min.csm_atlas_width = 4096u;
                 if (shadow_mdi_csm_atlas_id_ &&
                     texture_cache.IsImageLive(shadow_mdi_csm_atlas_id_,
@@ -2364,8 +2367,11 @@ bool Rasterizer::PrepareCsmNormalShadow(const GraphicsPipeline* pipeline,
                     runtime.CsmDynamicOverlayReady() ? (runtime.CsmDynamicActiveQuadMask() & 0x0Cu) : 0u;
                 min.csm_dyn_view =
                     (min.csm_dyn_mask != 0u) ? runtime.CsmDynamicAtlasView() : vk::ImageView{};
-                min.width = cb0_img.info.size.width;
-                min.height = cb0_img.info.size.height;
+                const auto rt_sz = (nrm_is_proxy && scene_targets)
+                                       ? scene_targets->ProxySize(*nrm_img)
+                                       : SceneResolution::Size{};
+                min.width = (rt_sz.width > 0u) ? rt_sz.width : cb0_img.info.size.width;
+                min.height = (rt_sz.height > 0u) ? rt_sz.height : cb0_img.info.size.height;
                 min.y_flip = (!vps.empty() && vps[0].height < 0.0f);
                 min.cam = cam;
                 if (rt_shadows->ExecuteMoonShadows(min)) {
@@ -2413,11 +2419,14 @@ bool Rasterizer::PrepareClusteredRtLocalShadows(const GraphicsPipeline* pipeline
     }
 
     vk::ImageView ps_imgs[4]{};
+    vk::ImageLayout ps_layouts[4]{};
     u32 img_count = 0u;
     for (u32 wi = 0u; wi < set_write_index && img_count < 4u; ++wi) {
         const auto& w = set_writes[wi];
         if (w.descriptorType == vk::DescriptorType::eSampledImage && w.pImageInfo) {
-            ps_imgs[img_count++] = w.pImageInfo->imageView;
+            ps_imgs[img_count] = w.pImageInfo->imageView;
+            ps_layouts[img_count] = w.pImageInfo->imageLayout;
+            ++img_count;
         }
     }
     if (img_count < 3u || !ps_imgs[0] || !ps_imgs[1] || !ps_imgs[2]) {
@@ -2432,10 +2441,16 @@ bool Rasterizer::PrepareClusteredRtLocalShadows(const GraphicsPipeline* pipeline
     lin.ssbo1_info = buffer_infos[0];
     lin.d0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
     lin.mat_view = ps_imgs[0];
+    lin.mat_layout = ps_layouts[0];
     lin.depth_view = ps_imgs[1];
+    lin.depth_layout = ps_layouts[1];
     lin.normal_view = ps_imgs[2];
-    lin.width = cb0_img.info.size.width;
-    lin.height = cb0_img.info.size.height;
+    lin.normal_layout = ps_layouts[2];
+    const auto rt_sz = (scene_targets && scene_targets->ProxyCurrent(cb0_img, 0u, 1u))
+                           ? scene_targets->ProxySize(cb0_img)
+                           : SceneResolution::Size{};
+    lin.width = (rt_sz.width > 0u) ? rt_sz.width : cb0_img.info.size.width;
+    lin.height = (rt_sz.height > 0u) ? rt_sz.height : cb0_img.info.size.height;
     lin.y_flip = (!vps.empty() && vps[0].height < 0.0f);
     lin.cam = cam;
     if (rt_shadows->ExecuteLocalShadows(lin, *clustered_light_pass)) {

@@ -5035,13 +5035,37 @@ void FpsCounter() {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     const float sc = base_scale;
     const float pad = 12.0f * sc;
+
+    // Push Bloodborne's gothic serif font BEFORE sizing so both F8 and F9 share the EXACT same
+    // fixed horizontal width (only vertical Y grows/shrinks — zero awkward X sliding on F8<->F9!).
+    ImFont* grimoire_font = BbCoopHud::GrimoireFont();
+    const bool pushed_font = (grimoire_font != nullptr);
+    if (pushed_font) {
+        ImGui::PushFont(grimoire_font);
+    }
+    const float font_scale = pushed_font ? 0.65f : 0.70f;
+    const float col_now_w = ImGui::CalcTextSize("99.99").x * font_scale + 6.0f * sc;
+    const float col_avg_w = ImGui::CalcTextSize("99.99").x * font_scale + 6.0f * sc;
+    const float col_pct_w = ImGui::CalcTextSize("Now%").x * font_scale + 6.0f * sc;
+    const float col0_w = std::max(ImGui::CalcTextSize("  10b. RCAS, Overlay & Flip").x,
+                                  ImGui::CalcTextSize("GPU 1. Shadows (CSM/VSM)").x) *
+                             font_scale +
+                         12.0f * sc;
+    const float table_total_w =
+        col0_w + col_now_w + col_avg_w + col_pct_w * 2.0f + 28.0f * sc;
+    const float header_min_w =
+        ImGui::CalcTextSize("1506x848->1440p · DLSS 4.5 M+RR+RCAS · Reflex+B 52.5ms").x *
+            font_scale +
+        4.0f * sc;
+    const float inner_w = std::ceil(std::max(table_total_w, header_min_w));
+    const float hud_w = std::min(inner_w + 28.0f * sc, viewport->WorkSize.x * 0.34f);
+
     ImGui::SetNextWindowPos(
         ImVec2(viewport->WorkPos.x + viewport->WorkSize.x - pad, viewport->WorkPos.y + pad),
         ImGuiCond_Always, ImVec2(1.0f, 0.0f));
     ImGui::SetNextWindowSizeConstraints(
-        ImVec2(240.0f * sc, 0.0f),
-        ImVec2(std::min(520.0f * sc, viewport->WorkSize.x * 0.34f),
-               std::max(120.0f * sc, viewport->WorkSize.y - 2.0f * pad)));
+        ImVec2(hud_w, 0.0f),
+        ImVec2(hud_w, std::max(120.0f * sc, viewport->WorkSize.y - 2.0f * pad)));
 
     // Transparent ImGui chrome — we paint Bloodborne's native Open Grimoire dark parchment +
     // carved 9-slice GothicCard frame directly into the window draw list so it blends natively
@@ -5050,16 +5074,8 @@ void FpsCounter() {
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
-                        ImVec2(14.0f * sc, (xray ? 7.0f : 10.0f) * sc));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
-                        ImVec2(4.0f * sc, (xray ? 0.5f : 2.0f) * sc));
-
-    ImFont* grimoire_font = BbCoopHud::GrimoireFont();
-    const bool pushed_font = (grimoire_font != nullptr);
-    if (pushed_font) {
-        ImGui::PushFont(grimoire_font);
-    }
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * sc, 10.0f * sc));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f * sc, 2.0f * sc));
 
     ImGui::Begin("##fps", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
@@ -5095,67 +5111,55 @@ void FpsCounter() {
             const bool has_art = BbGrimoireArt::IsReady();
             BbGrimoireArt::SetMasterAlpha(1.0f);
 
-            // Soft feathered outer shadow (expand clip rect slightly so shadow isn't clipped to p0..p1)
-            draw->PushClipRect({p0.x - 6.0f * sc, p0.y - 4.0f * sc},
-                               {p1.x + 6.0f * sc, p1.y + 8.0f * sc}, false);
-            draw->AddRectFilled({p0.x - 4.0f * sc, p0.y - 2.0f * sc},
-                                {p1.x + 4.0f * sc, p1.y + 6.0f * sc},
-                                SwapchainCol32(0, 0, 0, 0.44f), 6.0f * sc);
-            draw->PopClipRect();
-            // Weathered antique dark parchment base
+            // Weathered antique dark parchment base (clean crisp edge — no outer shadow box)
             if (has_art && BbGrimoireArt::Has(BbGrimoireArt::Piece::ParchDark)) {
                 BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::ParchDark,
-                                         {p0.x + 3.0f * sc, p0.y + 3.0f * sc},
-                                         {p1.x - 3.0f * sc, p1.y - 3.0f * sc},
+                                         {p0.x + 2.0f * sc, p0.y + 2.0f * sc},
+                                         {p1.x - 2.0f * sc, p1.y - 2.0f * sc},
                                          0.92f, SwapchainCol32(66, 56, 44, 1.0f));
             }
             // Smoked obsidian ink wash for razor-sharp numeric contrast over bright snow/fire
-            draw->AddRectFilled({p0.x + 3.0f * sc, p0.y + 3.0f * sc},
-                                {p1.x - 3.0f * sc, p1.y - 3.0f * sc},
-                                SwapchainCol32(10, 9, 8, has_art ? 0.68f : 0.88f), 2.0f * sc);
-            // Subtle warm antique-gold crest glow behind top hero FPS header
-            draw->AddRectFilled({p0.x + 6.0f * sc, p0.y + 5.0f * sc},
-                                {p1.x - 6.0f * sc, p0.y + (xray ? 24.0f : 28.0f) * sc},
-                                SwapchainCol32(190, 154, 92, 0.09f), 2.0f * sc);
+            draw->AddRectFilled({p0.x + 2.0f * sc, p0.y + 2.0f * sc},
+                                {p1.x - 2.0f * sc, p1.y - 2.0f * sc},
+                                SwapchainCol32(10, 9, 8, has_art ? 0.68f : 0.88f), 0.0f);
             // Carved 9-slice GothicCard antique bronze frame
             if (has_art && BbGrimoireArt::Has(BbGrimoireArt::Piece::GothicCard)) {
                 BbGrimoireArt::DrawNineSlice(draw, BbGrimoireArt::Piece::GothicCard, p0, p1,
                                              34.0f, 16.0f * sc, 0.94f,
                                              SwapchainCol32(238, 222, 190, 1.0f));
             } else {
-                draw->AddRect(p0, p1, SwapchainCol32(186, 158, 108, 0.78f), 3.0f * sc, 0,
+                draw->AddRect(p0, p1, SwapchainCol32(186, 158, 108, 0.78f), 2.0f * sc, 0,
                               1.1f * sc);
                 draw->AddRect({p0.x + 2.0f * sc, p0.y + 2.0f * sc},
                               {p1.x - 2.0f * sc, p1.y - 2.0f * sc},
-                              SwapchainCol32(108, 92, 64, 0.44f), 2.0f * sc, 0, 1.0f);
+                              SwapchainCol32(108, 92, 64, 0.44f), 1.0f * sc, 0, 1.0f);
             }
         }
     }
 
     const auto draw_gothic_rule = [&](float alpha = 0.74f) {
-        const float y_pad = (xray ? 3.5f : 5.0f) * sc;
-        ImGui::Dummy(ImVec2(0.0f, y_pad * 2.0f));
+        ImGui::Dummy(ImVec2(0.0f, 3.0f * sc));
         ImDrawList* draw = ImGui::GetWindowDrawList();
         const ImVec2 wp = ImGui::GetWindowPos();
         const float ww = ImGui::GetWindowWidth();
-        const float y = std::floor(ImGui::GetCursorScreenPos().y - y_pad);
+        const float y = std::floor(ImGui::GetCursorScreenPos().y);
         const float x0 = wp.x + 12.0f * sc;
         const float x1 = wp.x + ww - 12.0f * sc;
         if (x1 > x0 + 24.0f) {
             if (BbGrimoireArt::IsReady() &&
                 BbGrimoireArt::Has(BbGrimoireArt::Piece::TitleRuleCurl)) {
                 BbGrimoireArt::SetMasterAlpha(1.0f);
-                BbGrimoireArt::DrawTitleUnderline(draw, x0, x1, y, sc * 0.62f, alpha);
+                BbGrimoireArt::DrawTitleUnderline(draw, x0, x1, y, sc * 0.56f, alpha);
             } else {
                 const float mid = (x0 + x1) * 0.5f;
                 draw->AddLine({x0, y}, {x1, y}, SwapchainCol32(174, 148, 100, alpha * 0.72f),
                               1.0f);
-                // Small antique-gold center diamond finial
                 const float d = 2.2f * sc;
                 draw->AddQuadFilled({mid, y - d}, {mid + d, y}, {mid, y + d}, {mid - d, y},
                                     SwapchainCol32(216, 188, 128, alpha));
             }
         }
+        ImGui::Dummy(ImVec2(0.0f, 5.5f * sc));
     };
 
     const auto out = BbSettings::CurrentOutput();
@@ -5193,9 +5197,7 @@ void FpsCounter() {
     std::snprintf(upscaler_str, sizeof(upscaler_str), "%s%s%s", base_aa_str,
                   rr_on ? "+RR" : "", rcas_on ? "+RCAS" : "");
 
-    // Bloodborne's gothic serif font (21px base, naturally condensed) keeps both F8 and full F9
-    // X-Ray razor-sharp, ultra-compact, and tucked cleanly in the upper-right corner without clipping.
-    const float font_scale = pushed_font ? (xray ? 0.62f : 0.76f) : (xray ? 0.66f : 0.78f);
+    // Unified font scale across F8 & F9 (computed above before sizing so X width is locked).
     ImGui::SetWindowFontScale(font_scale);
 
     const float now_fps = frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : h.fps;
@@ -5407,23 +5409,17 @@ void FpsCounter() {
         ImGui::TextColored(col, "%s", buf);
     };
 
-    const float col_now_w = ImGui::CalcTextSize("99.99").x + 5.0f * sc;
-    const float col_avg_w = ImGui::CalcTextSize("99.99").x + 5.0f * sc;
-    const float col_pct_w = ImGui::CalcTextSize("Now%").x + 5.0f * sc;
-    const float col0_w = std::max(ImGui::CalcTextSize("  10b. RCAS, Overlay & Flip").x,
-                                  ImGui::CalcTextSize("GPU 1. Shadows (CSM/VSM)").x) +
-                         10.0f * sc;
-    const float table_total_w =
-        col0_w + col_now_w + col_avg_w + col_pct_w * 2.0f + 26.0f * sc;
-
     const ImU32 col_cat_bg = SwapchainCol32(204, 174, 118, 0.055f);
     const ImU32 col_hdr_bg = SwapchainCol32(204, 174, 118, 0.10f);
 
-    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding,
-                        ImVec2(3.5f * sc, (xray ? 0.0f : 1.0f) * sc));
+    const float col0_stretched =
+        std::max(col0_w, ImGui::GetContentRegionAvail().x -
+                             (col_now_w + col_avg_w + col_pct_w * 2.0f + 28.0f * sc));
+
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(3.5f * sc, 1.0f * sc));
     if (ImGui::BeginTable("##hud_breakdown", 5,
                           ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoPadOuterX)) {
-        ImGui::TableSetupColumn("##c0", ImGuiTableColumnFlags_WidthFixed, col0_w);
+        ImGui::TableSetupColumn("##c0", ImGuiTableColumnFlags_WidthFixed, col0_stretched);
         ImGui::TableSetupColumn("##c1", ImGuiTableColumnFlags_WidthFixed, col_now_w);
         ImGui::TableSetupColumn("##c2", ImGuiTableColumnFlags_WidthFixed, col_avg_w);
         ImGui::TableSetupColumn("##c3", ImGuiTableColumnFlags_WidthFixed, col_pct_w);

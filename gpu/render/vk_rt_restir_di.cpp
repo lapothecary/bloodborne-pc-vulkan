@@ -1153,7 +1153,7 @@ bool VkRtRestirDiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     ubo.ctrl0[0] = uflags;
     ubo.ctrl0[1] = cur_frame;
     ubo.ctrl0[2] = 12u; // Exact exhaustive LDS RIS over local candles/BTL + 6-tap mesh CDF
-    ubo.ctrl0[3] = 6u;  // Responsive temporal reservoir M cap (prevents slow boiling waves & ghosting)
+    ubo.ctrl0[3] = 10u; // Stable temporal reservoir M cap (anchored stationary candles -> 0 shimmer)
 
     ubo.cluster_params[0] = kClusterTilesX;
     ubo.cluster_params[1] = kClusterTilesY;

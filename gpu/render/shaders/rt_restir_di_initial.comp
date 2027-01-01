@@ -424,7 +424,10 @@ void jitter_winning_sample_pos(vec3 P_ws, inout RestirSample s, inout uint rng) 
     vec3 t1, t2;
     build_onb(to_p, t1, t2);
     const float phi = 6.2831853 * restir_rand01(rng);
-    const float max_j = min(s.r_core * 0.45, dist * 0.12);
+    // Keep tiny candle flames tightly anchored inside their flame core (`0.22 * r_core`) so
+    // shadow rays never jump across adjacent urn rims and cause 4 Hz crawling flicker.
+    const float j_frac = (s.r_core <= 0.14) ? 0.22 : 0.42;
+    const float max_j = min(s.r_core * j_frac, dist * 0.10);
     const float rr = max_j * sqrt(restir_rand01(rng));
     const float fwd =
         ((s.flags & kSampleFlagIsBtl) != 0u) ? 0.0 : min(s.r_core * 0.10, dist * 0.06);

@@ -1035,10 +1035,9 @@ void FireHeatHazeTracker::UpdateTrackingLocked() noexcept {
                     const float dy = p.y - c.sy * inv;
                     const float dz = p.z - c.sz * inv;
                     const float d2_xz = dx * dx + dz * dz;
-                    // Tight clustering (<= 0.16 m XZ, <= 0.24 m Y): keeps adjacent floor candles
-                    // distinct instead of merging neighboring flames into a drifting centroid
-                    // inside a candlestick.
-                    if (d2_xz <= 0.16f * 0.16f && std::abs(dy) <= 0.24f) {
+                    // Stable candle clustering (<= 0.22 m XZ, <= 0.28 m Y): prevents twin sprites
+                    // on the same candle/candelabra from splitting & merging across frames.
+                    if (d2_xz <= 0.22f * 0.22f && std::abs(dy) <= 0.28f) {
                         const float score = d2_xz + 0.5f * dy * dy;
                         if (score < best_d2) {
                             best_d2 = score;
@@ -1066,8 +1065,10 @@ void FireHeatHazeTracker::UpdateTrackingLocked() noexcept {
             for (auto& tv : tracked_vfx_glows_) {
                 tv.matched_this_frame = false;
             }
-            const float sm_pos = 1.0f - std::exp(-dt_sec / 0.16f);
-            const float sm_dim = 1.0f - std::exp(-dt_sec / 0.22f);
+            const float sm_pos = 1.0f - std::exp(-dt_sec / 0.18f);
+            const float sm_dim = 1.0f - std::exp(-dt_sec / 0.24f);
+            const float sm_pos_locked = 1.0f - std::exp(-dt_sec / 4.0f);
+            const float sm_dim_locked = 1.0f - std::exp(-dt_sec / 2.5f);
             for (const auto& c : vclusters) {
                 const float inv = 1.0f / static_cast<float>(c.count);
                 const float cx = c.sx * inv;
@@ -1100,15 +1101,19 @@ void FireHeatHazeTracker::UpdateTrackingLocked() noexcept {
                     tv.matched_this_frame = true;
                     tv.missing_sec = 0.0f;
                     ++tv.seen_frames;
-                    tv.pos[0] += (cx - tv.pos[0]) * sm_pos;
-                    tv.pos[1] += (cy - tv.pos[1]) * sm_pos;
-                    tv.pos[2] += (cz - tv.pos[2]) * sm_pos;
-                    tv.radius += (rad - tv.radius) * sm_dim;
-                    tv.half_h += (hh - tv.half_h) * sm_dim;
-                    tv.color_rgb[0] += (cr - tv.color_rgb[0]) * sm_dim;
-                    tv.color_rgb[1] += (cg - tv.color_rgb[1]) * sm_dim;
-                    tv.color_rgb[2] += (cb - tv.color_rgb[2]) * sm_dim;
-                    tv.energy += (en - tv.energy) * sm_dim;
+                    // Once confirmed stationary (urn candles / candelabras), heavily damp flipbook
+                    // centroid & energy jitter so candle shadows never shimmer or crawl at 3-5 Hz!
+                    const float sp = tv.is_stationary ? sm_pos_locked : sm_pos;
+                    const float sd = tv.is_stationary ? sm_dim_locked : sm_dim;
+                    tv.pos[0] += (cx - tv.pos[0]) * sp;
+                    tv.pos[1] += (cy - tv.pos[1]) * sp;
+                    tv.pos[2] += (cz - tv.pos[2]) * sp;
+                    tv.radius += (rad - tv.radius) * sd;
+                    tv.half_h += (hh - tv.half_h) * sd;
+                    tv.color_rgb[0] += (cr - tv.color_rgb[0]) * sd;
+                    tv.color_rgb[1] += (cg - tv.color_rgb[1]) * sd;
+                    tv.color_rgb[2] += (cb - tv.color_rgb[2]) * sd;
+                    tv.energy += (en - tv.energy) * sd;
                     const float adx = tv.pos[0] - tv.anchor_pos[0];
                     const float ady = tv.pos[1] - tv.anchor_pos[1];
                     const float adz = tv.pos[2] - tv.anchor_pos[2];

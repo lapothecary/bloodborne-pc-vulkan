@@ -238,20 +238,22 @@ void main() {
 
             // Resolve unbiased demodulated diffuse irradiance: `f(w) * W = Lo * (cos(theta)/pi) * W`
             vec3 irrad = vec3(0.0);
-            float src_tag = kPtSrcEmpty;
-            if ((sel_s.flags & kGiSampleFlagValid) != 0u && final_W > 0.0) {
-                const vec3 sel_dir = ((sel_s.flags & kGiSampleFlagSkyMiss) != 0u)
-                                         ? pt_safe_normalize(sel_s.pos_ws)
-                                         : pt_safe_normalize(sel_s.pos_ws - P_c);
-                const float sel_ndl = max(dot(N_c, sel_dir), 0.0);
-                irrad = pt_compress_firefly(sel_s.Lo * (sel_ndl * (1.0 / kPtPi) * final_W),
-                                            u.tunings1.x);
+            float src_tag = kPtSrcDirectHit;
+            if ((sel_s.flags & kGiSampleFlagValid) != 0u) {
                 if ((sel_s.flags & kGiSampleFlagSkyMiss) != 0u) {
                     src_tag = kPtSrcSkyDome;
                 } else if ((sel_s.flags & kGiSampleFlagHashHit) != 0u) {
                     src_tag = kPtSrcHashBounce;
                 } else {
                     src_tag = kPtSrcDirectHit;
+                }
+                if (final_W > 0.0) {
+                    const vec3 sel_dir = ((sel_s.flags & kGiSampleFlagSkyMiss) != 0u)
+                                             ? pt_safe_normalize(sel_s.pos_ws)
+                                             : pt_safe_normalize(sel_s.pos_ws - P_c);
+                    const float sel_ndl = max(dot(N_c, sel_dir), 0.0);
+                    irrad = pt_compress_firefly(sel_s.Lo * (sel_ndl * (1.0 / kPtPi) * final_W),
+                                                u.tunings1.x);
                 }
             }
             imageStore(dst_raw_diff, ivec2(px), vec4(max(irrad, vec3(0.0)), src_tag));

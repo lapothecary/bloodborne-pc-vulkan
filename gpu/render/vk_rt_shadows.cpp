@@ -1443,10 +1443,8 @@ bool VkRtShadowsPass::ExecuteMoonShadows(const RtShadowsMoonInputs& in) {
     const vk::DescriptorBufferInfo meta_bi{meta_buf, 0u, VK_WHOLE_SIZE};
     const vk::DescriptorBufferInfo mubo_bi{vk::Buffer{slot.moon_ubo.handle}, 0u,
                                            sizeof(RtShadowsMoonUbo)};
-    const vk::DescriptorImageInfo depth_ii{VK_NULL_HANDLE, in.depth_view,
-                                           vk::ImageLayout::eShaderReadOnlyOptimal};
-    const vk::DescriptorImageInfo nrm_ii{VK_NULL_HANDLE, in.normal_view,
-                                         vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo depth_ii{VK_NULL_HANDLE, in.depth_view, in.depth_layout};
+    const vk::DescriptorImageInfo nrm_ii{VK_NULL_HANDLE, in.normal_view, in.normal_layout};
     const vk::DescriptorImageInfo csm_atlas_ii =
         in.csm_atlas_view
             ? vk::DescriptorImageInfo{VK_NULL_HANDLE, in.csm_atlas_view, in.csm_atlas_layout}
@@ -1857,9 +1855,9 @@ bool VkRtShadowsPass::ExecuteLocalShadows(const RtShadowsLocalInputs& in,
                                   : vk::Buffer{dummy_ssbo_.handle};
     const vk::DescriptorBufferInfo spot_bi{spot_b, 0u, VK_WHOLE_SIZE};
 
-    const vk::DescriptorImageInfo depth_ii{VK_NULL_HANDLE, in.depth_view, vk::ImageLayout::eShaderReadOnlyOptimal};
-    const vk::DescriptorImageInfo nrm_ii{VK_NULL_HANDLE, in.normal_view, vk::ImageLayout::eShaderReadOnlyOptimal};
-    const vk::DescriptorImageInfo mat_ii{VK_NULL_HANDLE, in.mat_view, vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo depth_ii{VK_NULL_HANDLE, in.depth_view, in.depth_layout};
+    const vk::DescriptorImageInfo nrm_ii{VK_NULL_HANDLE, in.normal_view, in.normal_layout};
+    const vk::DescriptorImageInfo mat_ii{VK_NULL_HANDLE, in.mat_view, in.mat_layout};
     const vk::DescriptorImageInfo sp_ii{*samp_point_, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
     const vk::DescriptorImageInfo sl_ii{*samp_linear_, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
 
