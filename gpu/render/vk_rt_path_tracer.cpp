@@ -588,14 +588,15 @@ bool VkPathTracerPass::EnsureInitialized() {
     }};
     trace_set0_dsl_ = make_dsl(b_tr.data(), static_cast<u32>(b_tr.size()));
 
-    // ReSTIR GI Temporal Set 0 (6 bindings: 0..5)
-    const std::array<vk::DescriptorSetLayoutBinding, 6> b_rt{{
+    // ReSTIR GI Temporal Set 0 (7 bindings: 0..6, binding 6 = per-vertex RG32UI Character Motion)
+    const std::array<vk::DescriptorSetLayoutBinding, 7> b_rt{{
         {0u, vk::DescriptorType::eUniformBuffer, 1u, cs},
         {1u, vk::DescriptorType::eSampledImage, 1u, cs},
         {2u, vk::DescriptorType::eSampledImage, 1u, cs},
         {3u, vk::DescriptorType::eSampler, 1u, cs},
         {4u, vk::DescriptorType::eStorageBuffer, 1u, cs},
         {5u, vk::DescriptorType::eStorageBuffer, 1u, cs},
+        {6u, vk::DescriptorType::eSampledImage, 1u, cs},
     }};
     restir_temp_set0_dsl_ = make_dsl(b_rt.data(), static_cast<u32>(b_rt.size()));
 
@@ -612,8 +613,8 @@ bool VkPathTracerPass::EnsureInitialized() {
     }};
     restir_spat_set0_dsl_ = make_dsl(b_rs.data(), static_cast<u32>(b_rs.size()));
 
-    // Denoise Temporal Set 0 (11 bindings: 0..10)
-    const std::array<vk::DescriptorSetLayoutBinding, 11> b_dt{{
+    // Denoise Temporal Set 0 (12 bindings: 0..11, binding 11 = per-vertex RG32UI Character Motion)
+    const std::array<vk::DescriptorSetLayoutBinding, 12> b_dt{{
         {0u, vk::DescriptorType::eUniformBuffer, 1u, cs},
         {1u, vk::DescriptorType::eSampledImage, 1u, cs},
         {2u, vk::DescriptorType::eSampledImage, 1u, cs},
@@ -625,6 +626,7 @@ bool VkPathTracerPass::EnsureInitialized() {
         {8u, vk::DescriptorType::eSampler, 1u, cs},
         {9u, vk::DescriptorType::eStorageImage, 1u, cs},
         {10u, vk::DescriptorType::eStorageImage, 1u, cs},
+        {11u, vk::DescriptorType::eSampledImage, 1u, cs},
     }};
     denoise_temp_set0_dsl_ = make_dsl(b_dt.data(), static_cast<u32>(b_dt.size()));
 
@@ -668,7 +670,7 @@ bool VkPathTracerPass::EnsureInitialized() {
         {vk::DescriptorType::eAccelerationStructureKHR, kFramesInFlight * 2u},
         {vk::DescriptorType::eUniformBuffer, kFramesInFlight * 7u},
         {vk::DescriptorType::eStorageBuffer, kFramesInFlight * 18u},
-        {vk::DescriptorType::eSampledImage, kFramesInFlight * 42u},
+        {vk::DescriptorType::eSampledImage, kFramesInFlight * 46u},
         {vk::DescriptorType::eStorageImage, kFramesInFlight * 12u},
         {vk::DescriptorType::eSampler, kFramesInFlight * 14u},
     }};
@@ -1033,6 +1035,9 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     if (mode >= 2) flags |= kRtPtFlagMoonShadowBounce;
     if (mode >= 3) flags |= kRtPtFlagTwoCandDiffRis;
     if (mode == 1) flags |= kRtPtFlagCheckerSpec | kRtPtFlagCutoutOpaque;
+    const bool has_obj_mv = bool(in.obj_motion_view);
+    if (has_obj_mv) flags |= kRtPtFlagHasObjMotion;
+    if (in.debug_mode == 5) flags |= kRtPtFlagDebugSourceTag;
 
     RtPathTracerUbo ubo{};
     std::memcpy(ubo.cur_inv_view_row0, &in.cam.inv_view[0], 16u);
@@ -1071,8 +1076,8 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     ubo.tunings0[1] = (mode >= 3) ? 0.24f : ((mode == 2) ? 0.28f : 0.34f);  // spec_gloss_min (rough lobes blended into ReSTIR GI)
     ubo.tunings0[2] = 0.42f;                                                // calibrated Gothic sky
     ubo.tunings0[3] = (mode >= 2) ? 0.58f : 0.45f;                          // multi_bounce_gain
-    ubo.tunings1[0] = 6.5f;                                                 // firefly_diff
-    ubo.tunings1[1] = 16.0f;                                                // firefly_spec
+    ubo.tunings1[0] = 2.8f;                                                 // firefly_diff (matches proven Hybrid RT-GI anti-speckle ceiling)
+    ubo.tunings1[1] = 12.0f;                                                // firefly_spec
     ubo.tunings1[2] = (mode >= 3) ? 12.0f : 10.0f;                          // temporal_m_max
     ubo.tunings1[3] = (mode >= 3) ? 14.0f : 12.0f;                          // spatial_radius_px
     ubo.tunings2[0] = (mode >= 3) ? 16.0f : ((mode == 2) ? 12.0f : 8.0f);   // cutout_max_dist_m
@@ -1143,8 +1148,11 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     const vk::DescriptorImageInfo gb_cg{VK_NULL_HANDLE, *gbuf_hist_[cur_h].view, vk::ImageLayout::eGeneral};
     const vk::DescriptorImageInfo gb_cr{VK_NULL_HANDLE, *gbuf_hist_[cur_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
     const vk::DescriptorImageInfo gb_pr{VK_NULL_HANDLE, *gbuf_hist_[prev_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo obj_mv_ii{
+        VK_NULL_HANDLE, has_obj_mv ? in.obj_motion_view : *gbuf_hist_[cur_h].view,
+        has_obj_mv ? in.obj_motion_layout : vk::ImageLayout::eShaderReadOnlyOptimal};
 
-    std::array<vk::WriteDescriptorSet, 84> ws{};
+    std::array<vk::WriteDescriptorSet, 88> ws{};
     u32 wn = 0u;
     auto push_as = [&](vk::DescriptorSet ds, u32 b) {
         ws[wn++] = {.pNext = &tlas_as, .dstSet = ds, .dstBinding = b, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eAccelerationStructureKHR};
@@ -1178,13 +1186,14 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     push_img(slot.trace_set0, 18u, vk::DescriptorType::eStorageImage, &gb_cg);
     push_buf(slot.trace_set0, 19u, vk::DescriptorType::eStorageBuffer, &st_bi);
 
-    // Pass 2: ReSTIR GI Temporal (6)
+    // Pass 2: ReSTIR GI Temporal (7)
     push_buf(slot.restir_temp_set0, 0u, vk::DescriptorType::eUniformBuffer, &ubo_bi);
     push_img(slot.restir_temp_set0, 1u, vk::DescriptorType::eSampledImage, &gb_cr);
     push_img(slot.restir_temp_set0, 2u, vk::DescriptorType::eSampledImage, &gb_pr);
     push_img(slot.restir_temp_set0, 3u, vk::DescriptorType::eSampler, &sp_ii);
     push_buf(slot.restir_temp_set0, 4u, vk::DescriptorType::eStorageBuffer, &res_w_bi);
     push_buf(slot.restir_temp_set0, 5u, vk::DescriptorType::eStorageBuffer, &res_h_bi);
+    push_img(slot.restir_temp_set0, 6u, vk::DescriptorType::eSampledImage, &obj_mv_ii);
 
     // Pass 3: ReSTIR GI Spatial (8)
     push_as(slot.restir_spat_set0, 0u);
@@ -1196,7 +1205,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     push_img(slot.restir_spat_set0, 6u, vk::DescriptorType::eStorageImage, &rdiff_g);
     push_buf(slot.restir_spat_set0, 7u, vk::DescriptorType::eStorageBuffer, &st_bi);
 
-    // Pass 4: Denoise Temporal (11)
+    // Pass 4: Denoise Temporal (12)
     push_buf(slot.denoise_temp_set0, 0u, vk::DescriptorType::eUniformBuffer, &ubo_bi);
     push_img(slot.denoise_temp_set0, 1u, vk::DescriptorType::eSampledImage, &rdiff_r);
     push_img(slot.denoise_temp_set0, 2u, vk::DescriptorType::eSampledImage, &rspec_r);
@@ -1208,6 +1217,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     push_img(slot.denoise_temp_set0, 8u, vk::DescriptorType::eSampler, &sl_ii);
     push_img(slot.denoise_temp_set0, 9u, vk::DescriptorType::eStorageImage, &dh_cg);
     push_img(slot.denoise_temp_set0, 10u, vk::DescriptorType::eStorageImage, &sh_cg);
+    push_img(slot.denoise_temp_set0, 11u, vk::DescriptorType::eSampledImage, &obj_mv_ii);
 
     // Pass 5: Denoise A-Trous x3 (0: hist->ping, 1: ping->raw, 2: raw->ping -> 21 writes)
     auto bind_at = [&](vk::DescriptorSet ds, const vk::DescriptorImageInfo* di,
@@ -2051,7 +2061,7 @@ VkPathTracerPass::SelfTestReport VkPathTracerPass::RunGpuSelfTest() {
         const vk::DescriptorImageInfo gb_cr{VK_NULL_HANDLE, *gbuf_hist_[cur_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
         const vk::DescriptorImageInfo gb_pr{VK_NULL_HANDLE, *gbuf_hist_[prev_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
 
-        std::array<vk::WriteDescriptorSet, 64> ws{};
+        std::array<vk::WriteDescriptorSet, 68> ws{};
         u32 wn = 0u;
         auto pb = [&](vk::DescriptorSet ds, u32 b, vk::DescriptorType dt, const vk::DescriptorBufferInfo* bi) {
             ws[wn++] = {.dstSet = ds, .dstBinding = b, .descriptorCount = 1u, .descriptorType = dt, .pBufferInfo = bi};
@@ -2086,6 +2096,7 @@ VkPathTracerPass::SelfTestReport VkPathTracerPass::RunGpuSelfTest() {
         pi(slot.restir_temp_set0, 3u, vk::DescriptorType::eSampler, &sp_i);
         pb(slot.restir_temp_set0, 4u, vk::DescriptorType::eStorageBuffer, &rw_bi);
         pb(slot.restir_temp_set0, 5u, vk::DescriptorType::eStorageBuffer, &rh_bi);
+        pi(slot.restir_temp_set0, 6u, vk::DescriptorType::eSampledImage, &gb_cr);
 
         ws[wn++] = {.pNext = &tas, .dstSet = slot.restir_spat_set0, .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eAccelerationStructureKHR};
         pb(slot.restir_spat_set0, 1u, vk::DescriptorType::eUniformBuffer, &u_bi);
@@ -2107,6 +2118,7 @@ VkPathTracerPass::SelfTestReport VkPathTracerPass::RunGpuSelfTest() {
         pi(slot.denoise_temp_set0, 8u, vk::DescriptorType::eSampler, &sl_i);
         pi(slot.denoise_temp_set0, 9u, vk::DescriptorType::eStorageImage, &dh_cg);
         pi(slot.denoise_temp_set0, 10u, vk::DescriptorType::eStorageImage, &sh_cg);
+        pi(slot.denoise_temp_set0, 11u, vk::DescriptorType::eSampledImage, &gb_cr);
 
         pb(slot.atrous_set0[0], 0u, vk::DescriptorType::eUniformBuffer, &u_bi);
         pi(slot.atrous_set0[0], 1u, vk::DescriptorType::eSampledImage, &dh_cr);

@@ -57,6 +57,8 @@ struct RtPathTracerFrameInputs {
     vk::ImageLayout g0_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
     vk::ImageView g2_view{};
     vk::ImageLayout g2_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::ImageView obj_motion_view{};
+    vk::ImageLayout obj_motion_layout{vk::ImageLayout::eGeneral};
     vk::DescriptorBufferInfo dir_ssbo_info{};
     u32 dir_d0_dword_offset{0u};
     bool dir_valid{false};

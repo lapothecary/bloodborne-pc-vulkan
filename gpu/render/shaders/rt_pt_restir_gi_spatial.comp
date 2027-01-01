@@ -189,7 +189,7 @@ void main() {
                 }
             }
 
-            float final_W = (sel_p > 1e-6) ? clamp(w_sum / sel_p, 0.0, 32.0) : 0.0;
+            float final_W = (sel_p > 1e-6) ? clamp(w_sum / sel_p, 0.0, 12.0) : 0.0;
 
             // Fast opaque confirmation visibility ray when a spatial neighbor won (blocks thin-wall leaks!)
             if (winner_is_neighbor && final_W > 0.0 && (sel_s.flags & kGiSampleFlagValid) != 0u &&
@@ -220,7 +220,7 @@ void main() {
                         // canonical sample `r_c` (guaranteed visible from P_c -> zero black edge dots!).
                         if ((r_c.s.flags & kGiSampleFlagValid) != 0u && r_c.W > 0.0) {
                             sel_s = r_c.s;
-                            final_W = clamp(r_c.W, 0.0, 32.0);
+                            final_W = clamp(r_c.W, 0.0, 12.0);
                         } else {
                             final_W = 0.0;
                         }

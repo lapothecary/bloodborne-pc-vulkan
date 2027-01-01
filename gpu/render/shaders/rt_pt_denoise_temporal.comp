@@ -48,6 +48,7 @@ layout(set = 0, binding = 7) uniform sampler samp_point;
 layout(set = 0, binding = 8) uniform sampler samp_linear;
 layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D dst_diff_cur;
 layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D dst_spec_cur;
+layout(set = 0, binding = 11) uniform utexture2D tex_obj_motion;
 
 vec3 view_to_world_pos(vec3 pos_v) {
     const vec4 pv = vec4(pos_v, 1.0);
@@ -95,13 +96,18 @@ void main() {
     const vec3 cur_diff = max(raw_d.rgb, vec3(0.0));
     const float src_tag = raw_d.a;
 
-    // 3x3 neighborhood moments for variance-guided anti-ghosting & checkerboard spec fill
+    // 3x3 neighborhood moments for variance-guided anti-ghosting, isolated 1-px firefly
+    // suppression, disocclusion seeding, and checkerboard spec fill (zero extra fetches!).
     vec3 d_m1 = vec3(0.0);
     vec3 d_m2 = vec3(0.0);
     float d_wsum = 0.0;
+    float d_nb_max = 0.0;
+    float d_nb_cnt = 0.0;
     vec3 s_m1 = vec3(0.0);
     vec3 s_m2 = vec3(0.0);
     float s_wsum = 0.0;
+    float s_nb_max = 0.0;
+    float s_nb_cnt = 0.0;
     float s_hit_acc = 0.0;
 
     for (int dy = -1; dy <= 1; ++dy) {
@@ -118,10 +124,15 @@ void main() {
             if (abs(zn - z_c) > max(z_c * 0.10, 0.14) || dot(N_c, Nn) < 0.72) {
                 continue;
             }
+            const bool is_nbr = (dx != 0 || dy != 0);
             const vec3 nd = max(textureLod(sampler2D(tex_raw_diff, samp_point), nuv, 0.0).rgb, vec3(0.0));
             d_m1 += nd;
             d_m2 += nd * nd;
             d_wsum += 1.0;
+            if (is_nbr) {
+                d_nb_max = max(d_nb_max, pt_luma(nd));
+                d_nb_cnt += 1.0;
+            }
 
             const vec4 ns = textureLod(sampler2D(tex_raw_spec, samp_point), nuv, 0.0);
             if (ns.a >= 0.0) {
@@ -130,12 +141,26 @@ void main() {
                 s_m2 += sv * sv;
                 s_hit_acc += ns.a;
                 s_wsum += 1.0;
+                if (is_nbr) {
+                    s_nb_max = max(s_nb_max, pt_luma(sv));
+                    s_nb_cnt += 1.0;
+                }
             }
         }
     }
 
-    const vec3 d_mean = (d_wsum > 0.0) ? (d_m1 / d_wsum) : cur_diff;
-    const vec3 d_std = sqrt(max((d_wsum > 0.0 ? d_m2 / d_wsum : cur_diff * cur_diff) - d_mean * d_mean,
+    // Pre-temporal isolated 1-px firefly suppression (crushes single-pixel spikes on dark stone
+    // walls and curved character cloaks BEFORE they can enter temporal history!)
+    vec3 cur_diff_clean = cur_diff;
+    const float cur_dlum = pt_luma(cur_diff_clean);
+    const float d_firefly_cap = max(d_nb_max * 1.65, 0.22);
+    if (d_nb_cnt >= 2.0 && cur_dlum > d_firefly_cap) {
+        cur_diff_clean *= (max(d_nb_max * 1.30, 0.22) / cur_dlum);
+    }
+
+    const vec3 d_mean = (d_wsum > 0.0) ? (d_m1 / d_wsum) : cur_diff_clean;
+    const vec3 d_std = sqrt(max((d_wsum > 0.0 ? d_m2 / d_wsum : cur_diff_clean * cur_diff_clean) -
+                                    d_mean * d_mean,
                                 vec3(0.0)));
 
     // Checkerboard specular fill for Low mode (`raw_s.a < 0.0`)
@@ -145,13 +170,22 @@ void main() {
     if (spec_skipped && s_wsum > 0.0) {
         cur_spec = s_m1 / s_wsum;
         cur_hit_t = s_hit_acc / s_wsum;
+    } else if (gloss_c < 0.72 && s_nb_cnt >= 2.0) {
+        const float cur_slum = pt_luma(cur_spec);
+        const float s_cap = max(s_nb_max * 2.0, 0.25);
+        if (cur_slum > s_cap) {
+            cur_spec *= (max(s_nb_max * 1.45, 0.25) / cur_slum);
+        }
     }
     const vec3 s_mean = (s_wsum > 0.0) ? (s_m1 / s_wsum) : cur_spec;
     const vec3 s_std = sqrt(max((s_wsum > 0.0 ? s_m2 / s_wsum : cur_spec * cur_spec) - s_mean * s_mean,
                                 vec3(0.0)));
 
-    vec3 out_diff = cur_diff;
-    vec3 out_spec = cur_spec;
+    // Clean 3x3 bilateral seed on freshly disoccluded pixels (never output raw 1-spp speckle!)
+    vec3 out_diff = (d_wsum >= 2.0) ? mix(cur_diff_clean, d_mean, 0.65) : cur_diff_clean;
+    vec3 out_spec =
+        (gloss_c < 0.65 && s_wsum >= 2.0) ? mix(cur_spec, s_mean, 0.50) : cur_spec;
+    float out_hist_len = 1.0;
 
     if ((u.params0.x & kPtFlagHistValid) != 0u) {
         const vec2 ndc = (uv - u.jitter_inv_half.xy) * 2.0 - 1.0;
@@ -159,10 +193,37 @@ void main() {
                                                  ndc.y * z_c / u.cur_proj.y, z_c));
         const vec3 cam_pos = vec3(u.cur_inv_view_row0.w, u.cur_inv_view_row1.w, u.cur_inv_view_row2.w);
 
-        // 1. Surface-motion temporal accumulation for Diffuse GI (2x2 bilateral tap)
+        // 1. Surface-motion temporal accumulation for Diffuse GI (with per-vertex Character MV!)
         vec2 prev_uv;
         float prev_z_exp;
         if (reproject_world_to_prev_uvz(P_ws, prev_uv, prev_z_exp)) {
+            bool is_dynamic = false;
+            if ((u.params0.x & kPtFlagHasObjMotion) != 0u) {
+                const uvec2 obj_raw =
+                    textureLod(usampler2D(tex_obj_motion, samp_point), uv, 0.0).rg;
+                const float obj_depth = uintBitsToFloat(obj_raw.y);
+                const float d_c = u.cur_proj.z + u.cur_proj.w / max(z_c, 0.01);
+                const float depth_thresh = max(1e-5, (u.cur_proj.z - d_c) * 0.025);
+                if (obj_depth >= 0.0 && abs(obj_depth - d_c) < depth_thresh) {
+                    const vec2 obj_mv = unpackHalf2x16(obj_raw.x);
+                    if (!any(isnan(obj_mv)) && !any(isinf(obj_mv))) {
+                        const vec2 cam_mv_px =
+                            (prev_uv - u.prev_jitter_inv_full.xy - (uv - u.jitter_inv_half.xy)) /
+                            max(u.prev_jitter_inv_full.zw, vec2(1e-6));
+                        const float self_len = length(obj_mv - cam_mv_px);
+                        if (self_len <= 64.0) {
+                            const vec2 cand_uv = uv + obj_mv * u.prev_jitter_inv_full.zw +
+                                                 u.prev_jitter_inv_full.xy - u.jitter_inv_half.xy;
+                            if (all(greaterThanEqual(cand_uv, vec2(0.0))) &&
+                                all(lessThan(cand_uv, vec2(1.0)))) {
+                                prev_uv = cand_uv;
+                                is_dynamic = (self_len > 0.35);
+                            }
+                        }
+                    }
+                }
+            }
+
             const vec2 pcoord = prev_uv * vec2(u.dims.xy) - 0.5;
             const vec2 p0 = floor(pcoord);
             const vec2 pf = clamp(pcoord - p0, vec2(0.0), vec2(1.0));
@@ -177,8 +238,12 @@ void main() {
                 (1.0 - pf.x) * (1.0 - pf.y), pf.x * (1.0 - pf.y),
                 (1.0 - pf.x) * pf.y,         pf.x * pf.y
             );
+            const float max_dz =
+                is_dynamic ? max(prev_z_exp * 0.15, 0.30) : max(prev_z_exp * 0.08, 0.14);
+            const float min_nd = is_dynamic ? 0.68 : 0.78;
             vec3 h_diff = vec3(0.0);
             vec3 h_spec_surf = vec3(0.0);
+            float h_len_acc = 0.0;
             float hw = 0.0;
             for (int i = 0; i < 4; ++i) {
                 const vec2 huv = (pts[i] + 0.5) * inv_h;
@@ -189,26 +254,33 @@ void main() {
                 if (!pt_unpack_gbuf(gbp, zp, Np, gp, lp)) {
                     continue;
                 }
-                if (abs(zp - prev_z_exp) > max(prev_z_exp * 0.08, 0.14) || dot(N_c, Np) < 0.78) {
+                if (abs(zp - prev_z_exp) > max_dz || dot(N_c, Np) < min_nd) {
                     continue;
                 }
                 const float w = bw[i];
-                h_diff += max(textureLod(sampler2D(tex_diff_prev, samp_point), huv, 0.0).rgb, vec3(0.0)) * w;
+                const vec4 hd4 = textureLod(sampler2D(tex_diff_prev, samp_point), huv, 0.0);
+                h_diff += max(hd4.rgb, vec3(0.0)) * w;
+                h_len_acc += clamp(hd4.a, 1.0, 16.0) * w;
                 h_spec_surf += max(textureLod(sampler2D(tex_spec_prev, samp_point), huv, 0.0).rgb, vec3(0.0)) * w;
                 hw += w;
             }
             if (hw > 0.05) {
                 h_diff /= hw;
                 h_spec_surf /= hw;
-                const vec3 d_min = max(d_mean - d_std * 2.2, vec3(0.0));
-                const vec3 d_max = d_mean + d_std * 2.2 + vec3(0.02);
+                const float h_len_prev =
+                    ((u.params0.x & kPtFlagDebugSourceTag) != 0u) ? 12.0 : clamp(h_len_acc / hw, 1.0, 16.0);
+                out_hist_len = min(h_len_prev + 1.0, 16.0);
+
+                const vec3 d_min = max(d_mean - d_std * 1.85, vec3(0.0));
+                const vec3 d_max = d_mean + d_std * 1.85 + vec3(0.015);
                 const vec3 h_d_clamped = clamp(h_diff, d_min, d_max);
-                out_diff = mix(h_d_clamped, cur_diff, 0.10);
+                const float d_alpha = max(1.0 / out_hist_len, 0.085);
+                out_diff = mix(h_d_clamped, cur_diff_clean, d_alpha);
 
                 // 2. Parallax Virtual-Hit Reprojection for Glossy Specular Reflections!
                 // Smooth mirrors reproject virtual reflection point `P_virt`; rough stone blends to surface.
                 vec3 h_spec = h_spec_surf;
-                if (gloss_c >= 0.45 && cur_hit_t > 0.25) {
+                if (!is_dynamic && gloss_c >= 0.45 && cur_hit_t > 0.25) {
                     const vec3 V_dir = pt_safe_normalize(P_ws - cam_pos);
                     const vec3 P_virt = P_ws + V_dir * min(cur_hit_t, 64.0);
                     vec2 virt_uv;
@@ -228,9 +300,9 @@ void main() {
                         }
                     }
                 }
-                const float s_box = mix(3.0, 2.2, gloss_c);
+                const float s_box = mix(2.6, 2.0, gloss_c);
                 const vec3 s_min = max(s_mean - s_std * s_box, vec3(0.0));
-                const vec3 s_max = s_mean + s_std * s_box + vec3(0.025);
+                const vec3 s_max = s_mean + s_std * s_box + vec3(0.02);
                 const vec3 h_s_clamped = clamp(h_spec, s_min, s_max);
                 const float spec_alpha = spec_skipped ? 0.055 : mix(0.075, 0.16, gloss_c);
                 out_spec = mix(h_s_clamped, cur_spec, spec_alpha);
@@ -238,8 +310,10 @@ void main() {
         }
     }
 
-    // Store source debug tag in `dst_diff_cur.a` (passes straight through A-Trous for Mode 5 X-Ray!)
-    // Store hit distance in `dst_spec_cur.a` for roughness-adaptive A-Trous weighting.
-    imageStore(dst_diff_cur, ivec2(px), vec4(max(out_diff, vec3(0.0)), src_tag));
+    // Store `hist_len` (`1..16`) in `dst_diff_cur.a` for disocclusion-aware A-Trous denoising
+    // (or `src_tag` when Debug Mode 5 `HashBounceSource` X-Ray is active).
+    const float out_diff_a =
+        ((u.params0.x & kPtFlagDebugSourceTag) != 0u) ? src_tag : out_hist_len;
+    imageStore(dst_diff_cur, ivec2(px), vec4(max(out_diff, vec3(0.0)), out_diff_a));
     imageStore(dst_spec_cur, ivec2(px), vec4(max(out_spec, vec3(0.0)), cur_hit_t));
 }

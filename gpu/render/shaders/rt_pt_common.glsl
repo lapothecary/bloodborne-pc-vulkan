@@ -24,6 +24,8 @@ const uint kPtFlagTwoCandDiffRis   = 1u << 8u;
 const uint kPtFlagCheckerSpec      = 1u << 9u;
 const uint kPtFlagSkipRayQuery     = 1u << 10u;
 const uint kPtFlagCutoutOpaque     = 1u << 11u;
+const uint kPtFlagHasObjMotion     = 1u << 12u;
+const uint kPtFlagDebugSourceTag   = 1u << 13u;
 
 const uint kGiSampleFlagValid   = 1u << 0u;
 const uint kGiSampleFlagSkyMiss = 1u << 1u;
@@ -272,7 +274,7 @@ float pt_gi_target_pdf(PtGiSample s, vec3 P_ws, vec3 N_ws) {
 
 // Solid-angle geometric Jacobian `|d omega_q / d omega_r|` when reusing neighbor `q`'s hit `x_s`
 // at receiver `r` (`P_cur`): `|cos(theta_s_cur)| / |cos(theta_s_nbr)| * (d_nbr^2 / d_cur^2)`.
-// Strictly clamped `[0.1, 6.0]` to guarantee zero firefly spikes on grazing walls.
+// Rejects < 15 cm close-contact folds (skinned cloth / chains) and clamps `[0.15, 3.0]` for 0 fireflies.
 float pt_gi_jacobian(PtGiSample s, vec3 P_cur, vec3 P_nbr) {
     if ((s.flags & kGiSampleFlagSkyMiss) != 0u) {
         return 1.0; // Infinite sky dome direction has unit Jacobian
@@ -281,21 +283,21 @@ float pt_gi_jacobian(PtGiSample s, vec3 P_cur, vec3 P_nbr) {
     const vec3 v_nbr = P_nbr - s.pos_ws;
     const float d2_cur = dot(v_cur, v_cur);
     const float d2_nbr = dot(v_nbr, v_nbr);
-    if (d2_cur < 0.0064 || d2_nbr < 0.0064) {
-        return 0.0; // Reject ultra-close corner contacts (< 8 cm) to prevent NaN/fireflies
+    if (d2_cur < 0.0225 || d2_nbr < 0.0225) {
+        return 0.0; // Reject ultra-close corner/cloth contacts (< 15 cm) to prevent fireflies
     }
     const float inv_d_cur = inversesqrt(d2_cur);
     const float inv_d_nbr = inversesqrt(d2_nbr);
     const float cos_cur = dot(s.nrm_ws, v_cur * inv_d_cur);
     const float cos_nbr = dot(s.nrm_ws, v_nbr * inv_d_nbr);
-    if (cos_cur <= 0.03 || cos_nbr <= 0.03) {
+    if (cos_cur <= 0.06 || cos_nbr <= 0.06) {
         return 0.0; // Backface or grazing rejection
     }
     const float j = (cos_cur / cos_nbr) * (d2_nbr / d2_cur);
-    if (isnan(j) || isinf(j) || j <= 0.02 || j > 16.0) {
+    if (isnan(j) || isinf(j) || j <= 0.03 || j > 10.0) {
         return 0.0;
     }
-    return clamp(j, 0.1, 6.0);
+    return clamp(j, 0.15, 3.0);
 }
 
 vec3 pt_compress_firefly(vec3 c, float max_lum) {

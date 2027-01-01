@@ -1731,7 +1731,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     camera_motion->SetObjectMotion(object_motion.get());
     upscaler = std::make_unique<TemporalUpscaler>(instance, scheduler, texture_cache, runtime,
                                                   *camera_motion, *scene_targets);
-    object_motion->SyncRuntimeState(upscaler->Enabled(), camera_motion->DebugOverlay());
+    const bool want_obj_mv_init =
+        upscaler->Enabled() ||
+        (rt_path_tracer && rt_accel && rt_accel->IsHardwareSupported() &&
+         BbSettings::EffectiveRtPathTracerMode() > 0);
+    object_motion->SyncRuntimeState(want_obj_mv_init, camera_motion->DebugOverlay());
     prompts = std::make_unique<ButtonPrompts>(instance, scheduler, buffer_cache);
     portrait_studio = std::make_unique<PortraitStudio>(instance, scheduler, texture_cache);
     texture_cache.SetImageUnregisteredCallback([this](VideoCore::ImageId id, u64 uid) {
@@ -4056,7 +4060,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 last_begin_memo_hit = false;
             }
             camera_motion->SetJitter(upscaler->Jitter());
-            if (object_motion->OnFrameStart(upscaler->Enabled(), camera_motion->DebugOverlay())) {
+            const bool want_obj_mv =
+                upscaler->Enabled() ||
+                (rt_path_tracer && rt_accel && rt_accel->IsHardwareSupported() &&
+                 BbSettings::EffectiveRtPathTracerMode() > 0);
+            if (object_motion->OnFrameStart(want_obj_mv, camera_motion->DebugOverlay())) {
                 begin_memo.valid = false;
                 last_begin_memo_hit = false;
                 prepared_pass.valid = false;
@@ -6917,6 +6925,17 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     pt_in.g0_layout = comp_ps_layouts[0];
                     pt_in.g2_view = comp_ps_imgs[2];
                     pt_in.g2_layout = comp_ps_layouts[2];
+                    if (object_motion && object_motion->Enabled()) {
+                        const u32 mv_w = proxy_img ? proxy_w : cb0_img.info.size.width;
+                        const u32 mv_h = proxy_img ? proxy_h : cb0_img.info.size.height;
+                        bool obj_mv_valid = false;
+                        const vk::ImageView obj_mv_v =
+                            object_motion->PrepareRead(mv_w, mv_h, obj_mv_valid);
+                        if (obj_mv_valid && obj_mv_v) {
+                            pt_in.obj_motion_view = obj_mv_v;
+                            pt_in.obj_motion_layout = vk::ImageLayout::eGeneral;
+                        }
+                    }
                     if (volfog_dir_capture_.valid && volfog_dir_capture_.ssbo1_info.buffer) {
                         pt_in.dir_ssbo_info = volfog_dir_capture_.ssbo1_info;
                         pt_in.dir_d0_dword_offset = volfog_dir_capture_.d0_dword_offset;

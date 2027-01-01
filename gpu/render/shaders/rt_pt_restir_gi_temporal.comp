@@ -47,6 +47,7 @@ layout(set = 0, binding = 4, std430) buffer GiResWorkBuf {
 layout(set = 0, binding = 5, std430) readonly buffer GiResHistBuf {
     GpuRestirGiReservoir gi_res_hist[];
 };
+layout(set = 0, binding = 6) uniform utexture2D tex_obj_motion;
 
 vec3 view_to_world_pos(vec3 pos_v) {
     const vec4 pv = vec4(pos_v, 1.0);
@@ -97,6 +98,33 @@ void main() {
         return;
     }
 
+    // Per-vertex Character Motion Vector reprojection (locks ReSTIR GI onto sprinting characters!)
+    bool is_dynamic = false;
+    if ((u.params0.x & kPtFlagHasObjMotion) != 0u) {
+        const uvec2 obj_raw = textureLod(usampler2D(tex_obj_motion, samp_point), uv, 0.0).rg;
+        const float obj_depth = uintBitsToFloat(obj_raw.y);
+        const float d_c = u.cur_proj.z + u.cur_proj.w / max(z_c, 0.01);
+        const float depth_thresh = max(1e-5, (u.cur_proj.z - d_c) * 0.025);
+        if (obj_depth >= 0.0 && abs(obj_depth - d_c) < depth_thresh) {
+            const vec2 obj_mv = unpackHalf2x16(obj_raw.x);
+            if (!any(isnan(obj_mv)) && !any(isinf(obj_mv))) {
+                const vec2 cam_mv_px =
+                    (prev_uv - u.prev_jitter_inv_full.xy - (uv - u.jitter_inv_half.xy)) /
+                    max(u.prev_jitter_inv_full.zw, vec2(1e-6));
+                const float self_len = length(obj_mv - cam_mv_px);
+                if (self_len <= 64.0) {
+                    const vec2 cand_uv = uv + obj_mv * u.prev_jitter_inv_full.zw +
+                                         u.prev_jitter_inv_full.xy - u.jitter_inv_half.xy;
+                    if (all(greaterThanEqual(cand_uv, vec2(0.0))) &&
+                        all(lessThan(cand_uv, vec2(1.0)))) {
+                        prev_uv = cand_uv;
+                        is_dynamic = (self_len > 0.35);
+                    }
+                }
+            }
+        }
+    }
+
     const ivec2 prev_px = clamp(ivec2(floor(prev_uv * vec2(u.dims.xy))),
                                 ivec2(0), ivec2(u.dims.xy) - ivec2(1));
     const vec2 prev_center_uv = (vec2(prev_px) + 0.5) * u.jitter_inv_half.zw;
@@ -107,7 +135,9 @@ void main() {
     if (!pt_unpack_gbuf(gb_p, z_p, N_p, gloss_p, lset_p)) {
         return;
     }
-    if (abs(z_p - prev_z_exp) > max(prev_z_exp * 0.08, 0.12) || dot(N_c, N_p) < 0.78) {
+    const float max_dz = is_dynamic ? max(prev_z_exp * 0.15, 0.30) : max(prev_z_exp * 0.08, 0.12);
+    const float min_nd = is_dynamic ? 0.68 : 0.78;
+    if (abs(z_p - prev_z_exp) > max_dz || dot(N_c, N_p) < min_nd) {
         return;
     }
 
@@ -119,16 +149,32 @@ void main() {
     if ((prev.s.flags & kGiSampleFlagValid) == 0u || !(prev.M > 0.0)) {
         return;
     }
+    // Reject ultra-close (< 25 cm) non-sky hits across frames on moving limbs/cloth so cloak folds
+    // never warp self-intersection samples into bright temporal speckles!
+    if ((prev.s.flags & kGiSampleFlagSkyMiss) == 0u) {
+        const vec3 to_prev = prev.s.pos_ws - P_ws;
+        if (dot(to_prev, to_prev) < (is_dynamic ? 0.09 : 0.0225)) {
+            return;
+        }
+    }
 
     const float m_max = clamp(u.tunings1.z, 2.0, 20.0);
-    prev.M = min(prev.M, m_max);
+    prev.M = min(prev.M, is_dynamic ? min(m_max, 8.0) : m_max);
 
     const float p_cur = pt_gi_target_pdf(cur.s, P_ws, N_c);
     const float p_prev = pt_gi_target_pdf(prev.s, P_ws, N_c);
 
+    // Guard against grazing-angle weight blowup when a moving character's cloak/body rotates:
+    // bound `prev.W` so temporal reuse never amplifies a sample's radiance beyond 2.5x!
+    float prev_W_safe = clamp(prev.W, 0.0, 12.0);
+    if (p_prev > 1e-6) {
+        const float max_eff_w = max(pt_luma(prev.s.Lo) * 2.5, 0.25) / p_prev;
+        prev_W_safe = min(prev_W_safe, max_eff_w);
+    }
+
     // Combine current + temporal reservoir via weighted RIS (fast fire/torch reactivity via M_max)
-    const float w_cur = p_cur * cur.W * cur.M;
-    const float w_prev = p_prev * prev.W * prev.M;
+    const float w_cur = p_cur * clamp(cur.W, 0.0, 12.0) * cur.M;
+    const float w_prev = p_prev * prev_W_safe * prev.M;
     const float w_sum = w_cur + w_prev;
     const float m_tot = cur.M + prev.M;
 
@@ -144,6 +190,6 @@ void main() {
         sel_p = p_prev;
     }
     out_r.M = min(m_tot, m_max + 1.0);
-    out_r.W = (sel_p > 1e-6) ? clamp((w_sum / m_tot) / sel_p, 0.0, 32.0) : 0.0;
+    out_r.W = (sel_p > 1e-6) ? clamp((w_sum / m_tot) / sel_p, 0.0, 12.0) : 0.0;
     gi_res_work[idx] = pt_pack_reservoir(out_r);
 }

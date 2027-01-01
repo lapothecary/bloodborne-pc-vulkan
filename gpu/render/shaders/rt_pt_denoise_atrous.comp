@@ -79,6 +79,12 @@ void main() {
     const float ld_c = pt_luma(d_c);
     const float ls_c = pt_luma(s_c);
 
+    // Freshly disoccluded / moving-character pixels (`h_len < 4`) relax luma & normal edge-stopping
+    // so 1-frame spikes never lock in as white sparkles while static walls stay razor-sharp!
+    const float h_len =
+        ((u.params0.x & kPtFlagDebugSourceTag) != 0u) ? 16.0 : clamp(cd.a, 1.0, 16.0);
+    const float disocc = clamp((4.0 - h_len) * 0.3333, 0.0, 1.0);
+
     // Mirror-sharp puddles (gloss >= 0.85) tighten specular blur on coarse passes (`step >= 2`)
     const float rough_c = clamp(1.0 - gloss_c, 0.03, 0.96);
     const float spec_radius_allow = smoothstep(0.06, 0.35, rough_c);
@@ -87,14 +93,25 @@ void main() {
     // Compact 3x3 cross + diagonal A-Trous kernel (9 taps = fast L1-resident compute)
     const float kw[3] = float[3](0.25, 0.50, 0.25);
     const float step_f = float(pc.step_size);
-    const float phi_d = max(pc.phi_diff * (0.25 + ld_c * 0.65), 0.06);
+    const float phi_d = max(pc.phi_diff * (0.25 + ld_c * 0.65) * mix(1.0, 3.0, disocc),
+                            mix(0.08, 0.48, disocc));
     const float rough_phi = mix(0.22, 1.35, smoothstep(0.08, 0.72, rough_c));
-    const float phi_s = max(pc.phi_spec * (0.25 + ls_c * 0.65) * rough_phi, 0.05);
+    const float phi_s = max(pc.phi_spec * (0.25 + ls_c * 0.65) * rough_phi * mix(1.0, 2.2, disocc),
+                            mix(0.05, 0.25, disocc));
+    const float min_nd = mix(0.55, 0.22, disocc);
+    const float d_npow = mix(16.0, 4.0, disocc);
 
     vec3 acc_d = d_c;
     float wd_sum = 1.0;
+    vec3 geo_d_acc = vec3(0.0);
+    float geo_d_w = 0.0;
+    float nb_max_dlum = 0.0;
+
     vec3 acc_s = s_c;
     float ws_sum = 1.0;
+    vec3 geo_s_acc = vec3(0.0);
+    float geo_s_w = 0.0;
+    float nb_max_slum = 0.0;
 
     for (int oy = -1; oy <= 1; ++oy) {
         for (int ox = -1; ox <= 1; ++ox) {
@@ -117,18 +134,22 @@ void main() {
                 continue;
             }
             const float nd = max(dot(N_c, Nn), 0.0);
-            if (nd < 0.60) {
+            if (nd < min_nd) {
                 continue;
             }
             const float k = kw[ox + 1] * kw[oy + 1];
-            const float w_geo = exp(-rel_dz * rel_dz * 1.4) * pow(nd, 16.0);
+            const float w_geo = exp(-rel_dz * rel_dz * 1.4) * pow(nd, d_npow);
 
             // Diffuse tap
             const vec3 dn = max(textureLod(sampler2D(tex_diff_in, samp_point), nuv, 0.0).rgb, vec3(0.0));
-            const float w_ld = exp(-abs(pt_luma(dn) - ld_c) / phi_d);
+            const float dnl = pt_luma(dn);
+            const float w_ld = exp(-abs(dnl - ld_c) / phi_d);
             const float wd = k * w_geo * w_ld;
             acc_d += dn * wd;
             wd_sum += wd;
+            geo_d_acc += dn * (k * w_geo);
+            geo_d_w += (k * w_geo);
+            nb_max_dlum = max(nb_max_dlum, dnl);
 
             // Specular tap (roughness & gloss edge-stopping; relaxed on rough stone, razor-tight on puddles)
             if (filter_spec) {
@@ -136,15 +157,34 @@ void main() {
                 const float w_g = exp(-dg * dg * mix(56.0, 18.0, rough_c));
                 const float w_ns = pow(nd, mix(48.0, 8.0, rough_c));
                 const vec3 sn = max(textureLod(sampler2D(tex_spec_in, samp_point), nuv, 0.0).rgb, vec3(0.0));
-                const float w_ls = exp(-abs(pt_luma(sn) - ls_c) / phi_s);
-                const float ws = k * exp(-rel_dz * rel_dz * 1.6) * w_ns * w_g * w_ls *
-                                 ((pc.step_size == 1u) ? 1.0 : spec_radius_allow);
+                const float snl = pt_luma(sn);
+                const float w_ls = exp(-abs(snl - ls_c) / phi_s);
+                const float w_sg = k * exp(-rel_dz * rel_dz * 1.6) * w_ns * w_g *
+                                   ((pc.step_size == 1u) ? 1.0 : spec_radius_allow);
+                const float ws = w_sg * w_ls;
                 acc_s += sn * ws;
                 ws_sum += ws;
+                geo_s_acc += sn * w_sg;
+                geo_s_w += w_sg;
+                nb_max_slum = max(nb_max_slum, snl);
             }
         }
     }
 
-    imageStore(dst_diff_out, ivec2(px), vec4(acc_d / max(wd_sum, 1e-6), cd.a));
-    imageStore(dst_spec_out, ivec2(px), vec4(acc_s / max(ws_sum, 1e-6), cs.a));
+    vec3 out_d = acc_d / max(wd_sum, 1e-6);
+    vec3 out_s = acc_s / max(ws_sum, 1e-6);
+
+    // Pass-0 1-px firefly lock-in breaker (identical to proven Hybrid RT-GI fix):
+    // If center pixel is an isolated bright outlier (> 1.65x brightest geometry-valid neighbor),
+    // blend cleanly to the geometry-weighted neighborhood so single-px speckles vanish!
+    if (pc.pass_idx == 0u && geo_d_w > 0.04 && ld_c > max(nb_max_dlum * 1.65, 0.14)) {
+        out_d = geo_d_acc / geo_d_w;
+    }
+    if (pc.pass_idx == 0u && filter_spec && rough_c > 0.20 && geo_s_w > 0.04 &&
+        ls_c > max(nb_max_slum * 2.0, 0.22)) {
+        out_s = geo_s_acc / geo_s_w;
+    }
+
+    imageStore(dst_diff_out, ivec2(px), vec4(max(out_d, vec3(0.0)), cd.a));
+    imageStore(dst_spec_out, ivec2(px), vec4(max(out_s, vec3(0.0)), cs.a));
 }

@@ -272,7 +272,7 @@ bool candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, float 
 // Reconstructs world hit normal, Bindless albedo, and optional HDR emissive at a TLAS hit.
 void eval_hit_material(uint custom_idx, uint prim_id, vec2 bary_uv, vec3 ray_dir, float hit_t,
                        bool is_spec_ray, out vec3 out_n_hit, out vec3 out_albedo,
-                       out vec3 out_emissive) {
+                       out vec3 out_emissive, out bool out_hit_backface) {
     const RtInstanceMeta m = metas[custom_idx];
     const RtTlasInstEntry inst = instances[custom_idx];
     const uvec3 idx = rt_fetch_tri_indices(m, prim_id);
@@ -282,7 +282,8 @@ void eval_hit_material(uint custom_idx, uint prim_id, vec2 bary_uv, vec3 ray_dir
     const vec3 p1 = xform_inst_pos(inst, rt_fetch_vtx_pos(m, idx.y));
     const vec3 p2 = xform_inst_pos(inst, rt_fetch_vtx_pos(m, idx.z));
     vec3 n_hit = pt_safe_normalize(cross(p1 - p0, p2 - p0));
-    if (dot(n_hit, -ray_dir) < 0.0) {
+    out_hit_backface = (dot(n_hit, -ray_dir) < 0.0);
+    if (out_hit_backface) {
         n_hit = -n_hit;
     }
     out_n_hit = n_hit;
@@ -328,9 +329,14 @@ void eval_hit_material(uint custom_idx, uint prim_id, vec2 bary_uv, vec3 ray_dir
 // 64 LDS Clustered local lights, Emissive emission, AND `VkRtRadianceHashGrid` infinite multi-bounce!
 vec3 shade_bounce_hit(vec3 P_hit, vec3 N_hit, vec3 ray_dir, float hit_t, vec3 raw_albedo,
                       vec3 emissive_hit, vec3 L0_dir, vec3 D0_col, vec3 fog_sky_col,
-                      vec3 cam_pos, bool is_spec_ray, bool allow_shadow_ray,
+                      vec3 cam_pos, bool is_spec_ray, bool allow_shadow_ray, bool hit_backface,
                       out bool out_hash_hit) {
     out_hash_hit = false;
+    // Reject ultra-close backface self-intersections inside animated skinned/cloth meshes so
+    // flipped inward normals never turn Hunter cloak/hood folds into bright white speckle lines!
+    if (!is_spec_ray && hit_backface && hit_t < 0.30) {
+        return vec3(0.0);
+    }
     const vec3 bounce_alb = pt_calibrate_bounce_albedo(raw_albedo);
 
     // 1. Direct Moon / Sun at bounce hit
@@ -394,8 +400,11 @@ vec3 shade_bounce_hit(vec3 P_hit, vec3 N_hit, vec3 ray_dir, float hit_t, vec3 ra
     }
 
     // 3. Infinite Multi-Bounce Indirect at `P_hit` via PT-3A World-Space Radiance Hash Grid!
+    // Attenuate ultra-close diffuse self-crevice hits (< 35 cm) so animated cloth/armor creases
+    // never pull bright world-cell radiance onto self-intersecting polygons.
     vec3 multi_bounce = vec3(0.0);
-    if ((u.params0.x & kPtFlagHasHashGridRead) != 0u) {
+    const float hg_dist_fade = is_spec_ray ? 1.0 : smoothstep(0.12, 0.38, hit_t);
+    if ((u.params0.x & kPtFlagHasHashGridRead) != 0u && hg_dist_fade > 0.01) {
         vec3 hg_rad;
         uint hg_samp;
         uint hg_tier;
@@ -404,11 +413,11 @@ vec3 shade_bounce_hit(vec3 P_hit, vec3 N_hit, vec3 ray_dir, float hit_t, vec3 ra
             atomicAdd(sh_cnt[2], 1u);
             // Energy-conserving multi-bounce gain (strictly bounded < 1.0 -> zero runaway!)
             const float mb_gain = clamp(u.tunings0.w, 0.0, 0.72);
-            multi_bounce = hg_rad * mb_gain;
+            multi_bounce = hg_rad * (mb_gain * hg_dist_fade);
         } else {
             // Cold-cache fallback on first 1-2 frames in a brand-new room (gentle hemisphere hint)
             const float hemi = 0.35 + 0.65 * clamp(N_hit.y * 0.5 + 0.5, 0.0, 1.0);
-            multi_bounce = fog_sky_col * (0.28 * hemi * u.tunings0.z);
+            multi_bounce = fog_sky_col * (0.28 * hemi * u.tunings0.z * hg_dist_fade);
         }
     }
 
@@ -548,7 +557,9 @@ void main() {
             vec3 L0_dir, D0_col, fog_sky_col;
             read_zone_lighting(lset, L0_dir, D0_col, fog_sky_col);
 
-            const float bias = max(0.025, z_c * 0.0025);
+            const float abs_ndv = clamp(abs(dot(N_geo, V_ws)), 0.0, 1.0);
+            const float graze_mul = mix(2.0, 1.0, smoothstep(0.10, 0.45, abs_ndv));
+            const float bias = max(0.030, z_c * 0.0028) * graze_mul;
             const vec3 P_orig = P_ws + N_geo * bias;
             const uint frame_idx = u.params0.y;
             uint rng = pt_seed(px, frame_idx, 1u);
@@ -585,13 +596,14 @@ void main() {
                 if (trace_scene_ray(P_orig, D_diff, u.tunings0.x, hit_t, hit_ci, hit_pi, hit_bary)) {
                     const vec3 P_hit = P_orig + D_diff * hit_t;
                     vec3 N_hit, alb_hit, em_hit;
+                    bool hit_backface = false;
                     eval_hit_material(hit_ci, hit_pi, hit_bary, D_diff, hit_t, false,
-                                      N_hit, alb_hit, em_hit);
+                                      N_hit, alb_hit, em_hit, hit_backface);
                     bool h_hit = false;
                     const vec3 Lo = pt_compress_firefly(
                         shade_bounce_hit(P_hit, N_hit, D_diff, hit_t, alb_hit, em_hit,
                                          L0_dir, D0_col, fog_sky_col, cam_pos, false,
-                                         true, h_hit),
+                                         true, hit_backface, h_hit),
                         u.tunings1.x);
                     cand.pos_ws = P_hit;
                     cand.nrm_ws = N_hit;
@@ -600,8 +612,10 @@ void main() {
                     cand.flags = kGiSampleFlagValid | (h_hit ? kGiSampleFlagHashHit : 0u);
 
                     // 360-deg World Cache Feedback: inject 1/4 subsampled 1st-bounce hits into
-                    // `VkRtRadianceHashGrid` so behind-camera walls build multi-bounce GI!
-                    if (ci_cand == 0u && (u.params0.x & kPtFlagHasHashGridWrite) != 0u &&
+                    // `VkRtRadianceHashGrid` (skip < 0.30 m self-hits / backfaces so character
+                    // cloaks never pollute static world radiance cells!).
+                    if (ci_cand == 0u && !hit_backface && hit_t >= 0.30 &&
+                        (u.params0.x & kPtFlagHasHashGridWrite) != 0u &&
                         (((px.x + px.y + frame_idx) & 3u) == 0u)) {
                         if (hg_insert_radiance(P_hit, N_hit, cam_pos, Lo, u.params1.z)) {
                             atomicAdd(sh_cnt[3], 1u);
@@ -620,7 +634,8 @@ void main() {
                 // Exact ReSTIR GI (Ouyang et al. 2021):
                 // Integrand `f(w) = Lo * cos(theta) / pi`, target `p_hat = luma(Lo) * cos(theta)`,
                 // cosine-hemisphere proposal `q(w) = cos(theta) / pi` -> `w_i = p_hat / q = pi * luma(Lo)`.
-                const float ndl = max(dot(N_ws, D_diff), 0.05);
+                // Clamping `ndl >= 0.12` and `W <= 12.0` prevents grazing-angle firefly spikes!
+                const float ndl = max(dot(N_ws, D_diff), 0.12);
                 const float p_hat = max(pt_luma(cand.Lo) * ndl, 1e-4);
                 const float w_i = (p_hat / ndl) * kPtPi;
                 res.w_sum += w_i;
@@ -631,7 +646,7 @@ void main() {
                 }
             }
             if ((res.s.flags & kGiSampleFlagValid) != 0u && sel_p_hat > 1e-6 && res.M > 0.0) {
-                res.W = clamp((res.w_sum / res.M) / sel_p_hat, 0.0, 32.0);
+                res.W = clamp((res.w_sum / res.M) / sel_p_hat, 0.0, 12.0);
             } else {
                 res.W = 0.0;
             }
@@ -671,13 +686,14 @@ void main() {
                 if (trace_scene_ray(P_orig, R_ws, max(u.tunings0.x, 96.0), s_t, s_ci, s_pi, s_bary)) {
                     const vec3 P_hit = P_orig + R_ws * s_t;
                     vec3 N_hit, alb_hit, em_hit;
+                    bool s_backface = false;
                     eval_hit_material(s_ci, s_pi, s_bary, R_ws, s_t, true,
-                                      N_hit, alb_hit, em_hit);
+                                      N_hit, alb_hit, em_hit, s_backface);
                     bool s_h_hit = false;
                     const vec3 hit_col = shade_bounce_hit(
                         P_hit, N_hit, R_ws, s_t, alb_hit, em_hit,
                         L0_dir, D0_col, fog_sky_col, cam_pos, true,
-                        gloss_x >= 0.45, s_h_hit);
+                        gloss_x >= 0.45, s_backface, s_h_hit);
                     spec_rad = pt_compress_firefly(
                         hit_col + eval_spec_bulb_glints(P_ws, R_ws, s_t, rough), u.tunings1.y);
                     spec_hit_t = s_t;

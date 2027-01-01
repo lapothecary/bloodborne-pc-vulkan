@@ -5040,7 +5040,7 @@ void FpsCounter() {
         ImGuiCond_Always, ImVec2(1.0f, 0.0f));
     ImGui::SetNextWindowSizeConstraints(
         ImVec2(240.0f * sc, 0.0f),
-        ImVec2(std::min(430.0f * sc, viewport->WorkSize.x * 0.36f),
+        ImVec2(std::min(520.0f * sc, viewport->WorkSize.x * 0.34f),
                std::max(120.0f * sc, viewport->WorkSize.y - 2.0f * pad)));
 
     // Transparent ImGui chrome — we paint Bloodborne's native Open Grimoire dark parchment +
@@ -5051,9 +5051,9 @@ void FpsCounter() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
-                        ImVec2(13.0f * sc, (xray ? 9.0f : 10.0f) * sc));
+                        ImVec2(14.0f * sc, (xray ? 7.0f : 10.0f) * sc));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
-                        ImVec2(4.0f * sc, (xray ? 1.5f : 2.5f) * sc));
+                        ImVec2(4.0f * sc, (xray ? 0.5f : 2.0f) * sc));
 
     ImFont* grimoire_font = BbCoopHud::GrimoireFont();
     const bool pushed_font = (grimoire_font != nullptr);
@@ -5102,46 +5102,50 @@ void FpsCounter() {
                                 {p1.x + 4.0f * sc, p1.y + 6.0f * sc},
                                 SwapchainCol32(0, 0, 0, 0.44f), 6.0f * sc);
             draw->PopClipRect();
-            // Weathered dark parchment base
+            // Weathered antique dark parchment base
             if (has_art && BbGrimoireArt::Has(BbGrimoireArt::Piece::ParchDark)) {
                 BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::ParchDark,
                                          {p0.x + 3.0f * sc, p0.y + 3.0f * sc},
                                          {p1.x - 3.0f * sc, p1.y - 3.0f * sc},
-                                         0.88f, SwapchainCol32(42, 36, 31, 1.0f));
+                                         0.92f, SwapchainCol32(66, 56, 44, 1.0f));
             }
             // Smoked obsidian ink wash for razor-sharp numeric contrast over bright snow/fire
             draw->AddRectFilled({p0.x + 3.0f * sc, p0.y + 3.0f * sc},
                                 {p1.x - 3.0f * sc, p1.y - 3.0f * sc},
-                                SwapchainCol32(9, 8, 7, has_art ? 0.64f : 0.86f), 2.0f * sc);
+                                SwapchainCol32(10, 9, 8, has_art ? 0.68f : 0.88f), 2.0f * sc);
+            // Subtle warm antique-gold crest glow behind top hero FPS header
+            draw->AddRectFilled({p0.x + 6.0f * sc, p0.y + 5.0f * sc},
+                                {p1.x - 6.0f * sc, p0.y + (xray ? 24.0f : 28.0f) * sc},
+                                SwapchainCol32(190, 154, 92, 0.09f), 2.0f * sc);
             // Carved 9-slice GothicCard antique bronze frame
             if (has_art && BbGrimoireArt::Has(BbGrimoireArt::Piece::GothicCard)) {
                 BbGrimoireArt::DrawNineSlice(draw, BbGrimoireArt::Piece::GothicCard, p0, p1,
-                                             34.0f, 16.0f * sc, 0.88f,
-                                             SwapchainCol32(226, 212, 184, 1.0f));
+                                             34.0f, 16.0f * sc, 0.94f,
+                                             SwapchainCol32(238, 222, 190, 1.0f));
             } else {
-                draw->AddRect(p0, p1, SwapchainCol32(174, 148, 100, 0.72f), 3.0f * sc, 0,
+                draw->AddRect(p0, p1, SwapchainCol32(186, 158, 108, 0.78f), 3.0f * sc, 0,
                               1.1f * sc);
                 draw->AddRect({p0.x + 2.0f * sc, p0.y + 2.0f * sc},
                               {p1.x - 2.0f * sc, p1.y - 2.0f * sc},
-                              SwapchainCol32(98, 84, 58, 0.40f), 2.0f * sc, 0, 1.0f);
+                              SwapchainCol32(108, 92, 64, 0.44f), 2.0f * sc, 0, 1.0f);
             }
         }
     }
 
-    const auto draw_gothic_rule = [&](float alpha = 0.68f) {
-        const float y_pad = (xray ? 2.5f : 3.5f) * sc;
+    const auto draw_gothic_rule = [&](float alpha = 0.74f) {
+        const float y_pad = (xray ? 3.5f : 5.0f) * sc;
         ImGui::Dummy(ImVec2(0.0f, y_pad * 2.0f));
         ImDrawList* draw = ImGui::GetWindowDrawList();
         const ImVec2 wp = ImGui::GetWindowPos();
         const float ww = ImGui::GetWindowWidth();
         const float y = std::floor(ImGui::GetCursorScreenPos().y - y_pad);
-        const float x0 = wp.x + 11.0f * sc;
-        const float x1 = wp.x + ww - 11.0f * sc;
+        const float x0 = wp.x + 12.0f * sc;
+        const float x1 = wp.x + ww - 12.0f * sc;
         if (x1 > x0 + 24.0f) {
             if (BbGrimoireArt::IsReady() &&
                 BbGrimoireArt::Has(BbGrimoireArt::Piece::TitleRuleCurl)) {
                 BbGrimoireArt::SetMasterAlpha(1.0f);
-                BbGrimoireArt::DrawTitleUnderline(draw, x0, x1, y, sc * 0.72f, alpha);
+                BbGrimoireArt::DrawTitleUnderline(draw, x0, x1, y, sc * 0.62f, alpha);
             } else {
                 const float mid = (x0 + x1) * 0.5f;
                 draw->AddLine({x0, y}, {x1, y}, SwapchainCol32(174, 148, 100, alpha * 0.72f),
@@ -5190,8 +5194,8 @@ void FpsCounter() {
                   rr_on ? "+RR" : "", rcas_on ? "+RCAS" : "");
 
     // Bloodborne's gothic serif font (21px base, naturally condensed) keeps both F8 and full F9
-    // X-Ray razor-sharp, ultra-compact, and tucked cleanly in the upper-right corner.
-    const float font_scale = pushed_font ? (xray ? 0.70f : 0.78f) : (xray ? 0.74f : 0.80f);
+    // X-Ray razor-sharp, ultra-compact, and tucked cleanly in the upper-right corner without clipping.
+    const float font_scale = pushed_font ? (xray ? 0.62f : 0.76f) : (xray ? 0.66f : 0.78f);
     ImGui::SetWindowFontScale(font_scale);
 
     const float now_fps = frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : h.fps;
@@ -5310,9 +5314,9 @@ void FpsCounter() {
         char gpu_buf[64];
         ImVec4 gpu_col = c_jade;
         if (h.has_gpu_sensors) {
-            std::snprintf(gpu_buf, sizeof(gpu_buf), "GPU %.0f%%(%d%%) %dC %.0fW %dM",
+            std::snprintf(gpu_buf, sizeof(gpu_buf), "GPU %.0f%%(%d%%) %dC %.0fW %.2fG",
                           gpu_busy_pct, h.gpu_drv_util_pct, h.gpu_temp_c, h.gpu_power_w,
-                          h.gpu_clock_mhz);
+                          double(h.gpu_clock_mhz) / 1000.0);
             gpu_col = (h.gpu_power_w >= 260.0f || h.gpu_temp_c >= 80)   ? c_crimson
                     : (h.gpu_power_w >= 160.0f || h.gpu_temp_c >= 70)   ? c_amber
                                                                         : c_jade;
@@ -5362,7 +5366,7 @@ void FpsCounter() {
         if (h.has_sys_ram && h.ram_proc_gb > 0.01f) {
             append_mem("RAM %.1f/%.0fG", h.ram_proc_gb, h.ram_sys_used_gb);
         }
-        append_mem("Drw %.0f(%.0f) · Sub %.1f", h.draws_pf, h.avg_draws_pf, h.submits_pf);
+        append_mem("Drw %.0f · Sub %.1f", h.draws_pf, h.submits_pf);
         ImGui::TextColored(c_dim, "%s", mem_draw_buf);
     }
 
@@ -5403,15 +5407,20 @@ void FpsCounter() {
         ImGui::TextColored(col, "%s", buf);
     };
 
-    const float col_now_w = ImGui::CalcTextSize("99.99").x + 3.0f * sc;
-    const float col_avg_w = ImGui::CalcTextSize("99.99").x + 3.0f * sc;
-    const float col_pct_w = ImGui::CalcTextSize("100%").x + 2.0f * sc;
-    const float col0_w = ImGui::CalcTextSize("  10b. RCAS, Overlay & Flip").x + 6.0f * sc;
+    const float col_now_w = ImGui::CalcTextSize("99.99").x + 5.0f * sc;
+    const float col_avg_w = ImGui::CalcTextSize("99.99").x + 5.0f * sc;
+    const float col_pct_w = ImGui::CalcTextSize("Now%").x + 5.0f * sc;
+    const float col0_w = std::max(ImGui::CalcTextSize("  10b. RCAS, Overlay & Flip").x,
+                                  ImGui::CalcTextSize("GPU 1. Shadows (CSM/VSM)").x) +
+                         10.0f * sc;
     const float table_total_w =
-        col0_w + col_now_w + col_avg_w + col_pct_w * 2.0f + 24.0f * sc;
+        col0_w + col_now_w + col_avg_w + col_pct_w * 2.0f + 26.0f * sc;
+
+    const ImU32 col_cat_bg = SwapchainCol32(204, 174, 118, 0.055f);
+    const ImU32 col_hdr_bg = SwapchainCol32(204, 174, 118, 0.10f);
 
     ImGui::PushStyleVar(ImGuiStyleVar_CellPadding,
-                        ImVec2(3.5f * sc, (xray ? 0.5f : 1.0f) * sc));
+                        ImVec2(3.5f * sc, (xray ? 0.0f : 1.0f) * sc));
     if (ImGui::BeginTable("##hud_breakdown", 5,
                           ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoPadOuterX)) {
         ImGui::TableSetupColumn("##c0", ImGuiTableColumnFlags_WidthFixed, col0_w);
@@ -5420,6 +5429,7 @@ void FpsCounter() {
         ImGui::TableSetupColumn("##c3", ImGuiTableColumnFlags_WidthFixed, col_pct_w);
         ImGui::TableSetupColumn("##c4", ImGuiTableColumnFlags_WidthFixed, col_pct_w);
         ImGui::TableNextRow();
+        ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, col_hdr_bg);
         ImGui::TableSetColumnIndex(0);
         ImGui::TextColored(c_gold, "Pass (ms)");
         ImGui::TableSetColumnIndex(1);
@@ -5434,6 +5444,9 @@ void FpsCounter() {
         const auto row_cpu = [&](const char* label_en, float ms, float avg_ms,
                                  bool highlight = false, bool is_sleep = false) {
             ImGui::TableNextRow();
+            if (!is_sleep) {
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, col_cat_bg);
+            }
             ImGui::TableSetColumnIndex(0);
             const ImVec4 col = is_sleep      ? c_muted
                              : highlight     ? c_gold
@@ -5465,7 +5478,7 @@ void FpsCounter() {
         };
 
         const auto row_cpu_sub = [&](const char* label_en, float ms, float avg_ms) {
-            if (ms < 0.005f && avg_ms < 0.005f) {
+            if (ms < 0.025f && avg_ms < 0.025f) {
                 return;
             }
             ImGui::TableNextRow();
@@ -5498,6 +5511,7 @@ void FpsCounter() {
         const auto row_gpu = [&](const char* label_en, float ms, float avg_ms,
                                  bool highlight = false) {
             ImGui::TableNextRow();
+            ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, col_cat_bg);
             ImGui::TableSetColumnIndex(0);
             const ImVec4 col = highlight     ? c_gold
                              : ms >= 0.80f   ? c_crimson
@@ -5535,7 +5549,7 @@ void FpsCounter() {
             const float ms = h.hw_gpu_subcat_ms[sc_id];
             const float avg_ms = h.avg_hw_gpu_subcat_ms[sc_id];
             const bool active_sub_5us = ms >= 0.0005f || avg_ms >= 0.0005f;
-            if (hide_if_zero && !active_sub_5us) {
+            if (hide_if_zero && ms < 0.025f && avg_ms < 0.025f) {
                 return;
             }
             ImGui::TableNextRow();
@@ -5645,7 +5659,7 @@ void FpsCounter() {
         // Full 10-pass Hardware GPU Render Pass Breakdown
         static constexpr std::array<const char*, BbStats::GpuCat_Count> kPassLabels = {{
             "GPU 1. Shadows (CSM/VSM)",
-            "GPU 2. G-Buffer (World/Chr)",
+            "GPU 2. G-Buffer (3D)",
             "GPU 3. Ambient Occlusion",
             "GPU 4. Deferred PBR & RT",
             "GPU 5. Reflections & Mips",
@@ -5815,11 +5829,10 @@ void FpsCounter() {
                            rt_gi.trace_ms, rt_gi.temporal_ms, rt_gi.atrous_ms, rt_gi.composite_ms);
                 }
                 if (rt_em.active || rt_em.vram_bytes > 0u) {
-                    rt_row(c_ember, "RT Emissive", rt_em.TotalMs(),
-                           double(rt_em.vram_bytes) / (1024.0 * 1024.0),
-                           "%u lights (M:%u F:%u V:%u T:%u B:%u)",
-                           rt_em.total_lights, rt_em.mesh_tris, rt_em.fire_emitters,
-                           rt_em.vfx_emitters, rt_em.torch_emitters, rt_em.btl_lights);
+                    char em_lbl[40];
+                    std::snprintf(em_lbl, sizeof(em_lbl), "RT Emissive (%uL)", rt_em.total_lights);
+                    rt_row(c_ember, em_lbl, rt_em.TotalMs(),
+                           double(rt_em.vram_bytes) / (1024.0 * 1024.0));
                 }
                 if (rt_rdi.active || rt_rdi.vram_bytes > 0u) {
                     char rdi_lbl[32];
@@ -5827,16 +5840,17 @@ void FpsCounter() {
                                   (rt_rdi.mode >= 2u) ? "Full" : "Em");
                     rt_row(c_ember, rdi_lbl, rt_rdi.TotalMs(),
                            double(rt_rdi.vram_bytes) / (1024.0 * 1024.0),
-                           "Rays %.1fk (Vis %.0f%% Em:%u B:%u)",
+                           "Rays %.0fk (Vis %.0f%% · Em:%.0fk B:%.0fk)",
                            double(rt_rdi.traced_rays) * 1e-3, rt_rdi.VisiblePct(),
-                           rt_rdi.emissive_wins, rt_rdi.btl_wins);
+                           double(rt_rdi.emissive_wins) * 1e-3,
+                           double(rt_rdi.btl_wins) * 1e-3);
                 }
                 if (rt_hg.active || rt_hg.vram_bytes > 0u) {
-                    rt_row(c_arcane, "RT Hash Grid", rt_hg.TotalMs(),
-                           double(rt_hg.vram_bytes) / (1024.0 * 1024.0),
-                           "Cells %.1fk/%uk · Inj %.2f · Res %.2f",
-                           double(rt_hg.active_cells) * 1e-3, rt_hg.capacity / 1000u,
-                           rt_hg.ms_inject, rt_hg.ms_resolve);
+                    char hg_lbl[40];
+                    std::snprintf(hg_lbl, sizeof(hg_lbl), "RT Hash Grid (%.0fk)",
+                                  double(rt_hg.active_cells) * 1e-3);
+                    rt_row(c_arcane, hg_lbl, rt_hg.TotalMs(),
+                           double(rt_hg.vram_bytes) / (1024.0 * 1024.0));
                 }
                 if (rt_pt.active || rt_pt.vram_bytes > 0u) {
                     char pt_lbl[32];
