@@ -3023,7 +3023,17 @@ void StaticMeshRegistry::ExportRtStaticInstances(
     const u32 mesh_limit = static_cast<u32>(
         std::min({cpu_meshes_hot_.size(), cpu_meshes_cold_.size(), mesh_meta_.size()}));
     const u32 dg_limit = draw_groups_.HighWater();
-    const bool check_dg = last_main_has_draw_group_;
+    // Do NOT portal-cull TLAS geometry against the camera's current room `last_main_draw_group_`:
+    // Bloodborne's MSBB DrawGroup hides exterior roofs/walls when standing inside rooms like Oedon
+    // Chapel (causing RT Moon rays to leak through the missing roof until you step into a doorway
+    // corner where the exterior DrawGroup flips back on!). Only exclude permanently hidden all-zero
+    // DrawGroup entities (`EntityLiveState` + `vis_mask64` + 192 m radius handle all dynamic/map
+    // lifetimes cleanly). Opt-in legacy camera-room DrawGroup culling via `BB_RT_USE_DRAW_GROUP=1`.
+    static const bool use_cam_dg = []() noexcept {
+        const char* v = std::getenv("BB_RT_USE_DRAW_GROUP");
+        return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y');
+    }();
+    const bool check_cam_dg = use_cam_dg && last_main_has_draw_group_;
     const u64 vis_mask = last_main_vis_mask64_;
     const bool check_vis = (vis_mask != 0ULL);
 
@@ -3043,16 +3053,16 @@ void StaticMeshRegistry::ExportRtStaticInstances(
             continue; // Inactive / broken `<Obj>` / unloaded chunk -> 0-frame disable
         }
 
-        if (check_dg && eslot < entity_draw_group_.size()) {
+        if (eslot < entity_draw_group_.size()) {
             const u32 dg_slot = entity_draw_group_[eslot];
             if (dg_slot != 0u && dg_slot < dg_limit) {
                 const auto& dg = draw_groups_.At(dg_slot);
                 u32 any_bit = 0u;
                 for (u32 w = 0u; w < 8u; ++w) {
-                    any_bit |= (dg.words[w] & last_main_draw_group_[w]);
+                    any_bit |= check_cam_dg ? (dg.words[w] & last_main_draw_group_[w]) : dg.words[w];
                 }
                 if (any_bit == 0u) {
-                    continue; // Hidden room / DrawGroup
+                    continue; // Permanently disabled all-zero DrawGroup (or opt-in room cull)
                 }
             }
         }
