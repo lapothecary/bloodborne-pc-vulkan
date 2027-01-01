@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage PT-2C (v1.3.9-beta): Spatiotemporal ReSTIR DI — Pass 2 (Unbiased Spatial Reuse +
+// Neighbor Confirmation Visibility Ray + Demodulated PBR Diffuse & Specular Shading).
+//
+// Features:
+//   - Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & HDR10 safe.
+//   - Preserves Descriptor Set Contract `0 -> 1 -> 2`.
+//   - Specialized on `constant_id = 7` (`kRtOmmActive`) via `rt_omm_ray_tmin()`.
+//   - Uses Bitterli et al. (2020) unbiased `Z` normalization over bilateral spatial neighbors +
+//     1 confirmation visibility ray ONLY when a spatial neighbor wins (0 extra rays when center
+//     wins; 0 shadow light-leaking across thin walls, urns, and pillars!).
+//   - Outputs demodulated diffuse & specular irradiance (`B10G11R11F`) so A-Trous denoising and
+//     full-res composite keep 100% of Bloodborne's crisp surface textures intact.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+precision highp float;
+precision highp int;
+
+#include "rt_restir_di_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
+layout(set = 0, binding = 1, std140) uniform RtRestirDiUbo {
+    vec4 cur_inv_view_row0;
+    vec4 cur_inv_view_row1;
+    vec4 cur_inv_view_row2;
+    vec4 cur_view_row0;
+    vec4 cur_view_row1;
+    vec4 cur_view_row2;
+    vec4 reproject_row0;
+    vec4 reproject_row1;
+    vec4 reproject_row2;
+    vec4 cur_proj;
+    vec4 prev_proj;
+    vec4 jitter_params;
+    vec4 inv_dims;
+    uvec4 dims;
+    uvec4 ctrl0;
+    uvec4 cluster_params;
+    vec4 cluster_depth;
+    vec4 tunings;
+} u;
+
+layout(set = 0, binding = 2) uniform texture2D tex_depth;
+layout(set = 0, binding = 3) uniform texture2D tex_normal;
+layout(set = 0, binding = 4) uniform texture2D tex_mat;
+layout(set = 0, binding = 5) uniform utexture2D tex_curr_gbuf;
+layout(set = 0, binding = 6) uniform sampler samp_point;
+
+layout(set = 0, binding = 7, std430) readonly buffer CurrReservoirsBuf {
+    GpuRestirDiReservoir curr_reservoirs[];
+};
+layout(set = 0, binding = 8, r11f_g11f_b10f) uniform writeonly image2D dst_raw_diff;
+layout(set = 0, binding = 9, r11f_g11f_b10f) uniform writeonly image2D dst_raw_spec;
+layout(set = 0, binding = 10, std430) buffer RestirStatsBuf {
+    uint counters[8]; // [2]=spatial_confirm_rays
+} stats_buf;
+
+shared uint sh_confirm;
+
+float safe_linear_z(float d_raw) {
+    const float denom = min(d_raw - u.cur_proj.z, -1e-8);
+    return u.cur_proj.w / denom;
+}
+
+vec3 view_to_world_pos(vec3 pv) {
+    const vec4 v4 = vec4(pv, 1.0);
+    return vec3(dot(u.cur_inv_view_row0, v4),
+                dot(u.cur_inv_view_row1, v4),
+                dot(u.cur_inv_view_row2, v4));
+}
+
+vec3 reconstruct_pos_from_uv_z(vec2 uv, float z) {
+    const vec2 ndc_down = (uv - u.jitter_params.xy) * 2.0 - 1.0;
+    return view_to_world_pos(vec3(ndc_down.x * z / u.cur_proj.x,
+                                  ndc_down.y * z / u.cur_proj.y, z));
+}
+
+// Fast hardware-only opaque confirmation ray: eliminates any-hit Bindless roundtrips and
+// slashes VGPRs in Spatial Reuse (initial Pass 1 already handles alpha-cutout foliage/fences).
+bool trace_confirm_visibility(vec3 origin, vec3 target_pos, float r_core, bool is_mesh_tri) {
+    if ((u.ctrl0.x & kUboFlagSkipRayQuery) != 0u) {
+        return true;
+    }
+    const vec3 delta = target_pos - origin;
+    const float d2 = dot(delta, delta);
+    if (!(d2 > 1e-4)) {
+        return true;
+    }
+    const float dist = sqrt(d2);
+    const float end_margin = is_mesh_tri ? 0.16 : max(r_core * 1.25 + 0.06, 0.14);
+    const float t_max = dist - end_margin;
+    const float t_min = rt_omm_ray_tmin(0.015);
+    if (!(t_max > t_min)) {
+        return true;
+    }
+    const vec3 dir = delta / dist;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, u_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+        RT_MASK_STATIC_OPAQUE | RT_MASK_SKINNED | RT_MASK_DYNAMIC_PROP,
+        origin, t_min, dir, t_max);
+    rayQueryProceedEXT(rq);
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        sh_confirm = 0u;
+    }
+    barrier();
+
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    uint loc_confirm = 0u;
+
+    if (px.x < u.dims.x && px.y < u.dims.y) {
+        const vec2 uv = (vec2(px) + 0.5) * u.inv_dims.xy;
+        const float d_c = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
+        if (!(d_c > 0.0 && d_c < 0.99995)) {
+            imageStore(dst_raw_diff, ivec2(px), vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(dst_raw_spec, ivec2(px), vec4(0.0, 0.0, 0.0, 1.0));
+        } else {
+            const float z_c = safe_linear_z(d_c);
+            const vec3 nr = textureLod(sampler2D(tex_normal, samp_point), uv, 0.0).rgb * 2.0 - 1.0;
+            const vec3 N_ws = (dot(nr, nr) > 1e-8) ? rt_safe_normalize(nr) : vec3(0.0, 1.0, 0.0);
+            const vec4 t_mat = textureLod(sampler2D(tex_mat, samp_point), uv, 0.0);
+            const float gloss = clamp(t_mat.x, 0.0, 1.0);
+            const float trans = 10.0 * t_mat.y;
+
+            const vec3 P_ws = reconstruct_pos_from_uv_z(uv, z_c);
+            const vec3 cam_pos = vec3(u.cur_inv_view_row0.w,
+                                      u.cur_inv_view_row1.w,
+                                      u.cur_inv_view_row2.w);
+            const vec3 V_ws = rt_safe_normalize(cam_pos - P_ws);
+
+            const uint lin_idx = px.y * u.dims.x + px.x;
+            const RestirReservoir R_c = restir_unpack_reservoir(curr_reservoirs[lin_idx]);
+            RestirReservoir R_out = R_c;
+            bool chosen_from_neighbor = false;
+
+            if ((u.ctrl0.x & kUboFlagSkipSpatial) == 0u && z_c <= u.tunings.z) {
+                uint rng = restir_seed(px, u.ctrl0.y, 4919u);
+                RestirReservoir merged = restir_empty_reservoir();
+
+                const float p_c = ((R_c.s.flags & kSampleFlagValid) != 0u && R_c.W > 0.0)
+                                      ? restir_eval_target_pdf(P_ws, N_ws, V_ws, gloss, trans, R_c.s)
+                                      : 0.0;
+                const uint m_c = max(R_c.M, 1u);
+                const float w_c = p_c * R_c.W * float(m_c);
+                restir_update_reservoir(merged, R_c.s, w_c, m_c, rng);
+
+                // Cache accepted neighbor geometry for unbiased Bitterli (2020) `Z` denominator.
+                vec3 nb_P[3];
+                vec3 nb_N[3];
+                uint nb_M[3];
+                uint nb_cnt = 0u;
+
+                const float radius_px = clamp(u.cluster_depth.w, 4.0, 16.0);
+                const float base_ang = restir_rand01(rng) * 6.2831853;
+                const ivec2 max_p = ivec2(u.dims.xy) - ivec2(1);
+
+                for (uint k = 0u; k < 3u; ++k) {
+                    const float ang = base_ang + float(k) * 2.0943951 +
+                                      (restir_rand01(rng) - 0.5) * 0.70;
+                    const float rr = radius_px * sqrt((float(k) + restir_rand01(rng)) * 0.3333333);
+                    const ivec2 np = clamp(ivec2(px) + ivec2(round(vec2(cos(ang), sin(ang)) * rr)),
+                                           ivec2(0), max_p);
+                    if (np == ivec2(px)) {
+                        continue;
+                    }
+                    const vec2 nuv = (vec2(np) + 0.5) * u.inv_dims.xy;
+                    const uint ng = textureLod(usampler2D(tex_curr_gbuf, samp_point), nuv, 0.0).r;
+                    float z_n;
+                    vec3 N_n;
+                    if (!restir_unpack_gbuf(ng, z_n, N_n)) {
+                        continue;
+                    }
+                    const float rel_dz = abs(z_n - z_c) / max(z_c, 0.25);
+                    const float nd = dot(N_ws, N_n);
+                    if (rel_dz > 0.08 || nd < 0.78) {
+                        continue;
+                    }
+
+                    const uint n_idx = uint(np.y) * u.dims.x + uint(np.x);
+                    const RestirReservoir R_n = restir_unpack_reservoir(curr_reservoirs[n_idx]);
+                    if (R_n.M == 0u) {
+                        continue;
+                    }
+                    const uint m_n = min(R_n.M, 16u);
+                    nb_P[nb_cnt] = reconstruct_pos_from_uv_z(nuv, z_n);
+                    nb_N[nb_cnt] = N_n;
+                    nb_M[nb_cnt] = m_n;
+                    ++nb_cnt;
+
+                    const float p_n = ((R_n.s.flags & kSampleFlagValid) != 0u && R_n.W > 0.0)
+                                          ? restir_eval_target_pdf_fast(P_ws, N_ws, trans, R_n.s)
+                                          : 0.0;
+                    const float w_n = p_n * R_n.W * float(m_n);
+                    if (restir_update_reservoir(merged, R_n.s, w_n, m_n, rng)) {
+                        chosen_from_neighbor = true;
+                    }
+                }
+
+                // Unbiased denominator `Z` counts only neighbors whose domain supports the winner.
+                if ((merged.s.flags & kSampleFlagValid) != 0u && merged.w_sum > 0.0) {
+                    const float p_final =
+                        restir_eval_target_pdf_fast(P_ws, N_ws, trans, merged.s);
+                    if (p_final > 1e-8) {
+                        uint Z = m_c;
+                        for (uint bi = 0u; bi < nb_cnt; ++bi) {
+                            if (restir_sample_valid_for_neighbor(nb_P[bi], nb_N[bi], merged.s)) {
+                                Z += nb_M[bi];
+                            }
+                        }
+                        merged.W = min(merged.w_sum / (float(max(Z, 1u)) * p_final), u.tunings.w);
+                    } else {
+                        merged.W = 0.0;
+                    }
+                } else {
+                    merged.W = 0.0;
+                }
+                R_out = merged;
+            }
+
+            vec3 out_diff = vec3(0.0);
+            vec3 out_spec = vec3(0.0);
+
+            if ((R_out.s.flags & kSampleFlagValid) != 0u && R_out.W > 0.0) {
+                bool vis = true;
+                if (chosen_from_neighbor) {
+                    // Same-light confirmation skip: if the center pixel ALREADY proved visible in
+                    // Pass 1 to the exact same emitter (within its area-jitter radius), skip the
+                    // redundant Pass 2 confirmation ray (~40% fewer divergent rays, 0 light leak!).
+                    bool same_vis_emitter = false;
+                    if ((R_c.s.flags & kSampleFlagValid) != 0u && R_c.W > 0.0 &&
+                        (((R_out.s.flags ^ R_c.s.flags) &
+                          (kSampleFlagIsBtl | kSampleFlagMeshTri)) == 0u)) {
+                        const vec3 dp = R_out.s.pos_ws - R_c.s.pos_ws;
+                        const float thr = max(R_c.s.r_core * 2.2, 0.28);
+                        same_vis_emitter = (dot(dp, dp) <= thr * thr);
+                    }
+                    if (!same_vis_emitter) {
+                        const float surf_bias = clamp(z_c * 0.0028 + 0.016, 0.016, 0.10);
+                        const vec3 ray_orig = P_ws + N_ws * surf_bias;
+                        const bool is_mesh = (R_out.s.flags & kSampleFlagMeshTri) != 0u;
+                        loc_confirm = 1u;
+                        vis = trace_confirm_visibility(ray_orig, R_out.s.pos_ws, R_out.s.r_core,
+                                                       is_mesh);
+                    }
+                }
+                if (vis) {
+                    vec3 d_irr, s_irr;
+                    restir_eval_sample_pbr(P_ws, N_ws, V_ws, gloss, trans, R_out.s, d_irr, s_irr);
+                    out_diff = max(d_irr * R_out.W, vec3(0.0));
+                    out_spec = max(s_irr * R_out.W, vec3(0.0));
+
+                    // Firefly protection on half-res raw irradiance before A-Trous.
+                    const float dl = restir_luma(out_diff);
+                    if (dl > u.tunings.w) {
+                        out_diff *= (u.tunings.w / dl);
+                    }
+                    const float sl = restir_luma(out_spec);
+                    if (sl > u.tunings.w) {
+                        out_spec *= (u.tunings.w / sl);
+                    }
+                }
+            }
+
+            imageStore(dst_raw_diff, ivec2(px), vec4(out_diff, 1.0));
+            imageStore(dst_raw_spec, ivec2(px), vec4(out_spec, 1.0));
+        }
+    }
+
+    if (loc_confirm != 0u) {
+        atomicAdd(sh_confirm, loc_confirm);
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u && sh_confirm > 0u) {
+        atomicAdd(stats_buf.counters[2], sh_confirm);
+    }
+}

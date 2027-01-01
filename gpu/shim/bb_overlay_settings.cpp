@@ -41,6 +41,7 @@
 #include "render/vk_gpu_skinning.h"
 #include "render/vk_rt_accel.h"
 #include "render/vk_rt_emissive_pool.h"
+#include "render/vk_rt_restir_di.h"
 #include "render/vk_rt_gi.h"
 #include "render/vk_rt_reflections.h"
 #include "render/vk_rt_shadows.h"
@@ -2814,6 +2815,60 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                         "запечку DOL1/DOL2 2015 года, плоский IBL и фейковые fill-лампы L1..L3 от "
                         "100% (оригинал) до 0%, одновременно передавая небо и отскоки света в RT-GI."));
                 }
+                {
+                    int restir_mode = BbSettings::EffectiveRtRestirDiMode();
+                    const char* restir_items[] = {
+                        BbSettings::MenuText("Off", "Выкл"),
+                        BbSettings::MenuText("Emissive Lights (Windows/Candles/Fire)",
+                                             "Эмиссивный свет (Окна/Свечи/Огонь)"),
+                        BbSettings::MenuText("Full Direct + Emissive (All Local Lights)",
+                                             "Весь прямой + Эмиссивный (Все локальные лампы)"),
+                    };
+                    if (ImGui::Combo(
+                            BbSettings::MenuText("Test ReSTIR DI (PT-2C)##rt",
+                                                 "Тест ReSTIR DI (PT-2C)##rt"),
+                            &restir_mode, restir_items, 3)) {
+                        BbSettings::SetRtRestirDiMode(restir_mode);
+                    }
+                    Hint(BbSettings::MenuText(
+                        "Stage PT-2C Spatiotemporal ReSTIR Direct Illumination (0.00 ms & 0 B VRAM "
+                        "when Off; not saved to ini). Emissive Lights adds real ray-traced colored "
+                        "lighting & soft shadows from stained glass, windows, candles, headstones, "
+                        "bonfires, and torches. Full Direct + Emissive replaces raster local lights "
+                        "with unified ReSTIR DI across ALL BTL Point/Spot + Emissive lights.",
+                        "Этап PT-2C Spatiotemporal ReSTIR DI (0.00 мс и 0 Б VRAM при Выкл; не "
+                        "сохраняется в ini). Эмиссивный свет добавляет настоящий RT-свет и мягкие "
+                        "тени от витражей, окон, свечей, надгробий, костров и факелов. Весь прямой "
+                        "заменяет растровые локальные лампы на единый ReSTIR DI для ВСЕХ ламп и эмиссивов."));
+                    if (restir_mode > 0) {
+                        int restir_dbg = BbSettings::EffectiveRtRestirDiDebugMode();
+                        const char* restir_dbg_items[] = {
+                            BbSettings::MenuText("Final", "Итоговый рендер"),
+                            BbSettings::MenuText("Split (Left: Vanilla | Right: ReSTIR DI)",
+                                                 "Сплит (Слева: Ванилла | Справа: ReSTIR DI)"),
+                            BbSettings::MenuText("ReSTIR DI Irradiance Only",
+                                                 "Только прямой свет ReSTIR DI"),
+                        };
+                        if (ImGui::Combo(
+                                BbSettings::MenuText("ReSTIR DI Debug View##rt",
+                                                     "Отладка ReSTIR DI##rt"),
+                                &restir_dbg, restir_dbg_items, 3)) {
+                            BbSettings::SetRtRestirDiDebugMode(restir_dbg);
+                        }
+                        float restir_pct = BbSettings::EffectiveRtRestirDiIntensity() * 100.0f;
+                        ImGui::SetNextItemWidth(160.0f);
+                        if (ImGui::SliderFloat(
+                                BbSettings::MenuText("ReSTIR DI Intensity##rt",
+                                                     "Яркость ReSTIR DI##rt"),
+                                &restir_pct, 20.0f, 250.0f, "%.0f%%")) {
+                            BbSettings::SetRtRestirDiIntensity(restir_pct * 0.01f);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton(BbSettings::MenuText("100%##rdi100", "100%##rdi100"))) {
+                            BbSettings::SetRtRestirDiIntensity(1.0f);
+                        }
+                    }
+                }
             }
             if (rt_stats.active || rt_stats.TotalVramBytes() > 0u) {
                 const double vram_mib = static_cast<double>(rt_stats.TotalVramBytes()) / (1024.0 * 1024.0);
@@ -2884,6 +2939,18 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                     rt_em.TotalMs(), rt_em.ms_extract, rt_em.ms_cdf, rt_em.total_lights,
                     rt_em.mesh_tris, rt_em.mesh_jobs, rt_em.fire_emitters, rt_em.vfx_emitters,
                     rt_em.torch_emitters, rt_em.btl_lights, rt_em.total_flux, em_mib);
+            }
+            const auto rt_rdi = Vulkan::VkRtRestirDiPass::SnapshotStatsGlobal();
+            if (rt_rdi.active || rt_rdi.vram_bytes > 0u) {
+                const double rdi_mib = static_cast<double>(rt_rdi.vram_bytes) / (1024.0 * 1024.0);
+                const char* rdi_tag = (rt_rdi.mode >= 2u) ? "Full+Em" : "Emissive";
+                ImGui::TextDisabled(
+                    "RT ReSTIR DI [%s]: %.2f ms (In %.2f / Sp %.2f / Tp %.2f / AT %.2f / Cp %.2f) | "
+                    "Rays %u (Vis %.0f%% | Cfm %u | Em %u / BTL %u) | VRAM: %.1f MiB",
+                    rdi_tag, rt_rdi.TotalMs(), rt_rdi.ms_initial, rt_rdi.ms_spatial,
+                    rt_rdi.ms_temporal, rt_rdi.ms_atrous, rt_rdi.ms_composite, rt_rdi.traced_rays,
+                    rt_rdi.VisiblePct(), rt_rdi.spatial_confirm_rays, rt_rdi.emissive_wins,
+                    rt_rdi.btl_wins, rdi_mib);
             }
         }
         ImGui::Spacing();

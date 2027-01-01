@@ -2329,7 +2329,9 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     // As baked_scale drops toward 0.0 (Pure RT lighting test), RT-GI smoothly takes over true
     // ray-traced Gothic midnight sky visibility (strictly decoupled from surface bounce_scale!).
     tubo.tunings[2] = 0.34f * rt_replace_w;
-    tubo.tunings[3] = 4.0f + 2.0f * rt_replace_w;
+    // Bound single-ray diffuse bounce energy (`2.0..2.6` linear HDR) so ultra-bright specular
+    // glints / candle pixels never create white firefly sparkles on moving skinned characters.
+    tubo.tunings[3] = 2.0f + 0.6f * rt_replace_w;
     tubo.prev_inv_dims[0] = 1.0f / float(w);
     tubo.prev_inv_dims[1] = 1.0f / float(h);
     tubo.prev_inv_dims[2] = 1.45f + 0.95f * rt_replace_w;

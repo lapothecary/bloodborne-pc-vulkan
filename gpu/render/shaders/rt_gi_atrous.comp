@@ -90,10 +90,15 @@ void main() {
 
     const vec2 mom = max(textureLod(sampler2D(tex_mom, samp_point), uv, 0.0).rg, vec2(0.0));
     const float var_l = max(mom.y - mom.x * mom.x, 0.0);
-    const float hist_boost = mix(2.2, 1.0, clamp((h_len - 1.0) * 0.25, 0.0, 1.0));
-    const float sigma_floor = (pc.pass_idx == 0u) ? 0.14 : 0.07;
+    // Freshly disoccluded / moving-character pixels (`h_len <= 2.5`) have 0 temporal variance
+    // (`m2 - m1^2 == 0`): relax luma & normal edge-stopping on pass 0/1 so single-frame spikes
+    // on running characters never lock in as white sparkles while static walls stay crisp!
+    const float disocc = clamp((3.0 - h_len) * 0.5, 0.0, 1.0);
+    const float hist_boost = mix(2.4, 1.0, clamp((h_len - 1.0) * 0.25, 0.0, 1.0));
+    const float base_floor = (pc.pass_idx == 0u) ? 0.14 : 0.07;
+    const float sigma_floor = mix(base_floor, 0.85, disocc);
     const float sigma_l = max(u.atrous.x * sqrt(var_l + 1e-4) * hist_boost, sigma_floor);
-    const float phi_n = u.atrous.y;
+    const float phi_n = mix(u.atrous.y, max(u.atrous.y * 0.45, 2.0), disocc);
     const float inv_phi_z = 1.0 / max(u.atrous.z * float(pc.step_size), 1e-4);
     const float c_lum = luma3(c_val);
 
@@ -120,7 +125,8 @@ void main() {
             }
             const float rel_dz = abs(z_n - z_c) / max(z_c, 0.25);
             const float nd = max(dot(N_c, N_n), 0.0);
-            if (rel_dz > 0.18 || nd < 0.35) {
+            const float min_nd = mix(0.35, 0.18, disocc);
+            if (rel_dz > 0.18 || nd < min_nd) {
                 continue;
             }
             const vec3 sv = max(textureLod(sampler2D(tex_src_gi, samp_point), nuv, 0.0).rgb, vec3(0.0));
@@ -142,8 +148,8 @@ void main() {
 
     vec3 out_val = acc / max(w_sum, 1e-5);
     // Break SVGF 1-px firefly lock-in on pass 0: if the center pixel is an isolated bright outlier
-    // (> 2x brightest geometry-valid neighbor), blend cleanly to the geometry-weighted neighborhood.
-    if (pc.pass_idx == 0u && geo_w > 0.08 && c_lum > max(nb_max_lum * 2.0, 0.25)) {
+    // (> 1.8x brightest geometry-valid neighbor), blend cleanly to the geometry-weighted neighborhood.
+    if (pc.pass_idx == 0u && geo_w > 0.03 && c_lum > max(nb_max_lum * 1.8, 0.20)) {
         out_val = geo_acc / geo_w;
     }
 

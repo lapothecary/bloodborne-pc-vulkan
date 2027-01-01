@@ -1944,6 +1944,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         bindless_registry.get(), &pipeline_cache, &direct_buffers);
     rt_emissive_pool = std::make_unique<VkRtEmissivePool>(
         instance, scheduler, *rt_accel, bindless_registry.get(), &pipeline_cache);
+    rt_restir_di = std::make_unique<VkRtRestirDiPass>(
+        instance, scheduler, runtime, *rt_accel, *rt_emissive_pool, bindless_registry.get(),
+        &pipeline_cache);
     rt_shadows = std::make_unique<VkRtShadowsPass>(
         instance, scheduler, *rt_accel, bindless_registry.get(), &pipeline_cache);
     rt_reflections = std::make_unique<VkRtReflectionsPass>(
@@ -3996,6 +3999,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         if (rt_emissive_pool) {
             rt_emissive_pool->ProcessFrameMaintenance();
+        }
+        if (rt_restir_di) {
+            rt_restir_di->ProcessFrameMaintenance();
         }
         if (rt_accel) {
             rt_accel->ProcessFrameMaintenance();
@@ -6708,6 +6714,53 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     }
                 }
             };
+            const int rt_restir_di_mode =
+                (rt_restir_di && rt_emissive_pool && rt_accel && rt_accel->IsHardwareSupported())
+                    ? BbSettings::EffectiveRtRestirDiMode()
+                    : 0;
+            if (rt_restir_di_mode > 0 && state.color_attachments[0].image_view &&
+                comp_img_count == 6u && native_ssr_inputs.valid &&
+                native_ssr_inputs.normal_view && native_ssr_inputs.gloss_view && camera_motion) {
+                const auto cam = camera_motion->SnapshotForSsr();
+                if (cam.valid && rt_accel->BuildFrame(cam)) {
+                    (void)rt_emissive_pool->BuildFrame(cam);
+                    ensure_color_ro(comp_ps_imgs[0], comp_ps_layouts[0]);
+                    ensure_color_ro(comp_ps_imgs[2], comp_ps_layouts[2]);
+                    for (u32 ci = 0u; ci < comp_img_count; ++ci) {
+                        if (comp_ps_imgs[ci] == native_ssr_inputs.normal_view) {
+                            native_ssr_inputs.normal_layout = comp_ps_layouts[ci];
+                        }
+                        if (comp_ps_imgs[ci] == native_ssr_inputs.gloss_view) {
+                            native_ssr_inputs.gloss_layout = comp_ps_layouts[ci];
+                        }
+                    }
+                    ensure_color_ro(native_ssr_inputs.normal_view, native_ssr_inputs.normal_layout,
+                                    native_ssr_inputs.img_ids[2], native_ssr_inputs.img_uids[2]);
+                    ensure_color_ro(native_ssr_inputs.gloss_view, native_ssr_inputs.gloss_layout,
+                                    native_ssr_inputs.img_ids[0], native_ssr_inputs.img_uids[0]);
+                    RtRestirDiFrameInputs rdi_in{};
+                    rdi_in.depth_view = comp_ps_imgs[1];
+                    rdi_in.depth_layout = comp_ps_layouts[1];
+                    rdi_in.normal_view = native_ssr_inputs.normal_view;
+                    rdi_in.normal_layout = native_ssr_inputs.normal_layout;
+                    rdi_in.mat_view = native_ssr_inputs.gloss_view;
+                    rdi_in.mat_layout = native_ssr_inputs.gloss_layout;
+                    rdi_in.g0_view = comp_ps_imgs[0];
+                    rdi_in.g0_layout = comp_ps_layouts[0];
+                    rdi_in.g2_view = comp_ps_imgs[2];
+                    rdi_in.g2_layout = comp_ps_layouts[2];
+                    rdi_in.clustered_lights = clustered_light_pass.get();
+                    rdi_in.cam = cam;
+                    rdi_in.intensity = BbSettings::EffectiveRtRestirDiIntensity();
+                    rdi_in.debug_mode = BbSettings::EffectiveRtRestirDiDebugMode();
+                    (void)rt_restir_di->Execute(cb0_img, state.color_attachments[0].image_view,
+                                                rdi_in, rt_restir_di_mode, proxy_img, proxy_w,
+                                                proxy_h);
+                    InvalidateBoundGraphicsState();
+                    last_begin_memo_hit = false;
+                    begin_memo.valid = false;
+                }
+            }
             const int rt_gi_mode =
                 (rt_gi && rt_accel && rt_accel->IsHardwareSupported())
                     ? BbSettings::EffectiveRtGiMode()
@@ -7750,7 +7803,8 @@ void Rasterizer::MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline,
         (rt_reflections && BbSettings::EffectiveRtReflectionsMode() > 0);
     const bool need_ssgi =
         (native_postfx && BbSettings::EffectiveSsgiPercent() > 0) ||
-        (rt_gi && BbSettings::EffectiveRtGiMode() > 0);
+        (rt_gi && BbSettings::EffectiveRtGiMode() > 0) ||
+        (rt_restir_di && BbSettings::EffectiveRtRestirDiMode() > 0);
     const bool need_csm_nrm = Shader::Backend::SPIRV::NativeShadersEnabled();
     const bool need_clustered = clustered_light_pass_enabled_;
     if (!pipeline || (!need_ssr && !need_ssgi && !need_csm_nrm && !need_clustered) ||
@@ -10308,6 +10362,9 @@ void Rasterizer::NoteFrameStart() {
     }
     if (rt_emissive_pool) {
         rt_emissive_pool->OnFrameStart();
+    }
+    if (rt_restir_di) {
+        rt_restir_di->OnFrameStart();
     }
     if (rt_shadows) {
         rt_shadows->OnFrameStart();

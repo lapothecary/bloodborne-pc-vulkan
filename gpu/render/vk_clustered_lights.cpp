@@ -1228,6 +1228,14 @@ bool VkClusteredLightPass::ExecuteShade(const ClusteredLightShadeInputs& in) {
         return false;
     }
 
+    // Stage PT-2C `Full Direct + Emissive` ReSTIR DI replaces raster local point/spot shading
+    // cleanly without double-counting (in Split mode, caller clamps scissor to the left half).
+    if (BbSettings::EffectiveRtRestirDiMode() >= 2 &&
+        BbSettings::EffectiveRtRestirDiDebugMode() != 1) [[unlikely]] {
+        shaded_unshadowed_this_frame_ = true;
+        return false;
+    }
+
     if (!in.depth_view || !in.normal_view || !in.mat_view || !in.spec_view ||
         !in.ssbo1_info.buffer) {
         return false;

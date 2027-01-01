@@ -63,6 +63,9 @@ bool VkRtEmissivePool::IsActiveThisFrame() const noexcept {
     if (force_env_enabled_) {
         return true;
     }
+    if (BbSettings::EffectiveRtRestirDiMode() > 0) {
+        return true;
+    }
     return BbSettings::EffectiveRtBvhDebugMode() ==
            static_cast<int>(RtBvhDebugMode::EmissiveLights);
 }

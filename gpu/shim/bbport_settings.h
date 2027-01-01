@@ -726,6 +726,13 @@ struct Values {
     // unshadowed L1..L3 fill lights (`1.0` = 100% vanilla default; `0.0` = Pure RT lighting test).
     // Not persisted to bbport.ini.
     std::atomic<float> dbg_rt_baked_lightmap_scale{1.0f};
+    // Stage PT-2C Spatiotemporal ReSTIR Direct Illumination (Insert -> Developer Debug only;
+    // not persisted to bbport.ini; strictly 0.00 ms & 0 B VRAM when Off).
+    //   mode: 0 = Off, 1 = Emissive Lights, 2 = Full Direct + Emissive.
+    //   debug_mode: 0 = Final, 1 = Split (Left Vanilla | Right ReSTIR DI), 2 = Irradiance Only.
+    std::atomic<int> dbg_rt_restir_di_mode{0};
+    std::atomic<int> dbg_rt_restir_di_debug_mode{0};
+    std::atomic<float> dbg_rt_restir_di_intensity{1.0f};
     // Bitmask bits: 0=Bloom, 1=DoF, 2=MotionBlur, 3=AutoExp, 4=Lut3D, 5=FusedPostFX,
     //               6=Vignette, 7=CA, 8=TrueBlack, 9=FireHeatHaze, 10=ForceSyncBloomRawHdr,
     //               11=DisableBloomLdsBlur.
@@ -1361,6 +1368,42 @@ inline void SetBakedLightmapScale(float scale) noexcept {
     const float atten = 1.0f - EffectiveBakedLightmapScale();
     const int q = static_cast<int>(atten * 255.0f + 0.5f);
     return static_cast<std::uint8_t>((q < 0) ? 0 : (q > 255 ? 255 : q));
+}
+[[nodiscard]] inline int EffectiveRtRestirDiMode() noexcept {
+    static const int env_override = []() -> int {
+        const char* raw = std::getenv("BB_RT_RESTIR_DI");
+        if (!raw || raw[0] == '\0') return -1;
+        if (raw[0] == '0') return 0;
+        if (raw[0] == '1') return 1;
+        if (raw[0] == '2') return 2;
+        return -1;
+    }();
+    if (env_override >= 0) {
+        return env_override;
+    }
+    const int v = Get().dbg_rt_restir_di_mode.load(std::memory_order_relaxed);
+    return (v < 0) ? 0 : (v > 2 ? 2 : v);
+}
+inline void SetRtRestirDiMode(int mode) noexcept {
+    const int clamped = (mode < 0) ? 0 : (mode > 2 ? 2 : mode);
+    Get().dbg_rt_restir_di_mode.store(clamped, std::memory_order_relaxed);
+}
+[[nodiscard]] inline int EffectiveRtRestirDiDebugMode() noexcept {
+    const int v = Get().dbg_rt_restir_di_debug_mode.load(std::memory_order_relaxed);
+    return (v < 0) ? 0 : (v > 2 ? 2 : v);
+}
+inline void SetRtRestirDiDebugMode(int mode) noexcept {
+    const int clamped = (mode < 0) ? 0 : (mode > 2 ? 2 : mode);
+    Get().dbg_rt_restir_di_debug_mode.store(clamped, std::memory_order_relaxed);
+}
+[[nodiscard]] inline float EffectiveRtRestirDiIntensity() noexcept {
+    const float v = Get().dbg_rt_restir_di_intensity.load(std::memory_order_relaxed);
+    if (!(v >= 0.20f)) return 0.20f;
+    return (v > 2.50f) ? 2.50f : v;
+}
+inline void SetRtRestirDiIntensity(float scale) noexcept {
+    const float clamped = !(scale >= 0.20f) ? 0.20f : (scale > 2.50f ? 2.50f : scale);
+    Get().dbg_rt_restir_di_intensity.store(clamped, std::memory_order_relaxed);
 }
 inline float EffectiveVolumetricFogIntensity() noexcept {
     const float f = Get().volumetric_fog_intensity.load(std::memory_order_relaxed);

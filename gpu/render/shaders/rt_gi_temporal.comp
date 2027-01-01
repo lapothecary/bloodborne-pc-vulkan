@@ -169,12 +169,13 @@ void main() {
 
     // Suppress isolated 1-pixel current-frame fireflies against geometry-valid neighbors (excluding
     // the center pixel so a bright spike cannot widen its own clamp box on animated/bumpy meshes).
-    if (center_traced && n_nb >= 2.0) {
+    // Include `n_nb >= 1.0` so narrow running character limbs/hands still clamp isolated white hits.
+    if (center_traced && n_nb >= 1.0) {
         const vec3 nb_mean = m1_nb / n_nb;
-        const vec3 nb_var = max(m2_nb / n_nb - nb_mean * nb_mean, vec3(0.0));
-        const vec3 nb_sig = sqrt(nb_var) + vec3(0.04);
+        const vec3 nb_var = (n_nb >= 2.0) ? max(m2_nb / n_nb - nb_mean * nb_mean, vec3(0.0)) : vec3(0.0);
+        const vec3 nb_sig = sqrt(nb_var) + vec3((n_nb >= 2.0) ? 0.04 : 0.08);
         const vec3 c_tm = tm_fwd(curr_rgb);
-        const vec3 c_hi = min(nb_mean + nb_sig * 2.2, vec3(0.95));
+        const vec3 c_hi = min(nb_mean + nb_sig * 2.0, vec3(0.92));
         if (any(greaterThan(c_tm, c_hi))) {
             curr_rgb = tm_inv(min(c_tm, c_hi));
         }

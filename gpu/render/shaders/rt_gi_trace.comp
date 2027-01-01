@@ -506,13 +506,13 @@ void main() {
                         const vec3 P_hit = ray_orig + ray_dir * hit_t;
 
                         // 1. Smart Screen-Space HDR Reuse (Astral Clockface, window moonlight pools, flames, emissives).
-                        // Skip ultra-near self-bounces (< 0.22 m) so wet/specular bumpy meshes (e.g. Milkweed
-                        // head, wet cobblestones) fall through to clean diffuse Bindless shading instead of
-                        // sampling their own raw specular glints, and enforce min MIP 1.75 to kill 1-px spikes.
+                        // Skip near self-bounces (< 0.45 m) so animated characters' limbs/cloaks
+                        // and wet bumpy stone fall through to clean diffuse Bindless shading
+                        // instead of sampling raw specular/rim glints off neighboring body parts.
                         bool used_screen = false;
                         vec2 hit_uv;
                         float hit_z;
-                        if (hit_t >= 0.22 && project_world_to_uvz(P_hit, hit_uv, hit_z) &&
+                        if (hit_t >= 0.45 && project_world_to_uvz(P_hit, hit_uv, hit_z) &&
                             hit_uv.x > 0.015 && hit_uv.x < 0.985 &&
                             hit_uv.y > 0.015 && hit_uv.y < 0.985) {
                             const float d_scr = textureLod(sampler2D(tex_depth, samp_point), hit_uv, 0.0).r;

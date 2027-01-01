@@ -2384,6 +2384,9 @@ bool Rasterizer::PrepareClusteredRtLocalShadows(const GraphicsPipeline* pipeline
     if (!rt_shadows || !rt_accel || !rt_accel->IsHardwareSupported() ||
         !clustered_light_pass_enabled_ || !clustered_light_pass || !pipeline || !camera_motion ||
         BbSettings::EffectiveRtShadowsMode() <= 0 ||
+        (rt_restir_di && rt_restir_di->IsHardwareSupported() &&
+         BbSettings::EffectiveRtRestirDiMode() >= 2 &&
+         BbSettings::EffectiveRtRestirDiDebugMode() != 1) ||
         BbUnifiedBisect::IsAllEverythingActive(BbSettings::Get()) ||
         active_state.num_color_attachments < 2u || !cb_descs[0].first || buffer_infos.empty())
         [[likely]] {
@@ -2743,7 +2746,7 @@ void Rasterizer::DirectNativePostProcess(const BbCp::DirectVk::NativePostProcess
     if (native_postfx->Execute(args, upscaler.get(), last_scene_depth_id, last_scene_depth_uid,
                                camera_motion.get(), FrameMbFpsQ4(), volumetric_fog.get(),
                                rt_accel.get(), rt_shadows.get(), rt_reflections.get(),
-                               rt_gi.get(), rt_emissive_pool.get())) {
+                               rt_gi.get(), rt_emissive_pool.get(), rt_restir_di.get())) {
         InvalidateBoundGraphicsState();
     }
 }
@@ -4380,6 +4383,12 @@ void Rasterizer::TryExecuteClusteredLightShadeAfterIbl(const vk::ImageView ps_im
     if (!scs.empty()) {
         in.scissor = scs[0];
     }
+    if (rt_restir_di && rt_restir_di->IsHardwareSupported() &&
+        BbSettings::EffectiveRtRestirDiMode() >= 2 &&
+        BbSettings::EffectiveRtRestirDiDebugMode() == 1 && in.scissor.extent.width >= 4u) {
+        // PT-2C Split comparison (Left = Vanilla Clustered Lights | Right = Full ReSTIR DI).
+        in.scissor.extent.width = in.scissor.extent.width / 2u;
+    }
     in.viewport_y_flip = y_flip;
     in.target_w = active_state.width;
     in.target_h = active_state.height;
@@ -4446,6 +4455,15 @@ bool Rasterizer::ShouldSkipClusteredLegacyLightAccDraw(const GraphicsPipeline* p
 
     if (cat == LegacyLightAccCategory::ShadowedPoint ||
         cat == LegacyLightAccCategory::ShadowedSpot) {
+        // Stage PT-2C `Full Direct + Emissive` ReSTIR DI shades ALL BTL lights (unshadowed +
+        // shadowed) with unified ray-traced soft shadows; skip legacy shadowed LightAcc draws to
+        // prevent double-lighting.
+        if (rt_restir_di && rt_restir_di->IsHardwareSupported() &&
+            BbSettings::EffectiveRtRestirDiMode() >= 2 &&
+            BbSettings::EffectiveRtRestirDiDebugMode() != 1) [[unlikely]] {
+            clustered_light_pass->NoteSkippedLegacyLightAccDraw(ps_hash);
+            return true;
+        }
         // One-shot verification that legacy local-light `g_SSAOTexture` (`slot=33`) matches
         // `ClusteredLights:Shade`'s bound AO image & view 1:1.
         const u32 target_img_idx = LegacyLightAccSsaoImageIndex(ps_hash);

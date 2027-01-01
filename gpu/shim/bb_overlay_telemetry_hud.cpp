@@ -36,6 +36,7 @@
 #include "render/vk_gpu_skinning.h"
 #include "render/vk_rt_accel.h"
 #include "render/vk_rt_emissive_pool.h"
+#include "render/vk_rt_restir_di.h"
 #include "render/vk_rt_gi.h"
 #include "render/vk_rt_reflections.h"
 #include "render/vk_rt_shadows.h"
@@ -2294,6 +2295,20 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                     rt_em.torch_emitters, rt_em.btl_lights, rt_em.total_flux,
                     static_cast<double>(rt_em.vram_bytes) / (1024.0 * 1024.0));
                 hud_text += em_line;
+            }
+            const auto rt_rdi = Vulkan::VkRtRestirDiPass::SnapshotStatsGlobal();
+            if (rt_rdi.active || rt_rdi.vram_bytes > 0u) {
+                char rdi_line[288];
+                const char* rdi_tag = (rt_rdi.mode >= 2u) ? "Full+Em" : "Emissive";
+                std::snprintf(
+                    rdi_line, sizeof(rdi_line),
+                    "RT ReSTIR DI [%s]: %.2f ms (In/Sp/Tp/AT/Cp %.2f/%.2f/%.2f/%.2f/%.2f) | "
+                    "Rays %u [Vis %.0f%% Cfm %u Em %u BTL %u] | %.1f MiB\n",
+                    rdi_tag, rt_rdi.TotalMs(), rt_rdi.ms_initial, rt_rdi.ms_spatial,
+                    rt_rdi.ms_temporal, rt_rdi.ms_atrous, rt_rdi.ms_composite, rt_rdi.traced_rays,
+                    rt_rdi.VisiblePct(), rt_rdi.spatial_confirm_rays, rt_rdi.emissive_wins,
+                    rt_rdi.btl_wins, static_cast<double>(rt_rdi.vram_bytes) / (1024.0 * 1024.0));
+                hud_text += rdi_line;
             }
         }
         static const bool explicit_hud_file = [] {
@@ -4765,6 +4780,18 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
                     rt_em.mesh_flux, rt_em.fire_flux,
                     static_cast<double>(rt_em.vram_bytes) / (1024.0 * 1024.0));
             }
+            const auto rt_rdi = Vulkan::VkRtRestirDiPass::SnapshotStatsGlobal();
+            if (rt_rdi.active || rt_rdi.vram_bytes > 0u) {
+                AppendLogFmt(
+                    out,
+                    "[RtRestirDi] mode=%s %.2f ms (In=%.2f Sp=%.2f Tp=%.2f AT=%.2f Cp=%.2f) | "
+                    "Rays=%u (Vis=%.0f%% Cfm=%u Em=%u BTL=%u) | VRAM=%.1f MiB\n",
+                    (rt_rdi.mode >= 2u) ? "Full+Emissive" : "Emissive", rt_rdi.TotalMs(),
+                    rt_rdi.ms_initial, rt_rdi.ms_spatial, rt_rdi.ms_temporal, rt_rdi.ms_atrous,
+                    rt_rdi.ms_composite, rt_rdi.traced_rays, rt_rdi.VisiblePct(),
+                    rt_rdi.spatial_confirm_rays, rt_rdi.emissive_wins, rt_rdi.btl_wins,
+                    static_cast<double>(rt_rdi.vram_bytes) / (1024.0 * 1024.0));
+            }
         }
     }
 
@@ -5569,8 +5596,20 @@ void FpsCounter() {
                     "RT Emissive: %.2f ms (Ext/CDF %.2f/%.2f) | Lights %u "
                     "(M:%u F:%u V:%u T:%u BTL:%u) | %.1f MiB",
                     rt_em.TotalMs(), rt_em.ms_extract, rt_em.ms_cdf, rt_em.total_lights,
-                    rt_em.mesh_tris, rt_em.fire_emitters, rt_em.vfx_emitters, rt_em.torch_emitters,
-                    rt_em.btl_lights, em_mib);
+                    rt_em.mesh_tris, rt_em.fire_emitters, rt_em.vfx_emitters,
+                    rt_em.torch_emitters, rt_em.btl_lights, em_mib);
+            }
+            const auto rt_rdi = Vulkan::VkRtRestirDiPass::SnapshotStatsGlobal();
+            if (rt_rdi.active || rt_rdi.vram_bytes > 0u) {
+                const double rdi_mib = static_cast<double>(rt_rdi.vram_bytes) / (1024.0 * 1024.0);
+                ImGui::TextColored(
+                    ImVec4(1.0f, 0.68f, 0.36f, 1.0f),
+                    "RT ReSTIR DI [%s]: %.2f ms (I/S/T/A/C %.2f/%.2f/%.2f/%.2f/%.2f) | "
+                    "Rays %u (Vis %.0f%% Em:%u BTL:%u) | %.1f MiB",
+                    (rt_rdi.mode >= 2u) ? "Full" : "Em", rt_rdi.TotalMs(), rt_rdi.ms_initial,
+                    rt_rdi.ms_spatial, rt_rdi.ms_temporal, rt_rdi.ms_atrous, rt_rdi.ms_composite,
+                    rt_rdi.traced_rays, rt_rdi.VisiblePct(), rt_rdi.emissive_wins, rt_rdi.btl_wins,
+                    rdi_mib);
             }
         }
     }

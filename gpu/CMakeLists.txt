@@ -283,6 +283,31 @@ add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_emissive_mesh_extract_comp.h
             ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_common.glsl VERBATIM)
 list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_emissive_mesh_extract_comp.h)
 add_own_shader(render/shaders/rt_emissive_build_cdf.comp rt_emissive_build_cdf_comp)
+add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_restir_di_initial_comp.h
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
+    COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0 -o ${OWN_SHADER_DIR}/rt_restir_di_initial_comp.h
+            --vn RT_RESTIR_DI_INITIAL_COMP -I${CMAKE_CURRENT_SOURCE_DIR}/render/shaders
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_restir_di_initial.comp
+    COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OWN_SHADER_DIR}/rt_restir_di_initial_comp.h"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_restir_di_initial.comp
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_restir_di_common.glsl
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_common.glsl VERBATIM)
+list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_restir_di_initial_comp.h)
+add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_restir_di_spatial_comp.h
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
+    COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -g0 -o ${OWN_SHADER_DIR}/rt_restir_di_spatial_comp.h
+            --vn RT_RESTIR_DI_SPATIAL_COMP -I${CMAKE_CURRENT_SOURCE_DIR}/render/shaders
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_restir_di_spatial.comp
+    COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OWN_SHADER_DIR}/rt_restir_di_spatial_comp.h"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/header.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_restir_di_spatial.comp
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_restir_di_common.glsl
+            ${CMAKE_CURRENT_SOURCE_DIR}/render/shaders/rt_common.glsl VERBATIM)
+list(APPEND SHADER_HEADERS ${OWN_SHADER_DIR}/rt_restir_di_spatial_comp.h)
+add_own_shader(render/shaders/rt_restir_di_temporal.comp rt_restir_di_temporal_comp)
+add_own_shader(render/shaders/rt_restir_di_atrous.comp rt_restir_di_atrous_comp)
+add_own_shader(render/shaders/rt_restir_di_composite.frag rt_restir_di_composite_frag)
 add_own_shader(render/shaders/rt_bvh_debug_blit.frag rt_bvh_debug_blit_frag)
 add_custom_command(OUTPUT ${OWN_SHADER_DIR}/rt_shadows_moon_comp.h
     COMMAND ${CMAKE_COMMAND} -E make_directory ${OWN_SHADER_DIR}
@@ -1027,6 +1052,13 @@ target_include_directories(rt-emissive-pool-test PRIVATE . shim ${SHADER_INCLUDE
 target_compile_options(rt-emissive-pool-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
 target_link_libraries(rt-emissive-pool-test PRIVATE bbgpu)
 add_dependencies(rt-emissive-pool-test host_shaders)
+
+add_executable(rt-restir-di-test EXCLUDE_FROM_ALL ../tests/test_rt_restir_di.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(rt-restir-di-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_compile_options(rt-restir-di-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra -Werror)
+target_link_libraries(rt-restir-di-test PRIVATE bbgpu)
+add_dependencies(rt-restir-di-test host_shaders)
 
 add_executable(gpu-skinning-test EXCLUDE_FROM_ALL ../tests/test_gpu_skinning.cpp
     ../tests/test_gpu_runtime_stubs.cpp)

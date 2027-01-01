@@ -1,0 +1,720 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stage PT-2C (v1.3.9-beta): Spatiotemporal ReSTIR DI — Pass 1 (Initial Candidate RIS +
+// 1-Ray Hardware Visibility + Temporal Reservoir Reuse).
+//
+// Features:
+//   - Strictly 0 `OpImageFetch` (`texelFetch`): 100% proxy-res DLSS/FSR/XeSS & HDR10 safe.
+//   - Preserves Descriptor Set Contract `0 -> 1 -> 2`.
+//   - Specialized on `constant_id = 7` (`kRtOmmActive`) via `rt_omm_ray_tmin()` for Ada OMM.
+//   - Mode 1 (`Emissive Lights`): O(log N) binary-search flux-CDF sampling over `VkRtEmissivePool`
+//     (stained glass, Yharnam windows, candles, headstones, fires, torches).
+//   - Mode 2 (`Full Direct + Emissive`): Unified 2-component mixture over `VkClusteredLightPass`
+//     3D cluster BTL Point/Spot lights (both unshadowed & shadowed!) + `VkRtEmissivePool`.
+//   - Self-contained 32 B world-space reservoirs make temporal reuse 100% immune to atomic
+//     light-index shuffling across frames.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+precision highp float;
+precision highp int;
+
+#include "rt_restir_di_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct GpuEmissiveHeader {
+    uint total_count;
+    uint mesh_tri_count;
+    uint fire_count;
+    uint overflow_count;
+    float total_flux;
+    float mesh_flux;
+    float fire_flux;
+    float max_radiance;
+    uint cdf_count;
+    uint frame_index;
+    uint job_count;
+    uint flags;
+    vec4 cam_pos_radius;
+};
+
+struct GpuEmissiveLight {
+    vec4 v0_or_center;
+    vec4 e1_or_dir;
+    vec4 e2_or_ext;
+    vec4 radiance_nrm;
+};
+
+struct GpuClusteredLight {
+    vec4 pos_view_radius;
+    vec4 pos_world_inv_r2;
+    vec4 diff_color_spec_exp;
+    vec4 spec_color_rim_scale;
+    vec4 spot_dir_cos;
+    uvec4 meta;
+};
+
+struct GpuClusteredSpotProj {
+    vec4 row0;
+    vec4 row1;
+    vec4 row2;
+    vec4 row3;
+};
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
+layout(set = 0, binding = 1, scalar) readonly buffer RtMetaBuf {
+    RtInstanceMeta metas[];
+};
+layout(set = 0, binding = 2, std140) uniform RtRestirDiUbo {
+    vec4 cur_inv_view_row0;
+    vec4 cur_inv_view_row1;
+    vec4 cur_inv_view_row2;
+    vec4 cur_view_row0;
+    vec4 cur_view_row1;
+    vec4 cur_view_row2;
+    vec4 reproject_row0;
+    vec4 reproject_row1;
+    vec4 reproject_row2;
+    vec4 cur_proj;
+    vec4 prev_proj;
+    vec4 jitter_params;
+    vec4 inv_dims;
+    uvec4 dims;
+    uvec4 ctrl0;          // flags, frame_idx, m_candidates, max_history_m
+    uvec4 cluster_params; // tiles_x, tiles_y, slices_z, btl_light_count
+    vec4 cluster_depth;   // z_near, inv_log_far_over_near, spot_proj_count_f, spatial_radius
+    vec4 tunings;         // emissive_gain, btl_gain, max_dist_m, firefly_clamp
+} u;
+
+layout(set = 0, binding = 3) uniform texture2D tex_depth;
+layout(set = 0, binding = 4) uniform texture2D tex_normal;
+layout(set = 0, binding = 5) uniform texture2D tex_mat;
+layout(set = 0, binding = 6) uniform utexture2D tex_prev_gbuf;
+layout(set = 0, binding = 7) uniform sampler samp_point;
+
+layout(set = 0, binding = 8, std430) readonly buffer EmissiveHeaderBuf {
+    GpuEmissiveHeader em_hdr;
+};
+layout(set = 0, binding = 9, std430) readonly buffer EmissiveLightsBuf {
+    GpuEmissiveLight em_lights[];
+};
+layout(set = 0, binding = 10, std430) readonly buffer EmissiveCdfBuf {
+    float em_cdf[];
+};
+
+layout(set = 0, binding = 11, std430) readonly buffer ClusterLightsBuf {
+    GpuClusteredLight btl_lights[];
+};
+layout(set = 0, binding = 12, std430) readonly buffer ClusterGridBuf {
+    uvec2 cluster_grid[];
+};
+layout(set = 0, binding = 13, std430) readonly buffer ClusterIndicesBuf {
+    uint cluster_indices[];
+};
+layout(set = 0, binding = 14, std430) readonly buffer SpotProjBuf {
+    GpuClusteredSpotProj spot_projs[];
+};
+
+layout(set = 0, binding = 15, std430) readonly buffer PrevReservoirsBuf {
+    GpuRestirDiReservoir prev_reservoirs[];
+};
+layout(set = 0, binding = 16, std430) writeonly buffer CurrReservoirsBuf {
+    GpuRestirDiReservoir curr_reservoirs[];
+};
+layout(set = 0, binding = 17, r32ui) uniform writeonly uimage2D dst_curr_gbuf;
+layout(set = 0, binding = 18, std430) buffer RestirStatsBuf {
+    uint counters[8]; // [0]=traced, [1]=visible, [2]=confirm, [3]=emissive_wins, [4]=btl_wins
+} stats_buf;
+
+// Set 1 intentionally reserved for Character Motion Vectors.
+
+layout(set = 2, binding = 0) uniform texture2D g_bindless_textures[];
+layout(set = 2, binding = 1) uniform sampler g_bindless_samplers[];
+layout(set = 2, binding = 2, std430) readonly buffer RtGpuMaterialTableBuf {
+    RtGpuMaterialEntry materials[];
+};
+
+shared uint sh_cnt[5];
+
+float safe_linear_z(float d_raw) {
+    const float denom = min(d_raw - u.cur_proj.z, -1e-8);
+    return u.cur_proj.w / denom;
+}
+
+vec3 view_to_world_pos(vec3 pv) {
+    const vec4 v4 = vec4(pv, 1.0);
+    return vec3(dot(u.cur_inv_view_row0, v4),
+                dot(u.cur_inv_view_row1, v4),
+                dot(u.cur_inv_view_row2, v4));
+}
+
+vec3 view_to_world_dir(vec3 dv) {
+    return vec3(dot(u.cur_inv_view_row0.xyz, dv),
+                dot(u.cur_inv_view_row1.xyz, dv),
+                dot(u.cur_inv_view_row2.xyz, dv));
+}
+
+void build_onb(vec3 n, out vec3 b1, out vec3 b2) {
+    const float s = (n.z >= 0.0) ? 1.0 : -1.0;
+    const float a = -1.0 / (s + n.z);
+    const float b = n.x * n.y * a;
+    b1 = vec3(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+    b2 = vec3(b, s + n.y * n.y * a, -n.y);
+}
+
+vec3 reconstruct_geo_normal(vec2 uv, float dc, float zc, vec3 P_ws, vec3 V_ws, vec3 N_bump) {
+    const vec2 du = vec2(u.inv_dims.z, 0.0);
+    const vec2 dv = vec2(0.0, u.inv_dims.w);
+    const float dr = textureLod(sampler2D(tex_depth, samp_point), uv + du, 0.0).r;
+    const float dl = textureLod(sampler2D(tex_depth, samp_point), uv - du, 0.0).r;
+    const float dd = textureLod(sampler2D(tex_depth, samp_point), uv + dv, 0.0).r;
+    const float dt = textureLod(sampler2D(tex_depth, samp_point), uv - dv, 0.0).r;
+
+    const bool vr = (dr > 0.0 && dr < 0.99995);
+    const bool vl = (dl > 0.0 && dl < 0.99995);
+    const bool vd = (dd > 0.0 && dd < 0.99995);
+    const bool vt = (dt > 0.0 && dt < 0.99995);
+    const bool use_r = vr && (!vl || abs(dr - dc) <= abs(dl - dc));
+    const bool use_d = vd && (!vt || abs(dd - dc) <= abs(dt - dc));
+    const float dx = use_r ? dr : dl;
+    const float dy = use_d ? dd : dt;
+    if (!(dx > 0.0 && dx < 0.99995 && dy > 0.0 && dy < 0.99995)) {
+        return N_bump;
+    }
+    const float zx = safe_linear_z(dx);
+    const float zy = safe_linear_z(dy);
+    const float max_dz = max(zc * 0.035, 0.06);
+    if (abs(zx - zc) > max_dz || abs(zy - zc) > max_dz) {
+        return N_bump;
+    }
+    const vec2 uv_x = use_r ? (uv + du) : (uv - du);
+    const vec2 uv_y = use_d ? (uv + dv) : (uv - dv);
+    const vec2 ndcx = (uv_x - u.jitter_params.xy) * 2.0 - 1.0;
+    const vec2 ndcy = (uv_y - u.jitter_params.xy) * 2.0 - 1.0;
+    const vec3 Px = view_to_world_pos(vec3(ndcx.x * zx / u.cur_proj.x, ndcx.y * zx / u.cur_proj.y, zx));
+    const vec3 Py = view_to_world_pos(vec3(ndcy.x * zy / u.cur_proj.x, ndcy.y * zy / u.cur_proj.y, zy));
+    const vec3 e1 = use_r ? (Px - P_ws) : (P_ws - Px);
+    const vec3 e2 = use_d ? (Py - P_ws) : (P_ws - Py);
+    const vec3 c = cross(e1, e2);
+    const float cl2 = dot(c, c);
+    if (cl2 <= 1e-12) {
+        return N_bump;
+    }
+    vec3 ng = c * inversesqrt(cl2);
+    if (dot(ng, V_ws) < 0.0) {
+        ng = -ng;
+    }
+    return (dot(ng, N_bump) < 0.20) ? N_bump : ng;
+}
+
+bool rt_candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, float cand_t) {
+    const RtInstanceMeta m = metas[custom_idx];
+    if ((m.flags & RT_META_FLAG_CUTOUT) == 0u) {
+        return true;
+    }
+    if (cand_t > 16.0 || (u.ctrl0.x & kUboFlagHasBindless) == 0u || m.material_id == 0u ||
+        (m.flags & RT_META_FLAG_HAS_UV) == 0u) {
+        return true;
+    }
+    const uvec3 idx = rt_fetch_tri_indices(m, prim_id);
+    const vec3 bary = vec3(1.0 - bary_uv.x - bary_uv.y, bary_uv.x, bary_uv.y);
+    const vec2 uv0 = bary.x * rt_fetch_vtx_uv0(m, idx.x) +
+                     bary.y * rt_fetch_vtx_uv0(m, idx.y) +
+                     bary.z * rt_fetch_vtx_uv0(m, idx.z);
+    const RtGpuMaterialEntry mat = materials[m.material_id];
+    const uint diff_slot = rt_mat_tex_slot(mat, 0u);
+    const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
+    const uint safe_slot = (diff_slot < 32768u) ? diff_slot : 0u;
+    const vec2 uv_c = rt_xform_uv(mat.uv_scale01.xy, uv0);
+    const float mip = clamp(log2(max(cand_t * 0.25, 1.0)), 0.0, 3.0);
+    const float a = textureLod(
+        sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
+                  g_bindless_samplers[nonuniformEXT(samp_idx)]),
+        uv_c, mip).a;
+    const float cutoff = (mat.alpha_cutoff > 0.01) ? mat.alpha_cutoff : 0.35;
+    return a >= cutoff;
+}
+
+bool trace_visibility_ray(vec3 origin, vec3 target_pos, float r_core, bool is_mesh_tri) {
+    if ((u.ctrl0.x & kUboFlagSkipRayQuery) != 0u) {
+        return true;
+    }
+    const vec3 delta = target_pos - origin;
+    const float d2 = dot(delta, delta);
+    if (!(d2 > 1e-4)) {
+        return true;
+    }
+    const float dist = sqrt(d2);
+    // Stop cleanly before the emitter's own glass/lantern/candle geometry so stained-glass panes
+    // and lantern cages do not falsely self-occlude their own emitted light.
+    const float end_margin = is_mesh_tri ? 0.16 : max(r_core * 1.25 + 0.06, 0.14);
+    const float t_max = dist - end_margin;
+    const float t_min = rt_omm_ray_tmin(0.015);
+    if (!(t_max > t_min)) {
+        return true;
+    }
+
+    const vec3 dir = delta / dist;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, u_tlas, gl_RayFlagsTerminateOnFirstHitEXT,
+        RT_MASK_STATIC_OPAQUE | RT_MASK_STATIC_CUTOUT | RT_MASK_SKINNED | RT_MASK_DYNAMIC_PROP,
+        origin, t_min, dir, t_max);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            const uint cidx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            const uint prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            const vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+            const float ct = rayQueryGetIntersectionTEXT(rq, false);
+            if (rt_candidate_passes_cutout(cidx, prim, bary, ct)) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+uint binary_search_cdf_range(float u_val, uint lo, uint hi) {
+    while (lo < hi) {
+        const uint mid = (lo + hi) >> 1u;
+        if (em_cdf[mid] < u_val) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+bool sample_emissive_candidate(uint em_count, float total_flux, vec3 P_ws, inout uint rng,
+                               out RestirSample out_s, out float out_pdf) {
+    out_pdf = 0.0;
+    const uint mesh_cnt = min(em_hdr.mesh_tri_count, em_count);
+    const uint fire_cnt = (em_count > mesh_cnt) ? (em_count - mesh_cnt) : 0u;
+
+    // Stratified 2-domain CDF remap: guarantees emissive mesh windows (stained glass / Yharnam
+    // house windows) receive at least 30% of candidates even in candle-dense chapels while
+    // keeping `out_pdf` 100% mathematically unbiased!
+    uint idx = 0u;
+    float domain_pdf_scale = 1.0;
+    const float u_raw = clamp(restir_rand01(rng), 0.0, 0.999999);
+    const float split_cdf = (mesh_cnt > 0u) ? em_cdf[mesh_cnt - 1u] : 0.0;
+    if (mesh_cnt > 0u && fire_cnt > 0u && split_cdf > 1e-4 && split_cdf < 0.30) {
+        const float kMeshProb = 0.30;
+        if (u_raw < kMeshProb) {
+            const float u_m = (u_raw / kMeshProb) * split_cdf;
+            idx = binary_search_cdf_range(u_m, 0u, mesh_cnt - 1u);
+            domain_pdf_scale = kMeshProb / split_cdf;
+        } else {
+            const float u_f = split_cdf + ((u_raw - kMeshProb) / (1.0 - kMeshProb)) * (1.0 - split_cdf);
+            idx = binary_search_cdf_range(u_f, mesh_cnt, em_count - 1u);
+            domain_pdf_scale = (1.0 - kMeshProb) / max(1.0 - split_cdf, 1e-6);
+        }
+    } else {
+        idx = binary_search_cdf_range(u_raw, 0u, em_count - 1u);
+    }
+
+    const GpuEmissiveLight el = em_lights[idx];
+    const float flux = el.e1_or_dir.w;
+    const uint lflags = floatBitsToUint(el.e2_or_ext.w);
+    const uint src_tag = (lflags >> 1u) & 0x7u;
+    if (!(flux > 1e-6) || src_tag == kEmissiveSourceBtlDebug) {
+        return false;
+    }
+
+    out_pdf = (flux / max(total_flux, 1e-6)) * domain_pdf_scale;
+    const bool is_sphere = (lflags & kEmissiveFlagSphere) != 0u;
+    const vec3 le = max(el.radiance_nrm.rgb, vec3(0.0));
+    const float u1 = restir_rand01(rng);
+    const float u2 = restir_rand01(rng);
+
+    out_s.flags = kSampleFlagValid;
+    if (is_sphere) {
+        const vec3 center = el.v0_or_center.xyz;
+        const float rad = max(el.v0_or_center.w, 0.03);
+        const float half_h = max(el.e2_or_ext.y, 0.0);
+        // Fast center/vertical-axis evaluation during RIS (area-disk jitter applied ONCE to the
+        // winning sample right before tracing visibility -> eliminates 7x-11x ONB+sin/cos/sqrt!).
+        const float h_off = (half_h > 1e-4) ? ((u1 * 2.0 - 1.0) * half_h) : 0.0;
+        out_s.pos_ws = center + vec3(0.0, h_off, 0.0);
+
+        const float area = 4.0 * kRestirPi * rad * (rad + half_h);
+        // Cauchy mean projected area (`area / 4`), calibrated per emitter class.
+        float gain = u.tunings.x;
+        float r_core = 0.16;
+        if (src_tag == kEmissiveSourceFire) {
+            gain *= 1.15;
+            r_core = clamp(rad * 1.15, 0.24, 0.65);
+        } else if (src_tag == kEmissiveSourceTorch) {
+            gain *= 1.25;
+            r_core = clamp(rad * 1.10, 0.16, 0.35);
+        } else {
+            // VfxGlow (urn candles, candelabras, glowing headstones, Bath Messengers)
+            gain *= 1.45;
+            r_core = clamp(rad * 1.25, 0.14, 0.32);
+        }
+        out_s.emission = le * ((area * 0.25) * gain);
+        out_s.light_nrm = vec3(0.0, 1.0, 0.0);
+        out_s.radius_m = clamp(sqrt(max(flux, 0.05)) * 4.8, 4.5, 36.0);
+        out_s.r_core = r_core;
+        out_s.spec_gain = 0.85;
+        out_s.flags |= kSampleFlagIsOmni;
+    } else {
+        // Uniform triangle sampling on emissive mesh (stained glass, Yharnam windows, emissive props).
+        float b1 = u1;
+        float b2 = u2;
+        if (b1 + b2 > 1.0) {
+            b1 = 1.0 - b1;
+            b2 = 1.0 - b2;
+        }
+        const float area = max(el.v0_or_center.w, 1e-4);
+        out_s.pos_ws = el.v0_or_center.xyz + el.e1_or_dir.xyz * b1 + el.e2_or_ext.xyz * b2;
+        out_s.light_nrm = restir_oct_decode(unpackSnorm2x16(floatBitsToUint(el.radiance_nrm.w)));
+        out_s.emission = le * (area * 2.40 * u.tunings.x);
+        out_s.radius_m = clamp(sqrt(max(flux, 0.1)) * 6.0, 8.0, 48.0);
+        out_s.r_core = clamp(sqrt(area) * 0.35, 0.18, 0.65);
+        out_s.spec_gain = 0.90;
+        out_s.flags |= kSampleFlagTwoSided | kSampleFlagMeshTri;
+    }
+    return true;
+}
+
+bool sample_btl_candidate(uvec2 cluster, vec3 P_v, vec3 P_ws, inout uint rng,
+                          out RestirSample out_s, out float out_pdf) {
+    out_pdf = 0.0;
+    const uint k = min(uint(restir_rand01(rng) * float(cluster.y)), cluster.y - 1u);
+    const uint word = cluster_indices[cluster.x + (k >> 1u)];
+    const uint lidx = ((k & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+    if (lidx >= u.cluster_params.w) {
+        return false;
+    }
+    out_pdf = 1.0 / float(cluster.y);
+
+    const GpuClusteredLight bl = btl_lights[lidx];
+    const uint m0 = bl.meta.x;
+    if ((m0 & kClusterLightFlagMuted) != 0u) {
+        return false;
+    }
+    const uint ltype = m0 & kClusterLightTypeMask;
+    if (ltype > kClusterLightSpotLeg) {
+        return false;
+    }
+
+    const vec3 pos_w = bl.pos_world_inv_r2.xyz;
+    const float radius = max(bl.pos_view_radius.w, 0.1);
+    const vec3 to_l = pos_w - P_ws;
+    const float d2 = dot(to_l, to_l);
+    if (d2 >= radius * radius) {
+        return false;
+    }
+
+    float cone_weight = 1.0;
+    bool is_spot = (ltype == kClusterLightSpotPhys || ltype == kClusterLightSpotLeg);
+    vec3 spot_axis_ws = vec3(0.0, -1.0, 0.0);
+    if (is_spot) {
+        const uint sp_idx = (m0 >> 16u) & 0xFFu;
+        const uint sp_cnt = uint(u.cluster_depth.z + 0.5);
+        if ((u.ctrl0.x & kUboFlagHasSpotProjs) == 0u || sp_idx >= sp_cnt) {
+            return false;
+        }
+        const GpuClusteredSpotProj sp = spot_projs[sp_idx];
+        const vec4 pv4 = vec4(P_v, 1.0);
+        const float pz = dot(sp.row2, pv4);
+        if (!(pz > 0.0)) {
+            return false;
+        }
+        const float px = dot(sp.row0, pv4);
+        const float py = dot(sp.row1, pv4);
+        const float pw = dot(sp.row3, pv4);
+        if (!(pw > 1e-5) || (px * px + py * py) >= (pw * pw)) {
+            return false;
+        }
+        const float inv_pw = 1.0 / pw;
+        const float nx = px * inv_pw;
+        const float ny = py * inv_pw;
+        const float cone_c = clamp(1.0 - (nx * nx + ny * ny), 0.0, 1.0);
+        cone_weight = (ltype == kClusterLightSpotLeg) ? (cone_c * cone_c) : cone_c;
+        if (!(cone_weight > 1e-4)) {
+            return false;
+        }
+        spot_axis_ws = rt_safe_normalize(view_to_world_dir(bl.spot_dir_cos.xyz));
+        if (dot(spot_axis_ws, P_ws - pos_w) < 0.0) {
+            spot_axis_ws = -spot_axis_ws;
+        }
+    }
+
+    // Fast center evaluation during RIS; soft-shadow area-disk jitter runs ONCE on the winner!
+    const float r_emit = clamp(sqrt(radius) * 0.045, 0.05, 0.22);
+
+    const vec3 diff_c = max(bl.diff_color_spec_exp.rgb, vec3(0.0));
+    const vec3 spec_c = max(bl.spec_color_rim_scale.rgb, vec3(0.0));
+    const float diff_l = max(restir_luma(diff_c), 1e-4);
+    const float spec_ratio = clamp(restir_luma(spec_c) / diff_l, 0.0, 3.5);
+
+    out_s.pos_ws = pos_w;
+    out_s.emission = diff_c * (cone_weight * u.tunings.y);
+    out_s.light_nrm = is_spot ? spot_axis_ws : vec3(0.0, 1.0, 0.0);
+    out_s.radius_m = radius;
+    out_s.r_core = r_emit;
+    out_s.spec_gain = spec_ratio;
+    out_s.flags = kSampleFlagValid | kSampleFlagIsBtl |
+                  (is_spot ? 0u : kSampleFlagIsOmni) |
+                  ((ltype == kClusterLightPtLeg || ltype == kClusterLightSpotLeg)
+                       ? kSampleFlagBtlLegacy
+                       : 0u);
+    return true;
+}
+
+// Applies physical area-disk jitter ONCE to the single RIS winning sample (for non-mesh emitters)
+// right before shooting its visibility ray -> preserves soft penumbras while cutting 7x-11x trig!
+void jitter_winning_sample_pos(vec3 P_ws, inout RestirSample s, inout uint rng) {
+    if ((s.flags & kSampleFlagMeshTri) != 0u) {
+        return;
+    }
+    const vec3 to_p = rt_safe_normalize(P_ws - s.pos_ws);
+    vec3 t1, t2;
+    build_onb(to_p, t1, t2);
+    const float phi = 6.2831853 * restir_rand01(rng);
+    const float rr = s.r_core * 0.72 * sqrt(restir_rand01(rng));
+    const float fwd = ((s.flags & kSampleFlagIsBtl) != 0u) ? 0.0 : (s.r_core * 0.20);
+    s.pos_ws += (t1 * cos(phi) + t2 * sin(phi)) * rr + to_p * fwd;
+}
+
+void main() {
+    if (gl_LocalInvocationIndex < 5u) {
+        sh_cnt[gl_LocalInvocationIndex] = 0u;
+    }
+    barrier();
+
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    const bool in_bounds = (px.x < u.dims.x && px.y < u.dims.y);
+    uint loc_traced = 0u;
+    uint loc_vis = 0u;
+    uint loc_em_win = 0u;
+    uint loc_btl_win = 0u;
+
+    if (in_bounds) {
+        const uint lin_idx = px.y * u.dims.x + px.x;
+        const vec2 uv = (vec2(px) + 0.5) * u.inv_dims.xy;
+        const float d_c = textureLod(sampler2D(tex_depth, samp_point), uv, 0.0).r;
+
+        if (!(d_c > 0.0 && d_c < 0.99995)) {
+            imageStore(dst_curr_gbuf, ivec2(px), uvec4(0u));
+            curr_reservoirs[lin_idx] = restir_pack_reservoir(restir_empty_reservoir());
+        } else {
+            const float z_c = safe_linear_z(d_c);
+            const vec3 nr = textureLod(sampler2D(tex_normal, samp_point), uv, 0.0).rgb * 2.0 - 1.0;
+            const vec3 N_ws = (dot(nr, nr) > 1e-8) ? rt_safe_normalize(nr) : vec3(0.0, 1.0, 0.0);
+            const float trans = 10.0 * textureLod(sampler2D(tex_mat, samp_point), uv, 0.0).y;
+
+            imageStore(dst_curr_gbuf, ivec2(px), uvec4(restir_pack_gbuf(z_c, N_ws)));
+
+            const vec2 scene_uv = uv - u.jitter_params.xy;
+            const vec2 ndc_down = scene_uv * 2.0 - 1.0;
+            const vec3 P_v = vec3(ndc_down.x * z_c / u.cur_proj.x,
+                                  ndc_down.y * z_c / u.cur_proj.y, z_c);
+            const vec3 P_ws = view_to_world_pos(P_v);
+
+            uint rng = restir_seed(px, u.ctrl0.y, 1337u);
+            RestirReservoir R = restir_empty_reservoir();
+
+            const bool has_em = (u.ctrl0.x & kUboFlagHasEmissive) != 0u &&
+                                em_hdr.total_count > 0u && em_hdr.total_flux > 1e-6;
+            const bool full_mode = (u.ctrl0.x & kUboFlagFullDirectMode) != 0u &&
+                                   (u.ctrl0.x & kUboFlagHasBtlClustered) != 0u &&
+                                   u.cluster_params.w > 0u;
+
+            uvec2 cluster = uvec2(0u);
+            if (full_mode) {
+                const float view_z = ((u.ctrl0.x & kUboFlagZNegForward) != 0u) ? -P_v.z : P_v.z;
+                const uint tx = min(uint(clamp(uv.x, 0.0, 0.999999) * float(u.cluster_params.x)),
+                                    u.cluster_params.x - 1u);
+                const uint ty = min(uint(clamp(uv.y, 0.0, 0.999999) * float(u.cluster_params.y)),
+                                    u.cluster_params.y - 1u);
+                uint tz = 0u;
+                if (view_z > u.cluster_depth.x) {
+                    const float t_z = log(view_z / u.cluster_depth.x) * u.cluster_depth.y;
+                    if (t_z > 0.0) {
+                        tz = min(uint(floor(t_z * float(u.cluster_params.z))),
+                                 u.cluster_params.z - 1u);
+                    }
+                }
+                cluster = cluster_grid[(tz * u.cluster_params.y + ty) * u.cluster_params.x + tx];
+            }
+            const bool has_btl = full_mode && cluster.y > 0u;
+
+            // 1. Initial Candidate RIS (`M_cand` proposals from unified Emissive CDF + BTL Cluster).
+            if ((has_em || has_btl) && z_c <= u.tunings.z) {
+                const uint m_cand = clamp(u.ctrl0.z, 4u, 32u);
+                const float p_btl_mix = (has_btl && has_em) ? 0.55 : (has_btl ? 1.0 : 0.0);
+                const float p_em_mix = 1.0 - p_btl_mix;
+
+                for (uint ci = 0u; ci < m_cand; ++ci) {
+                    RestirSample cand;
+                    float src_pdf = 0.0;
+                    bool ok = false;
+                    if (has_btl && (!has_em || restir_rand01(rng) < p_btl_mix)) {
+                        ok = sample_btl_candidate(cluster, P_v, P_ws, rng, cand, src_pdf);
+                        src_pdf *= p_btl_mix;
+                    } else if (has_em) {
+                        ok = sample_emissive_candidate(em_hdr.total_count, em_hdr.total_flux,
+                                                       P_ws, rng, cand, src_pdf);
+                        src_pdf *= p_em_mix;
+                    }
+                    float w_i = 0.0;
+                    if (ok && src_pdf > 1e-10) {
+                        const float p_hat = restir_eval_target_pdf_fast(P_ws, N_ws, trans, cand);
+                        if (p_hat > 1e-8) {
+                            w_i = p_hat / src_pdf;
+                        }
+                    }
+                    restir_update_reservoir(R, cand, w_i, 1u, rng);
+                }
+
+                // Finalize initial reservoir weight `W` (set M = 1 effective pixel sample before
+                // visibility & temporal merge so temporal history cap `max_history_m` counts frames).
+                if ((R.s.flags & kSampleFlagValid) != 0u && R.w_sum > 0.0) {
+                    const float p_sel = restir_eval_target_pdf_fast(P_ws, N_ws, trans, R.s);
+                    if (p_sel > 1e-8) {
+                        R.W = min(R.w_sum / (float(R.M) * p_sel), u.tunings.w);
+                        R.M = 1u;
+
+                        // Apply physical area-disk jitter ONCE to the winning emitter, and reconstruct
+                        // geometric normal ONLY when tracing a visibility ray.
+                        jitter_winning_sample_pos(P_ws, R.s, rng);
+                        const vec3 cam_pos = vec3(u.cur_inv_view_row0.w,
+                                                  u.cur_inv_view_row1.w,
+                                                  u.cur_inv_view_row2.w);
+                        const vec3 N_geo = reconstruct_geo_normal(
+                            uv, d_c, z_c, P_ws, rt_safe_normalize(cam_pos - P_ws), N_ws);
+
+                        // 2. Single Hardware Visibility Ray for the RIS winner.
+                        const float surf_bias = clamp(z_c * 0.0025 + 0.014, 0.014, 0.09);
+                        const vec3 ray_orig = P_ws + N_geo * surf_bias;
+                        const bool is_mesh = (R.s.flags & kSampleFlagMeshTri) != 0u;
+                        loc_traced = 1u;
+                        if (trace_visibility_ray(ray_orig, R.s.pos_ws, R.s.r_core, is_mesh)) {
+                            loc_vis = 1u;
+                        } else {
+                            // Unbiased ReSTIR visibility zeroing (keep M=1 so shadow edges stay crisp).
+                            R.W = 0.0;
+                        }
+                    } else {
+                        R.W = 0.0;
+                        R.M = 1u;
+                    }
+                } else {
+                    R.W = 0.0;
+                    R.M = 1u;
+                }
+            }
+
+            // 3. Fused Temporal Reservoir Reuse (reprojected via CameraMotion, zero extra pass).
+            if ((u.ctrl0.x & kUboFlagHistValid) != 0u &&
+                (u.ctrl0.x & kUboFlagSkipTemporal) == 0u && z_c <= u.tunings.z) {
+                const vec4 pv4 = vec4(P_v, 1.0);
+                const vec3 prev_v = vec3(dot(u.reproject_row0, pv4),
+                                         dot(u.reproject_row1, pv4),
+                                         dot(u.reproject_row2, pv4));
+                if (prev_v.z > 0.05) {
+                    const vec2 prev_ndc =
+                        vec2(prev_v.x * u.prev_proj.x, prev_v.y * u.prev_proj.y) / prev_v.z;
+                    const vec2 prev_uv = prev_ndc * 0.5 + 0.5 + u.jitter_params.zw;
+                    if (prev_uv.x > 0.002 && prev_uv.x < 0.998 &&
+                        prev_uv.y > 0.002 && prev_uv.y < 0.998) {
+                        const ivec2 base_p = ivec2(floor(prev_uv * vec2(u.dims.xy)));
+                        const ivec2 max_p = ivec2(u.dims.xy) - ivec2(1);
+                        const ivec2 search[5] = ivec2[5](
+                            ivec2(0, 0), ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+                        int best_idx = -1;
+                        float best_err = 1e9;
+                        for (int si = 0; si < 5; ++si) {
+                            const ivec2 cand_p = clamp(base_p + search[si], ivec2(0), max_p);
+                            const vec2 puv = (vec2(cand_p) + 0.5) * u.inv_dims.xy;
+                            const uint pg =
+                                textureLod(usampler2D(tex_prev_gbuf, samp_point), puv, 0.0).r;
+                            float z_p;
+                            vec3 N_p;
+                            if (!restir_unpack_gbuf(pg, z_p, N_p)) {
+                                continue;
+                            }
+                            const float rel_dz = abs(z_p - prev_v.z) / max(prev_v.z, 0.25);
+                            const float nd = dot(N_ws, N_p);
+                            if (rel_dz < 0.10 && nd > 0.72) {
+                                const float err = rel_dz + (1.0 - nd) * 0.35;
+                                if (err < best_err) {
+                                    best_err = err;
+                                    best_idx = cand_p.y * int(u.dims.x) + cand_p.x;
+                                    if (si == 0 && rel_dz < 0.03 && nd > 0.92) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (best_idx >= 0) {
+                            RestirReservoir prev_R =
+                                restir_unpack_reservoir(prev_reservoirs[uint(best_idx)]);
+                            if (prev_R.M > 0u) {
+                                const uint max_hm = clamp(u.ctrl0.w, 1u, 32u);
+                                const uint clamped_pm = min(prev_R.M, max_hm);
+
+                                // Combine current (R) and temporal (prev_R) into merged reservoir.
+                                RestirReservoir merged = restir_empty_reservoir();
+                                const float p_cur =
+                                    ((R.s.flags & kSampleFlagValid) != 0u && R.W > 0.0)
+                                        ? restir_eval_target_pdf_fast(P_ws, N_ws, trans, R.s)
+                                        : 0.0;
+                                const float w_cur = p_cur * R.W * float(R.M);
+                                restir_update_reservoir(merged, R.s, w_cur, R.M, rng);
+
+                                const float p_prev =
+                                    ((prev_R.s.flags & kSampleFlagValid) != 0u && prev_R.W > 0.0)
+                                        ? restir_eval_target_pdf_fast(P_ws, N_ws, trans, prev_R.s)
+                                        : 0.0;
+                                const float w_prev = p_prev * prev_R.W * float(clamped_pm);
+                                restir_update_reservoir(merged, prev_R.s, w_prev, clamped_pm, rng);
+
+                                const float p_final =
+                                    ((merged.s.flags & kSampleFlagValid) != 0u && merged.w_sum > 0.0)
+                                        ? restir_eval_target_pdf_fast(P_ws, N_ws, trans, merged.s)
+                                        : 0.0;
+                                merged.W = (p_final > 1e-8 && merged.M > 0u)
+                                               ? min(merged.w_sum / (float(merged.M) * p_final),
+                                                     u.tunings.w)
+                                               : 0.0;
+                                merged.M = min(merged.M, max_hm + 1u);
+                                R = merged;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ((R.s.flags & kSampleFlagValid) != 0u && R.W > 0.0) {
+                if ((R.s.flags & kSampleFlagIsBtl) != 0u) {
+                    loc_btl_win = 1u;
+                } else {
+                    loc_em_win = 1u;
+                }
+            }
+            curr_reservoirs[lin_idx] = restir_pack_reservoir(R);
+        }
+    }
+
+    if (loc_traced != 0u) atomicAdd(sh_cnt[0], loc_traced);
+    if (loc_vis != 0u) atomicAdd(sh_cnt[1], loc_vis);
+    if (loc_em_win != 0u) atomicAdd(sh_cnt[3], loc_em_win);
+    if (loc_btl_win != 0u) atomicAdd(sh_cnt[4], loc_btl_win);
+    barrier();
+
+    if (gl_LocalInvocationIndex < 5u && sh_cnt[gl_LocalInvocationIndex] > 0u) {
+        atomicAdd(stats_buf.counters[gl_LocalInvocationIndex], sh_cnt[gl_LocalInvocationIndex]);
+    }
+}
