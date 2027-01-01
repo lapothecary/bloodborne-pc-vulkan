@@ -1152,8 +1152,8 @@ bool VkRtRestirDiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
 
     ubo.ctrl0[0] = uflags;
     ubo.ctrl0[1] = cur_frame;
-    ubo.ctrl0[2] = 12u; // Initial RIS candidates (M=12 x M_hist=20 x 4 spatial = 960 eff. samples!)
-    ubo.ctrl0[3] = 20u; // Temporal history M cap
+    ubo.ctrl0[2] = 12u; // Exact exhaustive LDS RIS over local candles/BTL + 6-tap mesh CDF
+    ubo.ctrl0[3] = 6u;  // Responsive temporal reservoir M cap (prevents slow boiling waves & ghosting)
 
     ubo.cluster_params[0] = kClusterTilesX;
     ubo.cluster_params[1] = kClusterTilesY;
@@ -1170,7 +1170,7 @@ bool VkRtRestirDiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
         ubo.cluster_depth[1] = 0.1f;
         ubo.cluster_depth[2] = 0.0f;
     }
-    ubo.cluster_depth[3] = 8.0f; // L1-coherent spatial reuse radius in half-res px (~16 full-res px)
+    ubo.cluster_depth[3] = 4.5f; // Tight Pairwise-MIS spatial radius in half-res px (~9 full-res px)
 
     ubo.tunings[0] = 1.0f;  // Emissive gain (modulated further in composite via intensity)
     ubo.tunings[1] = 1.0f;  // BTL gain
@@ -1975,40 +1975,41 @@ VkRtRestirDiPass::SelfTestReport VkRtRestirDiPass::RunGpuSelfTest() {
 
     std::array<GpuEmissiveLight, 2> em_lights{};
     {
-        // Light 0: glowing fire/lantern sphere at (3.0, 0.0, 2.0)
+        // Light 0 (mesh_tri_count=1): glowing stained-glass triangle at (2.8, 0.5, 2.0) —
+        // MUST precede sphere emitters, matching `rt_emissive_build_cdf.comp` buffer layout!
+        const float area = 0.5f;
+        const float fl = ComputeTriangleEmissiveFlux(4.0f, 6.0f, 10.0f, area, true);
+        em_lights[0].v0_or_center[0] = 2.5f;
+        em_lights[0].v0_or_center[1] = 0.0f;
+        em_lights[0].v0_or_center[2] = 2.0f;
+        em_lights[0].v0_or_center[3] = area;
+        em_lights[0].e1_or_dir[0] = 1.0f;
+        em_lights[0].e1_or_dir[3] = fl;
+        em_lights[0].e2_or_ext[1] = 1.0f;
+        em_lights[0].e2_or_ext[3] =
+            std::bit_cast<float>(PackRtEmissiveFlags(false, kRtEmissiveSourceMesh, true));
+        em_lights[0].radiance_nrm[0] = 4.0f;
+        em_lights[0].radiance_nrm[1] = 6.0f;
+        em_lights[0].radiance_nrm[2] = 10.0f;
+        em_lights[0].radiance_nrm[3] = std::bit_cast<float>(PackOctNormal16(0.0f, 0.0f, 1.0f));
+    }
+    {
+        // Light 1 (fire_count=1): glowing fire/lantern sphere at (3.0, 0.0, 2.0)
         const float r = 0.25f;
         const float hh = 0.15f;
         const float fl = ComputeSphereEmissiveFlux(8.0f, 5.0f, 2.0f, r, hh);
-        em_lights[0].v0_or_center[0] = 3.0f;
-        em_lights[0].v0_or_center[1] = 0.0f;
-        em_lights[0].v0_or_center[2] = 2.0f;
-        em_lights[0].v0_or_center[3] = r;
-        em_lights[0].e1_or_dir[1] = 1.0f;
-        em_lights[0].e1_or_dir[3] = fl;
-        em_lights[0].e2_or_ext[1] = hh;
-        em_lights[0].e2_or_ext[3] =
-            std::bit_cast<float>(PackRtEmissiveFlags(true, kRtEmissiveSourceFirePlume, false));
-        em_lights[0].radiance_nrm[0] = 8.0f;
-        em_lights[0].radiance_nrm[1] = 5.0f;
-        em_lights[0].radiance_nrm[2] = 2.0f;
-    }
-    {
-        // Light 1: glowing stained-glass triangle at (2.8, 0.5, 2.0)
-        const float area = 0.5f;
-        const float fl = ComputeTriangleEmissiveFlux(4.0f, 6.0f, 10.0f, area, true);
-        em_lights[1].v0_or_center[0] = 2.5f;
+        em_lights[1].v0_or_center[0] = 3.0f;
         em_lights[1].v0_or_center[1] = 0.0f;
         em_lights[1].v0_or_center[2] = 2.0f;
-        em_lights[1].v0_or_center[3] = area;
-        em_lights[1].e1_or_dir[0] = 1.0f;
+        em_lights[1].v0_or_center[3] = r;
+        em_lights[1].e1_or_dir[1] = 1.0f;
         em_lights[1].e1_or_dir[3] = fl;
-        em_lights[1].e2_or_ext[1] = 1.0f;
+        em_lights[1].e2_or_ext[1] = hh;
         em_lights[1].e2_or_ext[3] =
-            std::bit_cast<float>(PackRtEmissiveFlags(false, kRtEmissiveSourceMesh, true));
-        em_lights[1].radiance_nrm[0] = 4.0f;
-        em_lights[1].radiance_nrm[1] = 6.0f;
-        em_lights[1].radiance_nrm[2] = 10.0f;
-        em_lights[1].radiance_nrm[3] = std::bit_cast<float>(PackOctNormal16(0.0f, 0.0f, 1.0f));
+            std::bit_cast<float>(PackRtEmissiveFlags(true, kRtEmissiveSourceFirePlume, false));
+        em_lights[1].radiance_nrm[0] = 8.0f;
+        em_lights[1].radiance_nrm[1] = 5.0f;
+        em_lights[1].radiance_nrm[2] = 2.0f;
     }
     const float total_flux = em_lights[0].e1_or_dir[3] + em_lights[1].e1_or_dir[3];
     const std::array<float, 2> em_cdf{em_lights[0].e1_or_dir[3] / total_flux, 1.0f};

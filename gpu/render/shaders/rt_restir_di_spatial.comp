@@ -149,33 +149,28 @@ void main() {
 
             if ((u.ctrl0.x & kUboFlagSkipSpatial) == 0u && z_c <= u.tunings.z) {
                 uint rng = restir_seed(px, u.ctrl0.y, 4919u);
-                RestirReservoir merged = restir_empty_reservoir();
-
-                const float p_c = ((R_c.s.flags & kSampleFlagValid) != 0u && R_c.W > 0.0)
-                                      ? restir_eval_target_pdf(P_ws, N_ws, V_ws, gloss, trans, R_c.s)
-                                      : 0.0;
                 const uint m_c = max(R_c.M, 1u);
-                const float w_c = p_c * R_c.W * float(m_c);
-                restir_update_reservoir(merged, R_c.s, w_c, m_c, rng);
 
-                // Cache accepted neighbor geometry for unbiased Bitterli (2020) `Z` denominator.
+                // Collect geometry-valid spatial neighbors first so Bitterli (2022) Pairwise MIS
+                // uses exact `k = nb_cnt` and cancels near-candle `p_c / p_n` spikes identically!
+                uint nb_idx[3];
                 vec3 nb_P[3];
                 vec3 nb_N[3];
                 uint nb_M[3];
                 uint nb_cnt = 0u;
 
-                const float radius_px = clamp(u.cluster_depth.w, 4.0, 16.0);
+                const float radius_px = clamp(u.cluster_depth.w, 2.5, 10.0);
                 const float base_ang = restir_rand01(rng) * 6.2831853;
                 const ivec2 max_p = ivec2(u.dims.xy) - ivec2(1);
 
                 for (uint k = 0u; k < 3u; ++k) {
                     const float ang = base_ang + float(k) * 2.0943951 +
-                                      (restir_rand01(rng) - 0.5) * 0.70;
-                    // Tap 0 uses a tight 1.2..2.5 px micro-radius so 2-pixel thin candlesticks,
+                                      (restir_rand01(rng) - 0.5) * 0.65;
+                    // Tap 0 uses a tight 1.0..2.0 px micro-radius so 2-pixel thin candlesticks,
                     // chains, and weapons still find same-surface neighbors; taps 1-2 span radius_px.
                     const float rr =
                         (k == 0u)
-                            ? mix(1.2, min(2.5, radius_px * 0.45), restir_rand01(rng))
+                            ? mix(1.0, min(2.0, radius_px * 0.45), restir_rand01(rng))
                             : (radius_px * sqrt((float(k) + restir_rand01(rng)) * 0.3333333));
                     const ivec2 np = clamp(ivec2(px) + ivec2(round(vec2(cos(ang), sin(ang)) * rr)),
                                            ivec2(0), max_p);
@@ -191,49 +186,82 @@ void main() {
                     }
                     const float rel_dz = abs(z_n - z_c) / max(z_c, 0.25);
                     const float nd = dot(N_ws, N_n);
-                    if (rel_dz > 0.08 || nd < 0.78) {
+                    if (rel_dz > 0.06 || nd < 0.82) {
                         continue;
                     }
 
                     const uint n_idx = uint(np.y) * u.dims.x + uint(np.x);
-                    const RestirReservoir R_n = restir_unpack_reservoir(curr_reservoirs[n_idx]);
-                    if (R_n.M == 0u) {
+                    const uint n_meta = curr_reservoirs[n_idx].w1.w;
+                    const uint n_m_raw = n_meta & 0xFFu;
+                    if (n_m_raw == 0u) {
                         continue;
                     }
-                    const uint m_n = min(R_n.M, 16u);
+                    nb_idx[nb_cnt] = n_idx;
                     nb_P[nb_cnt] = reconstruct_pos_from_uv_z(nuv, z_n);
                     nb_N[nb_cnt] = N_n;
-                    nb_M[nb_cnt] = m_n;
+                    nb_M[nb_cnt] = min(n_m_raw, max(m_c, 2u));
                     ++nb_cnt;
-
-                    const float p_n = ((R_n.s.flags & kSampleFlagValid) != 0u && R_n.W > 0.0)
-                                          ? restir_eval_target_pdf_fast(P_ws, N_ws, trans, R_n.s)
-                                          : 0.0;
-                    const float w_n = p_n * R_n.W * float(m_n);
-                    if (restir_update_reservoir(merged, R_n.s, w_n, m_n, rng)) {
-                        chosen_from_neighbor = true;
-                    }
                 }
 
-                // Unbiased denominator `Z` counts only neighbors whose domain supports the winner.
-                if ((merged.s.flags & kSampleFlagValid) != 0u && merged.w_sum > 0.0) {
-                    const float p_final =
-                        restir_eval_target_pdf_fast(P_ws, N_ws, trans, merged.s);
-                    if (p_final > 1e-8) {
-                        uint Z = m_c;
-                        for (uint bi = 0u; bi < nb_cnt; ++bi) {
-                            if (restir_sample_valid_for_neighbor(nb_P[bi], nb_N[bi], merged.s)) {
-                                Z += nb_M[bi];
+                if (nb_cnt > 0u) {
+                    RestirReservoir merged = restir_empty_reservoir();
+                    const float k_f = float(nb_cnt);
+                    const float inv_k = 1.0 / k_f;
+                    const float mc_f = float(m_c);
+                    const float p_c_sc =
+                        ((R_c.s.flags & kSampleFlagValid) != 0u && R_c.W > 0.0)
+                            ? restir_eval_target_pdf_fast(P_ws, N_ws, trans, R_c.s)
+                            : 0.0;
+                    float m_c_mis = 0.0;
+
+                    for (uint bi = 0u; bi < nb_cnt; ++bi) {
+                        const RestirReservoir R_n =
+                            restir_unpack_reservoir(curr_reservoirs[nb_idx[bi]]);
+                        const float mn_f = float(nb_M[bi]);
+
+                        if (p_c_sc > 1e-8) {
+                            const float p_n_sc =
+                                restir_eval_target_pdf_fast(nb_P[bi], nb_N[bi], 0.0, R_c.s);
+                            const float denom_c = k_f * mn_f * p_n_sc + mc_f * p_c_sc;
+                            m_c_mis += (denom_c > 1e-12) ? (inv_k * (mc_f * p_c_sc) / denom_c)
+                                                         : inv_k;
+                        }
+
+                        if ((R_n.s.flags & kSampleFlagValid) != 0u && R_n.W > 0.0) {
+                            const float p_c_sn =
+                                restir_eval_target_pdf_fast(P_ws, N_ws, trans, R_n.s);
+                            if (p_c_sn > 1e-8) {
+                                const float p_n_sn =
+                                    restir_eval_target_pdf_fast(nb_P[bi], nb_N[bi], 0.0, R_n.s);
+                                const float denom_n = k_f * mn_f * p_n_sn + mc_f * p_c_sn;
+                                const float mis_n =
+                                    (denom_n > 1e-12) ? (inv_k * (k_f * mn_f * p_n_sn) / denom_n)
+                                                      : 0.0;
+                                const float w_n = mis_n * p_c_sn * R_n.W;
+                                if (restir_update_reservoir(merged, R_n.s, w_n, nb_M[bi], rng)) {
+                                    chosen_from_neighbor = true;
+                                }
                             }
                         }
-                        merged.W = min(merged.w_sum / (float(max(Z, 1u)) * p_final), u.tunings.w);
+                    }
+
+                    if (p_c_sc > 1e-8 && m_c_mis > 0.0) {
+                        const float w_c = m_c_mis * p_c_sc * R_c.W;
+                        if (restir_update_reservoir(merged, R_c.s, w_c, m_c, rng)) {
+                            chosen_from_neighbor = false;
+                        }
+                    }
+
+                    if ((merged.s.flags & kSampleFlagValid) != 0u && merged.w_sum > 0.0) {
+                        const float p_final =
+                            restir_eval_target_pdf_fast(P_ws, N_ws, trans, merged.s);
+                        merged.W =
+                            (p_final > 1e-8) ? min(merged.w_sum / p_final, u.tunings.w) : 0.0;
                     } else {
                         merged.W = 0.0;
                     }
-                } else {
-                    merged.W = 0.0;
+                    R_out = merged;
                 }
-                R_out = merged;
             }
 
             vec3 out_diff = vec3(0.0);

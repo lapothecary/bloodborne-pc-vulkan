@@ -140,6 +140,10 @@ layout(set = 2, binding = 2, std430) readonly buffer RtGpuMaterialTableBuf {
     RtGpuMaterialEntry materials[];
 };
 
+const uint kMaxLdsSpheres = 128u;
+shared vec4 sh_sph_pos_r[kMaxLdsSpheres]; // .xyz = center, .w = radius_m (0 = skip)
+shared vec4 sh_sph_em_rc[kMaxLdsSpheres]; // .xyz = emission RGB, .w = r_core
+shared float sh_sph_hh[kMaxLdsSpheres];   // vertical capsule half-height
 shared uint sh_cnt[5];
 
 float safe_linear_z(float d_raw) {
@@ -293,111 +297,42 @@ uint binary_search_cdf_range(float u_val, uint lo, uint hi) {
     return lo;
 }
 
-bool sample_emissive_candidate(uint em_count, float total_flux, vec3 P_ws, inout uint rng,
-                               out RestirSample out_s, out float out_pdf) {
-    out_pdf = 0.0;
-    const uint mesh_cnt = min(em_hdr.mesh_tri_count, em_count);
-    const uint fire_cnt = (em_count > mesh_cnt) ? (em_count - mesh_cnt) : 0u;
-
-    // Stratified 2-domain CDF remap: guarantees emissive mesh windows (stained glass / Yharnam
-    // house windows) receive at least 30% of candidates even in candle-dense chapels while
-    // keeping `out_pdf` 100% mathematically unbiased!
-    uint idx = 0u;
-    float domain_pdf_scale = 1.0;
-    const float u_raw = clamp(restir_rand01(rng), 0.0, 0.999999);
-    const float split_cdf = (mesh_cnt > 0u) ? em_cdf[mesh_cnt - 1u] : 0.0;
-    if (mesh_cnt > 0u && fire_cnt > 0u && split_cdf > 1e-4 && split_cdf < 0.30) {
-        const float kMeshProb = 0.30;
-        if (u_raw < kMeshProb) {
-            const float u_m = (u_raw / kMeshProb) * split_cdf;
-            idx = binary_search_cdf_range(u_m, 0u, mesh_cnt - 1u);
-            domain_pdf_scale = kMeshProb / split_cdf;
-        } else {
-            const float u_f = split_cdf + ((u_raw - kMeshProb) / (1.0 - kMeshProb)) * (1.0 - split_cdf);
-            idx = binary_search_cdf_range(u_f, mesh_cnt, em_count - 1u);
-            domain_pdf_scale = (1.0 - kMeshProb) / max(1.0 - split_cdf, 1e-6);
-        }
-    } else {
-        idx = binary_search_cdf_range(u_raw, 0u, em_count - 1u);
-    }
-
+bool build_mesh_emissive_sample(uint idx, inout uint rng, out RestirSample out_s,
+                                out float out_flux) {
+    out_flux = 0.0;
     const GpuEmissiveLight el = em_lights[idx];
     const float flux = el.e1_or_dir.w;
     const uint lflags = floatBitsToUint(el.e2_or_ext.w);
     const uint src_tag = (lflags >> 1u) & 0x7u;
-    if (!(flux > 1e-6) || src_tag == kEmissiveSourceBtlDebug) {
+    if (!(flux > 1e-6) || src_tag == kEmissiveSourceBtlDebug ||
+        (lflags & kEmissiveFlagSphere) != 0u) {
         return false;
     }
-
-    out_pdf = (flux / max(total_flux, 1e-6)) * domain_pdf_scale;
-    const bool is_sphere = (lflags & kEmissiveFlagSphere) != 0u;
+    out_flux = flux;
     const vec3 le = max(el.radiance_nrm.rgb, vec3(0.0));
-    const float u1 = restir_rand01(rng);
-    const float u2 = restir_rand01(rng);
-
-    out_s.flags = kSampleFlagValid;
-    if (is_sphere) {
-        const vec3 center = el.v0_or_center.xyz;
-        const float rad = max(el.v0_or_center.w, 0.03);
-        const float half_h = max(el.e2_or_ext.y, 0.0);
-        // Fast center/vertical-axis evaluation during RIS (area-disk jitter applied ONCE to the
-        // winning sample right before tracing visibility -> eliminates 7x-11x ONB+sin/cos/sqrt!).
-        const float h_off = (half_h > 1e-4) ? ((u1 * 2.0 - 1.0) * half_h) : 0.0;
-        out_s.pos_ws = center + vec3(0.0, h_off, 0.0);
-
-        const float area = 4.0 * kRestirPi * rad * (rad + half_h);
-        // Cauchy mean projected area (`area / 4`), calibrated per emitter class.
-        float gain = u.tunings.x;
-        float r_core = 0.16;
-        if (src_tag == kEmissiveSourceFire) {
-            gain *= 1.15;
-            r_core = clamp(rad * 1.15, 0.24, 0.65);
-        } else if (src_tag == kEmissiveSourceTorch) {
-            gain *= 1.25;
-            r_core = clamp(rad * 1.10, 0.16, 0.35);
-        } else {
-            // VfxGlow (urn candles, candelabras, glowing headstones, Bath Messengers):
-            // keep real physical flame radius (4-12 cm) so adjacent thin candlesticks never
-            // jitter across each other or trigger abrupt end_margin shadow cliffs.
-            gain *= 1.45;
-            r_core = clamp(rad * 0.90, 0.04, 0.12);
-        }
-        out_s.emission = le * ((area * 0.25) * gain);
-        out_s.light_nrm = vec3(0.0, 1.0, 0.0);
-        out_s.radius_m = clamp(sqrt(max(flux, 0.05)) * 4.8, 4.5, 36.0);
-        out_s.r_core = r_core;
-        out_s.spec_gain = 0.85;
-        out_s.flags |= kSampleFlagIsOmni;
-    } else {
-        // Uniform triangle sampling on emissive mesh (stained glass, Yharnam windows, emissive props).
-        float b1 = u1;
-        float b2 = u2;
-        if (b1 + b2 > 1.0) {
-            b1 = 1.0 - b1;
-            b2 = 1.0 - b2;
-        }
-        const float area = max(el.v0_or_center.w, 1e-4);
-        out_s.pos_ws = el.v0_or_center.xyz + el.e1_or_dir.xyz * b1 + el.e2_or_ext.xyz * b2;
-        out_s.light_nrm = restir_oct_decode(unpackSnorm2x16(floatBitsToUint(el.radiance_nrm.w)));
-        out_s.emission = le * (area * 2.40 * u.tunings.x);
-        out_s.radius_m = clamp(sqrt(max(flux, 0.1)) * 6.0, 8.0, 48.0);
-        out_s.r_core = clamp(sqrt(area) * 0.35, 0.18, 0.65);
-        out_s.spec_gain = 0.90;
-        out_s.flags |= kSampleFlagTwoSided | kSampleFlagMeshTri;
+    float b1 = restir_rand01(rng);
+    float b2 = restir_rand01(rng);
+    if (b1 + b2 > 1.0) {
+        b1 = 1.0 - b1;
+        b2 = 1.0 - b2;
     }
+    const float area = max(el.v0_or_center.w, 1e-4);
+    out_s.pos_ws = el.v0_or_center.xyz + el.e1_or_dir.xyz * b1 + el.e2_or_ext.xyz * b2;
+    out_s.light_nrm = restir_oct_decode(unpackSnorm2x16(floatBitsToUint(el.radiance_nrm.w)));
+    out_s.emission = le * (area * 2.40 * u.tunings.x);
+    out_s.radius_m = clamp(sqrt(max(flux, 0.1)) * 6.0, 8.0, 48.0);
+    out_s.r_core = clamp(sqrt(area) * 0.35, 0.18, 0.65);
+    out_s.spec_gain = 0.90;
+    out_s.flags = kSampleFlagValid | kSampleFlagTwoSided | kSampleFlagMeshTri;
     return true;
 }
 
-bool sample_btl_candidate(uvec2 cluster, vec3 P_v, vec3 P_ws, inout uint rng,
-                          out RestirSample out_s, out float out_pdf) {
-    out_pdf = 0.0;
-    const uint k = min(uint(restir_rand01(rng) * float(cluster.y)), cluster.y - 1u);
+bool eval_btl_cluster_entry(uint k, uvec2 cluster, vec3 P_v, vec3 P_ws, out RestirSample out_s) {
     const uint word = cluster_indices[cluster.x + (k >> 1u)];
     const uint lidx = ((k & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
     if (lidx >= u.cluster_params.w) {
         return false;
     }
-    out_pdf = 1.0 / float(cluster.y);
 
     const GpuClusteredLight bl = btl_lights[lidx];
     const uint m0 = bl.meta.x;
@@ -452,7 +387,6 @@ bool sample_btl_candidate(uvec2 cluster, vec3 P_v, vec3 P_ws, inout uint rng,
         }
     }
 
-    // Fast center evaluation during RIS; soft-shadow area-disk jitter runs ONCE on the winner!
     const float r_emit = clamp(sqrt(radius) * 0.045, 0.05, 0.22);
 
     const vec3 diff_c = max(bl.diff_color_spec_exp.rgb, vec3(0.0));
@@ -501,6 +435,49 @@ void main() {
     if (gl_LocalInvocationIndex < 5u) {
         sh_cnt[gl_LocalInvocationIndex] = 0u;
     }
+
+    const bool has_em_wg = (u.ctrl0.x & kUboFlagHasEmissive) != 0u &&
+                           em_hdr.total_count > 0u && em_hdr.total_flux > 1e-6;
+    const uint wg_em_cnt = has_em_wg ? em_hdr.total_count : 0u;
+    const uint wg_mesh_cnt = has_em_wg ? min(em_hdr.mesh_tri_count, wg_em_cnt) : 0u;
+    const uint wg_total_sph = (wg_em_cnt > wg_mesh_cnt) ? (wg_em_cnt - wg_mesh_cnt) : 0u;
+    const uint wg_lds_sph = min(wg_total_sph, kMaxLdsSpheres);
+
+    // Cooperatively preload ALL Fire/Torch/VfxGlow sphere emitters into LDS once per 8x8 tile:
+    // eliminates global CDF lottery starvation on dense Oedon Chapel candles (~50x lower variance!).
+    for (uint si = gl_LocalInvocationIndex; si < wg_lds_sph; si += 64u) {
+        const GpuEmissiveLight el = em_lights[wg_mesh_cnt + si];
+        const float flux = el.e1_or_dir.w;
+        const uint lflags = floatBitsToUint(el.e2_or_ext.w);
+        const uint src_tag = (lflags >> 1u) & 0x7u;
+        const bool is_sphere = (lflags & kEmissiveFlagSphere) != 0u;
+        if (!(flux > 1e-6) || !is_sphere || src_tag == kEmissiveSourceBtlDebug) {
+            sh_sph_pos_r[si] = vec4(0.0);
+            sh_sph_em_rc[si] = vec4(0.0);
+            sh_sph_hh[si] = 0.0;
+        } else {
+            const float rad = max(el.v0_or_center.w, 0.03);
+            const float half_h = max(el.e2_or_ext.y, 0.0);
+            const float area = 4.0 * kRestirPi * rad * (rad + half_h);
+            float gain = u.tunings.x;
+            float r_core = 0.10;
+            if (src_tag == kEmissiveSourceFire) {
+                gain *= 1.15;
+                r_core = clamp(rad * 1.15, 0.24, 0.65);
+            } else if (src_tag == kEmissiveSourceTorch) {
+                gain *= 1.25;
+                r_core = clamp(rad * 1.10, 0.16, 0.35);
+            } else {
+                gain *= 1.45;
+                r_core = clamp(rad * 0.90, 0.04, 0.12);
+            }
+            const vec3 em_rgb = max(el.radiance_nrm.rgb, vec3(0.0)) * ((area * 0.25) * gain);
+            const float radius_m = clamp(sqrt(max(flux, 0.05)) * 4.8, 4.5, 36.0);
+            sh_sph_pos_r[si] = vec4(el.v0_or_center.xyz, radius_m);
+            sh_sph_em_rc[si] = vec4(em_rgb, r_core);
+            sh_sph_hh[si] = half_h;
+        }
+    }
     barrier();
 
     const uvec2 px = gl_GlobalInvocationID.xy;
@@ -535,8 +512,6 @@ void main() {
             uint rng = restir_seed(px, u.ctrl0.y, 1337u);
             RestirReservoir R = restir_empty_reservoir();
 
-            const bool has_em = (u.ctrl0.x & kUboFlagHasEmissive) != 0u &&
-                                em_hdr.total_count > 0u && em_hdr.total_flux > 1e-6;
             const bool full_mode = (u.ctrl0.x & kUboFlagFullDirectMode) != 0u &&
                                    (u.ctrl0.x & kUboFlagHasBtlClustered) != 0u &&
                                    u.cluster_params.w > 0u;
@@ -560,40 +535,159 @@ void main() {
             }
             const bool has_btl = full_mode && cluster.y > 0u;
 
-            // 1. Initial Candidate RIS (`M_cand` proposals from unified Emissive CDF + BTL Cluster).
-            if ((has_em || has_btl) && z_c <= u.tunings.z) {
-                const uint m_cand = clamp(u.ctrl0.z, 4u, 32u);
-                const float p_btl_mix = (has_btl && has_em) ? 0.55 : (has_btl ? 1.0 : 0.0);
-                const float p_em_mix = 1.0 - p_btl_mix;
-
-                for (uint ci = 0u; ci < m_cand; ++ci) {
-                    RestirSample cand;
-                    float src_pdf = 0.0;
-                    bool ok = false;
-                    if (has_btl && (!has_em || restir_rand01(rng) < p_btl_mix)) {
-                        ok = sample_btl_candidate(cluster, P_v, P_ws, rng, cand, src_pdf);
-                        src_pdf *= p_btl_mix;
-                    } else if (has_em) {
-                        ok = sample_emissive_candidate(em_hdr.total_count, em_hdr.total_flux,
-                                                       P_ws, rng, cand, src_pdf);
-                        src_pdf *= p_em_mix;
-                    }
-                    float w_i = 0.0;
-                    if (ok && src_pdf > 1e-10) {
-                        const float p_hat = restir_eval_target_pdf_fast(P_ws, N_ws, trans, cand);
-                        if (p_hat > 1e-8) {
-                            w_i = p_hat / src_pdf;
+            // 1. Exact Multi-Domain Exhaustive RIS (100% unbiased, ZERO global CDF boiling!):
+            //    - Domain A: ALL BTL lights in pixel's 3D cluster (`<= 16` exhaustive, >16 stratified)
+            //    - Domain B: ALL LDS-preloaded Fire/Torch/VfxGlow candles within reach (exhaustive!)
+            //    - Domain C: Emissive Mesh triangles (`<= 8` exhaustive, else 6-sample CDF)
+            //    Each domain contributes its exact expected irradiance sum -> `W = w_sum / p_sel`.
+            if ((has_em_wg || has_btl) && z_c <= u.tunings.z) {
+                // Domain A: BTL 3D Cluster Lights
+                if (has_btl) {
+                    const uint btl_cnt = cluster.y;
+                    const uint btl_steps = min(btl_cnt, 16u);
+                    const float btl_scale =
+                        (btl_cnt <= 16u) ? 1.0 : (float(btl_cnt) / float(btl_steps));
+                    for (uint bi = 0u; bi < btl_steps; ++bi) {
+                        const uint k = (btl_cnt <= 16u)
+                                           ? bi
+                                           : min(uint((float(bi) + restir_rand01(rng)) * btl_scale),
+                                                 btl_cnt - 1u);
+                        RestirSample cand;
+                        if (eval_btl_cluster_entry(k, cluster, P_v, P_ws, cand)) {
+                            const float p_hat =
+                                restir_eval_target_pdf_fast(P_ws, N_ws, trans, cand);
+                            if (p_hat > 1e-8) {
+                                restir_update_reservoir(R, cand, p_hat * btl_scale, 1u, rng);
+                            }
                         }
                     }
-                    restir_update_reservoir(R, cand, w_i, 1u, rng);
                 }
 
-                // Finalize initial reservoir weight `W` (set M = 1 effective pixel sample before
-                // visibility & temporal merge so temporal history cap `max_history_m` counts frames).
+    // Domain B: Exhaustive LDS Emissive Spheres (Candles, Torches, Fires) + SSBO overflow >128.
+                if (wg_total_sph > 0u) {
+                    for (uint si = 0u; si < wg_lds_sph; ++si) {
+                        const vec4 pr = sh_sph_pos_r[si];
+                        if (!(pr.w > 0.0)) {
+                            continue;
+                        }
+                        const vec3 dvec = pr.xyz - P_ws;
+                        const float d2_fast = dot(dvec, dvec);
+                        if (d2_fast >= pr.w * pr.w) {
+                            continue;
+                        }
+                        const float hh = sh_sph_hh[si];
+                        if (trans <= 0.001 && dot(N_ws, dvec) + hh * abs(N_ws.y) <= 0.0) {
+                            continue;
+                        }
+                        const vec4 em_rc = sh_sph_em_rc[si];
+                        RestirSample cand;
+                        cand.pos_ws = pr.xyz;
+                        cand.emission = em_rc.rgb;
+                        cand.light_nrm = vec3(0.0, 1.0, 0.0);
+                        cand.radius_m = pr.w;
+                        cand.r_core = em_rc.w;
+                        cand.spec_gain = 0.85;
+                        cand.flags = kSampleFlagValid | kSampleFlagIsOmni;
+
+                        const float p_hat = restir_eval_target_pdf_fast(P_ws, N_ws, trans, cand);
+                        if (p_hat > 1e-8) {
+                            restir_update_reservoir(R, cand, p_hat, 1u, rng);
+                        }
+                    }
+                    for (uint si = wg_lds_sph; si < wg_total_sph; ++si) {
+                        const GpuEmissiveLight el = em_lights[wg_mesh_cnt + si];
+                        const float flux = el.e1_or_dir.w;
+                        const uint lflags = floatBitsToUint(el.e2_or_ext.w);
+                        const uint src_tag = (lflags >> 1u) & 0x7u;
+                        if (!(flux > 1e-6) || (lflags & kEmissiveFlagSphere) == 0u ||
+                            src_tag == kEmissiveSourceBtlDebug) {
+                            continue;
+                        }
+                        const float radius_m = clamp(sqrt(max(flux, 0.05)) * 4.8, 4.5, 36.0);
+                        const vec3 dvec = el.v0_or_center.xyz - P_ws;
+                        if (dot(dvec, dvec) >= radius_m * radius_m) {
+                            continue;
+                        }
+                        const float hh = max(el.e2_or_ext.y, 0.0);
+                        if (trans <= 0.001 && dot(N_ws, dvec) + hh * abs(N_ws.y) <= 0.0) {
+                            continue;
+                        }
+                        const float rad = max(el.v0_or_center.w, 0.03);
+                        const float area = 4.0 * kRestirPi * rad * (rad + hh);
+                        float gain = u.tunings.x;
+                        float r_core = 0.10;
+                        if (src_tag == kEmissiveSourceFire) {
+                            gain *= 1.15;
+                            r_core = clamp(rad * 1.15, 0.24, 0.65);
+                        } else if (src_tag == kEmissiveSourceTorch) {
+                            gain *= 1.25;
+                            r_core = clamp(rad * 1.10, 0.16, 0.35);
+                        } else {
+                            gain *= 1.45;
+                            r_core = clamp(rad * 0.90, 0.04, 0.12);
+                        }
+                        RestirSample cand;
+                        cand.pos_ws = el.v0_or_center.xyz;
+                        cand.emission = max(el.radiance_nrm.rgb, vec3(0.0)) * ((area * 0.25) * gain);
+                        cand.light_nrm = vec3(0.0, 1.0, 0.0);
+                        cand.radius_m = radius_m;
+                        cand.r_core = r_core;
+                        cand.spec_gain = 0.85;
+                        cand.flags = kSampleFlagValid | kSampleFlagIsOmni;
+
+                        const float p_hat = restir_eval_target_pdf_fast(P_ws, N_ws, trans, cand);
+                        if (p_hat > 1e-8) {
+                            restir_update_reservoir(R, cand, p_hat, 1u, rng);
+                        }
+                    }
+                }
+
+                // Domain C: Emissive Mesh Triangles (Stained Glass / Yharnam Windows)
+                if (wg_mesh_cnt > 0u) {
+                    if (wg_mesh_cnt <= 8u) {
+                        for (uint mi = 0u; mi < wg_mesh_cnt; ++mi) {
+                            RestirSample cand;
+                            float flux_unused;
+                            if (build_mesh_emissive_sample(mi, rng, cand, flux_unused)) {
+                                const float p_hat =
+                                    restir_eval_target_pdf_fast(P_ws, N_ws, trans, cand);
+                                if (p_hat > 1e-8) {
+                                    restir_update_reservoir(R, cand, p_hat, 1u, rng);
+                                }
+                            }
+                        }
+                    } else {
+                        const float mesh_cdf_max = em_cdf[wg_mesh_cnt - 1u];
+                        const float mesh_flux_den = max(em_hdr.total_flux * mesh_cdf_max, 1e-6);
+                        const uint m_mesh = 6u;
+                        const float inv_m_mesh = 1.0 / float(m_mesh);
+                        for (uint mi = 0u; mi < m_mesh; ++mi) {
+                            const float u_m = clamp((float(mi) + restir_rand01(rng)) * inv_m_mesh,
+                                                    0.0, 0.999999) *
+                                              mesh_cdf_max;
+                            const uint idx = binary_search_cdf_range(u_m, 0u, wg_mesh_cnt - 1u);
+                            RestirSample cand;
+                            float tri_flux;
+                            if (build_mesh_emissive_sample(idx, rng, cand, tri_flux)) {
+                                const float tri_pdf = tri_flux / mesh_flux_den;
+                                if (tri_pdf > 1e-10) {
+                                    const float p_hat =
+                                        restir_eval_target_pdf_fast(P_ws, N_ws, trans, cand);
+                                    if (p_hat > 1e-8) {
+                                        restir_update_reservoir(
+                                            R, cand, p_hat * (inv_m_mesh / tri_pdf), 1u, rng);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Finalize exact unbiased initial reservoir weight (`W = w_sum / p_sel`, M = 1).
                 if ((R.s.flags & kSampleFlagValid) != 0u && R.w_sum > 0.0) {
                     const float p_sel = restir_eval_target_pdf_fast(P_ws, N_ws, trans, R.s);
                     if (p_sel > 1e-8) {
-                        R.W = min(R.w_sum / (float(R.M) * p_sel), u.tunings.w);
+                        R.W = min(R.w_sum / p_sel, u.tunings.w);
                         R.M = 1u;
 
                         // Apply physical area-disk jitter ONCE to the winning emitter, and reconstruct

@@ -240,25 +240,25 @@ void main() {
 
                     if (n_stat >= 3.0) {
                         const vec3 d_mean = dm1 / n_stat;
-                        const vec3 d_sig = sqrt(max(dm2 / n_stat - d_mean * d_mean, vec3(0.0))) + vec3(0.04);
+                        const vec3 d_sig = sqrt(max(dm2 / n_stat - d_mean * d_mean, vec3(0.0))) + vec3(0.035);
                         const vec3 pd_tm = clamp(tm_fwd(prev_d),
-                                                 max(d_mean - d_sig * 2.6, vec3(0.0)),
-                                                 min(d_mean + d_sig * 2.6, vec3(0.965)));
+                                                 max(d_mean - d_sig * 2.2, vec3(0.0)),
+                                                 min(d_mean + d_sig * 2.2, vec3(0.965)));
                         prev_d = tm_inv(pd_tm);
                     }
                     if (n_sstat >= 3.0) {
                         const vec3 s_mean = sm1 / n_sstat;
-                        const vec3 s_sig = sqrt(max(sm2 / n_sstat - s_mean * s_mean, vec3(0.0))) + vec3(0.04);
+                        const vec3 s_sig = sqrt(max(sm2 / n_sstat - s_mean * s_mean, vec3(0.0))) + vec3(0.035);
                         const vec3 ps_tm = clamp(tm_fwd(prev_s),
-                                                 max(s_mean - s_sig * 2.2, vec3(0.0)),
-                                                 min(s_mean + s_sig * 2.2, vec3(0.965)));
+                                                 max(s_mean - s_sig * 2.0, vec3(0.0)),
+                                                 min(s_mean + s_sig * 2.0, vec3(0.965)));
                         prev_s = tm_inv(ps_tm);
                     } else if (!has_spec) {
                         prev_s *= 0.65;
                     }
 
-                    const float max_hist_d = 12.0;
-                    const float max_hist_s = 7.0;
+                    const float max_hist_d = 10.0;
+                    const float max_hist_s = 6.0;
                     out_len = min(prev_len + 1.0, max_hist_d);
                     const float alpha_d = max(1.0 / out_len, 1.0 / max_hist_d);
                     const float alpha_s = max(1.0 / min(out_len, max_hist_s), 1.0 / max_hist_s);
