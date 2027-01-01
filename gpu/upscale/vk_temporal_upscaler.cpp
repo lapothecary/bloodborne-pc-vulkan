@@ -1309,7 +1309,9 @@ void TemporalUpscaler::ReleaseUpscalerResources() {
     if (had_resources) {
         scheduler.Finish();
     }
-    ReleaseDlssRrGuideResources(/*wait_idle=*/!had_resources);
+    if (!WantsDlssRr()) {
+        ReleaseDlssRrGuideResources(/*finish_gpu=*/!had_resources);
+    }
     resources_ready = false;
     resources_fsr4 = false;
     resources_taa = false;
@@ -4853,7 +4855,9 @@ void TemporalUpscaler::EnsureDlssRrGuideResources(u32 w, u32 h) {
         return;
     }
     if (rr_diff_albedo_image) {
-        scheduler.WaitSubmittedWork();
+        // Must flush + wait the current command buffer too (not only submitted work), because an
+        // in-flight open command buffer may already reference the previous guide VkImages.
+        scheduler.Finish();
     }
     const auto allocator = instance.GetAllocator();
     const auto make_img = [&](VideoCore::HostImage& img, vk::UniqueImageView& view, vk::Format fmt) {
@@ -4890,7 +4894,7 @@ void TemporalUpscaler::EnsureDlssRrGuideResources(u32 w, u32 h) {
                 double(guide_bytes) / (1024.0 * 1024.0));
 }
 
-void TemporalUpscaler::ReleaseDlssRrGuideResources(bool wait_idle) {
+void TemporalUpscaler::ReleaseDlssRrGuideResources(bool finish_gpu) {
     const bool had_any = bool(rr_diff_albedo_image) || bool(rr_spec_albedo_image) ||
                          bool(rr_normal_rough_image) || bool(rr_spec_hit_image) ||
                          dlss_rr_feature_live;
@@ -4899,8 +4903,10 @@ void TemporalUpscaler::ReleaseDlssRrGuideResources(bool wait_idle) {
         BbStats::dlss_rr_active.store(false, std::memory_order_relaxed);
         return;
     }
-    if (wait_idle) {
-        scheduler.WaitSubmittedWork();
+    if (finish_gpu) {
+        // Always flush + wait the active command buffer before destroying VkImages/VkImageViews
+        // so no unsubmitted CaptureDlssRrGuides() dispatch can ever execute on freed handles.
+        scheduler.Finish();
     }
     if (dlss_rr_feature_live) {
         if (Dlss* dlss = Dlss::Get()) {

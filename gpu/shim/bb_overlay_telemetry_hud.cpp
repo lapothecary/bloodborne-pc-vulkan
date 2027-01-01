@@ -5,7 +5,9 @@
 
 #include "bb_golden_engine.h"
 #include "bbport_cheats.h"
+#include "bbport_coop_hud.h"
 #include "bbport_fast_load.h"
+#include "coop_ui/bbport_grimoire_art.h"
 #include "bbport_frame_rate.h"
 #include "bbport_frame_trace.h"
 #include "bbport_guest_hooks.h"
@@ -5027,13 +5029,38 @@ static HudBreakdown g_hud{};
 
 void FpsCounter() {
     const HudBreakdown& h = g_hud;
+    const auto& s = BbSettings::Get();
+    const bool xray = s.show_additional_debug.load(std::memory_order_relaxed);
 
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const float pad = 12.0f * base_scale;
+    const float sc = base_scale;
+    const float pad = 12.0f * sc;
     ImGui::SetNextWindowPos(
         ImVec2(viewport->WorkPos.x + viewport->WorkSize.x - pad, viewport->WorkPos.y + pad),
         ImGuiCond_Always, ImVec2(1.0f, 0.0f));
-    ImGui::SetNextWindowBgAlpha(0.78f);
+    ImGui::SetNextWindowSizeConstraints(
+        ImVec2(240.0f * sc, 0.0f),
+        ImVec2(std::min(430.0f * sc, viewport->WorkSize.x * 0.36f),
+               std::max(120.0f * sc, viewport->WorkSize.y - 2.0f * pad)));
+
+    // Transparent ImGui chrome — we paint Bloodborne's native Open Grimoire dark parchment +
+    // carved 9-slice GothicCard frame directly into the window draw list so it blends natively
+    // with the game HUD and automatically respects BringWindowToDisplayBack when Insert opens.
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(13.0f * sc, (xray ? 9.0f : 10.0f) * sc));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
+                        ImVec2(4.0f * sc, (xray ? 1.5f : 2.5f) * sc));
+
+    ImFont* grimoire_font = BbCoopHud::GrimoireFont();
+    const bool pushed_font = (grimoire_font != nullptr);
+    if (pushed_font) {
+        ImGui::PushFont(grimoire_font);
+    }
+
     ImGui::Begin("##fps", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
@@ -5042,7 +5069,91 @@ void FpsCounter() {
     if (menu_open.load(std::memory_order_relaxed)) {
         ImGui::BringWindowToDisplayBack(ImGui::GetCurrentWindow());
     }
-    const auto& s = BbSettings::Get();
+
+    // Native Bloodborne Grimoire palette converted cleanly for both SDR & Native HDR10.
+    const auto col4 = [](u8 r, u8 g, u8 b, float a = 1.0f) -> ImVec4 {
+        return ImGui::ColorConvertU32ToFloat4(SwapchainCol32(r, g, b, a));
+    };
+    const ImVec4 c_gold    = col4(236, 212, 152, 0.98f); // Antique Bloodborne gold
+    const ImVec4 c_ivory   = col4(220, 212, 194, 0.95f); // Warm parchment bone-white
+    const ImVec4 c_dim     = col4(154, 146, 132, 0.88f); // Aged ash secondary ink
+    const ImVec4 c_muted   = col4(114, 108, 98, 0.78f);  // Faint inactive sub-row ink
+    const ImVec4 c_amber   = col4(242, 196, 108, 0.98f); // Burnished amber highlight
+    const ImVec4 c_crimson = col4(236, 120, 96, 0.98f);  // Bloodborne crimson-coral hot load
+    const ImVec4 c_jade    = col4(148, 214, 162, 0.96f); // Healthy / cool / FPS-cap jade
+    const ImVec4 c_arcane  = col4(158, 218, 238, 0.96f); // Arcane cyan (RT BVH / PT / Refl)
+    const ImVec4 c_ember   = col4(244, 186, 102, 0.96f); // Lantern ember (Emissive / ReSTIR DI)
+    const ImVec4 c_silver  = col4(206, 190, 240, 0.96f); // Silver-violet (DLSS-RR)
+
+    // Paint native Grimoire gothic parchment & carved frame behind all HUD rows.
+    {
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const ImVec2 p0 = ImGui::GetWindowPos();
+        const ImVec2 sz = ImGui::GetWindowSize();
+        if (sz.x > 40.0f && sz.y > 40.0f) {
+            const ImVec2 p1{p0.x + sz.x, p0.y + sz.y};
+            const bool has_art = BbGrimoireArt::IsReady();
+            BbGrimoireArt::SetMasterAlpha(1.0f);
+
+            // Soft feathered outer shadow (expand clip rect slightly so shadow isn't clipped to p0..p1)
+            draw->PushClipRect({p0.x - 6.0f * sc, p0.y - 4.0f * sc},
+                               {p1.x + 6.0f * sc, p1.y + 8.0f * sc}, false);
+            draw->AddRectFilled({p0.x - 4.0f * sc, p0.y - 2.0f * sc},
+                                {p1.x + 4.0f * sc, p1.y + 6.0f * sc},
+                                SwapchainCol32(0, 0, 0, 0.44f), 6.0f * sc);
+            draw->PopClipRect();
+            // Weathered dark parchment base
+            if (has_art && BbGrimoireArt::Has(BbGrimoireArt::Piece::ParchDark)) {
+                BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::ParchDark,
+                                         {p0.x + 3.0f * sc, p0.y + 3.0f * sc},
+                                         {p1.x - 3.0f * sc, p1.y - 3.0f * sc},
+                                         0.88f, SwapchainCol32(42, 36, 31, 1.0f));
+            }
+            // Smoked obsidian ink wash for razor-sharp numeric contrast over bright snow/fire
+            draw->AddRectFilled({p0.x + 3.0f * sc, p0.y + 3.0f * sc},
+                                {p1.x - 3.0f * sc, p1.y - 3.0f * sc},
+                                SwapchainCol32(9, 8, 7, has_art ? 0.64f : 0.86f), 2.0f * sc);
+            // Carved 9-slice GothicCard antique bronze frame
+            if (has_art && BbGrimoireArt::Has(BbGrimoireArt::Piece::GothicCard)) {
+                BbGrimoireArt::DrawNineSlice(draw, BbGrimoireArt::Piece::GothicCard, p0, p1,
+                                             34.0f, 16.0f * sc, 0.88f,
+                                             SwapchainCol32(226, 212, 184, 1.0f));
+            } else {
+                draw->AddRect(p0, p1, SwapchainCol32(174, 148, 100, 0.72f), 3.0f * sc, 0,
+                              1.1f * sc);
+                draw->AddRect({p0.x + 2.0f * sc, p0.y + 2.0f * sc},
+                              {p1.x - 2.0f * sc, p1.y - 2.0f * sc},
+                              SwapchainCol32(98, 84, 58, 0.40f), 2.0f * sc, 0, 1.0f);
+            }
+        }
+    }
+
+    const auto draw_gothic_rule = [&](float alpha = 0.68f) {
+        const float y_pad = (xray ? 2.5f : 3.5f) * sc;
+        ImGui::Dummy(ImVec2(0.0f, y_pad * 2.0f));
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const ImVec2 wp = ImGui::GetWindowPos();
+        const float ww = ImGui::GetWindowWidth();
+        const float y = std::floor(ImGui::GetCursorScreenPos().y - y_pad);
+        const float x0 = wp.x + 11.0f * sc;
+        const float x1 = wp.x + ww - 11.0f * sc;
+        if (x1 > x0 + 24.0f) {
+            if (BbGrimoireArt::IsReady() &&
+                BbGrimoireArt::Has(BbGrimoireArt::Piece::TitleRuleCurl)) {
+                BbGrimoireArt::SetMasterAlpha(1.0f);
+                BbGrimoireArt::DrawTitleUnderline(draw, x0, x1, y, sc * 0.72f, alpha);
+            } else {
+                const float mid = (x0 + x1) * 0.5f;
+                draw->AddLine({x0, y}, {x1, y}, SwapchainCol32(174, 148, 100, alpha * 0.72f),
+                              1.0f);
+                // Small antique-gold center diamond finial
+                const float d = 2.2f * sc;
+                draw->AddQuadFilled({mid, y - d}, {mid + d, y}, {mid, y + d}, {mid - d, y},
+                                    SwapchainCol32(216, 188, 128, alpha));
+            }
+        }
+    };
+
     const auto out = BbSettings::CurrentOutput();
     const int rw = s.active_render_width.load(std::memory_order_relaxed);
     const int rh = s.active_render_height.load(std::memory_order_relaxed);
@@ -5060,10 +5171,10 @@ void FpsCounter() {
         : eff_up == BbSettings::UpscalerTaa    ? (aa_mode == BbSettings::AaSmaaT2x ? "SMAA T2x" : "TAA")
         : eff_up == BbSettings::UpscalerDlss
             ? (BbSettings::RenderPreset() == BbSettings::NativeAA
-                   ? (dlaa_cnn ? "DLAA 3 CNN" : "DLAA 4")
+                   ? (dlaa_cnn ? "DLAA 3" : "DLAA 4")
                    : (cur_p == 13                   ? "DLSS 4.5 M"
                       : cur_p == 12                 ? "DLSS 4.5 L"
-                      : (cur_p == 6 || cur_p == 5)  ? "DLSS 3 CNN"
+                      : (cur_p == 6 || cur_p == 5)  ? "DLSS 3"
                       : cur_p != 0                  ? "DLSS 4 K"
                                                     : "DLSS Auto"))
             : (aa_mode == BbSettings::AaSmaaT2x                ? "SMAA T2x"
@@ -5078,11 +5189,11 @@ void FpsCounter() {
     std::snprintf(upscaler_str, sizeof(upscaler_str), "%s%s%s", base_aa_str,
                   rr_on ? "+RR" : "", rcas_on ? "+RCAS" : "");
 
-    const bool xray = s.show_additional_debug.load(std::memory_order_relaxed);
-    ImGui::SetWindowFontScale(0.82f);
+    // Bloodborne's gothic serif font (21px base, naturally condensed) keeps both F8 and full F9
+    // X-Ray razor-sharp, ultra-compact, and tucked cleanly in the upper-right corner.
+    const float font_scale = pushed_font ? (xray ? 0.70f : 0.78f) : (xray ? 0.74f : 0.80f);
+    ImGui::SetWindowFontScale(font_scale);
 
-    // Keep every header line <= ~58-60 chars so the auto-resized window tracks the breakdown
-    // table width cleanly without trailing blank padding.
     const float now_fps = frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : h.fps;
     const float now_ms = frame_ms_avg > 0.0f ? frame_ms_avg : h.frame_ms;
     const int fps_cap = h.fps_cap_active;
@@ -5091,7 +5202,7 @@ void FpsCounter() {
         std::snprintf(cap_buf, sizeof(cap_buf), "Cap 500");
     } else if (fps_cap > 0) {
         if (BbFrameRate::IsBackgroundThrottled()) {
-            std::snprintf(cap_buf, sizeof(cap_buf), "Cap %d (BG)", fps_cap);
+            std::snprintf(cap_buf, sizeof(cap_buf), "Cap %d(BG)", fps_cap);
         } else {
             std::snprintf(cap_buf, sizeof(cap_buf), "Cap %d", fps_cap);
         }
@@ -5099,28 +5210,25 @@ void FpsCounter() {
         std::snprintf(cap_buf, sizeof(cap_buf), "Uncap");
     }
 
-    // Row 1: FPS / Frame Time / Jitter / Cap
-    const ImVec4 row1_col(0.95f, 0.92f, 0.78f, 1.0f);
+    // Row 1: Hero FPS / Frame Time / Jitter / Cap (warm antique gold)
     if (h.fg_active) {
         const int disp_mult = std::max(2, h.fg_mult);
         if (h.has_avg) {
-            ImGui::TextColored(row1_col,
-                               "%.0f FPS (%.0fx%d, Avg %.0f) | %.2f ms | Jit %.2f | %s",
-                               now_fps, h.base_fps, disp_mult, h.avg_fps, now_ms, h.jitter_ms,
-                               cap_buf);
+            ImGui::TextColored(c_gold, "%.0f FPS (%.0fx%d · Avg %.0f) · %.2f ms · %s",
+                               now_fps, h.base_fps, disp_mult, h.avg_fps, now_ms, cap_buf);
         } else {
-            ImGui::TextColored(row1_col, "%.0f FPS (%.0fx%d) | %.2f ms | Jit %.2f | %s",
+            ImGui::TextColored(c_gold, "%.0f FPS (%.0fx%d) · %.2f ms · Jit %.2f · %s",
                                now_fps, h.base_fps, disp_mult, now_ms, h.jitter_ms, cap_buf);
         }
     } else if (h.has_avg) {
-        ImGui::TextColored(row1_col, "%.0f FPS (Avg %.0f) | %.2f ms (%.2f) | Jit %.2f | %s",
-                           now_fps, h.avg_fps, now_ms, h.avg_frame_ms, h.jitter_ms, cap_buf);
+        ImGui::TextColored(c_gold, "%.0f FPS (Avg %.0f) · %.2f ms (%.2f) · %s",
+                           now_fps, h.avg_fps, now_ms, h.avg_frame_ms, cap_buf);
     } else {
-        ImGui::TextColored(row1_col, "%.0f FPS | %.2f ms | Jit %.2f | %s", now_fps, now_ms,
-                           h.jitter_ms, cap_buf);
+        ImGui::TextColored(c_gold, "%.0f FPS · %.2f ms · Jit %.2f · %s",
+                           now_fps, now_ms, h.jitter_ms, cap_buf);
     }
 
-    // Row 2: Resolution | AA / Upscaler | FG | Low Latency
+    // Row 2: Resolution · AA/Upscaler · FG · Low Latency
     {
         char pipe_buf[128];
         int ppos = 0;
@@ -5144,13 +5252,13 @@ void FpsCounter() {
         if (BbSettings::ResolutionNeedsRestart()) {
             append_pipe("*");
         }
-        append_pipe(" | %s", upscaler_str);
+        append_pipe(" · %s", upscaler_str);
         if (h.fg_active) {
-            append_pipe(" | %s %dx", h.fg_backend == 2 ? "DLSS" : "FSR3",
+            append_pipe(" · %s %dx", h.fg_backend == 2 ? "DLSS" : "FSR3",
                         std::max(2, h.fg_mult));
         } else if (const int fg_eff = BbSettings::EffectiveFrameGen();
                    fg_eff != BbSettings::FrameGenOff) {
-            append_pipe(" | %s(idle)", BbSettings::IsDlssFrameGen(fg_eff) ? "DLSS" : "FSR3");
+            append_pipe(" · %s(idle)", BbSettings::IsDlssFrameGen(fg_eff) ? "DLSS" : "FSR3");
         }
         const int ll_b = s.low_latency_backend.load(std::memory_order_relaxed);
         const int ll_m = Vulkan::LowLatency::EffectiveMode(
@@ -5160,27 +5268,27 @@ void FpsCounter() {
             const char* m_str = ll_m == BbSettings::LowLatencyBoost ? "+B"
                                 : (ll_m == BbSettings::LowLatencyOn ? "" : " Off");
             if (ll_m != BbSettings::LowLatencyOff && pc_us > 0) {
-                append_pipe(" | Reflex%s %.1fms", m_str, double(pc_us) / 1000.0);
+                append_pipe(" · Reflex%s %.1fms", m_str, double(pc_us) / 1000.0);
             } else {
-                append_pipe(" | Reflex%s", m_str[0] ? m_str : " On");
+                append_pipe(" · Reflex%s", m_str[0] ? m_str : " On");
             }
         } else if (ll_b == BbSettings::LowLatencyBackendAmdAntiLag) {
-            append_pipe(" | AntiLag2 %s", ll_m != BbSettings::LowLatencyOff ? "On" : "Off");
+            append_pipe(" · AntiLag2 %s", ll_m != BbSettings::LowLatencyOff ? "On" : "Off");
         }
-        ImGui::TextColored(ImVec4(0.76f, 0.84f, 0.92f, 1.0f), "%s", pipe_buf);
+        ImGui::TextColored(c_ivory, "%s", pipe_buf);
     }
 
-    // Row 3: Live CPU | GPU usage, temps, power & clocks (independently thermal-colored)
+    // Row 3: Live CPU · GPU sensors (compact, thermal-tinted)
     const float real_frame_ms =
         (h.fg_active && h.base_fps > 0.5f) ? (1000.0f / h.base_fps) : now_ms;
     const float gpu_busy_pct =
         real_frame_ms > 0.05f ? std::clamp(100.0f * h.hw_gpu_busy_ms / real_frame_ms, 0.0f, 100.0f)
                               : 0.0f;
     {
-        char cpu_buf[64];
+        char cpu_buf[56];
         int cpos = 0;
         if (h.proc_cpu_pct >= 0 && h.sys_cpu_pct >= 0) {
-            cpos = std::snprintf(cpu_buf, sizeof(cpu_buf), "CPU %d%%/%d%%", h.proc_cpu_pct,
+            cpos = std::snprintf(cpu_buf, sizeof(cpu_buf), "CPU %d/%d%%", h.proc_cpu_pct,
                                  h.sys_cpu_pct);
         } else if (h.sys_cpu_pct >= 0) {
             cpos = std::snprintf(cpu_buf, sizeof(cpu_buf), "CPU %d%%", h.sys_cpu_pct);
@@ -5192,40 +5300,36 @@ void FpsCounter() {
                                   h.cpu_temp_c);
         }
         if (cpos > 0 && std::size_t(cpos) < sizeof(cpu_buf) && h.cpu_clock_mhz > 0) {
-            std::snprintf(cpu_buf + cpos, sizeof(cpu_buf) - std::size_t(cpos), " %.2fGHz",
+            std::snprintf(cpu_buf + cpos, sizeof(cpu_buf) - std::size_t(cpos), " %.1fG",
                           double(h.cpu_clock_mhz) / 1000.0);
         }
-        const ImVec4 cpu_col = (h.cpu_temp_c >= 85 || h.sys_cpu_pct >= 85)
-                                   ? ImVec4(1.0f, 0.65f, 0.42f, 1.0f)
-                             : (h.cpu_temp_c >= 74 || h.sys_cpu_pct >= 60)
-                                   ? ImVec4(0.95f, 0.90f, 0.65f, 1.0f)
-                                   : ImVec4(0.66f, 0.88f, 0.96f, 1.0f);
+        const ImVec4 cpu_col = (h.cpu_temp_c >= 85 || h.sys_cpu_pct >= 85) ? c_crimson
+                             : (h.cpu_temp_c >= 74 || h.sys_cpu_pct >= 60) ? c_amber
+                                                                           : c_arcane;
 
         char gpu_buf[64];
-        ImVec4 gpu_col(0.62f, 0.92f, 0.75f, 1.0f);
+        ImVec4 gpu_col = c_jade;
         if (h.has_gpu_sensors) {
-            std::snprintf(gpu_buf, sizeof(gpu_buf), "GPU %.0f%%(%d%%) %dC %.0fW %dMHz",
+            std::snprintf(gpu_buf, sizeof(gpu_buf), "GPU %.0f%%(%d%%) %dC %.0fW %dM",
                           gpu_busy_pct, h.gpu_drv_util_pct, h.gpu_temp_c, h.gpu_power_w,
                           h.gpu_clock_mhz);
-            gpu_col = (h.gpu_power_w >= 220.0f || h.gpu_temp_c >= 80)
-                          ? ImVec4(1.0f, 0.68f, 0.42f, 1.0f)
-                    : (h.gpu_power_w >= 140.0f || h.gpu_temp_c >= 70)
-                          ? ImVec4(0.95f, 0.90f, 0.65f, 1.0f)
-                          : ImVec4(0.62f, 0.92f, 0.75f, 1.0f);
+            gpu_col = (h.gpu_power_w >= 260.0f || h.gpu_temp_c >= 80)   ? c_crimson
+                    : (h.gpu_power_w >= 160.0f || h.gpu_temp_c >= 70)   ? c_amber
+                                                                        : c_jade;
         } else {
             std::snprintf(gpu_buf, sizeof(gpu_buf), "GPU %.0f%% Busy", gpu_busy_pct);
         }
 
         ImGui::TextColored(cpu_col, "%s", cpu_buf);
         ImGui::SameLine(0.0f, 0.0f);
-        ImGui::TextDisabled(" | ");
+        ImGui::TextColored(c_dim, " · ");
         ImGui::SameLine(0.0f, 0.0f);
         ImGui::TextColored(gpu_col, "%s", gpu_buf);
     }
 
-    // Row 4: Memory (VRAM | RAM) & Draw/Submit Counts
+    // Row 4: Memory (VRAM · RAM) & Draw/Submit Counts
     {
-        char mem_draw_buf[128];
+        char mem_draw_buf[112];
         int mpos = 0;
         const auto append_mem = [&](const char* fmt, ...) {
             if (mpos < 0 || std::size_t(mpos) >= sizeof(mem_draw_buf)) {
@@ -5233,7 +5337,7 @@ void FpsCounter() {
             }
             if (mpos > 0) {
                 const int sep = std::snprintf(mem_draw_buf + mpos,
-                                              sizeof(mem_draw_buf) - std::size_t(mpos), " | ");
+                                              sizeof(mem_draw_buf) - std::size_t(mpos), " · ");
                 if (sep > 0) {
                     mpos = std::min(mpos + sep, int(sizeof(mem_draw_buf) - 1));
                 }
@@ -5256,114 +5360,138 @@ void FpsCounter() {
             }
         }
         if (h.has_sys_ram && h.ram_proc_gb > 0.01f) {
-            append_mem("RAM %.1f/%.1fG", h.ram_proc_gb, h.ram_sys_used_gb);
+            append_mem("RAM %.1f/%.0fG", h.ram_proc_gb, h.ram_sys_used_gb);
         }
-        append_mem("Draws %.0f(%.0f) | Sub %.1f", h.draws_pf, h.avg_draws_pf, h.submits_pf);
-        ImGui::TextDisabled("%s", mem_draw_buf);
+        append_mem("Drw %.0f(%.0f) · Sub %.1f", h.draws_pf, h.avg_draws_pf, h.submits_pf);
+        ImGui::TextColored(c_dim, "%s", mem_draw_buf);
     }
 
     // Row 5: Compact RHI Health Line (always in X-Ray F9, or in F8 on faults/EoP)
     const bool show_rhi_health = xray || h.faults_ps >= 1.0f || h.eop_pf >= 5.0f;
     if (show_rhi_health) {
-        const ImVec4 health_col = (h.faults_ps < 10.0f && h.eop_pf < 5.0f)
-                                      ? ImVec4(0.55f, 0.88f, 0.62f, 1.0f)
-                                      : ImVec4(1.0f, 0.72f, 0.38f, 1.0f);
+        const ImVec4 health_col = (h.faults_ps < 10.0f && h.eop_pf < 5.0f) ? c_jade : c_crimson;
         if (bb_native_stream::Enabled()) {
             ImGui::TextColored(
                 health_col,
-                "RHI: Flt %.0f/s | Disp %.0f | B-Busy %.0f%% | Nat %.0f%% | Strm %.0f%% | Dsc %.0f%%",
+                "RHI Flt %.0f/s · Dsp %.0f · B %.0f%% · Nat %.0f%% · Strm %.0f%% · Dsc %.0f%%",
                 h.faults_ps, h.dispatches_pf, h.b_busy_pct,
                 std::min(h.native_buf_pct, h.native_tex_pct), h.native_stream_pct,
                 h.desc_saved_pct);
         } else {
             ImGui::TextColored(
                 health_col,
-                "RHI: Flt %.0f/s | Disp %.0f | B-Busy %.0f%% | Nat %.0f%% | Dsc %.0f%%",
+                "RHI Flt %.0f/s · Dsp %.0f · B %.0f%% · Nat %.0f%% · Dsc %.0f%%",
                 h.faults_ps, h.dispatches_pf, h.b_busy_pct,
                 std::min(h.native_buf_pct, h.native_tex_pct), h.desc_saved_pct);
         }
     }
 
-    ImGui::Separator();
-    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(4.0f * base_scale, 1.0f * base_scale));
+    draw_gothic_rule(0.75f);
+
+    // Helper for crisp right-aligned numbers inside fixed-width columns (even with serif font).
+    const auto text_right = [](const ImVec4& col, const char* fmt, ...) {
+        char buf[32];
+        va_list ap;
+        va_start(ap, fmt);
+        std::vsnprintf(buf, sizeof(buf), fmt, ap);
+        va_end(ap);
+        const float cw = ImGui::GetColumnWidth();
+        const float tw = ImGui::CalcTextSize(buf).x;
+        if (cw > tw) {
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (cw - tw));
+        }
+        ImGui::TextColored(col, "%s", buf);
+    };
+
+    const float col_now_w = ImGui::CalcTextSize("99.99").x + 3.0f * sc;
+    const float col_avg_w = ImGui::CalcTextSize("99.99").x + 3.0f * sc;
+    const float col_pct_w = ImGui::CalcTextSize("100%").x + 2.0f * sc;
+    const float col0_w = ImGui::CalcTextSize("  10b. RCAS, Overlay & Flip").x + 6.0f * sc;
+    const float table_total_w =
+        col0_w + col_now_w + col_avg_w + col_pct_w * 2.0f + 24.0f * sc;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding,
+                        ImVec2(3.5f * sc, (xray ? 0.5f : 1.0f) * sc));
     if (ImGui::BeginTable("##hud_breakdown", 5,
                           ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoPadOuterX)) {
-        const float col0_min_w = ImGui::CalcTextSize("  10b. RCAS Sharpen, Overlay & Flip").x;
-        ImGui::TableSetupColumn("##c0", ImGuiTableColumnFlags_WidthFixed, col0_min_w);
-        ImGui::TableSetupColumn("##c1", ImGuiTableColumnFlags_WidthFixed);
-        ImGui::TableSetupColumn("##c2", ImGuiTableColumnFlags_WidthFixed);
-        ImGui::TableSetupColumn("##c3", ImGuiTableColumnFlags_WidthFixed);
-        ImGui::TableSetupColumn("##c4", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("##c0", ImGuiTableColumnFlags_WidthFixed, col0_w);
+        ImGui::TableSetupColumn("##c1", ImGuiTableColumnFlags_WidthFixed, col_now_w);
+        ImGui::TableSetupColumn("##c2", ImGuiTableColumnFlags_WidthFixed, col_avg_w);
+        ImGui::TableSetupColumn("##c3", ImGuiTableColumnFlags_WidthFixed, col_pct_w);
+        ImGui::TableSetupColumn("##c4", ImGuiTableColumnFlags_WidthFixed, col_pct_w);
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex(0);
-        ImGui::TextDisabled("CPU & GPU Breakdown");
+        ImGui::TextColored(c_gold, "Pass (ms)");
         ImGui::TableSetColumnIndex(1);
-        ImGui::TextDisabled("   Now");
+        text_right(c_dim, "Now");
         ImGui::TableSetColumnIndex(2);
-        ImGui::TextDisabled("Avg 15s");
+        text_right(c_dim, "Avg");
         ImGui::TableSetColumnIndex(3);
-        ImGui::TextDisabled(" Share");
+        text_right(c_dim, "Now%%");
         ImGui::TableSetColumnIndex(4);
-        ImGui::TextDisabled(" Avg %%");
+        text_right(c_dim, "Avg%%");
 
         const auto row_cpu = [&](const char* label_en, float ms, float avg_ms,
                                  bool highlight = false, bool is_sleep = false) {
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
-            const ImVec4 col = is_sleep      ? ImVec4(0.55f, 0.62f, 0.68f, 1.0f)
-                             : highlight     ? ImVec4(1.0f, 0.82f, 0.35f, 1.0f)
-                             : ms >= 1.50f   ? ImVec4(1.0f, 0.60f, 0.45f, 1.0f)
-                             : ms >= 0.75f   ? ImVec4(0.95f, 0.92f, 0.75f, 1.0f)
-                                             : ImVec4(0.75f, 0.78f, 0.82f, 1.0f);
+            const ImVec4 col = is_sleep      ? c_muted
+                             : highlight     ? c_gold
+                             : ms >= 1.50f   ? c_crimson
+                             : ms >= 0.75f   ? c_amber
+                                             : c_ivory;
             ImGui::TextColored(col, "%s", label_en);
             ImGui::TableSetColumnIndex(1);
-            ImGui::TextColored(col, "%5.2f ms", ms);
+            text_right(col, "%.2f", ms);
             ImGui::TableSetColumnIndex(2);
             if (h.has_avg) {
-                ImGui::TextDisabled("%5.2f", avg_ms);
+                text_right(c_dim, "%.2f", avg_ms);
             } else {
-                ImGui::TextDisabled("  -- ");
+                text_right(c_muted, "--");
             }
             ImGui::TableSetColumnIndex(3);
-            const float f_pct = now_ms > 0.05f ? std::clamp(100.0f * ms / now_ms, 0.0f, 100.0f) : 0.0f;
-            ImGui::TextDisabled("%4.0f%%", f_pct);
+            const float f_pct =
+                now_ms > 0.05f ? std::clamp(100.0f * ms / now_ms, 0.0f, 100.0f) : 0.0f;
+            text_right(c_dim, "%.0f%%", f_pct);
             ImGui::TableSetColumnIndex(4);
             if (h.has_avg) {
                 const float avg_pct = h.avg_frame_ms > 0.05f
                                           ? std::clamp(100.0f * avg_ms / h.avg_frame_ms, 0.0f, 100.0f)
                                           : 0.0f;
-                ImGui::TextDisabled("%5.0f%%", avg_pct);
+                text_right(c_muted, "%.0f%%", avg_pct);
             } else {
-                ImGui::TextDisabled("   -- ");
+                text_right(c_muted, "--");
             }
         };
 
         const auto row_cpu_sub = [&](const char* label_en, float ms, float avg_ms) {
+            if (ms < 0.005f && avg_ms < 0.005f) {
+                return;
+            }
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
-            const ImVec4 col = ms < 0.005f ? ImVec4(0.45f, 0.49f, 0.53f, 1.0f)
-                             : ms >= 0.45f ? ImVec4(0.95f, 0.85f, 0.55f, 1.0f)
-                                           : ImVec4(0.62f, 0.72f, 0.80f, 1.0f);
+            const ImVec4 col = ms >= 0.45f ? c_amber : c_dim;
             ImGui::TextColored(col, "%s", label_en);
             ImGui::TableSetColumnIndex(1);
-            ImGui::TextColored(col, "%5.2f ms", ms);
+            text_right(col, "%.2f", ms);
             ImGui::TableSetColumnIndex(2);
             if (h.has_avg) {
-                ImGui::TextDisabled("%5.2f", avg_ms);
+                text_right(c_muted, "%.2f", avg_ms);
             } else {
-                ImGui::TextDisabled("  -- ");
+                text_right(c_muted, "--");
             }
             ImGui::TableSetColumnIndex(3);
-            const float f_pct = now_ms > 0.05f ? std::clamp(100.0f * ms / now_ms, 0.0f, 100.0f) : 0.0f;
-            ImGui::TextDisabled("%4.0f%%", f_pct);
+            const float f_pct =
+                now_ms > 0.05f ? std::clamp(100.0f * ms / now_ms, 0.0f, 100.0f) : 0.0f;
+            text_right(c_muted, "%.0f%%", f_pct);
             ImGui::TableSetColumnIndex(4);
             if (h.has_avg) {
                 const float avg_pct = h.avg_frame_ms > 0.05f
                                           ? std::clamp(100.0f * avg_ms / h.avg_frame_ms, 0.0f, 100.0f)
                                           : 0.0f;
-                ImGui::TextDisabled("%5.0f%%", avg_pct);
+                text_right(c_muted, "%.0f%%", avg_pct);
             } else {
-                ImGui::TextDisabled("   -- ");
+                text_right(c_muted, "--");
             }
         };
 
@@ -5371,101 +5499,102 @@ void FpsCounter() {
                                  bool highlight = false) {
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
-            const ImVec4 col = highlight     ? ImVec4(1.0f, 0.82f, 0.35f, 1.0f)
-                             : ms >= 0.80f   ? ImVec4(1.0f, 0.60f, 0.45f, 1.0f)
-                             : ms >= 0.35f   ? ImVec4(0.95f, 0.92f, 0.75f, 1.0f)
-                                             : ImVec4(0.75f, 0.82f, 0.86f, 1.0f);
+            const ImVec4 col = highlight     ? c_gold
+                             : ms >= 0.80f   ? c_crimson
+                             : ms >= 0.35f   ? c_amber
+                                             : c_ivory;
             ImGui::TextColored(col, "%s", label_en);
             ImGui::TableSetColumnIndex(1);
-            ImGui::TextColored(col, "%5.2f ms", ms);
+            text_right(col, "%.2f", ms);
             ImGui::TableSetColumnIndex(2);
             if (h.has_avg) {
-                ImGui::TextDisabled("%5.2f", avg_ms);
+                text_right(c_dim, "%.2f", avg_ms);
             } else {
-                ImGui::TextDisabled("  -- ");
+                text_right(c_muted, "--");
             }
             ImGui::TableSetColumnIndex(3);
             const float gpu_share =
                 h.hw_gpu_busy_ms > 0.01f
                     ? std::clamp(100.0f * ms / h.hw_gpu_busy_ms, 0.0f, 100.0f)
                     : 0.0f;
-            ImGui::TextColored(col, "%4.0f%%", gpu_share);
+            text_right(col, "%.0f%%", gpu_share);
             ImGui::TableSetColumnIndex(4);
             if (h.has_avg) {
                 const float avg_gpu_share =
                     h.avg_hw_gpu_busy_ms > 0.01f
                         ? std::clamp(100.0f * avg_ms / h.avg_hw_gpu_busy_ms, 0.0f, 100.0f)
                         : 0.0f;
-                ImGui::TextDisabled("%5.0f%%", avg_gpu_share);
+                text_right(c_muted, "%.0f%%", avg_gpu_share);
             } else {
-                ImGui::TextDisabled("   -- ");
+                text_right(c_muted, "--");
             }
         };
 
-        const auto row_gpu_sub = [&](const char* label_en, BbStats::HudGpuSubCat sc) {
-            const float ms = h.hw_gpu_subcat_ms[sc];
-            const float avg_ms = h.avg_hw_gpu_subcat_ms[sc];
+        const auto row_gpu_sub = [&](const char* label_en, BbStats::HudGpuSubCat sc_id,
+                                     bool hide_if_zero = false) {
+            const float ms = h.hw_gpu_subcat_ms[sc_id];
+            const float avg_ms = h.avg_hw_gpu_subcat_ms[sc_id];
             const bool active_sub_5us = ms >= 0.0005f || avg_ms >= 0.0005f;
+            if (hide_if_zero && !active_sub_5us) {
+                return;
+            }
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
-            const ImVec4 col = !active_sub_5us
-                                   ? ImVec4(0.45f, 0.49f, 0.53f, 1.0f)
-                             : ms >= 0.25f ? ImVec4(0.95f, 0.85f, 0.55f, 1.0f)
-                                           : ImVec4(0.62f, 0.74f, 0.82f, 1.0f);
+            const ImVec4 col = !active_sub_5us ? c_muted : (ms >= 0.25f ? c_amber : c_dim);
             ImGui::TextColored(col, "%s", label_en);
             ImGui::TableSetColumnIndex(1);
             if (ms >= 0.0005f && ms < 0.005f) {
-                ImGui::TextColored(col, "<0.01 ms");
+                text_right(col, "<.01");
             } else {
-                ImGui::TextColored(col, "%5.2f ms", ms);
+                text_right(col, "%.2f", ms);
             }
             ImGui::TableSetColumnIndex(2);
             if (h.has_avg) {
                 if (avg_ms >= 0.0005f && avg_ms < 0.005f) {
-                    ImGui::TextDisabled("<0.01");
+                    text_right(c_muted, "<.01");
                 } else {
-                    ImGui::TextDisabled("%5.2f", avg_ms);
+                    text_right(c_muted, "%.2f", avg_ms);
                 }
             } else {
-                ImGui::TextDisabled("  -- ");
+                text_right(c_muted, "--");
             }
             ImGui::TableSetColumnIndex(3);
             const float gpu_share =
                 h.hw_gpu_busy_ms > 0.01f
                     ? std::clamp(100.0f * ms / h.hw_gpu_busy_ms, 0.0f, 100.0f)
                     : 0.0f;
-            ImGui::TextDisabled("%4.0f%%", gpu_share);
+            text_right(c_muted, "%.0f%%", gpu_share);
             ImGui::TableSetColumnIndex(4);
             if (h.has_avg) {
                 const float avg_gpu_share =
                     h.avg_hw_gpu_busy_ms > 0.01f
                         ? std::clamp(100.0f * avg_ms / h.avg_hw_gpu_busy_ms, 0.0f, 100.0f)
                         : 0.0f;
-                ImGui::TextDisabled("%5.0f%%", avg_gpu_share);
+                text_right(c_muted, "%.0f%%", avg_gpu_share);
             } else {
-                ImGui::TextDisabled("   -- ");
+                text_right(c_muted, "--");
             }
         };
 
-        // CPU section (active work cleanly separated from FPS cap sleep / Gnm sync + X-Ray sub-rows)
-        row_cpu("CPU 1. Game Engine (Work)",
+        // CPU section
+        row_cpu("CPU 1. Game Engine",
                 h.game_cpu_work_ms, h.avg_game_cpu_work_ms, h.bottleneck_kind == 1);
         if (xray && h.c1_xray_valid) {
-            row_cpu_sub("  1a. Scene Prep (AdhocDraw)", h.c1_adhoc_ms, h.avg_c1_adhoc_ms);
-            row_cpu_sub("  1b. World & AI (MoveMapStep)", h.c1_movemap_ms, h.avg_c1_movemap_ms);
-            row_cpu_sub("  1c. Graphics & Loc (Gfx+Loc)", h.c1_gfx_loc_ms, h.avg_c1_gfx_loc_ms);
-            row_cpu_sub("  1d. Physics & Cloth (Havok)", h.c1_havok_ms, h.avg_c1_havok_ms);
-            row_cpu_sub("  1e. UI, Draw & Misc Tasks", h.c1_misc_ms, h.avg_c1_misc_ms);
-            row_cpu_sub("  1f. Main Loop & Hooks (Other)", h.c1_other_ms, h.avg_c1_other_ms);
+            row_cpu_sub("  1a. Scene Prep (Adhoc)", h.c1_adhoc_ms, h.avg_c1_adhoc_ms);
+            row_cpu_sub("  1b. World & AI (MoveMap)", h.c1_movemap_ms, h.avg_c1_movemap_ms);
+            row_cpu_sub("  1c. Graphics & Loc", h.c1_gfx_loc_ms, h.avg_c1_gfx_loc_ms);
+            row_cpu_sub("  1d. Physics & Cloth", h.c1_havok_ms, h.avg_c1_havok_ms);
+            row_cpu_sub("  1e. UI & Misc Tasks", h.c1_misc_ms, h.avg_c1_misc_ms);
+            row_cpu_sub("  1f. Main Loop & Hooks", h.c1_other_ms, h.avg_c1_other_ms);
         }
         const bool cap_sleeping =
             h.fps_cap_active > 0 && (h.fps_cap_sleep_ms >= 0.05f || h.avg_fps_cap_sleep_ms >= 0.05f);
         const bool thread_syncing =
             !cap_sleeping && (h.main_sync_wait_ms >= 0.25f || h.avg_main_sync_wait_ms >= 0.25f);
-        const char* sync_row_label = cap_sleeping               ? "  FPS Cap Sleep + GnmSync"
-                                   : (h.bottleneck_kind == 6)   ? "  Gnm Sync (External VSync)"
-                                   : thread_syncing             ? "  Engine Thread Sync (Wait)"
-                                                                : "  Gnm Frame Sync (GPU Wait)";
+        const char* sync_row_label = cap_sleeping             ? "  FPS Cap + GnmSync"
+                                   : (h.bottleneck_kind == 6) ? "  Gnm Sync (VSync)"
+                                   : thread_syncing           ? "  Thread Sync Wait"
+                                                              : "  Gnm Frame Sync";
         const float sync_row_now = cap_sleeping
                                        ? (h.fps_cap_sleep_ms + h.gnm_wait_ms)
                                        : (h.gnm_wait_ms + (thread_syncing ? h.main_sync_wait_ms : 0.0f));
@@ -5473,17 +5602,16 @@ void FpsCounter() {
                                        ? (h.avg_fps_cap_sleep_ms + h.avg_gnm_wait_ms)
                                        : (h.avg_gnm_wait_ms + (thread_syncing ? h.avg_main_sync_wait_ms : 0.0f));
         row_cpu(sync_row_label, sync_row_now, sync_row_avg, h.bottleneck_kind == 4, true);
+
         const bool ns_hud = bb_native_stream::Enabled();
         const bool stage_b_active = (h.b_total_ms >= 0.02f || h.avg_b_total_ms >= 0.02f);
         row_cpu(stage_b_active
-                    ? (ns_hud ? "CPU 2. Native Stream (Cull & Pack)"
-                              : "CPU 2. Stage A (DirectVk RHI)")
-                    : (ns_hud ? "CPU 2. Native Vulkan (Unified)"
-                              : "CPU 2. DirectVk RHI (Unified)"),
+                    ? (ns_hud ? "CPU 2. Native Stream" : "CPU 2. Stage A (RHI)")
+                    : (ns_hud ? "CPU 2. Native Vulkan" : "CPU 2. DirectVk RHI"),
                 h.a_total_ms, h.avg_a_total_ms, h.bottleneck_kind == 2);
         if (xray) {
             if (h.a_pipelined_breakdown) {
-                row_cpu_sub(ns_hud ? "  2a. DirectVk CmdStream" : "  2a. PM4 Decode & Regs",
+                row_cpu_sub(ns_hud ? "  2a. DirectVk Stream" : "  2a. PM4 & Regs",
                             h.a_decode_pso_ms, h.avg_a_decode_pso_ms);
                 row_cpu_sub(ns_hud ? "  2b. DirectPso Select" : "  2b. FastPSO Select",
                             h.a_buf_ring_ms, h.avg_a_buf_ring_ms);
@@ -5491,106 +5619,95 @@ void FpsCounter() {
                             h.a_tex_desc_ms, h.avg_a_tex_desc_ms);
                 row_cpu_sub(ns_hud ? "  2d. ConstantRing" : "  2d. Ring Consts",
                             h.a_state_draw_ms, h.avg_a_state_draw_ms);
-                row_cpu_sub(ns_hud ? "  2e. Cull, Batch & Sync" : "  2e. Draw Misc & Sync",
+                row_cpu_sub(ns_hud ? "  2e. Cull, Batch & Sync" : "  2e. Misc & Sync",
                             h.a_submit_sync_ms, h.avg_a_submit_sync_ms);
             } else {
-                row_cpu_sub("  2a. Cmd Stream, Cull & FastPSO", h.a_decode_pso_ms, h.avg_a_decode_pso_ms);
-                row_cpu_sub("  2b. Buffers, Vtx/Idx & Ring", h.a_buf_ring_ms, h.avg_a_buf_ring_ms);
-                if (!stage_b_active || h.a_tex_desc_ms >= 0.015f || h.avg_a_tex_desc_ms >= 0.015f) {
-                    row_cpu_sub("  2c. Textures & PushDesc", h.a_tex_desc_ms, h.avg_a_tex_desc_ms);
-                }
-                if (!stage_b_active || h.a_state_draw_ms >= 0.015f || h.avg_a_state_draw_ms >= 0.015f) {
-                    row_cpu_sub("  2d. RenderPass, State & Draws", h.a_state_draw_ms, h.avg_a_state_draw_ms);
-                }
-                row_cpu_sub("  2e. Tasks, Copies & Sync", h.a_submit_sync_ms, h.avg_a_submit_sync_ms);
+                row_cpu_sub("  2a. Stream, Cull & PSO", h.a_decode_pso_ms, h.avg_a_decode_pso_ms);
+                row_cpu_sub("  2b. Buffers, Vtx & Ring", h.a_buf_ring_ms, h.avg_a_buf_ring_ms);
+                row_cpu_sub("  2c. Textures & PushDesc", h.a_tex_desc_ms, h.avg_a_tex_desc_ms);
+                row_cpu_sub("  2d. Passes & Draws", h.a_state_draw_ms, h.avg_a_state_draw_ms);
+                row_cpu_sub("  2e. Tasks & Sync", h.a_submit_sync_ms, h.avg_a_submit_sync_ms);
             }
         }
         if (stage_b_active) {
-            row_cpu(ns_hud ? "CPU 3. Vulkan Record (Native)" : "CPU 3. Stage B (Vulkan Record)",
+            row_cpu(ns_hud ? "CPU 3. Vulkan Record" : "CPU 3. Stage B Record",
                     h.b_total_ms, h.avg_b_total_ms, h.bottleneck_kind == 3);
             if (xray) {
-                row_cpu_sub("  3a. Buffers, Vtx/Idx & VRAM", h.b_buffers_ms, h.avg_b_buffers_ms);
+                row_cpu_sub("  3a. Buffers & VRAM", h.b_buffers_ms, h.avg_b_buffers_ms);
                 row_cpu_sub("  3b. Textures & PushDesc", h.b_tex_desc_ms, h.avg_b_tex_desc_ms);
-                row_cpu_sub("  3c. RenderPass, State & Draws", h.b_state_pass_ms, h.avg_b_state_pass_ms);
+                row_cpu_sub("  3c. Passes & Draws", h.b_state_pass_ms, h.avg_b_state_pass_ms);
                 row_cpu_sub("  3d. Async Tasks & Copies", h.b_tasks_ms, h.avg_b_tasks_ms);
-                row_cpu_sub(ns_hud ? "  3e. Stream & UI Bridge" : "  3e. Pipe Packet & Regs",
+                row_cpu_sub(ns_hud ? "  3e. Stream & UI Bridge" : "  3e. Packet & Regs",
                             h.b_packet_misc_ms, h.avg_b_packet_misc_ms);
             }
         }
 
-        // Full 10-pass + 21-subpass Hardware GPU Render Pass Breakdown
+        // Full 10-pass Hardware GPU Render Pass Breakdown
         static constexpr std::array<const char*, BbStats::GpuCat_Count> kPassLabels = {{
-            "GPU 1. Shadow Maps (CSM/VSM)",
-            "GPU 2. G-Buffer (3D & Foliage)",
-            "GPU 3. SSAO (Ambient Occlusion)",
-            "GPU 4. Deferred PBR & Sky/Fog",
-            "GPU 5. SSR Reflections & Mips",
-            "GPU 6. Forward Alpha (Hair/VFX)",
-            "GPU 7. Compute & Copies (HLE)",
-            "GPU 8. Native Post-FX (Vulkan)",
-            "GPU 9. Anti-Aliasing / Upscaler",
-            "GPU 10. Scaleform UI & Present",
+            "GPU 1. Shadows (CSM/VSM)",
+            "GPU 2. G-Buffer (World/Chr)",
+            "GPU 3. Ambient Occlusion",
+            "GPU 4. Deferred PBR & RT",
+            "GPU 5. Reflections & Mips",
+            "GPU 6. Forward Alpha/VFX",
+            "GPU 7. Compute & Copies",
+            "GPU 8. Native Post-FX",
+            "GPU 9. AA / Upscaler / RR",
+            "GPU 10. HUD & Present",
         }};
         const bool native_pfx_now = BbSettings::NativePostFxActive();
         for (std::size_t c = 0; c < BbStats::GpuCat_Count; ++c) {
             const char* pass_label =
                 (c == BbStats::GpuCat_PostFxYebis && !native_pfx_now)
-                    ? "GPU 8. Yebis 2 Post-FX (Legacy)"
+                    ? "GPU 8. Yebis 2 Post-FX"
                     : kPassLabels[c];
-            row_gpu(pass_label, h.hw_gpu_cat_ms[c],
-                    h.avg_hw_gpu_cat_ms[c],
+            row_gpu(pass_label, h.hw_gpu_cat_ms[c], h.avg_hw_gpu_cat_ms[c],
                     c == h.top_gpu_cat && h.hw_gpu_cat_ms[c] >= 0.25f);
             if (!xray) {
                 continue;
             }
             switch (c) {
             case BbStats::GpuCat_Shadows:
-                row_gpu_sub("  1a. 4096x4096 CSM & Spot Depth", BbStats::GpuSub_Shadow_CascadeAtlas);
-                row_gpu_sub("  1b. VSM Blur & Screen-Space PCF", BbStats::GpuSub_Shadow_VsmAndPcf);
+                row_gpu_sub("  1a. CSM & Spot Depth", BbStats::GpuSub_Shadow_CascadeAtlas, true);
+                row_gpu_sub("  1b. VSM Blur & RT/PCF", BbStats::GpuSub_Shadow_VsmAndPcf, true);
                 break;
             case BbStats::GpuCat_GBuffer:
-                row_gpu_sub("  2a. World & Character (6-MRT)", BbStats::GpuSub_GBuf_WorldAndChr);
-                row_gpu_sub("  2b. Foliage & Cutout (2-Sided)", BbStats::GpuSub_GBuf_FoliageAndCloth);
+                row_gpu_sub("  2a. World & Chr (6-MRT)", BbStats::GpuSub_GBuf_WorldAndChr, true);
+                row_gpu_sub("  2b. Foliage & Cutout", BbStats::GpuSub_GBuf_FoliageAndCloth, true);
                 break;
             case BbStats::GpuCat_Ssao:
-                row_gpu_sub("  3a. SSAO Raw Gen & Reproject", BbStats::GpuSub_Ssao_GenReproj);
-                row_gpu_sub("  3b. SSAO Bilateral Upscale/Blur", BbStats::GpuSub_Ssao_BilateralBlur);
+                row_gpu_sub("  3a. AO Raw & Reproj", BbStats::GpuSub_Ssao_GenReproj, true);
+                row_gpu_sub("  3b. AO Bilateral Blur", BbStats::GpuSub_Ssao_BilateralBlur, true);
                 break;
             case BbStats::GpuCat_DeferredLight:
-                row_gpu_sub("  4a. Sun/IBL & Local Point Lights", BbStats::GpuSub_Def_DirectLocalPbr);
-                row_gpu_sub("  4b. Sky Dome, Fog & Light Shafts", BbStats::GpuSub_Def_SkyFogShafts);
-                if (s.ssgi_enabled.load(std::memory_order_relaxed) ||
-                    h.hw_gpu_subcat_ms[BbStats::GpuSub_Def_Ssgi] >= 0.005f) {
-                    row_gpu_sub("  4c. Half-Res SSGI Bounce", BbStats::GpuSub_Def_Ssgi);
-                }
-                if (BbSettings::EffectiveVolumetricFogMode() > 0 ||
-                    h.hw_gpu_subcat_ms[BbStats::GpuSub_Def_VolFog] >= 0.005f) {
-                    row_gpu_sub("  4d. Volumetric Froxel Fog", BbStats::GpuSub_Def_VolFog);
-                }
+                row_gpu_sub("  4a. Sun/IBL & Local PBR", BbStats::GpuSub_Def_DirectLocalPbr, true);
+                row_gpu_sub("  4b. Sky, Fog & Shafts", BbStats::GpuSub_Def_SkyFogShafts, true);
+                row_gpu_sub("  4c. GI / Path Tracing", BbStats::GpuSub_Def_Ssgi, true);
+                row_gpu_sub("  4d. Volumetric Fog", BbStats::GpuSub_Def_VolFog, true);
                 break;
             case BbStats::GpuCat_Ssr:
-                row_gpu_sub("  5a. Half-Res SSR Raymarching", BbStats::GpuSub_Ssr_Raymarch);
-                row_gpu_sub("  5b. Hi-Z Depth & Glossy Mips", BbStats::GpuSub_Ssr_HiZAndMips);
+                row_gpu_sub("  5a. SSR / RT Refl", BbStats::GpuSub_Ssr_Raymarch, true);
+                row_gpu_sub("  5b. Hi-Z & Glossy Mips", BbStats::GpuSub_Ssr_HiZAndMips, true);
                 break;
             case BbStats::GpuCat_ForwardAlpha:
-                row_gpu_sub("  6a. Hair, Blood, Cloth & Water", BbStats::GpuSub_Fwd_HairClothAlpha);
-                row_gpu_sub("  6b. Soft Particles & Flipbook VFX", BbStats::GpuSub_Fwd_SoftParticles);
+                row_gpu_sub("  6a. Hair, Cloth & Water", BbStats::GpuSub_Fwd_HairClothAlpha, true);
+                row_gpu_sub("  6b. Soft Particles/VFX", BbStats::GpuSub_Fwd_SoftParticles, true);
                 break;
             case BbStats::GpuCat_ComputeCopies:
-                row_gpu_sub("  7a. GPU Particle Sim & Compute", BbStats::GpuSub_Comp_ParticlesCs);
-                row_gpu_sub("  7b. Buffer/Image Copies & HLE", BbStats::GpuSub_Comp_CopiesAndHle);
+                row_gpu_sub("  7a. Particle CS & RT BVH", BbStats::GpuSub_Comp_ParticlesCs, true);
+                row_gpu_sub("  7b. Copies & HLE", BbStats::GpuSub_Comp_CopiesAndHle, true);
                 break;
             case BbStats::GpuCat_PostFxYebis:
-                row_gpu_sub("  8a. Depth of Field (Bokeh/CoC)", BbStats::GpuSub_Post_DoF);
-                row_gpu_sub("  8b. Motion Blur (Vel & Blur)", BbStats::GpuSub_Post_MotionBlur);
-                row_gpu_sub("  8c. Bloom, Emissive Glow & Glare", BbStats::GpuSub_Post_BloomGlare);
-                row_gpu_sub("  8d. HDR->LDR Tonemap & 3D LUT", BbStats::GpuSub_Post_TonemapLut);
+                row_gpu_sub("  8a. Depth of Field", BbStats::GpuSub_Post_DoF, true);
+                row_gpu_sub("  8b. Motion Blur", BbStats::GpuSub_Post_MotionBlur, true);
+                row_gpu_sub("  8c. Bloom & Glare", BbStats::GpuSub_Post_BloomGlare, true);
+                row_gpu_sub("  8d. Tonemap & 3D LUT", BbStats::GpuSub_Post_TonemapLut, true);
                 break;
             case BbStats::GpuCat_AntiAliasing:
                 break;
             case BbStats::GpuCat_UiPresent:
-                row_gpu_sub("  10a. Scaleform Game HUD & Menus", BbStats::GpuSub_Ui_ScaleformHud);
-                row_gpu_sub("  10b. RCAS Sharpen, Overlay & Flip", BbStats::GpuSub_Ui_RcasPresent);
+                row_gpu_sub("  10a. Scaleform HUD/Menu", BbStats::GpuSub_Ui_ScaleformHud, true);
+                row_gpu_sub("  10b. RCAS, Overlay & Flip", BbStats::GpuSub_Ui_RcasPresent, true);
                 break;
             default:
                 break;
@@ -5598,116 +5715,179 @@ void FpsCounter() {
         }
 
         // Total Hardware GPU Busy + Mid-Frame Bubble + Inter-Frame Wait
-        row_cpu("HW GPU Total Busy (All Passes)",
+        row_cpu("HW GPU Total Busy",
                 h.hw_gpu_busy_ms, h.avg_hw_gpu_busy_ms, h.bottleneck_kind == 0);
-        row_cpu("  HW GPU Mid-Frame Bubble",
-                h.hw_gpu_gap_ms, h.avg_hw_gpu_gap_ms, false, true);
-        row_cpu("  HW GPU Inter-Frame Wait",
+        if (xray || h.hw_gpu_gap_ms >= 0.25f) {
+            row_cpu("  GPU Mid-Frame Bubble",
+                    h.hw_gpu_gap_ms, h.avg_hw_gpu_gap_ms, false, true);
+        }
+        row_cpu("  GPU Inter-Frame Wait",
                 h.hw_gpu_inter_gap_ms, h.avg_hw_gpu_inter_gap_ms, false, true);
 
         ImGui::EndTable();
     }
     ImGui::PopStyleVar();
+
+    // Compact Hardware RT & DLSS-RR Telemetry Sub-Table (locked strictly inside table_total_w,
+    // so long RT counters NEVER push the F8/F9 HUD toward the center of the screen!).
     {
         const auto rt = Vulkan::VkRtAccelManager::SnapshotStatsGlobal();
-        if (rt.hw_supported || rt.disabled_by_env) {
-            const double vram_mib =
-                static_cast<double>(rt.TotalVramBytes()) / (1024.0 * 1024.0);
-            if (rt.active || rt.TotalVramBytes() > 0u) {
-                const char* omm_tag =
-                    rt.omm_supported ? "ON"
-                                     : (rt.omm_disabled_by_env ? "OFF(env)" : "N/A");
-                ImGui::TextColored(
-                    ImVec4(0.55f, 0.88f, 1.0f, 1.0f),
-                    "RT BVH: %.2f ms (St %.2f / Refit %.2f / TLAS %.2f / Dbg %.2f) | "
-                    "BLAS St %u/%u Dyn %u | OMM %s %u/%u (%.1f MiB) | "
-                    "TLAS %u (O:%u C:%u S:%u P:%u) | %.1f MiB",
-                    rt.TotalMs(), rt.ms_static_build, rt.ms_dynamic_refit, rt.ms_tlas_build,
-                    rt.ms_debug_view, rt.static_blas_compacted, rt.static_blas_total,
-                    rt.dynamic_blas_active, omm_tag, rt.static_omm_total, rt.static_cutout_total,
-                    static_cast<double>(rt.vram_omm_bytes) / (1024.0 * 1024.0), rt.tlas_total,
-                    rt.tlas_static_opaque, rt.tlas_static_cutout, rt.tlas_skinned,
-                    rt.tlas_dynamic_prop, vram_mib);
-            } else {
-                ImGui::TextDisabled(
-                    "RT BVH: Off (0.00 ms | 0.0 MiB | %s)",
-                    rt.hw_supported ? "HW RT Ready" : "BB_HW_RT=0");
-            }
-            const auto rt_sh = Vulkan::VkRtShadowsPass::SnapshotStatsGlobal();
-            if (rt_sh.active || rt_sh.vram_bytes > 0u) {
-                const double sh_mib =
-                    static_cast<double>(rt_sh.vram_bytes) / (1024.0 * 1024.0);
-                ImGui::TextColored(
-                    ImVec4(0.62f, 0.94f, 0.72f, 1.0f),
-                    "RT Shadows: %.2f ms (Moon %.2f/%.2f/%.2f | Local %.2f/%.2f/%.2f) | "
-                    "LocLights %u (Cubes %u) | %.1f MiB",
-                    rt_sh.TotalMs(), rt_sh.ms_moon_trace, rt_sh.ms_moon_temporal,
-                    rt_sh.MoonAtrousMs(), rt_sh.ms_local_trace, rt_sh.ms_local_temporal,
-                    rt_sh.LocalAtrousMs(), rt_sh.rt_local_lights_frame,
-                    rt_sh.cubemaps_bypassed_frame, sh_mib);
-            }
-            const auto rt_rf = Vulkan::VkRtReflectionsPass::SnapshotStatsGlobal();
-            if (rt_rf.active || rt_rf.vram_bytes > 0u) {
-                const double rf_mib =
-                    static_cast<double>(rt_rf.vram_bytes) / (1024.0 * 1024.0);
-                ImGui::TextColored(
-                    ImVec4(0.54f, 0.88f, 0.98f, 1.0f),
-                    "RT Refl: %.2f ms (Pre/Tr/Tp/AT/Cp %.2f/%.2f/%.2f/%.2f/%.2f) | "
-                    "RT %.0f%% | %.1f MiB",
-                    rt_rf.total_ms, rt_rf.pre_ms, rt_rf.trace_ms, rt_rf.temporal_ms,
-                    rt_rf.atrous_ms, rt_rf.composite_ms, rt_rf.rt_fallback_pct, rf_mib);
-            }
-            const auto rt_em = Vulkan::VkRtEmissivePool::SnapshotStatsGlobal();
-            if (rt_em.active || rt_em.vram_bytes > 0u) {
-                const double em_mib = static_cast<double>(rt_em.vram_bytes) / (1024.0 * 1024.0);
-                ImGui::TextColored(
-                    ImVec4(1.0f, 0.80f, 0.42f, 1.0f),
-                    "RT Emissive: %.2f ms (Ext/CDF %.2f/%.2f) | Lights %u "
-                    "(M:%u F:%u V:%u T:%u BTL:%u) | %.1f MiB",
-                    rt_em.TotalMs(), rt_em.ms_extract, rt_em.ms_cdf, rt_em.total_lights,
-                    rt_em.mesh_tris, rt_em.fire_emitters, rt_em.vfx_emitters,
-                    rt_em.torch_emitters, rt_em.btl_lights, em_mib);
-            }
+        const bool rr_live = BbStats::dlss_rr_active.load(std::memory_order_relaxed);
+        if (rt.hw_supported || rt.disabled_by_env || rr_live) {
+            const auto rt_sh  = Vulkan::VkRtShadowsPass::SnapshotStatsGlobal();
+            const auto rt_rf  = Vulkan::VkRtReflectionsPass::SnapshotStatsGlobal();
+            const auto rt_gi  = Vulkan::VkRtGiPass::SnapshotStatsGlobal();
+            const auto rt_em  = Vulkan::VkRtEmissivePool::SnapshotStatsGlobal();
             const auto rt_rdi = Vulkan::VkRtRestirDiPass::SnapshotStatsGlobal();
-            if (rt_rdi.active || rt_rdi.vram_bytes > 0u) {
-                const double rdi_mib = static_cast<double>(rt_rdi.vram_bytes) / (1024.0 * 1024.0);
-                ImGui::TextColored(
-                    ImVec4(1.0f, 0.68f, 0.36f, 1.0f),
-                    "RT ReSTIR DI [%s]: %.2f ms (I/S/T/A/C %.2f/%.2f/%.2f/%.2f/%.2f) | "
-                    "Rays %u (Vis %.0f%% Em:%u BTL:%u) | %.1f MiB",
-                    (rt_rdi.mode >= 2u) ? "Full" : "Em", rt_rdi.TotalMs(), rt_rdi.ms_initial,
-                    rt_rdi.ms_spatial, rt_rdi.ms_temporal, rt_rdi.ms_atrous, rt_rdi.ms_composite,
-                    rt_rdi.traced_rays, rt_rdi.VisiblePct(), rt_rdi.emissive_wins, rt_rdi.btl_wins,
-                    rdi_mib);
-            }
-            const auto rt_pt = Vulkan::VkPathTracerPass::SnapshotStatsGlobal();
-            if (rt_pt.active || rt_pt.vram_bytes > 0u) {
-                const double pt_mib = static_cast<double>(rt_pt.vram_bytes) / (1024.0 * 1024.0);
-                const char* pt_tag = (rt_pt.mode >= 3u) ? "Hi"
-                                                        : (rt_pt.mode == 2u ? "Med"
-                                                                            : (rt_pt.mode == 1u ? "Low" : "Off"));
-                ImGui::TextColored(
-                    ImVec4(0.55f, 0.92f, 1.0f, 1.0f),
-                    "RT Path Tracing [%s]: %.2f ms (Tr %.2f RGI %.2f Dn %.2f Cp %.2f) | "
-                    "Hash %.0f%% Wr:%u | %.1f MiB",
-                    pt_tag, rt_pt.TotalMs(), rt_pt.ms_trace,
-                    rt_pt.ms_restir_temp + rt_pt.ms_restir_spat,
-                    rt_pt.ms_denoise_temp + rt_pt.ms_denoise_atrous, rt_pt.ms_composite,
-                    rt_pt.HashHitPct(), rt_pt.hash_writes, pt_mib);
+            const auto rt_hg  = Vulkan::VkRtRadianceHashGrid::SnapshotStatsGlobal();
+            const auto rt_pt  = Vulkan::VkPathTracerPass::SnapshotStatsGlobal();
+            const bool any_rt_on = rt.active || rt.TotalVramBytes() > 0u || rt_sh.active ||
+                                   rt_rf.active || rt_gi.active || rt_gi.rtao_active ||
+                                   rt_em.active || rt_rdi.active || rt_hg.active || rt_pt.active ||
+                                   rr_live;
+            draw_gothic_rule(0.60f);
+            if (!any_rt_on) {
+                ImGui::TextColored(c_muted, "Ray Tracing: Off (0.00 ms · 0 M · %s)",
+                                   rt.hw_supported ? "HW RT Ready" : "BB_HW_RT=0");
+            } else {
+                const float content_x0 = ImGui::GetCursorPosX();
+                const float content_w = std::max(table_total_w, ImGui::GetContentRegionAvail().x);
+
+                const auto rt_row = [&](const ImVec4& col, const char* name, float ms,
+                                        double mib, const char* detail_fmt = nullptr, ...) {
+                    char vbuf[40];
+                    std::snprintf(vbuf, sizeof(vbuf), "%.2fms · %.1fM", ms, mib);
+                    const float vw = ImGui::CalcTextSize(vbuf).x;
+                    ImGui::TextColored(col, "%s", name);
+                    ImGui::SameLine();
+                    const float rx = content_x0 + content_w - vw;
+                    if (rx > ImGui::GetCursorPosX() + 4.0f * sc) {
+                        ImGui::SetCursorPosX(rx);
+                    }
+                    ImGui::TextColored(col, "%s", vbuf);
+                    if (xray && detail_fmt) {
+                        char dbuf[128];
+                        va_list ap;
+                        va_start(ap, detail_fmt);
+                        std::vsnprintf(dbuf, sizeof(dbuf), detail_fmt, ap);
+                        va_end(ap);
+                        ImGui::TextColored(c_muted, "  %s", dbuf);
+                    }
+                };
+
+                if (rt.active || rt.TotalVramBytes() > 0u) {
+                    const char* omm_tag = rt.omm_supported       ? "OMM"
+                                        : rt.omm_disabled_by_env ? "OMM:off"
+                                                                 : "noOMM";
+                    rt_row(c_arcane, "RT BVH", rt.TotalMs(),
+                           double(rt.TotalVramBytes()) / (1024.0 * 1024.0),
+                           "BLAS %u/%u+%u · %s %u/%u · TLAS %u",
+                           rt.static_blas_compacted, rt.static_blas_total,
+                           rt.dynamic_blas_active, omm_tag, rt.static_omm_total,
+                           rt.static_cutout_total, rt.tlas_total);
+                }
+                if (rt_sh.active || rt_sh.vram_bytes > 0u) {
+                    rt_row(c_jade, "RT Shadows", rt_sh.TotalMs(),
+                           double(rt_sh.vram_bytes) / (1024.0 * 1024.0),
+                           "Moon %.2f/%.2f/%.2f · Loc %.2f (%uL/%uC)",
+                           rt_sh.ms_moon_trace, rt_sh.ms_moon_temporal, rt_sh.MoonAtrousMs(),
+                           rt_sh.ms_local_trace + rt_sh.ms_local_temporal + rt_sh.LocalAtrousMs(),
+                           rt_sh.rt_local_lights_frame, rt_sh.cubemaps_bypassed_frame);
+                }
+                if (rt_rf.active || rt_rf.vram_bytes > 0u) {
+                    rt_row(c_arcane, "RT Reflections", rt_rf.total_ms,
+                           double(rt_rf.vram_bytes) / (1024.0 * 1024.0),
+                           "RT %.0f%% · Tr %.2f Tp %.2f AT %.2f Cp %.2f",
+                           rt_rf.rt_fallback_pct, rt_rf.trace_ms, rt_rf.temporal_ms,
+                           rt_rf.atrous_ms, rt_rf.composite_ms);
+                }
+                if (rt_gi.rtao_active && !rt_gi.rtao_fused) {
+                    rt_row(c_jade, "RTAO", rt_gi.rtao_total_ms,
+                           rt_gi.active ? 0.0 : (double(rt_gi.vram_bytes) / (1024.0 * 1024.0)),
+                           "Tr %.2f · Dn %.2f · Up %.2f · Occ %.0f%%",
+                           rt_gi.rtao_trace_ms, rt_gi.rtao_denoise_ms, rt_gi.rtao_upsample_ms,
+                           rt_gi.ao_occluded_pct);
+                }
+                if (rt_gi.active || (!rt_gi.rtao_active && rt_gi.vram_bytes > 0u)) {
+                    rt_row(c_jade, rt_gi.rtao_fused ? "RT-GI+AO" : "RT-GI", rt_gi.total_ms,
+                           double(rt_gi.vram_bytes) / (1024.0 * 1024.0),
+                           "Tr %.2f · Tp %.2f · AT %.2f · Cp %.2f",
+                           rt_gi.trace_ms, rt_gi.temporal_ms, rt_gi.atrous_ms, rt_gi.composite_ms);
+                }
+                if (rt_em.active || rt_em.vram_bytes > 0u) {
+                    rt_row(c_ember, "RT Emissive", rt_em.TotalMs(),
+                           double(rt_em.vram_bytes) / (1024.0 * 1024.0),
+                           "%u lights (M:%u F:%u V:%u T:%u B:%u)",
+                           rt_em.total_lights, rt_em.mesh_tris, rt_em.fire_emitters,
+                           rt_em.vfx_emitters, rt_em.torch_emitters, rt_em.btl_lights);
+                }
+                if (rt_rdi.active || rt_rdi.vram_bytes > 0u) {
+                    char rdi_lbl[32];
+                    std::snprintf(rdi_lbl, sizeof(rdi_lbl), "RT ReSTIR DI [%s]",
+                                  (rt_rdi.mode >= 2u) ? "Full" : "Em");
+                    rt_row(c_ember, rdi_lbl, rt_rdi.TotalMs(),
+                           double(rt_rdi.vram_bytes) / (1024.0 * 1024.0),
+                           "Rays %.1fk (Vis %.0f%% Em:%u B:%u)",
+                           double(rt_rdi.traced_rays) * 1e-3, rt_rdi.VisiblePct(),
+                           rt_rdi.emissive_wins, rt_rdi.btl_wins);
+                }
+                if (rt_hg.active || rt_hg.vram_bytes > 0u) {
+                    rt_row(c_arcane, "RT Hash Grid", rt_hg.TotalMs(),
+                           double(rt_hg.vram_bytes) / (1024.0 * 1024.0),
+                           "Cells %.1fk/%uk · Inj %.2f · Res %.2f",
+                           double(rt_hg.active_cells) * 1e-3, rt_hg.capacity / 1000u,
+                           rt_hg.ms_inject, rt_hg.ms_resolve);
+                }
+                if (rt_pt.active || rt_pt.vram_bytes > 0u) {
+                    char pt_lbl[32];
+                    const char* pt_tag = (rt_pt.mode >= 3u) ? "Hi"
+                                       : (rt_pt.mode == 2u) ? "Med"
+                                       : (rt_pt.mode == 1u) ? "Low"
+                                                            : "Off";
+                    std::snprintf(pt_lbl, sizeof(pt_lbl), "RT Path Trace [%s]", pt_tag);
+                    rt_row(c_arcane, pt_lbl, rt_pt.TotalMs(),
+                           double(rt_pt.vram_bytes) / (1024.0 * 1024.0),
+                           "Tr %.2f RGI %.2f Dn %.2f Cp %.2f · H %.0f%%",
+                           rt_pt.ms_trace, rt_pt.ms_restir_temp + rt_pt.ms_restir_spat,
+                           rt_pt.ms_denoise_temp + rt_pt.ms_denoise_atrous, rt_pt.ms_composite,
+                           rt_pt.HashHitPct());
+                }
+                if (rr_live) {
+                    const int rrp = BbStats::dlss_rr_preset_used.load(std::memory_order_relaxed);
+                    const char* rrp_s = rrp == 6 ? "F" : (rrp == 5 ? "E" : (rrp == 4 ? "D" : "Auto"));
+                    const double rr_mib =
+                        double(BbStats::dlss_rr_guide_vram_bytes.load(std::memory_order_relaxed)) /
+                        (1024.0 * 1024.0);
+                    char vbuf[40];
+                    std::snprintf(vbuf, sizeof(vbuf), "Active · %.1fM", rr_mib);
+                    const float vw = ImGui::CalcTextSize(vbuf).x;
+                    ImGui::TextColored(c_silver, "DLSS-RR [%s]", rrp_s);
+                    ImGui::SameLine();
+                    const float rx = content_x0 + content_w - vw;
+                    if (rx > ImGui::GetCursorPosX() + 4.0f * sc) {
+                        ImGui::SetCursorPosX(rx);
+                    }
+                    ImGui::TextColored(c_silver, "%s", vbuf);
+                }
             }
         }
     }
-    ImGui::Separator();
-    const ImVec4 limit_col = (h.bottleneck_kind == 5 || h.bottleneck_kind == 6)
-                                 ? ImVec4(0.55f, 0.90f, 0.68f, 1.0f)
-                                 : ImVec4(1.0f, 0.78f, 0.28f, 1.0f);
-    ImGui::TextColored(
-        limit_col,
-        "LIMIT: %s (%.2f ms | Avg %.2f)",
-        h.bottleneck_en, h.bottleneck_ms,
-        h.avg_bottleneck_ms);
+
+    draw_gothic_rule(0.75f);
+    const ImVec4 limit_col = (h.bottleneck_kind == 5 || h.bottleneck_kind == 6) ? c_jade : c_gold;
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(table_total_w, 340.0f * sc));
+    ImGui::TextColored(limit_col, "LIMIT: %s (%.2f ms · Avg %.2f)",
+                       h.bottleneck_en, h.bottleneck_ms, h.avg_bottleneck_ms);
+    ImGui::PopTextWrapPos();
+
     ImGui::SetWindowFontScale(1.0f);
     ImGui::End();
+
+    if (pushed_font) {
+        ImGui::PopFont();
+    }
+    ImGui::PopStyleVar(4);
+    ImGui::PopStyleColor(2);
 }
 
 

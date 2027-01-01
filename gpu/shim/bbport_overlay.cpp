@@ -1962,7 +1962,8 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
 
     BbCoopHud::SyncFrame(base_scale, menu_open);
     BbCoopHud::PrepareTextures(menu_open, false);
-    if (menu_open || prompt_active || banner_active) {
+    if (menu_open || prompt_active || banner_active ||
+        BbSettings::Get().show_fps.load(std::memory_order_relaxed)) {
         // Non-blocking Grimoire art hook: commits once bb:ArtPreload finishes, otherwise kicks
         // background decode and renders clean fallback UI for a few frames (0 ms stall).
         BbCoopHud::EnsureGrimoireArt();
