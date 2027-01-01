@@ -396,6 +396,108 @@ def get_suite(suite_name: str) -> list[BenchStep]:
                 settle_s=3.0,
             ),
         ]
+    if suite_name == "brightness_diag":
+        return [
+            BenchStep(
+                "01_vanilla",
+                {
+                    "rt_preset": "off",
+                    "upscaler": "dlss",
+                    "preset": "0",
+                    "dlss_rr": "0",
+                    "jitter": "1",
+                    "pt_reset": "1",
+                    "pt_debug": "0",
+                },
+                settle_s=2.5,
+            ),
+            BenchStep(
+                "02_hybrid_high",
+                {
+                    "rt_preset": "hybrid_high",
+                    "upscaler": "dlss",
+                    "preset": "0",
+                    "dlss_rr": "1",
+                    "dlss_rr_preset": "4",
+                    "jitter": "1",
+                    "pt_debug": "0",
+                },
+                settle_s=3.0,
+            ),
+            BenchStep(
+                "03_pt_default",
+                {
+                    "rt_preset": "path_high",
+                    "upscaler": "dlss",
+                    "preset": "0",
+                    "dlss_rr": "1",
+                    "dlss_rr_preset": "4",
+                    "jitter": "1",
+                    "pt_reset": "1",
+                    "pt_debug": "0",
+                },
+                settle_s=3.5,
+            ),
+            BenchStep(
+                "04_pt_sky0",
+                {
+                    "rt_preset": "path_high",
+                    "upscaler": "dlss",
+                    "preset": "0",
+                    "dlss_rr": "1",
+                    "dlss_rr_preset": "4",
+                    "jitter": "1",
+                    "pt_reset": "1",
+                    "pt_sky": "0.0",
+                    "pt_debug": "0",
+                },
+                settle_s=3.0,
+            ),
+            BenchStep(
+                "05_pt_sky0_mb0",
+                {
+                    "rt_preset": "path_high",
+                    "upscaler": "dlss",
+                    "preset": "0",
+                    "dlss_rr": "1",
+                    "dlss_rr_preset": "4",
+                    "jitter": "1",
+                    "pt_reset": "1",
+                    "pt_sky": "0.0",
+                    "pt_mb": "0.0",
+                    "pt_debug": "0",
+                },
+                settle_s=3.0,
+            ),
+            BenchStep(
+                "06_pt_sky025",
+                {
+                    "rt_preset": "path_high",
+                    "upscaler": "dlss",
+                    "preset": "0",
+                    "dlss_rr": "1",
+                    "dlss_rr_preset": "4",
+                    "jitter": "1",
+                    "pt_reset": "1",
+                    "pt_sky": "0.25",
+                    "pt_debug": "0",
+                },
+                settle_s=3.0,
+            ),
+            BenchStep(
+                "07_pt_diff_xray_default",
+                {
+                    "rt_preset": "path_high",
+                    "upscaler": "off",
+                    "preset": "0",
+                    "dlss_rr": "0",
+                    "jitter": "0",
+                    "pt_reset": "1",
+                    "pt_debug": "2",
+                },
+                settle_s=3.0,
+            ),
+        ]
     raise SystemExit(f"Unknown suite: {suite_name}")
 
 
@@ -572,7 +674,7 @@ def main() -> int:
     ap.add_argument(
         "--suite",
         default="batch1_cal",
-        choices=["batch1_cal", "rr_atrous", "vanilla_vs_pt", "sky_cal", "cross_vendor_audit", "spec_debug"],
+        choices=["batch1_cal", "rr_atrous", "vanilla_vs_pt", "sky_cal", "cross_vendor_audit", "spec_debug", "brightness_diag"],
     )
     ap.add_argument(
         "--mode",

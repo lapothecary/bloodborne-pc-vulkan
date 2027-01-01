@@ -246,22 +246,50 @@ vec3 pt_calibrate_bounce_albedo(vec3 raw_alb) {
     return clamp(pow(max(c, vec3(1e-5)), vec3(0.82)) * 1.25, vec3(0.0), vec3(0.88));
 }
 
-// Calibrated Gothic Night Sky Dome strictly decoupled from surface bounce gain.
-vec3 pt_eval_sky_dome(vec3 dir_ws, vec3 L0_dir, vec3 D0_col, vec3 fog_sky_col, float sky_scale) {
+// Smooth luminance soft-knee for atmospheric skylight across all 16 Bloodborne maps and all 4
+// times of day: preserves linear nocturnal moonlight in dark Yharnam/Chalice zones (`luma <= 0.08`)
+// while preventing bright morning/overcast/snow fog (`Hunter's Dream Morning`, `Cainhurst`,
+// `Nightmare Frontier`) from washing out open-sky indirect shadows into flat daylight.
+vec3 pt_compress_sky_luma(vec3 c, float knee) {
+    const vec3 p = max(c, vec3(0.0));
+    const float lum = pt_luma(p);
+    if (lum <= 1e-5) {
+        return vec3(0.0);
+    }
+    const float comp = lum / (1.0 + lum / max(knee, 1e-3));
+    return p * (comp / lum);
+}
+
+// Diffuse Indirect Sky Dome (`rt_pt_trace.comp`): pure atmospheric skylight WITHOUT direct
+// Sun/Moon disc double-counting (direct L0 is already shaded by `ps_d92266b9` + RT Moon Shadows).
+vec3 pt_eval_sky_dome_diffuse(vec3 dir_ws, vec3 L0_dir, vec3 D0_col, vec3 fog_sky_col,
+                              float sky_scale) {
     const float up = clamp(dir_ws.y, -0.25, 1.0);
     const float zenith_t = smoothstep(-0.08, 0.72, up);
-    // Horizon carries atmospheric fog scatter; upper sky carries Bloodborne's moonlit nocturnal
-    // skylight so upward-facing wrought-iron filigree, leather folds, and wet cobblestones reflect
-    // crisp cool moonlight instead of collapsing into flat dark gray.
+    const vec3 horizon = max(fog_sky_col * 0.85, vec3(0.014, 0.020, 0.032));
+    const vec3 zenith = max(fog_sky_col * 1.05 + D0_col * 0.08, vec3(0.030, 0.044, 0.068));
+    const float moon_cos = max(dot(dir_ws, L0_dir), 0.0);
+    const float m2 = moon_cos * moon_cos;
+    const vec3 raw_sky = mix(horizon, zenith, zenith_t) + D0_col * (0.04 * m2);
+    return max(pt_compress_sky_luma(raw_sky, 0.46) * sky_scale, vec3(0.0));
+}
+
+// Specular Reflection Sky Dome (`rt_pt_trace_spec.comp`): retains crisp moonlit sky gradient and
+// tight Moon/Sun disc glint (`m32`) for puddles, wet stone, armor, and wrought iron while keeping
+// a high atmospheric soft-knee so bright morning/snow maps stay balanced without neon sheen.
+vec3 pt_eval_sky_dome_specular(vec3 dir_ws, vec3 L0_dir, vec3 D0_col, vec3 fog_sky_col,
+                               float sky_scale) {
+    const float up = clamp(dir_ws.y, -0.25, 1.0);
+    const float zenith_t = smoothstep(-0.08, 0.72, up);
     const vec3 horizon = max(fog_sky_col * 0.90, vec3(0.018, 0.026, 0.042));
-    const vec3 zenith = max(fog_sky_col * 1.15 + D0_col * 0.14, vec3(0.042, 0.062, 0.095));
-    vec3 sky = mix(horizon, zenith, zenith_t);
+    const vec3 zenith = max(fog_sky_col * 1.10 + D0_col * 0.10, vec3(0.042, 0.062, 0.095));
+    vec3 raw_sky = mix(horizon, zenith, zenith_t);
     const float moon_cos = max(dot(dir_ws, L0_dir), 0.0);
     const float m2 = moon_cos * moon_cos;
     const float m8 = m2 * m2 * m2 * m2;
     const float m32 = m8 * m8 * m8 * m8;
-    sky += D0_col * (m32 * 0.65 + m8 * 0.28 + m2 * 0.06);
-    return max(sky * sky_scale, vec3(0.0));
+    raw_sky += D0_col * (m32 * 0.55 + m8 * 0.20 + m2 * 0.04);
+    return max(pt_compress_sky_luma(raw_sky, 1.25) * sky_scale, vec3(0.0));
 }
 
 // Target PDF `p_hat(s | P, N)` for ReSTIR GI (Ouyang et al. 2021):

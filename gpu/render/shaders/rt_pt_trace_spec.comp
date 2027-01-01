@@ -437,7 +437,8 @@ vec3 shade_spec_hit(vec3 P_hit, vec3 N_hit, vec3 ray_dir, float hit_t, vec3 raw_
             multi_bounce = hg_rad * mb_gain;
         } else {
             const float hemi = 0.35 + 0.65 * clamp(N_hit.y * 0.5 + 0.5, 0.0, 1.0);
-            multi_bounce = fog_sky_col * (0.28 * hemi * u.tunings0.z);
+            multi_bounce = pt_compress_sky_luma(fog_sky_col, 0.36) *
+                           (0.28 * hemi * u.tunings0.z);
         }
     }
 
@@ -708,8 +709,8 @@ void main() {
                 spec_hit_t = s_t;
             }
         } else {
-            const vec3 sky_s = pt_eval_sky_dome(R_ws, L0_dir, D0_col, fog_sky_col,
-                                                u.tunings0.z * 1.65);
+            const vec3 sky_s = pt_eval_sky_dome_specular(R_ws, L0_dir, D0_col, fog_sky_col,
+                                                         u.tunings0.z * 1.45);
             spec_rad = pt_compress_firefly(
                 sky_s + eval_spec_bulb_glints(P_ws, R_ws, 64.0, rough), u.tunings1.y);
             spec_hit_t = 100.0;

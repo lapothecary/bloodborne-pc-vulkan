@@ -409,9 +409,10 @@ vec3 shade_bounce_hit(vec3 P_hit, vec3 N_hit, float hit_t, vec3 raw_albedo,
             const float mb_gain = clamp(u.tunings0.w, 0.0, 0.72);
             multi_bounce = hg_rad * (mb_gain * hg_dist_fade);
         } else {
-            // Cold-cache fallback on first 1-2 frames in a brand-new room (gentle hemisphere hint)
+            // Cold-cache fallback on first 1-2 frames in a brand-new room (gentle compressed hint)
             const float hemi = 0.35 + 0.65 * clamp(N_hit.y * 0.5 + 0.5, 0.0, 1.0);
-            multi_bounce = fog_sky_col * (0.28 * hemi * u.tunings0.z * hg_dist_fade);
+            multi_bounce = pt_compress_sky_luma(fog_sky_col, 0.36) *
+                           (0.28 * hemi * u.tunings0.z * hg_dist_fade);
         }
     }
 
@@ -596,7 +597,8 @@ void main() {
                     }
                 }
             } else {
-                const vec3 sky = pt_eval_sky_dome(D_diff, L0_dir, D0_col, fog_sky_col, u.tunings0.z);
+                const vec3 sky =
+                    pt_eval_sky_dome_diffuse(D_diff, L0_dir, D0_col, fog_sky_col, u.tunings0.z);
                 cand.pos_ws = D_diff;
                 cand.nrm_ws = -D_diff;
                 cand.Lo = sky;
