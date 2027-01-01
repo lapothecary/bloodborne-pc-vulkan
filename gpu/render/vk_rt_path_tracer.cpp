@@ -1262,13 +1262,14 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     const vk::QueryPool qpool = slot.timing_pool ? *slot.timing_pool : vk::QueryPool{};
     const bool need_prime = !targets_primed_;
     targets_primed_ = true;
-    // Keep full 3-pass half-res A-Trous by default even under DLSS-RR so reduced-res (e.g. DLSS
-    // Balanced 753x424) half-res GI/ReSTIR blocks never feed coarse 2x2 blotches into Transformer
-    // RR (optional `BB_PT_RR_ATROUS=1` override preserved for benchmarking).
+    // DLSS Ray Reconstruction is itself the denoiser and expects noisy, un-blurred input (NVIDIA
+    // DLSS-RR Integration Guide). Pre-blurring with 3 A-Trous passes smears detail and makes the
+    // final RR image look soapy, so only 1 light cleanup pass runs while RR is active
+    // (`BB_PT_RR_ATROUS=3` restores the full chain for A/B comparisons).
     static const u32 rr_atrous_override = []() -> u32 {
         const char* env = std::getenv("BB_PT_RR_ATROUS");
-        if (env && env[0] == '1') return 1u;
-        return 3u;
+        if (env && env[0] == '3') return 3u;
+        return 1u;
     }();
     const bool rr_light_atrous = BbStats::dlss_rr_active.load(std::memory_order_relaxed) &&
                                  in.debug_mode <= 1;

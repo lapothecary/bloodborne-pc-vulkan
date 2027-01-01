@@ -1067,8 +1067,10 @@ void FireHeatHazeTracker::UpdateTrackingLocked() noexcept {
             }
             const float sm_pos = 1.0f - std::exp(-dt_sec / 0.18f);
             const float sm_dim = 1.0f - std::exp(-dt_sec / 0.24f);
-            const float sm_pos_locked = 1.0f - std::exp(-dt_sec / 4.0f);
-            const float sm_dim_locked = 1.0f - std::exp(-dt_sec / 2.5f);
+            // Stationary candles: damp flipbook jitter, but stay responsive enough that gently
+            // swinging chained lanterns (< 18 cm sway) never visibly lag behind their glass.
+            const float sm_pos_locked = 1.0f - std::exp(-dt_sec / 1.5f);
+            const float sm_dim_locked = 1.0f - std::exp(-dt_sec / 1.0f);
             for (const auto& c : vclusters) {
                 const float inv = 1.0f / static_cast<float>(c.count);
                 const float cx = c.sx * inv;

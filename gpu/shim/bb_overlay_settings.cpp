@@ -2920,15 +2920,16 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                             BbSettings::MenuText("Test Path Tracing (PT-3B)##rt",
                                                  "Тест Path Tracing (PT-3B)##rt"),
                             &pt_mode, pt_items, 4)) {
-                        if (BbSettings::IsPathTracingPreset()) {
+                        // Always route through the visible Ray Tracing preset (no hidden overlay
+                        // on top of Hybrid): Off only leaves Path Tracing when it is active.
+                        const bool pt_active = BbSettings::IsPathTracingPreset();
+                        if (pt_mode > 0 || pt_active) {
                             BbSettings::SetRtPreset(pt_mode == 0
                                                         ? BbSettings::Values::RtPresetOff
                                                         : (BbSettings::Values::RtPresetPathLow + pt_mode - 1));
                             BbGuestHooks::ApplyGameEffects();
                             BbSettings::Save();
                             BbSysInfo::LogSettingsIfChanged();
-                        } else {
-                            BbSettings::SetRtPathTracerMode(pt_mode);
                         }
                     }
                     Hint(BbSettings::MenuText(

@@ -753,7 +753,6 @@ struct Values {
     //   mode: 0 = Off, 1 = Low, 2 = Medium, 3 = High.
     //   debug_mode: 0 = Final, 1 = Split, 2 = Indirect Diffuse, 3 = Indirect Specular,
     //               4 = Combined Indirect, 5 = Hash Bounce Source.
-    std::atomic<int> dbg_rt_path_tracer_mode{0};
     std::atomic<int> dbg_rt_path_tracer_debug_mode{0};
     std::atomic<float> dbg_rt_path_tracer_intensity{1.0f};
     // Bitmask bits: 0=Bloom, 1=DoF, 2=MotionBlur, 3=AutoExp, 4=Lut3D, 5=FusedPostFX,
@@ -969,16 +968,13 @@ void SetNativePostFxPipelineAvailable(bool available) noexcept;
     if (env_override >= 0) {
         return env_override;
     }
+    // Path Tracing is driven ONLY by the Ray Tracing preset (or BB_RT_PATH_TRACER), so it can never
+    // silently hijack a Hybrid / Off / Custom preset that the menu still displays.
     const int preset = ClampRtPreset(s.rt_preset.load(std::memory_order_relaxed));
     if (preset >= Values::RtPresetPathLow && preset <= Values::RtPresetPathHigh) {
         return preset - Values::RtPresetPathLow + 1;
     }
-    const int v = s.dbg_rt_path_tracer_mode.load(std::memory_order_relaxed);
-    return (v < 0) ? 0 : (v > 3 ? 3 : v);
-}
-inline void SetRtPathTracerMode(int mode) noexcept {
-    const int clamped = (mode < 0) ? 0 : (mode > 3 ? 3 : mode);
-    Get().dbg_rt_path_tracer_mode.store(clamped, std::memory_order_relaxed);
+    return 0;
 }
 [[nodiscard]] inline int EffectiveRtPathTracerDebugMode() noexcept {
     const int v = Get().dbg_rt_path_tracer_debug_mode.load(std::memory_order_relaxed);
@@ -1424,7 +1420,15 @@ inline void SetRtPreset(int preset) noexcept {
         s.effects[6].store(false, std::memory_order_relaxed);
         s.ssgi_enabled.store(false, std::memory_order_relaxed);
     }
-    s.dbg_rt_path_tracer_mode.store(0, std::memory_order_relaxed);
+    if (next != prev) {
+        // Session-only "Test" overlays must never leak across presets: every preset switch
+        // starts from a deterministic baseline (vanilla lightmaps, vanilla Sun/Moon angle,
+        // ReSTIR DI off so Hybrid RT local shadows own torch/lamp shadows again).
+        s.dbg_rt_align_sun_moon.store(false, std::memory_order_relaxed);
+        s.dbg_rt_baked_lightmap_scale.store(1.0f, std::memory_order_relaxed);
+        s.dbg_rt_restir_di_mode.store(0, std::memory_order_relaxed);
+        s.dbg_rt_restir_di_debug_mode.store(0, std::memory_order_relaxed);
+    }
     s.rt_preset.store(next, std::memory_order_relaxed);
     s.rt_preset_explicit.store(true, std::memory_order_relaxed);
 }

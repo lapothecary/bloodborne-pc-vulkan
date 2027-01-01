@@ -6926,6 +6926,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     pt_in.g2_view = comp_ps_imgs[2];
                     pt_in.g2_layout = comp_ps_layouts[2];
                     if (object_motion && object_motion->Enabled()) {
+                        // PrepareRead may record a layout barrier: never inside dynamic rendering.
+                        scheduler.EndRendering();
                         const u32 mv_w = proxy_img ? proxy_w : cb0_img.info.size.width;
                         const u32 mv_h = proxy_img ? proxy_h : cb0_img.info.size.height;
                         bool obj_mv_valid = false;
