@@ -1706,11 +1706,15 @@ void ShowToast(const char* text, float duration_sec) {
 }
 
 bool Visible() {
+    static const bool has_autobench = [] {
+        const char* e = std::getenv("BB_AUTOBENCH_CMD");
+        return e && e[0] != '\0';
+    }();
     const bool coop = initialized && BbCoopHud::UpdateVisible();
     const bool lamp_fade = BbLampBonfire::GetFadeAlpha() > 0.001f;
     return initialized && (menu_open || prompt_active || banner_active || lamp_fade ||
                            ToastActiveNow() || ShaderCompilePillActiveNow() ||
-                           BbSettings::Get().show_fps || coop);
+                           BbSettings::Get().show_fps || coop || has_autobench);
 }
 
 bool MenuOpen() {
@@ -1850,8 +1854,10 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
     static const bool explicit_hud_env = [] {
         const char* log_sec = std::getenv("BB_HUD_LOG_SEC");
         const char* hud_file = std::getenv("BB_HUD_FILE");
+        const char* ab_cmd = std::getenv("BB_AUTOBENCH_CMD");
         return (log_sec && log_sec[0] != '\0') ||
-               (hud_file && hud_file[0] != '\0' && hud_file[0] != '0');
+               (hud_file && hud_file[0] != '\0' && hud_file[0] != '0') ||
+               (ab_cmd && ab_cmd[0] != '\0');
     }();
     static const bool has_menu_keys_file = [] {
         const char* e = std::getenv("BB_MENU_KEYS_FILE");

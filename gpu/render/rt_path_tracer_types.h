@@ -60,6 +60,7 @@ inline constexpr u32 kRtPtFlagSkipRayQuery     = 1u << 10u;
 inline constexpr u32 kRtPtFlagCutoutOpaque     = 1u << 11u;
 inline constexpr u32 kRtPtFlagHasObjMotion     = 1u << 12u;
 inline constexpr u32 kRtPtFlagDebugSourceTag   = 1u << 13u;
+inline constexpr u32 kRtPtFlagHasFullHdr       = 1u << 14u;
 
 /// `RtPathTracerCompPush::flags` bitmask.
 inline constexpr u32 kRtPtCompFlagSplitRight   = 1u << 0u;

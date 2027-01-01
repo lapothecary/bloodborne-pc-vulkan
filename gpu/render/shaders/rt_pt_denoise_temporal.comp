@@ -126,8 +126,9 @@ void main() {
             }
             const bool is_nbr = (dx != 0 || dy != 0);
             const vec3 nd = max(textureLod(sampler2D(tex_raw_diff, samp_point), nuv, 0.0).rgb, vec3(0.0));
-            d_m1 += nd;
-            d_m2 += nd * nd;
+            const vec3 nd_tm = pt_tm_fwd(nd);
+            d_m1 += nd_tm;
+            d_m2 += nd_tm * nd_tm;
             d_wsum += 1.0;
             if (is_nbr) {
                 d_nb_max = max(d_nb_max, pt_luma(nd));
@@ -137,8 +138,9 @@ void main() {
             const vec4 ns = textureLod(sampler2D(tex_raw_spec, samp_point), nuv, 0.0);
             if (ns.a >= 0.0) {
                 const vec3 sv = max(ns.rgb, vec3(0.0));
-                s_m1 += sv;
-                s_m2 += sv * sv;
+                const vec3 sv_tm = pt_tm_fwd(sv);
+                s_m1 += sv_tm;
+                s_m2 += sv_tm * sv_tm;
                 s_hit_acc += ns.a;
                 s_wsum += 1.0;
                 if (is_nbr) {
@@ -158,17 +160,18 @@ void main() {
         cur_diff_clean *= (max(d_nb_max * 1.30, 0.22) / cur_dlum);
     }
 
-    const vec3 d_mean = (d_wsum > 0.0) ? (d_m1 / d_wsum) : cur_diff_clean;
-    const vec3 d_std = sqrt(max((d_wsum > 0.0 ? d_m2 / d_wsum : cur_diff_clean * cur_diff_clean) -
-                                    d_mean * d_mean,
-                                vec3(0.0)));
+    const vec3 cur_diff_tm = pt_tm_fwd(cur_diff_clean);
+    const vec3 d_mean_tm = (d_wsum > 0.0) ? (d_m1 / d_wsum) : cur_diff_tm;
+    const vec3 d_std_tm = sqrt(max((d_wsum > 0.0 ? d_m2 / d_wsum : cur_diff_tm * cur_diff_tm) -
+                                       d_mean_tm * d_mean_tm,
+                                   vec3(0.0)));
 
-    // Checkerboard specular fill for Low mode (`raw_s.a < 0.0`)
+    // Checkerboard specular fill for Low mode (`raw_s.a < 0.0`) in Karis tone-mapped space
     const bool spec_skipped = (raw_s.a < 0.0);
     vec3 cur_spec = max(raw_s.rgb, vec3(0.0));
     float cur_hit_t = max(raw_s.a, 0.0);
     if (spec_skipped && s_wsum > 0.0) {
-        cur_spec = s_m1 / s_wsum;
+        cur_spec = pt_tm_inv(s_m1 / s_wsum);
         cur_hit_t = s_hit_acc / s_wsum;
     } else if (gloss_c < 0.72 && s_nb_cnt >= 2.0) {
         const float cur_slum = pt_luma(cur_spec);
@@ -177,14 +180,16 @@ void main() {
             cur_spec *= (max(s_nb_max * 1.45, 0.25) / cur_slum);
         }
     }
-    const vec3 s_mean = (s_wsum > 0.0) ? (s_m1 / s_wsum) : cur_spec;
-    const vec3 s_std = sqrt(max((s_wsum > 0.0 ? s_m2 / s_wsum : cur_spec * cur_spec) - s_mean * s_mean,
-                                vec3(0.0)));
+    const vec3 cur_spec_tm = pt_tm_fwd(cur_spec);
+    const vec3 s_mean_tm = (s_wsum > 0.0) ? (s_m1 / s_wsum) : cur_spec_tm;
+    const vec3 s_std_tm = sqrt(max((s_wsum > 0.0 ? s_m2 / s_wsum : cur_spec_tm * cur_spec_tm) -
+                                       s_mean_tm * s_mean_tm,
+                                   vec3(0.0)));
 
-    // Clean 3x3 bilateral seed on freshly disoccluded pixels (never output raw 1-spp speckle!)
-    vec3 out_diff = (d_wsum >= 2.0) ? mix(cur_diff_clean, d_mean, 0.65) : cur_diff_clean;
+    // Clean 3x3 bilateral seed on freshly disoccluded pixels in Karis tone-mapped space
+    vec3 out_diff = (d_wsum >= 2.0) ? pt_tm_inv(mix(cur_diff_tm, d_mean_tm, 0.65)) : cur_diff_clean;
     vec3 out_spec =
-        (gloss_c < 0.65 && s_wsum >= 2.0) ? mix(cur_spec, s_mean, 0.50) : cur_spec;
+        (gloss_c < 0.65 && s_wsum >= 2.0) ? pt_tm_inv(mix(cur_spec_tm, s_mean_tm, 0.50)) : cur_spec;
     float out_hist_len = 1.0;
 
     if ((u.params0.x & kPtFlagHistValid) != 0u) {
@@ -275,11 +280,11 @@ void main() {
                     ((u.params0.x & kPtFlagDebugSourceTag) != 0u) ? 12.0 : clamp(h_len_acc / hw, 1.0, 16.0);
                 out_hist_len = min(h_len_prev + 1.0, 16.0);
 
-                const vec3 d_min = max(d_mean - d_std * 1.85, vec3(0.0));
-                const vec3 d_max = d_mean + d_std * 1.85 + vec3(0.015);
-                const vec3 h_d_clamped = clamp(h_diff, d_min, d_max);
+                const vec3 d_min = max(d_mean_tm - d_std_tm * 1.85, vec3(0.0));
+                const vec3 d_max = d_mean_tm + d_std_tm * 1.85 + vec3(0.015);
+                const vec3 h_d_clamped = clamp(pt_tm_fwd(h_diff), d_min, d_max);
                 const float d_alpha = max(1.0 / out_hist_len, 0.085);
-                out_diff = mix(h_d_clamped, cur_diff_clean, d_alpha);
+                out_diff = pt_tm_inv(mix(h_d_clamped, cur_diff_tm, d_alpha));
 
                 // 2. Parallax Virtual-Hit Reprojection for Glossy Specular Reflections!
                 // Smooth mirrors reproject virtual reflection point `P_virt`; rough stone blends to surface.
@@ -308,17 +313,15 @@ void main() {
                     }
                 }
                 if (spec_skipped && s_wsum <= 0.0) {
-                    // Workgroup-uniform 8x8 skipped tile interior: hold reprojected specular
-                    // radiance & hit distance cleanly with zero decay toward black!
                     out_spec = h_spec;
                     cur_hit_t = h_spec_hit;
                 } else {
-                    const float s_box = mix(2.6, 2.0, gloss_c);
-                    const vec3 s_min = max(s_mean - s_std * s_box, vec3(0.0));
-                    const vec3 s_max = s_mean + s_std * s_box + vec3(0.02);
-                    const vec3 h_s_clamped = clamp(h_spec, s_min, s_max);
+                    const float s_box = mix(2.4, 1.9, gloss_c);
+                    const vec3 s_min = max(s_mean_tm - s_std_tm * s_box, vec3(0.0));
+                    const vec3 s_max = s_mean_tm + s_std_tm * s_box + vec3(0.018);
+                    const vec3 h_s_clamped = clamp(pt_tm_fwd(h_spec), s_min, s_max);
                     const float spec_alpha = spec_skipped ? 0.055 : mix(0.075, 0.16, gloss_c);
-                    out_spec = mix(h_s_clamped, cur_spec, spec_alpha);
+                    out_spec = pt_tm_inv(mix(h_s_clamped, cur_spec_tm, spec_alpha));
                     if (spec_skipped && cur_hit_t <= 0.0) {
                         cur_hit_t = h_spec_hit;
                     }

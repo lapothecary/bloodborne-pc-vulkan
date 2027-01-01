@@ -182,8 +182,8 @@ void main() {
         return;
     }
 
-    const vec3 g0_rgb = textureLod(sampler2D(tex_g0, samp_linear), uv, 0.0).rgb;
-    const vec3 g2_rgb = textureLod(sampler2D(tex_g2, samp_linear), uv, 0.0).rgb;
+    const vec3 g0_rgb = textureLod(sampler2D(tex_g0, samp_point), uv, 0.0).rgb;
+    const vec3 g2_rgb = textureLod(sampler2D(tex_g2, samp_point), uv, 0.0).rgb;
     const vec3 F0 = g0_rgb * g0_rgb;
     const vec3 diff_albedo = max(g2_rgb * max(vec3(1.0) - F0, vec3(0.0)), vec3(0.0));
 

@@ -311,6 +311,91 @@ def get_suite(suite_name: str) -> list[BenchStep]:
                 settle_s=3.0,
             ),
         ]
+    if suite_name == "spec_debug":
+        return [
+            BenchStep(
+                "01_pt_spec_xray",
+                {
+                    "rt_preset": "path_high",
+                    "upscaler": "off",
+                    "preset": "0",
+                    "dlss_rr": "0",
+                    "jitter": "0",
+                    "pt_reset": "1",
+                    "pt_debug": "3",
+                    "rt_refl_debug": "0",
+                },
+                settle_s=3.0,
+            ),
+            BenchStep(
+                "02_pt_diff_xray",
+                {
+                    "rt_preset": "path_high",
+                    "upscaler": "off",
+                    "preset": "0",
+                    "dlss_rr": "0",
+                    "jitter": "0",
+                    "pt_debug": "2",
+                    "rt_refl_debug": "0",
+                },
+                settle_s=2.5,
+            ),
+            BenchStep(
+                "03_pt_final_dlaa_rr",
+                {
+                    "rt_preset": "path_high",
+                    "upscaler": "dlss",
+                    "preset": "0",
+                    "dlss_rr": "1",
+                    "dlss_rr_preset": "4",
+                    "jitter": "1",
+                    "pt_debug": "0",
+                    "rt_refl_debug": "0",
+                },
+                settle_s=3.0,
+            ),
+            BenchStep(
+                "04_pt_final_balanced_rr",
+                {
+                    "rt_preset": "path_high",
+                    "upscaler": "dlss",
+                    "preset": "2",
+                    "dlss_rr": "1",
+                    "dlss_rr_preset": "4",
+                    "jitter": "1",
+                    "pt_debug": "0",
+                    "rt_refl_debug": "0",
+                },
+                settle_s=3.0,
+            ),
+            BenchStep(
+                "05_hybrid_refl_xray",
+                {
+                    "rt_preset": "hybrid_high",
+                    "upscaler": "off",
+                    "preset": "0",
+                    "dlss_rr": "0",
+                    "jitter": "0",
+                    "pt_debug": "0",
+                    "rt_refl_debug": "2",
+                },
+                settle_s=3.0,
+            ),
+            BenchStep(
+                "06_hybrid_final_dlaa_rr",
+                {
+                    "rt_preset": "hybrid_high",
+                    "upscaler": "dlss",
+                    "preset": "0",
+                    "dlss_rr": "1",
+                    "dlss_rr_preset": "4",
+                    "jitter": "1",
+                    "pt_debug": "0",
+                    "rt_refl_debug": "0",
+                },
+                settle_s=3.0,
+            ),
+        ]
     raise SystemExit(f"Unknown suite: {suite_name}")
 
 
@@ -479,6 +564,7 @@ def cleanup_processes() -> None:
     subprocess.run(["pkill", "-9", "-x", "bb-vulkan"], check=False, stderr=subprocess.DEVNULL)
     subprocess.run(["pkill", "-9", "-x", "gamescope"], check=False, stderr=subprocess.DEVNULL)
     subprocess.run(["pkill", "-9", "-x", "gamescope.real"], check=False, stderr=subprocess.DEVNULL)
+    subprocess.run(["pkill", "-9", "-x", "gamescope-wl"], check=False, stderr=subprocess.DEVNULL)
 
 
 def main() -> int:
@@ -486,7 +572,7 @@ def main() -> int:
     ap.add_argument(
         "--suite",
         default="batch1_cal",
-        choices=["batch1_cal", "rr_atrous", "vanilla_vs_pt", "sky_cal", "cross_vendor_audit"],
+        choices=["batch1_cal", "rr_atrous", "vanilla_vs_pt", "sky_cal", "cross_vendor_audit", "spec_debug"],
     )
     ap.add_argument(
         "--mode",
@@ -522,6 +608,11 @@ def main() -> int:
     # leak into `bbport.ini` when `quit=1` triggers graceful shutdown save.
     ini_path = REPO_ROOT / "bbport.ini"
     ini_backup = ini_path.read_bytes() if ini_path.exists() else None
+    if ini_backup is not None and args.mode != "cap170_fg":
+        # Disable Frame Generation during headless quiet/perf runs (restored byte-for-byte in finally).
+        ini_text = ini_backup.decode("utf-8", errors="replace")
+        ini_text = re.sub(r"(?m)^frame_generation=.*$", "frame_generation=off", ini_text)
+        ini_path.write_text(ini_text, encoding="utf-8")
 
     env = os.environ.copy()
     env.update(

@@ -26,6 +26,7 @@ const uint kPtFlagSkipRayQuery     = 1u << 10u;
 const uint kPtFlagCutoutOpaque     = 1u << 11u;
 const uint kPtFlagHasObjMotion     = 1u << 12u;
 const uint kPtFlagDebugSourceTag   = 1u << 13u;
+const uint kPtFlagHasFullHdr       = 1u << 14u;
 
 const uint kGiSampleFlagValid   = 1u << 0u;
 const uint kGiSampleFlagSkyMiss = 1u << 1u;
@@ -63,6 +64,17 @@ vec3 pt_safe_normalize(vec3 v) {
 
 float pt_luma(vec3 c) {
     return dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Karis/Reinhard luminance tone-map for firefly-safe temporal variance clamping & blending.
+vec3 pt_tm_fwd(vec3 c) {
+    const vec3 p = max(c, vec3(0.0));
+    return p / (1.0 + pt_luma(p));
+}
+
+vec3 pt_tm_inv(vec3 c) {
+    const vec3 p = max(c, vec3(0.0));
+    return p / max(1.0 - pt_luma(p), 0.035);
 }
 
 uint pt_pcg(inout uint state) {

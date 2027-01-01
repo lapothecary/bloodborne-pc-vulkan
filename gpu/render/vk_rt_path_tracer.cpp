@@ -609,8 +609,8 @@ bool VkPathTracerPass::EnsureInitialized() {
     }};
     trace_set0_dsl_ = make_dsl(b_tr.data(), static_cast<u32>(b_tr.size()));
 
-    // Specular Trace Set 0 (16 bindings: 0..15; read-only HashGrid, runs before Diffuse!)
-    const std::array<vk::DescriptorSetLayoutBinding, 16> b_sp{{
+    // Specular Trace Set 0 (18 bindings: 0..17; read-only HashGrid + full-res HDR screen reuse!)
+    const std::array<vk::DescriptorSetLayoutBinding, 18> b_sp{{
         {0u, vk::DescriptorType::eAccelerationStructureKHR, 1u, cs},
         {1u, vk::DescriptorType::eStorageBuffer, 1u, cs},
         {2u, vk::DescriptorType::eStorageBuffer, 1u, cs},
@@ -627,6 +627,8 @@ bool VkPathTracerPass::EnsureInitialized() {
         {13u, vk::DescriptorType::eStorageBuffer, 1u, cs},
         {14u, vk::DescriptorType::eStorageImage, 1u, cs},
         {15u, vk::DescriptorType::eStorageBuffer, 1u, cs},
+        {16u, vk::DescriptorType::eSampledImage, 1u, cs},
+        {17u, vk::DescriptorType::eSampler, 1u, cs},
     }};
     spec_trace_set0_dsl_ = make_dsl(b_sp.data(), static_cast<u32>(b_sp.size()));
 
@@ -713,9 +715,9 @@ bool VkPathTracerPass::EnsureInitialized() {
         {vk::DescriptorType::eAccelerationStructureKHR, kFramesInFlight * 3u},
         {vk::DescriptorType::eUniformBuffer, kFramesInFlight * 8u},
         {vk::DescriptorType::eStorageBuffer, kFramesInFlight * 26u},
-        {vk::DescriptorType::eSampledImage, kFramesInFlight * 52u},
+        {vk::DescriptorType::eSampledImage, kFramesInFlight * 54u},
         {vk::DescriptorType::eStorageImage, kFramesInFlight * 12u},
-        {vk::DescriptorType::eSampler, kFramesInFlight * 16u},
+        {vk::DescriptorType::eSampler, kFramesInFlight * 18u},
     }};
     auto [pr, pool] = dev.createDescriptorPoolUnique({
         .maxSets = max_sets,
@@ -1089,6 +1091,9 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     const bool has_obj_mv = bool(in.obj_motion_view);
     if (has_obj_mv) flags |= kRtPtFlagHasObjMotion;
     if (in.debug_mode == 5) flags |= kRtPtFlagDebugSourceTag;
+    const vk::Image hdr_vk_img = use_proxy ? proxy_img : hdr_image.GetImage();
+    const bool has_full_hdr = bool(hdr_vk_img) && bool(hdr_view);
+    if (has_full_hdr) flags |= kRtPtFlagHasFullHdr;
 
     RtPathTracerUbo ubo{};
     std::memcpy(ubo.cur_inv_view_row0, &in.cam.inv_view[0], 16u);
@@ -1208,8 +1213,11 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     const vk::DescriptorImageInfo obj_mv_ii{
         VK_NULL_HANDLE, has_obj_mv ? in.obj_motion_view : *gbuf_hist_[cur_h].view,
         has_obj_mv ? in.obj_motion_layout : vk::ImageLayout::eShaderReadOnlyOptimal};
+    const vk::DescriptorImageInfo full_hdr_ii{
+        VK_NULL_HANDLE, has_full_hdr ? hdr_view : *dummy_rgba_img_.view,
+        vk::ImageLayout::eShaderReadOnlyOptimal};
 
-    std::array<vk::WriteDescriptorSet, 104> ws{};
+    std::array<vk::WriteDescriptorSet, 106> ws{};
     u32 wn = 0u;
     auto push_as = [&](vk::DescriptorSet ds, u32 b) {
         ws[wn++] = {.pNext = &tlas_as, .dstSet = ds, .dstBinding = b, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eAccelerationStructureKHR};
@@ -1259,6 +1267,8 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     push_buf(slot.spec_trace_set0, 13u, vk::DescriptorType::eStorageBuffer, &hg_res_bi);
     push_img(slot.spec_trace_set0, 14u, vk::DescriptorType::eStorageImage, &rspec_g);
     push_buf(slot.spec_trace_set0, 15u, vk::DescriptorType::eStorageBuffer, &st_spec_bi);
+    push_img(slot.spec_trace_set0, 16u, vk::DescriptorType::eSampledImage, &full_hdr_ii);
+    push_img(slot.spec_trace_set0, 17u, vk::DescriptorType::eSampler, &sl_ii);
 
     // Pass 2: ReSTIR GI Temporal (7)
     push_buf(slot.restir_temp_set0, 0u, vk::DescriptorType::eUniformBuffer, &ubo_bi);
@@ -1311,9 +1321,9 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
 
     static const u32 rr_atrous_env = []() -> u32 {
         const char* env = std::getenv("BB_PT_RR_ATROUS");
-        if (env && env[0] == '3') return 3u;
+        if (env && env[0] == '1') return 1u;
         if (env && env[0] == '0') return 0u;
-        return 1u;
+        return 3u;
     }();
     const bool rr_light_atrous = BbStats::dlss_rr_active.load(std::memory_order_relaxed) &&
                                  in.debug_mode <= 1;
@@ -1450,6 +1460,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     }
 
     scheduler_.Record([qpool, st_h, hg_keys_h, need_prime, res_w_h, res_h_h, res_h_sz, num_atrous,
+                       has_full_hdr, hdr_vk_img,
                        rdiff_img, rspec_img, dping_img, sping_img, dh_cur_img, dh_prv_img,
                        sh_cur_img, sh_prv_img, gb_cur_img, gb_prv_img, rdiff_old, rspec_old,
                        dping_old, sping_old, dh_cur_old, sh_cur_old, gb_cur_old, tr_p, tr_pl,
@@ -1509,10 +1520,25 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
         if (qpool) cmd.writeTimestamp2(cs_st, qpool, 1u);
 
         // Single merged barrier feeds BOTH ReSTIR Temporal (gb_cur, gi_res_work) AND Specular
-        // Tracer (hg_keys RAW) -> eliminates an extra full GPU compute drain barrier!
-        const vk::ImageMemoryBarrier2 b1_img =
-            MakeImgBarrier(gb_cur_img, vk::ImageLayout::eGeneral,
-                           vk::ImageLayout::eShaderReadOnlyOptimal, cs_st | fs_st, cs_rd);
+        // Tracer (hg_keys RAW + full-res pre-PT HDR read) -> ZERO extra barrier, ZERO VRAM copy!
+        std::array<vk::ImageMemoryBarrier2, 2> b1_imgs{};
+        u32 n_b1 = 0u;
+        b1_imgs[n_b1++] = MakeImgBarrier(gb_cur_img, vk::ImageLayout::eGeneral,
+                                         vk::ImageLayout::eShaderReadOnlyOptimal, cs_st | fs_st, cs_rd);
+        if (has_full_hdr) {
+            b1_imgs[n_b1++] = {
+                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .dstStageMask = cs_st,
+                .dstAccessMask = cs_rd,
+                .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = hdr_vk_img,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u},
+            };
+        }
         const std::array<vk::BufferMemoryBarrier2, 2> bb1{{
             {.srcStageMask = cs_st, .srcAccessMask = cs_wr, .dstStageMask = cs_st, .dstAccessMask = ssbo_rw, .buffer = res_w_h, .offset = 0u, .size = VK_WHOLE_SIZE},
             {.srcStageMask = cs_st, .srcAccessMask = cs_wr, .dstStageMask = cs_st, .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead, .buffer = hg_keys_h, .offset = 0u, .size = VK_WHOLE_SIZE},
@@ -1520,8 +1546,8 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
         cmd.pipelineBarrier2({
             .bufferMemoryBarrierCount = static_cast<u32>(bb1.size()),
             .pBufferMemoryBarriers = bb1.data(),
-            .imageMemoryBarrierCount = 1u,
-            .pImageMemoryBarriers = &b1_img,
+            .imageMemoryBarrierCount = n_b1,
+            .pImageMemoryBarriers = b1_imgs.data(),
         });
 
         // Pass 2 + Overlapped Specular Trace: 100% disjoint writes -> ZERO barrier between them!
@@ -1536,11 +1562,26 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
         cmd.dispatch(gx, gy, 1u);
         if (qpool) cmd.writeTimestamp2(cs_st, qpool, 3u);
 
-        const std::array<vk::ImageMemoryBarrier2, 2> b2_imgs{{
-            MakeImgBarrier(rdiff_img, rdiff_old, vk::ImageLayout::eGeneral, cs_st, cs_wr),
-            MakeImgBarrier(rspec_img, vk::ImageLayout::eGeneral,
-                           vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd),
-        }};
+        std::array<vk::ImageMemoryBarrier2, 3> b2_imgs{};
+        u32 n_b2 = 0u;
+        b2_imgs[n_b2++] = MakeImgBarrier(rdiff_img, rdiff_old, vk::ImageLayout::eGeneral, cs_st, cs_wr);
+        b2_imgs[n_b2++] = MakeImgBarrier(rspec_img, vk::ImageLayout::eGeneral,
+                                         vk::ImageLayout::eShaderReadOnlyOptimal, cs_st, cs_rd);
+        if (has_full_hdr) {
+            b2_imgs[n_b2++] = {
+                .srcStageMask = cs_st,
+                .srcAccessMask = {},
+                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
+                                 vk::AccessFlagBits2::eColorAttachmentWrite,
+                .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = hdr_vk_img,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u},
+            };
+        }
         const std::array<vk::BufferMemoryBarrier2, 2> bb2{{
             {.srcStageMask = cs_st, .srcAccessMask = cs_wr, .dstStageMask = cs_st, .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead, .buffer = res_w_h, .offset = 0u, .size = VK_WHOLE_SIZE},
             {.srcStageMask = cs_st, .srcAccessMask = vk::AccessFlagBits2::eShaderStorageRead, .dstStageMask = cs_st, .dstAccessMask = cs_wr, .buffer = res_h_h, .offset = 0u, .size = VK_WHOLE_SIZE},
@@ -1548,7 +1589,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
         cmd.pipelineBarrier2({
             .bufferMemoryBarrierCount = static_cast<u32>(bb2.size()),
             .pBufferMemoryBarriers = bb2.data(),
-            .imageMemoryBarrierCount = static_cast<u32>(b2_imgs.size()),
+            .imageMemoryBarrierCount = n_b2,
             .pImageMemoryBarriers = b2_imgs.data(),
         });
 
@@ -2180,7 +2221,7 @@ VkPathTracerPass::SelfTestReport VkPathTracerPass::RunGpuSelfTest() {
         const vk::DescriptorImageInfo gb_cr{VK_NULL_HANDLE, *gbuf_hist_[cur_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
         const vk::DescriptorImageInfo gb_pr{VK_NULL_HANDLE, *gbuf_hist_[prev_h].view, vk::ImageLayout::eShaderReadOnlyOptimal};
 
-        std::array<vk::WriteDescriptorSet, 84> ws{};
+        std::array<vk::WriteDescriptorSet, 86> ws{};
         u32 wn = 0u;
         auto pb = [&](vk::DescriptorSet ds, u32 b, vk::DescriptorType dt, const vk::DescriptorBufferInfo* bi) {
             ws[wn++] = {.dstSet = ds, .dstBinding = b, .descriptorCount = 1u, .descriptorType = dt, .pBufferInfo = bi};
@@ -2224,6 +2265,8 @@ VkPathTracerPass::SelfTestReport VkPathTracerPass::RunGpuSelfTest() {
         pb(slot.spec_trace_set0, 13u, vk::DescriptorType::eStorageBuffer, &hgr_bi);
         pi(slot.spec_trace_set0, 14u, vk::DescriptorType::eStorageImage, &rs_g);
         pb(slot.spec_trace_set0, 15u, vk::DescriptorType::eStorageBuffer, &st_spec_bi);
+        pi(slot.spec_trace_set0, 16u, vk::DescriptorType::eSampledImage, &g0_i);
+        pi(slot.spec_trace_set0, 17u, vk::DescriptorType::eSampler, &sl_i);
 
         pb(slot.restir_temp_set0, 0u, vk::DescriptorType::eUniformBuffer, &u_bi);
         pi(slot.restir_temp_set0, 1u, vk::DescriptorType::eSampledImage, &gb_cr);

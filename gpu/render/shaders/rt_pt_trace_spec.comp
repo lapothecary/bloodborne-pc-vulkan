@@ -100,6 +100,8 @@ layout(set = 0, binding = 14, rgba16f) uniform writeonly image2D dst_raw_spec;
 layout(set = 0, binding = 15, std430) buffer RtPtSpecStatsBuf {
     uint counters[8]; // [0]=spec_rays, [1]=spec_hash_hits, [2]=spec_sh2
 } spec_stats_buf;
+layout(set = 0, binding = 16) uniform texture2D tex_full_hdr;
+layout(set = 0, binding = 17) uniform sampler samp_linear;
 
 layout(set = 2, binding = 0) uniform texture2D g_bindless_textures[];
 layout(set = 2, binding = 1) uniform sampler g_bindless_samplers[];
@@ -128,6 +130,21 @@ vec3 view_to_world_pos(vec3 pos_v) {
     return vec3(dot(u.cur_inv_view_row0, pv),
                 dot(u.cur_inv_view_row1, pv),
                 dot(u.cur_inv_view_row2, pv));
+}
+
+bool project_world_to_cur_uvz(vec3 pos_w, out vec2 out_uv, out float out_z) {
+    const vec4 pw = vec4(pos_w, 1.0);
+    const vec3 pv = vec3(dot(u.cur_view_row0, pw),
+                         dot(u.cur_view_row1, pw),
+                         dot(u.cur_view_row2, pw));
+    out_z = pv.z;
+    if (pv.z <= 0.05) {
+        out_uv = vec2(-1.0);
+        return false;
+    }
+    const vec2 ndc = vec2(pv.x * u.cur_proj.x, pv.y * u.cur_proj.y) / pv.z;
+    out_uv = ndc * 0.5 + 0.5 + u.jitter_inv_half.xy;
+    return all(greaterThanEqual(out_uv, vec2(0.015))) && all(lessThanEqual(out_uv, vec2(0.985)));
 }
 
 vec3 xform_inst_pos(RtTlasInstEntry inst, vec3 p) {
@@ -168,13 +185,40 @@ void read_zone_lighting(uint lset, out vec3 L0_dir, out vec3 D0_col, out vec3 fo
     }
 }
 
-vec3 reconstruct_geo_normal(vec2 uv, float dc, float zc, vec3 P_ws, vec3 V_ws, vec3 N_bump) {
+// Combined geometric macro-normal + Tokuyoshi/Kaplanyan Specular AA normal-variance filter:
+// Smooth puddles (`var_n ~ 0`) stay razor sharp (`N_ray = N_bump`); high-frequency cobblestone
+// normal edges (`var_n` high) filter `N_ray` and widen `alpha_eff` slightly to eliminate glitter!
+void analyze_surface_normals(vec2 uv, float dc, float zc, vec3 P_ws, vec3 V_ws, vec3 N_bump,
+                             out vec3 out_N_geo, out vec3 out_N_ray, out float out_var_n) {
     const vec2 du = vec2(u.prev_jitter_inv_full.z, 0.0);
     const vec2 dv = vec2(0.0, u.prev_jitter_inv_full.w);
     const float dr = textureLod(sampler2D(tex_depth, samp_point), uv + du, 0.0).r;
     const float dl = textureLod(sampler2D(tex_depth, samp_point), uv - du, 0.0).r;
     const float dd = textureLod(sampler2D(tex_depth, samp_point), uv + dv, 0.0).r;
     const float dt = textureLod(sampler2D(tex_depth, samp_point), uv - dv, 0.0).r;
+
+    vec3 n_sum = N_bump;
+    float n_cnt = 1.0;
+    const float d_tol = max(abs(dc) * 0.004, 0.0005);
+    if (dr > 0.0 && dr < 0.99995 && abs(dr - dc) <= d_tol) {
+        n_sum += pt_safe_normalize(textureLod(sampler2D(tex_normal, samp_point), uv + du, 0.0).rgb * 2.0 - 1.0);
+        n_cnt += 1.0;
+    }
+    if (dl > 0.0 && dl < 0.99995 && abs(dl - dc) <= d_tol) {
+        n_sum += pt_safe_normalize(textureLod(sampler2D(tex_normal, samp_point), uv - du, 0.0).rgb * 2.0 - 1.0);
+        n_cnt += 1.0;
+    }
+    if (dd > 0.0 && dd < 0.99995 && abs(dd - dc) <= d_tol) {
+        n_sum += pt_safe_normalize(textureLod(sampler2D(tex_normal, samp_point), uv + dv, 0.0).rgb * 2.0 - 1.0);
+        n_cnt += 1.0;
+    }
+    if (dt > 0.0 && dt < 0.99995 && abs(dt - dc) <= d_tol) {
+        n_sum += pt_safe_normalize(textureLod(sampler2D(tex_normal, samp_point), uv - dv, 0.0).rgb * 2.0 - 1.0);
+        n_cnt += 1.0;
+    }
+    const vec3 n_avg = n_sum / n_cnt;
+    out_var_n = clamp(1.0 - dot(n_avg, n_avg), 0.0, 0.45);
+    out_N_ray = pt_safe_normalize(mix(N_bump, pt_safe_normalize(n_avg), clamp(out_var_n * 1.6, 0.0, 0.65)));
 
     const bool vr = (dr > 0.0 && dr < 0.99995);
     const bool vl = (dl > 0.0 && dl < 0.99995);
@@ -185,13 +229,15 @@ vec3 reconstruct_geo_normal(vec2 uv, float dc, float zc, vec3 P_ws, vec3 V_ws, v
     const float dx = use_r ? dr : dl;
     const float dy = use_d ? dd : dt;
     if (!(dx > 0.0 && dx < 0.99995 && dy > 0.0 && dy < 0.99995)) {
-        return N_bump;
+        out_N_geo = out_N_ray;
+        return;
     }
     const float zx = safe_linear_z(dx);
     const float zy = safe_linear_z(dy);
     const float max_dz = max(zc * 0.035, 0.06);
     if (abs(zx - zc) > max_dz || abs(zy - zc) > max_dz) {
-        return N_bump;
+        out_N_geo = out_N_ray;
+        return;
     }
     const vec2 uv_x = use_r ? (uv + du) : (uv - du);
     const vec2 uv_y = use_d ? (uv + dv) : (uv - dv);
@@ -204,13 +250,14 @@ vec3 reconstruct_geo_normal(vec2 uv, float dc, float zc, vec3 P_ws, vec3 V_ws, v
     const vec3 c = cross(e1, e2);
     const float cl2 = dot(c, c);
     if (cl2 <= 1e-12) {
-        return N_bump;
+        out_N_geo = out_N_ray;
+        return;
     }
     vec3 ng = c * inversesqrt(cl2);
     if (dot(ng, V_ws) < 0.0) {
         ng = -ng;
     }
-    return (dot(ng, N_bump) < 0.20) ? N_bump : ng;
+    out_N_geo = (dot(ng, out_N_ray) < 0.28) ? out_N_ray : ng;
 }
 
 vec3 clamp_above_geo(vec3 dir, vec3 N_geo, float min_nd) {
@@ -253,7 +300,7 @@ bool candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, float 
 
 void eval_spec_hit_material(uint custom_idx, uint prim_id, vec2 bary_uv, vec3 ray_dir, float hit_t,
                             float rough, out vec3 out_n_hit, out vec3 out_albedo,
-                            out vec3 out_emissive) {
+                            out vec3 out_emissive, out bool out_hit_backface) {
     const RtInstanceMeta m = metas[custom_idx];
     const RtTlasInstEntry inst = instances[custom_idx];
     const uvec3 idx = rt_fetch_tri_indices(m, prim_id);
@@ -263,7 +310,8 @@ void eval_spec_hit_material(uint custom_idx, uint prim_id, vec2 bary_uv, vec3 ra
     const vec3 p1 = xform_inst_pos(inst, rt_fetch_vtx_pos(m, idx.y));
     const vec3 p2 = xform_inst_pos(inst, rt_fetch_vtx_pos(m, idx.z));
     vec3 n_hit = pt_safe_normalize(cross(p1 - p0, p2 - p0));
-    if (dot(n_hit, -ray_dir) < 0.0) {
+    out_hit_backface = (dot(n_hit, -ray_dir) < 0.0);
+    if (out_hit_backface) {
         n_hit = -n_hit;
     }
     out_n_hit = n_hit;
@@ -313,7 +361,11 @@ void eval_spec_hit_material(uint custom_idx, uint prim_id, vec2 bary_uv, vec3 ra
 
 vec3 shade_spec_hit(vec3 P_hit, vec3 N_hit, vec3 ray_dir, float hit_t, vec3 raw_albedo,
                     vec3 emissive_hit, vec3 L0_dir, vec3 D0_col, vec3 fog_sky_col,
-                    vec3 cam_pos, bool allow_shadow_ray) {
+                    vec3 cam_pos, bool allow_shadow_ray, bool hit_backface) {
+    // Reject ultra-close backface self-hits inside animated skinned/cloth meshes (matches Diffuse PT).
+    if (hit_backface && hit_t < 0.30) {
+        return vec3(0.0);
+    }
     const vec3 bounce_alb = pt_calibrate_bounce_albedo(raw_albedo);
 
     vec3 direct = vec3(0.0);
@@ -472,7 +524,10 @@ void main() {
     const bool in_bounds = (px.x < u.dims.x && px.y < u.dims.y);
     const vec2 uv = (vec2(px) + 0.5) * u.jitter_inv_half.zw;
     const uint frame_idx = u.params0.y;
-    const uint wg_parity = (gl_WorkGroupID.x ^ gl_WorkGroupID.y ^ frame_idx) & 1u;
+    // Pixel-level 2x2 checkerboard ONLY for Low preset (`do_spec_checker`): every skipped pixel
+    // has 4 direct 1-px traced neighbors -> zero 16-px horizontal striping during camera pan!
+    // Medium & High trace 100% of glossy pixels every frame cleanly.
+    const uint px_parity = (px.x ^ px.y ^ frame_idx) & 1u;
     const bool do_spec_checker = ((u.params0.x & kPtFlagCheckerSpec) != 0u);
 
     bool trace_me = false;
@@ -514,13 +569,7 @@ void main() {
                 const float f_spec_peak =
                     f0_peak * f0_peak + (1.0 - f0_peak * f0_peak) * fres_est * (gloss_x * gloss_x);
                 const bool glossy_enough = (f_spec_peak >= 0.018);
-                // Sharp wet cobblestones, puddles, armor, metal gates, and grazing highlights trace
-                // 100% full-rate every frame; wide rough/satin stone/brick/cloth (`gloss < 0.52`,
-                // `f_spec < 0.14`) uses workgroup-uniform 8x8 temporal reuse so matte tiles exit early.
-                const bool full_rate_gloss = (gloss_x >= 0.52) || (f_spec_peak >= 0.14);
-                const bool want_trace =
-                    glossy_enough && (do_spec_checker ? (wg_parity == 0u)
-                                                      : (full_rate_gloss || wg_parity == 0u));
+                const bool want_trace = glossy_enough && (!do_spec_checker || (px_parity == 0u));
 
                 if (want_trace) {
                     trace_me = true;
@@ -566,22 +615,34 @@ void main() {
     barrier();
 
     if (trace_me) {
-        const vec3 N_geo = reconstruct_geo_normal(uv, d_c, z_c, P_ws, V_ws, N_ws);
+        vec3 N_geo, N_ray;
+        float var_n;
+        analyze_surface_normals(uv, d_c, z_c, P_ws, V_ws, N_ws, N_geo, N_ray, var_n);
         vec3 L0_dir, D0_col, fog_sky_col;
         read_zone_lighting(lset, L0_dir, D0_col, fog_sky_col);
 
         const float abs_ndv = clamp(abs(dot(N_geo, V_ws)), 0.0, 1.0);
-        const float graze_mul = mix(2.0, 1.0, smoothstep(0.10, 0.45, abs_ndv));
-        const float bias = max(0.030, z_c * 0.0028) * graze_mul;
+        const float graze_mul = mix(1.8, 1.0, smoothstep(0.10, 0.45, abs_ndv));
+        const float bias = clamp(max(0.032, z_c * 0.0045) * graze_mul, 0.032, 0.16);
         const vec3 P_orig = P_ws + N_geo * bias;
 
         const float rough = clamp(1.0 - gloss_x, 0.03, 0.94);
-        const float alpha = clamp(rough * rough, 0.0025, 0.65);
+        // Physical glossy GGX + Tokuyoshi/Kaplanyan Specular AA + VNDF tail trim (matches Hybrid
+        // RT Reflections): sharp mirrors stay razor sharp while wet cobblestones lose salt-and-pepper
+        // grazing glitter!
+        const float alpha_eff = clamp(rough * rough * 0.52 + var_n * 0.08, 0.0012, 0.24);
         const vec2 xi_s = pt_blue_noise_2d(px, frame_idx, 7u);
-        const vec3 H_ws = pt_sample_ggx_vndf(N_ws, V_ws, alpha, xi_s);
-        vec3 R_ws = reflect(-V_ws, H_ws);
-        if (dot(R_ws, N_geo) < 0.02) {
-            R_ws = clamp_above_geo(reflect(-V_ws, N_geo), N_geo, 0.04);
+        vec3 R_ws = pt_safe_normalize(reflect(-V_ws, N_ray));
+        if (alpha_eff > 0.012) {
+            const vec3 H_ws = pt_sample_ggx_vndf(N_ray, V_ws, alpha_eff, vec2(xi_s.x * 0.62, xi_s.y));
+            const vec3 R_ggx = pt_safe_normalize(reflect(-V_ws, H_ws));
+            if (dot(R_ggx, N_ray) > 0.02) {
+                R_ws = R_ggx;
+            }
+        }
+        const float r_dot_geo = dot(R_ws, N_geo);
+        if (r_dot_geo < 0.06) {
+            R_ws = pt_safe_normalize(R_ws + N_geo * (0.06 - r_dot_geo));
         }
         atomicAdd(sh_cnt[0], 1u);
 
@@ -594,14 +655,58 @@ void main() {
             mix(max(u.tunings0.x, 96.0), 32.0, smoothstep(0.30, 0.70, rough));
         if (trace_spec_ray(P_orig, R_ws, spec_max_t, s_t, s_ci, s_pi, s_bary)) {
             const vec3 P_hit = P_orig + R_ws * s_t;
-            vec3 N_hit, alb_hit, em_hit;
-            eval_spec_hit_material(s_ci, s_pi, s_bary, R_ws, s_t, rough, N_hit, alb_hit, em_hit);
-            const vec3 hit_col = shade_spec_hit(
-                P_hit, N_hit, R_ws, s_t, alb_hit, em_hit,
-                L0_dir, D0_col, fog_sky_col, cam_pos, gloss_x >= 0.45);
-            spec_rad = pt_compress_firefly(
-                hit_col + eval_spec_bulb_glints(P_ws, R_ws, s_t, rough), u.tunings1.y);
-            spec_hit_t = s_t;
+            bool reused_scr = false;
+            // Smart Screen-Space HDR Reuse for glossy hits (`gloss >= 0.45`): samples full-res
+            // pre-PT HDR (exact shadowed Direct Moon, ReSTIR DI, live torches/bonfires, normal
+            // maps) + HashGrid indirect fill -> sharper puddles & fewer BDA/Bindless stalls!
+            if ((u.params0.x & kPtFlagHasFullHdr) != 0u && gloss_x >= 0.45) {
+                vec2 p_uv;
+                float p_z;
+                if (project_world_to_cur_uvz(P_hit, p_uv, p_z)) {
+                    const float sd = textureLod(sampler2D(tex_depth, samp_point), p_uv, 0.0).r;
+                    if (sd > 0.0 && sd < 0.99995) {
+                        const float sz = safe_linear_z(sd);
+                        if (abs(sz - p_z) <= max(0.045 * p_z, 0.18)) {
+                            const vec3 sn_raw =
+                                textureLod(sampler2D(tex_normal, samp_point), p_uv, 0.0).rgb * 2.0 - 1.0;
+                            const vec3 sn = pt_safe_normalize(sn_raw);
+                            if (dot(sn, -R_ws) > -0.15) {
+                                vec3 scr_col = max(
+                                    textureLod(sampler2D(tex_full_hdr, samp_linear), p_uv, 0.0).rgb,
+                                    vec3(0.0));
+                                if ((u.params0.x & kPtFlagHasHashGridRead) != 0u) {
+                                    vec3 hg_rad;
+                                    uint hg_samp, hg_tier;
+                                    if (hg_query_radiance(P_hit, sn, cam_pos, u.params1.z,
+                                                          hg_rad, hg_samp, hg_tier)) {
+                                        atomicAdd(sh_cnt[1], 1u);
+                                        // Pre-PT HDR already carries direct+emissive; add subtle
+                                        // multi-bounce fill so shadowed walls reflect realistically.
+                                        scr_col += hg_rad * (clamp(u.tunings0.w, 0.0, 0.72) * 0.25);
+                                    }
+                                }
+                                spec_rad = pt_compress_firefly(
+                                    scr_col + eval_spec_bulb_glints(P_ws, R_ws, s_t, rough),
+                                    u.tunings1.y);
+                                spec_hit_t = s_t;
+                                reused_scr = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!reused_scr) {
+                vec3 N_hit, alb_hit, em_hit;
+                bool hit_backface = false;
+                eval_spec_hit_material(s_ci, s_pi, s_bary, R_ws, s_t, rough,
+                                       N_hit, alb_hit, em_hit, hit_backface);
+                const vec3 hit_col = shade_spec_hit(
+                    P_hit, N_hit, R_ws, s_t, alb_hit, em_hit,
+                    L0_dir, D0_col, fog_sky_col, cam_pos, gloss_x >= 0.45, hit_backface);
+                spec_rad = pt_compress_firefly(
+                    hit_col + eval_spec_bulb_glints(P_ws, R_ws, s_t, rough), u.tunings1.y);
+                spec_hit_t = s_t;
+            }
         } else {
             const vec3 sky_s = pt_eval_sky_dome(R_ws, L0_dir, D0_col, fog_sky_col,
                                                 u.tunings0.z * 1.65);

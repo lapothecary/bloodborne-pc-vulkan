@@ -155,6 +155,7 @@ void main() {
 
     vec3 acc_d = vec3(0.0);
     vec3 acc_s = vec3(0.0);
+    vec3 acc_n = vec3(0.0);
     float w_sum = 0.0;
     float best_score = 1e9;
     vec3 best_d = vec3(0.0);
@@ -189,11 +190,14 @@ void main() {
         const float w = bw[i] * w_z * nw;
         acc_d += vd * w;
         acc_s += vs * w;
+        acc_n += N_s * w;
         w_sum += w;
     }
 
     const vec3 diff_irrad = (w_sum > 1e-4) ? (acc_d / w_sum) : best_d;
     const vec3 spec_rad = (w_sum > 1e-4) ? (acc_s / w_sum) : best_s;
+    const float n_macro_l2 = dot(acc_n, acc_n);
+    const vec3 N_macro = (w_sum > 1e-4 && n_macro_l2 > 1e-8) ? (acc_n * inversesqrt(n_macro_l2)) : N_c;
 
     if (is_xray) {
         vec3 xcol = vec3(0.0);
@@ -250,15 +254,17 @@ void main() {
         ((pc.flags & kCompFlagHasSpecScale) != 0u)
             ? (float((pc.flags >> 16u) & 0xFFu) * 0.01)
             : 1.0;
-    // Full-res normal-map micro-relief modulation on upsampled specular lobes: restores crisp
-    // upward-facing moonlight catchlights on carved iron filigree, leather cloak folds, and wet
-    // cobblestones while staying strictly multiplicative (zero artificial light in dark caves).
+    // Full-res normal-map micro-relief modulation on both diffuse & specular upsampled lobes:
+    // restores crisp carved-stone, brick-mortar, iron-filigree, and cobblestone bevel contrast
+    // at native 1440p even inside full shadow where half-res diffuse GI has no sub-pixel normal!
+    const float diff_micro = clamp(1.0 + (N_c.y - N_macro.y) * 0.45, 0.70, 1.30);
     const vec3 R_full = reflect(-V_ws, N_c);
     const float r_up = clamp(R_full.y * 0.5 + 0.5, 0.0, 1.0);
     const float spec_micro = mix(0.62, 1.48, r_up * r_up);
     const float spec_micro_eff = mix(spec_micro, 1.0, spec_traced_w * 0.50);
     const vec3 eff_spec_rad = mix(diff_irrad * pc.bounce_intensity, spec_rad, spec_traced_w);
-    const vec3 diff_contrib = diff_albedo * (diff_irrad * pc.bounce_intensity + vec3(pc.dark_floor));
+    const vec3 diff_contrib =
+        diff_albedo * (diff_irrad * (pc.bounce_intensity * diff_micro) + vec3(pc.dark_floor));
     const vec3 spec_contrib = spec_fresnel * eff_spec_rad * (spec_scale * spec_micro_eff);
     const vec3 final_hdr = max((diff_contrib + spec_contrib) * dist_fade, vec3(0.0));
 

@@ -6093,6 +6093,10 @@ void PollAutobenchHarness() noexcept {
             s.dbg_rt_pt_atrous_override.store(std::atoi(v.c_str()), std::memory_order_relaxed);
         } else if (k == "pt_sh2") {
             s.dbg_rt_pt_sh2_mode.store(std::atoi(v.c_str()), std::memory_order_relaxed);
+        } else if (k == "pt_debug") {
+            BbSettings::SetRtPathTracerDebugMode(std::atoi(v.c_str()));
+        } else if (k == "rt_refl_debug") {
+            BbSettings::SetRtReflectionsDebugMode(std::atoi(v.c_str()));
         } else if (k == "snap_ab") {
             trigger_ab = (std::atoi(v.c_str()) != 0);
         } else if (k == "snap_gpu") {
