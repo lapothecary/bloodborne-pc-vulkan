@@ -1608,7 +1608,8 @@ inline void SetRtRestirDiDebugMode(int mode) noexcept {
 }
 /// Stage PT-4A: True whenever DLSS Ray Reconstruction should denoise+reconstruct the frame
 /// (requires DLSS/DLAA + DLSS-RR runtime + user toggle + any active HW RT/Path Tracing pass,
-/// and automatically yields during raw X-Ray debug views so diagnostic buffers stay untouched).
+/// and automatically yields during Split-Screen / X-Ray debug views so A/B seams and diagnostic
+/// buffers stay completely untouched).
 [[nodiscard]] inline bool EffectiveDlssRrActive() noexcept {
     const auto& s = Get();
     if (!s.dlss_rr_supported.load(std::memory_order_acquire) ||
@@ -1626,10 +1627,10 @@ inline void SetRtRestirDiDebugMode(int mode) noexcept {
         return false;
     }
     if (EffectiveRtBvhDebugMode() != 0 ||
-        (EffectiveRtPathTracerMode() > 0 && EffectiveRtPathTracerDebugMode() >= 2) ||
-        (EffectiveRtReflectionsMode() > 0 && EffectiveRtReflectionsDebugMode() >= 3) ||
+        (EffectiveRtPathTracerMode() > 0 && EffectiveRtPathTracerDebugMode() >= 1) ||
+        (EffectiveRtReflectionsMode() > 0 && EffectiveRtReflectionsDebugMode() >= 2) ||
         (EffectiveRtGiMode() > 0 && EffectiveRtGiDebugMode() >= 2) ||
-        (EffectiveRtRestirDiMode() > 0 && EffectiveRtRestirDiDebugMode() >= 2) ||
+        (EffectiveRtRestirDiMode() > 0 && EffectiveRtRestirDiDebugMode() >= 1) ||
         (EffectiveRtShadowsMode() > 0 && EffectiveRtShadowsDebugMode() >= 2) ||
         (EffectiveRtaoEnabled() && EffectiveRtaoDebugMode() >= 2)) {
         return false;

@@ -669,6 +669,7 @@ bool VkRtRadianceHashGrid::ExecuteScreenInject(VideoCore::Image* hdr_image, vk::
     dev.updateDescriptorSets(ws, {});
 
     scheduler_.EndRendering();
+    GpuProfiler::HudMarkPass(&scheduler_, BbStats::GpuSub_Def_Ssgi);
     if (!use_proxy) {
         runtime_.Transit(hdr_image, vk::ImageLayout::eShaderReadOnlyOptimal,
                          vk::PipelineStageFlagBits2::eComputeShader,

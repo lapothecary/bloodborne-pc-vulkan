@@ -4881,14 +4881,16 @@ void TemporalUpscaler::EnsureDlssRrGuideResources(u32 w, u32 h) {
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
         }));
     };
-    make_img(rr_diff_albedo_image, rr_diff_albedo_view, vk::Format::eR16G16B16A16Sfloat);
-    make_img(rr_spec_albedo_image, rr_spec_albedo_view, vk::Format::eR16G16B16A16Sfloat);
+    // Use 10-bit linear A2B10G10R10_UNORM for bounded [0,1] Diffuse & Specular Albedo guides
+    // (halves albedo VRAM & memory bandwidth vs RGBA16F with zero 8-bit dark-stone banding).
+    make_img(rr_diff_albedo_image, rr_diff_albedo_view, vk::Format::eA2B10G10R10UnormPack32);
+    make_img(rr_spec_albedo_image, rr_spec_albedo_view, vk::Format::eA2B10G10R10UnormPack32);
     make_img(rr_normal_rough_image, rr_normal_rough_view, vk::Format::eR16G16B16A16Sfloat);
     make_img(rr_spec_hit_image, rr_spec_hit_view, vk::Format::eR16Sfloat);
     rr_guides_w = w;
     rr_guides_h = h;
-    // 3 * RGBA16F (8 B/px) + 1 * R16F (2 B/px) = 26 B/px.
-    const u64 guide_bytes = u64(w) * u64(h) * 26ull;
+    // 2 * A2B10G10R10 (4 B/px) + 1 * RGBA16F (8 B/px) + 1 * R16F (2 B/px) = 18 B/px.
+    const u64 guide_bytes = u64(w) * u64(h) * 18ull;
     BbStats::dlss_rr_guide_vram_bytes.store(guide_bytes, std::memory_order_relaxed);
     std::printf("DLSS-RR: guide buffers %ux%u (%.1f MiB)\n", w, h,
                 double(guide_bytes) / (1024.0 * 1024.0));
@@ -4925,6 +4927,7 @@ void TemporalUpscaler::ReleaseDlssRrGuideResources(bool finish_gpu) {
     rr_guides_w = rr_guides_h = 0;
     rr_guides_ready = false;
     rr_guides_has_hit_dist = false;
+    rr_missed_guide_frames = 0;
     BbStats::dlss_rr_guide_vram_bytes.store(0ull, std::memory_order_relaxed);
     BbStats::dlss_rr_active.store(false, std::memory_order_relaxed);
 }
@@ -5114,6 +5117,11 @@ bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource
             rr_ok = dlss->CreateRrFeature(cmdbuf, rr_desc);
             dlss_rr_feature_live = rr_ok;
             reset = true;
+        } else if (dlss_sr_feature_live) {
+            // Release fallback SR feature once RR resumes after a transient missed-guide frame.
+            scheduler.WaitSubmittedWork();
+            dlss->ReleaseFeature();
+            dlss_sr_feature_live = false;
         }
         if (rr_ok) {
             Dlss::RrFrame rr_frame{};
@@ -5122,10 +5130,10 @@ bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource
             rr_frame.motion = {vk::Image(motion_image), *motion_view, vk::Format::eR16G16Sfloat,
                                vk::ImageAspectFlagBits::eColor, w, h};
             rr_frame.diffuse_albedo = {vk::Image(rr_diff_albedo_image), *rr_diff_albedo_view,
-                                       vk::Format::eR16G16B16A16Sfloat,
+                                       vk::Format::eA2B10G10R10UnormPack32,
                                        vk::ImageAspectFlagBits::eColor, w, h};
             rr_frame.specular_albedo = {vk::Image(rr_spec_albedo_image), *rr_spec_albedo_view,
-                                        vk::Format::eR16G16B16A16Sfloat,
+                                        vk::Format::eA2B10G10R10UnormPack32,
                                         vk::ImageAspectFlagBits::eColor, w, h};
             rr_frame.normals = {vk::Image(rr_normal_rough_image), *rr_normal_rough_view,
                                 vk::Format::eR16G16B16A16Sfloat,
@@ -5147,6 +5155,7 @@ bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource
             rr_ok = dlss->EvaluateRr(cmdbuf, rr_frame);
         }
         if (rr_ok) {
+            rr_missed_guide_frames = 0;
             BbStats::dlss_rr_active.store(true, std::memory_order_relaxed);
             BbStats::dlss_rr_preset_used.store(rr_preset, std::memory_order_relaxed);
             return true;
@@ -5159,10 +5168,16 @@ bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource
     } else {
         BbStats::dlss_rr_active.store(false, std::memory_order_relaxed);
         if (dlss_rr_feature_live) {
-            scheduler.WaitSubmittedWork();
-            dlss->ReleaseRrFeature();
-            dlss_rr_feature_live = false;
-            reset = true;
+            // Keep NGX RR alive across brief missed-guide frames (e.g. cutscene/fade transitions)
+            // when RR is still requested, avoiding GPU WaitIdle + destroy/recreate stutters.
+            const bool release_now = !WantsDlssRr() || (++rr_missed_guide_frames >= 30u);
+            if (release_now) {
+                scheduler.WaitSubmittedWork();
+                dlss->ReleaseRrFeature();
+                dlss_rr_feature_live = false;
+                rr_missed_guide_frames = 0;
+                reset = true;
+            }
         }
     }
 

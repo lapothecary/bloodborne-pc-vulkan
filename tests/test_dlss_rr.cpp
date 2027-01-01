@@ -119,9 +119,9 @@ int main() {
         vk::ImageAspectFlagBits::eDepth, img_dep, v_dep);
     const auto r_mv = make_img(vk::Format::eR16G16Sfloat, rw_usage,
                                vk::ImageAspectFlagBits::eColor, img_mv, v_mv);
-    const auto r_da = make_img(vk::Format::eR16G16B16A16Sfloat, rw_usage,
+    const auto r_da = make_img(vk::Format::eA2B10G10R10UnormPack32, rw_usage,
                                vk::ImageAspectFlagBits::eColor, img_da, v_da);
-    const auto r_sa = make_img(vk::Format::eR16G16B16A16Sfloat, rw_usage,
+    const auto r_sa = make_img(vk::Format::eA2B10G10R10UnormPack32, rw_usage,
                                vk::ImageAspectFlagBits::eColor, img_sa, v_sa);
     const auto r_nr = make_img(vk::Format::eR16G16B16A16Sfloat, rw_usage,
                                vk::ImageAspectFlagBits::eColor, img_nr, v_nr);

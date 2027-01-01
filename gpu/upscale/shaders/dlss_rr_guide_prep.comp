@@ -3,8 +3,8 @@
 // Stage PT-4A (v1.3.9-beta): NVIDIA DLSS 3.5 / 4 Ray Reconstruction G-Buffer Guide Prep.
 //
 // Converts Bloodborne's live full-render-res G-Buffer into 100% NVIDIA DLSS-RR spec guide buffers:
-//   - dst_diff_albedo  (RGBA16F linear): Diffuse Albedo (sky = 0.5, 0.5, 0.5 per §3.4.1)
-//   - dst_spec_albedo  (RGBA16F linear): EnvBRDFApprox2(F0, roughness^2, NoV) (sky = 0 per §3.4.2 & App.)
+//   - dst_diff_albedo  (RGB10A2 linear): Diffuse Albedo (sky = 0.5, 0.5, 0.5 per §3.4.1)
+//   - dst_spec_albedo  (RGB10A2 linear): EnvBRDFApprox2(F0, roughness^2, NoV) (sky = 0 per §3.4.2 & App.)
 //   - dst_normal_rough (RGBA16F packed): xyz = World Normal [-1,1], w = Linear Roughness (sky = 0 per §3.4.3-4)
 //   - dst_spec_hit     (R16F world m):   World-space Specular Hit Distance (sky = 65504.0 per §3.4.9)
 //
@@ -24,8 +24,8 @@ layout(set = 0, binding = 5) uniform texture2D tex_spec_hit;
 layout(set = 0, binding = 6) uniform sampler samp_point;
 layout(set = 0, binding = 7) uniform sampler samp_linear;
 
-layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D dst_diff_albedo;
-layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D dst_spec_albedo;
+layout(set = 0, binding = 8, rgb10_a2) uniform writeonly image2D dst_diff_albedo;
+layout(set = 0, binding = 9, rgb10_a2) uniform writeonly image2D dst_spec_albedo;
 layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D dst_normal_rough;
 layout(set = 0, binding = 11, r16f) uniform writeonly image2D dst_spec_hit;
 

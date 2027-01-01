@@ -2819,6 +2819,48 @@ int main() {
         assert(BbSettings::EffectiveAlignSunMoon());
         BbSettings::SetAlignSunMoon(false);
         assert(!BbSettings::EffectiveAlignSunMoon());
+
+        // Batch 2 regression: dlss_rr_preset persists 0 cleanly after non-zero save (P2-12),
+        // and EffectiveDlssRrActive() yields during Split-Screen debug views (P2-13).
+        s.dlss_rr_preset = 4;
+        BbSettings::Save();
+        assert(Read(path).find("dlss_rr_preset=4\n") != std::string::npos);
+        s.dlss_rr_preset = 0;
+        BbSettings::Load();
+        assert(s.dlss_rr_preset.load() == 4);
+        s.dlss_rr_preset = 0;
+        BbSettings::Save();
+        assert(Read(path).find("dlss_rr_preset=0\n") != std::string::npos);
+        s.dlss_rr_preset = 5;
+        BbSettings::Load();
+        assert(s.dlss_rr_preset.load() == 0);
+
+        s.dlss_supported = true;
+        s.dlss_rr_supported = true;
+        s.dlss_ray_reconstruction = true;
+        s.upscaler = BbSettings::UpscalerDlss;
+        s.hw_rt_available = true;
+        BbSettings::SetRtPreset(BbSettings::Values::RtPresetPathHigh);
+        BbSettings::SetRtPathTracerDebugMode(0);
+        assert(BbSettings::EffectiveDlssRrActive());
+        BbSettings::SetRtPathTracerDebugMode(1); // Split-Screen must disable RR
+        assert(!BbSettings::EffectiveDlssRrActive());
+        BbSettings::SetRtPathTracerDebugMode(0);
+        BbSettings::SetRtPreset(BbSettings::Values::RtPresetOff);
+        BbSettings::SetRtRestirDiMode(2);
+        BbSettings::SetRtRestirDiDebugMode(0);
+        assert(BbSettings::EffectiveDlssRrActive());
+        BbSettings::SetRtRestirDiDebugMode(1); // Split-Screen must disable RR
+        assert(!BbSettings::EffectiveDlssRrActive());
+        BbSettings::SetRtRestirDiDebugMode(0);
+        BbSettings::SetRtRestirDiMode(0);
+        BbSettings::SetRtReflectionsMode(2);
+        BbSettings::SetRtReflectionsDebugMode(1); // Final (No DoF) keeps RR
+        assert(BbSettings::EffectiveDlssRrActive());
+        BbSettings::SetRtReflectionsDebugMode(2); // Split-Screen must disable RR
+        assert(!BbSettings::EffectiveDlssRrActive());
+        BbSettings::SetRtReflectionsDebugMode(0);
+        BbSettings::SetRtReflectionsMode(0);
     }
 
     unlink(path);

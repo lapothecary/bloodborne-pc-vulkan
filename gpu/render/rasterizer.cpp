@@ -7249,8 +7249,12 @@ void Rasterizer::ScaleToTarget(const GraphicsPipeline* pipeline) {
             std::clamp(settings.motion_blur_object.load(std::memory_order_relaxed), 0, 3));
         const u8 mb_native_bit =
             BbSettings::NativePostFxActive() ? 0x10u : 0x00u;
+        // Release 2015 baked DOL1.w indoor roof occlusion (`tex_sh.z`) only when HW RT Moon
+        // Shadows covers the 0..172 m roof geometry; raster CSM fades at 13..18 m and leaks indoors.
         const u8 align_sun_bit =
-            BbSettings::EffectiveAlignSunMoon() ? 0x20u : 0x00u;
+            (BbSettings::EffectiveAlignSunMoon() && BbSettings::EffectiveRtShadowsMode() > 0)
+                ? 0x20u
+                : 0x00u;
         const u8 pt_strip_env_bit =
             (BbSettings::EffectiveRtPathTracerMode() > 0) ? 0x40u : 0x00u;
         frame_mb_mask = static_cast<u8>((mb_cam & 0x3u) | ((mb_obj & 0x3u) << 2u) |

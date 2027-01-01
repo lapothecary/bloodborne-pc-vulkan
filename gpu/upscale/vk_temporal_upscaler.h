@@ -522,6 +522,7 @@ private:
     u32 rr_guides_w = 0, rr_guides_h = 0;
     bool rr_guides_ready = false;
     bool rr_guides_has_hit_dist = false;
+    u32 rr_missed_guide_frames = 0;
     VideoCore::HostImage motion_image;
     VideoCore::HostImage output_image;
     vk::UniqueImageView motion_view;

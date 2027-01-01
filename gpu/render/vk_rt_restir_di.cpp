@@ -1363,6 +1363,7 @@ bool VkRtRestirDiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     dev.updateDescriptorSets(wn, writes.data(), 0u, nullptr);
 
     scheduler_.EndRendering();
+    GpuProfiler::HudMarkPass(&scheduler_, BbStats::GpuSub_Def_Ssgi);
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler_)) {
         prof->Mark(MakeGpuProfilerResKey(0x2C2C0001ULL, w, h, static_cast<u32>(mode)),
                    [w, h, full_mode] {

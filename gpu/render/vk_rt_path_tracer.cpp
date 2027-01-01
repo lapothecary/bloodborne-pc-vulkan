@@ -1087,7 +1087,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     ubo.params0[2] = light_count;
     ubo.params0[3] = in.dir_d0_dword_offset;
     ubo.params1[0] = in.fog_d0_dword_offset;
-    ubo.params1[1] = (mode >= 3) ? 64u : ((mode == 2) ? 48u : 32u);
+    ubo.params1[1] = (mode >= 3) ? 128u : ((mode == 2) ? 96u : 64u);
     ubo.params1[2] = kRtHashGridCapacityMask;
     ubo.params1[3] = (mode >= 2) ? 4u : 3u;
     const float spec_gloss_min = BbSettings::EffectiveRtPtSpecGlossMin(mode);

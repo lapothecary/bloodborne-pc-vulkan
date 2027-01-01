@@ -2202,9 +2202,7 @@ void Save() {
     put("dream_fire_override", DreamFireOverrideIniValue(v.dream_fire_override.load()));
     put("dlss_preset", std::to_string(v.dlss_preset.load()));
     put("dlss_ray_reconstruction", flag(v.dlss_ray_reconstruction.load()));
-    if (const int rrp = v.dlss_rr_preset.load(); rrp != 0) {
-        put("dlss_rr_preset", std::to_string(rrp));
-    }
+    put("dlss_rr_preset", std::to_string(v.dlss_rr_preset.load()));
     {
         const float mb = v.upscaler_mip_bias.load();
         put("upscaler_mip_bias",

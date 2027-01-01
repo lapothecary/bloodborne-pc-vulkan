@@ -2632,7 +2632,7 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
 
     // 5. Record GPU Acceleration Structure commands strictly outside RenderPass.
     scheduler_.EndRendering();
-    GpuProfiler::HudMarkPass(&scheduler_, BbStats::GpuSub_Shadow_CascadeAtlas);
+    GpuProfiler::HudMarkPass(&scheduler_, BbStats::GpuSub_Comp_ParticlesCs);
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler_)) {
         prof->Mark(0x9A730E01ULL, [] { return std::string{"RT:AccelBuild (BLAS+TLAS) [VULKAN-NATIVE]"}; });
     }

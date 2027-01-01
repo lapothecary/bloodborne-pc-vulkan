@@ -5188,10 +5188,10 @@ void FpsCounter() {
     const int eff_up = BbSettings::EffectiveUpscaler();
     const int aa_mode = s.aa_mode.load(std::memory_order_relaxed);
     const int cur_p = s.dlss_preset.load(std::memory_order_relaxed);
+    const bool upscaler_off =
+        (s.upscaler.load(std::memory_order_relaxed) == BbSettings::UpscalerOff);
     const bool dlaa_cnn =
-        (s.upscaler.load(std::memory_order_relaxed) == BbSettings::UpscalerOff &&
-         aa_mode == BbSettings::AaDlaaCnn) ||
-        cur_p == 6 || cur_p == 5;
+        (upscaler_off && aa_mode == BbSettings::AaDlaaCnn) || cur_p == 6 || cur_p == 5;
     const char* base_aa_str =
         eff_up == BbSettings::UpscalerFsr3     ? "FSR 3.1"
         : eff_up == BbSettings::UpscalerFsr4   ? "FSR 4"
@@ -5199,7 +5199,12 @@ void FpsCounter() {
         : eff_up == BbSettings::UpscalerTaa    ? (aa_mode == BbSettings::AaSmaaT2x ? "SMAA T2x" : "TAA")
         : eff_up == BbSettings::UpscalerDlss
             ? (BbSettings::RenderPreset() == BbSettings::NativeAA
-                   ? (dlaa_cnn ? "DLAA 3" : "DLAA 4")
+                   ? (dlaa_cnn       ? "DLAA 3"
+                      : upscaler_off ? "DLAA 4 K"
+                      : cur_p == 13  ? "DLAA 4.5 M"
+                      : cur_p == 12  ? "DLAA 4.5 L"
+                      : cur_p != 0   ? "DLAA 4 K"
+                                     : "DLAA Auto")
                    : (cur_p == 13                   ? "DLSS 4.5 M"
                       : cur_p == 12                 ? "DLSS 4.5 L"
                       : (cur_p == 6 || cur_p == 5)  ? "DLSS 3"

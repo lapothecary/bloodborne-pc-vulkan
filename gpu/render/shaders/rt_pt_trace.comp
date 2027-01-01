@@ -127,8 +127,8 @@ layout(set = 2, binding = 2, std430) readonly buffer RtGpuMaterialTableBuf {
 #define BB_HG_ENABLE_WRITE
 #include "rt_hash_grid_common.glsl"
 
-shared vec4 sh_lpos[64];
-shared vec3 sh_lcol[64];
+shared vec4 sh_lpos[128];
+shared vec3 sh_lcol[128];
 shared uint sh_lcnt;
 shared uint sh_cnt[7];
 
@@ -312,13 +312,18 @@ void eval_hit_material(uint custom_idx, uint prim_id, vec2 bary_uv, vec3 ray_dir
             }
             if ((m.flags & RT_META_FLAG_EMISSIVE) != 0u || (mat.flags & RT_MAT_FLAG_EMISSIVE) != 0u) {
                 const uint em_slot = rt_mat_tex_slot(mat, 10u);
-                if (em_slot >= 4u && em_slot < 32768u) {
+                const bool has_em_tex = (em_slot >= 4u && em_slot < 32768u);
+                const float glow_scale = (mat.extra_params.x > 0.05) ? mat.extra_params.x : 1.0;
+                if (has_em_tex) {
+                    const uint em_smp = rt_mat_sampler_slot(mat, 3u) & 3u;
                     const vec2 uv_e = rt_xform_uv(mat.uv_scale01.xy, uv0);
                     const vec3 em_tex = max(textureLod(
                         sampler2D(g_bindless_textures[nonuniformEXT(em_slot)],
-                                  g_bindless_samplers[nonuniformEXT(samp_idx)]),
+                                  g_bindless_samplers[nonuniformEXT(em_smp)]),
                         uv_e, 1.0).rgb, vec3(0.0));
-                    out_emissive = clamp(em_tex * 3.0, vec3(0.0), vec3(12.0));
+                    out_emissive = clamp(em_tex * glow_scale, vec3(0.0), vec3(12.0));
+                } else if ((m.flags & RT_META_FLAG_EMISSIVE) != 0u) {
+                    out_emissive = clamp(out_albedo * glow_scale, vec3(0.0), vec3(12.0));
                 }
             }
         }
@@ -326,7 +331,7 @@ void eval_hit_material(uint custom_idx, uint prim_id, vec2 bary_uv, vec3 ray_dir
 }
 
 // Shades a hit point `(P_hit, N_hit)` with Direct Moon (optional 2nd-bounce shadow ray),
-// 64 LDS Clustered local lights, Emissive emission, AND `VkRtRadianceHashGrid` infinite multi-bounce!
+// up to 128 LDS Clustered local lights, Emissive emission, AND `VkRtRadianceHashGrid` multi-bounce!
 vec3 shade_bounce_hit(vec3 P_hit, vec3 N_hit, vec3 ray_dir, float hit_t, vec3 raw_albedo,
                       vec3 emissive_hit, vec3 L0_dir, vec3 D0_col, vec3 fog_sky_col,
                       vec3 cam_pos, bool is_spec_ray, bool allow_shadow_ray, bool hit_backface,
@@ -502,18 +507,18 @@ void main() {
     barrier();
 
     if ((u.params0.x & kPtFlagHasClusterLights) != 0u) {
-        const uint max_scan = min(min(u.params0.z, u.params1.y), 64u);
-        if (lid < max_scan) {
-            const uint lm0 = lights[lid].meta.x;
+        const uint max_scan = min(min(u.params0.z, u.params1.y), 128u);
+        for (uint li = lid; li < max_scan; li += 64u) {
+            const uint lm0 = lights[li].meta.x;
             if ((lm0 & (1u << 5u)) == 0u) {
                 const uint slot = atomicAdd(sh_lcnt, 1u);
-                if (slot < 64u) {
-                    vec4 pw = lights[lid].pos_world_inv_r2;
+                if (slot < 128u) {
+                    vec4 pw = lights[li].pos_world_inv_r2;
                     const bool allow_glint =
-                        (lm0 & 0xFu) == 0u && lights[lid].pos_view_radius.w <= 14.0;
+                        (lm0 & 0xFu) == 0u && lights[li].pos_view_radius.w <= 14.0;
                     pw.w = allow_glint ? abs(pw.w) : -abs(pw.w);
                     sh_lpos[slot] = pw;
-                    sh_lcol[slot] = clamp(lights[lid].diff_color_spec_exp.rgb, vec3(0.0), vec3(24.0));
+                    sh_lcol[slot] = clamp(lights[li].diff_color_spec_exp.rgb, vec3(0.0), vec3(24.0));
                 }
             }
         }
