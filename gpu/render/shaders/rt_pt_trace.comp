@@ -302,7 +302,9 @@ void eval_hit_material(uint custom_idx, uint prim_id, vec2 bary_uv, vec3 ray_dir
             const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
             if (diff_slot > 0u && diff_slot < 32768u) {
                 const vec2 uv_d = rt_xform_uv(mat.uv_scale01.xy, uv0);
-                const float lod = clamp(log2(max(hit_t * 1.1, 1.0)) + 1.0, 1.0, 6.0);
+                // Cosine-hemisphere diffuse bounces integrate over a wide cone; higher mip floor
+                // improves bindless L1/L2 cache hit rate and reduces bounce albedo speckle.
+                const float lod = clamp(log2(max(hit_t * 1.5, 1.0)) + 2.0, 2.5, 7.0);
                 const vec3 tex_d = textureLod(
                     sampler2D(g_bindless_textures[nonuniformEXT(diff_slot)],
                               g_bindless_samplers[nonuniformEXT(samp_idx)]),

@@ -63,7 +63,8 @@ public:
     bool TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u32 src_layer,
                      VideoCore::ImageId dst_id, u32 dst_mip, u32 dst_layer,
                      const u8* cb_ptr, u32 cb_size_bytes, bool is_nearest,
-                     SceneTargets* scene_targets = nullptr);
+                     SceneTargets* scene_targets = nullptr,
+                     bool skip_blur_identity = false);
 
     bool HasDeferredCopy() const noexcept {
         return deferred_copy.active;

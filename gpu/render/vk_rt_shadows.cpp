@@ -687,8 +687,8 @@ bool VkRtShadowsPass::EnsurePipelines() {
         .pBindings = local_b.data(),
     }));
 
-    // Temporal Set 0 (12 bindings — unified Moon & Local, 16-bit RG16F history + R32Uint Gbuf)
-    const std::array<vk::DescriptorSetLayoutBinding, 12> temp_b{{
+    // Temporal Set 0 (13 bindings — unified Moon & Local, 16-bit RG16F history + R32Uint Gbuf + ObjectMotion)
+    const std::array<vk::DescriptorSetLayoutBinding, 13> temp_b{{
         {0u, vk::DescriptorType::eUniformBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
         {1u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
         {2u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
@@ -701,6 +701,7 @@ bool VkRtShadowsPass::EnsurePipelines() {
         {9u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
         {10u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
         {11u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {12u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
     }};
     temporal_set0_dsl_ =
         Check<"create RT shadows temporal DSL">(dev.createDescriptorSetLayoutUnique({
@@ -733,7 +734,7 @@ bool VkRtShadowsPass::EnsurePipelines() {
         {vk::DescriptorType::eAccelerationStructureKHR, kFramesInFlight * 2u},
         {vk::DescriptorType::eStorageBuffer, kFramesInFlight * 9u},
         {vk::DescriptorType::eUniformBuffer, kFramesInFlight * 10u},
-        {vk::DescriptorType::eSampledImage, kFramesInFlight * 37u},
+        {vk::DescriptorType::eSampledImage, kFramesInFlight * 39u},
         {vk::DescriptorType::eSampler, kFramesInFlight * 13u},
         {vk::DescriptorType::eStorageImage, kFramesInFlight * 14u},
     }};
@@ -1489,6 +1490,9 @@ bool VkRtShadowsPass::ExecuteMoonShadows(const RtShadowsMoonInputs& in) {
     } else if (checkerboard) {
         dubo.flags |= 8u | ((frame_idx_ & 1u) << 4u);
     }
+    if (in.obj_motion_view) {
+        dubo.flags |= 256u;
+    }
     WriteDenoiseUboSlot(slot, 0u, dubo);
 
     const std::array<u32, 3> steps = subrate ? std::array<u32, 3>{1u, 3u, 0u}
@@ -1557,7 +1561,11 @@ bool VkRtShadowsPass::ExecuteMoonShadows(const RtShadowsMoonInputs& in) {
 
     const vk::DescriptorBufferInfo tubo_bi{vk::Buffer{slot.denoise_ubo.handle}, 0u,
                                            sizeof(RtShadowsDenoiseUbo)};
-    const std::array<vk::WriteDescriptorSet, 12> temp_w{{
+    const vk::DescriptorImageInfo obj_mv_ii =
+        in.obj_motion_view
+            ? vk::DescriptorImageInfo{VK_NULL_HANDLE, in.obj_motion_view, in.obj_motion_layout}
+            : gbuf_prev_ro;
+    const std::array<vk::WriteDescriptorSet, 13> temp_w{{
         {.dstSet = slot.temporal_moon_set0, .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &tubo_bi},
         {.dstSet = slot.temporal_moon_set0, .dstBinding = 1u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &mraw_ro},
         {.dstSet = slot.temporal_moon_set0, .dstBinding = 2u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &mhist_prev_ro},
@@ -1570,6 +1578,7 @@ bool VkRtShadowsPass::ExecuteMoonShadows(const RtShadowsMoonInputs& in) {
         {.dstSet = slot.temporal_moon_set0, .dstBinding = 9u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &mhist_cur_gen},
         {.dstSet = slot.temporal_moon_set0, .dstBinding = 10u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &mmeta_cur_gen},
         {.dstSet = slot.temporal_moon_set0, .dstBinding = 11u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = write_gbuf ? &gbuf_cur_gen : &dum_r32u_gen},
+        {.dstSet = slot.temporal_moon_set0, .dstBinding = 12u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &obj_mv_ii},
     }};
     dev.updateDescriptorSets(temp_w, {});
 
@@ -1895,6 +1904,9 @@ bool VkRtShadowsPass::ExecuteLocalShadows(const RtShadowsLocalInputs& in,
     } else if (checkerboard) {
         dubo.flags |= 8u | ((frame_idx_ & 1u) << 4u);
     }
+    if (in.obj_motion_view) {
+        dubo.flags |= 256u;
+    }
     WriteDenoiseUboSlot(slot, 4u, dubo);
     const std::array<u32, 3> steps = subrate ? std::array<u32, 3>{1u, 3u, 0u}
                                              : std::array<u32, 3>{1u, 2u, 4u};
@@ -1962,7 +1974,11 @@ bool VkRtShadowsPass::ExecuteLocalShadows(const RtShadowsLocalInputs& in,
     const vk::DescriptorBufferInfo tubo_bi{vk::Buffer{slot.denoise_ubo.handle},
                                            4u * static_cast<u64>(kDenoiseUboStride),
                                            sizeof(RtShadowsDenoiseUbo)};
-    const std::array<vk::WriteDescriptorSet, 12> temp_w{{
+    const vk::DescriptorImageInfo obj_mv_ii =
+        in.obj_motion_view
+            ? vk::DescriptorImageInfo{VK_NULL_HANDLE, in.obj_motion_view, in.obj_motion_layout}
+            : gbuf_prev_ro;
+    const std::array<vk::WriteDescriptorSet, 13> temp_w{{
         {.dstSet = slot.temporal_local_set0, .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &tubo_bi},
         {.dstSet = slot.temporal_local_set0, .dstBinding = 1u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &lraw_ro},
         {.dstSet = slot.temporal_local_set0, .dstBinding = 2u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &lhist_prev_ro},
@@ -1975,6 +1991,7 @@ bool VkRtShadowsPass::ExecuteLocalShadows(const RtShadowsLocalInputs& in,
         {.dstSet = slot.temporal_local_set0, .dstBinding = 9u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &lhist_cur_gen},
         {.dstSet = slot.temporal_local_set0, .dstBinding = 10u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &lmeta_cur_gen},
         {.dstSet = slot.temporal_local_set0, .dstBinding = 11u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = write_gbuf ? &gbuf_cur_gen : &dum_r32u_gen},
+        {.dstSet = slot.temporal_local_set0, .dstBinding = 12u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &obj_mv_ii},
     }};
     dev.updateDescriptorSets(temp_w, {});
 
@@ -2538,7 +2555,7 @@ VkRtShadowsPass::SelfTestReport VkRtShadowsPass::RunGpuSelfTest() {
         dev.updateDescriptorSets(mw, {});
 
         const vk::DescriptorBufferInfo tubo_bi{vk::Buffer{slot.denoise_ubo.handle}, 0u, sizeof(dubo)};
-        const std::array<vk::WriteDescriptorSet, 12> tw{{
+        const std::array<vk::WriteDescriptorSet, 13> tw{{
             {.dstSet = slot.temporal_moon_set0, .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &tubo_bi},
             {.dstSet = slot.temporal_moon_set0, .dstBinding = 1u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &mraw_r},
             {.dstSet = slot.temporal_moon_set0, .dstBinding = 2u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &mh_pr},
@@ -2551,6 +2568,7 @@ VkRtShadowsPass::SelfTestReport VkRtShadowsPass::RunGpuSelfTest() {
             {.dstSet = slot.temporal_moon_set0, .dstBinding = 9u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &mh_cg},
             {.dstSet = slot.temporal_moon_set0, .dstBinding = 10u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &mm_cg},
             {.dstSet = slot.temporal_moon_set0, .dstBinding = 11u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &gb_cg},
+            {.dstSet = slot.temporal_moon_set0, .dstBinding = 12u, .descriptorCount = 1u, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &gb_pr},
         }};
         dev.updateDescriptorSets(tw, {});
 

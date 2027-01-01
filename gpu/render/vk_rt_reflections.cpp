@@ -769,8 +769,8 @@ bool VkRtReflectionsPass::EnsurePipelines() {
         .pBindings = shade_b.data(),
     }));
 
-    // 4. Temporal Accumulation Set 0 DSL (14 bindings — `hist_len` packed inside `gbuf_hist_` + `tex_spec` gate)
-    const std::array<vk::DescriptorSetLayoutBinding, 14> temp_b{{
+    // 4. Temporal Accumulation Set 0 DSL (15 bindings — `hist_len` packed inside `gbuf_hist_` + `tex_spec` + `tex_obj_motion`)
+    const std::array<vk::DescriptorSetLayoutBinding, 15> temp_b{{
         {0u, vk::DescriptorType::eUniformBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
         {1u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
         {2u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
@@ -785,6 +785,7 @@ bool VkRtReflectionsPass::EnsurePipelines() {
         {11u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
         {12u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
         {13u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {14u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
     }};
     temporal_set0_dsl_ = Check<"create RT refl temporal DSL">(dev.createDescriptorSetLayoutUnique({
         .bindingCount = u32(temp_b.size()),
@@ -1767,6 +1768,9 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
     if (!diag.atrous_enabled) {
         dflags |= kRtReflDenoiseFlagSkipAtrous;
     }
+    if (in.obj_motion_view) {
+        dflags |= kRtReflDenoiseFlagHasObjMotion;
+    }
     const float max_hist = (rmode == RtReflectionsMode::High)
                                ? 24.0f
                                : ((rmode == RtReflectionsMode::Medium) ? 22.0f : 26.0f);
@@ -2007,9 +2011,14 @@ bool VkRtReflectionsPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr
     push_img(slot.temporal_set0, 5u, vk::DescriptorType::eSampledImage, &dep_ii);
     push_img(slot.temporal_set0, 6u, vk::DescriptorType::eSampledImage, &gls_ii);
     push_img(slot.temporal_set0, 7u, vk::DescriptorType::eSampledImage, &nrm_ii);
+    const vk::DescriptorImageInfo refl_obj_mv_ii =
+        in.obj_motion_view
+            ? vk::DescriptorImageInfo{VK_NULL_HANDLE, in.obj_motion_view, in.obj_motion_layout}
+            : gb_pr;
     push_img(slot.temporal_set0, 11u, vk::DescriptorType::eStorageImage, &hist_cg);
     push_img(slot.temporal_set0, 12u, vk::DescriptorType::eStorageImage, &gb_cg);
     push_img(slot.temporal_set0, 13u, vk::DescriptorType::eSampledImage, &spc_ii);
+    push_img(slot.temporal_set0, 14u, vk::DescriptorType::eSampledImage, &refl_obj_mv_ii);
     if (write_static) {
         push_buf(slot.temporal_set0, 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
         push_img(slot.temporal_set0, 1u, vk::DescriptorType::eSampledImage, &raw_r);
@@ -3385,6 +3394,7 @@ VkRtReflectionsPass::SelfTestReport VkRtReflectionsPass::RunGpuSelfTest() {
         pi(slot.temporal_set0, 11u, vk::DescriptorType::eStorageImage, &h_cg);
         pi(slot.temporal_set0, 12u, vk::DescriptorType::eStorageImage, &g_cg);
         pi(slot.temporal_set0, 13u, vk::DescriptorType::eSampledImage, &spc_ii);
+        pi(slot.temporal_set0, 14u, vk::DescriptorType::eSampledImage, &g_pr);
 
         pb(slot.atrous_set0, 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
         pi(slot.atrous_set0, 1u, vk::DescriptorType::eSampledImage, &h_cr);

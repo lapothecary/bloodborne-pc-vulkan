@@ -4846,10 +4846,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         (ssharp.xy_min_filter == Gcn::Filter::Point ||
                          ssharp.xy_min_filter == Gcn::Filter::AnisoPoint);
                     const bool had_deferred_bilat = bilateral_blur->HasDeferredCopy();
+                    const bool rt_moon_elide_blur =
+                        bool(csm_rt_moon_view) && BbSettings::EffectiveRtShadowsMode() > 0 &&
+                        BbSettings::EffectiveRtShadowsDebugMode() != 2;
                     if (bilateral_blur->TryDispatch(src_id, src_tsharp.base_level,
                                                     src_tsharp.base_array, cb_descs[0].first,
                                                     cb0_range.base.level, cb0_range.base.layer,
-                                                    cb_p, cb_sz, is_nearest, scene_targets.get())) {
+                                                    cb_p, cb_sz, is_nearest, scene_targets.get(),
+                                                    rt_moon_elide_blur)) {
                         ResetBindings(true);
                         draw_inputs.pipeline = nullptr;
                         return;
@@ -5318,6 +5322,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                     rtao_in.normal_view = rtao_nrm_v;
                                     rtao_in.normal_layout = nrm_layout;
                                     rtao_in.dst_ao_view = dst_view;
+                                    if (object_motion && object_motion->Enabled()) {
+                                        bool obj_mv_valid = false;
+                                        const vk::ImageView obj_mv_v =
+                                            object_motion->PrepareRead(full_w, full_h, obj_mv_valid);
+                                        if (obj_mv_valid && obj_mv_v) {
+                                            rtao_in.obj_motion_view = obj_mv_v;
+                                            rtao_in.obj_motion_layout = vk::ImageLayout::eGeneral;
+                                        }
+                                    }
                                     rtao_in.width = full_w;
                                     rtao_in.height = full_h;
                                     rtao_in.cam = cam_snap;
@@ -6817,6 +6830,18 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 gi_in.g2_layout = comp_ps_layouts[2];
                 gi_in.normal_view = native_ssr_inputs.normal_view;
                 gi_in.normal_layout = native_ssr_inputs.normal_layout;
+                if (object_motion && object_motion->Enabled()) {
+                    scheduler.EndRendering();
+                    const u32 mv_w = proxy_img ? proxy_w : cb0_img.info.size.width;
+                    const u32 mv_h = proxy_img ? proxy_h : cb0_img.info.size.height;
+                    bool obj_mv_valid = false;
+                    const vk::ImageView obj_mv_v =
+                        object_motion->PrepareRead(mv_w, mv_h, obj_mv_valid);
+                    if (obj_mv_valid && obj_mv_v) {
+                        gi_in.obj_motion_view = obj_mv_v;
+                        gi_in.obj_motion_layout = vk::ImageLayout::eGeneral;
+                    }
+                }
                 if (volfog_dir_capture_.valid && volfog_dir_capture_.ssbo1_info.buffer) {
                     gi_in.dir_ssbo_info = volfog_dir_capture_.ssbo1_info;
                     gi_in.dir_d0_dword_offset = volfog_dir_capture_.d0_dword_offset;
@@ -7021,6 +7046,18 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         if (comp_img_count >= 1u && comp_ps_imgs[0]) {
                             rfin.g0_view = comp_ps_imgs[0];
                             rfin.g0_layout = comp_ps_layouts[0];
+                        }
+                        if (object_motion && object_motion->Enabled()) {
+                            scheduler.EndRendering();
+                            const u32 mv_w = proxy_img ? proxy_w : cb0_img.info.size.width;
+                            const u32 mv_h = proxy_img ? proxy_h : cb0_img.info.size.height;
+                            bool obj_mv_valid = false;
+                            const vk::ImageView obj_mv_v =
+                                object_motion->PrepareRead(mv_w, mv_h, obj_mv_valid);
+                            if (obj_mv_valid && obj_mv_v) {
+                                rfin.obj_motion_view = obj_mv_v;
+                                rfin.obj_motion_layout = vk::ImageLayout::eGeneral;
+                            }
                         }
                         if (volfog_dir_capture_.valid && volfog_dir_capture_.ssbo1_info.buffer) {
                             rfin.dir_ssbo_info = volfog_dir_capture_.ssbo1_info;

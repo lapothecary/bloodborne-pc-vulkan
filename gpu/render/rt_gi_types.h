@@ -73,6 +73,7 @@ inline constexpr u32 kRtGiDenoiseFlagHistValid = 1u << 0u;
 inline constexpr u32 kRtGiDenoiseFlagFullHalfRes = 1u << 1u;
 inline constexpr u32 kRtGiDenoiseFlagSkipAtrous = 1u << 2u;      ///< `BB_RT_GI_ATROUS=0` bisection
 inline constexpr u32 kRtGiDenoiseFlagQuarterHalfRes = 1u << 3u;  ///< Low: 2x2 Bayer quarter-half-res reconstruction
+inline constexpr u32 kRtGiDenoiseFlagHasObjMotion = 1u << 4u;    ///< Per-vertex Character ObjectMotion (`RG32UI`) bound
 
 /// Bit flags for `RtGiCompPush::flags`.
 inline constexpr u32 kRtGiCompFlagSplitRight = 1u << 2u; ///< Split debug: discard Left half (`uv.x < 0.5`)

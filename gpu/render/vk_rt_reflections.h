@@ -45,6 +45,8 @@ struct RtReflectionsFrameInputs {
     NativeSsrInputs ssr{}; ///< G-Buffer views/layouts + `ps_3fe9e964` SSBOs (`d0`/`d1`)
     vk::ImageView g0_view{};
     vk::ImageLayout g0_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::ImageView obj_motion_view{};
+    vk::ImageLayout obj_motion_layout{vk::ImageLayout::eGeneral};
     vk::DescriptorBufferInfo dir_ssbo_info{}; ///< Live `ps_d92266b9` directional Moon/fill table
     u32 dir_d0_dword_offset{0u};
     bool dir_valid{false};

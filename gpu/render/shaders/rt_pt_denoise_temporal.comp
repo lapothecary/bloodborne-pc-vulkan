@@ -243,6 +243,7 @@ void main() {
             const float min_nd = is_dynamic ? 0.68 : 0.78;
             vec3 h_diff = vec3(0.0);
             vec3 h_spec_surf = vec3(0.0);
+            float h_spec_hit_surf = 0.0;
             float h_len_acc = 0.0;
             float hw = 0.0;
             for (int i = 0; i < 4; ++i) {
@@ -261,12 +262,15 @@ void main() {
                 const vec4 hd4 = textureLod(sampler2D(tex_diff_prev, samp_point), huv, 0.0);
                 h_diff += max(hd4.rgb, vec3(0.0)) * w;
                 h_len_acc += clamp(hd4.a, 1.0, 16.0) * w;
-                h_spec_surf += max(textureLod(sampler2D(tex_spec_prev, samp_point), huv, 0.0).rgb, vec3(0.0)) * w;
+                const vec4 hs4 = textureLod(sampler2D(tex_spec_prev, samp_point), huv, 0.0);
+                h_spec_surf += max(hs4.rgb, vec3(0.0)) * w;
+                h_spec_hit_surf += max(hs4.a, 0.0) * w;
                 hw += w;
             }
             if (hw > 0.05) {
                 h_diff /= hw;
                 h_spec_surf /= hw;
+                h_spec_hit_surf /= hw;
                 const float h_len_prev =
                     ((u.params0.x & kPtFlagDebugSourceTag) != 0u) ? 12.0 : clamp(h_len_acc / hw, 1.0, 16.0);
                 out_hist_len = min(h_len_prev + 1.0, 16.0);
@@ -280,9 +284,11 @@ void main() {
                 // 2. Parallax Virtual-Hit Reprojection for Glossy Specular Reflections!
                 // Smooth mirrors reproject virtual reflection point `P_virt`; rough stone blends to surface.
                 vec3 h_spec = h_spec_surf;
-                if (!is_dynamic && gloss_c >= 0.45 && cur_hit_t > 0.25) {
+                float h_spec_hit = h_spec_hit_surf;
+                const float reproj_hit_t = (cur_hit_t > 0.25) ? cur_hit_t : h_spec_hit_surf;
+                if (!is_dynamic && gloss_c >= 0.45 && reproj_hit_t > 0.25) {
                     const vec3 V_dir = pt_safe_normalize(P_ws - cam_pos);
-                    const vec3 P_virt = P_ws + V_dir * min(cur_hit_t, 64.0);
+                    const vec3 P_virt = P_ws + V_dir * min(reproj_hit_t, 64.0);
                     vec2 virt_uv;
                     float virt_z;
                     if (reproject_world_to_prev_uvz(P_virt, virt_uv, virt_z)) {
@@ -293,21 +299,38 @@ void main() {
                         if (pt_unpack_gbuf(gbv, zv, Nv, gv, lv) &&
                             abs(zv - prev_z_exp) <= max(prev_z_exp * 0.12, 0.22) &&
                             dot(N_c, Nv) >= 0.85 && abs(gv - gloss_c) <= 0.22) {
-                            const vec3 hv = max(textureLod(sampler2D(tex_spec_prev, samp_linear),
-                                                           virt_uv, 0.0).rgb, vec3(0.0));
+                            const vec4 hv4 = textureLod(sampler2D(tex_spec_prev, samp_linear),
+                                                        virt_uv, 0.0);
                             const float mirror_w = smoothstep(0.45, 0.82, gloss_c);
-                            h_spec = mix(h_spec_surf, hv, mirror_w);
+                            h_spec = mix(h_spec_surf, max(hv4.rgb, vec3(0.0)), mirror_w);
+                            h_spec_hit = mix(h_spec_hit_surf, max(hv4.a, 0.0), mirror_w);
                         }
                     }
                 }
-                const float s_box = mix(2.6, 2.0, gloss_c);
-                const vec3 s_min = max(s_mean - s_std * s_box, vec3(0.0));
-                const vec3 s_max = s_mean + s_std * s_box + vec3(0.02);
-                const vec3 h_s_clamped = clamp(h_spec, s_min, s_max);
-                const float spec_alpha = spec_skipped ? 0.055 : mix(0.075, 0.16, gloss_c);
-                out_spec = mix(h_s_clamped, cur_spec, spec_alpha);
+                if (spec_skipped && s_wsum <= 0.0) {
+                    // Workgroup-uniform 8x8 skipped tile interior: hold reprojected specular
+                    // radiance & hit distance cleanly with zero decay toward black!
+                    out_spec = h_spec;
+                    cur_hit_t = h_spec_hit;
+                } else {
+                    const float s_box = mix(2.6, 2.0, gloss_c);
+                    const vec3 s_min = max(s_mean - s_std * s_box, vec3(0.0));
+                    const vec3 s_max = s_mean + s_std * s_box + vec3(0.02);
+                    const vec3 h_s_clamped = clamp(h_spec, s_min, s_max);
+                    const float spec_alpha = spec_skipped ? 0.055 : mix(0.075, 0.16, gloss_c);
+                    out_spec = mix(h_s_clamped, cur_spec, spec_alpha);
+                    if (spec_skipped && cur_hit_t <= 0.0) {
+                        cur_hit_t = h_spec_hit;
+                    }
+                }
             }
         }
+    }
+    if (spec_skipped && s_wsum <= 0.0 && out_hist_len <= 1.001) {
+        // Freshly disoccluded pixel inside a skipped rough-spec 8x8 tile: seed from diffuse GI
+        // instead of outputting a 1-frame black patch.
+        out_spec = out_diff * u.tunings2.y;
+        cur_hit_t = 0.0;
     }
 
     // Store `hist_len` (`1..16`) in `dst_diff_cur.a` for disocclusion-aware A-Trous denoising

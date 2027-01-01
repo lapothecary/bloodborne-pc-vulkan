@@ -2029,7 +2029,11 @@ bool TemporalMotionNeeded() noexcept {
            v.aa_mode.load(std::memory_order_relaxed) == AaSmaaT2x ||
            EffectiveFrameGen() != FrameGenOff ||
            EffectiveRtPathTracerMode() > 0 ||
-           EffectiveRtRestirDiMode() > 0;
+           EffectiveRtRestirDiMode() > 0 ||
+           EffectiveRtShadowsMode() > 0 ||
+           EffectiveRtReflectionsMode() > 0 ||
+           EffectiveRtGiMode() > 0 ||
+           (EffectiveAoMode() >= 2 && EffectiveAoAlgorithm() == 3);
 }
 
 void SetNativePostFxPipelineAvailable(bool available) noexcept {

@@ -19,8 +19,9 @@ precision highp int;
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-const uint kFlagHistValid  = 1u << 0u;
-const uint kFlagSkipReproj = 1u << 3u;
+const uint kFlagHistValid    = 1u << 0u;
+const uint kFlagSkipReproj   = 1u << 3u;
+const uint kFlagHasObjMotion = 1u << 4u;
 
 layout(set = 0, binding = 0, std140) uniform RtGiDenoiseUbo {
     vec4 reproject_row0;
@@ -43,6 +44,7 @@ layout(set = 0, binding = 5) uniform utexture2D tex_prev_gbuf;   // Full-Res R32
 layout(set = 0, binding = 6) uniform sampler samp_point;
 layout(set = 0, binding = 7, r16ui) uniform writeonly uimage2D dst_rtao_hist;
 layout(set = 0, binding = 8, r32ui) uniform writeonly uimage2D dst_curr_gbuf;
+layout(set = 0, binding = 9) uniform utexture2D tex_obj_motion;
 
 uvec2 bayer_2x2_offset(uint frame_idx) {
     const uint k = frame_idx & 3u;
@@ -231,9 +233,34 @@ void main() {
                                  dot(u.reproject_row2, pv4));
         if (prev_v.z > 0.05) {
             const vec2 prev_ndc = vec2(prev_v.x * u.prev_proj.x, prev_v.y * u.prev_proj.y) / prev_v.z;
-            const vec2 prev_uv = ((u.ctrl.x & kFlagSkipReproj) != 0u)
-                                     ? uv
-                                     : (prev_ndc * 0.5 + 0.5 + u.jitter_params.zw);
+            vec2 prev_uv = ((u.ctrl.x & kFlagSkipReproj) != 0u)
+                               ? uv
+                               : (prev_ndc * 0.5 + 0.5 + u.jitter_params.zw);
+            bool is_dynamic = false;
+            if ((u.ctrl.x & kFlagHasObjMotion) != 0u && (u.ctrl.x & kFlagSkipReproj) == 0u) {
+                const uvec2 obj_raw =
+                    textureLod(usampler2D(tex_obj_motion, samp_point), uv, 0.0).rg;
+                const float obj_depth = uintBitsToFloat(obj_raw.y);
+                const float depth_thresh = max(1e-5, (u.cur_proj.z - d_c) * 0.025);
+                if (obj_depth >= 0.0 && abs(obj_depth - d_c) < depth_thresh) {
+                    const vec2 obj_mv = unpackHalf2x16(obj_raw.x);
+                    if (!any(isnan(obj_mv)) && !any(isinf(obj_mv))) {
+                        const vec2 cam_mv_px =
+                            (prev_uv - u.jitter_params.zw - (uv - u.jitter_params.xy)) /
+                            max(u.inv_dims.xy, vec2(1e-6));
+                        const float self_len = length(obj_mv - cam_mv_px);
+                        if (self_len <= 64.0) {
+                            const vec2 cand_uv = uv + obj_mv * u.inv_dims.xy +
+                                                 u.jitter_params.zw - u.jitter_params.xy;
+                            if (cand_uv.x > 0.001 && cand_uv.x < 0.999 &&
+                                cand_uv.y > 0.001 && cand_uv.y < 0.999) {
+                                prev_uv = cand_uv;
+                                is_dynamic = (self_len > 0.35);
+                            }
+                        }
+                    }
+                }
+            }
             if (prev_uv.x > 0.001 && prev_uv.x < 0.999 &&
                 prev_uv.y > 0.001 && prev_uv.y < 0.999) {
                 const vec2 pcoord = prev_uv * vec2(u.dims.xy) - 0.5;
@@ -251,8 +278,10 @@ void main() {
                 );
 
                 // Tight depth rejection (~3.5 cm at 1.4 m) stops bright hood rims from leaking
-                // onto the dark face during rapid camera flicks!
-                const float dz_thresh = max(prev_v.z * 0.025, 0.020);
+                // onto the dark face during rapid camera flicks; relax slightly on animated chars.
+                const float dz_thresh =
+                    is_dynamic ? max(prev_v.z * 0.055, 0.040) : max(prev_v.z * 0.025, 0.020);
+                const float min_nd = is_dynamic ? 0.72 : 0.84;
                 float ao_acc = 0.0;
                 float len_acc = 0.0;
                 float w_acc = 0.0;
@@ -269,7 +298,7 @@ void main() {
                     }
                     const float abs_dz = abs(z_p - prev_v.z);
                     const float nd = max(dot(N_c, N_p), 0.0);
-                    if (abs_dz > dz_thresh || nd < 0.84) {
+                    if (abs_dz > dz_thresh || nd < min_nd) {
                         continue;
                     }
                     const uint ph = textureLod(usampler2D(tex_prev_rtao, samp_point), puv, 0.0).r;
@@ -290,8 +319,11 @@ void main() {
                     const float prev_len = len_acc / w_acc;
                     const float cam_spd = uintBitsToFloat(u.ctrl.z);
                     const float base_max = min(uintBitsToFloat(u.ctrl.w), 14.0);
-                    // Snappy motion-adaptive cap: 12 frames stationary, ~4 frames during rapid flick!
-                    const float max_hist = mix(base_max, 4.0, clamp(cam_spd * 1.6, 0.0, 1.0));
+                    // Snappy motion-adaptive cap: 12 frames stationary, ~4 frames during rapid flick or char motion!
+                    float max_hist = mix(base_max, 4.0, clamp(cam_spd * 1.6, 0.0, 1.0));
+                    if (is_dynamic) {
+                        max_hist = min(max_hist, 4.0);
+                    }
 
                     if (is_traced) {
                         float eff_len = min(prev_len, max_hist);

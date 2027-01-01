@@ -48,6 +48,7 @@ layout(set = 0, binding = 8) uniform sampler samp_linear;
 layout(set = 0, binding = 9, rg16f) uniform writeonly image2D dst_hist;
 layout(set = 0, binding = 10, rg8) uniform writeonly image2D dst_meta;
 layout(set = 0, binding = 11, r32ui) uniform writeonly uimage2D dst_curr_gbuf;
+layout(set = 0, binding = 12) uniform utexture2D tex_obj_motion;
 
 float safe_linear_z(float d_raw) {
     const float denom = min(d_raw - u.cur_proj.z, -1e-8);
@@ -167,8 +168,9 @@ void main() {
         imageStore(dst_curr_gbuf, ipx, uvec4(pack_gbuf(z_c, N_ws), 0u, 0u, 0u));
     }
 
-    // Reproject world position into previous frame UV.
+    // Reproject world position into previous frame UV (with per-vertex Character ObjectMotion!).
     bool hist_ok = false;
+    bool is_dynamic = false;
     vec2 prev_uv = uv;
     if ((u.flags & 1u) != 0u) {
         const vec2 scene_uv = uv - u.cur_jitter;
@@ -191,6 +193,29 @@ void main() {
             const vec2 prev_ndc = vec2(prev_view_p.x * u.prev_proj.x,
                                        prev_view_p.y * u.prev_proj.y) / prev_view_p.z;
             prev_uv = prev_ndc * 0.5 + 0.5 + u.prev_jitter;
+            if ((u.flags & 256u) != 0u) {
+                const uvec2 obj_raw =
+                    textureLod(usampler2D(tex_obj_motion, samp_point), uv, 0.0).rg;
+                const float obj_depth = uintBitsToFloat(obj_raw.y);
+                const float depth_thresh = max(1e-5, (u.cur_proj.z - d) * 0.025);
+                if (obj_depth >= 0.0 && abs(obj_depth - d) < depth_thresh) {
+                    const vec2 obj_mv = unpackHalf2x16(obj_raw.x);
+                    if (!any(isnan(obj_mv)) && !any(isinf(obj_mv))) {
+                        const vec2 cam_mv_px =
+                            (prev_uv - u.prev_jitter - (uv - u.cur_jitter)) /
+                            max(inv_dim, vec2(1e-6));
+                        const float self_len = length(obj_mv - cam_mv_px);
+                        if (self_len <= 64.0) {
+                            const vec2 cand_uv = uv + obj_mv * inv_dim + u.prev_jitter - u.cur_jitter;
+                            if (all(greaterThanEqual(cand_uv, vec2(0.001))) &&
+                                all(lessThanEqual(cand_uv, vec2(0.999)))) {
+                                prev_uv = cand_uv;
+                                is_dynamic = (self_len > 0.35);
+                            }
+                        }
+                    }
+                }
+            }
             if (all(greaterThanEqual(prev_uv, vec2(0.001))) &&
                 all(lessThanEqual(prev_uv, vec2(0.999)))) {
                 const uint prev_packed = textureLod(usampler2D(tex_prev_gbuf, samp_point), prev_uv, 0.0).r;
@@ -198,7 +223,9 @@ void main() {
                 vec3 prev_N;
                 if (unpack_gbuf(prev_packed, prev_z, prev_N)) {
                     const float dz_rel = abs(prev_z - prev_view_p.z) / max(prev_view_p.z, 0.25);
-                    if (dz_rel < 0.045 && dot(N_ws, prev_N) > 0.88) {
+                    const float max_dz_rel = is_dynamic ? 0.095 : 0.045;
+                    const float min_ndot = is_dynamic ? 0.72 : 0.88;
+                    if (dz_rel < max_dz_rel && dot(N_ws, prev_N) > min_ndot) {
                         hist_ok = true;
                     }
                 }
@@ -318,7 +345,8 @@ void main() {
     if (hist_ok) {
         const vec2 prev_h = textureLod(sampler2D(tex_prev_hist, samp_linear), prev_uv, 0.0).rg;
         const vec2 prev_m = textureLod(sampler2D(tex_prev_meta, samp_linear), prev_uv, 0.0).rg;
-        const float prev_len = clamp(prev_m.y * 32.0, 1.0, u.max_history);
+        const float eff_max_hist = is_dynamic ? min(u.max_history, 5.0) : u.max_history;
+        const float prev_len = clamp(prev_m.y * 32.0, 1.0, eff_max_hist);
         const bool subrate = checkerboard || quarter_rate;
         const float pad_v = (u.mode == 0u)
                                 ? (subrate ? 0.16 : 0.07)
@@ -327,7 +355,7 @@ void main() {
         const float clamp_hi = clamp(nb_mean + 2.3 * nb_std + pad_v, 0.0, 1.0);
         const float prev_vis = clamp(prev_h.x, clamp_lo, clamp_hi);
 
-        out_len = min(prev_len + (is_traced ? 1.0 : 0.5), u.max_history);
+        out_len = min(prev_len + (is_traced ? 1.0 : 0.5), eff_max_hist);
         const float min_alpha = (u.mode == 0u) ? (is_traced ? 0.05 : 0.035)
                                                : (is_traced ? 0.06 : 0.04);
         const float alpha = is_traced ? max(1.0 / out_len, min_alpha)

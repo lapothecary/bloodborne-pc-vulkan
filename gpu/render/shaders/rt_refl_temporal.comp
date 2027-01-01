@@ -18,6 +18,7 @@ const uint kFlagFullRes        = 1u << 1u;
 const uint kFlagParallaxReproj = 1u << 2u;
 const uint kFlagQuarterRough   = 1u << 3u;
 const uint kFlagQuarterAll     = 1u << 5u;
+const uint kFlagHasObjMotion   = 1u << 6u;
 const float kSpecScoreMin      = 0.24;
 
 layout(set = 0, binding = 0, std140) uniform RtReflDenoiseUbo {
@@ -46,6 +47,7 @@ layout(set = 0, binding = 10) uniform sampler samp_linear;
 layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D dst_hist;
 layout(set = 0, binding = 12, r32ui) uniform writeonly uimage2D dst_curr_gbuf;
 layout(set = 0, binding = 13) uniform texture2D tex_spec;
+layout(set = 0, binding = 14) uniform utexture2D tex_obj_motion;
 
 float safe_linear_z(float d_raw) {
     const float denom = min(d_raw - u.cur_proj.z, -1e-8);
@@ -368,9 +370,35 @@ void main() {
             vec2 reproj_uv = prev_ndc_surf * 0.5 + 0.5 + u.jitter_params.zw;
             float expect_prev_z = prev_view_surf.z;
             bool used_parallax = false;
+            bool is_dynamic = false;
+
+            if ((u.ctrl.x & kFlagHasObjMotion) != 0u) {
+                const uvec2 obj_raw =
+                    textureLod(usampler2D(tex_obj_motion, samp_point), uv, 0.0).rg;
+                const float obj_depth = uintBitsToFloat(obj_raw.y);
+                const float depth_thresh = max(1e-5, (u.cur_proj.z - d_c) * 0.025);
+                if (obj_depth >= 0.0 && abs(obj_depth - d_c) < depth_thresh) {
+                    const vec2 obj_mv = unpackHalf2x16(obj_raw.x);
+                    if (!any(isnan(obj_mv)) && !any(isinf(obj_mv))) {
+                        const vec2 cam_mv_px =
+                            (reproj_uv - u.jitter_params.zw - (uv - u.jitter_params.xy)) /
+                            max(u.inv_dims.xy, vec2(1e-6));
+                        const float self_len = length(obj_mv - cam_mv_px);
+                        if (self_len <= 64.0) {
+                            const vec2 cand_uv = uv + obj_mv * u.inv_dims.xy +
+                                                 u.jitter_params.zw - u.jitter_params.xy;
+                            if (all(greaterThanEqual(cand_uv, vec2(0.001))) &&
+                                all(lessThanEqual(cand_uv, vec2(0.999)))) {
+                                reproj_uv = cand_uv;
+                                is_dynamic = (self_len > 0.35);
+                            }
+                        }
+                    }
+                }
+            }
 
             // Parallax-Correct Virtual Reflection Point Reprojection for glossy puddles & floors!
-            if (parallax_on && gloss_x >= 0.58 && curr_hit > 0.08 && curr_hit < 90.0) {
+            if (!is_dynamic && parallax_on && gloss_x >= 0.58 && curr_hit > 0.08 && curr_hit < 90.0) {
                 const float eye_dist = length(cur_view.xyz);
                 const vec3 virt_view = cur_view.xyz * ((eye_dist + curr_hit) / max(eye_dist, 1e-4));
                 const vec3 prev_view_virt = vec3(
@@ -406,8 +434,9 @@ void main() {
                 if (unpack_gbuf_len(prev_g, prev_z, prev_n, prev_len_raw) && prev_len_raw > 0.25) {
                     const float z_rel = abs(prev_z - expect_prev_z) / max(expect_prev_z, 0.25);
                     const float ndot = dot(prev_n, N_c);
-                    const float z_thresh = used_parallax ? 0.20 : 0.10;
-                    if (z_rel < z_thresh && ndot > 0.78) {
+                    const float z_thresh = used_parallax ? 0.20 : (is_dynamic ? 0.15 : 0.10);
+                    const float min_ndot = is_dynamic ? 0.68 : 0.78;
+                    if (z_rel < z_thresh && ndot > min_ndot) {
                         const vec4 prev_hist = textureLod(sampler2D(tex_prev_hist, samp_linear), reproj_uv, 0.0);
                         if (!any(isnan(prev_hist)) && !any(isinf(prev_hist))) {
                             // Tighter 8-tap variance box prevents fire-flicker ghost trails (C3!).
@@ -419,8 +448,11 @@ void main() {
 
                             const float base_cap = mix(max_hist, min(max_hist, 16.0),
                                                        smoothstep(0.72, 0.90, gloss_x));
-                            const float rough_cap = mix(base_cap, max(base_cap * 0.45, 4.0),
-                                                        smoothstep(0.75, 0.95, gloss_x) * clamp(cam_speed * 1.5, 0.0, 1.0));
+                            float rough_cap = mix(base_cap, max(base_cap * 0.45, 4.0),
+                                                  smoothstep(0.75, 0.95, gloss_x) * clamp(cam_speed * 1.5, 0.0, 1.0));
+                            if (is_dynamic) {
+                                rough_cap = min(rough_cap, 4.0);
+                            }
                             new_len = min(prev_len_raw + 1.0, rough_cap);
                             const float alpha = max(1.0 / new_len, 1.0 / base_cap);
 

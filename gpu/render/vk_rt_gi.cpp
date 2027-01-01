@@ -759,8 +759,8 @@ bool VkRtGiPass::EnsurePipelines() {
         .pBindings = trace_b.data(),
     }));
 
-    // 3. GI Temporal Accumulation + Moments DSL (11 bindings)
-    const std::array<vk::DescriptorSetLayoutBinding, 11> temp_b{{
+    // 3. GI Temporal Accumulation + Moments DSL (12 bindings, +ObjectMotion)
+    const std::array<vk::DescriptorSetLayoutBinding, 12> temp_b{{
         {0u, vk::DescriptorType::eUniformBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
         {1u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
         {2u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
@@ -772,6 +772,7 @@ bool VkRtGiPass::EnsurePipelines() {
         {8u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
         {9u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
         {10u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {11u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
     }};
     temporal_set0_dsl_ = Check<"create RT GI temporal DSL">(dev.createDescriptorSetLayoutUnique({
         .bindingCount = u32(temp_b.size()),
@@ -840,8 +841,8 @@ bool VkRtGiPass::EnsurePipelines() {
         .pBindings = rtao_tr_b.data(),
     }));
 
-    // 8. RTAO Full-Res Temporal + G-Buffer Pack DSL (9 bindings)
-    const std::array<vk::DescriptorSetLayoutBinding, 9> rtao_tp_b{{
+    // 8. RTAO Full-Res Temporal + G-Buffer Pack DSL (10 bindings, +ObjectMotion)
+    const std::array<vk::DescriptorSetLayoutBinding, 10> rtao_tp_b{{
         {0u, vk::DescriptorType::eUniformBuffer, 1u, vk::ShaderStageFlagBits::eCompute},
         {1u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
         {2u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
@@ -851,6 +852,7 @@ bool VkRtGiPass::EnsurePipelines() {
         {6u, vk::DescriptorType::eSampler, 1u, vk::ShaderStageFlagBits::eCompute},
         {7u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
         {8u, vk::DescriptorType::eStorageImage, 1u, vk::ShaderStageFlagBits::eCompute},
+        {9u, vk::DescriptorType::eSampledImage, 1u, vk::ShaderStageFlagBits::eCompute},
     }};
     rtao_temporal_set0_dsl_ = Check<"create RTAO temporal DSL">(dev.createDescriptorSetLayoutUnique({
         .bindingCount = u32(rtao_tp_b.size()),
@@ -1847,6 +1849,9 @@ bool VkRtGiPass::ExecuteRtaoStage(const RtRtaoFrameInputs& in) {
     if (kRtaoSkipReproj) {
         dflags |= (1u << 3u);
     }
+    if (in.obj_motion_view) {
+        dflags |= kRtGiDenoiseFlagHasObjMotion;
+    }
     const float max_hist = 12.0f;
     dubo.ctrl[0] = dflags;
     dubo.ctrl[1] = frame_idx_;
@@ -1906,7 +1911,7 @@ bool VkRtGiPass::ExecuteRtaoStage(const RtRtaoFrameInputs& in) {
     const vk::DescriptorBufferInfo st_bi{vk::Buffer{slot.rtao_stats_buf.handle}, 0u,
                                          sizeof(RtRtaoGpuCounters)};
 
-    std::array<vk::WriteDescriptorSet, 44> ws{};
+    std::array<vk::WriteDescriptorSet, 48> ws{};
     u32 wn = 0u;
     auto pi = [&](vk::DescriptorSet ds, u32 b, vk::DescriptorType t,
                   const vk::DescriptorImageInfo* ii) {
@@ -1935,6 +1940,10 @@ bool VkRtGiPass::ExecuteRtaoStage(const RtRtaoFrameInputs& in) {
     pb(slot.rtao_trace_set0, 8u, vk::DescriptorType::eStorageBuffer, &st_bi);
 
     // Pass 2: Full-Res 2x2 Bayer Temporal + Full-Res G-Buffer Pack (`rtao_gbuf_[cur_r]`)
+    const vk::DescriptorImageInfo rtao_obj_mv_ii =
+        in.obj_motion_view
+            ? vk::DescriptorImageInfo{VK_NULL_HANDLE, in.obj_motion_view, in.obj_motion_layout}
+            : rg_pr;
     pb(slot.rtao_temporal_set0, 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
     pi(slot.rtao_temporal_set0, 1u, vk::DescriptorType::eSampledImage, &raw_r);
     pi(slot.rtao_temporal_set0, 2u, vk::DescriptorType::eSampledImage, &rh_pr);
@@ -1944,6 +1953,7 @@ bool VkRtGiPass::ExecuteRtaoStage(const RtRtaoFrameInputs& in) {
     pi(slot.rtao_temporal_set0, 6u, vk::DescriptorType::eSampler, &sp_ii);
     pi(slot.rtao_temporal_set0, 7u, vk::DescriptorType::eStorageImage, &rh_cg);
     pi(slot.rtao_temporal_set0, 8u, vk::DescriptorType::eStorageImage, &rg_cg);
+    pi(slot.rtao_temporal_set0, 9u, vk::DescriptorType::eSampledImage, &rtao_obj_mv_ii);
 
     // Pass 3a: Full-Res A-Trous 0 (step=1, 3x3, `rtao_hist_[cur_r]` -> `rtao_raw_`)
     pb(slot.rtao_atrous_set0[0], 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
@@ -2372,6 +2382,9 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     if (!diag.atrous_enabled) {
         dflags |= kRtGiDenoiseFlagSkipAtrous;
     }
+    if (in.obj_motion_view) {
+        dflags |= kRtGiDenoiseFlagHasObjMotion;
+    }
     const float max_hist = (gmode == RtGiMode::High)
                                ? 24.0f
                                : ((gmode == RtGiMode::Medium) ? 28.0f : 32.0f);
@@ -2513,6 +2526,10 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     pi(slot.trace_set0, 15u, vk::DescriptorType::eStorageImage, &src_g);
 
     // Temporal
+    const vk::DescriptorImageInfo gi_obj_mv_ii =
+        in.obj_motion_view
+            ? vk::DescriptorImageInfo{VK_NULL_HANDLE, in.obj_motion_view, in.obj_motion_layout}
+            : g_pr;
     pb(slot.temporal_set0, 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
     pi(slot.temporal_set0, 1u, vk::DescriptorType::eSampledImage, &raw_r);
     pi(slot.temporal_set0, 2u, vk::DescriptorType::eSampledImage, &h_pr);
@@ -2524,6 +2541,7 @@ bool VkRtGiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
     pi(slot.temporal_set0, 8u, vk::DescriptorType::eStorageImage, &h_cg);
     pi(slot.temporal_set0, 9u, vk::DescriptorType::eStorageImage, &m_cg);
     pi(slot.temporal_set0, 10u, vk::DescriptorType::eStorageImage, &g_cg);
+    pi(slot.temporal_set0, 11u, vk::DescriptorType::eSampledImage, &gi_obj_mv_ii);
 
     // A-Trous Pass 0..2
     pb(slot.atrous_set0[0], 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
@@ -3583,7 +3601,7 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
             rd_ubo.inv_dims[3] = 1.0f / float(kH);
             std::memcpy(slot.rtao_denoise_ubo.mapped, &rd_ubo, sizeof(rd_ubo));
 
-            std::array<vk::WriteDescriptorSet, 44> rws{};
+            std::array<vk::WriteDescriptorSet, 48> rws{};
             u32 rn = 0u;
             auto rpi = [&](vk::DescriptorSet ds, u32 b, vk::DescriptorType t, const vk::DescriptorImageInfo* ii) {
                 rws[rn++] = {.dstSet = ds, .dstBinding = b, .descriptorCount = 1u, .descriptorType = t, .pImageInfo = ii};
@@ -3611,6 +3629,7 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
             rpi(slot.rtao_temporal_set0, 6u, vk::DescriptorType::eSampler, &sp_ii);
             rpi(slot.rtao_temporal_set0, 7u, vk::DescriptorType::eStorageImage, &rh_cg);
             rpi(slot.rtao_temporal_set0, 8u, vk::DescriptorType::eStorageImage, &rg_cg);
+            rpi(slot.rtao_temporal_set0, 9u, vk::DescriptorType::eSampledImage, &rg_pr);
 
             rpb(slot.rtao_atrous_set0[0], 0u, vk::DescriptorType::eUniformBuffer, &rdubo_bi);
             rpi(slot.rtao_atrous_set0[0], 1u, vk::DescriptorType::eSampledImage, &rh_cr);
@@ -3841,6 +3860,7 @@ VkRtGiPass::SelfTestReport VkRtGiPass::RunGpuSelfTest() {
         pi(slot.temporal_set0, 8u, vk::DescriptorType::eStorageImage, &h_cg);
         pi(slot.temporal_set0, 9u, vk::DescriptorType::eStorageImage, &m_cg);
         pi(slot.temporal_set0, 10u, vk::DescriptorType::eStorageImage, &g_cg);
+        pi(slot.temporal_set0, 11u, vk::DescriptorType::eSampledImage, &g_pr);
 
         pb(slot.atrous_set0[0], 0u, vk::DescriptorType::eUniformBuffer, &dubo_bi);
         pi(slot.atrous_set0[0], 1u, vk::DescriptorType::eSampledImage, &h_cr);

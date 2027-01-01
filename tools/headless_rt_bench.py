@@ -259,6 +259,58 @@ def get_suite(suite_name: str) -> list[BenchStep]:
                 settle_s=3.5,
             ),
         ]
+    if suite_name == "cross_vendor_audit":
+        return [
+            BenchStep(
+                "01_pt_high_rr_on",
+                {
+                    "rt_preset": "path_high",
+                    "upscaler": "dlss",
+                    "preset": "0",
+                    "dlss_rr": "1",
+                    "dlss_rr_preset": "4",
+                    "jitter": "1",
+                    "pt_reset": "1",
+                },
+                settle_s=3.5,
+            ),
+            BenchStep(
+                "02_pt_high_amd_intel_fsr3_rroff",
+                {
+                    "rt_preset": "path_high",
+                    "upscaler": "fsr3",
+                    "preset": "0",
+                    "dlss_rr": "0",
+                    "jitter": "1",
+                    "pt_reset": "1",
+                },
+                settle_s=3.5,
+            ),
+            BenchStep(
+                "03_pt_low_rr_on",
+                {
+                    "rt_preset": "path_low",
+                    "upscaler": "dlss",
+                    "preset": "0",
+                    "dlss_rr": "1",
+                    "dlss_rr_preset": "4",
+                    "jitter": "1",
+                    "pt_reset": "1",
+                },
+                settle_s=3.0,
+            ),
+            BenchStep(
+                "04_hybrid_high_rroff",
+                {
+                    "rt_preset": "hybrid_high",
+                    "upscaler": "dlss",
+                    "preset": "0",
+                    "dlss_rr": "0",
+                    "jitter": "1",
+                },
+                settle_s=3.0,
+            ),
+        ]
     raise SystemExit(f"Unknown suite: {suite_name}")
 
 
@@ -434,7 +486,7 @@ def main() -> int:
     ap.add_argument(
         "--suite",
         default="batch1_cal",
-        choices=["batch1_cal", "rr_atrous", "vanilla_vs_pt", "sky_cal"],
+        choices=["batch1_cal", "rr_atrous", "vanilla_vs_pt", "sky_cal", "cross_vendor_audit"],
     )
     ap.add_argument(
         "--mode",
@@ -609,6 +661,13 @@ def main() -> int:
         gs_fp.close()
         cleanup_processes()
 
+    # Detect cold-PSO driver background `[vkrt] Analysis` skew (EXP-06)
+    gs_text = gs_log_path.read_text(encoding="utf-8", errors="replace") if gs_log_path.exists() else ""
+    cold_pso_skew = "[vkrt] Analysis" in gs_text
+    if cold_pso_skew:
+        print("[autobench] WARNING: '[vkrt] Analysis' cold-PSO background compile detected; "
+              "re-run once for warm-cache GPU ms numbers.")
+
     # Write JSON + Markdown summary report
     (out_dir / "results.json").write_text(json.dumps(report_rows, indent=2), encoding="utf-8")
     md_lines = [
@@ -617,6 +676,7 @@ def main() -> int:
         f"- Output dir: `{out_dir}`",
         f"- Resolution: `{args.width}x{args.height} @ {args.refresh} Hz` (`gamescope --backend headless`, `BB_AUDIO=none`)",
         f"- WorldFreeze: `{'OFF' if args.no_freeze else 'ON'}`",
+        f"- Cold-PSO `[vkrt] Analysis` skew: `{'YES (re-run for warm perf)' if cold_pso_skew else 'NO (warm cache)'}`",
         "",
         "| Step | GPU Busy | PT (Tr/AT) | ReSTIR DI | Upscaler | HashGrid (Drop) | HashGeo / Sky | Spec Rays | VRAM | Mean Luma | Sharpness | Dark Noise |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",

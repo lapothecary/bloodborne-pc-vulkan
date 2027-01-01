@@ -102,7 +102,7 @@ void BilateralBlurCompute::EnsurePipelines() {
 bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u32 src_layer,
                                        VideoCore::ImageId dst_id, u32 dst_mip, u32 dst_layer,
                                        const u8* cb_ptr, u32 cb_size_bytes, bool is_nearest,
-                                       SceneTargets* scene_targets) {
+                                       SceneTargets* scene_targets, bool skip_blur_identity) {
     if (!Enabled() || !src_id || !dst_id || src_id == dst_id || !cb_ptr || cb_size_bytes < 208u) {
         FlushDeferredCopy();
         if (Enabled() && !logged_fallback) {
@@ -239,7 +239,9 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
     const int sq =
         std::clamp(BbSettings::Get().shadow_quality.load(std::memory_order_relaxed), 0, 4);
     const bool pcss_on = BbSettings::EffectivePcssShadows();
-    if (sq >= 4 && !pcss_on) {
+    // Skip Bloodborne's 2-pass PS4 12-tap screen-space shadow blur when HW RT Moon Shadows already
+    // ran their own SVGF temporal+A-Trous denoiser (avoids ~0.15 ms wasted bandwidth & double-blur).
+    if (skip_blur_identity || (sq >= 4 && !pcss_on)) {
         return defer_or_elide_identity_copy();
     }
 

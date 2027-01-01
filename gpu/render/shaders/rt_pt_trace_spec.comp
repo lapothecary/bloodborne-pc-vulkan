@@ -252,7 +252,8 @@ bool candidate_passes_cutout(uint custom_idx, uint prim_id, vec2 bary_uv, float 
 }
 
 void eval_spec_hit_material(uint custom_idx, uint prim_id, vec2 bary_uv, vec3 ray_dir, float hit_t,
-                            out vec3 out_n_hit, out vec3 out_albedo, out vec3 out_emissive) {
+                            float rough, out vec3 out_n_hit, out vec3 out_albedo,
+                            out vec3 out_emissive) {
     const RtInstanceMeta m = metas[custom_idx];
     const RtTlasInstEntry inst = instances[custom_idx];
     const uvec3 idx = rt_fetch_tri_indices(m, prim_id);
@@ -281,7 +282,9 @@ void eval_spec_hit_material(uint custom_idx, uint prim_id, vec2 bary_uv, vec3 ra
             const uint samp_idx = rt_mat_sampler_slot(mat, 0u) & 3u;
             if (diff_slot > 0u && diff_slot < 32768u) {
                 const vec2 uv_d = rt_xform_uv(mat.uv_scale01.xy, uv0);
-                const float lod = clamp(log2(max(hit_t * 0.45, 1.0)), 0.0, 5.0);
+                // Physically-based ray-cone roughness mip bias: sharp puddles/mirrors (rough < 0.1)
+                // keep mip-0 detail, while rough stone/satin pre-filters reflections & improves L1 cache.
+                const float lod = clamp(log2(max(hit_t * 0.45, 1.0)) + rough * 3.5, 0.0, 6.0);
                 const vec3 tex_d = textureLod(
                     sampler2D(g_bindless_textures[nonuniformEXT(diff_slot)],
                               g_bindless_samplers[nonuniformEXT(samp_idx)]),
@@ -471,7 +474,6 @@ void main() {
     const uint frame_idx = u.params0.y;
     const uint wg_parity = (gl_WorkGroupID.x ^ gl_WorkGroupID.y ^ frame_idx) & 1u;
     const bool do_spec_checker = ((u.params0.x & kPtFlagCheckerSpec) != 0u);
-    const bool spec_parity_ok = !do_spec_checker || (wg_parity == 0u);
 
     bool trace_me = false;
     float d_c = 1.0;
@@ -512,12 +514,19 @@ void main() {
                 const float f_spec_peak =
                     f0_peak * f0_peak + (1.0 - f0_peak * f0_peak) * fres_est * (gloss_x * gloss_x);
                 const bool glossy_enough = (f_spec_peak >= 0.018);
+                // Sharp wet cobblestones, puddles, armor, metal gates, and grazing highlights trace
+                // 100% full-rate every frame; wide rough/satin stone/brick/cloth (`gloss < 0.52`,
+                // `f_spec < 0.14`) uses workgroup-uniform 8x8 temporal reuse so matte tiles exit early.
+                const bool full_rate_gloss = (gloss_x >= 0.52) || (f_spec_peak >= 0.14);
+                const bool want_trace =
+                    glossy_enough && (do_spec_checker ? (wg_parity == 0u)
+                                                      : (full_rate_gloss || wg_parity == 0u));
 
-                if (glossy_enough && spec_parity_ok) {
+                if (want_trace) {
                     trace_me = true;
                     atomicOr(sh_any_spec, 1u);
                 } else {
-                    const float skip_t = (glossy_enough && !spec_parity_ok) ? -1.0 : 0.0;
+                    const float skip_t = glossy_enough ? -1.0 : 0.0;
                     imageStore(dst_raw_spec, ivec2(px), vec4(0.0, 0.0, 0.0, skip_t));
                 }
             }
@@ -586,7 +595,7 @@ void main() {
         if (trace_spec_ray(P_orig, R_ws, spec_max_t, s_t, s_ci, s_pi, s_bary)) {
             const vec3 P_hit = P_orig + R_ws * s_t;
             vec3 N_hit, alb_hit, em_hit;
-            eval_spec_hit_material(s_ci, s_pi, s_bary, R_ws, s_t, N_hit, alb_hit, em_hit);
+            eval_spec_hit_material(s_ci, s_pi, s_bary, R_ws, s_t, rough, N_hit, alb_hit, em_hit);
             const vec3 hit_col = shade_spec_hit(
                 P_hit, N_hit, R_ws, s_t, alb_hit, em_hit,
                 L0_dir, D0_col, fog_sky_col, cam_pos, gloss_x >= 0.45);

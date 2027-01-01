@@ -53,6 +53,8 @@ struct RtRtaoFrameInputs {
     vk::ImageView normal_view{};
     vk::ImageLayout normal_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
     vk::ImageView dst_ao_view{}; ///< Full-res `R8Unorm [r13+0xc0]` storage view (`eGeneral`)
+    vk::ImageView obj_motion_view{};
+    vk::ImageLayout obj_motion_layout{vk::ImageLayout::eGeneral};
     u32 width{0u};
     u32 height{0u};
     CameraMotion::SsrCameraSnapshot cam{};
@@ -69,6 +71,8 @@ struct RtGiFrameInputs {
     vk::ImageLayout g2_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
     vk::ImageView normal_view{};
     vk::ImageLayout normal_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::ImageView obj_motion_view{};
+    vk::ImageLayout obj_motion_layout{vk::ImageLayout::eGeneral};
     vk::DescriptorBufferInfo dir_ssbo_info{}; ///< Live `ps_d92266b9` Moon/fill LightSet table
     u32 dir_d0_dword_offset{0u};
     bool dir_valid{false};

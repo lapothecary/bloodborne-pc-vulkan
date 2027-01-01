@@ -2372,6 +2372,15 @@ bool Rasterizer::PrepareCsmNormalShadow(const GraphicsPipeline* pipeline,
                                        : SceneResolution::Size{};
                 min.width = (rt_sz.width > 0u) ? rt_sz.width : cb0_img.info.size.width;
                 min.height = (rt_sz.height > 0u) ? rt_sz.height : cb0_img.info.size.height;
+                if (object_motion && object_motion->Enabled()) {
+                    bool obj_mv_valid = false;
+                    const vk::ImageView obj_mv_v =
+                        object_motion->PrepareRead(min.width, min.height, obj_mv_valid);
+                    if (obj_mv_valid && obj_mv_v) {
+                        min.obj_motion_view = obj_mv_v;
+                        min.obj_motion_layout = vk::ImageLayout::eGeneral;
+                    }
+                }
                 min.y_flip = (!vps.empty() && vps[0].height < 0.0f);
                 min.cam = cam;
                 if (rt_shadows->ExecuteMoonShadows(min)) {
@@ -2451,6 +2460,15 @@ bool Rasterizer::PrepareClusteredRtLocalShadows(const GraphicsPipeline* pipeline
                            : SceneResolution::Size{};
     lin.width = (rt_sz.width > 0u) ? rt_sz.width : cb0_img.info.size.width;
     lin.height = (rt_sz.height > 0u) ? rt_sz.height : cb0_img.info.size.height;
+    if (object_motion && object_motion->Enabled()) {
+        bool obj_mv_valid = false;
+        const vk::ImageView obj_mv_v =
+            object_motion->PrepareRead(lin.width, lin.height, obj_mv_valid);
+        if (obj_mv_valid && obj_mv_v) {
+            lin.obj_motion_view = obj_mv_v;
+            lin.obj_motion_layout = vk::ImageLayout::eGeneral;
+        }
+    }
     lin.y_flip = (!vps.empty() && vps[0].height < 0.0f);
     lin.cam = cam;
     if (rt_shadows->ExecuteLocalShadows(lin, *clustered_light_pass)) {

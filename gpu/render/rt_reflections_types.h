@@ -81,6 +81,7 @@ inline constexpr u32 kRtReflDenoiseFlagParallaxReproj = 1u << 2u;
 inline constexpr u32 kRtReflDenoiseFlagQuarterRough = 1u << 3u;
 inline constexpr u32 kRtReflDenoiseFlagSkipAtrous = 1u << 4u; ///< `BB_RT_REFL_ATROUS=0` bisection
 inline constexpr u32 kRtReflDenoiseFlagQuarterAll = 1u << 5u; ///< Low: 2x2 Bayer quarter-rate on ALL glossy surfaces
+inline constexpr u32 kRtReflDenoiseFlagHasObjMotion = 1u << 6u; ///< Per-vertex Character ObjectMotion (`RG32UI`) bound
 
 /// Bit flags for `RtReflCompPush::flags`.
 inline constexpr u32 kRtReflCompFlagSpecAo = 1u << 0u;

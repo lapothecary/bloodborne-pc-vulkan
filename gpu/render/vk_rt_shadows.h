@@ -52,6 +52,8 @@ struct RtShadowsMoonInputs {
     u32 csm_atlas_width{4096u};
     vk::ImageView csm_dyn_view{};
     u32 csm_dyn_mask{0u};
+    vk::ImageView obj_motion_view{};
+    vk::ImageLayout obj_motion_layout{vk::ImageLayout::eGeneral};
     u32 width{0u};
     u32 height{0u};
     bool y_flip{true};
@@ -67,6 +69,8 @@ struct RtShadowsLocalInputs {
     vk::ImageLayout normal_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
     vk::ImageView mat_view{};
     vk::ImageLayout mat_layout{vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::ImageView obj_motion_view{};
+    vk::ImageLayout obj_motion_layout{vk::ImageLayout::eGeneral};
     u32 width{0u};
     u32 height{0u};
     bool y_flip{true};
