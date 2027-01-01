@@ -31,6 +31,7 @@
 #include "../bbcoop_api.h"
 #include "../bbgpu.h"
 #include "bbport_camera_follow.h"
+#include "bbport_fast_load.h"
 #include "bbport_game_menu.h"
 #include "bbport_guest_code_hooks.h"
 #include "bbport_guest_hooks.h"
@@ -191,16 +192,23 @@ struct PendingArrivalTeleport {
     float x = 0.0f;
     float y = 0.0f;
     float z = 0.0f;
+    u32 src_packed_map = 0u;
     u32 target_packed_map = 0u;
+    u64 src_chr_physics = 0u;
     bool set_camera = false;
     float cam_yaw_deg = 0.0f;
     float cam_pitch_deg = 0.0f;
     bool set_char_rot = false;
     float char_rot_deg = 0.0f;
     bool saw_loading = false;
-    int settle_ticks = 0;
-    int apply_ticks = 0;
+    bool settled = false;
+    bool applied_once = false;
+    int pin_ticks = 0;
+    int verified_ticks = 0;
+    int reapplies = 0;
     std::chrono::steady_clock::time_point armed_at{};
+    std::chrono::steady_clock::time_point arrived_at{};
+    std::chrono::steady_clock::time_point verified_since{};
 };
 
 std::mutex g_mutex;
@@ -383,6 +391,27 @@ u32 ReadCurrentPackedMap(u64 base) noexcept {
     }
     u32 packed_map = 0u;
     return SafeReadAt(entries + entry_off, sizeof(u64), packed_map) ? packed_map : 0u;
+}
+
+bool IsNowLoadingScreenOpen(u64 base) noexcept {
+    if (BbFastLoad::IsLoadingBurstActive()) {
+        return true;
+    }
+    if (base == 0) {
+        return false;
+    }
+    u8 open_flag = 0u;
+    if (SafeRead(base + BbFastLoad::Vma::NowLoadingOpenFlag, open_flag) && open_flag != 0u) {
+        return true;
+    }
+    u64 menu_man = 0u;
+    u32 load_state = 0u;
+    if (SafeRead(base + BbFastLoad::Vma::MenuManPtr, menu_man) && menu_man >= 0x10000ull &&
+        SafeReadAt(menu_man, BbFastLoad::Vma::MenuMan_LoadingStateOff, load_state) &&
+        load_state != 0u) {
+        return true;
+    }
+    return false;
 }
 
 void SetLastMessage(std::string en, std::string ru, bool is_error) {
@@ -1375,10 +1404,15 @@ void TickOnGameThread() noexcept {
         {
             std::scoped_lock lock{g_mutex};
             if (!online_blocked && g_pending_arrival_tp.has_value()) {
-                g_pending_arrival_tp->saw_loading = true;
+                auto& arr = *g_pending_arrival_tp;
+                arr.saw_loading = true;
+                arr.settled = false;
+                arr.applied_once = false;
+                arr.pin_ticks = 0;
+                arr.verified_ticks = 0;
                 const auto elapsed =
-                    std::chrono::steady_clock::now() - g_pending_arrival_tp->armed_at;
-                if (elapsed > std::chrono::seconds{30}) {
+                    std::chrono::steady_clock::now() - arr.armed_at;
+                if (elapsed > std::chrono::seconds{45}) {
                     g_pending_arrival_tp.reset();
                 }
             }
@@ -1561,15 +1595,20 @@ void TickOnGameThread() noexcept {
                         .x = tp.x,
                         .y = tp.y,
                         .z = tp.z,
+                        .src_packed_map = cur_map,
                         .target_packed_map = dst_map,
+                        .src_chr_physics = lp.chr_physics,
                         .set_camera = tp.set_camera,
                         .cam_yaw_deg = tp.cam_yaw_deg,
                         .cam_pitch_deg = tp.cam_pitch_deg,
                         .set_char_rot = tp.set_char_rot,
                         .char_rot_deg = tp.char_rot_deg,
                         .saw_loading = false,
-                        .settle_ticks = 0,
-                        .apply_ticks = 0,
+                        .settled = false,
+                        .applied_once = false,
+                        .pin_ticks = 0,
+                        .verified_ticks = 0,
+                        .reapplies = 0,
                         .armed_at = std::chrono::steady_clock::now(),
                     };
                 }
@@ -1577,8 +1616,15 @@ void TickOnGameThread() noexcept {
                 desired.fly = false;
                 desired.no_map_hit = false;
                 teleport_applied = true;
+                const u32 src_area = (cur_map >> 24) & 0xFFu;
+                const u32 src_blk = (cur_map >> 16) & 0xFFu;
                 const u32 area = (dst_map >> 24) & 0xFFu;
                 const u32 blk = (dst_map >> 16) & 0xFFu;
+                std::fprintf(
+                    stderr,
+                    "[bb-travel] Cross-map coordinate teleport armed: m%02u_%02u -> m%02u_%02u "
+                    "Pos=(%.2f, %.2f, %.2f) (bonfire=%d)\n",
+                    src_area, src_blk, area, blk, tp.x, tp.y, tp.z, dest_bonfire);
                 char en[160], ru[160];
                 std::snprintf(en, sizeof(en),
                               "Warping to m%02u_%02u -> auto-teleport (%.2f, %.2f, %.2f)...",
@@ -1620,54 +1666,133 @@ void TickOnGameThread() noexcept {
         }
     }
 
-    // Complete pending cross-map coordinate teleport once destination map loads and settles.
+    // Complete pending cross-map coordinate teleport once NowLoading closes completely,
+    // wait wall-clock settle (FPS-independent), apply position, and actively verify that
+    // Bloodborne's post-warp lamp spawn finalizer does not snap the player back to the lamp.
     {
-        std::scoped_lock lock{g_mutex};
-        if (g_pending_arrival_tp.has_value()) {
-            auto& arr = *g_pending_arrival_tp;
-            const auto elapsed = std::chrono::steady_clock::now() - arr.armed_at;
-            const u32 cur_map = ReadCurrentPackedMap(base) & 0xFFFF0000u;
-            if (elapsed > std::chrono::seconds{30}) {
-                g_pending_arrival_tp.reset();
-            } else if (arr.saw_loading && cur_map == arr.target_packed_map &&
-                       lp.chr_physics >= 0x10000ull) {
-                ++arr.settle_ticks;
-                if (arr.settle_ticks >= 15) {
-                    const float new_pos[3] = {arr.x, arr.y, arr.z};
-                    ApplyPlayerPosition(lp.chr_physics, new_pos, arr.set_char_rot,
-                                        arr.char_rot_deg);
-                    BbGuestHooks::SnapCameraPivot();
-                    if (arr.set_camera) {
-                        BbGuestHooks::SnapCameraAnglesDeg(arr.cam_yaw_deg, arr.cam_pitch_deg);
+        bool arrived_done = false;
+        u32 done_map = 0u;
+        float done_x = 0.0f, done_y = 0.0f, done_z = 0.0f;
+        bool done_set_cam = false, done_set_rot = false;
+        float done_yaw = 0.0f, done_pitch = 0.0f, done_rot = 0.0f;
+        int done_reapplies = 0;
+
+        {
+            std::scoped_lock lock{g_mutex};
+            if (g_pending_arrival_tp.has_value()) {
+                auto& arr = *g_pending_arrival_tp;
+                const auto now = std::chrono::steady_clock::now();
+                const auto elapsed = now - arr.armed_at;
+                const u32 cur_map = ReadCurrentPackedMap(base) & 0xFFFF0000u;
+                const bool loading_screen_open = IsNowLoadingScreenOpen(base);
+
+                if (elapsed > std::chrono::seconds{45}) {
+                    std::fprintf(stderr,
+                                 "[bb-travel] Cross-map arrival teleport timed out (cur=0x%08x dst=0x%08x loading=%d)\n",
+                                 cur_map, arr.target_packed_map, loading_screen_open ? 1 : 0);
+                    g_pending_arrival_tp.reset();
+                } else if (loading_screen_open) {
+                    // Wait until NowLoading is 100% closed (GlobalState+0x08 clears early while
+                    // FastLoad runs NowLoading at 300+ FPS!).
+                    arr.saw_loading = true;
+                    arr.settled = false;
+                    arr.applied_once = false;
+                    arr.pin_ticks = 0;
+                    arr.verified_ticks = 0;
+                } else if (cur_map == arr.target_packed_map && lp.chr_physics >= 0x10000ull &&
+                           (arr.saw_loading || lp.chr_physics != arr.src_chr_physics ||
+                            elapsed >= std::chrono::milliseconds{350})) {
+                    if (!arr.settled) {
+                        arr.settled = true;
+                        arr.arrived_at = now;
                     }
-                    ++arr.apply_ticks;
-                    if (arr.apply_ticks >= 3) {
-                        const float ax = arr.x, ay = arr.y, az = arr.z;
-                        const bool sc = arr.set_camera;
-                        const float cy = arr.cam_yaw_deg, cp = arr.cam_pitch_deg;
-                        g_pending_arrival_tp.reset();
-                        teleport_applied = true;
-                        char en[160], ru[160];
-                        if (sc) {
-                            std::snprintf(
-                                en, sizeof(en),
-                                "Arrived & teleported to (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f).",
-                                ax, ay, az, cy, cp);
-                            std::snprintf(
-                                ru, sizeof(ru),
-                                "Прибытие: телепорт в (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f).",
-                                ax, ay, az, cy, cp);
-                        } else {
-                            std::snprintf(en, sizeof(en),
-                                          "Arrived & teleported to (%.2f, %.2f, %.2f).", ax, ay,
-                                          az);
-                            std::snprintf(ru, sizeof(ru), "Прибытие: телепорт в (%.2f, %.2f, %.2f).",
-                                          ax, ay, az);
+                    // FPS-independent wall-clock settle after NowLoading closes so the lamp
+                    // spawn/fade-in initializes Havok before our first placement.
+                    if (now - arr.arrived_at >= std::chrono::milliseconds{220}) {
+                        const float new_pos[3] = {arr.x, arr.y, arr.z};
+                        float live_pos[3] = {0.0f, 0.0f, 0.0f};
+                        const bool have_live =
+                            SafeReadAt(lp.chr_physics, Vma::ChrPosOff, live_pos);
+                        float d2 = 1e9f;
+                        if (have_live) {
+                            const float dx = live_pos[0] - arr.x;
+                            const float dy = live_pos[1] - arr.y;
+                            const float dz = live_pos[2] - arr.z;
+                            d2 = dx * dx + dy * dy + dz * dz;
                         }
-                        SetLastMessage(en, ru, false);
+                        const bool snapback = arr.applied_once && arr.pin_ticks >= 3 &&
+                                              d2 > (1.5f * 1.5f);
+                        if (!arr.applied_once || arr.pin_ticks < 3 ||
+                            (snapback && arr.reapplies < 20)) {
+                            ApplyPlayerPosition(lp.chr_physics, new_pos, arr.set_char_rot,
+                                                arr.char_rot_deg);
+                            BbGuestHooks::SnapCameraPivot();
+                            if (arr.set_camera) {
+                                BbGuestHooks::SnapCameraAnglesDeg(arr.cam_yaw_deg,
+                                                                  arr.cam_pitch_deg);
+                            }
+                            if (!arr.applied_once) {
+                                arr.applied_once = true;
+                                arr.verified_since = now;
+                                arr.verified_ticks = 0;
+                            } else if (snapback) {
+                                ++arr.reapplies;
+                                arr.pin_ticks = 0;
+                                arr.verified_since = now;
+                                arr.verified_ticks = 0;
+                            }
+                            ++arr.pin_ticks;
+                        } else {
+                            ++arr.verified_ticks;
+                            if (arr.verified_ticks >= 4 &&
+                                (now - arr.verified_since >= std::chrono::milliseconds{550} ||
+                                 arr.reapplies >= 20)) {
+                                arrived_done = true;
+                                done_map = cur_map;
+                                done_x = arr.x;
+                                done_y = arr.y;
+                                done_z = arr.z;
+                                done_set_cam = arr.set_camera;
+                                done_yaw = arr.cam_yaw_deg;
+                                done_pitch = arr.cam_pitch_deg;
+                                done_set_rot = arr.set_char_rot;
+                                done_rot = arr.char_rot_deg;
+                                done_reapplies = arr.reapplies;
+                                g_pending_arrival_tp.reset();
+                            }
+                        }
                     }
                 }
             }
+        }
+
+        if (arrived_done) {
+            teleport_applied = true;
+            const u32 area = (done_map >> 24) & 0xFFu;
+            const u32 blk = (done_map >> 16) & 0xFFu;
+            std::fprintf(
+                stderr,
+                "[bb-travel] Arrived & teleported -> m%02u_%02u Pos=(%.2f, %.2f, %.2f) "
+                "Cam=%s(yaw=%.2f, pitch=%+.2f) Rot=%s(%.2f) (reapplies=%d)\n",
+                area, blk, done_x, done_y, done_z, done_set_cam ? "on" : "off", done_yaw,
+                done_pitch, done_set_rot ? "on" : "off", done_rot, done_reapplies);
+            char en[160], ru[160];
+            if (done_set_cam) {
+                std::snprintf(
+                    en, sizeof(en),
+                    "Arrived & teleported to (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f).",
+                    done_x, done_y, done_z, done_yaw, done_pitch);
+                std::snprintf(
+                    ru, sizeof(ru),
+                    "Прибытие: телепорт в (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f).",
+                    done_x, done_y, done_z, done_yaw, done_pitch);
+            } else {
+                std::snprintf(en, sizeof(en), "Arrived & teleported to (%.2f, %.2f, %.2f).",
+                              done_x, done_y, done_z);
+                std::snprintf(ru, sizeof(ru), "Прибытие: телепорт в (%.2f, %.2f, %.2f).",
+                              done_x, done_y, done_z);
+            }
+            SetLastMessage(en, ru, false);
         }
     }
 
