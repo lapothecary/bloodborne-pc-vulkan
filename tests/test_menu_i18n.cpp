@@ -64,7 +64,14 @@ int main() {
         "Off",
         "On",
         "Hybrid: Low",
+        "Path Tracing",
+        "Path Tracing: Low",
+        "Path Tracing: Medium",
+        "Path Tracing: High",
         "Auto: RT (Medium)",
+        "Auto: PT (Low)",
+        "Auto: PT (Medium)",
+        "Auto: PT (High)",
     };
 
     for (const char* key : kProbeKeys) {

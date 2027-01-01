@@ -195,9 +195,10 @@ private:
                                                             bool opaque_debug);
 
     [[nodiscard]] OwnedBuffer CreateOwnedBuffer(u64 size_bytes, vk::BufferUsageFlags usage,
-                                                const char* debug_name, bool host_visible = true);
+                                                const char* debug_name, bool host_visible = true,
+                                                bool track_vram = true);
     [[nodiscard]] OwnedImage CreateOwnedImage(u32 width, u32 height, vk::Format fmt,
-                                              const char* debug_name);
+                                              const char* debug_name, bool track_vram = true);
     void DestroyOwnedBufferNow(OwnedBuffer& b) noexcept;
     void DestroyOwnedImageNow(OwnedImage& im) noexcept;
     void RetireImageDeferred(u64 retire_tick, OwnedImage& im);

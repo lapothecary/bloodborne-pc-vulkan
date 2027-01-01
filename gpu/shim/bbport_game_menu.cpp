@@ -4644,8 +4644,8 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
      "Отражённый рассеянный свет (Выкл / SSGI / RT-GI Низкое 0.25x / RT-GI Среднее 0.50x / RT-GI Высокое 1.00x)",
      false},
     {"Ray Tracing", "Трассировка лучей",
-     "Hardware Ray Tracing preset (Off / Hybrid Low-Medium-High / Custom; auto-manages AO, Shadows, Reflections & GI)",
-     "Пресет аппаратной трассировки лучей (Выкл / Гибрид Низкий-Средний-Высокий / Пользовательский; автоматически настраивает AO, тени, отражения и GI)",
+     "Hardware Ray Tracing preset (Off / Hybrid / Path Tracing / Custom; auto-manages AO, Shadows, Reflections & GI)",
+     "Пресет аппаратной трассировки лучей (Выкл / Гибрид / Path Tracing / Пользовательский; автоматически настраивает AO, тени, отражения и GI)",
      false},
 };
 
@@ -5131,7 +5131,9 @@ void RefreshEffectsSlotTexts(int slot) {
     }
     if (item_idx == 4) {
         if (IsEffectsItemLockedByRtPreset(item_idx)) {
-            const char* ao_lbl = BbSettings::EffectiveAoLogName();
+            const char* ao_lbl = BbSettings::IsPathTracingPreset()
+                                     ? "Path Tracing"
+                                     : BbSettings::EffectiveAoLogName();
             SetRtManagedHelpDynamic(EffectsSlotHelp + u32(slot), ao_lbl, ao_lbl);
             SetRtManagedAutoValueDynamic(EffectsSlotVal + u32(slot));
             return;
@@ -5163,7 +5165,10 @@ void RefreshEffectsSlotTexts(int slot) {
             "Выкл", "Стандарт", "Улучшенные (Баланс)", "Улучшенные (Полные)",
             "RT Низкие", "RT Средние", "RT Высокие"};
         if (IsEffectsItemLockedByRtPreset(item_idx)) {
-            SetRtManagedHelpDynamic(EffectsSlotHelp + u32(slot), kEn[idx], kRu[idx]);
+            const bool pt_p = BbSettings::IsPathTracingPreset();
+            SetRtManagedHelpDynamic(EffectsSlotHelp + u32(slot),
+                                    pt_p ? "Path Tracing" : kEn[idx],
+                                    pt_p ? "Path Tracing" : kRu[idx]);
             SetRtManagedAutoValueDynamic(EffectsSlotVal + u32(slot));
             return;
         }
@@ -5177,7 +5182,10 @@ void RefreshEffectsSlotTexts(int slot) {
         static constexpr const char* kRu[6] = {
             "Выкл", "SSR Стандарт", "SSR Ультра", "RT Низкие", "RT Средние", "RT Высокие"};
         if (IsEffectsItemLockedByRtPreset(item_idx)) {
-            SetRtManagedHelpDynamic(EffectsSlotHelp + u32(slot), kEn[idx], kRu[idx]);
+            const bool pt_p = BbSettings::IsPathTracingPreset();
+            SetRtManagedHelpDynamic(EffectsSlotHelp + u32(slot),
+                                    pt_p ? "Path Tracing" : kEn[idx],
+                                    pt_p ? "Path Tracing" : kRu[idx]);
             SetRtManagedAutoValueDynamic(EffectsSlotVal + u32(slot));
             return;
         }
@@ -5210,7 +5218,10 @@ void RefreshEffectsSlotTexts(int slot) {
         static constexpr const char* kEn[4] = {"Off", "Low", "Medium", "High"};
         static constexpr const char* kRu[4] = {"Выкл", "Низкие", "Средние", "Высокие"};
         if (IsEffectsItemLockedByRtPreset(item_idx)) {
-            SetRtManagedHelpDynamic(EffectsSlotHelp + u32(slot), kEn[idx], kRu[idx]);
+            const bool pt_p = BbSettings::IsPathTracingPreset();
+            SetRtManagedHelpDynamic(EffectsSlotHelp + u32(slot),
+                                    pt_p ? "Path Tracing" : kEn[idx],
+                                    pt_p ? "Path Tracing" : kRu[idx]);
             SetRtManagedAutoValueDynamic(EffectsSlotVal + u32(slot));
             return;
         }
@@ -5240,7 +5251,10 @@ void RefreshEffectsSlotTexts(int slot) {
         static constexpr const char* kRu[5] = {
             "Выкл", "SSGI", "RT-GI Низкое", "RT-GI Среднее", "RT-GI Высокое"};
         if (IsEffectsItemLockedByRtPreset(item_idx)) {
-            SetRtManagedHelpDynamic(EffectsSlotHelp + u32(slot), kEn[idx], kRu[idx]);
+            const bool pt_p = BbSettings::IsPathTracingPreset();
+            SetRtManagedHelpDynamic(EffectsSlotHelp + u32(slot),
+                                    pt_p ? "Path Tracing" : kEn[idx],
+                                    pt_p ? "Path Tracing" : kRu[idx]);
             SetRtManagedAutoValueDynamic(EffectsSlotVal + u32(slot));
             return;
         }

@@ -820,7 +820,14 @@ void Set(Values& v, const std::string& key, const std::string& value) {
             v.rt_preset = BbSettings::Values::RtPresetHybridMedium;
         } else if (value == "3" || value == "hybrid_high" || value == "high") {
             v.rt_preset = BbSettings::Values::RtPresetHybridHigh;
-        } else if (value == "4" || value == "custom") {
+        } else if (value == "4" || value == "path_low" || value == "pt_low") {
+            v.rt_preset = BbSettings::Values::RtPresetPathLow;
+        } else if (value == "5" || value == "path_medium" || value == "path_med" ||
+                   value == "pt_medium" || value == "pt_med") {
+            v.rt_preset = BbSettings::Values::RtPresetPathMedium;
+        } else if (value == "6" || value == "path_high" || value == "pt_high") {
+            v.rt_preset = BbSettings::Values::RtPresetPathHigh;
+        } else if (value == "7" || value == "custom") {
             v.rt_preset = BbSettings::Values::RtPresetCustom;
         } else {
             v.rt_preset = BbSettings::ClampRtPreset(i);

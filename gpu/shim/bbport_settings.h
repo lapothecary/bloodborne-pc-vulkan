@@ -561,16 +561,22 @@ struct Values {
     std::atomic<float> volumetric_fog_intensity{1.00f};
     /// Master Ray Tracing preset (unified top-level control in System -> Effects & Insert -> Effects):
     ///   0 = Off (all RT disabled, 0.00 ms / 0 B VRAM; raster controls unlocked & restored)
-    ///   1 = Hybrid: Low    (0.25x RT Shadows Low, RT Reflections Low, RT-GI Low, XeGTAO, DynSh Auto)
-    ///   2 = Hybrid: Medium (0.50x RT Shadows Med, RT Reflections Med, RT-GI Med, RTAO Fused, DynSh Auto)
-    ///   3 = Hybrid: High   (1.00x RT Shadows High, RT Reflections High, RT-GI High, RTAO Fused, DynSh Auto)
-    ///   4 = Custom         (all individual RT & raster controls unlocked for manual tuning)
+    ///   1 = Hybrid: Low          (0.25x RT Shadows Low, RT Reflections Low, RT-GI Low, XeGTAO, DynSh Auto)
+    ///   2 = Hybrid: Medium       (0.50x RT Shadows Med, RT Reflections Med, RT-GI Med, RTAO Fused, DynSh Auto)
+    ///   3 = Hybrid: High         (1.00x RT Shadows High, RT Reflections High, RT-GI High, RTAO Fused, DynSh Auto)
+    ///   4 = Path Tracing: Low    (Full PT Low: ReSTIR DI + 1-Bounce GI + Hash Read + GGX Spec + 0% Baked + Align)
+    ///   5 = Path Tracing: Medium (Full PT Med: ReSTIR DI + 2-Bounce GI + Hash R/W + GGX Spec + 0% Baked + Align)
+    ///   6 = Path Tracing: High   (Full PT High: ReSTIR DI + 1.5 spp RIS + 2B Shadow + Hash R/W + GGX Spec)
+    ///   7 = Custom               (all individual RT & raster controls unlocked for manual tuning)
     static constexpr int RtPresetOff = 0;
     static constexpr int RtPresetHybridLow = 1;
     static constexpr int RtPresetHybridMedium = 2;
     static constexpr int RtPresetHybridHigh = 3;
-    static constexpr int RtPresetCustom = 4;
-    static constexpr int RtPresetCount = 5;
+    static constexpr int RtPresetPathLow = 4;
+    static constexpr int RtPresetPathMedium = 5;
+    static constexpr int RtPresetPathHigh = 6;
+    static constexpr int RtPresetCustom = 7;
+    static constexpr int RtPresetCount = 8;
     std::atomic<int> rt_preset{RtPresetOff};
     std::atomic<bool> rt_preset_explicit{false};
     /// Stage 3A Hardware Ray-Traced Shadows (Moon + Unlimited Local Lights):
@@ -859,17 +865,25 @@ void SetNativePostFxPipelineAvailable(bool available) noexcept;
     }
     return ClampRtPreset(s.rt_preset.load(std::memory_order_relaxed));
 }
-/// True when a managed Ray Tracing preset (Hybrid Low/Med/High, and future Path Tracing tiers)
+/// True when an official Path Tracing preset (Low / Medium / High) is active.
+[[nodiscard]] inline bool IsPathTracingPreset() noexcept {
+    const int p = EffectiveRtPreset();
+    return p >= Values::RtPresetPathLow && p <= Values::RtPresetPathHigh;
+}
+/// True when a managed Ray Tracing preset (Hybrid Low/Med/High or Path Tracing Low/Med/High)
 /// owns and locks the dependent AO, Dynamic Shadows, RT Shadows, Reflections, and GI controls.
 [[nodiscard]] inline bool IsRtPresetManaged() noexcept {
     const int p = EffectiveRtPreset();
-    return p >= Values::RtPresetHybridLow && p <= Values::RtPresetHybridHigh;
+    return p >= Values::RtPresetHybridLow && p <= Values::RtPresetPathHigh;
 }
 [[nodiscard]] inline const char* RtPresetName(int preset) noexcept {
     switch (ClampRtPreset(preset)) {
     case Values::RtPresetHybridLow: return "hybrid_low";
     case Values::RtPresetHybridMedium: return "hybrid_medium";
     case Values::RtPresetHybridHigh: return "hybrid_high";
+    case Values::RtPresetPathLow: return "path_low";
+    case Values::RtPresetPathMedium: return "path_medium";
+    case Values::RtPresetPathHigh: return "path_high";
     case Values::RtPresetCustom: return "custom";
     default: return "off";
     }
@@ -879,6 +893,9 @@ void SetNativePostFxPipelineAvailable(bool available) noexcept;
     case Values::RtPresetHybridLow: return russian ? "Гибрид: Низкий" : "Hybrid: Low";
     case Values::RtPresetHybridMedium: return russian ? "Гибрид: Средний" : "Hybrid: Medium";
     case Values::RtPresetHybridHigh: return russian ? "Гибрид: Высокий" : "Hybrid: High";
+    case Values::RtPresetPathLow: return russian ? "Path Tracing: Низкий" : "Path Tracing: Low";
+    case Values::RtPresetPathMedium: return russian ? "Path Tracing: Средний" : "Path Tracing: Medium";
+    case Values::RtPresetPathHigh: return russian ? "Path Tracing: Высокий" : "Path Tracing: High";
     case Values::RtPresetCustom: return russian ? "Пользовательский" : "Custom";
     default: return russian ? "Выкл" : "Off";
     }
@@ -888,6 +905,9 @@ void SetNativePostFxPipelineAvailable(bool available) noexcept;
     case Values::RtPresetHybridLow: return russian ? "RT Низк." : "RT Low";
     case Values::RtPresetHybridMedium: return russian ? "RT Сред." : "RT Medium";
     case Values::RtPresetHybridHigh: return russian ? "RT Выс." : "RT High";
+    case Values::RtPresetPathLow: return russian ? "PT Низк." : "PT Low";
+    case Values::RtPresetPathMedium: return russian ? "PT Сред." : "PT Medium";
+    case Values::RtPresetPathHigh: return russian ? "PT Выс." : "PT High";
     default: return russian ? "RT" : "RT";
     }
 }
@@ -897,6 +917,9 @@ void SetNativePostFxPipelineAvailable(bool available) noexcept;
     case Values::RtPresetHybridLow: return russian ? "Авто: RT (Низк.)" : "Auto: RT (Low)";
     case Values::RtPresetHybridMedium: return russian ? "Авто: RT (Сред.)" : "Auto: RT (Medium)";
     case Values::RtPresetHybridHigh: return russian ? "Авто: RT (Выс.)" : "Auto: RT (High)";
+    case Values::RtPresetPathLow: return russian ? "Авто: PT (Низк.)" : "Auto: PT (Low)";
+    case Values::RtPresetPathMedium: return russian ? "Авто: PT (Сред.)" : "Auto: PT (Medium)";
+    case Values::RtPresetPathHigh: return russian ? "Авто: PT (Выс.)" : "Auto: PT (High)";
     default: return russian ? "Авто: RT" : "Auto: RT";
     }
 }
@@ -919,7 +942,7 @@ void SetNativePostFxPipelineAvailable(bool available) noexcept;
     default: return "Off";
     }
 }
-/// Stage PT-3B Path Tracer mode (0=Off, 1=Low, 2=Medium, 3=High; 0 on non-RT GPUs).
+/// Stage PT-3B/3C Path Tracing mode (0=Off, 1=Low, 2=Medium, 3=High; 0 on non-RT GPUs).
 [[nodiscard]] inline int EffectiveRtPathTracerMode() noexcept {
     static const int env_override = []() -> int {
         const char* raw = std::getenv("BB_RT_PATH_TRACER");
@@ -936,6 +959,10 @@ void SetNativePostFxPipelineAvailable(bool available) noexcept;
     }
     if (env_override >= 0) {
         return env_override;
+    }
+    const int preset = ClampRtPreset(s.rt_preset.load(std::memory_order_relaxed));
+    if (preset >= Values::RtPresetPathLow && preset <= Values::RtPresetPathHigh) {
+        return preset - Values::RtPresetPathLow + 1;
     }
     const int v = s.dbg_rt_path_tracer_mode.load(std::memory_order_relaxed);
     return (v < 0) ? 0 : (v > 3 ? 3 : v);
@@ -1360,25 +1387,29 @@ inline void SetRtGiMode(int mode) noexcept {
     }
 }
 /// Sets the top-level Ray Tracing preset.
-/// - Switching Off -> Hybrid -> Off preserves the user's saved raster settings untouched.
-/// - Switching from a managed Hybrid preset -> Custom seeds individual RT/AO fields from that
-///   preset so the user can tweak a single knob without every RT feature dropping to Off.
+/// - Switching Off -> Hybrid/Path Tracing -> Off preserves the user's saved raster settings untouched.
+/// - Switching from a managed Hybrid or Path Tracing preset -> Custom seeds individual RT/AO fields
+///   from that preset's tier so the user can tweak a single knob without every RT feature dropping to Off.
 inline void SetRtPreset(int preset) noexcept {
     auto& s = Get();
     const int prev = ClampRtPreset(s.rt_preset.load(std::memory_order_relaxed));
     const int next = ClampRtPreset(preset);
     if (next == Values::RtPresetCustom &&
-        prev >= Values::RtPresetHybridLow && prev <= Values::RtPresetHybridHigh) {
-        const int ao_a = (prev == Values::RtPresetHybridLow) ? 2 : 3;
-        s.rt_shadows.store(prev, std::memory_order_relaxed);
-        s.rt_reflections.store(prev, std::memory_order_relaxed);
-        s.rt_gi.store(prev, std::memory_order_relaxed);
+        prev >= Values::RtPresetHybridLow && prev <= Values::RtPresetPathHigh) {
+        const int tier = (prev >= Values::RtPresetPathLow)
+                             ? (prev - Values::RtPresetPathLow + 1)
+                             : prev;
+        const int ao_a = (tier == 1) ? 2 : 3;
+        s.rt_shadows.store(tier, std::memory_order_relaxed);
+        s.rt_reflections.store(tier, std::memory_order_relaxed);
+        s.rt_gi.store(tier, std::memory_order_relaxed);
         s.effects[3].store(true, std::memory_order_relaxed);
         s.ssao_quality.store(true, std::memory_order_relaxed);
         s.ao_algo.store(ao_a, std::memory_order_relaxed);
         s.effects[6].store(false, std::memory_order_relaxed);
         s.ssgi_enabled.store(false, std::memory_order_relaxed);
     }
+    s.dbg_rt_path_tracer_mode.store(0, std::memory_order_relaxed);
     s.rt_preset.store(next, std::memory_order_relaxed);
     s.rt_preset_explicit.store(true, std::memory_order_relaxed);
 }

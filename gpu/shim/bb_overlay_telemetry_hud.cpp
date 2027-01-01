@@ -2328,10 +2328,12 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             const auto rt_pt = Vulkan::VkPathTracerPass::SnapshotStatsGlobal();
             if (rt_pt.active || rt_pt.vram_bytes > 0u) {
                 char pt_line[320];
-                const char* pt_tag = (rt_pt.mode >= 3u) ? "High" : (rt_pt.mode == 2u ? "Med" : "Low");
+                const char* pt_tag = (rt_pt.mode >= 3u) ? "High"
+                                                        : (rt_pt.mode == 2u ? "Med"
+                                                                            : (rt_pt.mode == 1u ? "Low" : "Off"));
                 std::snprintf(
                     pt_line, sizeof(pt_line),
-                    "RT Path Tracer [%s]: %.2f ms (Tr/RT/RS/DT/AT/Cp %.2f/%.2f/%.2f/%.2f/%.2f/%.2f) | "
+                    "RT Path Tracing [%s]: %.2f ms (Tr/RT/RS/DT/AT/Cp %.2f/%.2f/%.2f/%.2f/%.2f/%.2f) | "
                     "D:%u S:%u Hash:%.0f%% Wr:%u Cfm:%u | %.1f MiB\n",
                     pt_tag, rt_pt.TotalMs(), rt_pt.ms_trace, rt_pt.ms_restir_temp,
                     rt_pt.ms_restir_spat, rt_pt.ms_denoise_temp, rt_pt.ms_denoise_atrous,
@@ -4835,10 +4837,12 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             }
             const auto rt_pt = Vulkan::VkPathTracerPass::SnapshotStatsGlobal();
             if (rt_pt.active || rt_pt.vram_bytes > 0u) {
-                const char* pt_tag = (rt_pt.mode >= 3u) ? "High" : (rt_pt.mode == 2u ? "Medium" : "Low");
+                const char* pt_tag = (rt_pt.mode >= 3u) ? "High"
+                                                        : (rt_pt.mode == 2u ? "Medium"
+                                                                            : (rt_pt.mode == 1u ? "Low" : "Off"));
                 AppendLogFmt(
                     out,
-                    "[RTPathTracer] mode=%s %.2f ms (Tr=%.2f RTp=%.2f RSp=%.2f DTp=%.2f AT=%.2f "
+                    "[RTPathTracing] mode=%s %.2f ms (Tr=%.2f RTp=%.2f RSp=%.2f DTp=%.2f AT=%.2f "
                     "Cp=%.2f) | Diff=%u Spec=%u Hash=%.0f%% (Wr=%u Cfm=%u Sh2=%u) | VRAM=%.1f MiB\n",
                     pt_tag, rt_pt.TotalMs(), rt_pt.ms_trace, rt_pt.ms_restir_temp,
                     rt_pt.ms_restir_spat, rt_pt.ms_denoise_temp, rt_pt.ms_denoise_atrous,
@@ -5668,10 +5672,12 @@ void FpsCounter() {
             const auto rt_pt = Vulkan::VkPathTracerPass::SnapshotStatsGlobal();
             if (rt_pt.active || rt_pt.vram_bytes > 0u) {
                 const double pt_mib = static_cast<double>(rt_pt.vram_bytes) / (1024.0 * 1024.0);
-                const char* pt_tag = (rt_pt.mode >= 3u) ? "Hi" : (rt_pt.mode == 2u ? "Med" : "Low");
+                const char* pt_tag = (rt_pt.mode >= 3u) ? "Hi"
+                                                        : (rt_pt.mode == 2u ? "Med"
+                                                                            : (rt_pt.mode == 1u ? "Low" : "Off"));
                 ImGui::TextColored(
                     ImVec4(0.55f, 0.92f, 1.0f, 1.0f),
-                    "RT Path Tracer [%s]: %.2f ms (Tr %.2f RGI %.2f Dn %.2f Cp %.2f) | "
+                    "RT Path Tracing [%s]: %.2f ms (Tr %.2f RGI %.2f Dn %.2f Cp %.2f) | "
                     "Hash %.0f%% Wr:%u | %.1f MiB",
                     pt_tag, rt_pt.TotalMs(), rt_pt.ms_trace,
                     rt_pt.ms_restir_temp + rt_pt.ms_restir_spat,

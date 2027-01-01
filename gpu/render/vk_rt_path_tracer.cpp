@@ -22,6 +22,7 @@
 #include "render/scheduler.h"
 #include "render/vk_bindless_registry.h"
 #include "render/vk_clustered_lights.h"
+#include "render/vk_gpu_profiler.h"
 #include "render/vk_rt_accel.h"
 #include "render/vk_rt_hash_grid.h"
 #include "shim/bbport_settings.h"
@@ -126,7 +127,8 @@ void VkPathTracerPass::PublishStats() const noexcept {
 }
 
 VkPathTracerPass::OwnedBuffer VkPathTracerPass::CreateOwnedBuffer(
-    u64 size_bytes, vk::BufferUsageFlags usage, const char* debug_name, bool host_visible) {
+    u64 size_bytes, vk::BufferUsageFlags usage, const char* debug_name, bool host_visible,
+    bool track_vram) {
     OwnedBuffer out{};
     const u64 aligned = std::max<u64>(size_bytes, 64u);
     const VkBufferCreateInfo bci{
@@ -151,7 +153,7 @@ VkPathTracerPass::OwnedBuffer VkPathTracerPass::CreateOwnedBuffer(
                   debug_name, aligned, static_cast<int>(res));
         return {};
     }
-    out.size_bytes = aligned;
+    out.size_bytes = track_vram ? aligned : 0u;
     out.mapped = ainfo.pMappedData;
     if (host_visible) {
         VkMemoryPropertyFlags mflags = 0;
@@ -161,13 +163,16 @@ VkPathTracerPass::OwnedBuffer VkPathTracerPass::CreateOwnedBuffer(
     if (debug_name) {
         SetObjectName(instance_.GetDevice(), vk::Buffer{out.handle}, debug_name);
     }
-    total_vram_bytes_ += aligned;
+    if (track_vram) {
+        total_vram_bytes_ += aligned;
+    }
     return out;
 }
 
 VkPathTracerPass::OwnedImage VkPathTracerPass::CreateOwnedImage(u32 width, u32 height,
                                                                 vk::Format fmt,
-                                                                const char* debug_name) {
+                                                                const char* debug_name,
+                                                                bool track_vram) {
     OwnedImage out{};
     const u32 w = std::max(width, 1u);
     const u32 h = std::max(height, 1u);
@@ -211,8 +216,10 @@ VkPathTracerPass::OwnedImage VkPathTracerPass::CreateOwnedImage(u32 width, u32 h
     out.format = fmt;
     out.layout = vk::ImageLayout::eUndefined;
     const u64 bpp = 8ull; // Both R16G16B16A16Sfloat and R32G32Uint are 8 B/px
-    out.size_bytes = static_cast<u64>(w) * static_cast<u64>(h) * bpp;
-    total_vram_bytes_ += out.size_bytes;
+    out.size_bytes = track_vram ? (static_cast<u64>(w) * static_cast<u64>(h) * bpp) : 0u;
+    if (track_vram) {
+        total_vram_bytes_ += out.size_bytes;
+    }
     return out;
 }
 
@@ -409,7 +416,7 @@ bool VkPathTracerPass::EnsureFallbackResources() {
     const vk::Device dev = instance_.GetDevice();
     if (!dummy_ssbo_.handle) {
         dummy_ssbo_ = CreateOwnedBuffer(256u, vk::BufferUsageFlagBits::eStorageBuffer,
-                                        "RTPT:DummySSBO", true);
+                                        "RTPT:DummySSBO", true, /*track_vram=*/false);
         if (!dummy_ssbo_.handle) {
             return false;
         }
@@ -421,8 +428,8 @@ bool VkPathTracerPass::EnsureFallbackResources() {
         }
     }
     if (!dummy_rgba_img_.view) {
-        dummy_rgba_img_ =
-            CreateOwnedImage(1u, 1u, vk::Format::eR16G16B16A16Sfloat, "RTPT:DummyRGBA");
+        dummy_rgba_img_ = CreateOwnedImage(1u, 1u, vk::Format::eR16G16B16A16Sfloat,
+                                           "RTPT:DummyRGBA", /*track_vram=*/false);
         if (!dummy_rgba_img_.view) {
             return false;
         }
@@ -447,7 +454,7 @@ bool VkPathTracerPass::EnsureFallbackResources() {
     }
     if (!fallback_set2_) {
         fallback_mat_buf_ = CreateOwnedBuffer(256u, vk::BufferUsageFlagBits::eStorageBuffer,
-                                              "RTPT:FallbackMat", true);
+                                              "RTPT:FallbackMat", true, /*track_vram=*/false);
         if (!fallback_mat_buf_.handle) {
             return false;
         }
@@ -1061,7 +1068,7 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     ubo.params1[2] = kRtHashGridCapacityMask;
     ubo.params1[3] = (mode >= 2) ? 4u : 3u;
     ubo.tunings0[0] = (mode >= 3) ? 128.0f : ((mode == 2) ? 96.0f : 64.0f); // max_ray_dist_m
-    ubo.tunings0[1] = (mode >= 3) ? 0.05f : ((mode == 2) ? 0.12f : 0.22f);  // spec_gloss_min
+    ubo.tunings0[1] = (mode >= 3) ? 0.15f : ((mode == 2) ? 0.20f : 0.26f);  // spec_gloss_min (culls matte cloth/clay)
     ubo.tunings0[2] = 0.42f;                                                // calibrated Gothic sky
     ubo.tunings0[3] = (mode >= 2) ? 0.58f : 0.45f;                          // multi_bounce_gain
     ubo.tunings1[0] = 6.5f;                                                 // firefly_diff
@@ -1233,6 +1240,14 @@ bool VkPathTracerPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     dev.updateDescriptorSets(wn, ws.data(), 0u, nullptr);
 
     scheduler_.EndRendering();
+
+    GpuProfiler::HudMarkPass(&scheduler_, BbStats::GpuSub_Def_Ssgi);
+    if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler_)) {
+        prof->Mark(MakeGpuProfilerResKey(0x3E003E01ULL, w, h, static_cast<u32>(mode)), [w, h, mode] {
+            return fmt::format("RT:PathTracing ({}) {}x{} [VK_KHR_ray_query]",
+                               (mode >= 3) ? "High" : (mode == 2 ? "Medium" : "Low"), w, h);
+        });
+    }
 
     const vk::QueryPool qpool = slot.timing_pool ? *slot.timing_pool : vk::QueryPool{};
     const bool need_prime = !targets_primed_;
@@ -1628,6 +1643,15 @@ bool VkPathTracerPass::ExecuteDebugBlit(int debug_mode, float bounce_intensity,
     const vk::PipelineLayout pl = *comp_pipe_layout_;
     const vk::DescriptorSet ds = slot.debug_set0;
     scheduler_.EndRendering();
+
+    GpuProfiler::HudMarkPass(&scheduler_, BbStats::GpuSub_Def_Ssgi);
+    if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler_)) {
+        prof->Mark(MakeGpuProfilerResKey(0x3E003E02ULL, width, height, static_cast<u32>(debug_mode)),
+                   [width, height, debug_mode] {
+                       return fmt::format("RT:PathTracingDebug (mode={}) {}x{}", debug_mode, width,
+                                          height);
+                   });
+    }
     scheduler_.Record([dbg_pipe, pl, ds, pc, hdr_rt_view, proxy_img, proxy_restore_layout, width,
                        height](vk::CommandBuffer cmd) {
         if (proxy_img && proxy_restore_layout != vk::ImageLayout::eColorAttachmentOptimal) {

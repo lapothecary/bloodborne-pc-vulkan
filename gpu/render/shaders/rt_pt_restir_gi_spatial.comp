@@ -138,7 +138,7 @@ void main() {
                 vec3 N_n;
                 uint lset_n;
                 if (!pt_unpack_gbuf(gb_n, z_n, N_n, gloss_n, lset_n) ||
-                    abs(z_n - z_c) > max(z_c * 0.10, 0.15) || dot(N_c, N_n) < 0.72) {
+                    abs(z_n - z_c) > max(z_c * 0.10, 0.15) || dot(N_c, N_n) < 0.78) {
                     m_c_acc += inv_k;
                     continue;
                 }
@@ -216,7 +216,14 @@ void main() {
                     atomicAdd(sh_cfm_rays, 1u);
                     if (rayQueryGetIntersectionTypeEXT(rq, true) !=
                         gl_RayQueryCommittedIntersectionNoneEXT) {
-                        final_W = 0.0;
+                        // Neighbor's sample is occluded from P_c: fall back cleanly to our own
+                        // canonical sample `r_c` (guaranteed visible from P_c -> zero black edge dots!).
+                        if ((r_c.s.flags & kGiSampleFlagValid) != 0u && r_c.W > 0.0) {
+                            sel_s = r_c.s;
+                            final_W = clamp(r_c.W, 0.0, 32.0);
+                        } else {
+                            final_W = 0.0;
+                        }
                     }
                 }
             }

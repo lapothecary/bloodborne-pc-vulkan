@@ -2475,7 +2475,88 @@ int main() {
     assert(!BbSettings::EffectiveRtaoEnabled());
     assert(BbSettings::EffectiveAoAlgorithm() == 1);
 
-    // 8) Legacy bbport.ini without `rt_preset` key auto-migrates to Custom when any RT key is enabled
+    // 8) Stage PT-3C: Path Tracing presets (Low / Medium / High) lock dependent raster/hybrid passes,
+    //    auto-enable Align Sun/Moon + 0% Baked Lightmaps + Full ReSTIR DI, persist via bbport.ini,
+    //    restore saved raster settings on -> Off, and seed Hybrid fields on -> Custom.
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetOff);
+    BbSettings::SetAoMode(2);
+    BbSettings::SetAoAlgorithm(2);        // XeGTAO saved raster AO
+    BbSettings::SetDynamicShadowsMode(3); // Enhanced (Balanced) saved raster DynSh
+    BbSettings::SetReflectionsUiIndex(1); // SSR Standard saved raster Reflections
+    BbSettings::SetGiUiIndex(1);          // SSGI saved raster GI
+    s.pcss_shadows.store(true, std::memory_order_relaxed);
+    s.contact_shadows.store(true, std::memory_order_relaxed);
+    s.shadow_quality.store(2, std::memory_order_relaxed);
+
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetPathLow);
+    assert(BbSettings::EffectiveRtPreset() == BbSettings::Values::RtPresetPathLow);
+    assert(BbSettings::IsRtPresetManaged());
+    assert(BbSettings::IsPathTracingPreset());
+    assert(std::strcmp(BbSettings::RtPresetName(BbSettings::Values::RtPresetPathLow), "path_low") == 0);
+    assert(std::strcmp(BbSettings::RtPresetAutoLabel(BbSettings::Values::RtPresetPathLow), "Auto: PT (Low)") == 0);
+    assert(BbSettings::EffectiveRtPathTracerMode() == 1);
+    assert(BbSettings::EffectiveRtShadowsMode() == 1);
+    assert(BbSettings::EffectiveDynamicShadowsMode() == 1);
+    assert(BbSettings::EffectiveAoMode() == 0 && BbSettings::EffectiveAoAlgorithm() == 0 &&
+           !BbSettings::EffectiveRtaoEnabled());
+    assert(BbSettings::EffectiveRtReflectionsMode() == 0 && BbSettings::EffectiveSsrMode() == 0);
+    assert(BbSettings::EffectiveRtGiMode() == 0 && BbSettings::EffectiveSsgiPercent() == 0);
+    assert(!BbSettings::EffectivePcssShadows() && !BbSettings::EffectiveContactShadows());
+    assert(BbSettings::EffectiveAlignSunMoon());
+    assert(BbSettings::EffectiveBakedLightmapScale() == 0.0f);
+    assert(BbSettings::EffectiveRtRestirDiMode() == 2);
+
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetPathMedium);
+    assert(BbSettings::IsPathTracingPreset());
+    assert(std::strcmp(BbSettings::RtPresetAutoLabel(BbSettings::Values::RtPresetPathMedium), "Auto: PT (Medium)") == 0);
+    assert(BbSettings::EffectiveRtPathTracerMode() == 2);
+    assert(BbSettings::EffectiveRtShadowsMode() == 2);
+
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetPathHigh);
+    assert(BbSettings::IsPathTracingPreset());
+    assert(std::strcmp(BbSettings::RtPresetAutoLabel(BbSettings::Values::RtPresetPathHigh), "Auto: PT (High)") == 0);
+    assert(BbSettings::EffectiveRtPathTracerMode() == 3);
+    assert(BbSettings::EffectiveRtShadowsMode() == 3);
+    // Shadow Quality = Off suppresses Moon RT Shadows while keeping Path Tracing indirect active.
+    s.shadow_quality.store(0, std::memory_order_relaxed);
+    assert(BbSettings::EffectiveRtPathTracerMode() == 3);
+    assert(BbSettings::EffectiveRtShadowsMode() == 0);
+    assert(BbSettings::EffectiveDynamicShadowsMode() == 0);
+    s.shadow_quality.store(2, std::memory_order_relaxed);
+
+    // Persistence round-trip for Path Tracing: High
+    BbSettings::Save();
+    assert(Read(path).find("rt_preset=path_high\n") != std::string::npos);
+    s.rt_preset.store(BbSettings::Values::RtPresetOff, std::memory_order_relaxed);
+    BbSettings::Load();
+    assert(BbSettings::EffectiveRtPreset() == BbSettings::Values::RtPresetPathHigh);
+    assert(BbSettings::EffectiveRtPathTracerMode() == 3);
+
+    // Path Tracing: High -> Off restores saved raster settings untouched!
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetOff);
+    assert(!BbSettings::IsRtPresetManaged());
+    assert(!BbSettings::IsPathTracingPreset());
+    assert(BbSettings::EffectiveRtPathTracerMode() == 0);
+    assert(BbSettings::EffectiveAoAlgorithm() == 2);
+    assert(BbSettings::EffectiveDynamicShadowsMode() == 3);
+    assert(BbSettings::EffectiveSsrMode() == 1);
+    assert(BbSettings::EffectiveSsgiPercent() > 0);
+    assert(BbSettings::EffectivePcssShadows() && BbSettings::EffectiveContactShadows());
+
+    // Path Tracing: High -> Custom seeds Hybrid High fields & disables Path Tracing cleanly
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetPathHigh);
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetCustom);
+    assert(!BbSettings::IsPathTracingPreset());
+    assert(BbSettings::EffectiveRtPathTracerMode() == 0);
+    assert(BbSettings::EffectiveRtShadowsMode() == 3);
+    assert(BbSettings::EffectiveRtReflectionsMode() == 3);
+    assert(BbSettings::EffectiveRtGiMode() == 3);
+    assert(BbSettings::EffectiveAoAlgorithm() == 3);
+    s.pcss_shadows.store(false, std::memory_order_relaxed);
+    s.contact_shadows.store(false, std::memory_order_relaxed);
+    BbSettings::SetRtPreset(BbSettings::Values::RtPresetOff);
+
+    // 9) Legacy bbport.ini without `rt_preset` key auto-migrates to Custom when any RT key is enabled
     {
         std::ofstream legacy_ini(path, std::ios::trunc);
         legacy_ini << "rt_shadows=high\nrt_reflections=low\nrt_gi=medium\n";

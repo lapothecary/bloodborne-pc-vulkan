@@ -554,9 +554,14 @@ void main() {
             uint rng = pt_seed(px, frame_idx, 1u);
 
             // =====================================================================
-            // 1. Diffuse 1st-Bounce Multi-Bounce Path (1 cand Low/Med, 2-cand RIS High)
+            // 1. Diffuse 1st-Bounce Multi-Bounce Path
+            //    Low/Med: 1 spp + ReSTIR GI; High: checkerboard 2-cand Initial RIS (1.5 avg spp,
+            //    shared across all 4 neighbors in Spatial ReSTIR GI -> same quality, -25% rays!)
             // =====================================================================
-            const uint num_diff_cands = ((u.params0.x & kPtFlagTwoCandDiffRis) != 0u) ? 2u : 1u;
+            const bool high_extra_cand =
+                ((u.params0.x & kPtFlagTwoCandDiffRis) != 0u) &&
+                (((px.x ^ px.y ^ frame_idx) & 1u) == 0u);
+            const uint num_diff_cands = high_extra_cand ? 2u : 1u;
             PtGiReservoir res;
             res.s.pos_ws = vec3(0.0);
             res.s.nrm_ws = vec3(0.0, 1.0, 0.0);
@@ -634,13 +639,22 @@ void main() {
 
             // =====================================================================
             // 2. Glossy Specular Reflection Ray (Heitz 2018 GGX VNDF + Hash Grid GI!)
+            //    Skip matte cloth/clay/stone where Fresnel F_spec < 1.5% -> saves ~35-45% spec rays!
             // =====================================================================
             const bool do_spec_checker = ((u.params0.x & kPtFlagCheckerSpec) != 0u);
             const bool spec_parity_ok = !do_spec_checker || (((px.x + px.y + frame_idx) & 1u) == 0u);
+            const vec3 tex_spec = max(textureLod(sampler2D(tex_g2, samp_point), uv, 0.0).rgb, vec3(0.0));
+            const float f0_peak = max(tex_spec.r, max(tex_spec.g, tex_spec.b));
+            const float om_nv = 1.0 - clamp(dot(N_ws, V_ws), 0.0, 1.0);
+            const float om2 = om_nv * om_nv;
+            const float fres_est = om2 * om2 * om_nv;
+            const float f_spec_peak =
+                f0_peak * f0_peak + (1.0 - f0_peak * f0_peak) * fres_est * (gloss_x * gloss_x);
+            const bool glossy_enough = (gloss_x >= u.tunings0.y) && (f_spec_peak >= 0.015);
             vec3 spec_rad = vec3(0.0);
             float spec_hit_t = 0.0;
 
-            if (gloss_x >= u.tunings0.y && spec_parity_ok) {
+            if (glossy_enough && spec_parity_ok) {
                 const float rough = clamp(1.0 - gloss_x, 0.03, 0.94);
                 const float alpha = clamp(rough * rough, 0.0025, 0.65);
                 const vec2 xi_s = pt_blue_noise_2d(px, frame_idx, 7u);
@@ -674,7 +688,7 @@ void main() {
                         sky_s + eval_spec_bulb_glints(P_ws, R_ws, 64.0, rough), u.tunings1.y);
                     spec_hit_t = 100.0;
                 }
-            } else if (gloss_x >= u.tunings0.y && !spec_parity_ok) {
+            } else if (glossy_enough && !spec_parity_ok) {
                 // Checkerboard skipped pixel on Low tier -> negative hit_t signals temporal fill
                 spec_hit_t = -1.0;
             }

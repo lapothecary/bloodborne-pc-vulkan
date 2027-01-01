@@ -1048,6 +1048,7 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
     const bool hw_rt = s.hw_rt_available.load(std::memory_order_acquire);
     const int cur_rt_preset = BbSettings::EffectiveRtPreset();
     const bool rt_locked = BbSettings::IsRtPresetManaged();
+    const bool pt_preset = BbSettings::IsPathTracingPreset();
     const char* rt_auto_preview = BbSettings::MenuText(
         BbSettings::RtPresetAutoLabel(cur_rt_preset, false),
         BbSettings::RtPresetAutoLabel(cur_rt_preset, true));
@@ -1087,14 +1088,15 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
         ImGui::EndDisabled();
         Hint(BbSettings::MenuText(
             "Unified hardware Ray Tracing preset. Off: 0.00 ms / 0 B RT VRAM and restores your saved "
-            "raster settings. Hybrid Low (0.25x): RT Shadows Low + RT Reflections Low + RT-GI Low + "
-            "XeGTAO. Hybrid Medium (0.50x): RT Shadows Med + RT Reflections Med + RT-GI Med + Fused "
-            "RTAO. Hybrid High (1.00x): Full RT Shadows/Reflections/RT-GI + Fused RTAO. Custom: "
-            "unlocks every individual RT and raster setting.",
+            "raster settings. Hybrid Low/Med/High (0.25x/0.50x/1.00x): RT Shadows + RT Reflections + "
+            "RT-GI + XeGTAO/RTAO. Path Tracing Low/Med/High: full unified path-traced lighting "
+            "(ReSTIR DI + multi-bounce ReSTIR GI + 3D Radiance Hash Grid + GGX specular + aligned "
+            "Sun/Moon + 0% baked lightmaps). Custom: unlocks every individual RT and raster setting.",
             "Единый пресет аппаратной трассировки лучей. Выкл: 0.00 мс / 0 Б VRAM и возвращает ваши "
-            "обычные настройки. Гибрид Низкий (0.25x): RT Тени + RT Отражения + RT-GI (все Low) + "
-            "XeGTAO. Гибрид Средний (0.50x): RT Тени + RT Отражения + RT-GI (Сред.) + RTAO. Гибрид "
-            "Высокий (1.00x): максимальный Hybrid RT. Пользовательский: разблокирует все настройки."));
+            "обычные настройки. Гибрид Низкий/Средний/Высокий (0.25x/0.50x/1.00x): RT Тени + RT "
+            "Отражения + RT-GI + XeGTAO/RTAO. Path Tracing Низкий/Средний/Высокий: полноценная "
+            "трассировка пути (ReSTIR DI + многоотскоковый ReSTIR GI + 3D Radiance Hash Grid + GGX "
+            "отражения + физическое Солнце/Луна + 0% запечки). Пользовательский: ручная настройка."));
     }
     {
         const char* ao_labels[5] = {
@@ -1139,8 +1141,9 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
         ImGui::EndDisabled();
         char ao_hint_buf[256];
         Hint(rt_locked
-                 ? rt_locked_detail(ao_hint_buf, BbSettings::EffectiveAoLogName(),
-                                    BbSettings::EffectiveAoLogName())
+                 ? rt_locked_detail(ao_hint_buf,
+                                    pt_preset ? "Path Tracing" : BbSettings::EffectiveAoLogName(),
+                                    pt_preset ? "Path Tracing" : BbSettings::EffectiveAoLogName())
                  : BbSettings::MenuText(
                        "Off: disables AO. Default: original lightweight SSAO. XeGTAO: fast full-resolution "
                        "horizon AO. VBAO: physically based thickness AO. RTAO: hardware ray-traced 3D ambient "
@@ -1191,7 +1194,9 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
                 "Отключено, пока «Качество теней» стоит в положении «Выкл». Повысьте «Качество теней», "
                 "чтобы вернуть сохранённый режим динамических теней."));
         } else if (rt_locked) {
-            Hint(rt_locked_detail(dyn_hint_buf, dyn_labels[cur_ui], dyn_labels[cur_ui]));
+            Hint(rt_locked_detail(dyn_hint_buf,
+                                  pt_preset ? "Path Tracing" : dyn_labels[cur_ui],
+                                  pt_preset ? "Path Tracing" : dyn_labels[cur_ui]));
         } else {
             Hint(BbSettings::MenuText(
                 "Raster: Off / Default (256px VSM) / Enhanced Balanced-Full (512px Depth-PCSS). "
@@ -1230,7 +1235,9 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
         ImGui::EndDisabled();
         char refl_hint_buf[256];
         Hint(rt_locked
-                 ? rt_locked_detail(refl_hint_buf, refl_labels[cur_refl], refl_labels[cur_refl])
+                 ? rt_locked_detail(refl_hint_buf,
+                                    pt_preset ? "Path Tracing" : refl_labels[cur_refl],
+                                    pt_preset ? "Path Tracing" : refl_labels[cur_refl])
                  : BbSettings::MenuText(
                        "Specular reflections on puddles, wet cobblestones, blood, marble, and armor: "
                        "SSR Standard/Ultra (screen-space Hi-Z) or RT Low 0.25x / Medium 0.50x / High 1.00x "
@@ -1281,7 +1288,9 @@ void DrawEffectsAndLightingSection(BbSettings::Values& s) {
         }
         char gi_hint_buf[256];
         Hint(rt_locked
-                 ? rt_locked_detail(gi_hint_buf, gi_labels[cur_gi], gi_labels[cur_gi])
+                 ? rt_locked_detail(gi_hint_buf,
+                                    pt_preset ? "Path Tracing" : gi_labels[cur_gi],
+                                    pt_preset ? "Path Tracing" : gi_labels[cur_gi])
                  : BbSettings::MenuText(
                        "Indirect diffuse bounce lighting: SSGI (fast screen-space) or RT-GI Low 0.25x / "
                        "Medium 0.50x / High 1.00x (360-degree hardware ray-traced bounce from Moonlight, "
@@ -2881,24 +2890,34 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                              "Низкий (1/2 Разр. 1 отскок + Хэш-кэш)"),
                         BbSettings::MenuText("Medium (Half-Res 2B + Hash R/W + GGX)",
                                              "Средний (1/2 Разр. 2 отскока + Хэш R/W + GGX)"),
-                        BbSettings::MenuText("High (2-Cand RIS + 2B Shadow + Hash R/W)",
-                                             "Высокий (2-Cand RIS + 2B Тени + Хэш R/W)"),
+                        BbSettings::MenuText("High (1.5 spp RIS + 2B Shadow + Hash R/W)",
+                                             "Высокий (1.5 spp RIS + 2B Тени + Хэш R/W)"),
                     };
                     if (ImGui::Combo(
-                            BbSettings::MenuText("Test Path Tracer (PT-3B)##rt",
-                                                 "Тест Path Tracer (PT-3B)##rt"),
+                            BbSettings::MenuText("Test Path Tracing (PT-3B)##rt",
+                                                 "Тест Path Tracing (PT-3B)##rt"),
                             &pt_mode, pt_items, 4)) {
-                        BbSettings::SetRtPathTracerMode(pt_mode);
+                        if (BbSettings::IsPathTracingPreset()) {
+                            BbSettings::SetRtPreset(pt_mode == 0
+                                                        ? BbSettings::Values::RtPresetOff
+                                                        : (BbSettings::Values::RtPresetPathLow + pt_mode - 1));
+                            BbGuestHooks::ApplyGameEffects();
+                            BbSettings::Save();
+                            BbSysInfo::LogSettingsIfChanged();
+                        } else {
+                            BbSettings::SetRtPathTracerMode(pt_mode);
+                        }
                     }
                     Hint(BbSettings::MenuText(
-                        "Stage PT-3B Unified Multi-Bounce Path Tracer + ReSTIR GI (0.00 ms & 0 B "
-                        "VRAM when Off; not saved to ini). Automatically enables Align Sun/Moon, "
+                        "Stage PT-3B/3C Unified Multi-Bounce Path Tracing + ReSTIR GI (0.00 ms & "
+                        "0 B VRAM when Off). Also available directly in Effects -> Ray Tracing "
+                        "(Path Tracing: Low / Medium / High). Automatically enables Align Sun/Moon, "
                         "0% baked lightmaps + 0% flat specular IBL, ReSTIR DI Full Direct+Emissive, "
                         "and Radiance Hash Grid while replacing separate RTAO, RT-GI, and RT Reflections.",
-                        "Этап PT-3B Единый многоотскоковый Path Tracer + ReSTIR GI (0.00 мс и 0 Б "
-                        "VRAM при Выкл; не сохраняется в ini). Автоматически включает Align Sun/Moon, "
-                        "0% запечки + 0% плоского IBL, ReSTIR DI и 3D Radiance Hash Grid, заменяя "
-                        "отдельные RTAO, RT-GI и RT Reflections."));
+                        "Этап PT-3B/3C Единый многоотскоковый Path Tracing + ReSTIR GI (0.00 мс и "
+                        "0 Б VRAM при Выкл). Также доступен напрямую в Эффекты -> Трассировка лучей "
+                        "(Path Tracing: Низкий / Средний / Высокий). Автоматически включает Align "
+                        "Sun/Moon, 0% запечки + 0% плоского IBL, ReSTIR DI и 3D Radiance Hash Grid."));
                     if (pt_mode > 0) {
                         int pt_dbg = BbSettings::EffectiveRtPathTracerDebugMode();
                         const char* pt_dbg_items[] = {
@@ -2915,15 +2934,15 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                                  "Источник отскоков (Зел=Хэш, Син=1B, Жел=Небо)"),
                         };
                         if (ImGui::Combo(
-                                BbSettings::MenuText("Path Tracer Debug View##rt",
-                                                     "Отладка Path Tracer##rt"),
+                                BbSettings::MenuText("Path Tracing Debug View##rt",
+                                                     "Отладка Path Tracing##rt"),
                                 &pt_dbg, pt_dbg_items, 6)) {
                             BbSettings::SetRtPathTracerDebugMode(pt_dbg);
                         }
                         float pt_pct = BbSettings::EffectiveRtPathTracerIntensity() * 100.0f;
                         ImGui::SetNextItemWidth(160.0f);
                         if (ImGui::SliderFloat(
-                                BbSettings::MenuText("Path Tracer Bounce Intensity##rt",
+                                BbSettings::MenuText("Path Tracing Bounce Intensity##rt",
                                                      "Яркость отскоков PT##rt"),
                                 &pt_pct, 20.0f, 250.0f, "%.0f%%")) {
                             BbSettings::SetRtPathTracerIntensity(pt_pct * 0.01f);
@@ -3030,9 +3049,11 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
             const auto rt_pt = Vulkan::VkPathTracerPass::SnapshotStatsGlobal();
             if (rt_pt.active || rt_pt.vram_bytes > 0u) {
                 const double pt_mib = static_cast<double>(rt_pt.vram_bytes) / (1024.0 * 1024.0);
-                const char* pt_tag = (rt_pt.mode >= 3u) ? "High" : (rt_pt.mode == 2u ? "Med" : "Low");
+                const char* pt_tag = (rt_pt.mode >= 3u) ? "High"
+                                                        : (rt_pt.mode == 2u ? "Med"
+                                                                            : (rt_pt.mode == 1u ? "Low" : "Off"));
                 ImGui::TextDisabled(
-                    "RT Path Tracer [%s]: %.2f ms (Tr %.2f / RTp %.2f / RSp %.2f / DTp %.2f / "
+                    "RT Path Tracing [%s]: %.2f ms (Tr %.2f / RTp %.2f / RSp %.2f / DTp %.2f / "
                     "AT %.2f / Cp %.2f) | Diff %u Spec %u (Hash %.0f%% Wr %u Cfm %u Sh2 %u) | VRAM: %.1f MiB",
                     pt_tag, rt_pt.TotalMs(), rt_pt.ms_trace, rt_pt.ms_restir_temp,
                     rt_pt.ms_restir_spat, rt_pt.ms_denoise_temp, rt_pt.ms_denoise_atrous,
