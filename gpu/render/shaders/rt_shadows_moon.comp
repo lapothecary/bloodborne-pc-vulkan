@@ -323,15 +323,9 @@ void main() {
                                z_c, 1.0);
     const float dist = length(cur_view.xyz);
 
-    if ((u.flags & kMoonFlagUseSsboCsm) != 0u) {
-        const float fade_end = s2f(u.b1_dword_offset + 72u);
-        const float fade_scale = s2f(u.b1_dword_offset + 73u);
-        const float fade = clamp((fade_end - dist) * fade_scale, 0.0, 1.0);
-        if (fade <= 0.0) {
-            imageStore(u_out_raw, ipx, vec4(1.0, 0.0, 0.0, 0.0));
-            return;
-        }
-    }
+    // Hardware RT Moon Shadows cover the full 0..u.max_dist (190 m) range regardless of
+    // Bloodborne's 2015 GPARAM CSM `fade_end` (which can be ~13-18 m inside indoor rooms like
+    // Oedon Chapel, causing walls beyond CSM fade_end to falsely lose roof shadows).
     if (dist > u.max_dist + 2.0) {
         imageStore(u_out_raw, ipx, vec4(1.0, 0.0, 0.0, 0.0));
         return;

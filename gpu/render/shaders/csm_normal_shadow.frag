@@ -224,10 +224,39 @@ void main() {
     float vz = (r2.x * in_x + (r2.y * in_y + (r2.z * d + r2.w))) * inv_w;
     float dist = sqrt(vx * vx + (vy * vy + vz * vz));
 
+    const uint fx_bits = push_data.buf_offsets2.y >> 24u;
+    const uint rt_moon_bits = (push_data.buf_offsets2.y >> 8u) & 0xFFu;
+    const uint dbg_mode = push_data.buf_offsets2.y & 0xFFu;
+    const uint csm_dyn_mask = push_data.buf_offsets2.x & 0x0Cu;
+    const uint world_mm_raw = (push_data.buf_offsets2.x >> 16u) & 0xFFu;
+    const uint texel_sc_raw = (push_data.buf_offsets2.x >> 24u) & 0xFFu;
+    const float k_world_m = (world_mm_raw == 0u) ? 0.022 : (float(world_mm_raw - 1u) * 0.001);
+    const float k_texel_scale = (texel_sc_raw == 0u) ? 2.2 : (float(texel_sc_raw - 1u) * 0.1);
+
+    const bool shadows_off = (fx_bits & 0x40u) != 0u;
+    const bool rt_moon_enabled = !shadows_off && ((rt_moon_bits & 0x01u) != 0u);
+    const bool rt_moon_split = (rt_moon_bits & 0x02u) != 0u;
+    const bool rt_moon_active = rt_moon_enabled && (!rt_moon_split || fs_in_attr1.x >= 0.5);
+    const bool rt_moon_full_only = rt_moon_active && (dbg_mode < 2u) && (dist <= 172.0);
+    const bool enhanced_shadows = !shadows_off && ((fx_bits & 0x02u) != 0u);
+    const bool pcss_shadows = !shadows_off && ((fx_bits & 0x10u) != 0u);
+
+    // Hardware RT Moon Shadows own the full 0..172 m range directly: never clip RT shadows at
+    // Bloodborne's 2015 GPARAM CSM `fade_end` (which can be as short as ~13-18 m inside rooms
+    // like Oedon Chapel, otherwise causing indoor walls beyond fade_end to light up with Moonlight!).
+    if (rt_moon_full_only && d < 0.9999) {
+        const float rt_vis =
+            clamp(textureLod(sampler2D(fs_rt_moon_vis, fs_samp0), fs_in_attr1.xy, 0.0).r, 0.0, 1.0);
+        float f255   = fract(d * 255.0);
+        float f65025 = fract(d * 65025.0);
+        frag_color0 = vec4(f65025, f255 - f65025 * 0.00392156886, d - f255 * 0.00392156886, rt_vis);
+        return;
+    }
+
     float fade_end   = s2f(b1 + 72u);
     float fade_scale = s2f(b1 + 73u);
     float fade = clamp((fade_end - dist) * fade_scale, 0.0, 1.0);
-    if (fade <= 0.0) {
+    if (fade <= 0.0 && !(rt_moon_active && dbg_mode < 2u && dist < 190.0)) {
         float f255   = fract(d * 255.0);
         float f65025 = fract(d * 65025.0);
         frag_color0 = vec4(f65025, f255 - f65025 * 0.00392156886, d - f255 * 0.00392156886, 1.0);
@@ -295,23 +324,6 @@ void main() {
         u_c = sx * inv_sw;
         v_c = sy * inv_sw;
     }
-
-    const uint fx_bits = push_data.buf_offsets2.y >> 24u;
-    const uint rt_moon_bits = (push_data.buf_offsets2.y >> 8u) & 0xFFu;
-    const uint dbg_mode = push_data.buf_offsets2.y & 0xFFu;
-    const uint csm_dyn_mask = push_data.buf_offsets2.x & 0x0Cu;
-    const uint world_mm_raw = (push_data.buf_offsets2.x >> 16u) & 0xFFu;
-    const uint texel_sc_raw = (push_data.buf_offsets2.x >> 24u) & 0xFFu;
-    const float k_world_m = (world_mm_raw == 0u) ? 0.022 : (float(world_mm_raw - 1u) * 0.001);
-    const float k_texel_scale = (texel_sc_raw == 0u) ? 2.2 : (float(texel_sc_raw - 1u) * 0.1);
-
-    const bool shadows_off = (fx_bits & 0x40u) != 0u;
-    const bool rt_moon_enabled = !shadows_off && ((rt_moon_bits & 0x01u) != 0u);
-    const bool rt_moon_split = (rt_moon_bits & 0x02u) != 0u;
-    const bool rt_moon_active = rt_moon_enabled && (!rt_moon_split || fs_in_attr1.x >= 0.5);
-    const bool rt_moon_full_only = rt_moon_active && (dbg_mode < 2u) && (dist <= 172.0);
-    const bool enhanced_shadows = !shadows_off && ((fx_bits & 0x02u) != 0u);
-    const bool pcss_shadows = !shadows_off && ((fx_bits & 0x10u) != 0u);
 
     float pcf_avg = 1.0;
     float ign = 0.0;
@@ -625,17 +637,12 @@ void main() {
         }
     }
 
-    if (rt_moon_active && dbg_mode < 2u && d < 0.9999) {
+    float out_a = 1.0 - (fade + fade * (-pcf_avg));
+    if (rt_moon_active && dbg_mode < 2u && d < 0.9999 && dist < 190.0) {
         const float rt_vis =
             clamp(textureLod(sampler2D(fs_rt_moon_vis, fs_samp0), fs_in_attr1.xy, 0.0).r, 0.0, 1.0);
-        if (dist <= 172.0) {
-            pcf_avg = rt_vis;
-        } else if (dist < 190.0) {
-            pcf_avg = mix(rt_vis, pcf_avg, smoothstep(172.0, 190.0, dist));
-        }
+        out_a = mix(rt_vis, out_a, smoothstep(172.0, 190.0, dist));
     }
-
-    float out_a = 1.0 - (fade + fade * (-pcf_avg));
 
     float f255   = fract(d * 255.0);
     float f65025 = fract(d * 65025.0);

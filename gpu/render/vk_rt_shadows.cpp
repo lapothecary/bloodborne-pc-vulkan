@@ -1397,7 +1397,7 @@ bool VkRtShadowsPass::ExecuteMoonShadows(const RtShadowsMoonInputs& in) {
     mubo.b0_dword_offset = in.b0_dword_offset;
     mubo.b1_dword_offset = in.b1_dword_offset;
     mubo.tan_half_angle = kRtShadowMoonTanHalfAngle;
-    mubo.max_dist = quarter_rate ? 120.0f : kRtShadowMoonFadeEndM;
+    mubo.max_dist = kRtShadowMoonFadeEndM;
     mubo.cur_jitter[0] = in.cam.jitter[0] / float(in.width);
     mubo.cur_jitter[1] = in.cam.jitter[1] / float(in.height);
     mubo.csm_inv_size = 1.0f / float(std::max(in.csm_atlas_width, 512u));
@@ -1809,7 +1809,7 @@ bool VkRtShadowsPass::ExecuteLocalShadows(const RtShadowsLocalInputs& in,
     lubo.z_near = dp.z_near;
     lubo.inv_log_far_over_near =
         (dp.log_far_over_near > 1e-6f) ? (1.0f / dp.log_far_over_near) : 0.0f;
-    lubo.max_dist = quarter_rate ? 120.0f : kRtShadowMoonFadeEndM;
+    lubo.max_dist = kRtShadowMoonFadeEndM;
     std::memcpy(lubo.cur_proj, in.cam.proj.data(), 16u);
     std::memcpy(slot.local_ubo.mapped, &lubo, sizeof(lubo));
     if (!slot.local_ubo.is_coherent) {
