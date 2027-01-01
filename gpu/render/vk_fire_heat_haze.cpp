@@ -172,6 +172,7 @@ void FireHeatHazeTracker::Clear() noexcept {
         tracked_.clear();
         tracked_torches_.clear();
         tracked_vfx_glows_.clear();
+        has_cam_frustum_ = false;
         last_ns_ = 0u;
         last_frame_ns_ = 0u;
         scan_this_frame_.store(true, std::memory_order_relaxed);
@@ -182,6 +183,61 @@ void FireHeatHazeTracker::Clear() noexcept {
         scene_point_lights_.clear();
         has_warm_lights_snapshot_ = false;
     }
+}
+
+void FireHeatHazeTracker::UpdateCameraFrustum(const std::array<float, 12>& view_row,
+                                              const std::array<float, 4>& proj,
+                                              const float (&cam_eye)[3]) noexcept {
+    if (!IsFiniteVec3(cam_eye[0], cam_eye[1], cam_eye[2])) {
+        return;
+    }
+    std::scoped_lock tlk{track_mu_};
+    if (has_cam_frustum_) {
+        const float dx = cam_eye[0] - last_cam_eye_[0];
+        const float dy = cam_eye[1] - last_cam_eye_[1];
+        const float dz = cam_eye[2] - last_cam_eye_[2];
+        // Clear persistent off-screen world emitters immediately on map warp / Lamp teleport.
+        if (dx * dx + dy * dy + dz * dz > 28.0f * 28.0f) {
+            tracked_.clear();
+            tracked_torches_.clear();
+            tracked_vfx_glows_.clear();
+        }
+    }
+    last_cam_view_ = view_row;
+    last_cam_proj_ = proj;
+    last_cam_eye_ = {cam_eye[0], cam_eye[1], cam_eye[2]};
+    has_cam_frustum_ = true;
+}
+
+bool FireHeatHazeTracker::IsClearlyInFrontAndCloseLocked(float x, float y, float z) const noexcept {
+    if (!has_cam_frustum_) {
+        return true;
+    }
+    const float vx = last_cam_view_[0] * x + last_cam_view_[1] * y + last_cam_view_[2] * z +
+                     last_cam_view_[3];
+    const float vy = last_cam_view_[4] * x + last_cam_view_[5] * y + last_cam_view_[6] * z +
+                     last_cam_view_[7];
+    const float vz = last_cam_view_[8] * x + last_cam_view_[9] * y + last_cam_view_[10] * z +
+                     last_cam_view_[11];
+    if (vz <= 0.35f || vz >= 14.0f) {
+        return false;
+    }
+    const float abs_px = std::max(std::abs(last_cam_proj_[0]), 0.1f);
+    const float abs_py = std::max(std::abs(last_cam_proj_[1]), 0.1f);
+    const float ndc_x = std::abs(vx) * abs_px / vz;
+    const float ndc_y = std::abs(vy) * abs_py / vz;
+    // Inner 86% frustum margin: Bloodborne's CPU VFX culler drops small candle quads near 90-100%.
+    return (ndc_x < 0.86f && ndc_y < 0.86f);
+}
+
+float FireHeatHazeTracker::DistSqToCamLocked(float x, float y, float z) const noexcept {
+    if (!has_cam_frustum_) {
+        return 0.0f;
+    }
+    const float dx = x - last_cam_eye_[0];
+    const float dy = y - last_cam_eye_[1];
+    const float dz = z - last_cam_eye_[2];
+    return dx * dx + dy * dy + dz * dz;
 }
 
 void FireHeatHazeTracker::UpdateWarmFireLights(std::span<const WarmFireLight> lights) noexcept {
@@ -870,13 +926,27 @@ void FireHeatHazeTracker::UpdateTrackingLocked() noexcept {
                         t.max_size * (1.0f - smooth_dim) + c.max_size * smooth_dim,
                         c.max_size * 0.7f);
                     t.is_large_core = t.is_large_core || c.is_large_core;
+                    const float adx = t.base_pos[0] - t.anchor_pos[0];
+                    const float ady = t.base_pos[1] - t.anchor_pos[1];
+                    const float adz = t.base_pos[2] - t.anchor_pos[2];
+                    if (adx * adx + ady * ady + adz * adz <= 0.35f * 0.35f) {
+                        t.stationary_sec += dt_sec;
+                        if (t.stationary_sec >= 0.20f || t.seen_frames >= 5u) {
+                            t.is_stationary = true;
+                        }
+                    } else {
+                        t.anchor_pos = t.base_pos;
+                        t.stationary_sec = 0.0f;
+                        t.is_stationary = false;
+                    }
                     if (t.seen_frames >= 2u) {
                         t.fade = std::min(1.0f, t.fade + dt_sec / 0.16f);
                     }
-                } else if (tracked_.size() < 96u) {
+                } else if (tracked_.size() < 128u) {
                     TrackedPlume nt{};
                     nt.id = next_id_++;
                     nt.base_pos = {cx, base_y, cz};
+                    nt.anchor_pos = {cx, base_y, cz};
                     nt.radius_xz = rad_xz;
                     nt.height_y = raw_h;
                     nt.max_size = c.max_size;
@@ -894,17 +964,29 @@ void FireHeatHazeTracker::UpdateTrackingLocked() noexcept {
                 }
             }
 
-            // 3. Fade out unmatched plumes smoothly (bridges brief tongue gaps cleanly) and check
-            //    proximity to active vanilla GXFfxdistortionBump billboards (no double-haze on Torch).
+            // 3. Frustum-aware off-screen persistence for confirmed stationary bonfires/braziers
+            //    (keeps 360-degree lighting alive when Bloodborne's CPU frustum culler drops
+            //    off-screen VFX draws; moving Molotovs/Fire Paper still fade immediately!).
+            const bool rt_em_persist = s_rt_emissive_active_.load(std::memory_order_relaxed);
             for (auto& t : tracked_) {
+                const float cy = t.base_pos[1] + 0.5f * t.height_y;
                 if (!t.matched_this_frame) {
                     t.missing_sec += dt_sec;
-                    if (t.missing_sec > 0.12f) {
+                    const float d2_cam = DistSqToCamLocked(t.base_pos[0], cy, t.base_pos[2]);
+                    if (d2_cam > 72.0f * 72.0f) {
+                        t.fade = 0.0f;
+                        t.missing_sec = 999.0f;
+                    } else if (rt_em_persist && t.is_stationary && has_cam_frustum_) {
+                        const bool in_front = IsClearlyInFrontAndCloseLocked(t.base_pos[0], cy, t.base_pos[2]);
+                        const float hold_sec = in_front ? 1.50f : 120.0f;
+                        if (t.missing_sec > hold_sec) {
+                            t.fade = std::max(0.0f, t.fade - dt_sec / 0.55f);
+                        }
+                    } else if (t.missing_sec > 0.12f) {
                         t.fade = std::max(0.0f, t.fade - dt_sec / 0.35f);
                     }
                 }
                 bool near_vanilla = false;
-                const float cy = t.base_pos[1] + 0.5f * t.height_y;
                 for (const auto& vh : vanilla) {
                     const float dx = t.base_pos[0] - vh.x;
                     const float dy = cy - vh.y;
@@ -924,7 +1006,8 @@ void FireHeatHazeTracker::UpdateTrackingLocked() noexcept {
                                [](const TrackedPlume& t) {
                                    return (!t.matched_this_frame && t.fade <= 0.001f &&
                                            t.missing_sec > 0.15f) ||
-                                          t.missing_sec > 1.2f;
+                                          (!t.is_stationary && t.missing_sec > 1.2f) ||
+                                          t.missing_sec > 125.0f;
                                }),
                 tracked_.end());
         }
@@ -1000,7 +1083,7 @@ void FireHeatHazeTracker::UpdateTrackingLocked() noexcept {
                                             0.25f, 3.5f);
 
                 int best_tv = -1;
-                float best_d2 = 0.65f * 0.65f;
+                float best_d2 = 0.28f * 0.28f;
                 for (int i = 0; i < static_cast<int>(tracked_vfx_glows_.size()); ++i) {
                     if (tracked_vfx_glows_[i].matched_this_frame) continue;
                     const float dx = cx - tracked_vfx_glows_[i].pos[0];
@@ -1026,12 +1109,26 @@ void FireHeatHazeTracker::UpdateTrackingLocked() noexcept {
                     tv.color_rgb[1] += (cg - tv.color_rgb[1]) * sm_dim;
                     tv.color_rgb[2] += (cb - tv.color_rgb[2]) * sm_dim;
                     tv.energy += (en - tv.energy) * sm_dim;
+                    const float adx = tv.pos[0] - tv.anchor_pos[0];
+                    const float ady = tv.pos[1] - tv.anchor_pos[1];
+                    const float adz = tv.pos[2] - tv.anchor_pos[2];
+                    if (adx * adx + ady * ady + adz * adz <= 0.18f * 0.18f) {
+                        tv.stationary_sec += dt_sec;
+                        if (tv.stationary_sec >= 0.20f || tv.seen_frames >= 5u) {
+                            tv.is_stationary = true;
+                        }
+                    } else {
+                        tv.anchor_pos = tv.pos;
+                        tv.stationary_sec = 0.0f;
+                        tv.is_stationary = false;
+                    }
                     if (tv.seen_frames >= 2u) {
                         tv.fade = std::min(1.0f, tv.fade + dt_sec / 0.12f);
                     }
-                } else if (tracked_vfx_glows_.size() < 128u) {
+                } else {
                     TrackedVfxGlow nt{};
                     nt.pos = {cx, cy, cz};
+                    nt.anchor_pos = {cx, cy, cz};
                     nt.radius = rad;
                     nt.half_h = hh;
                     nt.color_rgb[0] = cr;
@@ -1041,13 +1138,46 @@ void FireHeatHazeTracker::UpdateTrackingLocked() noexcept {
                     nt.fade = 0.5f;
                     nt.seen_frames = 1u;
                     nt.matched_this_frame = true;
-                    tracked_vfx_glows_.push_back(nt);
+                    if (tracked_vfx_glows_.size() < 256u) {
+                        tracked_vfx_glows_.push_back(nt);
+                    } else if (has_cam_frustum_) {
+                        // Evict the farthest unmatched off-screen entry so new nearby candles
+                        // always enter the cache during long continuous walks.
+                        int evict_i = -1;
+                        float evict_d2 = DistSqToCamLocked(cx, cy, cz);
+                        for (int i = 0; i < static_cast<int>(tracked_vfx_glows_.size()); ++i) {
+                            const auto& old = tracked_vfx_glows_[i];
+                            if (old.matched_this_frame) continue;
+                            const float od2 = DistSqToCamLocked(old.pos[0], old.pos[1], old.pos[2]);
+                            if (od2 > evict_d2) {
+                                evict_d2 = od2;
+                                evict_i = i;
+                            }
+                        }
+                        if (evict_i >= 0) {
+                            tracked_vfx_glows_[evict_i] = nt;
+                        }
+                    }
                 }
             }
             for (auto& tv : tracked_vfx_glows_) {
                 if (!tv.matched_this_frame) {
                     tv.missing_sec += dt_sec;
-                    if (tv.missing_sec > 0.10f) {
+                    const float d2_cam = DistSqToCamLocked(tv.pos[0], tv.pos[1], tv.pos[2]);
+                    if (d2_cam > 72.0f * 72.0f) {
+                        tv.fade = 0.0f;
+                        tv.missing_sec = 999.0f;
+                    } else if (tv.is_stationary && has_cam_frustum_) {
+                        // Confirmed stationary candle/candelabra: stay 100% lit off-screen or
+                        // behind the camera (`120 s`), and only expire if squarely in front of
+                        // camera (< 14 m) and missing for > 1.5 s (e.g. loot pickup / smashed prop).
+                        const bool in_front =
+                            IsClearlyInFrontAndCloseLocked(tv.pos[0], tv.pos[1], tv.pos[2]);
+                        const float hold_sec = in_front ? 1.50f : 120.0f;
+                        if (tv.missing_sec > hold_sec) {
+                            tv.fade = std::max(0.0f, tv.fade - dt_sec / 0.45f);
+                        }
+                    } else if (tv.missing_sec > 0.10f) {
                         tv.fade = std::max(0.0f, tv.fade - dt_sec / 0.25f);
                     }
                 }
@@ -1057,7 +1187,8 @@ void FireHeatHazeTracker::UpdateTrackingLocked() noexcept {
                                [](const TrackedVfxGlow& tv) {
                                    return (!tv.matched_this_frame && tv.fade <= 0.001f &&
                                            tv.missing_sec > 0.12f) ||
-                                          tv.missing_sec > 0.8f;
+                                          (!tv.is_stationary && tv.missing_sec > 0.8f) ||
+                                          tv.missing_sec > 125.0f;
                                }),
                 tracked_vfx_glows_.end());
         }

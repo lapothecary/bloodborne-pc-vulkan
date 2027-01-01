@@ -180,6 +180,13 @@ public:
                           const std::array<float, 4>& proj,
                           std::array<GpuFireHeatPlume, kMaxPlumes>& out_plumes) noexcept;
 
+    /// Updates the current camera frustum & world eye position so stationary candles and
+    /// bonfires stay 100% lit 360-degrees when Bloodborne's CPU frustum culler drops off-screen
+    /// VFX draw calls, while clearing cleanly on map warps / teleports (> 28 m jump).
+    void UpdateCameraFrustum(const std::array<float, 12>& view_row,
+                             const std::array<float, 4>& proj,
+                             const float (&cam_eye)[3]) noexcept;
+
     /// Exports temporally smoothed 3D fire plumes and live torches within `max_dist_m` of
     /// `cam_eye` (360-degree omnidirectional, zero frustum culling) for `VkRtEmissivePool`.
     u32 SnapshotEmissiveLights(const float (&cam_eye)[3], float max_dist_m,
@@ -190,6 +197,8 @@ public:
 
 private:
     void UpdateTrackingLocked() noexcept;
+    [[nodiscard]] bool IsClearlyInFrontAndCloseLocked(float x, float y, float z) const noexcept;
+    [[nodiscard]] float DistSqToCamLocked(float x, float y, float z) const noexcept;
 
     struct RawParticle {
         float x, y, z;
@@ -207,16 +216,19 @@ private:
     struct TrackedPlume {
         u32 id = 0;
         std::array<float, 3> base_pos{};
+        std::array<float, 3> anchor_pos{};
         float radius_xz = 0.4f;
         float height_y = 0.8f;
         float max_size = 0.4f;
         float fade = 0.0f;
         float vanilla_suppress = 1.0f;
         float missing_sec = 0.0f;
+        float stationary_sec = 0.0f;
         float color_rgb[3]{1.0f, 0.38f, 0.07f};
         float energy = 1.0f;
         u32 seen_frames = 0;
         bool is_large_core = false;
+        bool is_stationary = false;
         bool matched_this_frame = false;
     };
 
@@ -236,13 +248,16 @@ private:
 
     struct TrackedVfxGlow {
         std::array<float, 3> pos{};
+        std::array<float, 3> anchor_pos{};
         float radius = 0.12f;
         float half_h = 0.10f;
         float color_rgb[3]{1.0f, 0.72f, 0.35f};
         float energy = 1.0f;
         float fade = 0.0f;
         float missing_sec = 0.0f;
+        float stationary_sec = 0.0f;
         u32 seen_frames = 0;
+        bool is_stationary = false;
         bool matched_this_frame = false;
     };
 
@@ -260,6 +275,10 @@ private:
     std::vector<TrackedPlume> tracked_;
     std::vector<TrackedTorch> tracked_torches_;
     std::vector<TrackedVfxGlow> tracked_vfx_glows_;
+    std::array<float, 12> last_cam_view_{};
+    std::array<float, 4> last_cam_proj_{};
+    std::array<float, 3> last_cam_eye_{};
+    bool has_cam_frustum_ = false;
     u32 next_id_ = 1u;
     u64 last_ns_ = 0u;
     u64 last_frame_ns_ = 0u;

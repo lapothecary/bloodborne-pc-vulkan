@@ -648,6 +648,9 @@ bool VkRtEmissivePool::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     }
 
     // 2. Snapshot live 3D fire plumes, torches, and 2-MRT candle/headstone VFX (360-degree).
+    // Feed current camera frustum first so stationary candles & bonfires persist 360-degrees
+    // even when Bloodborne's CPU frustum culler stops submitting off-screen VFX draws!
+    FireHeatHazeTracker::Get().UpdateCameraFrustum(cam.view, cam.proj, cam_eye);
     scratch_fire_emitters_.clear();
     scratch_fire_gpu_.clear();
     const bool debug_mode6 = (BbSettings::EffectiveRtBvhDebugMode() ==
