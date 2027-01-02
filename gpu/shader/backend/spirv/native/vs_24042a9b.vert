@@ -102,17 +102,18 @@ void main() {
     const uint mp = push_data.motion_param;
     if (mp != 0u) {
         const float lim_x = float(mp >> 16u) * 1.52590219e-05;
-        const float lim_y = float((mp & 65534u) >> 1u) * 3.05185094e-05;
+        const float lim_y = float((mp & 65532u) >> 2u) * 6.10388818e-05;
+        const bool full_band = (mp & 2u) != 0u;
         const bool flip_y = (mp & 1u) != 0u;
         const float abs_w = abs(pos.w);
         const float sy = flip_y ? pos.y : -pos.y;
-        const bool cond_y_gt = sy > (abs_w * 0.400000006);
+        const bool cond_y_gt = sy > (abs_w * (full_band ? -0.95 : -0.30));
         const float abs_y = abs(pos.y);
-        const bool out_y = abs_y >= (abs_w * (lim_y - 0.00200000009));
+        const bool out_y = abs_y >= (abs_w * (lim_y - 0.003));
         const float abs_x = abs(pos.x);
-        const bool out_x = abs_x >= (abs_w * (lim_x - 0.00200000009));
+        const bool out_x = abs_x >= (abs_w * (lim_x - 0.003));
         const bool both_out = out_x && out_y;
-        const bool in_x_max = abs_x <= (abs_w * (lim_x + 0.00400000019));
+        const bool in_x_max = abs_x <= (abs_w * (lim_x + 0.008));
         if (both_out || (cond_y_gt && out_x && in_x_max)) {
             pos.x = (pos.x * abs_w) / abs_x;
         }

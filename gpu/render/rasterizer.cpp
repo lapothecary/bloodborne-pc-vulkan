@@ -2,10 +2,13 @@
 // bbport render: Rasterizer, the draw and dispatch entry points: pipeline selection, then recording here or on the
 // draw recording thread (raster_pipe.cpp), and the per-frame bookkeeping.
 
+#include <ctime>
 #include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <filesystem>
+#include "common/path_util.h"
 #include "render/raster_internal.h"
 #include "render/cpu2_opt.h"
 #include "render/native_stream_shadow.h"
@@ -46,6 +49,140 @@ std::atomic<bool> g_hide_selected{true};
 std::atomic<bool> g_force_twosided_shadow{false};
 std::atomic<bool> g_last_draw_twosided{false};
 std::atomic<bool> g_pair_capture_active{false};
+std::atomic<bool> g_mismatch_scan_active{false};
+std::atomic<bool> g_frame_pass_dump_active{false};
+
+namespace {
+struct LegacyMismatchRow {
+    u32 count{0u};
+    u32 first_ord{0u};
+    u32 idx_cnt{0u};
+    u16 w{0u};
+    u16 h{0u};
+    u8 mrt{0u};
+    u8 slot_idx{0u};
+    u8 data_fmt{0u};
+    u8 num_fmt{0u};
+    u8 is_srgb{0u};
+    u8 is_written{0u};
+    u8 is_depth{0u};
+    u8 bl_live{0u};
+    u8 bl_rt{0u};
+    u8 bl_view_match{2u};
+    u8 tc_found{0u};
+    u8 tc_same_backing{0u};
+    u8 view_subst_kind{0u};
+    u8 severity{0u}; // 0=benign, 1=info, 2=real
+    u16 bl_slot{0xFFFFu};
+    u16 bl_depth{0u};
+    u16 tc_overlaps{0u};
+    u32 tc_vk_format{0u};
+    u32 tex_w{0u};
+    u32 tex_h{0u};
+    u64 vs{0u};
+    u64 ps{0u};
+    u64 guest_va{0u};
+    u64 bound_view{0u};
+    u64 bl_view{0u};
+    const char* reason{"UNKNOWN"};
+};
+
+struct SceneMismatchScanState {
+    bool armed{false};
+    bool capturing{false};
+    std::string context_header;
+    std::string out_path;
+    u32 legacy_draws_scanned{0u};
+    u32 static_mdi_scanned{0u};
+    u32 skin_mdi_scanned{0u};
+    std::vector<LegacyMismatchRow> legacy_rows;
+    std::unordered_map<u64, std::size_t> legacy_dedup;
+    std::vector<std::string> static_real;
+    std::vector<std::string> static_info;
+    std::vector<std::string> skin_real;
+    std::vector<std::string> skin_info;
+};
+std::mutex g_mismatch_mutex;
+SceneMismatchScanState g_mismatch_state{};
+std::atomic<bool> g_mismatch_result_ready{false};
+SceneMismatchScanResult g_mismatch_result{};
+
+struct FramePassDumpState {
+    bool armed{false};
+    bool capturing{false};
+    std::string out_path;
+    std::vector<std::string> lines;
+};
+std::mutex g_frame_pass_mutex;
+FramePassDumpState g_frame_pass_state{};
+} // namespace
+
+void RequestSceneMismatchScan(std::string context_header, std::string out_path) noexcept {
+    std::scoped_lock lk{g_mismatch_mutex};
+    g_mismatch_state = {};
+    g_mismatch_state.armed = true;
+    g_mismatch_state.capturing = false;
+    g_mismatch_state.context_header = std::move(context_header);
+    g_mismatch_state.out_path = std::move(out_path);
+    g_mismatch_result_ready.store(false, std::memory_order_relaxed);
+    g_mismatch_scan_active.store(true, std::memory_order_release);
+}
+
+bool ConsumeSceneMismatchScanResult(SceneMismatchScanResult& out) noexcept {
+    if (!g_mismatch_result_ready.exchange(false, std::memory_order_acq_rel)) {
+        return false;
+    }
+    std::scoped_lock lk{g_mismatch_mutex};
+    out = g_mismatch_result;
+    return out.valid;
+}
+
+SceneMismatchScanResult SnapshotSceneMismatchScanResult() noexcept {
+    std::scoped_lock lk{g_mismatch_mutex};
+    return g_mismatch_result;
+}
+
+void RecordMismatchScanStaticMdi(u32 total_scanned, std::vector<std::string> real_lines,
+                                 std::vector<std::string> info_lines) noexcept {
+    std::scoped_lock lk{g_mismatch_mutex};
+    if (!g_mismatch_state.capturing) {
+        return;
+    }
+    g_mismatch_state.static_mdi_scanned = total_scanned;
+    g_mismatch_state.static_real = std::move(real_lines);
+    g_mismatch_state.static_info = std::move(info_lines);
+}
+
+void RecordMismatchScanSkinMdi(u32 total_scanned, std::vector<std::string> real_lines,
+                               std::vector<std::string> info_lines) noexcept {
+    std::scoped_lock lk{g_mismatch_mutex};
+    if (!g_mismatch_state.capturing) {
+        return;
+    }
+    g_mismatch_state.skin_mdi_scanned = total_scanned;
+    g_mismatch_state.skin_real = std::move(real_lines);
+    g_mismatch_state.skin_info = std::move(info_lines);
+}
+
+void RequestFramePassDump(std::string out_path) noexcept {
+    std::scoped_lock lk{g_frame_pass_mutex};
+    g_frame_pass_state = {};
+    g_frame_pass_state.armed = true;
+    g_frame_pass_state.capturing = false;
+    g_frame_pass_state.out_path = std::move(out_path);
+    g_frame_pass_dump_active.store(true, std::memory_order_release);
+}
+
+void RecordFramePassEvent(const char* kind, const char* detail) noexcept {
+    std::scoped_lock lk{g_frame_pass_mutex};
+    if (!g_frame_pass_state.capturing || g_frame_pass_state.lines.size() >= 8192u) {
+        return;
+    }
+    char buf[384];
+    std::snprintf(buf, sizeof(buf), "#%04zu %-16s %s", g_frame_pass_state.lines.size() + 1u,
+                  kind ? kind : "EVENT", detail ? detail : "");
+    g_frame_pass_state.lines.emplace_back(buf);
+}
 
 namespace {
 std::mutex g_pin_mutex;
@@ -353,6 +490,22 @@ std::string FormatLegacyDrawReport(const LegacyDrawDetail& ldet, int ordinal, u1
     out += "\n";
     for (u32 ti = 0u; ti < ldet.tex_count; ++ti) {
         const auto& t = ldet.tex[ti];
+        char eq_buf[48];
+        if (t.bl_view_match == 0u) {
+            const char* sname = TexViewSubstName(t.view_subst_kind);
+            if (sname[0] != '\0') {
+                std::snprintf(eq_buf, sizeof(eq_buf), "MISMATCH(%s)", sname);
+            } else if (t.is_written || t.is_depth || t.bl_rt) {
+                std::snprintf(eq_buf, sizeof(eq_buf), "MISMATCH(RT_TARGET)");
+            } else if (t.tc_same_backing) {
+                std::snprintf(eq_buf, sizeof(eq_buf), "MISMATCH(SAME_IMG_VIEW)");
+            } else {
+                std::snprintf(eq_buf, sizeof(eq_buf), "MISMATCH(REAL)");
+            }
+        } else {
+            std::snprintf(eq_buf, sizeof(eq_buf), "%s",
+                          kEqNames[t.bl_view_match < 3u ? t.bl_view_match : 2u]);
+        }
         if (t.img_type == 11u && t.bound_view_handle != 0u) {
             std::snprintf(
                 line, sizeof(line),
@@ -364,8 +517,7 @@ std::string FormatLegacyDrawReport(const LegacyDrawDetail& ldet, int ordinal, u1
                 unsigned(t.img_type), unsigned(t.mip_count), unsigned(t.is_written),
                 unsigned(t.is_depth), unsigned(t.bl_slot), unsigned(t.bl_depth),
                 unsigned(t.bl_live), unsigned(t.bl_rt), unsigned(t.tc_overlaps), t.tc_vk_format,
-                kEqNames[t.bl_view_match < 3u ? t.bl_view_match : 2u],
-                static_cast<unsigned long long>(t.bound_view_handle));
+                eq_buf, static_cast<unsigned long long>(t.bound_view_handle));
         } else {
             std::snprintf(
                 line, sizeof(line),
@@ -377,7 +529,7 @@ std::string FormatLegacyDrawReport(const LegacyDrawDetail& ldet, int ordinal, u1
                 unsigned(t.img_type), unsigned(t.mip_count), unsigned(t.is_written),
                 unsigned(t.is_depth), unsigned(t.bl_slot), unsigned(t.bl_depth),
                 unsigned(t.bl_live), unsigned(t.bl_rt), unsigned(t.tc_overlaps), t.tc_vk_format,
-                kEqNames[t.bl_view_match < 3u ? t.bl_view_match : 2u]);
+                eq_buf);
         }
         out += line;
     }
@@ -9887,10 +10039,12 @@ BbDrawBisect::LegacyDrawDetail Rasterizer::BuildLegacyDrawDetail(
         dst.is_srgb = src.is_srgb;
         dst.is_depth = src.is_depth;
         dst.is_written = src.is_written;
+        dst.view_subst_kind = src.view_subst_kind;
         if (src.guest_va != 0u) {
             const auto diag = texture_cache.InspectDirectAssetForBindlessDiag(
-                src.guest_va, src.is_srgb != 0u);
+                src.guest_va, src.is_srgb != 0u, src.vk_view_handle);
             dst.tc_found = diag.found ? 1u : 0u;
+            dst.tc_same_backing = diag.query_view_same_backing ? 1u : 0u;
             dst.tc_vk_format = diag.vk_format;
             dst.tc_overlaps = static_cast<u16>(std::min<u32>(diag.overlap_count, 65535u));
             if (bindless_registry && bindless_registry->IsAvailable()) {
@@ -10009,7 +10163,9 @@ bool Rasterizer::CheckDebugDrawBisect(const GraphicsPipeline* pipeline, const Re
     }
     const bool bisect_on = s.dbg_draw_bisect.load(std::memory_order_relaxed);
     const bool pair_on = BbDrawBisect::g_pair_capture_active.load(std::memory_order_relaxed);
-    if (!bisect_on && !pair_on) [[likely]] {
+    const bool scan_on = BbDrawBisect::g_mismatch_scan_active.load(std::memory_order_relaxed);
+    const bool dump_on = BbDrawBisect::g_frame_pass_dump_active.load(std::memory_order_relaxed);
+    if (!bisect_on && !pair_on && !scan_on && !dump_on) [[likely]] {
         return false;
     }
     if (!pipeline || !state) {
@@ -10025,6 +10181,110 @@ bool Rasterizer::CheckDebugDrawBisect(const GraphicsPipeline* pipeline, const Re
     const u64 ps_hash = ps ? ps->pgm_hash : 0ull;
     const u8 cull_bits =
         static_cast<u8>(static_cast<u32>(scheduler.GetDynamicState().CurrentCullMode()) & 0x3u);
+
+    if (dump_on) [[unlikely]] {
+        char dbuf[320];
+        const u8 prim_u8 = static_cast<u8>(Regs().primitive_type);
+        const u64 rt0_va = (mrt > 0u && cb_descs[0].first && texture_cache.IsImageLive(cb_descs[0].first))
+                               ? texture_cache.GetImageUntouched(cb_descs[0].first).info.guest_address
+                               : 0u;
+        const u64 t0_va = (dbg_bisect_ps_tex_count > 0u) ? dbg_bisect_ps_tex[0].guest_va : 0u;
+        std::snprintf(
+            dbuf, sizeof(dbuf),
+            "%ux%u MRT=%u D=%u S=%u idx=%u inst=%u prim=%u cull=%u ui=%u vs=%016llx ps=%016llx rt0=0x%llx t0=0x%llx",
+            w, h, mrt, has_depth ? 1u : 0u, state->depth_stencil_attachment.has_stencil ? 1u : 0u,
+            num_indices, std::max<u32>(1u, num_instances), unsigned(prim_u8), unsigned(cull_bits),
+            (ui_pass_started || (upscaler && upscaler->InUiPhase())) ? 1u : 0u,
+            static_cast<unsigned long long>(vs_hash), static_cast<unsigned long long>(ps_hash),
+            static_cast<unsigned long long>(rt0_va), static_cast<unsigned long long>(t0_va));
+        BbDrawBisect::RecordFramePassEvent("LEGACY_DRAW", dbuf);
+    }
+
+    if (scan_on && bindless_registry && bindless_registry->IsAvailable()) [[unlikely]] {
+        std::scoped_lock lk{BbDrawBisect::g_mismatch_mutex};
+        auto& st = BbDrawBisect::g_mismatch_state;
+        if (st.capturing) {
+            const u32 ord = ++st.legacy_draws_scanned;
+            const u32 tcnt =
+                std::min<u32>(dbg_bisect_ps_tex_count, BbDrawBisect::kMaxLegacyDrawTextures);
+            for (u32 ti = 0u; ti < tcnt; ++ti) {
+                const auto& src = dbg_bisect_ps_tex[ti];
+                if (src.guest_va == 0u || src.vk_view_handle == 0u) {
+                    continue;
+                }
+                const auto bl_lk =
+                    bindless_registry->InspectTextureLookup(src.guest_va, src.is_srgb != 0u);
+                const bool view_mismatch =
+                    (bl_lk.meta.vk_view_handle != 0u &&
+                     src.vk_view_handle != bl_lk.meta.vk_view_handle);
+                const bool dead_slot = (bl_lk.active_slot != 0xFFFFu && bl_lk.meta.live == 0u);
+                if (!view_mismatch && !dead_slot) {
+                    continue;
+                }
+                u64 key = vs_hash ^ (ps_hash * 0x9E3779B97F4A7C15ULL);
+                key ^= (src.guest_va * 0xBF58476D1CE4E5B9ULL) ^
+                       (src.vk_view_handle * 0x94D049BB133111EBULL) ^
+                       (static_cast<u64>(src.slot_idx) << 56u) ^
+                       (static_cast<u64>(src.view_subst_kind) << 48u);
+                auto it = st.legacy_dedup.find(key);
+                if (it != st.legacy_dedup.end()) {
+                    ++st.legacy_rows[it->second].count;
+                    continue;
+                }
+                const auto diag = texture_cache.InspectDirectAssetForBindlessDiag(
+                    src.guest_va, src.is_srgb != 0u, src.vk_view_handle);
+                BbDrawBisect::LegacyMismatchRow row{};
+                row.count = 1u;
+                row.first_ord = ord;
+                row.idx_cnt = num_indices;
+                row.w = static_cast<u16>(std::min<u32>(w, 65535u));
+                row.h = static_cast<u16>(std::min<u32>(h, 65535u));
+                row.mrt = static_cast<u8>(std::min<u32>(mrt, 255u));
+                row.slot_idx = src.slot_idx;
+                row.data_fmt = src.data_fmt;
+                row.num_fmt = src.num_fmt;
+                row.is_srgb = src.is_srgb;
+                row.is_written = src.is_written;
+                row.is_depth = src.is_depth;
+                row.bl_live = bl_lk.meta.live;
+                row.bl_rt = bl_lk.meta.is_gpu_rt;
+                row.bl_view_match = view_mismatch ? 0u : 1u;
+                row.tc_found = diag.found ? 1u : 0u;
+                row.tc_same_backing = diag.query_view_same_backing ? 1u : 0u;
+                row.view_subst_kind = src.view_subst_kind;
+                row.bl_slot = bl_lk.active_slot;
+                row.bl_depth = static_cast<u16>(std::min<u32>(bl_lk.lookup_depth, 65535u));
+                row.tc_overlaps = static_cast<u16>(std::min<u32>(diag.overlap_count, 65535u));
+                row.tc_vk_format = diag.vk_format;
+                row.tex_w = src.width;
+                row.tex_h = src.height;
+                row.vs = vs_hash;
+                row.ps = ps_hash;
+                row.guest_va = src.guest_va;
+                row.bound_view = src.vk_view_handle;
+                row.bl_view = bl_lk.meta.vk_view_handle;
+                const char* sname = BbDrawBisect::TexViewSubstName(src.view_subst_kind);
+                if (sname[0] != '\0') {
+                    row.severity = 0u;
+                    row.reason = sname;
+                } else if (src.is_written || src.is_depth || bl_lk.meta.is_gpu_rt || !diag.found) {
+                    row.severity = 0u;
+                    row.reason = "RT_OR_TRANSIENT";
+                } else if (dead_slot) {
+                    row.severity = 2u;
+                    row.reason = "DEAD_BINDLESS_SLOT";
+                } else if (diag.query_view_same_backing) {
+                    row.severity = 1u;
+                    row.reason = "SAME_IMG_SWIZZLE_OR_MIP_VIEW";
+                } else {
+                    row.severity = 2u;
+                    row.reason = "REAL_VIEW_BACKING_DESYNC";
+                }
+                st.legacy_dedup.emplace(key, st.legacy_rows.size());
+                st.legacy_rows.push_back(row);
+            }
+        }
+    }
 
     const bool is_csm =
         has_depth &&
@@ -10260,6 +10520,198 @@ bool Rasterizer::CheckDebugDrawBisect(const GraphicsPipeline* pipeline, const Re
 
 void Rasterizer::FinalizeDebugDrawBisectFrame() noexcept {
     auto& s = BbSettings::Get();
+    if (BbDrawBisect::g_frame_pass_dump_active.load(std::memory_order_acquire)) [[unlikely]] {
+        std::string dump_path;
+        std::vector<std::string> dump_lines;
+        bool write_now = false;
+        {
+            std::scoped_lock lk{BbDrawBisect::g_frame_pass_mutex};
+            auto& fp = BbDrawBisect::g_frame_pass_state;
+            if (fp.armed && !fp.capturing) {
+                fp.capturing = true;
+                fp.lines.clear();
+            } else if (fp.capturing) {
+                dump_path = std::move(fp.out_path);
+                dump_lines = std::move(fp.lines);
+                fp = {};
+                BbDrawBisect::g_frame_pass_dump_active.store(false, std::memory_order_release);
+                write_now = true;
+            }
+        }
+        if (write_now && !dump_path.empty()) {
+            std::error_code ec;
+            const std::filesystem::path p{dump_path};
+            if (p.has_parent_path()) {
+                std::filesystem::create_directories(p.parent_path(), ec);
+            }
+            if (std::FILE* f = std::fopen(dump_path.c_str(), "wb")) {
+                std::fprintf(f, "[FramePassDump] total_events=%zu\n", dump_lines.size());
+                for (const auto& ln : dump_lines) {
+                    std::fprintf(f, "%s\n", ln.c_str());
+                }
+                std::fclose(f);
+            }
+        }
+    }
+    if (BbDrawBisect::g_mismatch_scan_active.load(std::memory_order_acquire)) [[unlikely]] {
+        bool finish_scan = false;
+        BbDrawBisect::SceneMismatchScanState snap{};
+        {
+            std::scoped_lock lk{BbDrawBisect::g_mismatch_mutex};
+            auto& st = BbDrawBisect::g_mismatch_state;
+            if (st.armed && !st.capturing) {
+                st.capturing = true;
+            } else if (st.capturing) {
+                snap = std::move(st);
+                st = {};
+                BbDrawBisect::g_mismatch_scan_active.store(false, std::memory_order_release);
+                finish_scan = true;
+            }
+        }
+        if (finish_scan) {
+            u32 leg_real = 0u, leg_info = 0u, leg_benign = 0u;
+            for (const auto& r : snap.legacy_rows) {
+                if (r.severity == 2u) {
+                    ++leg_real;
+                } else if (r.severity == 1u) {
+                    ++leg_info;
+                } else {
+                    ++leg_benign;
+                }
+            }
+            const u32 total_real = leg_real + static_cast<u32>(snap.static_real.size()) +
+                                   static_cast<u32>(snap.skin_real.size());
+            const u32 total_info = leg_info + static_cast<u32>(snap.static_info.size()) +
+                                   static_cast<u32>(snap.skin_info.size());
+            std::string rep;
+            rep.reserve(4096u);
+            if (!snap.context_header.empty()) {
+                rep += snap.context_header;
+                if (rep.back() != '\n') {
+                    rep += '\n';
+                }
+            }
+            char line[512];
+            std::snprintf(
+                line, sizeof(line),
+                "[SceneMismatchScan] Scanned: LegacyDraws=%u | StaticMDI=%u | SkinMDI=%u\n"
+                "[SceneMismatchScan] Summary: REAL_BUGS=%u (Static=%zu Skin=%zu Legacy=%u) | "
+                "INFO_SAME_IMG=%u (Static=%zu Skin=%zu Legacy=%u) | BENIGN_SUBST=%u\n",
+                snap.legacy_draws_scanned, snap.static_mdi_scanned, snap.skin_mdi_scanned,
+                total_real, snap.static_real.size(), snap.skin_real.size(), leg_real, total_info,
+                snap.static_info.size(), snap.skin_info.size(), leg_info, leg_benign);
+            rep += line;
+
+            auto append_leg = [&](u8 sev, const char* hdr) {
+                bool any = false;
+                for (const auto& r : snap.legacy_rows) {
+                    if (r.severity != sev) {
+                        continue;
+                    }
+                    if (!any) {
+                        rep += hdr;
+                        any = true;
+                    }
+                    std::snprintf(
+                        line, sizeof(line),
+                        "  [Legacy %s] x%-3u ord=#%u idx=%u %ux%u [MRT=%u] vs=%016llx ps=%016llx "
+                        "t#%u va=0x%llx %ux%u df=%u nf=%u srgb=%u | bl=%u(d=%u live=%u rt=%u) "
+                        "tc_n=%u tc_fmt=%u same_img=%u\n",
+                        r.reason, r.count, r.first_ord, r.idx_cnt, unsigned(r.w), unsigned(r.h),
+                        unsigned(r.mrt), static_cast<unsigned long long>(r.vs),
+                        static_cast<unsigned long long>(r.ps), unsigned(r.slot_idx),
+                        static_cast<unsigned long long>(r.guest_va), r.tex_w, r.tex_h,
+                        unsigned(r.data_fmt), unsigned(r.num_fmt), unsigned(r.is_srgb),
+                        unsigned(r.bl_slot), unsigned(r.bl_depth), unsigned(r.bl_live),
+                        unsigned(r.bl_rt), unsigned(r.tc_overlaps), r.tc_vk_format,
+                        unsigned(r.tc_same_backing));
+                    rep += line;
+                }
+            };
+
+            if (!snap.static_real.empty()) {
+                rep += "\n--- REAL BUGS: Static G-Buffer MDI ---\n";
+                for (const auto& ln : snap.static_real) {
+                    rep += "  ";
+                    rep += ln;
+                    rep += '\n';
+                }
+            }
+            if (!snap.skin_real.empty()) {
+                rep += "\n--- REAL BUGS: Skinned G-Buffer MDI ---\n";
+                for (const auto& ln : snap.skin_real) {
+                    rep += "  ";
+                    rep += ln;
+                    rep += '\n';
+                }
+            }
+            append_leg(2u, "\n--- REAL BUGS: Legacy Draws ---\n");
+
+            if (!snap.static_info.empty()) {
+                rep += "\n--- INFO (Same-Image Alternate View): Static MDI ---\n";
+                for (const auto& ln : snap.static_info) {
+                    rep += "  ";
+                    rep += ln;
+                    rep += '\n';
+                }
+            }
+            if (!snap.skin_info.empty()) {
+                rep += "\n--- INFO (Same-Image Alternate View): Skinned MDI ---\n";
+                for (const auto& ln : snap.skin_info) {
+                    rep += "  ";
+                    rep += ln;
+                    rep += '\n';
+                }
+            }
+            append_leg(1u, "\n--- INFO (Same-Image Swizzle/Mip View): Legacy Draws ---\n");
+            append_leg(0u, "\n--- BENIGN (Intentional UI/Proxy/RT View Substitutions): Legacy ---\n");
+
+            std::string saved_path = snap.out_path;
+            if (saved_path.empty()) {
+                std::time_t now_t = std::time(nullptr);
+                std::tm tm_buf{};
+#ifdef _WIN32
+                localtime_s(&tm_buf, &now_t);
+#else
+                localtime_r(&now_t, &tm_buf);
+#endif
+                char stamp[32];
+                std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d_%02d%02d%02d",
+                              tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
+                              tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+                const auto log_dir = Common::FS::GetUserPath(Common::FS::PathType::LogDir);
+                std::error_code ec;
+                std::filesystem::create_directories(log_dir, ec);
+                saved_path = (log_dir / (std::string("mismatch_scan_") + stamp + ".txt")).string();
+            } else {
+                std::error_code ec;
+                const std::filesystem::path p{saved_path};
+                if (p.has_parent_path()) {
+                    std::filesystem::create_directories(p.parent_path(), ec);
+                }
+            }
+            if (std::FILE* f = std::fopen(saved_path.c_str(), "wb")) {
+                std::fwrite(rep.data(), 1u, rep.size(), f);
+                std::fclose(f);
+            }
+            {
+                std::scoped_lock lk{BbDrawBisect::g_mismatch_mutex};
+                BbDrawBisect::g_mismatch_result = {
+                    .valid = true,
+                    .legacy_draws_scanned = snap.legacy_draws_scanned,
+                    .static_mdi_scanned = snap.static_mdi_scanned,
+                    .skin_mdi_scanned = snap.skin_mdi_scanned,
+                    .real_bug_count = total_real,
+                    .info_count = total_info,
+                    .benign_count = leg_benign,
+                    .saved_path = saved_path,
+                    .report = std::move(rep),
+                };
+                BbDrawBisect::g_mismatch_result_ready.store(true, std::memory_order_release);
+            }
+        }
+        dbg_bisect_ps_tex_count = 0u;
+    }
     if (BbDrawBisect::g_pair_capture_active.load(std::memory_order_acquire)) [[unlikely]] {
         bool cancel_stalled_rt_cmp = false;
         {

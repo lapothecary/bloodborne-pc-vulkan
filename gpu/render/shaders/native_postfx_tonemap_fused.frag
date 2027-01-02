@@ -31,7 +31,7 @@ layout(set = 0, binding = 4, std140) uniform PostFxParams {
     vec4 scene_vig;       // x=inv_scene_lum_scale, y=vig_power, z=vig_tan_half_fov, w=aspect
     vec4 color_corr;      // x=hue_rad, y=saturation, z=value_scale, w=contrast
     vec4 ca_params;       // xy=lat_disp, zw=uni_disp
-    vec4 bloom_params;    // x=bloom_intensity, y=reserved0, z=reserved1, w=inv_out_h
+    vec4 bloom_params;    // x=bloom_intensity, y=inv_out_w, z=reserved1, w=inv_out_h
     uvec4 flags_misc;     // x=flags, y=tone_type, z=ca_samples, w=frame_index
     vec4 hdr_params;      // x=x_anchor, y=slope_anchor, z=color_preserve, w=y_anchor
     vec4 bloom_extra;     // x=inv_luma_gamma (1/BloomLuminanceGamma), y=bloom_user_scale, z=ca_intensity, w=ca_falloff
@@ -649,22 +649,25 @@ void main() {
 
     const ivec2 max_px = ivec2(int(pc.width) - 1, int(pc.height) - 1);
     const ivec2 center_px = clamp(ivec2(gl_FragCoord.xy), ivec2(0), max_px);
+    // Derive normalized screen UV directly from rasterized pixel center rather than vertex
+    // interpolant so oversized fullscreen triangles are immune to driver clipper/v_interp bugs.
+    const vec2 frag_uv = gl_FragCoord.xy * vec2(u.bloom_params.y, u.bloom_params.w);
 
     // 1. Fused MotionBlur / Chromatic Aberration + Depth of Field Composite.
     const vec2 ca_half_shift = (!mb_on && ca_on)
-        ? ComputeCaHalfShift(uv, true, ca_classic, u.ca_params.xy, u.ca_params.zw,
+        ? ComputeCaHalfShift(frag_uv, true, ca_classic, u.ca_params.xy, u.ca_params.zw,
                              u.bloom_extra.z, u.bloom_extra.w)
         : vec2(0.0);
     const mediump vec3 base_rgb = (!mb_on && ca_on)
-        ? SampleSceneWithCA(uv, ca_half_shift, ca_classic, u.flags_misc.z)
-        : EvalMotionBlur(uv, center_px, false, mb_on);
-    mediump vec3 scene_rgb = EvalDofComposite(uv, center_px, base_rgb, dof_on);
+        ? SampleSceneWithCA(frag_uv, ca_half_shift, ca_classic, u.flags_misc.z)
+        : EvalMotionBlur(frag_uv, center_px, false, mb_on);
+    mediump vec3 scene_rgb = EvalDofComposite(frag_uv, center_px, base_rgb, dof_on);
     if (dof_on && dot(ca_half_shift, ca_half_shift) > 0.0) {
         // Apply lightweight 2-tap spectral fringe to the soft half-res bokeh layer at screen edges.
-        const mediump vec3 bk_c = max(textureLod(sampler2D(bokeh_tex, linear_samp), uv, 0.0).rgb, vec3(0.0));
-        const mediump float bk_r = max(textureLod(sampler2D(bokeh_tex, linear_samp), clamp(uv + ca_half_shift, 0.0, 1.0), 0.0).r, 0.0);
-        const mediump float bk_b = max(textureLod(sampler2D(bokeh_tex, linear_samp), clamp(uv - ca_half_shift, 0.0, 1.0), 0.0).b, 0.0);
-        const mediump float coc_abs = abs(textureLod(sampler2D(coc_tex, linear_samp), uv, 0.0).a);
+        const mediump vec3 bk_c = max(textureLod(sampler2D(bokeh_tex, linear_samp), frag_uv, 0.0).rgb, vec3(0.0));
+        const mediump float bk_r = max(textureLod(sampler2D(bokeh_tex, linear_samp), clamp(frag_uv + ca_half_shift, 0.0, 1.0), 0.0).r, 0.0);
+        const mediump float bk_b = max(textureLod(sampler2D(bokeh_tex, linear_samp), clamp(frag_uv - ca_half_shift, 0.0, 1.0), 0.0).b, 0.0);
+        const mediump float coc_abs = abs(textureLod(sampler2D(coc_tex, linear_samp), frag_uv, 0.0).a);
         const mediump float bk_w = smoothstep(0.00025, 0.00140, coc_abs);
         scene_rgb = max(scene_rgb + vec3(bk_r - bk_c.r, 0.0, bk_b - bk_c.b) * bk_w, vec3(0.0));
     }
@@ -673,7 +676,7 @@ void main() {
     //    u.scene_vig.z = vig_power * (tan(pi/8)*(1-fovDep) + fovDep*tan(fovY/2))).
     float vig = 1.0;
     if (u.scene_vig.y > 1e-4) {
-        const vec2 ndc = uv * 2.0 - 1.0;
+        const vec2 ndc = frag_uv * 2.0 - 1.0;
         const vec2 d = vec2(ndc.x * u.scene_vig.w, ndc.y) * u.scene_vig.z;
         const float inv_r2 = 1.0 / (1.0 + dot(d, d));
         vig = inv_r2 * inv_r2;
@@ -705,7 +708,7 @@ void main() {
     //     ps_5c02eaf8.frag:79-80) with C2 Cubic B-Spline upsample (zero blocky halo steps).
     vec3 bloom_raw = vec3(0.0);
     if (bloom_on && u.bloom_params.x > 1e-5) {
-        vec3 bloom_sum = SampleBloomBicubic(uv) * u.bloom_params.x;
+        vec3 bloom_sum = SampleBloomBicubic(frag_uv) * u.bloom_params.x;
         const float inv_blm_gamma = u.bloom_extra.x;
         if (abs(inv_blm_gamma - 1.0) > 1e-3) {
             const float blm_lum = (bloom_sum.r + bloom_sum.g + bloom_sum.b) * 0.333333343;

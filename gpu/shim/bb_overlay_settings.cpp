@@ -3822,6 +3822,60 @@ void DrawDeveloperDebugSection(BbSettings::Values& s) {
                                 &bypass_paint)) {
                 s.dbg_bypass_paint_tex.store(bypass_paint, std::memory_order_relaxed);
             }
+            {
+                static Vulkan::BbDrawBisect::SceneMismatchScanResult last_scan{};
+                static double scan_copied_until = 0.0;
+                Vulkan::BbDrawBisect::SceneMismatchScanResult fresh{};
+                if (Vulkan::BbDrawBisect::ConsumeSceneMismatchScanResult(fresh)) {
+                    last_scan = std::move(fresh);
+                    if (!last_scan.report.empty()) {
+                        ImGui::SetClipboardText(last_scan.report.c_str());
+                        scan_copied_until = ImGui::GetTime() + 4.0;
+                    }
+                }
+                const bool scan_busy =
+                    Vulkan::BbDrawBisect::g_mismatch_scan_active.load(std::memory_order_relaxed);
+                ImGui::BeginDisabled(scan_busy);
+                if (ImGui::Button(scan_busy
+                                      ? BbSettings::MenuText("Scanning Scene...##mm_scan",
+                                                             "Сканирование сцены...##mm_scan")
+                                      : BbSettings::MenuText(
+                                            "Scan ALL Mismatches (Legacy+MDI) -> Copy & Log##mm_scan",
+                                            "Сканировать ВСЕ мисматчи (Legacy+MDI) -> Буфер и лог##mm_scan"))) {
+                    const std::string loc = BbGuestHooks::CurrentLocationLabel() +
+                                            BbGuestHooks::CurrentLocationTelemetrySuffix();
+                    char hdr[512];
+                    std::snprintf(
+                        hdr, sizeof(hdr),
+                        "[MismatchScanContext] Loc=\"%s\" | Up=%s AA=%d UiUpscale=%d AF=%d",
+                        loc.c_str(),
+                        BbSettings::UpscalerName(s.upscaler.load(std::memory_order_relaxed)),
+                        s.aa_mode.load(std::memory_order_relaxed),
+                        s.ui_upscale.load(std::memory_order_relaxed) ? 1 : 0,
+                        s.anisotropic.load(std::memory_order_relaxed));
+                    Vulkan::BbDrawBisect::RequestSceneMismatchScan(hdr);
+                }
+                ImGui::EndDisabled();
+                if (last_scan.valid) {
+                    ImGui::SameLine();
+                    if (ImGui::Button(BbSettings::MenuText("Copy Last Scan##mm_scan",
+                                                           "Копировать отчёт##mm_scan"))) {
+                        ImGui::SetClipboardText(last_scan.report.c_str());
+                        scan_copied_until = ImGui::GetTime() + 3.0;
+                    }
+                    const ImVec4 col = (last_scan.real_bug_count > 0u)
+                                           ? ImVec4(1.0f, 0.35f, 0.35f, 1.0f)
+                                           : ImVec4(0.45f, 0.95f, 0.55f, 1.0f);
+                    ImGui::TextColored(
+                        col,
+                        "Scan: REAL=%u | Info(SameImg)=%u | Benign(UI/Proxy)=%u "
+                        "[Leg=%u StatMDI=%u SkinMDI=%u]%s",
+                        last_scan.real_bug_count, last_scan.info_count, last_scan.benign_count,
+                        last_scan.legacy_draws_scanned, last_scan.static_mdi_scanned,
+                        last_scan.skin_mdi_scanned,
+                        (ImGui::GetTime() < scan_copied_until) ? "  [COPIED]" : "");
+                }
+            }
             if (bisect_on) {
                 const char* filt_labels[BbUnifiedBisect::kFilterCount] = {
                     BbSettings::MenuText(

@@ -2,6 +2,7 @@
 // Stage 3 (v1.3.8): GPU Compute Skinning + Dynamic/Skinned MDI — Phase A (`VkGpuSkinningPass`).
 
 #include "render/vk_gpu_skinning.h"
+#include "render/bb_draw_bisect.h"
 
 #include <algorithm>
 #include <atomic>
@@ -8717,6 +8718,78 @@ VkGpuSkinningPass::PreparedGbufMdi VkGpuSkinningPass::PrepareGbufMdi(
     const u64 draws_bytes = static_cast<u64>(draw_count) * sizeof(GpuSkinGbufDrawDesc);
     gslot.draws_buf->Flush(0u, draws_bytes);
 
+    if (BbDrawBisect::g_frame_pass_dump_active.load(std::memory_order_relaxed)) [[unlikely]] {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "draw_count=%u ent_count=%u", draw_count, ent_count);
+        BbDrawBisect::RecordFramePassEvent("SKIN_GBUF_MDI", buf);
+    }
+
+    if (BbDrawBisect::g_mismatch_scan_active.load(std::memory_order_relaxed)) [[unlikely]] {
+        std::vector<std::string> real_lines;
+        std::vector<std::string> info_lines;
+        static constexpr const char* kSkinTexNames[4] = {"Diff0", "Norm0", "Spec0", "Shin0"};
+        for (u32 di = 0u; di < draw_count; ++di) {
+            const ResolvedGbufDraw& rd = active_gbuf_draws_[di];
+            const bool ent_ok = (rd.gpu_desc.entity_cb_idx < ent_count);
+            const GpuSkinGbufEntityCb* ent_cb =
+                ent_ok ? &gpu_ents[rd.gpu_desc.entity_cb_idx] : nullptr;
+            const GpuSkinGbufCpuEntity* cpu_ent =
+                ent_ok ? &active_gbuf_entities_[rd.gpu_desc.entity_cb_idx] : nullptr;
+            const u32 env_pair = ent_ok ? ent_env_pairs[rd.gpu_desc.entity_cb_idx] : 0u;
+            const u32 e0_slot = env_pair & 0xFFFFu;
+            const u32 e1_slot = (env_pair >> 16u) & 0xFFFFu;
+            const u64 e0_iv = (e0_slot < kMaxGpuSkinEnvCubeSlots)
+                                  ? reinterpret_cast<u64>(
+                                        static_cast<VkImageView>(env_infos[e0_slot].imageView))
+                                  : 0u;
+            const u64 e1_iv = (e1_slot < kMaxGpuSkinEnvCubeSlots)
+                                  ? reinterpret_cast<u64>(
+                                        static_cast<VkImageView>(env_infos[e1_slot].imageView))
+                                  : 0u;
+            const auto info = BuildSkinGbufBisectInfo(
+                di + 1u, draw_count, rd.bisect_key, &rd, ent_cb, cpu_ent, env_pair, e0_iv, e1_iv,
+                fsub.eye_xyz, fsub.global_spec_scale, render_targets.mip_lod_bias,
+                rd.gpu_desc.paint_tex_pair, rd.gpu_desc.blood_amount, bypass_paint, texture_cache);
+            for (u32 ti = 0u; ti < 4u; ++ti) {
+                const auto& t = info.mat_tex[ti];
+                if (t.slot == 0xFFFFu ||
+                    (t.slot < kBindlessReservedTextureSlots && t.guest_va == 0u)) {
+                    continue;
+                }
+                const bool bad_live = (t.live == 0u);
+                const bool bad_rt = (t.is_gpu_rt != 0u);
+                const bool bad_lk = (t.lookup_slot != 0xFFFFu && t.lookup_slot != t.slot);
+                const bool bad_view = (t.view_match == 0u);
+                if (!bad_live && !bad_rt && !bad_lk && !bad_view) {
+                    continue;
+                }
+                char line[384];
+                const bool is_info_only =
+                    (!bad_live && !bad_rt && !bad_lk && bad_view && t.same_backing != 0u);
+                std::snprintf(
+                    line, sizeof(line),
+                    "[SkinMDI %s] #%u model=0x%llx mesh=%u idx=%u mat=%u %s "
+                    "slot=%u va=0x%llx %ux%u fmt=%u srgb=%u live=%u rt=%u lk=%u(d=%u) "
+                    "tc_n=%u view=%s same_img=%u",
+                    is_info_only ? "INFO" : "REAL", di + 1u,
+                    static_cast<unsigned long long>(info.model_ins_ptr), info.mesh_idx,
+                    info.index_count, info.mat_id, kSkinTexNames[ti], unsigned(t.slot),
+                    static_cast<unsigned long long>(t.guest_va), t.width, t.height, t.vk_format,
+                    unsigned(t.is_srgb), unsigned(t.live), unsigned(t.is_gpu_rt),
+                    unsigned(t.lookup_slot), unsigned(t.lookup_depth), unsigned(t.cache_overlaps),
+                    (t.view_match == 0u) ? "MISMATCH" : ((t.view_match == 1u) ? "EQ" : "NA"),
+                    unsigned(t.same_backing));
+                if (is_info_only) {
+                    info_lines.emplace_back(line);
+                } else {
+                    real_lines.emplace_back(line);
+                }
+            }
+        }
+        BbDrawBisect::RecordMismatchScanSkinMdi(draw_count, std::move(real_lines),
+                                                std::move(info_lines));
+    }
+
     // Consecutive-frame + teleport guard (< 50 m eye jump) for Character Motion Vectors.
     const float edx = fsub.eye_xyz[0] - prev_gbuf_eye_[0];
     const float edy = fsub.eye_xyz[1] - prev_gbuf_eye_[1];
@@ -9874,9 +9947,10 @@ SkinGbufBisectInfo VkGpuSkinningPass::BuildSkinGbufBisectInfo(
                 t.lookup_depth = static_cast<u16>(std::min<u32>(minsp.lookup_depth[ti], 65535u));
                 const bool ksrgb = ((minsp.key.tex_srgb_mask >> ti) & 1u) != 0u;
                 if (t.guest_va != 0u) {
-                    const auto diag =
-                        texture_cache.InspectDirectAssetForBindlessDiag(t.guest_va, ksrgb);
+                    const auto diag = texture_cache.InspectDirectAssetForBindlessDiag(
+                        t.guest_va, ksrgb, m.vk_view_handle);
                     t.cache_overlaps = static_cast<u16>(std::min<u32>(diag.overlap_count, 65535u));
+                    t.same_backing = diag.query_view_same_backing ? 1u : 0u;
                     if (diag.found && diag.vk_view_handle != 0u && m.vk_view_handle != 0u) {
                         t.view_match = (diag.vk_view_handle == m.vk_view_handle) ? 1u : 0u;
                     } else {

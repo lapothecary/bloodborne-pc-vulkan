@@ -6114,6 +6114,25 @@ void PollAutobenchHarness() noexcept {
             trigger_ab = (std::atoi(v.c_str()) != 0);
         } else if (k == "snap_gpu") {
             trigger_gpu = (std::atoi(v.c_str()) != 0);
+        } else if (k == "scan_mismatches") {
+            if (!v.empty()) {
+                const std::string loc = BbGuestHooks::CurrentLocationLabel() +
+                                        BbGuestHooks::CurrentLocationTelemetrySuffix();
+                char hdr[512];
+                std::snprintf(
+                    hdr, sizeof(hdr),
+                    "[MismatchScanContext] Loc=\"%s\" | Up=%s AA=%d UiUpscale=%d AF=%d",
+                    loc.c_str(),
+                    BbSettings::UpscalerName(s.upscaler.load(std::memory_order_relaxed)),
+                    s.aa_mode.load(std::memory_order_relaxed),
+                    s.ui_upscale.load(std::memory_order_relaxed) ? 1 : 0,
+                    s.anisotropic.load(std::memory_order_relaxed));
+                Vulkan::BbDrawBisect::RequestSceneMismatchScan(hdr, v);
+            }
+        } else if (k == "dump_frame_passes") {
+            if (!v.empty()) {
+                Vulkan::BbDrawBisect::RequestFramePassDump(v);
+            }
         } else if (k == "quit") {
             trigger_quit = (std::atoi(v.c_str()) != 0);
         }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/present_passes.h"
+#include "render/bb_draw_bisect.h"
 
 #include <array>
 
@@ -312,6 +313,13 @@ void EncodePass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input, vk::Image
         native_hdr ? (fused ? *pipeline_hdr_native_fused : *pipeline_hdr_native)
                    : (fused ? (settings.hdr != 0u ? *pipeline_hdr_fused : *pipeline_sdr_fused)
                             : (settings.hdr != 0u ? *pipeline_hdr : *pipeline_sdr));
+    if (BbDrawBisect::g_frame_pass_dump_active.load(std::memory_order_relaxed)) [[unlikely]] {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "out=%ux%u native_hdr=%d fused=%d hdr=%u",
+                      output_size.width, output_size.height, native_hdr ? 1 : 0, fused ? 1 : 0,
+                      settings.hdr);
+        BbDrawBisect::RecordFramePassEvent("PRESENT_ENCODE", buf);
+    }
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, active_pipe);
     cmdbuf.setViewport(0, vk::Viewport{0.0f, 0.0f, float(output_size.width),
                                        float(output_size.height), 0.0f, 1.0f});

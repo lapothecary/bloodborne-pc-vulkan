@@ -32,7 +32,7 @@ static_assert(ShaderMetaDiskVersion > ShaderMetaVersion);
 constexpr u32 PipelineKeyVersion = 5u;     // Info layout (`.bbrc` compatibility)
 constexpr u32 PipelineKeyDiskVersion = 6u; // Per-stage spec_digest verification in disk `.key` blobs
 static_assert(PipelineKeyDiskVersion > PipelineKeyVersion);
-constexpr u32 ShaderOptDiskRevision = 105u; // Bumped when native shader / optimizer pass revisions change
+constexpr u32 ShaderOptDiskRevision = 106u; // Bumped when native shader / optimizer pass revisions change
 
 /// Computes an exact 64-bit FNV-1a digest over `(pgm_hash, hw_stage, sw_stage, uses_paged_buffers,
 /// normalized StageSpecialization)` including `paged` buffer bits. Never returns 0 (0 = unset).
