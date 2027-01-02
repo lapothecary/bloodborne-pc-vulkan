@@ -605,7 +605,10 @@ bool TemporalUpscaler::OnFrameStart() {
             ? SceneResolution::ForPreset(active ? preset : 0, {target_width, target_height})
             : base;
         if (active_size.width > base.width || active_size.height > base.height) {
-            active_size = base;
+            // Preserve the target aspect ratio and keep render <= output (never snap to a wider
+            // startup base like 5120x1440 when switching live to 4:3 2048x1536, which breaks
+            // aspect ratio and feeds illegal internal_width > backbuffer_width into DLSS-G).
+            active_size = SceneResolution::FitInside(active_size, base);
         }
         scene_targets.SetSize(active_size);
         BbSettings::Get().active_render_width = active_size.width;
@@ -3728,7 +3731,7 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
                 last_frame = now;
                 CaptureFrameGenScene(fg_depth_img, cam_depth_fmt, fg_depth_layout,
                                      vk::Image(fg_motion_image), *fg_motion_view, mw, mh, ui_width,
-                                     ui_height, frame_ms, false);
+                                     ui_height, frame_ms, reset);
             }
         } else {
             frame_generation->ResetHistory();

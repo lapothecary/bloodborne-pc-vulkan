@@ -203,11 +203,17 @@ void FrameGeneration::WarmUp(u32 render_width, u32 render_height, u32 width, u32
     if (!Wanted() || render_width == 0 || render_height == 0 || width == 0 || height == 0) {
         return;
     }
+    if (render_width > width || render_height > height) {
+        // DLSS-G and FSR 3 FG require internal render dimensions <= output backbuffer dimensions.
+        ResetHistory();
+        return;
+    }
     if (UseDlssg()) {
         Dlss* dlss = Dlss::Get();
         const Dlss::FgFeatureDesc desc{render_width, render_height, width, height, format, false,
                                        false,        false};
         if (dlss && queued_dlssg_desc != desc) {
+            ResetHistory();
             scheduler.EndRendering();
             scheduler.Finish();
             dlss->ReleaseFgFeature();
@@ -217,6 +223,9 @@ void FrameGeneration::WarmUp(u32 render_width, u32 render_height, u32 width, u32
                     dlssg_failed.store(true, std::memory_order_relaxed);
                 }
             });
+            // NVIDIA NGX requires CreateFeature1's initialization command buffer to be submitted
+            // and completed before EvaluateFg runs on the new feature instance.
+            scheduler.Finish();
         }
         return;
     }
@@ -331,7 +340,8 @@ void FrameGeneration::CaptureScene(const Scene& in) {
     active_backend = cur_backend;
 
     if (!Wanted() || !in.color || !in.depth || !in.motion || in.render_width == 0 ||
-        in.render_height == 0 || in.width == 0 || in.height == 0 || !ValidCameraInputs(in) ||
+        in.render_height == 0 || in.width == 0 || in.height == 0 ||
+        in.render_width > in.width || in.render_height > in.height || !ValidCameraInputs(in) ||
         (use_dlssg && (!in.color_view || !in.motion_view || !in.dlssg_matrices.valid)) ||
         (!use_dlssg &&
          !EnsureContext(in.render_width, in.render_height, in.width, in.height, in.color_format))) {
@@ -555,7 +565,8 @@ void FrameGeneration::Interpolate(vk::Image color, VAddr display) {
     if (use_dlssg) {
         Dlss* dlss = Dlss::Get();
         if (!dlss || !scene.color_view || !scene.motion_view || !depth_copy_view ||
-            !scene.dlssg_matrices.valid) {
+            !scene.dlssg_matrices.valid || scene.render_width > scene.width ||
+            scene.render_height > scene.height) {
             ResetHistory();
             return;
         }
@@ -568,10 +579,17 @@ void FrameGeneration::Interpolate(vk::Image color, VAddr display) {
                                        false,
                                        scene.hdr};
         if (queued_dlssg_desc != desc) {
+            ResetHistory();
             scheduler.EndRendering();
             scheduler.Finish();
             dlss->ReleaseFgFeature();
             queued_dlssg_desc = desc;
+            scheduler.Record([this, dlss, desc](vk::CommandBuffer cmd) {
+                if (!dlss->HasFgFeature(desc) && !dlss->CreateFgFeature(cmd, desc)) {
+                    dlssg_failed.store(true, std::memory_order_relaxed);
+                }
+            });
+            scheduler.Finish();
             reset = true;
         }
         const int mode = BbSettings::EffectiveFrameGen();

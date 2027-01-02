@@ -132,6 +132,7 @@ int main() {
     assert(NearestOutput(Aspect32x9, {1920, 1080}) == (OutputSize{3840, 1080}));
     assert(NearestOutput(Aspect16x10, {1280, 720}) == (OutputSize{1280, 800}));
     assert(NearestOutput(Aspect4x3, {2560, 1080}) == (OutputSize{1440, 1080}));
+    assert(NearestOutput(Aspect4x3, {2560, 1440}) == (OutputSize{1920, 1440}));
     SetMonitor(1024, 768);
     assert(ResolvedAspect(AspectAuto) == Aspect4x3);
 

@@ -281,7 +281,17 @@ int main() {
         targets.SetBaseSize({1920, 1080});
         targets.SetSize({1920, 1080});
         assert(!targets.Reduced() && !targets.ReducedMt());
-        std::puts("Scene targets: 4K Performance / 1620p Quality 1920x1080 Reduced() regression PASS");
+
+        // Regression test: live aspect switch to taller 4:3 / 16:10 outputs on a wide startup
+        // canvas (e.g. 5120x1440 or 2560x1440) MUST fit inside `base` preserving aspect ratio
+        // and keeping render <= output (never snapping back to 5120x1440 > 2048x1536).
+        assert((SceneResolution::FitInside({2048, 1536}, {5120, 1440}) == SceneResolution::Size{1920, 1440}));
+        assert((SceneResolution::FitInside({2048, 1536}, {2560, 1440}) == SceneResolution::Size{1920, 1440}));
+        assert((SceneResolution::FitInside({2880, 2160}, {2560, 1440}) == SceneResolution::Size{1920, 1440}));
+        assert((SceneResolution::FitInside({2560, 1600}, {2560, 1440}) == SceneResolution::Size{2304, 1440}));
+        assert((SceneResolution::FitInside({3840, 2160}, {2560, 1440}) == SceneResolution::Size{2560, 1440}));
+        assert((SceneResolution::FitInside({1920, 1440}, {5120, 1440}) == SceneResolution::Size{1920, 1440}));
+        std::puts("Scene targets: 4K Performance / 1620p Quality & FitInside 4:3/16:10 regression PASS");
     }
 
     // ButtonPrompts UI Super-Resolution VRAM cap, deletion sync, and toggle-off reclamation tests.
