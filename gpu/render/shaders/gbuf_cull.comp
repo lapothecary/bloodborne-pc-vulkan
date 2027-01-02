@@ -406,9 +406,9 @@ bool IsAabbOccludedByHiZ(vec3 bmin, vec3 bmax) {
     return true;
 }
 
-void EmitPhase1SortPair(uint bucket, float d2, bool no_real_dol, uint packed_vis, uint index_count,
-                        uint lod_level, bool write_stats) {
-    const uint draw_idx = atomicAdd(draw_counts[kOffP1Draws + bucket], 1u);
+void EmitSortPair(uint bucket, uint count_base, uint idx_base, float d2, bool no_real_dol,
+                  uint packed_vis, uint index_count, uint lod_level, bool write_stats) {
+    const uint draw_idx = atomicAdd(draw_counts[count_base + bucket], 1u);
     if (draw_idx >= view.max_draws_per_bucket) {
         return;
     }
@@ -421,27 +421,6 @@ void EmitPhase1SortPair(uint bucket, float d2, bool no_real_dol, uint packed_vis
     const uint base_key = isnan(d2) ? 0x7F7FFFFEu : min(floatBitsToUint(d2_safe), 0x7F7FFFFEu);
     const uint dist_key = (base_key >> 1u) | (no_real_dol ? 0x80000000u : 0u);
     sort_pairs[out_slot] = uvec2(dist_key, packed_vis);
-    if (write_stats) {
-        atomicAdd(draw_counts[kOffP1Indices + bucket], index_count);
-        atomicAdd(draw_counts[kOffLod0Draws + min(lod_level, 2u)], 1u);
-    }
-}
-
-void EmitDraw(uint bucket, uint count_base, uint idx_base, uint index_count, uint first_index,
-              int vertex_offset, uint packed_vis, uint lod_level, bool write_stats) {
-    const uint draw_idx = atomicAdd(draw_counts[count_base + bucket], 1u);
-    if (draw_idx >= view.max_draws_per_bucket) {
-        return;
-    }
-    const uint out_slot = bucket * pc.max_draws_per_bucket + draw_idx;
-    GpuIndirectDrawCmd cmd;
-    cmd.index_count = index_count;
-    cmd.instance_count = 1u;
-    cmd.first_index = first_index;
-    cmd.vertex_offset = vertex_offset;
-    cmd.first_instance = out_slot;
-    indirect_cmds[out_slot] = cmd;
-    visible_inst_ids[out_slot] = packed_vis;
     if (write_stats) {
         atomicAdd(draw_counts[idx_base + bucket], index_count);
         atomicAdd(draw_counts[kOffLod0Draws + min(lod_level, 2u)], 1u);
@@ -470,13 +449,11 @@ void main() {
         const bool no_real_dol = (instances[inst_id].flags & kInstFlagNoRealDol) != 0u;
         const uint mflags = meshes_hot[mesh_id].flags_lod_bucket & 0xFFFFu;
         const uint index_count = meshes_hot[mesh_id].index_count;
-        const uint first_index = meshes_hot[mesh_id].mega_ib_first_idx;
-        const int vertex_offset = meshes_hot[mesh_id].vertex_offset;
         const uint pso_bkt = meshes_cold[mesh_id].pso_bucket_id;
         const float d2 = ComputeClosestAabbDistSq(bmin, bmax);
         const uint bucket = ComputeGbufBucket(mflags, pso_bkt, d2, no_real_dol);
-        EmitDraw(bucket, kOffP2Draws, kOffP2Indices, index_count, first_index, vertex_offset,
-                 packed_vis, lod_level, write_stats);
+        EmitSortPair(bucket, kOffP2Draws, kOffP2Indices, d2, no_real_dol, packed_vis, index_count,
+                     lod_level, write_stats);
         if (write_stats) {
             atomicAdd(draw_counts[kOffP2RescDraws], 1u);
             atomicAdd(draw_counts[kOffP2RescIndices], index_count);
@@ -617,5 +594,6 @@ void main() {
     const float d2 = ComputeClosestAabbDistSq(bmin, bmax);
     const bool no_real_dol = (inst_flags & kInstFlagNoRealDol) != 0u;
     const uint bucket = ComputeGbufBucket(mflags, pso_bkt, d2, no_real_dol);
-    EmitPhase1SortPair(bucket, d2, no_real_dol, packed_vis, index_count, lod_level, write_stats);
+    EmitSortPair(bucket, kOffP1Draws, kOffP1Indices, d2, no_real_dol, packed_vis, index_count,
+                 lod_level, write_stats);
 }

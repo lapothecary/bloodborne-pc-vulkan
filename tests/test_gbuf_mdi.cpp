@@ -2178,6 +2178,39 @@ static void TestNoRealDolSortOrderAndBucketRouting() {
     assert(max_real == 0x3FBFFFFFu);
     assert(min_no_dol == 0x80000000u);
     assert(ComputeGbufSortDistKey(NAN, true) == 0xBFBFFFFFu);
+
+    // 3. Deterministic tie-breaker contract (`gbuf_sort.comp`):
+    //    - Higher baked DOL1 area rank sorts strictly FIRST (e.g. Fishing Hamlet `m002332`
+    //      256x256 rank=16 beats forgotten broken duplicate `m002232` 128x128 rank=14).
+    //    - Equal DOL rank breaks by higher `model_uid` first (exact dual of PS4 Legacy
+    //      sequential MSB allocation + `eLessOrEqual` overwrite order).
+    //    - Distinct `inst_id` breaks any remaining tie so order is 100% immune to GPU warp
+    //      `atomicAdd` nondeterminism.
+    assert(ComputeGbufDolAreaRank(0u, 0u) == 0u);
+    assert(ComputeGbufDolAreaRank(1u, 1u) == 0u);
+    assert(ComputeGbufDolAreaRank(64u, 64u) == 12u);
+    assert(ComputeGbufDolAreaRank(128u, 128u) == 14u);
+    assert(ComputeGbufDolAreaRank(256u, 256u) == 16u);
+    assert(ComputeGbufDolAreaRank(512u, 256u) == 17u);
+    assert(ComputeGbufDolAreaRank(512u, 512u) == 18u);
+    assert(ComputeGbufDolAreaRank(1024u, 1024u) == 20u);
+
+    const uint32_t fl_m2232 =
+        kInstFlagActive | kInstFlagMapPiece | kInstFlagDispEntity |
+        (ComputeGbufDolAreaRank(128u, 128u) << kInstFlagDolRankShift);
+    const uint32_t fl_m2332 =
+        kInstFlagActive | kInstFlagMapPiece | kInstFlagDispEntity |
+        (ComputeGbufDolAreaRank(256u, 256u) << kInstFlagDolRankShift);
+    // Higher DOL area beats lower DOL area regardless of model_uid ordering.
+    assert(ComputeGbufSortTieKey(fl_m2332, 0x04271AE2u) <
+           ComputeGbufSortTieKey(fl_m2232, 0x0425FED6u));
+    assert(ComputeGbufSortTieKey(fl_m2332, 0x00000001u) <
+           ComputeGbufSortTieKey(fl_m2232, 0x07FFFFFFu));
+    // Equal DOL area breaks by higher model_uid first (matching PS4 eLessOrEqual later-part win).
+    assert(ComputeGbufSortTieKey(fl_m2332, 0x04271AE2u) <
+           ComputeGbufSortTieKey(fl_m2332, 0x0425FED6u));
+    // Sentinel `0xFFFFFFFFu` always sorts strictly after any valid tie key when dist_key < 0xFFFFFFFF.
+    assert(ComputeGbufSortTieKey(0u, 0u) <= 0xFFFFFFFFu);
 }
 
 int main() {

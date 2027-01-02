@@ -630,6 +630,40 @@ inline constexpr uint32_t kGbufCullFlagSkipPhase2 = 1u << 5; // Stationary Hi-Z:
     return (base_key >> 1u) | (no_real_dol ? 0x80000000u : 0u);
 }
 
+inline constexpr uint32_t kInstFlagDolRankShift = 8u;
+inline constexpr uint32_t kInstFlagDolRankMask = 0x1Fu << kInstFlagDolRankShift;
+
+/// Monotonic log2(width * height) rank in [0..31] for baked DOL1 lightmaps:
+///   0 = missing / 1x1 placeholder (`area <= 1`), 12 = 64x64, 14 = 128x128, 16 = 256x256,
+///   18 = 512x512, 20 = 1024x1024. Used as the primary tie-breaker in `gbuf_sort.comp` when
+///   two coplanar draws share an identical closest-AABB distance (e.g. Fishing Hamlet
+///   `m002332` 256x256 vs forgotten broken duplicate `m002232` 128x128).
+[[nodiscard]] constexpr uint32_t ComputeGbufDolAreaRank(uint32_t width,
+                                                        uint32_t height) noexcept {
+    const uint64_t area = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    if (area <= 1u) {
+        return 0u;
+    }
+    uint32_t rank = 0u;
+    uint64_t v = area;
+    while (v > 1u && rank < 31u) {
+        v >>= 1u;
+        ++rank;
+    }
+    return rank;
+}
+
+/// Exact 1:1 CPU mirror of `gbuf_sort.comp::ComputeTieKey`:
+///   - bits [31..27]: `31 - dol_rank` (higher baked DOL resolution sorts strictly FIRST under `eLess`)
+///   - bits [26..0]:  `(~model_uid) & 0x07FFFFFFu` (higher `model_uid` / later MSB part sorts
+///                    FIRST under `eLess`, matching PS4 Legacy `eLessOrEqual` overwrite order)
+[[nodiscard]] constexpr uint32_t ComputeGbufSortTieKey(uint32_t inst_flags,
+                                                       uint32_t model_uid) noexcept {
+    const uint32_t inv_dol_rank = 31u - ((inst_flags >> kInstFlagDolRankShift) & 31u);
+    const uint32_t inv_model_uid = (~model_uid) & 0x07FFFFFFu;
+    return (inv_dol_rank << 27u) | inv_model_uid;
+}
+
 [[nodiscard]] constexpr uint8_t ComputeGbufMdiBucket(bool is_u32_index, uint8_t pso_bucket_id,
                                                      bool is_cull_none, bool is_near) noexcept {
     return ComputeGbufMdiBucketBanded(is_u32_index, pso_bucket_id, is_cull_none,
