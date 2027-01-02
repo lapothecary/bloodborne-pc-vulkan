@@ -2,7 +2,7 @@
 // Stage PT-2C (v1.3.9-beta): Unit, SPIR-V Validation & Live Vulkan GPU Self-Test for
 // `VkRtRestirDiPass` (Spatiotemporal ReSTIR Direct Illumination):
 //   1. Pure-CPU ABI & math tests:
-//        - `GpuRestirDiReservoir` (32 B), `RtRestirDiUbo` (288 B), `RtRestirDiAtrousPush` (16 B),
+//        - `GpuRestirDiReservoir` (32 B), `RtRestirDiUbo` (304 B), `RtRestirDiAtrousPush` (16 B),
 //          `RtRestirDiCompPush` (32 B).
 //        - `ParseRtRestirDiEnvOverride`, `ClampRtRestirDiIntensity`, `PackRestirDiMeta`.
 //        - `ComputeRtRestirDiVramBytes(2560, 1440) <= 96 MiB` budget guard.
@@ -45,7 +45,7 @@ using namespace Vulkan;
 static void TestPureCpuContracts() {
     static_assert(sizeof(GpuRestirDiReservoir) == 32u);
     static_assert(alignof(GpuRestirDiReservoir) == 16u);
-    static_assert(sizeof(RtRestirDiUbo) == 288u);
+    static_assert(sizeof(RtRestirDiUbo) == 304u);
     static_assert(alignof(RtRestirDiUbo) == 16u);
     static_assert(sizeof(RtRestirDiAtrousPush) == 16u);
     static_assert(sizeof(RtRestirDiCompPush) == 32u);

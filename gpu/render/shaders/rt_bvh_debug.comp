@@ -320,7 +320,9 @@ void main() {
             // Mode 3: Alpha-Cutout & RtInstanceMask breakdown
             const uint mask_bits = m.mask_and_alpha & 0xFFu;
             vec3 mask_col = vec3(0.70, 0.70, 0.70);
-            if ((mask_bits & RT_MASK_SKINNED) != 0u) {
+            if ((mask_bits & RT_MASK_PLAYER) != 0u) {
+                mask_col = vec3(0.10, 0.90, 1.00); // Cyan: Local Player Body/Cloth/Weapons (#33)
+            } else if ((mask_bits & RT_MASK_SKINNED) != 0u) {
                 mask_col = vec3(1.00, 0.72, 0.10); // Gold: Dynamic Skinned BLAS
             } else if ((mask_bits & RT_MASK_DYNAMIC_PROP) != 0u) {
                 mask_col = vec3(0.95, 0.22, 0.85); // Magenta-Pink: Rigid/Dynamic Prop
@@ -429,6 +431,10 @@ void main() {
                     // preserve true hue (amber candles / cyan Bath / lilac headstones) without bloom blowout
                     const float hot_core = pow(ndv_s, 3.0) * 0.32;
                     fire_overlay = norm_col * (0.88 - 0.18 * fresnel) + vec3(hot_core);
+                    fire_alpha = 0.78 + 0.20 * fresnel;
+                } else if (src_tag == 5u) {
+                    // Compact dynamic chr/cloth/obj emissive mesh sphere (wheelchair lantern, etc.)
+                    fire_overlay = mix(norm_col * 0.90, vec3(0.18, 1.00, 0.72), 0.18 + 0.55 * fresnel);
                     fire_alpha = 0.78 + 0.20 * fresnel;
                 } else {
                     const vec3 rim = (src_tag == 2u) ? vec3(0.25, 0.95, 1.0) : vec3(1.0, 0.82, 0.22);

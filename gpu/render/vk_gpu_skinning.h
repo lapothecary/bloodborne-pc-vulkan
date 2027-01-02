@@ -114,6 +114,7 @@ struct GpuSkinRtClothCpuDraw {
     u8 has_uv{0u};
     u8 uv_is_pair{0u};
     u8 from_main{0u};
+    u8 is_player{0u};
     float world_row0[4]{1.0f, 0.0f, 0.0f, 0.0f};
     float world_row1[4]{0.0f, 1.0f, 0.0f, 0.0f};
     float world_row2[4]{0.0f, 0.0f, 1.0f, 0.0f};
@@ -146,6 +147,7 @@ struct GpuSkinRtRigidCpuDraw {
     u8 uv_is_pair{0u};
     u8 uv_stream1{0u};
     u8 from_main{0u};
+    u8 is_player{0u};
     float world_row0[4]{1.0f, 0.0f, 0.0f, 0.0f};
     float world_row1[4]{0.0f, 1.0f, 0.0f, 0.0f};
     float world_row2[4]{0.0f, 0.0f, 1.0f, 0.0f};
@@ -169,6 +171,7 @@ struct GpuSkinGbufCpuCandidate {
     float dither_scale{0.0f};
     float blood_amount{0.0f};
     float inst_alpha{1.0f};
+    float emissive_glow_scale{0.0f}; ///< PT-2B: extracted `g_GlowScale` for dynamic Emi materials
     u32 mat_flags{0u};
     u32 info8c{0u};
     u32 vfmt_meta{0u};
@@ -177,6 +180,7 @@ struct GpuSkinGbufCpuCandidate {
     u8 stencil_ref{0x09u};
     u8 cull_none{0u};
     u8 obs_flags{0u};   ///< b0=cm_spx b1=blood_nz b2=tex_ovr b3=param_ovr b4=mod_lst
+    u8 is_emissive{0u}; ///< 1 = non-ghost Emi SPX / `g_EmissiveTexture` in slot 10 (PT-2B)
     char spx_name[48]{};
 };
 
@@ -703,6 +707,8 @@ public:
         u8 is_cutout{0u};
         u8 cull_none{0u};
         u8 is_dynamic_prop{0u}; ///< 1 = multi-bone rigid `<Obj>` (`RtInstanceMask::DynamicProp`)
+        u8 is_player{0u};       ///< 1 = local PlayerIns body/weapon (`RtInstanceMask::Player`, #33)
+        u8 is_emissive{0u};     ///< 1 = dynamic Emi material (`kRtMetaFlagEmissive`, PT-2B)
     };
 
     /// Stage 2B: Resolved CPU-simulated `ClothXPBD` draw ready for Dynamic BLAS Refit (`eUpdate`).
@@ -729,6 +735,8 @@ public:
         u8 has_nrm{0u};
         u8 has_uv{0u};
         u8 uv_is_pair{0u};
+        u8 is_player{0u}; ///< 1 = local PlayerIns cloth (`RtInstanceMask::Player`, #33)
+        u8 is_emissive{0u}; ///< 1 = dynamic cloth Emi material (`kRtMetaFlagEmissive`, PT-2B)
         float world_row0[4]{1.0f, 0.0f, 0.0f, 0.0f};
         float world_row1[4]{0.0f, 1.0f, 0.0f, 0.0f};
         float world_row2[4]{0.0f, 0.0f, 1.0f, 0.0f};
@@ -757,6 +765,8 @@ public:
         u8 has_uv{0u};
         u8 uv_is_pair{0u};
         u8 uv_stream1{0u};
+        u8 is_player{0u}; ///< 1 = local PlayerIns rigid weapon/attire (`RtInstanceMask::Player`, #33)
+        u8 is_emissive{0u}; ///< 1 = dynamic rigid `<Obj>` Emi material (`kRtMetaFlagEmissive`, PT-2B)
         float world_row0[4]{1.0f, 0.0f, 0.0f, 0.0f};
         float world_row1[4]{0.0f, 1.0f, 0.0f, 0.0f};
         float world_row2[4]{0.0f, 0.0f, 1.0f, 0.0f};
@@ -1076,6 +1086,7 @@ private:
         u64 first_seen_frame{0u};
         u64 last_used_frame{0u};
         u64 retired_unlisted_frame{0u}; ///< Step 3.2E: non-zero during 4-frame Phase 1 tombstone
+        u8 is_emissive{0u};
     };
     std::unordered_map<u64, CachedGbufMaterial> gbuf_mat_cache_;
     std::vector<u32> scratch_retired_skin_mat_ids_;

@@ -26,6 +26,7 @@ namespace Vulkan {
 
 inline constexpr u32 kMaxRtEmissiveLights = 8192u;
 inline constexpr u32 kMaxRtEmissiveFireLights = 256u;
+inline constexpr u32 kMaxRtEmissiveDynSpheres = 64u; ///< Dynamic chr/cloth/obj compact mesh spheres
 inline constexpr u32 kMaxRtEmissiveMeshJobs = 512u;
 inline constexpr float kRtEmissiveExtractRadiusM = 96.0f;
 inline constexpr float kRtEmissiveMinLuma = 0.03f;
@@ -42,6 +43,7 @@ inline constexpr u32 kRtEmissiveSourceFirePlume = 1u;
 inline constexpr u32 kRtEmissiveSourceTorch = 2u;
 inline constexpr u32 kRtEmissiveSourceVfxGlow = 3u;  ///< 2-MRT bloom VFX (candles, headstone glow, magic)
 inline constexpr u32 kRtEmissiveSourceBtlDebug = 4u; ///< Mode 6 debug overlay only (flux=0 -> excluded from CDF)
+inline constexpr u32 kRtEmissiveSourceDynMesh = 5u;  ///< Compact dynamic chr/cloth/obj emissive mesh sphere
 
 [[nodiscard]] constexpr u32 PackRtEmissiveFlags(bool is_sphere, u32 source_kind,
                                                 bool two_sided = false) noexcept {

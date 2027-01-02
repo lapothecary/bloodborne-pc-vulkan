@@ -490,6 +490,12 @@ static_assert(offsetof(gx_direct_vk::LocalShadowTimeSliceInfo, player_disp_entit
 static_assert(offsetof(gx_direct_vk::LocalShadowTimeSliceInfo, npc_lanterns) ==
                   offsetof(BbGuestHooks::LocalShadowTimeSliceInfo, npc_lanterns),
               "LocalShadowTimeSliceInfo npc_lanterns offset mismatch");
+static_assert(offsetof(gx_direct_vk::LocalShadowTimeSliceInfo, player_extra_disp_count) ==
+                  offsetof(BbGuestHooks::LocalShadowTimeSliceInfo, player_extra_disp_count),
+              "LocalShadowTimeSliceInfo player_extra_disp_count offset mismatch");
+static_assert(offsetof(gx_direct_vk::LocalShadowTimeSliceInfo, player_extra_disp_entities) ==
+                  offsetof(BbGuestHooks::LocalShadowTimeSliceInfo, player_extra_disp_entities),
+              "LocalShadowTimeSliceInfo player_extra_disp_entities offset mismatch");
 
 void GX_SYSV_ABI bb_direct_vk_local_shadow_timeslice_info(void* out_pod) noexcept {
     if (!out_pod) {

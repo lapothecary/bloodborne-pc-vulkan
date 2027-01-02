@@ -1146,6 +1146,23 @@ inline constexpr uint32_t kLocalShadowFlagForceLegacyMdi = 1u << 3;
 inline constexpr uint32_t kLocalShadowFlagHasPlayerLantern = 1u << 4;
 
 inline constexpr uint32_t kMaxNpcLanternCarriers = 4u;
+inline constexpr uint32_t kMaxPlayerLanternExtraDispEntities = 24u;
+
+[[nodiscard]] inline constexpr bool MatchesExtraCarrierDispEntity(
+    uint64_t entityAddr, const uint64_t* extraDispEntities, uint32_t extraCount) noexcept {
+    if (entityAddr == 0ULL || extraDispEntities == nullptr) {
+        return false;
+    }
+    const uint32_t cnt = (extraCount <= kMaxPlayerLanternExtraDispEntities)
+                             ? extraCount
+                             : kMaxPlayerLanternExtraDispEntities;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (extraDispEntities[i] == entityAddr) {
+            return true;
+        }
+    }
+    return false;
+}
 
 inline constexpr float kHandLanternFaceMatchRadiusM = 0.35f;
 inline constexpr float kHandLanternPlayerMaxHorizM = 0.55f;

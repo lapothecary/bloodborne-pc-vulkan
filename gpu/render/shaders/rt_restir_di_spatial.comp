@@ -47,6 +47,7 @@ layout(set = 0, binding = 1, std140) uniform RtRestirDiUbo {
     uvec4 cluster_params;
     vec4 cluster_depth;
     vec4 tunings;
+    vec4 player_lantern_pos;
 } u;
 
 layout(set = 0, binding = 2) uniform texture2D tex_depth;
@@ -86,7 +87,8 @@ vec3 reconstruct_pos_from_uv_z(vec2 uv, float z) {
 
 // Fast hardware-only opaque confirmation ray: eliminates any-hit Bindless roundtrips and
 // slashes VGPRs in Spatial Reuse (initial Pass 1 already handles alpha-cutout foliage/fences).
-bool trace_confirm_visibility(vec3 origin, vec3 target_pos, float r_core, bool is_mesh_tri) {
+bool trace_confirm_visibility(vec3 origin, vec3 target_pos, float r_core, bool is_mesh_tri,
+                              bool skip_player) {
     if ((u.ctrl0.x & kUboFlagSkipRayQuery) != 0u) {
         return true;
     }
@@ -104,10 +106,14 @@ bool trace_confirm_visibility(vec3 origin, vec3 target_pos, float r_core, bool i
         return true;
     }
     const vec3 dir = delta / dist;
+    const uint cfm_mask =
+        skip_player
+            ? (RT_MASK_STATIC_OPAQUE | RT_MASK_SKINNED | RT_MASK_DYNAMIC_PROP)
+            : (RT_MASK_STATIC_OPAQUE | RT_MASK_SKINNED | RT_MASK_DYNAMIC_PROP | RT_MASK_PLAYER);
     rayQueryEXT rq;
     rayQueryInitializeEXT(
         rq, u_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
-        RT_MASK_STATIC_OPAQUE | RT_MASK_SKINNED | RT_MASK_DYNAMIC_PROP,
+        cfm_mask,
         origin, t_min, dir, t_max);
     rayQueryProceedEXT(rq);
     return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
@@ -276,7 +282,8 @@ void main() {
                     bool same_vis_emitter = false;
                     if ((R_c.s.flags & kSampleFlagValid) != 0u && R_c.W > 0.0 &&
                         (((R_out.s.flags ^ R_c.s.flags) &
-                          (kSampleFlagIsBtl | kSampleFlagMeshTri)) == 0u)) {
+                          (kSampleFlagIsBtl | kSampleFlagMeshTri | kSampleFlagHandLantern)) ==
+                         0u)) {
                         const vec3 dp = R_out.s.pos_ws - R_c.s.pos_ws;
                         const float thr = max(R_c.s.r_core * 2.2, 0.28);
                         same_vis_emitter = (dot(dp, dp) <= thr * thr);
@@ -285,9 +292,10 @@ void main() {
                         const float surf_bias = clamp(z_c * 0.0028 + 0.016, 0.016, 0.10);
                         const vec3 ray_orig = P_ws + N_ws * surf_bias;
                         const bool is_mesh = (R_out.s.flags & kSampleFlagMeshTri) != 0u;
+                        const bool skip_player = (R_out.s.flags & kSampleFlagHandLantern) != 0u;
                         loc_confirm = 1u;
                         vis = trace_confirm_visibility(ray_orig, R_out.s.pos_ws, R_out.s.r_core,
-                                                       is_mesh);
+                                                       is_mesh, skip_player);
                     }
                 }
                 if (vis) {

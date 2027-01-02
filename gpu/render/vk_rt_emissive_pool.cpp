@@ -801,7 +801,7 @@ bool VkRtEmissivePool::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
     ext_pc.cam_pos_radius[2] = cam_eye[2];
     ext_pc.cam_pos_radius[3] = kRtEmissiveExtractRadiusM;
     ext_pc.job_count = job_count;
-    ext_pc.max_mesh_lights = kMaxRtEmissiveLights - fire_count;
+    ext_pc.max_mesh_lights = kMaxRtEmissiveLights - fire_count - kMaxRtEmissiveDynSpheres;
     ext_pc.flags = has_bindless ? 1u : 0u;
     ext_pc.min_luma = kRtEmissiveMinLuma;
 

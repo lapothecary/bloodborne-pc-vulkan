@@ -48,6 +48,7 @@
 #include "render/vk_obj_vel_cull.h"
 #include "render/vk_gpu_profiler.h"
 #include "shader/resource.h"
+#include "shim/bbport_guest_hooks.h"
 #include "shim/bbport_portrait_remaster.h"
 #include "shim/bbport_settings.h"
 #include "textures/image.h"
@@ -1214,6 +1215,8 @@ void CollectRtModelDrawCpu1(const void* entity_id, const u8* model_res, const u8
                         wr0, wr1, wr2);
                 }
                 const u64 mhash = extract_rt_mat();
+                const u8 is_player_ent =
+                    BbGuestHooks::IsLocalPlayerModelIns(reinterpret_cast<u64>(entity_id)) ? 1u : 0u;
                 u64 ekey_h = reinterpret_cast<u64>(entity_id) * 0x9e3779b97f4a7c15ULL;
                 ekey_h ^= reinterpret_cast<u64>(model_res) * 0xbf58476d1ce4e5b9ULL;
                 ekey_h ^= static_cast<u64>(m) * 0x94d049bb133111ebULL;
@@ -1246,6 +1249,7 @@ void CollectRtModelDrawCpu1(const void* entity_id, const u8* model_res, const u8
                     cd.has_uv = static_cast<u8>(rv.gbuf.has_uv ? 1u : 0u);
                     cd.uv_is_pair = static_cast<u8>(rv.gbuf.uv_is_pair ? 1u : 0u);
                     cd.from_main = static_cast<u8>(is_main ? 1u : 0u);
+                    cd.is_player = is_player_ent;
                     std::memcpy(cd.world_row0, wr0, 16u);
                     std::memcpy(cd.world_row1, wr1, 16u);
                     std::memcpy(cd.world_row2, wr2, 16u);
@@ -1410,6 +1414,8 @@ void CollectRtModelDrawCpu1(const void* entity_id, const u8* model_res, const u8
             continue;
         }
         const u64 mhash = extract_rt_mat();
+        const u8 is_player_ent =
+            BbGuestHooks::IsLocalPlayerModelIns(reinterpret_cast<u64>(entity_id)) ? 1u : 0u;
         for (u32 si = 0u; si < ib_matched; ++si) {
             GpuSkinRtRigidCpuDraw rd{};
             rd.vb0_va = vb0_va;
@@ -1437,6 +1443,7 @@ void CollectRtModelDrawCpu1(const void* entity_id, const u8* model_res, const u8
             rd.uv_is_pair = static_cast<u8>(rv.gbuf.uv_is_pair ? 1u : 0u);
             rd.uv_stream1 = static_cast<u8>(rv.gbuf.uv_stream1 ? 1u : 0u);
             rd.from_main = static_cast<u8>(is_main ? 1u : 0u);
+            rd.is_player = is_player_ent;
             std::memcpy(rd.world_row0, wr0, 16u);
             std::memcpy(rd.world_row1, wr1, 16u);
             std::memcpy(rd.world_row2, wr2, 16u);
@@ -1697,6 +1704,12 @@ template <std::size_t N>
         if (U16EqualsAsciiSkin(sem_name, "g_DetailBumpmapTexture")) {
             return static_cast<int>(kMatTexDetailBump);
         }
+        if (U16EqualsAsciiSkin(sem_name, "g_EmissiveTexture")) {
+            return static_cast<int>(kMatTexEmissive);
+        }
+        if (U16EqualsAsciiSkin(sem_name, "g_EmissiveTexture2")) {
+            return static_cast<int>(kMatTexLightmapDol2);
+        }
         return -1;
     }
     switch (tex_type) {
@@ -1737,6 +1750,7 @@ void ExtractSkinnedGbufMaterialCpu1(const u8* resolved_mat, const u8* flver_mat,
     mix64(out.cull_none);
 
     // 1. Extract texture VAs, sRGB mask, UV scales, wrap modes & forward raw 8-dword T#s to Bindless.
+    bool has_emissive_tex = false;
     if (IsSaneGuestPtr(resolved_mat) && ge_image_base != 0ULL) {
         const u8* base =
             *reinterpret_cast<const u8* const*>(resolved_mat + kResolvedMatTexBeginOffset);
@@ -1796,6 +1810,9 @@ void ExtractSkinnedGbufMaterialCpu1(const u8* resolved_mat, const u8* flver_mat,
                         if (scale_ok) { out.uv_scale23[2] = sx; out.uv_scale23[3] = sy; }
                     } else if (dst_idx == 9) {
                         set_group_wrap(2u, true);
+                    } else if (dst_idx == static_cast<int>(kMatTexEmissive)) {
+                        set_group_wrap(3u, true);
+                        has_emissive_tex = true;
                     }
 
                     const u8* tex_wrap = nullptr;
@@ -1869,7 +1886,8 @@ void ExtractSkinnedGbufMaterialCpu1(const u8* resolved_mat, const u8* flver_mat,
     }
 
     // 2. Evaluate static `flverMat` CB constants (`diff`, `spec`, `gloss`, `alpha_ref`, `dither`,
-    //    `alpha_pass`, and `blood_amount = evalCb[24]`).
+    //    `alpha_pass`, `blood_amount = evalCb[24]`, and `g_GlowScale` for PT-2B emissives).
+    float extracted_glow_scale = 0.0f;
     if (IsSaneGuestPtr(flver_mat)) {
         const u8* cb_state =
             *reinterpret_cast<const u8* const*>(flver_mat + kFlverMatCbStatePtrOffset);
@@ -1902,6 +1920,36 @@ void ExtractSkinnedGbufMaterialCpu1(const u8* resolved_mat, const u8* flver_mat,
                                 const auto* vtbl = *reinterpret_cast<const u64* const*>(param);
                                 if (!IsSaneGuestPtr(vtbl)) continue;
                                 const u64 vfn10 = vtbl[2];
+                                // Sealed (`boot.bin` 0x1d55889): `param + 0x08` -> `nameDesc` ->
+                                // `+0x00` UTF-16LE parameter name (`g_GlowScale`).
+                                const auto* name_desc =
+                                    *reinterpret_cast<const u8* const*>(param + 0x08u);
+                                if (IsSaneGuestPtr(name_desc)) {
+                                    const char16_t* p_name =
+                                        *reinterpret_cast<const char16_t* const*>(name_desc);
+                                    if (IsSaneGuestPtr(p_name) &&
+                                        U16EqualsAsciiSkin(p_name, "g_GlowScale")) {
+                                        const auto* gv = reinterpret_cast<const float*>(
+                                            param + kMatParamValueVec4Offset);
+                                        if (std::isfinite(gv[0]) && std::isfinite(gv[1]) &&
+                                            std::isfinite(gv[2])) {
+                                            const float rgb_lum =
+                                                0.2126f * gv[0] + 0.7152f * gv[1] + 0.0722f * gv[2];
+                                            float mult = 1.0f;
+                                            if (vfn10 == vfn_scaled) {
+                                                const float sc = *reinterpret_cast<const float*>(
+                                                    param + kMatParamColorScaleOffset);
+                                                mult = (std::isfinite(sc) && sc > 0.0f) ? sc : 1.0f;
+                                            } else if (std::isfinite(gv[3]) && gv[3] > 0.0f) {
+                                                mult = gv[3];
+                                            }
+                                            const float gs = rgb_lum * mult;
+                                            if (std::isfinite(gs) && gs > 0.05f) {
+                                                extracted_glow_scale = std::min(gs, 8.0f);
+                                            }
+                                        }
+                                    }
+                                }
                                 if (vfn10 == vfn_scaled) {
                                     const u32 reg_idx = *reinterpret_cast<const u32*>(
                                         param + kMatParamRegIndexOffset);
@@ -2019,6 +2067,13 @@ void ExtractSkinnedGbufMaterialCpu1(const u8* resolved_mat, const u8* flver_mat,
         }
     }
 
+    const bool spx_has_emi = (std::strstr(out.spx_name, "Emi") != nullptr);
+    const bool spx_is_ghost = (std::strstr(out.spx_name, "Ghost") != nullptr);
+    if (!spx_is_ghost && (has_emissive_tex || spx_has_emi)) {
+        out.is_emissive = 1u;
+        out.emissive_glow_scale = (extracted_glow_scale > 0.05f) ? extracted_glow_scale : 1.0f;
+    }
+
     for (u32 i = 0u; i < kMatTexSlotCount; ++i) {
         mix64(out.tex_guest_addrs[i]);
     }
@@ -2036,6 +2091,10 @@ void ExtractSkinnedGbufMaterialCpu1(const u8* resolved_mat, const u8* flver_mat,
     mix_f32(out.gloss_scale);
     mix_f32(out.alpha_ref);
     mix_f32(out.dither_scale);
+    if (out.is_emissive != 0u) {
+        mix64(0xE115517EULL);
+        mix_f32(out.emissive_glow_scale);
+    }
     h ^= h >> 33u;
     h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33u;
@@ -6003,12 +6062,14 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
     active_rt_rigid_.clear();
     active_rt_direct_erase_gen_ = 0u;
     if (rt_capture_enabled_) {
-        auto lookup_rt_mat = [&](u64 mat_key_hash) noexcept -> u32 {
+        auto lookup_rt_mat = [&](u64 mat_key_hash, u8& out_is_emissive) noexcept -> u32 {
+            out_is_emissive = 0u;
             if (mat_key_hash == 0ULL) {
                 return 0u;
             }
             if (auto mit = gbuf_mat_cache_.find(mat_key_hash); mit != gbuf_mat_cache_.end()) {
                 mit->second.last_used_frame = skin_frame_idx_;
+                out_is_emissive = mit->second.is_emissive;
                 return mit->second.bindless_mat_id;
             }
             return 0u;
@@ -6026,8 +6087,8 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
             return h ^ (h >> 27u);
         };
         auto emit_rt = [&](u32 task_idx, u64 ib_va, u32 ib_bytes, u32 first_index, u32 index_count,
-                           u8 is_u32, u8 is_cutout, u8 cull_none, u32 mat_id, u32 vfmt_meta,
-                           u32 strides_packed, u8 is_dynamic_prop) {
+                           u8 is_u32, u8 is_cutout, u8 cull_none, u32 mat_id, u8 is_emissive,
+                           u32 vfmt_meta, u32 strides_packed, u8 is_dynamic_prop) {
             if (task_idx >= task_vtx_offsets.size() || index_count < 3u) {
                 return;
             }
@@ -6061,16 +6122,22 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
             d.is_cutout = is_cutout;
             d.cull_none = cull_none;
             d.is_dynamic_prop = is_dynamic_prop;
+            d.is_player =
+                BbGuestHooks::IsLocalPlayerModelIns(snap.tasks[task_idx].key.model_ins_ptr)
+                    ? 1u
+                    : 0u;
+            d.is_emissive = is_emissive;
             active_rt_skinned_.push_back(d);
         };
 
         // 1. G-Buffer MDI skinned draws (full Bindless material + cutout + UV0).
         for (const GpuSkinGbufCpuDraw& gd : snap.gbuf_draws) {
+            u8 is_em = 0u;
+            const u32 mid = lookup_rt_mat(gd.mat_key_hash, is_em);
             emit_rt(gd.task_idx, gd.ib_va, gd.ib_bytes, gd.first_index, gd.index_count, gd.is_u32,
                     static_cast<u8>(gd.bucket == static_cast<u8>(GpuSkinGbufBucket::CutoutIbl) ? 1u
                                                                                                 : 0u),
-                    gd.cull_none, lookup_rt_mat(gd.mat_key_hash), gd.vfmt_meta, gd.strides_packed,
-                    0u);
+                    gd.cull_none, mid, is_em, gd.vfmt_meta, gd.strides_packed, 0u);
         }
         // 2. Stage 2B RT extra draws (Main Scene first, then 360-degree Shadow): SSS skin/face,
         //    Hair cutout, `_Df` armor, seated Lady Maria, crucified beast, multi-bone rigid `<Obj>`.
@@ -6078,9 +6145,11 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
             const u8 want_main = (pass_want == 1u) ? 1u : 0u;
             for (const GpuSkinRtExtraCpuDraw& ed : snap.rt_extra_draws) {
                 if (ed.from_main != want_main) continue;
+                u8 is_em = 0u;
+                const u32 mid = lookup_rt_mat(ed.mat_key_hash, is_em);
                 emit_rt(ed.task_idx, ed.ib_va, ed.ib_bytes, ed.first_index, ed.index_count,
-                        ed.is_u32, ed.is_cutout, ed.cull_none, lookup_rt_mat(ed.mat_key_hash),
-                        ed.vfmt_meta, ed.strides_packed, ed.is_dynamic_prop);
+                        ed.is_u32, ed.is_cutout, ed.cull_none, mid, is_em, ed.vfmt_meta,
+                        ed.strides_packed, ed.is_dynamic_prop);
             }
         }
         // 3. Fallback coverage from vel_draws & shadow_draws if anything remained uncaptured.
@@ -6089,12 +6158,13 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
             const u32 vfmt = (ti < snap.tasks.size()) ? snap.tasks[ti].gbuf_vfmt_meta : 0u;
             const u32 str = (ti < snap.tasks.size()) ? snap.tasks[ti].strides_packed : 0u;
             emit_rt(ti, vd.ib_va, vd.ib_bytes, vd.first_index, vd.index_count, vd.is_u32, 0u,
-                    vd.cull_none, 0u, vfmt, str, 0u);
+                    vd.cull_none, 0u, 0u, vfmt, str, 0u);
         }
         for (const GpuSkinShadowCpuDraw& sd : snap.shadow_draws) {
-            const u32 mat_id = (sd.is_cutout != 0u) ? lookup_rt_mat(sd.mat_key_hash) : 0u;
+            u8 is_em = 0u;
+            const u32 mat_id = (sd.is_cutout != 0u) ? lookup_rt_mat(sd.mat_key_hash, is_em) : 0u;
             emit_rt(sd.task_idx, sd.ib_va, sd.ib_bytes, sd.first_index, sd.index_count, sd.is_u32,
-                    sd.is_cutout, sd.cull_none, mat_id, sd.vfmt_meta, sd.strides_packed, 0u);
+                    sd.is_cutout, sd.cull_none, mat_id, is_em, sd.vfmt_meta, sd.strides_packed, 0u);
         }
 
         // 4. Class C: `ClothXPBD` live override VB draws (Main Scene first, deduplicated).
@@ -6143,7 +6213,9 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                     out.first_index = cd.first_index;
                     out.index_count = cd.index_count;
                     out.vertex_count = cd.vertex_count;
-                    out.bindless_mat_id = lookup_rt_mat(cd.mat_key_hash);
+                    u8 cloth_is_em = 0u;
+                    out.bindless_mat_id = lookup_rt_mat(cd.mat_key_hash, cloth_is_em);
+                    out.is_emissive = cloth_is_em;
                     out.vb0_stride = cd.vb0_stride;
                     out.uv_stride = cd.uv_stride;
                     out.pos_off = cd.pos_off;
@@ -6156,6 +6228,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                     out.has_nrm = cd.has_nrm;
                     out.has_uv = (cd.has_uv != 0u && safe_uv_bda != 0ULL) ? 1u : 0u;
                     out.uv_is_pair = cd.uv_is_pair;
+                    out.is_player = cd.is_player;
                     std::memcpy(out.world_row0, cd.world_row0, 16u);
                     std::memcpy(out.world_row1, cd.world_row1, 16u);
                     std::memcpy(out.world_row2, cd.world_row2, 16u);
@@ -6207,7 +6280,9 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                     out.first_index = rd.first_index;
                     out.index_count = rd.index_count;
                     out.vertex_count = rd.vertex_count;
-                    out.bindless_mat_id = lookup_rt_mat(rd.mat_key_hash);
+                    u8 rigid_is_em = 0u;
+                    out.bindless_mat_id = lookup_rt_mat(rd.mat_key_hash, rigid_is_em);
+                    out.is_emissive = rigid_is_em;
                     out.vb0_stride = rd.vb0_stride;
                     out.vb1_stride = rd.vb1_stride;
                     out.pos_off = rd.pos_off;
@@ -6223,6 +6298,7 @@ bool VkGpuSkinningPass::ExecuteCompute(u64 snap_seq,
                         (rd.has_uv != 0u && (rd.uv_stream1 == 0u || safe_vb1_bda != 0ULL)) ? 1u : 0u;
                     out.uv_is_pair = rd.uv_is_pair;
                     out.uv_stream1 = rd.uv_stream1;
+                    out.is_player = rd.is_player;
                     std::memcpy(out.world_row0, rd.world_row0, 16u);
                     std::memcpy(out.world_row1, rd.world_row1, 16u);
                     std::memcpy(out.world_row2, rd.world_row2, 16u);
@@ -6721,7 +6797,8 @@ void VkGpuSkinningPass::WarmupBindlessMaterial(const GpuSkinGbufCpuCandidate& ca
         base.flags = static_cast<u32>(is_cutout ? GbufPsoBucket::AlphaCutout1L
                                                 : GbufPsoBucket::Opaque1Layer) |
                      (is_cutout ? kGpuMatFlagAlphaTest : 0u) |
-                     (cand.cull_none ? kGpuMatFlagCullNone : 0u);
+                     (cand.cull_none ? kGpuMatFlagCullNone : 0u) |
+                     ((cand.is_emissive != 0u) ? kGpuMatFlagEmissive : 0u);
         base.flver_mat_flags = cand.mat_flags;
         base.mat_key_hash = static_cast<u32>(cand.mat_key_hash);
         base.alpha_cutoff = cand.alpha_ref;
@@ -6739,6 +6816,10 @@ void VkGpuSkinningPass::WarmupBindlessMaterial(const GpuSkinGbufCpuCandidate& ca
             base.sampler_slots[i] =
                 static_cast<u16>((cand.sampler_wrap_pack >> (i * 2u)) & 3u);
         }
+        if (cand.is_emissive != 0u) {
+            base.extra_params[0] =
+                (cand.emissive_glow_scale > 0.05f) ? cand.emissive_glow_scale : 1.0f;
+        }
         base.extra_params[3] = cand.dither_scale;
 
         mat_id = bindless_->AcquireMaterial(base, cand.tex_guest_addrs, cand.tex_srgb_mask,
@@ -6746,7 +6827,7 @@ void VkGpuSkinningPass::WarmupBindlessMaterial(const GpuSkinGbufCpuCandidate& ca
         if (mat_id != kBindlessDefaultMaterialSlot) {
             gbuf_mat_cache_.emplace(
                 cand.mat_key_hash,
-                CachedGbufMaterial{mat_id, skin_frame_idx_, skin_frame_idx_, 0u});
+                CachedGbufMaterial{mat_id, skin_frame_idx_, skin_frame_idx_, 0u, cand.is_emissive});
             out_acquired_new = true;
         }
         if (is_gbuf_audit) {
@@ -8834,10 +8915,12 @@ VkGpuSkinningPass::PreparedGbufMdi VkGpuSkinningPass::PrepareGbufMdi(
     const u32 h = render_targets.height;
     ubo.screen_lod_mv[0] = static_cast<float>(w) * 0.5f;
     ubo.screen_lod_mv[1] = -static_cast<float>(h) * 0.5f; // GCN Y-flipped viewport
-    // Raw `mip_lod_bias` (`0.0f` at native, negative when DLSS/FSR/XeSS is active) for
-    // full-rate implicit `texture(..., uv, bias)` (B3-3).
-    ubo.screen_lod_mv[2] = render_targets.mip_lod_bias;
-    ubo.screen_lod_mv[3] = 0.0f;
+    // Raw `mip_lod_bias` in `.z` and `exp2(mip_lod_bias)` gradient scale in `.w` (`1.0f` at
+    // native, `< 1.0f` when DLSS/FSR/XeSS is active) for uniform-CF `textureGrad` (#105).
+    const float mip_bias = render_targets.mip_lod_bias;
+    ubo.screen_lod_mv[2] = mip_bias;
+    ubo.screen_lod_mv[3] =
+        (std::isfinite(mip_bias) && mip_bias != 0.0f) ? std::exp2(mip_bias) : 1.0f;
     std::memcpy(gslot.ubo_buf->mapped_data.data(), &ubo, sizeof(ubo));
     gslot.ubo_buf->Flush(0u, sizeof(ubo));
 

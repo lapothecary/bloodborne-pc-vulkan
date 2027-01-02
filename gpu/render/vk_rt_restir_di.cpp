@@ -26,6 +26,7 @@
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_rt_accel.h"
 #include "render/vk_rt_emissive_pool.h"
+#include "shim/bbport_guest_hooks.h"
 #include "shim/bbport_settings.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
@@ -1184,6 +1185,14 @@ bool VkRtRestirDiPass::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_vi
     ubo.tunings[1] = 1.0f;  // BTL gain
     ubo.tunings[2] = 96.0f; // Max reach in meters
     ubo.tunings[3] = 14.0f; // Raw irradiance firefly clamp
+    {
+        float lp[3]{0.0f, 0.0f, 0.0f};
+        const bool has_lp = BbGuestHooks::GetRtPlayerHandLanternPos(lp);
+        ubo.player_lantern_pos[0] = lp[0];
+        ubo.player_lantern_pos[1] = lp[1];
+        ubo.player_lantern_pos[2] = lp[2];
+        ubo.player_lantern_pos[3] = has_lp ? 1.0f : 0.0f;
+    }
 
     std::memcpy(slot.ubo.mapped, &ubo, sizeof(ubo));
     if (!slot.ubo.is_coherent) {

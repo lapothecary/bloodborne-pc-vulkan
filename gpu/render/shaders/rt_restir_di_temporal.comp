@@ -36,6 +36,7 @@ layout(set = 0, binding = 0, std140) uniform RtRestirDiUbo {
     uvec4 cluster_params;
     vec4 cluster_depth;
     vec4 tunings;
+    vec4 player_lantern_pos;
 } u;
 
 layout(set = 0, binding = 1) uniform texture2D tex_raw_diff;    // B10G11R11F

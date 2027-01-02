@@ -385,7 +385,7 @@ vec3 shade_spec_hit(vec3 P_hit, vec3 N_hit, vec3 ray_dir, float hit_t, vec3 raw_
             const vec3 sh_orig = P_hit + N_hit * 0.06;
             rayQueryInitializeEXT(sq, u_tlas,
                                   gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                                  0x0Fu, sh_orig, rt_omm_ray_tmin(0.04), L0_dir, 48.0);
+                                  RT_MASK_ALL, sh_orig, rt_omm_ray_tmin(0.04), L0_dir, 48.0);
             while (rayQueryProceedEXT(sq)) {}
             atomicAdd(sh_cnt[2], 1u);
             if (rayQueryGetIntersectionTypeEXT(sq, true) !=
@@ -495,7 +495,7 @@ bool trace_spec_ray(vec3 orig, vec3 dir, float max_t, out float out_t, out uint 
 #else
     const uint rflags = force_opaque ? gl_RayFlagsOpaqueEXT : gl_RayFlagsNoneEXT;
 #endif
-    rayQueryInitializeEXT(rq, u_tlas, rflags, 0x0Fu, orig, rt_omm_ray_tmin(0.03), dir, max_t);
+    rayQueryInitializeEXT(rq, u_tlas, rflags, RT_MASK_ALL, orig, rt_omm_ray_tmin(0.03), dir, max_t);
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) ==
             gl_RayQueryCandidateIntersectionTriangleEXT) {

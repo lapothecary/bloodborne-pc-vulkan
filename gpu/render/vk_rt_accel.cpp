@@ -2314,7 +2314,10 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
                                 (static_cast<u32>(vfmt.uv_off) + 4u <= uv_stride);
 
             const bool is_prop = (sd.is_dynamic_prop != 0u);
-            const u8 mask_bits = is_prop ? RtInstanceMask::DynamicProp : RtInstanceMask::Skinned;
+            const u8 mask_bits =
+                (sd.is_player != 0u)
+                    ? RtInstanceMask::Player
+                    : (is_prop ? RtInstanceMask::DynamicProp : RtInstanceMask::Skinned);
             const u32 meta_idx = static_cast<u32>(scratch_tlas_metas_.size());
             VkAccelerationStructureInstanceKHR vk_inst{};
             vk_inst.transform = kIdentityTransform3x4;
@@ -2347,9 +2350,20 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
                          (sd.is_cutout ? kRtMetaFlagCutout : 0u) |
                          (sd.cull_none ? kRtMetaFlagCullNone : 0u) |
                          (has_uv ? (kRtMetaFlagHasUv | kRtMetaFlagUvStream1) : 0u) |
-                         (vfmt.uv_is_pair ? kRtMetaFlagUvPair : 0u);
+                         (vfmt.uv_is_pair ? kRtMetaFlagUvPair : 0u) |
+                         ((sd.is_emissive != 0u) ? kRtMetaFlagEmissive : 0u);
             meta.max_vertex = (sd.vertex_count > 0u) ? (sd.vertex_count - 1u) : 0u;
             meta.mask_and_alpha = PackRtMaskAndAlpha(mask_bits, 1.0f);
+
+            if (sd.is_emissive != 0u && sd.index_count >= 3u &&
+                active_emissive_mesh_jobs_.size() < kMaxRtEmissiveMeshJobs) {
+                active_emissive_mesh_jobs_.push_back(GpuEmissiveMeshJob{
+                    .meta_idx = meta_idx,
+                    .inst_idx = meta_idx,
+                    .prim_count = sd.index_count / 3u,
+                    .flags = (sd.cull_none ? 1u : 0u) | 2u, // bit 1 = dynamic compact-sphere collapse
+                });
+            }
 
             scratch_tlas_insts_.push_back(vk_inst);
             scratch_tlas_metas_.push_back(meta);
@@ -2392,8 +2406,10 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
             std::memcpy(vk_inst.transform.matrix[0], cd.world_row0, 16u);
             std::memcpy(vk_inst.transform.matrix[1], cd.world_row1, 16u);
             std::memcpy(vk_inst.transform.matrix[2], cd.world_row2, 16u);
+            const u8 cloth_mask =
+                (cd.is_player != 0u) ? RtInstanceMask::Player : RtInstanceMask::Skinned;
             vk_inst.instanceCustomIndex = meta_idx & 0x00FFFFFFu;
-            vk_inst.mask = RtInstanceMask::Skinned;
+            vk_inst.mask = cloth_mask;
             vk_inst.instanceShaderBindingTableRecordOffset = 0u;
             vk_inst.flags = cd.cull_none
                                 ? static_cast<VkGeometryInstanceFlagsKHR>(
@@ -2422,9 +2438,20 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
                          (cd.cull_none ? kRtMetaFlagCullNone : 0u) |
                          (has_smooth ? kRtMetaFlagHasSmoothNormal : 0u) |
                          (has_uv ? (kRtMetaFlagHasUv | kRtMetaFlagUvStream1) : 0u) |
-                         (cd.uv_is_pair ? kRtMetaFlagUvPair : 0u);
+                         (cd.uv_is_pair ? kRtMetaFlagUvPair : 0u) |
+                         ((cd.is_emissive != 0u) ? kRtMetaFlagEmissive : 0u);
             meta.max_vertex = (cd.vertex_count > 0u) ? (cd.vertex_count - 1u) : 0u;
-            meta.mask_and_alpha = PackRtMaskAndAlpha(RtInstanceMask::Skinned, 1.0f);
+            meta.mask_and_alpha = PackRtMaskAndAlpha(cloth_mask, 1.0f);
+
+            if (cd.is_emissive != 0u && cd.index_count >= 3u &&
+                active_emissive_mesh_jobs_.size() < kMaxRtEmissiveMeshJobs) {
+                active_emissive_mesh_jobs_.push_back(GpuEmissiveMeshJob{
+                    .meta_idx = meta_idx,
+                    .inst_idx = meta_idx,
+                    .prim_count = cd.index_count / 3u,
+                    .flags = (cd.cull_none ? 1u : 0u) | 2u, // bit 1 = dynamic compact-sphere collapse
+                });
+            }
 
             scratch_tlas_insts_.push_back(vk_inst);
             scratch_tlas_metas_.push_back(meta);
@@ -2466,8 +2493,10 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
             std::memcpy(vk_inst.transform.matrix[0], rd.world_row0, 16u);
             std::memcpy(vk_inst.transform.matrix[1], rd.world_row1, 16u);
             std::memcpy(vk_inst.transform.matrix[2], rd.world_row2, 16u);
+            const u8 rigid_mask =
+                (rd.is_player != 0u) ? RtInstanceMask::Player : RtInstanceMask::DynamicProp;
             vk_inst.instanceCustomIndex = meta_idx & 0x00FFFFFFu;
-            vk_inst.mask = RtInstanceMask::DynamicProp;
+            vk_inst.mask = rigid_mask;
             vk_inst.instanceShaderBindingTableRecordOffset = 0u;
             vk_inst.flags = rd.cull_none
                                 ? static_cast<VkGeometryInstanceFlagsKHR>(
@@ -2494,9 +2523,20 @@ bool VkRtAccelManager::BuildFrame(const CameraMotion::SsrCameraSnapshot& cam) {
                          (rd.cull_none ? kRtMetaFlagCullNone : 0u) |
                          (has_smooth ? kRtMetaFlagHasSmoothNormal : 0u) |
                          (has_uv ? (kRtMetaFlagHasUv | kRtMetaFlagUvStream1) : 0u) |
-                         (rd.uv_is_pair ? kRtMetaFlagUvPair : 0u);
+                         (rd.uv_is_pair ? kRtMetaFlagUvPair : 0u) |
+                         ((rd.is_emissive != 0u) ? kRtMetaFlagEmissive : 0u);
             meta.max_vertex = (rd.vertex_count > 0u) ? (rd.vertex_count - 1u) : 0u;
-            meta.mask_and_alpha = PackRtMaskAndAlpha(RtInstanceMask::DynamicProp, 1.0f);
+            meta.mask_and_alpha = PackRtMaskAndAlpha(rigid_mask, 1.0f);
+
+            if (rd.is_emissive != 0u && rd.index_count >= 3u &&
+                active_emissive_mesh_jobs_.size() < kMaxRtEmissiveMeshJobs) {
+                active_emissive_mesh_jobs_.push_back(GpuEmissiveMeshJob{
+                    .meta_idx = meta_idx,
+                    .inst_idx = meta_idx,
+                    .prim_count = rd.index_count / 3u,
+                    .flags = (rd.cull_none ? 1u : 0u) | 2u, // bit 1 = dynamic compact-sphere collapse
+                });
+            }
 
             scratch_tlas_insts_.push_back(vk_inst);
             scratch_tlas_metas_.push_back(meta);

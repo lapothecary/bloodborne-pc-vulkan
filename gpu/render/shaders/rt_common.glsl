@@ -19,6 +19,8 @@ const uint RT_MASK_STATIC_OPAQUE = 0x01u;
 const uint RT_MASK_STATIC_CUTOUT = 0x02u;
 const uint RT_MASK_SKINNED       = 0x04u;
 const uint RT_MASK_DYNAMIC_PROP  = 0x08u;
+const uint RT_MASK_PLAYER        = 0x10u;
+const uint RT_MASK_ALL           = 0x1Fu;
 
 const uint RT_META_FLAG_INDEX_U32         = 1u << 0;
 const uint RT_META_FLAG_SKINNED           = 1u << 1;

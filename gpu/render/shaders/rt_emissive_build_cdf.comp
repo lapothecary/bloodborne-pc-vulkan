@@ -14,6 +14,7 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 const uint kEmissiveFlagSphere = 1u << 0;
+const uint kMaxDynMeshSpheres  = 64u;
 
 struct GpuEmissiveHeader {
     uint total_count;
@@ -66,8 +67,11 @@ shared float s_prefix[256];
 shared float s_mesh_flux[256];
 shared float s_fire_flux[256];
 shared float s_max_rad[256];
+shared GpuEmissiveLight s_dyn_sph[kMaxDynMeshSpheres];
 shared uint s_mesh_cnt;
 shared uint s_fire_cnt;
+shared uint s_dyn_cnt;
+shared uint s_dyn_base;
 shared uint s_total_cnt;
 shared float s_total_flux;
 
@@ -75,25 +79,40 @@ void main() {
     const uint lid = gl_LocalInvocationID.x;
 
     if (lid == 0u) {
-        const uint max_mesh = (pc.max_total_lights > pc.fire_count)
-                                  ? (pc.max_total_lights - pc.fire_count)
-                                  : 0u;
-        const uint raw_mesh = header.mesh_tri_count;
-        const uint clamped_mesh = min(raw_mesh, max_mesh);
-        const uint clamped_fire = min(pc.fire_count, pc.max_total_lights - clamped_mesh);
+        const uint raw_dyn = min(header.fire_count, kMaxDynMeshSpheres);
+        const uint dyn_base = header.cdf_count;
+        const bool dyn_ok = (raw_dyn > 0u && dyn_base + raw_dyn <= pc.max_total_lights);
+        const uint clamped_fire = min(pc.fire_count, pc.max_total_lights);
+        const uint clamped_dyn =
+            dyn_ok ? min(raw_dyn, pc.max_total_lights - clamped_fire) : 0u;
+        const uint max_mesh = pc.max_total_lights - clamped_fire - clamped_dyn;
+        const uint clamped_mesh = min(header.mesh_tri_count, max_mesh);
         s_mesh_cnt = clamped_mesh;
         s_fire_cnt = clamped_fire;
-        s_total_cnt = clamped_mesh + clamped_fire;
+        s_dyn_cnt = clamped_dyn;
+        s_dyn_base = dyn_base;
+        s_total_cnt = clamped_mesh + clamped_fire + clamped_dyn;
     }
     barrier();
 
     const uint mesh_cnt = s_mesh_cnt;
     const uint fire_cnt = s_fire_cnt;
+    const uint dyn_cnt = s_dyn_cnt;
+    const uint dyn_base = s_dyn_base;
     const uint total_cnt = s_total_cnt;
 
-    // 1. Append live 3D fire/torch emitters tightly after mesh triangles.
+    // 0. Back up compact dynamic mesh spheres from scratch tail into LDS before appending fires.
+    if (lid < dyn_cnt) {
+        s_dyn_sph[lid] = lights[dyn_base + lid];
+    }
+    barrier();
+
+    // 1. Append live 3D fire/torch emitters + compact dynamic mesh spheres tightly after mesh tris.
     for (uint fi = lid; fi < fire_cnt; fi += 256u) {
         lights[mesh_cnt + fi] = fire_lights[fi];
+    }
+    if (lid < dyn_cnt) {
+        lights[mesh_cnt + fire_cnt + lid] = s_dyn_sph[lid];
     }
     barrier();
 
@@ -185,7 +204,7 @@ void main() {
     if (lid == 0u) {
         header.total_count = total_cnt;
         header.mesh_tri_count = mesh_cnt;
-        header.fire_count = fire_cnt;
+        header.fire_count = fire_cnt + dyn_cnt;
         header.total_flux = total_flux;
         header.mesh_flux = s_mesh_flux[0];
         header.fire_flux = s_fire_flux[0];

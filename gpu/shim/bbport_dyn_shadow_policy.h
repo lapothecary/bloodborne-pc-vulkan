@@ -359,6 +359,24 @@ inline constexpr std::uint32_t kLocalShadowFlagForceLegacyMdi = 1u << 3;
 inline constexpr std::uint32_t kLocalShadowFlagHasPlayerLantern = 1u << 4;
 
 inline constexpr std::uint32_t kMaxNpcLanternCarriers = 4u;
+inline constexpr std::uint32_t kMaxPlayerLanternExtraDispEntities = 24u;
+
+[[nodiscard]] constexpr bool MatchesExtraCarrierDispEntity(
+    std::uint64_t entity_addr, const std::uint64_t* extra_disp_entities,
+    std::uint32_t extra_count) noexcept {
+    if (entity_addr == 0ull || extra_disp_entities == nullptr) {
+        return false;
+    }
+    const std::uint32_t cnt = (extra_count <= kMaxPlayerLanternExtraDispEntities)
+                                  ? extra_count
+                                  : kMaxPlayerLanternExtraDispEntities;
+    for (std::uint32_t i = 0u; i < cnt; ++i) {
+        if (extra_disp_entities[i] == entity_addr) {
+            return true;
+        }
+    }
+    return false;
+}
 
 inline constexpr float kHandLanternFaceMatchRadiusM = 0.35f;
 inline constexpr float kHandLanternPlayerMaxHorizM = 0.55f;

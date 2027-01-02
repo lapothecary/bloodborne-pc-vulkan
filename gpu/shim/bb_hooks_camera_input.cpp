@@ -991,35 +991,175 @@ bool ReadLocalPlayerPhysicsPosForHooks(float& out_x, float& out_y, float& out_z,
     return true;
 }
 
-/// Reads the local PlayerIns root `SprjFD4ModelDispEntity*` (vtable `0x053a0820`):
-/// `WorldChrMan (*(u64*)(ImageBase + 0x0553E878)) -> +0x60 (PlayerIns) -> +0x48 (ChrModelHolder)
-///  -> +0x18 (SprjFD4ModelDispEntity*)` (verified at `0x18f3ec0` in CUSA03173 v1.09 `eboot.bin`).
-u64 ReadLocalPlayerDispEntityForHooks() noexcept {
-    constexpr u64 kWorldChrManPtr = 0x0553E878ull;
-    constexpr u64 kVtblSprjModelDispEntity = 0x053a0820ull;
-    const u64 chr_man = *reinterpret_cast<const volatile u64*>(ImageBase + kWorldChrManPtr);
-    if (!IsReadableGuestRange(chr_man, 0x68u)) {
-        return 0ull;
+namespace {
+
+struct PlayerModelInsSnapshot {
+    std::atomic<u64> seq{0ull};
+    u32 count = 0u;
+    std::array<u64, 32> addrs{};
+};
+
+PlayerModelInsSnapshot g_player_model_ins_snap{};
+
+struct RtHandLanternPosSnapshot {
+    std::atomic<u64> seq{0ull};
+    bool active = false;
+    float pos[3]{0.0f, 0.0f, 0.0f};
+};
+
+RtHandLanternPosSnapshot g_rt_hand_lantern_snap{};
+
+void PublishLocalPlayerModelInsCache(const u64* addrs, u32 count) noexcept {
+    const u32 n = (count <= 32u) ? count : 32u;
+    const u64 s = g_player_model_ins_snap.seq.load(std::memory_order_relaxed);
+    g_player_model_ins_snap.seq.store(s + 1ull, std::memory_order_release);
+    g_player_model_ins_snap.count = n;
+    for (u32 i = 0u; i < n; ++i) {
+        g_player_model_ins_snap.addrs[i] = addrs[i];
     }
-    const u64 player = *reinterpret_cast<const volatile u64*>(chr_man + 0x60u);
-    if (!IsReadableGuestRange(player, 0x50u)) {
-        return 0ull;
-    }
-    const u64 model_holder = *reinterpret_cast<const volatile u64*>(player + 0x48u);
-    if (!IsReadableGuestRange(model_holder, 0x20u)) {
-        return 0ull;
-    }
-    const u64 disp_ent = *reinterpret_cast<const volatile u64*>(model_holder + 0x18u);
-    if (!IsReadableGuestRange(disp_ent, 0x220u)) {
-        return 0ull;
-    }
-    const u64 vtbl = *reinterpret_cast<const volatile u64*>(disp_ent);
-    if (vtbl != (ImageBase + kVtblSprjModelDispEntity)) {
-        return 0ull;
-    }
-    return disp_ent;
+    g_player_model_ins_snap.seq.store(s + 2ull, std::memory_order_release);
 }
 
+} // namespace
+
+/// Reads the local PlayerIns primary `SprjFD4ModelDispEntity*` (`PlayerIns +0x48 -> +0x18`),
+/// all 24 equipped weapon/attire `SprjFD4ModelDispEntity*` slots (`PlayerIns +0x4D0`
+/// `EquipModelHolder` -> `+0x08` primary and `+0x28..+0xE0` 24 slots, verified at `0x18f87ba..0x18f886b`),
+/// and every attached `GXModelIns*` (`+0x10` + `DispEntity +0x88` circular list) for Enhanced
+/// Hand Lantern self-shadow exclusion AND Hardware RT `RtInstanceMask::Player` tagging (#33).
+void ReadLocalPlayerModelEntitiesForHooks(LocalPlayerModelEntities& out) noexcept {
+    out = {};
+    constexpr u64 kWorldChrManPtr = 0x0553E878ull;
+    constexpr u64 kPlayerEquipHolderOff = 0x04D0ull;
+    constexpr std::size_t kPlayerEquipSlotCount = 24u;
+    constexpr u64 kVtblSprjModelDispEntity = 0x053a0820ull;
+    constexpr u64 kVtblGxModelIns = 0x053a2ac0ull;
+    const u64 disp_vtbl = ImageBase + kVtblSprjModelDispEntity;
+    const u64 gx_model_vtbl = ImageBase + kVtblGxModelIns;
+
+    const u64 chr_man = *reinterpret_cast<const volatile u64*>(ImageBase + kWorldChrManPtr);
+    if (!IsReadableGuestRange(chr_man, 0x68u)) {
+        return;
+    }
+    const u64 player = *reinterpret_cast<const volatile u64*>(chr_man + 0x60u);
+    if (!IsReadableGuestRange(player, 0x4D8u)) {
+        return;
+    }
+
+    auto add_model_ins = [&](u64 mi) noexcept {
+        if (mi < 0x10000ull || out.model_ins_count >= out.gx_model_ins.size()) {
+            return;
+        }
+        if (!IsReadableGuestRange(mi, 0x10u)) {
+            return;
+        }
+        for (u32 i = 0u; i < out.model_ins_count; ++i) {
+            if (out.gx_model_ins[i] == mi) {
+                return;
+            }
+        }
+        out.gx_model_ins[out.model_ins_count++] = mi;
+    };
+
+    auto walk_disp_models = [&](u64 disp_ent) noexcept {
+        // SprjFD4ModelDispEntity +0x88: circular doubly-linked ModelIns list sentinel (node+0x10 = ModelIns*).
+        if (!IsReadableGuestRange(disp_ent, 0xA0u)) {
+            return;
+        }
+        const u64 sentinel = disp_ent + 0x88ull;
+        u64 cur = *reinterpret_cast<const volatile u64*>(sentinel);
+        for (u32 steps = 0u; steps < 16u && cur != 0ull && cur != sentinel; ++steps) {
+            if (!IsReadableGuestRange(cur, 0x18u)) {
+                break;
+            }
+            const u64 mi = *reinterpret_cast<const volatile u64*>(cur + 0x10ull);
+            if (mi >= 0x10000ull && IsReadableGuestRange(mi, 0x10u)) {
+                const u64 mv = *reinterpret_cast<const volatile u64*>(mi);
+                if (mv == gx_model_vtbl) {
+                    add_model_ins(mi);
+                }
+            }
+            cur = *reinterpret_cast<const volatile u64*>(cur);
+        }
+    };
+
+    auto add_chr_model = [&](u64 chr_model, bool is_primary) noexcept {
+        if (chr_model < 0x10000ull || !IsReadableGuestRange(chr_model, 0x20u)) {
+            return;
+        }
+        // ChrModelIns +0x10 -> GXFlverModel* / GXModelIns*
+        const u64 flver = *reinterpret_cast<const volatile u64*>(chr_model + 0x10u);
+        if (flver >= 0x10000ull && IsReadableGuestRange(flver, 0x10u)) {
+            const u64 fv = *reinterpret_cast<const volatile u64*>(flver);
+            if (fv == gx_model_vtbl) {
+                add_model_ins(flver);
+            }
+        }
+        // ChrModelIns +0x18 -> SprjFD4ModelDispEntity* (vtable 0x053a0820)
+        const u64 disp_ent = *reinterpret_cast<const volatile u64*>(chr_model + 0x18u);
+        if (!IsReadableGuestRange(disp_ent, 0x220u)) {
+            return;
+        }
+        if (*reinterpret_cast<const volatile u64*>(disp_ent) != disp_vtbl) {
+            return;
+        }
+        walk_disp_models(disp_ent);
+        if (is_primary && out.primary_disp_entity == 0ull) {
+            out.primary_disp_entity = disp_ent;
+            return;
+        }
+        if (disp_ent == out.primary_disp_entity) {
+            return;
+        }
+        for (u32 i = 0u; i < out.extra_disp_count; ++i) {
+            if (out.extra_disp_entities[i] == disp_ent) {
+                return;
+            }
+        }
+        if (out.extra_disp_count < out.extra_disp_entities.size()) {
+            out.extra_disp_entities[out.extra_disp_count++] = disp_ent;
+        }
+    };
+
+    const u64 primary_model = *reinterpret_cast<const volatile u64*>(player + 0x48u);
+    add_chr_model(primary_model, /*is_primary=*/true);
+
+    const u64 equip_holder = *reinterpret_cast<const volatile u64*>(player + kPlayerEquipHolderOff);
+    if (equip_holder >= 0x10000ull && IsReadableGuestRange(equip_holder, 0xE8u)) {
+        const u64 holder_primary = *reinterpret_cast<const volatile u64*>(equip_holder + 0x08u);
+        add_chr_model(holder_primary, /*is_primary=*/out.primary_disp_entity == 0ull);
+        for (std::size_t slot = 0u; slot < kPlayerEquipSlotCount; ++slot) {
+            const u64 slot_model =
+                *reinterpret_cast<const volatile u64*>(equip_holder + 0x28u + slot * sizeof(u64));
+            add_chr_model(slot_model, /*is_primary=*/false);
+        }
+    }
+}
+
+void RefreshLocalPlayerModelEntitiesForHooks() noexcept {
+    LocalPlayerModelEntities models{};
+    ReadLocalPlayerModelEntitiesForHooks(models);
+    PublishLocalPlayerModelInsCache(models.gx_model_ins.data(), models.model_ins_count);
+    static const bool autobench_diag = (std::getenv("BB_AUTOBENCH_CMD") != nullptr);
+    static u32 s_last_logged_sig = 0u;
+    if (autobench_diag && models.model_ins_count > 0u) {
+        const u32 sig = (models.extra_disp_count << 16u) | models.model_ins_count;
+        if (sig != s_last_logged_sig) {
+            s_last_logged_sig = sig;
+            std::fprintf(stderr,
+                         "[PlayerMaskDiag] primary_disp=0x%llx extra_disp=%u gx_model_ins=%u\n",
+                         static_cast<unsigned long long>(models.primary_disp_entity),
+                         models.extra_disp_count, models.model_ins_count);
+        }
+    }
+}
+
+u64 ReadLocalPlayerDispEntityForHooks() noexcept {
+    LocalPlayerModelEntities models{};
+    ReadLocalPlayerModelEntitiesForHooks(models);
+    PublishLocalPlayerModelInsCache(models.gx_model_ins.data(), models.model_ins_count);
+    return models.primary_disp_entity;
+}
 
 /// Collects nearby live, enabled, non-boss humanoid ChrIns instances from WorldChrMan (0x0553E878)
 /// within `kNpcLanternMaxPlayerDistM` (~30 m) of `ref_pos` so waist-mounted NPC Hand Lanterns
@@ -1846,5 +1986,72 @@ void SnapCameraAnglesDeg(float yaw_deg, float pitch_deg) noexcept {
     g_cam_snap_frames.store(4, std::memory_order_release);
 }
 
+bool IsLocalPlayerModelIns(std::uint64_t gx_model_ins_addr) noexcept {
+    if (gx_model_ins_addr < 0x10000ull) {
+        return false;
+    }
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const u64 s0 = Detail::g_player_model_ins_snap.seq.load(std::memory_order_acquire);
+        if (s0 == 0ull || (s0 & 1ull) != 0ull) {
+            continue;
+        }
+        const u32 n = Detail::g_player_model_ins_snap.count;
+        const u32 clamped = (n <= 32u) ? n : 32u;
+        bool matched = false;
+        for (u32 i = 0u; i < clamped; ++i) {
+            if (Detail::g_player_model_ins_snap.addrs[i] == gx_model_ins_addr) {
+                matched = true;
+                break;
+            }
+        }
+        const u64 s1 = Detail::g_player_model_ins_snap.seq.load(std::memory_order_acquire);
+        if (s0 == s1) {
+            return matched;
+        }
+    }
+    return false;
+}
+
+void PublishRtPlayerHandLanternPos(bool active, const float pos[3]) noexcept {
+    const u64 s = Detail::g_rt_hand_lantern_snap.seq.load(std::memory_order_relaxed);
+    Detail::g_rt_hand_lantern_snap.seq.store(s + 1ull, std::memory_order_release);
+    Detail::g_rt_hand_lantern_snap.active = active && (pos != nullptr);
+    if (Detail::g_rt_hand_lantern_snap.active) {
+        Detail::g_rt_hand_lantern_snap.pos[0] = pos[0];
+        Detail::g_rt_hand_lantern_snap.pos[1] = pos[1];
+        Detail::g_rt_hand_lantern_snap.pos[2] = pos[2];
+    } else {
+        Detail::g_rt_hand_lantern_snap.pos[0] = 0.0f;
+        Detail::g_rt_hand_lantern_snap.pos[1] = 0.0f;
+        Detail::g_rt_hand_lantern_snap.pos[2] = 0.0f;
+    }
+    Detail::g_rt_hand_lantern_snap.seq.store(s + 2ull, std::memory_order_release);
+}
+
+bool GetRtPlayerHandLanternPos(float out_pos[3]) noexcept {
+    if (!out_pos) {
+        return false;
+    }
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const u64 s0 = Detail::g_rt_hand_lantern_snap.seq.load(std::memory_order_acquire);
+        if (s0 == 0ull || (s0 & 1ull) != 0ull) {
+            continue;
+        }
+        const bool active = Detail::g_rt_hand_lantern_snap.active;
+        const float px = Detail::g_rt_hand_lantern_snap.pos[0];
+        const float py = Detail::g_rt_hand_lantern_snap.pos[1];
+        const float pz = Detail::g_rt_hand_lantern_snap.pos[2];
+        const u64 s1 = Detail::g_rt_hand_lantern_snap.seq.load(std::memory_order_acquire);
+        if (s0 == s1) {
+            if (active) {
+                out_pos[0] = px;
+                out_pos[1] = py;
+                out_pos[2] = pz;
+            }
+            return active;
+        }
+    }
+    return false;
+}
 
 } // namespace BbGuestHooks

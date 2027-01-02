@@ -346,7 +346,7 @@ void main() {
             const vec3 sh_orig = P_hit + N_hit * 0.06;
             rayQueryInitializeEXT(sq, u_tlas,
                                   gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                                  0x0Fu, sh_orig, rt_omm_ray_tmin(0.04), L0_dir, 28.0);
+                                  RT_MASK_ALL, sh_orig, rt_omm_ray_tmin(0.04), L0_dir, 28.0);
             while (rayQueryProceedEXT(sq)) {}
             if (rayQueryGetIntersectionTypeEXT(sq, true) !=
                 gl_RayQueryCommittedIntersectionNoneEXT) {

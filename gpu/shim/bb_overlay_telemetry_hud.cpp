@@ -6097,6 +6097,8 @@ void PollAutobenchHarness() noexcept {
             BbSettings::SetRtPathTracerDebugMode(std::atoi(v.c_str()));
         } else if (k == "rt_refl_debug") {
             BbSettings::SetRtReflectionsDebugMode(std::atoi(v.c_str()));
+        } else if (k == "rt_bvh_debug") {
+            BbSettings::SetRtBvhDebugMode(std::atoi(v.c_str()));
         } else if (k == "warp_lamp") {
             const int bid = std::atoi(v.c_str());
             if (bid > 0) {

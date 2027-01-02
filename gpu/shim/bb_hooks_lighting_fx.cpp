@@ -4,6 +4,7 @@
 // Oedon Chapel Urn Resident FX, and XeGTAO full-res bilateral upscale hooks.
 #include "bb_guest_hooks_internal.h"
 #include "bbport_cheats.h"
+#include "bbport_dyn_shadow_policy.h"
 #include "bbport_effect_flags.h"
 #include "bbport_frame_rate.h"
 #include "bbport_settings.h"
@@ -469,6 +470,27 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
             return false;
         };
 
+        // Refresh the player's body + 24 EquipModelHolder GXModelIns* set every frame so Hardware
+        // RT (`RtInstanceMask::Player`) stays 100% synced even when `DynSh = Default` (#33).
+        RefreshLocalPlayerModelEntitiesForHooks();
+        BbGuestHooks::LocalShadowTimeSliceInfo ts_info{};
+        BbGuestHooks::GetLocalShadowTimeSliceInfo(ts_info);
+        const bool ts_has_lantern =
+            (ts_info.flags & BbDynShadow::kLocalShadowFlagHasPlayerLantern) != 0u;
+        float player_pos[3]{0.0f, 0.0f, 0.0f};
+        const bool have_player_pos =
+            ReadLocalPlayerPhysicsPosForHooks(player_pos[0], player_pos[1], player_pos[2]);
+        static thread_local bool s_clustered_was_hand_lantern = false;
+        static thread_local float s_clustered_last_lantern_pos[3]{0.0f, 0.0f, 0.0f};
+        const bool lantern_skip_enabled = []() noexcept -> bool {
+            const char* env = std::getenv("BB_DYN_SHADOW_LANTERN_SKIP_PLAYER");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        bool best_lantern_in_sh = false;
+        std::size_t best_lantern_idx = static_cast<std::size_t>(-1);
+        float best_lantern_score = 1e30f;
+        float best_lantern_pos[3]{0.0f, 0.0f, 0.0f};
+
         std::vector<Vulkan::GpuClusteredLight> unsh_lights;
         std::vector<Vulkan::GpuClusteredLight> sh_lights;
         std::vector<u64> keep_ptrs;
@@ -616,10 +638,57 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
                 std::memcpy(&gl.meta[1], &safe_rim_pow, sizeof(u32));
                 std::memcpy(&gl.meta[2], &safe_sh_dens, sizeof(u32));
                 gl.meta[3] = static_cast<u32>(packed_addr & 0xFFFFFFFFull);
+                const std::size_t pushed_idx = shadowed ? sh_lights.size() : unsh_lights.size();
                 if (shadowed) {
                     sh_lights.push_back(gl);
                 } else {
                     unsh_lights.push_back(gl);
+                }
+
+                // Tag the player's waist Hand Lantern so RT Local Shadows, ReSTIR DI, and Path
+                // Tracing exclude `RT_MASK_PLAYER` (body + equipped weapons) from self-shadowing (#33).
+                if (lantern_skip_enabled && !muted && std::isfinite(pos_w[0]) &&
+                    std::isfinite(pos_w[1]) && std::isfinite(pos_w[2])) {
+                    bool is_lantern_cand = false;
+                    float cand_score = 1e30f;
+                    if (ts_has_lantern &&
+                        BbDynShadow::IsPointNearHandLanternPos(pos_w, ts_info.player_lantern_pos)) {
+                        const float ddx = pos_w[0] - ts_info.player_lantern_pos[0];
+                        const float ddy = pos_w[1] - ts_info.player_lantern_pos[1];
+                        const float ddz = pos_w[2] - ts_info.player_lantern_pos[2];
+                        cand_score = ddx * ddx + ddy * ddy + ddz * ddz;
+                        is_lantern_cand = true;
+                    } else if (!ts_has_lantern && have_player_pos) {
+                        const bool is_warm =
+                            (diff_exp[0] > diff_exp[2] * 1.18f) &&
+                            (diff_exp[0] >= diff_exp[1] * 0.85f);
+                        const float dx = pos_w[0] - player_pos[0];
+                        const float dy = pos_w[1] - player_pos[1];
+                        const float dz = pos_w[2] - player_pos[2];
+                        const float hd = std::sqrt(dx * dx + dz * dz);
+                        bool sticky = false;
+                        if (s_clustered_was_hand_lantern) {
+                            const float ldx = pos_w[0] - s_clustered_last_lantern_pos[0];
+                            const float ldy = pos_w[1] - s_clustered_last_lantern_pos[1];
+                            const float ldz = pos_w[2] - s_clustered_last_lantern_pos[2];
+                            sticky = (ldx * ldx + ldy * ldy + ldz * ldz) <= (0.85f * 0.85f);
+                        }
+                        const bool plausible_held =
+                            is_warm && radius >= 1.5f && radius <= 22.0f && energy >= 0.04f;
+                        if (BbDynShadow::ClassifyPlayerHandLantern(plausible_held, sticky, hd, dy)) {
+                            const float dy_w = dy - 0.95f;
+                            cand_score = dx * dx + dz * dz + dy_w * dy_w;
+                            is_lantern_cand = true;
+                        }
+                    }
+                    if (is_lantern_cand && cand_score < best_lantern_score) {
+                        best_lantern_score = cand_score;
+                        best_lantern_in_sh = shadowed;
+                        best_lantern_idx = pushed_idx;
+                        best_lantern_pos[0] = pos_w[0];
+                        best_lantern_pos[1] = pos_w[1];
+                        best_lantern_pos[2] = pos_w[2];
+                    }
                 }
             } else if (is_spot) {
                 float pos_v_r[4]{};
@@ -751,6 +820,22 @@ void CaptureMainSceneClusteredLights(const Core::GuestRegisterSnapshot* r, bool 
                 ++snap.count_skipped;
                 keep_ptrs.push_back(packed_addr);
             }
+        }
+
+        if (best_lantern_idx != static_cast<std::size_t>(-1)) {
+            if (best_lantern_in_sh) {
+                sh_lights[best_lantern_idx].meta[0] |= Vulkan::kClusterLightFlagHandLantern;
+            } else {
+                unsh_lights[best_lantern_idx].meta[0] |= Vulkan::kClusterLightFlagHandLantern;
+            }
+            s_clustered_was_hand_lantern = true;
+            s_clustered_last_lantern_pos[0] = best_lantern_pos[0];
+            s_clustered_last_lantern_pos[1] = best_lantern_pos[1];
+            s_clustered_last_lantern_pos[2] = best_lantern_pos[2];
+            BbGuestHooks::PublishRtPlayerHandLanternPos(true, best_lantern_pos);
+        } else {
+            s_clustered_was_hand_lantern = false;
+            BbGuestHooks::PublishRtPlayerHandLanternPos(false, nullptr);
         }
 
         snap.unsh_light_count = static_cast<u32>(unsh_lights.size());

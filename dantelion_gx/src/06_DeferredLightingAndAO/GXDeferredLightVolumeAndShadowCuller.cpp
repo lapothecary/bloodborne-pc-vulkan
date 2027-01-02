@@ -1945,6 +1945,8 @@ static inline void classifyFlverGbufMaterial(
         }
     }
 
+    bool hasGlowScaleParam = false;
+    float extractedGlowScale = 0.0f;
     if (isSaneGuestPtr(flverMat)) {
         const auto* cbState = *reinterpret_cast<const uint8_t* const*>(
             flverMat + gx_csm::kFlverMatCbStatePtrOffset);
@@ -1989,6 +1991,37 @@ static inline void classifyFlverGbufMaterial(
                                 continue;
                             }
                             const uintptr_t vfn10 = vtbl[2]; // vtable[+0x10]
+                            // Sealed (`boot.bin` 0x1d55889): `param + 0x08` -> `nameDesc` -> `+0x00`
+                            // UTF-16LE parameter name. Capture exact `g_GlowScale` (`float4` RGBA/W)
+                            // for PT-2B emissive flux calibration across all `Emi` materials.
+                            const auto* nameDesc =
+                                *reinterpret_cast<const uint8_t* const*>(param + 0x08u);
+                            if (isSaneGuestPtr(nameDesc)) {
+                                const char16_t* pName =
+                                    *reinterpret_cast<const char16_t* const*>(nameDesc);
+                                if (isSaneGuestPtr(pName) && u16EqualsAscii(pName, "g_GlowScale")) {
+                                    const auto* gv = reinterpret_cast<const float*>(
+                                        param + gx_csm::kMatParamValueVec4Offset);
+                                    if (std::isfinite(gv[0]) && std::isfinite(gv[1]) &&
+                                        std::isfinite(gv[2])) {
+                                        const float rgbLum =
+                                            0.2126f * gv[0] + 0.7152f * gv[1] + 0.0722f * gv[2];
+                                        float mult = 1.0f;
+                                        if (vfn10 == vfnScaledColor) {
+                                            const float sc = *reinterpret_cast<const float*>(
+                                                param + gx_csm::kMatParamColorScaleOffset);
+                                            mult = (std::isfinite(sc) && sc > 0.0f) ? sc : 1.0f;
+                                        } else if (std::isfinite(gv[3]) && gv[3] > 0.0f) {
+                                            mult = gv[3];
+                                        }
+                                        const float gs = rgbLum * mult;
+                                        if (std::isfinite(gs) && gs > 0.05f) {
+                                            extractedGlowScale = (gs < 8.0f) ? gs : 8.0f;
+                                            hasGlowScaleParam = true;
+                                        }
+                                    }
+                                }
+                            }
                             if (vfn10 == vfnScaledColor) {
                                 const uint32_t regIdx = *reinterpret_cast<const uint32_t*>(
                                     param + gx_csm::kMatParamRegIndexOffset);
@@ -2167,10 +2200,13 @@ static inline void classifyFlverGbufMaterial(
         hasEmissiveTex || (spxStr != nullptr && u16ContainsAscii(spxStr, spxLen, "Emi"));
     if (isEmissiveMat) {
         outFlagsExtra |= gx_csm::kMatExtraEmissive;
-        if (!(outExtraParams[0] > 0.0f && std::isfinite(outExtraParams[0]))) {
+        if (hasGlowScaleParam) {
+            outExtraParams[0] = extractedGlowScale;
+        } else if (!(outExtraParams[0] > 0.05f && std::isfinite(outExtraParams[0]))) {
             outExtraParams[0] = 1.0f; // Default linear emissive glow multiplier for PT-2B
         }
         mix64(0xE115517EULL);
+        mixFloat(outExtraParams[0]);
     }
 
     // Sealed (`0x0e573d0` game_engine_adhoc_gx.cpp:4689-4699): normal opaque Main Scene G-Buffer
@@ -5650,6 +5686,7 @@ static inline const uint8_t* resolveLocalShadowFaceEntry(uint32_t viewIdx, uint3
 struct LocalShadowPassFilter {
     bool filterLocalBit0 = false;
     bool skipLanternCarrier = false;
+    bool isPlayerLantern = false;
     bool hasCarrierPos = false;
     bool hasTsInfo = false;
     bool catMasksReady = false;
@@ -5708,6 +5745,7 @@ static inline void initLocalShadowPassFilter(const uint8_t* visBytes, uint64_t v
         if (gx_csm::IsHandLanternShadowFace(out.tsInfo.flags, out.lightPos,
                                             out.tsInfo.player_lantern_pos)) {
             out.skipLanternCarrier = true;
+            out.isPlayerLantern = true;
             out.hasCarrierPos = (out.tsInfo.flags & gx_csm::kLocalShadowFlagHasPlayerPos) != 0u;
             out.carrierPos[0] = out.tsInfo.player_pos[0];
             out.carrierPos[1] = out.tsInfo.player_pos[1];
@@ -5748,8 +5786,16 @@ static inline bool isCarrierSelfCasterForHandLantern(
         return false;
     }
     const uint64_t entAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(entity));
-    // 2. Exact pointer match against this lantern carrier's root SprjFD4ModelDispEntity*.
+    // 2. Exact pointer match against this lantern carrier's root SprjFD4ModelDispEntity*
+    //    AND (for the local player) all 24 equipped weapon/attire SprjFD4ModelDispEntity* slots
+    //    so long weapons (Tonitrus, Amygdalan Arm, Hunter Axe, etc.) never cast shadows into
+    //    the hip Hand Lantern cubemap even when extended > 0.55 m from player center (#33).
     if (filter.carrierDispEntity != 0ULL && entAddr == filter.carrierDispEntity) {
+        return true;
+    }
+    if (filter.isPlayerLantern &&
+        gx_csm::MatchesExtraCarrierDispEntity(entAddr, filter.tsInfo.player_extra_disp_entities,
+                                              filter.tsInfo.player_extra_disp_count)) {
         return true;
     }
     // 3. Never skip Map or Obj (walls, tables, books, doors, pillars, bottles).

@@ -61,7 +61,8 @@ inline constexpr u8 StaticOpaque = 0x01u;
 inline constexpr u8 StaticCutout = 0x02u;
 inline constexpr u8 Skinned      = 0x04u;
 inline constexpr u8 DynamicProp  = 0x08u;
-inline constexpr u8 All          = 0x0Fu;
+inline constexpr u8 Player       = 0x10u; ///< Local PlayerIns body + cloth + equipped weapons (#33)
+inline constexpr u8 All          = 0x1Fu;
 } // namespace RtInstanceMask
 
 /// Source geometry classification recorded in `RtInstanceMeta::source_kind`.

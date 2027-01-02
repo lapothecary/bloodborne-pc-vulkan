@@ -20,8 +20,9 @@ const uint kSampleFlagValid     = 1u << 0u;
 const uint kSampleFlagIsBtl     = 1u << 1u;
 const uint kSampleFlagIsOmni    = 1u << 2u;
 const uint kSampleFlagTwoSided  = 1u << 3u;
-const uint kSampleFlagBtlLegacy = 1u << 4u;
-const uint kSampleFlagMeshTri   = 1u << 5u;
+const uint kSampleFlagBtlLegacy   = 1u << 4u;
+const uint kSampleFlagMeshTri     = 1u << 5u;
+const uint kSampleFlagHandLantern = 1u << 6u;
 
 const uint kUboFlagHasBindless     = 1u << 0u;
 const uint kUboFlagHasEmissive     = 1u << 1u;
@@ -49,7 +50,8 @@ const uint kClusterLightPtPhys     = 0u;
 const uint kClusterLightPtLeg      = 1u;
 const uint kClusterLightSpotPhys   = 2u;
 const uint kClusterLightSpotLeg    = 3u;
-const uint kClusterLightFlagMuted  = 1u << 5u;
+const uint kClusterLightFlagMuted       = 1u << 5u;
+const uint kClusterLightFlagHandLantern = 1u << 7u;
 
 struct GpuRestirDiReservoir {
     uvec4 w0; // xyz = floatBitsToUint(pos_ws), w = packHalf2x16(em.rg)

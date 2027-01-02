@@ -94,6 +94,7 @@ inline constexpr uint32_t kClusterLightTypeMask = 0xFu;
 inline constexpr uint32_t kClusterLightFlagShadowed = 1u << 4u;
 inline constexpr uint32_t kClusterLightFlagMuted = 1u << 5u;
 inline constexpr uint32_t kClusterLightFlagRtShadow = 1u << 6u; ///< Stage 3A: Casts Hardware RT shadow in `VkRtShadowsPass`
+inline constexpr uint32_t kClusterLightFlagHandLantern = 1u << 7u; ///< #33: Player waist Hand Lantern (exclude `RT_MASK_PLAYER` in RT/PT shadows)
 
 /// Push-constant flags (`GpuClusterCullPushConstants::flags`).
 inline constexpr uint32_t kClusterCullFlagYTopPosNdc = 1u << 0u; ///< Bloodborne D3D: `ty=0` -> `ndc.y=+1`

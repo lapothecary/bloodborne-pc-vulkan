@@ -103,12 +103,14 @@ struct alignas(16) RtRestirDiUbo {
     u32 cluster_params[4]{};       ///< +0x0f0: tiles_x, tiles_y, slices_z, btl_light_count
     float cluster_depth[4]{};      ///< +0x100: z_near, inv_log_far_over_near, spot_proj_count_f, spatial_radius
     float tunings[4]{};            ///< +0x110: emissive_gain, btl_gain, max_dist_m, firefly_clamp
+    float player_lantern_pos[4]{}; ///< +0x120: xyz = player waist Hand Lantern world pos, w = 1.0 if active (#33)
 };
-static_assert(sizeof(RtRestirDiUbo) == 288u, "RtRestirDiUbo must be exactly 288 bytes");
+static_assert(sizeof(RtRestirDiUbo) == 304u, "RtRestirDiUbo must be exactly 304 bytes");
 static_assert(alignof(RtRestirDiUbo) == 16u);
 static_assert(offsetof(RtRestirDiUbo, cur_proj) == 0x90u);
 static_assert(offsetof(RtRestirDiUbo, dims) == 0xd0u);
 static_assert(offsetof(RtRestirDiUbo, tunings) == 0x110u);
+static_assert(offsetof(RtRestirDiUbo, player_lantern_pos) == 0x120u);
 
 /// 16-byte push constant for `rt_restir_di_atrous.comp`.
 struct alignas(16) RtRestirDiAtrousPush {

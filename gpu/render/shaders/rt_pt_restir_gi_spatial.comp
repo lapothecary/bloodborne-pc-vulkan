@@ -211,7 +211,7 @@ void main() {
                     rayQueryEXT rq;
                     rayQueryInitializeEXT(rq, u_tlas,
                                           gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                                          0x0Fu, orig, rt_omm_ray_tmin(0.03), rdir, rmax);
+                                          0x1Fu, orig, rt_omm_ray_tmin(0.03), rdir, rmax);
                     while (rayQueryProceedEXT(rq)) {}
                     atomicAdd(sh_cfm_rays, 1u);
                     if (rayQueryGetIntersectionTypeEXT(rq, true) !=

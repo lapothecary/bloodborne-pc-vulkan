@@ -36,6 +36,7 @@ const uint kLightTypePointLegacy   = 1u;
 const uint kLightTypeSpotPhysical  = 2u;
 const uint kLightTypeSpotLegacy    = 3u;
 const uint kLightFlagRtShadow      = 1u << 6u;
+const uint kLightFlagHandLantern   = 1u << 7u;
 
 const uint kLocalFlagHasBindless   = 1u << 0u;
 const uint kLocalFlagYFlip         = 1u << 1u;
@@ -561,8 +562,12 @@ void main() {
                             gl_RayFlagsTerminateOnFirstHitEXT |
                             (((u.flags & kLocalFlagCutoutOpaque) != 0u || ri > 0u) ? gl_RayFlagsOpaqueEXT
                                                                                    : 0u);
+                        const bool is_hand_lantern =
+                            (lights_buf.lights[lidx].meta.x & kLightFlagHandLantern) != 0u;
+                        const uint rq_mask =
+                            is_hand_lantern ? (0xFFu & ~RT_MASK_PLAYER) : 0xFFu;
                         rayQueryEXT rq;
-                        rayQueryInitializeEXT(rq, u_tlas, rq_flags, 0xFFu, ray_origin,
+                        rayQueryInitializeEXT(rq, u_tlas, rq_flags, rq_mask, ray_origin,
                                               rt_omm_ray_tmin(t_min), ray_vec / ray_dist, t_max);
                         while (rayQueryProceedEXT(rq)) {
                             if (rayQueryGetIntersectionTypeEXT(rq, false) ==

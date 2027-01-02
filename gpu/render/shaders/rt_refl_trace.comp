@@ -589,7 +589,7 @@ void main() {
 
             rayQueryEXT rq;
 #if RT_REFL_USE_CUTOUT
-            rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsNoneEXT, 0x0Fu,
+            rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsNoneEXT, RT_MASK_ALL,
                                   P_orig, rt_omm_ray_tmin(0.025), R_ws, u.tunings.y);
             while (rayQueryProceedEXT(rq)) {
                 if (rayQueryGetIntersectionTypeEXT(rq, false) ==
@@ -605,7 +605,8 @@ void main() {
             }
 #else
             // 100% hardware Ada RT Core traversal — ZERO software any-hit SM round-trips!
-            rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT, 0x0Fu,
+            // 0x1Fu = RT_MASK_ALL (StaticOpaque|Cutout|Skinned|DynamicProp|Player)
+            rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT, 0x1Fu,
                                   P_orig, 0.025, R_ws, u.tunings.y);
             while (rayQueryProceedEXT(rq)) {}
 #endif

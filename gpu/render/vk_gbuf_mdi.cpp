@@ -2010,15 +2010,17 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         ubo.eye_xyz_pad[3] = 0.0f;
         std::memcpy(ubo.gparam_lm, frame.gparam_lm, 16u);
         std::memcpy(ubo.default_lm_tint_spec, frame.default_lm_tint_spec, 16u);
-        // Raw `mip_lod_bias` (`0.0f` at native, negative when DLSS/FSR/XeSS is active) for
-        // full-rate implicit `texture(..., uv, bias)` (B2-2).
+        // Raw `mip_lod_bias` in `.z` and `exp2(mip_lod_bias)` gradient scale in `.w` (`1.0f` at
+        // native, `< 1.0f` when DLSS/FSR/XeSS is active) for uniform-CF `textureGrad` (#105).
         const float mip_bias = render_targets ? render_targets->mip_lod_bias : 0.0f;
+        const float lod_scale =
+            (std::isfinite(mip_bias) && mip_bias != 0.0f) ? std::exp2(mip_bias) : 1.0f;
         ubo.screen_size_pad[0] =
             render_targets ? static_cast<float>(render_targets->width) : frame.screen_size[0];
         ubo.screen_size_pad[1] =
             render_targets ? static_cast<float>(render_targets->height) : frame.screen_size[1];
         ubo.screen_size_pad[2] = mip_bias;
-        ubo.screen_size_pad[3] = 0.0f;
+        ubo.screen_size_pad[3] = lod_scale;
         *ring.frame_ubo_mapped = ubo;
         registry.FlushGbufFrameUboBuffer(ring.ring_idx);
     }

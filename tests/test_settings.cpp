@@ -1802,6 +1802,17 @@ int main() {
             assert(!ClassifyPlayerHandLantern(true, true, 0.87f, 0.92f));  // Torch still false even if sticky
             assert(!ClassifyPlayerHandLantern(false, true, 0.20f, 0.98f)); // non-player-held always false
 
+            // 6b. Player equipped long-weapon / attire extra DispEntity exclusion (#33):
+            constexpr std::uint64_t kWeaponDispEnt = 0x00000010A0003340ull;
+            constexpr std::uint64_t kLeftGunDispEnt = 0x00000010A00033C0ull;
+            constexpr std::uint64_t kExtraArr[2] = {kWeaponDispEnt, kLeftGunDispEnt};
+            assert(MatchesExtraCarrierDispEntity(kWeaponDispEnt, kExtraArr, 2u));
+            assert(MatchesExtraCarrierDispEntity(kLeftGunDispEnt, kExtraArr, 2u));
+            assert(!MatchesExtraCarrierDispEntity(kOtherEnt, kExtraArr, 2u));
+            assert(!MatchesExtraCarrierDispEntity(0ull, kExtraArr, 2u));
+            assert(!MatchesExtraCarrierDispEntity(kWeaponDispEnt, kExtraArr, 0u));
+            assert(!MatchesExtraCarrierDispEntity(kWeaponDispEnt, nullptr, 2u));
+
             // 7. Generalized NPC Hand Lantern carrier exclusion (e.g. Simon the Harrowed):
             struct TestNpcCarrier {
                 float lantern_pos[3];

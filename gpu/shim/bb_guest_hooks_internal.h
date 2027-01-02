@@ -78,11 +78,21 @@ extern std::atomic<bool> hud_anchor_on;
 extern std::atomic<bool> look_installed;
 extern bool g_re_camera_enabled;
 
+struct LocalPlayerModelEntities {
+    u64 primary_disp_entity = 0ull; // SprjFD4ModelDispEntity* of PlayerIns+0x48
+    u32 extra_disp_count = 0u;
+    u32 model_ins_count = 0u;
+    std::array<u64, BbGuestHooks::kMaxPlayerLanternExtraDispEntities> extra_disp_entities{};
+    std::array<u64, 32> gx_model_ins{}; // All GXModelIns* (body + 24 EquipModelHolder slots)
+};
+
 u32 ReadCurrentPackedMapForHooks() noexcept;
 bool ReadLocalPlayerPhysicsPosForHooks(float& out_x, float& out_y, float& out_z,
                                        float* out_rot_deg = nullptr,
                                        bool* out_has_rot = nullptr) noexcept;
 u64 ReadLocalPlayerDispEntityForHooks() noexcept;
+void ReadLocalPlayerModelEntitiesForHooks(LocalPlayerModelEntities& out) noexcept;
+void RefreshLocalPlayerModelEntitiesForHooks() noexcept;
 std::size_t CollectNearbyHumanoidNpcsForHooks(const float ref_pos[3],
                                               NearbyNpcLanternCandidate* out,
                                               std::size_t cap) noexcept;
