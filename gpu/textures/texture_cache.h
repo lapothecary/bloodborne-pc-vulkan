@@ -220,12 +220,15 @@ public:
         u32 vk_format{0u};
         u32 overlap_count{0u};
         u32 flags{0u};
+        u32 backing_view_count{0u};
         bool found{false};
+        bool query_view_same_backing{false};
     };
-    /// Diagnostic-only (called strictly when `SkinGbufBisect` is active): inspects `direct_assets_by_addr`
-    /// and registered images starting at `guest_addr` to compare Legacy vs Bindless Set 2 views.
-    [[nodiscard]] DirectAssetDiag InspectDirectAssetForBindlessDiag(VAddr guest_addr,
-                                                                    bool is_srgb) noexcept;
+    /// Diagnostic-only (called strictly when bisect/mismatch-scan is active): inspects
+    /// `direct_assets_by_addr` and registered images starting at `guest_addr` to compare
+    /// Legacy vs Bindless Set 2 views (and whether `query_view_handle` belongs to the same backing).
+    [[nodiscard]] DirectAssetDiag InspectDirectAssetForBindlessDiag(
+        VAddr guest_addr, bool is_srgb, u64 query_view_handle = 0u) noexcept;
 
     /// N2.1: Marks a GPU-DMA uploaded asset VkImage as DirectImmutable (disarming any page traps,
     /// registering direct_assets_by_addr, and enabling O(1) lock-free IsUpToDate).

@@ -814,6 +814,43 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 11. Issue #101: Native Scaleform VS (`vs_24042a9b`) must decode 14-bit lim_y (`65532u`)
+    // and full_band bit 1 (`-0.95` vs `-0.30`) matching `EmitUiEdgeStretch`, with zero stale
+    // 15-bit `65534u` constant.
+    {
+        const auto ref = BuildSyntheticVs({
+            .num_inputs = 2u,
+            .num_outputs = 4u,
+            .base_binding = 0u,
+            .buf_slots = {0u},
+            .emit_buf_off_names = false,
+        });
+        std::vector<u32> out;
+        assert(TryReplaceWithNativeShader(0x0000000024042a9bull, ref, out));
+        assert(IsNativeShaderSpirv(out));
+        bool has_65532 = false;
+        bool has_65534 = false;
+        bool has_neg095 = false;
+        const u32 neg095_bits = [] {
+            float f = -0.95f;
+            u32 b = 0u;
+            std::memcpy(&b, &f, sizeof(b));
+            return b;
+        }();
+        for (size_t pos = 5; pos < out.size();) {
+            const u32 wc = out[pos] >> 16;
+            const u32 op = out[pos] & 0xFFFFu;
+            assert(wc > 0 && pos + wc <= out.size());
+            if (op == kOpConstant && wc == 4u) {
+                if (out[pos + 3] == 65532u) has_65532 = true;
+                if (out[pos + 3] == 65534u) has_65534 = true;
+                if (out[pos + 3] == neg095_bits) has_neg095 = true;
+            }
+            pos += wc;
+        }
+        assert(has_65532 && !has_65534 && has_neg095);
+    }
+
     std::printf("native-shaders-amd-test: PASS\n");
     return 0;
 }

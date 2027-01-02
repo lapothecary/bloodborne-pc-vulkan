@@ -4,6 +4,7 @@
 // Resolution-Independent Chromatic Aberration + Optical Vignette + True-dt Auto-Exposure.
 
 #include "render/vk_native_postfx.h"
+#include "render/bb_draw_bisect.h"
 #include "render/yebis_bloom_math.h"
 #include "shim/bbport_cheats.h"
 #include "shim/bbport_guest_hooks.h"
@@ -202,7 +203,7 @@ struct TonemapUbo {
     float scene_vig[4];    // x=inv_scene_lum_scale, y=vig_power, z=vig_tan_half_fov, w=aspect
     float color_corr[4];   // x=hue_rad, y=saturation, z=value_scale, w=contrast
     float ca_params[4];    // xy=lat_disp, zw=uni_disp
-    float bloom_params[4]; // x=bloom_ps4_intensity, y=reserved0, z=reserved1, w=inv_out_h
+    float bloom_params[4]; // x=bloom_ps4_intensity, y=inv_out_w, z=reserved1, w=inv_out_h
     u32 flags_misc[4];     // x=flags, y=tone_type, z=ca_samples, w=frame_index
     float hdr_params[4];   // x=x_anchor, y=slope_anchor, z=color_preserve, w=y_anchor
     float bloom_extra[4];  // x=inv_luma_gamma (1/BloomLuminanceGamma), y=bloom_user_scale, z=ca_intensity, w=ca_falloff
@@ -321,7 +322,18 @@ NativePostFx::NativePostFx(const Instance& instance_, Scheduler& scheduler_,
                            VideoCore::BufferCache& buffer_cache_, Runtime& runtime_,
                            AsyncComputeQueue* async_compute_)
     : instance(instance_), scheduler(scheduler_), texture_cache(texture_cache_),
-      buffer_cache(buffer_cache_), runtime(runtime_), async_compute(async_compute_) {}
+      buffer_cache(buffer_cache_), runtime(runtime_), async_compute(async_compute_) {
+    if (instance.IsLegacyAmdProprietaryGcn()) {
+        const char* env = std::getenv("BB_NATIVE_POSTFX");
+        if (!env || env[0] != '1') {
+            BbSettings::Get().native_postfx.store(false, std::memory_order_relaxed);
+            std::printf(
+                "NativePostFX: Legacy AMD GCN Windows driver (amdvlk <= 2.0.279, Polaris/Vega) "
+                "detected; defaulting PostFX to Yebis2 (refs #39/#93/#113; set "
+                "BB_NATIVE_POSTFX=1 or toggle in menu to test NativePostFX)\n");
+        }
+    }
+}
 
 bool NativePostFx::AsyncBloomEnabled() noexcept {
     static const bool enabled = [] {
@@ -5011,7 +5023,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     ubo.ca_params[2] = ca_uni_x;
     ubo.ca_params[3] = ca_uni_y;
     ubo.bloom_params[0] = bloom_intensity;
-    ubo.bloom_params[1] = 0.0f;
+    ubo.bloom_params[1] = 1.0f / static_cast<float>(std::max(final_out_extent.width, 1u));
     ubo.bloom_params[2] = 0.0f;
     ubo.bloom_params[3] = 1.0f / static_cast<float>(std::max(final_out_extent.height, 1u));
     ubo.flags_misc[0] = shader_flags;
@@ -5155,9 +5167,6 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
              .loadOp = vk::AttachmentLoadOp::eDontCare,
              .storeOp = vk::AttachmentStoreOp::eStore},
         }};
-        cmdbuf.setViewport(0, vk::Viewport{0.0f, 0.0f, float(final_out_extent.width),
-                                           float(final_out_extent.height), 0.0f, 1.0f});
-        cmdbuf.setScissor(0, vk::Rect2D{{0, 0}, final_out_extent});
         if (fuse_postfx) {
             const vk::DescriptorImageInfo vel_read_info{
                 .sampler = VK_NULL_HANDLE,
@@ -5240,6 +5249,9 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                  .pBufferInfo = &dof_ubo_info},
             }};
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, active_tm_pipe);
+            cmdbuf.setViewport(0, vk::Viewport{0.0f, 0.0f, float(final_out_extent.width),
+                                               float(final_out_extent.height), 0.0f, 1.0f});
+            cmdbuf.setScissor(0, vk::Rect2D{{0, 0}, final_out_extent});
             cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, tm_fused_layout, 0,
                                         fused_writes);
             cmdbuf.pushConstants(tm_fused_layout, vk::ShaderStageFlagBits::eFragment, 0,
@@ -5272,6 +5284,9 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                  .pImageInfo = &bloom_info},
             }};
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, active_tm_pipe);
+            cmdbuf.setViewport(0, vk::Viewport{0.0f, 0.0f, float(final_out_extent.width),
+                                               float(final_out_extent.height), 0.0f, 1.0f});
+            cmdbuf.setScissor(0, vk::Rect2D{{0, 0}, final_out_extent});
             cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, tm_layout, 0, tm_writes);
         }
         cmdbuf.beginRendering({
@@ -5359,6 +5374,17 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     // in the same command buffer per Vulkan 1.3 spec Section 10.1 — on AMD (amdvlk), skipping
     // Invalidate() left hardware DB_STENCILREFMASK clobbered to 0 when no async-bloom Flush()
     // ran (Off/FXAA/SMAA), making Scaleform HUD icon stencil masks always-pass (refs #18).
+    if (BbDrawBisect::g_frame_pass_dump_active.load(std::memory_order_relaxed)) [[unlikely]] {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "out=%ux%u fused=%d hdr=%d ui_tgt=%d dof=%d mb=%d flags=0x%x src_va=0x%llx dst_va=0x%llx",
+                      final_out_extent.width, final_out_extent.height, fuse_postfx ? 1 : 0,
+                      native_hdr_active ? 1 : 0, use_ui_target ? 1 : 0, dof_active ? 1 : 0,
+                      mb_active ? 1 : 0, args.flags,
+                      static_cast<unsigned long long>(hdr_sharp.Address()),
+                      static_cast<unsigned long long>(col_buf.Address()));
+        BbDrawBisect::RecordFramePassEvent("NATIVE_POSTFX", buf);
+    }
     scheduler.GetDynamicState().Invalidate();
     return true;
 }

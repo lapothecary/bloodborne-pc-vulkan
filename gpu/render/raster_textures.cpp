@@ -156,7 +156,8 @@ bool Rasterizer::TryBindTexturesFastOnHelper(const Shader::Info& stage,
     }
     if (ui_pass_started || !native_srv_fast_cache || !native_sampler_cache ||
         BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed) ||
-        BbDrawBisect::g_pair_capture_active.load(std::memory_order_relaxed)) {
+        BbDrawBisect::g_pair_capture_active.load(std::memory_order_relaxed) ||
+        BbDrawBisect::g_mismatch_scan_active.load(std::memory_order_relaxed)) {
         return false;
     }
     if (image_infos.size() + stage_img_cnt + stage_smp_cnt > image_infos.capacity()) [[unlikely]] {
@@ -274,7 +275,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     const bool bisect_cap_ps =
         (!on_helper && stage.sw_stage == Shader::SwStage::Fragment &&
          (BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed) ||
-          BbDrawBisect::g_pair_capture_active.load(std::memory_order_relaxed)));
+          BbDrawBisect::g_pair_capture_active.load(std::memory_order_relaxed) ||
+          BbDrawBisect::g_mismatch_scan_active.load(std::memory_order_relaxed)));
+    std::array<u8, BbDrawBisect::kMaxLegacyDrawTextures> bisect_ps_subst{};
     if (bisect_cap_ps) [[unlikely]] {
         dbg_bisect_ps_tex_count = 0u;
     }
@@ -292,6 +295,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         const Shader::Info* st;
         const PreparedStage* prep;
         const Gcn::Image* ovr;
+        const u8* subst;
         u32 base_info_idx;
         ~BisectPsTexScopeGuard() noexcept {
             if (!self) {
@@ -323,6 +327,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 c.is_srgb = (Gcn::NumberFormat(ts.num_format) == Gcn::NumberFormat::Srgb) ? 1u : 0u;
                 c.is_depth = res.is_depth ? 1u : 0u;
                 c.is_written = res.is_written ? 1u : 0u;
+                c.view_subst_kind = subst ? subst[i] : 0u;
                 if (base_info_idx + i < self->image_infos.size()) {
                     c.vk_view_handle = reinterpret_cast<u64>(
                         static_cast<VkImageView>(self->image_infos[base_info_idx + i].imageView));
@@ -332,8 +337,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             self->dbg_bisect_ps_tex_count = out_n;
         }
     };
-    BisectPsTexScopeGuard bisect_ps_guard{
-        bisect_cap_ps ? this : nullptr, &stage, prepared, override_sharps, first_image_idx};
+    BisectPsTexScopeGuard bisect_ps_guard{bisect_cap_ps ? this : nullptr,
+                                          &stage,
+                                          prepared,
+                                          override_sharps,
+                                          bisect_cap_ps ? bisect_ps_subst.data() : nullptr,
+                                          first_image_idx};
     TextureSet* set_slot = nullptr;
     u64 set_key = 0;
     std::array<Gcn::Image, TextureSet::MaxImages> local_image_sharps;
@@ -465,6 +474,15 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     if (!on_helper &&
         BindTexturesFromSet(stage, eff_image_hashes, eff_precomputed_key, first_image_idx, barrier,
                             set_slot, set_key)) {
+        if (bisect_cap_ps && set_slot) [[unlikely]] {
+            const u32 cap =
+                std::min<u32>(stage_img_cnt, BbDrawBisect::kMaxLegacyDrawTextures);
+            for (u32 i = 0u; i < cap; ++i) {
+                if (set_slot->entries[i].proxy) {
+                    bisect_ps_subst[i] = static_cast<u8>(BbDrawBisect::TexViewSubstKind::SceneProxy);
+                }
+            }
+        }
         // Keep `native_srv_fast_cache[uid].imm_epoch16` fresh when an immutable TextureSet hits
         // after an `ImmutableRoEpoch16()` bump so `bb:TexBind` (`TryBindTexturesFastOnHelper`)
         // immediately resumes hitting on the very next frame.
@@ -1068,6 +1086,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 if (const vk::ImageView atlas = prompts->AtlasView(runtime, image, desc.view_info)) {
                     image.usage.texture = 1u;
                     image_infos.emplace_back(VK_NULL_HANDLE, atlas, vk::ImageLayout::eShaderReadOnlyOptimal);
+                    if (bisect_cap_ps && binding_index < BbDrawBisect::kMaxLegacyDrawTextures)
+                        [[unlikely]] {
+                        bisect_ps_subst[binding_index] =
+                            static_cast<u8>(BbDrawBisect::TexViewSubstKind::PromptAtlas);
+                    }
                     set_ok = false;
                     continue;
                 }
@@ -1076,6 +1099,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 if (const vk::ImageView icon = prompts->View(image.prompt_icon, desc.view_info)) {
                     image.usage.texture = 1u;
                     image_infos.emplace_back(VK_NULL_HANDLE, icon, vk::ImageLayout::eShaderReadOnlyOptimal);
+                    if (bisect_cap_ps && binding_index < BbDrawBisect::kMaxLegacyDrawTextures)
+                        [[unlikely]] {
+                        bisect_ps_subst[binding_index] =
+                            static_cast<u8>(BbDrawBisect::TexViewSubstKind::PromptIcon);
+                    }
                     set_ok = false;
                     continue;
                 }
@@ -1091,6 +1119,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         image.usage.texture = 1u;
                         image_infos.emplace_back(VK_NULL_HANDLE, ui_view,
                                                  vk::ImageLayout::eShaderReadOnlyOptimal);
+                        if (bisect_cap_ps && binding_index < BbDrawBisect::kMaxLegacyDrawTextures)
+                            [[unlikely]] {
+                            bisect_ps_subst[binding_index] =
+                                static_cast<u8>(BbDrawBisect::TexViewSubstKind::UiUpscale);
+                        }
                         continue;
                     }
                 }
@@ -1106,6 +1139,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         image.usage.texture = 1u;
                         image_infos.emplace_back(VK_NULL_HANDLE, studio.view,
                                                  vk::ImageLayout::eShaderReadOnlyOptimal);
+                        if (bisect_cap_ps && binding_index < BbDrawBisect::kMaxLegacyDrawTextures)
+                            [[unlikely]] {
+                            bisect_ps_subst[binding_index] =
+                                static_cast<u8>(BbDrawBisect::TexViewSubstKind::PortraitStudio);
+                        }
                         pending_portrait_sampler = studio.sampler;
                         continue;
                     }
@@ -1124,6 +1162,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 if (const auto proxy = scene_targets->SampleProxy(image, desc.view_info)) {
                     image.usage.texture = 1u;
                     image_infos.emplace_back(VK_NULL_HANDLE, proxy->view, proxy->layout);
+                    if (bisect_cap_ps && binding_index < BbDrawBisect::kMaxLegacyDrawTextures)
+                        [[unlikely]] {
+                        bisect_ps_subst[binding_index] =
+                            static_cast<u8>(BbDrawBisect::TexViewSubstKind::SceneProxy);
+                    }
                     if (set_ok && !binding.is_target && binding_index < resolved.size()) {
                         resolved[binding_index] = {image_id, true, false, proxy->view,
                                                    image.backing, image.image_uid,
@@ -1144,7 +1187,13 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             vk::ImageLayout layout = image.backing->state.layout;
             if (upscaler->Enabled()) {
                 // bbport: the display pass reads the upscaled frame (scaled presets).
+                const vk::ImageView orig_view = view;
                 upscaler->RedirectSampled(image_id, image_view.info, view, layout);
+                if (bisect_cap_ps && view != orig_view &&
+                    binding_index < BbDrawBisect::kMaxLegacyDrawTextures) [[unlikely]] {
+                    bisect_ps_subst[binding_index] =
+                        static_cast<u8>(BbDrawBisect::TexViewSubstKind::UpscalerRedir);
+                }
             }
             image_infos.emplace_back(VK_NULL_HANDLE, view, layout);
             if (set_ok && binding_index < resolved.size()) {
@@ -1614,7 +1663,8 @@ void Rasterizer::BindNativeTextures(
         if (fast_ok) {
             if (stage.sw_stage == Shader::SwStage::Fragment &&
                 (BbSettings::Get().dbg_draw_bisect.load(std::memory_order_relaxed) ||
-                 BbDrawBisect::g_pair_capture_active.load(std::memory_order_relaxed)))
+                 BbDrawBisect::g_pair_capture_active.load(std::memory_order_relaxed) ||
+                 BbDrawBisect::g_mismatch_scan_active.load(std::memory_order_relaxed)))
                 [[unlikely]] {
                 const u32 cap =
                     std::min<u32>(stage_img_cnt, BbDrawBisect::kMaxLegacyDrawTextures);

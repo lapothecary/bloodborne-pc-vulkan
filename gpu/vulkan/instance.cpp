@@ -511,10 +511,12 @@ void Instance::CreateDevice() {
         if (const char* env = std::getenv("BB_PRESENT_OWN_QUEUE"); env && env[0] != '\0') {
             return env[0] != '0';
         }
-        // Separate present queue keeps draw[N+1] from stalling vkQueuePresentKHR on AMD/Intel
-        // Windows WDDM; keep shared by default on NVIDIA where a 2nd graphics queue can cost FPS
-        // on Optimus/mobile drivers (opt-in via BB_PRESENT_OWN_QUEUE=1).
-        return properties.vendorID != 0x10de;
+        // Separate present queue keeps draw[N+1] from stalling vkQueuePresentKHR on modern
+        // AMD/Intel Windows WDDM; keep shared graphics queue on NVIDIA (Optimus perf) and on
+        // legacy AMD GCN4/5 Windows `amdvlk64.dll <= 2.0.279` where presenting on compute queue
+        // family 1 can null-deref inside `IcdPresentBuffers+0x21f6` (refs #113; opt-in via
+        // BB_PRESENT_OWN_QUEUE=1).
+        return properties.vendorID != 0x10de && !IsLegacyAmdProprietaryGcn();
     }();
     const u32 gfx_queues_created =
         (want_own_present_queue && graphics->queueCount >= 2u) ? 2u : 1u;

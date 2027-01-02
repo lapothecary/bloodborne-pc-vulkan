@@ -1388,7 +1388,7 @@ bool TextureCache::TryResolveSceneSrvViewMt(
 }
 
 TextureCache::DirectAssetDiag TextureCache::InspectDirectAssetForBindlessDiag(
-    VAddr guest_addr, bool is_srgb) noexcept {
+    VAddr guest_addr, bool is_srgb, u64 query_view_handle) noexcept {
     DirectAssetDiag out{};
     if (guest_addr == 0u) {
         return out;
@@ -1398,6 +1398,20 @@ TextureCache::DirectAssetDiag TextureCache::InspectDirectAssetForBindlessDiag(
         if (image.info.guest_address == guest_addr &&
             True(image.flags & ImageFlagBits::Registered)) {
             ++out.overlap_count;
+            if (query_view_handle != 0u && !out.query_view_same_backing && image.backing) {
+                for (const ImageViewId vid : image.backing->image_view_ids) {
+                    if (!vid || !slot_image_views.is_allocated(vid)) {
+                        continue;
+                    }
+                    const ImageView& v = slot_image_views[vid];
+                    if (v.image_view &&
+                        reinterpret_cast<u64>(static_cast<VkImageView>(*v.image_view)) ==
+                            query_view_handle) {
+                        out.query_view_same_backing = true;
+                        break;
+                    }
+                }
+            }
         }
     });
     const auto it = direct_assets_by_addr.find(guest_addr);
@@ -1421,7 +1435,15 @@ TextureCache::DirectAssetDiag TextureCache::InspectDirectAssetForBindlessDiag(
                 continue;
             }
             const ImageView& v = slot_image_views[vid];
-            if (!v.image_view || v.info.type != Gcn::ImageType::Color2D || v.info.is_storage) {
+            if (!v.image_view) {
+                continue;
+            }
+            ++out.backing_view_count;
+            const u64 vh = reinterpret_cast<u64>(static_cast<VkImageView>(*v.image_view));
+            if (query_view_handle != 0u && vh == query_view_handle) {
+                out.query_view_same_backing = true;
+            }
+            if (v.info.type != Gcn::ImageType::Color2D || v.info.is_storage) {
                 continue;
             }
             const bool v_srgb = v.BindlessIsSrgb();
@@ -1433,8 +1455,7 @@ TextureCache::DirectAssetDiag TextureCache::InspectDirectAssetForBindlessDiag(
             const u8 prio = is_full ? u8{2u} : u8{1u};
             if (prio >= best_prio) {
                 best_prio = prio;
-                out.vk_view_handle =
-                    reinterpret_cast<u64>(static_cast<VkImageView>(*v.image_view));
+                out.vk_view_handle = vh;
             }
         }
     }

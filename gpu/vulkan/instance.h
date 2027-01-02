@@ -166,6 +166,15 @@ public:
         }
         return false;
     }
+    /// Frozen AMD Windows proprietary Vulkan driver (`amdvlk64.dll <= 2.0.279`, Vulkan `<= 1.3.260`)
+    /// used by legacy GCN4 (Polaris RX 400/500) & GCN5 (Vega) GPUs/APUs. Modern RDNA 1-4 Windows
+    /// drivers report `>= 2.0.283`. Affected by two confirmed driver bugs:
+    ///   1. `vkQueuePresentKHR` on compute queue family 1 null-derefs in `IcdPresentBuffers+0x21f6`.
+    ///   2. NativePostFX fullscreen pass reflects `u+v > 1` as `(1-v, 1-u)` (refs #39/#93/#113).
+    [[nodiscard]] bool IsLegacyAmdProprietaryGcn() const noexcept {
+        return driver_id == vk::DriverId::eAmdProprietary &&
+               properties.driverVersion <= VK_MAKE_VERSION(2, 0, 279);
+    }
     bool IsIntegrated() const {
         return properties.deviceType == vk::PhysicalDeviceType::eIntegratedGpu;
     }

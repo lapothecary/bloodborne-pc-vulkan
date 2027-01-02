@@ -13,6 +13,7 @@
 
 #include "bbport_guest_hooks.h"
 #include "bbport_settings.h"
+#include "render/bb_draw_bisect.h"
 #include "bbgpu/shaders/gbuf_cull_comp.h"
 #include "bbgpu/shaders/gbuf_hiz_build_comp.h"
 #include "bbgpu/shaders/gbuf_sort_comp.h"
@@ -2144,6 +2145,81 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         StaticMeshRegistry::ClearGbufMdiPinsGlobal();
         StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(GbufMdiBisectInfo{});
         StaticMeshRegistry::PublishGbufMdiBisectRangeGlobal(GbufMdiBisectRangeSnapshot{});
+    }
+
+    if (BbDrawBisect::g_frame_pass_dump_active.load(std::memory_order_relaxed)) [[unlikely]] {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "inst_count=%u", inst_count);
+        BbDrawBisect::RecordFramePassEvent("STATIC_GBUF_MDI", buf);
+    }
+
+    if (BbDrawBisect::g_mismatch_scan_active.load(std::memory_order_relaxed)) [[unlikely]] {
+        std::vector<u32> scan_insts;
+        registry.SnapshotVisibleGbufInstances(cv, ring.entity_state_mapped, inst_count, scan_insts);
+        std::vector<std::string> real_lines;
+        std::vector<std::string> info_lines;
+        static constexpr const char* kStaticTexNames[9] = {
+            "Diff0", "Norm0", "Spec0", "Shin0", "Diff1", "Norm1", "Spec1", "Shin1", "Blend"};
+        for (u32 si = 0u; si < static_cast<u32>(scan_insts.size()); ++si) {
+            const auto info = registry.BuildGbufMdiBisectInfo(
+                si + 1u, scan_insts[si], static_cast<u32>(scan_insts.size()),
+                ring.entity_state_mapped, scratch_live_mat_srcs_.get(), live_mat_count,
+                lset_audit.unique_cnt, bindless, texture_cache_);
+            if (!info.valid) {
+                continue;
+            }
+            if (!info.mat_live) {
+                char line[256];
+                std::snprintf(
+                    line, sizeof(line),
+                    "[StaticMDI REAL] #%u inst=%u mesh=%u eslot=%u idx=%u mat=%u NOT_LIVE (st=%u ref=%u)",
+                    info.selected_ordinal, info.inst_id, info.mesh_id, info.entity_slot,
+                    info.index_count, info.mat_id, unsigned(info.mat_slot_state),
+                    info.mat_ref_count);
+                real_lines.emplace_back(line);
+                continue;
+            }
+            auto check_tex = [&](const char* tname, const GbufMdiBisectTexInfo& t) {
+                if (t.slot == 0xFFFFu || (t.slot < kBindlessReservedTextureSlots && t.guest_va == 0u)) {
+                    return;
+                }
+                const bool bad_live = (t.live == 0u);
+                const bool bad_rt = (t.is_gpu_rt != 0u);
+                const bool bad_lk = (t.lookup_slot != 0xFFFFu && t.lookup_slot != t.slot);
+                const bool bad_view = (t.view_match == 0u);
+                if (!bad_live && !bad_rt && !bad_lk && !bad_view) {
+                    return;
+                }
+                char line[384];
+                const bool is_info_only = (!bad_live && !bad_rt && !bad_lk && bad_view &&
+                                           t.same_backing != 0u);
+                std::snprintf(
+                    line, sizeof(line),
+                    "[StaticMDI %s] #%u inst=%u mesh=%u eslot=%u idx=%u mat=%u %s "
+                    "slot=%u va=0x%llx %ux%u fmt=%u srgb=%u live=%u rt=%u lk=%u(d=%u) "
+                    "tc_n=%u view=%s same_img=%u",
+                    is_info_only ? "INFO" : "REAL", info.selected_ordinal, info.inst_id,
+                    info.mesh_id, info.entity_slot, info.index_count, info.mat_id, tname,
+                    unsigned(t.slot), static_cast<unsigned long long>(t.guest_va), t.width,
+                    t.height, t.vk_format, unsigned(t.is_srgb), unsigned(t.live),
+                    unsigned(t.is_gpu_rt), unsigned(t.lookup_slot), unsigned(t.lookup_depth),
+                    unsigned(t.cache_overlaps),
+                    (t.view_match == 0u) ? "MISMATCH" : ((t.view_match == 1u) ? "EQ" : "NA"),
+                    unsigned(t.same_backing));
+                if (is_info_only) {
+                    info_lines.emplace_back(line);
+                } else {
+                    real_lines.emplace_back(line);
+                }
+            };
+            for (u32 ti = 0u; ti < 9u; ++ti) {
+                check_tex(kStaticTexNames[ti], info.mat_tex[ti]);
+            }
+            check_tex("DOL1", info.dol1_tex);
+            check_tex("DOL2", info.dol2_tex);
+        }
+        BbDrawBisect::RecordMismatchScanStaticMdi(static_cast<u32>(scan_insts.size()),
+                                                  std::move(real_lines), std::move(info_lines));
     }
 
     const GbufCullPushConstants pc_p1{

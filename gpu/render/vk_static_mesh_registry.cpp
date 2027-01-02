@@ -3254,9 +3254,10 @@ GbufMdiBisectInfo StaticMeshRegistry::BuildGbufMdiBisectInfo(
         t.lookup_depth = static_cast<u16>(std::min<u32>(lk_depth, 65535u));
         if (texture_cache && t.guest_va != 0u) {
             const bool eff_srgb = (m.guest_addr != 0u) ? (m.is_srgb != 0u) : ksrgb;
-            const auto diag =
-                texture_cache->InspectDirectAssetForBindlessDiag(t.guest_va, eff_srgb);
+            const auto diag = texture_cache->InspectDirectAssetForBindlessDiag(
+                t.guest_va, eff_srgb, m.vk_view_handle);
             t.cache_overlaps = static_cast<u16>(std::min<u32>(diag.overlap_count, 65535u));
+            t.same_backing = diag.query_view_same_backing ? 1u : 0u;
             if (diag.found && diag.vk_view_handle != 0u && m.vk_view_handle != 0u) {
                 t.view_match = (diag.vk_view_handle == m.vk_view_handle) ? 1u : 0u;
             } else {

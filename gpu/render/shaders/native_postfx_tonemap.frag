@@ -29,7 +29,7 @@ layout(set = 0, binding = 4, std140) uniform PostFxParams {
     vec4 scene_vig;       // x=inv_scene_lum_scale, y=vig_power, z=vig_tan_half_fov, w=aspect
     vec4 color_corr;      // x=hue_rad, y=saturation, z=value_scale, w=contrast
     vec4 ca_params;       // xy=lat_disp, zw=uni_disp
-    vec4 bloom_params;    // x=bloom_intensity, y=reserved0, z=reserved1, w=inv_out_h
+    vec4 bloom_params;    // x=bloom_intensity, y=inv_out_w, z=reserved1, w=inv_out_h
     uvec4 flags_misc;     // x=flags, y=tone_type, z=ca_samples, w=frame_index
     vec4 hdr_params;      // x=x_anchor, y=slope_anchor, z=color_preserve, w=y_anchor
     vec4 bloom_extra;     // x=inv_luma_gamma (1/BloomLuminanceGamma), y=bloom_user_scale, z=ca_intensity, w=ca_falloff
@@ -304,17 +304,21 @@ void main() {
     const bool bloom_on = (flags & 32u) != 0u;
     const bool ca_classic = (flags & 512u) != 0u;
 
+    // Derive normalized screen UV directly from rasterized pixel center rather than vertex
+    // interpolant so oversized fullscreen triangles are immune to driver clipper/v_interp bugs.
+    const vec2 frag_uv = gl_FragCoord.xy * vec2(u.bloom_params.y, u.bloom_params.w);
+
     // 1. Sample linear HDR scene (with optional Chromatic Aberration).
     const vec2 ca_half_shift = ComputeCaHalfShift(
-        uv, ca_on, ca_classic, u.ca_params.xy, u.ca_params.zw,
+        frag_uv, ca_on, ca_classic, u.ca_params.xy, u.ca_params.zw,
         u.bloom_extra.z, u.bloom_extra.w);
-    const mediump vec3 scene_rgb = SampleSceneWithCA(uv, ca_half_shift, ca_classic, u.flags_misc.z);
+    const mediump vec3 scene_rgb = SampleSceneWithCA(frag_uv, ca_half_shift, ca_classic, u.flags_misc.z);
 
     // 2. Exact PS4 Yebis2 Optical Vignette (natural cos^4(theta) = 1 / (1 + |d|^2)^2,
     //    u.scene_vig.z = vig_power * (tan(pi/8)*(1-fovDep) + fovDep*tan(fovY/2))).
     float vig = 1.0;
     if (u.scene_vig.y > 1e-4) {
-        const vec2 ndc = uv * 2.0 - 1.0;
+        const vec2 ndc = frag_uv * 2.0 - 1.0;
         const vec2 d = vec2(ndc.x * u.scene_vig.w, ndc.y) * u.scene_vig.z;
         const float inv_r2 = 1.0 / (1.0 + dot(d, d));
         vig = inv_r2 * inv_r2;
@@ -351,7 +355,7 @@ void main() {
     //     ps_5c02eaf8.frag:79-80) with C2 Cubic B-Spline upsample (zero blocky halo steps).
     vec3 bloom_raw = vec3(0.0);
     if (bloom_on && u.bloom_params.x > 1e-5) {
-        vec3 bloom_sum = SampleBloomBicubic(uv) * u.bloom_params.x;
+        vec3 bloom_sum = SampleBloomBicubic(frag_uv) * u.bloom_params.x;
         const float inv_blm_gamma = u.bloom_extra.x;
         if (abs(inv_blm_gamma - 1.0) > 1e-3) {
             const float blm_lum = (bloom_sum.r + bloom_sum.g + bloom_sum.b) * 0.333333343;

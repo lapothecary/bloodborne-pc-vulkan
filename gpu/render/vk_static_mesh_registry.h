@@ -186,6 +186,7 @@ struct GbufMdiBisectTexInfo {
     u16 lookup_depth{0};
     u16 cache_overlaps{0};
     u8 view_match{2u}; // 0=MISMATCH, 1=EQ, 2=NA
+    u8 same_backing{0u};
 };
 
 struct GbufMdiBisectInfo {

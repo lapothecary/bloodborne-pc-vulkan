@@ -15,9 +15,41 @@ extern std::atomic<bool> g_hide_selected;
 extern std::atomic<bool> g_force_twosided_shadow;
 extern std::atomic<bool> g_last_draw_twosided;
 extern std::atomic<bool> g_pair_capture_active;
+extern std::atomic<bool> g_mismatch_scan_active;
+extern std::atomic<bool> g_frame_pass_dump_active;
 
 inline constexpr std::size_t kMaxPinnedDraws = 64u;
 inline constexpr std::size_t kMaxLegacyDrawTextures = 16u;
+
+enum class TexViewSubstKind : u8 {
+    None = 0u,
+    PromptAtlas = 1u,
+    PromptIcon = 2u,
+    UiUpscale = 3u,
+    PortraitStudio = 4u,
+    SceneProxy = 5u,
+    UpscalerRedir = 6u,
+};
+
+[[nodiscard]] inline const char* TexViewSubstName(u8 kind) noexcept {
+    switch (static_cast<TexViewSubstKind>(kind)) {
+    case TexViewSubstKind::PromptAtlas:
+        return "UI_PROMPT_ATLAS";
+    case TexViewSubstKind::PromptIcon:
+        return "UI_PROMPT_ICON";
+    case TexViewSubstKind::UiUpscale:
+        return "UI_UPSCALE";
+    case TexViewSubstKind::PortraitStudio:
+        return "PORTRAIT_STUDIO";
+    case TexViewSubstKind::SceneProxy:
+        return "SCENE_PROXY";
+    case TexViewSubstKind::UpscalerRedir:
+        return "UPSCALER_REDIR";
+    case TexViewSubstKind::None:
+    default:
+        return "";
+    }
+}
 
 struct LegacyDrawTexCapture {
     u64 guest_va{0u};
@@ -32,6 +64,7 @@ struct LegacyDrawTexCapture {
     u8 is_srgb{0u};
     u8 is_depth{0u};
     u8 is_written{0u};
+    u8 view_subst_kind{0u};
 };
 
 struct LegacyDrawTexInfo {
@@ -55,6 +88,8 @@ struct LegacyDrawTexInfo {
     u8 bl_rt{0u};
     u8 bl_view_match{2u}; // 0=MISMATCH, 1=EQ, 2=NA
     u8 tc_found{0u};
+    u8 view_subst_kind{0u};
+    u8 tc_same_backing{0u};
 };
 
 struct LegacyDrawDetail {
@@ -190,6 +225,29 @@ void StartPairCapture(PairTargetKind kind, u32 idx_cnt, u64 vb0_va, u64 ib_va, u
 extern std::atomic<bool> g_gbuf_rt_cmp_active;
 void StartGbufRtCompare(GbufRtCmpMode mode = GbufRtCmpMode::AllMdi) noexcept;
 [[nodiscard]] bool ConsumeGbufRtCompareResult(std::string& out) noexcept;
+
+struct SceneMismatchScanResult {
+    bool valid{false};
+    u32 legacy_draws_scanned{0u};
+    u32 static_mdi_scanned{0u};
+    u32 skin_mdi_scanned{0u};
+    u32 real_bug_count{0u};
+    u32 info_count{0u};
+    u32 benign_count{0u};
+    std::string saved_path;
+    std::string report;
+};
+
+void RequestSceneMismatchScan(std::string context_header = {}, std::string out_path = {}) noexcept;
+[[nodiscard]] bool ConsumeSceneMismatchScanResult(SceneMismatchScanResult& out) noexcept;
+[[nodiscard]] SceneMismatchScanResult SnapshotSceneMismatchScanResult() noexcept;
+void RecordMismatchScanStaticMdi(u32 total_scanned, std::vector<std::string> real_lines,
+                                 std::vector<std::string> info_lines) noexcept;
+void RecordMismatchScanSkinMdi(u32 total_scanned, std::vector<std::string> real_lines,
+                               std::vector<std::string> info_lines) noexcept;
+
+void RequestFramePassDump(std::string out_path) noexcept;
+void RecordFramePassEvent(const char* kind, const char* detail) noexcept;
 [[nodiscard]] std::string FormatLegacyDrawReport(const LegacyDrawDetail& det, int ordinal,
                                                  u16 csm_hits, u8 csm_cull, u16 local_hits,
                                                  u16 local_max_res, u8 local_cull,

@@ -390,6 +390,7 @@ struct SkinGbufBisectTexInfo {
     u16 lookup_depth{0u};
     u16 cache_overlaps{0u};
     u8 view_match{2u}; ///< 1 = Set 2 VkImageView matches direct_assets_by_addr, 0 = MISMATCH, 2 = n/a
+    u8 same_backing{0u};
 };
 
 struct SkinGbufBisectInfo {
