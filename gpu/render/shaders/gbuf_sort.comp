@@ -60,6 +60,7 @@ struct GpuIndirectDrawCmd {
 layout(push_constant) uniform GbufSortPush {
     uint max_draws_per_bucket;
     uint num_buckets;
+    uint draw_count_base;
 } pc;
 
 layout(set = 0, binding = 0, scalar) readonly buffer MeshesHotBuf {
@@ -87,6 +88,22 @@ layout(set = 0, binding = 5, scalar) writeonly buffer VisibleInstIdsBuf {
 };
 
 shared uvec2 s_pairs[512];
+shared uint s_tie[512];
+
+// Deterministic strict tie-breaker loaded once per element before bitonic sort (0 SSBO reads in loop):
+//   - bits [31..27]: `31 - dol_rank` (higher baked DOL lightmap area sorts FIRST, winning `eLess`,
+//                    e.g. Fishing Hamlet `m002332` 256x256 beats forgotten broken `m002232` 128x128)
+//   - bits [26..0]:  `(~model_uid) & 0x07FFFFFFu` (later MSB part / higher `model_uid` sorts FIRST
+//                    under `eLess`, exact dual of PS4 Legacy `eLessOrEqual` overwrite order)
+uint ComputeTieKey(uint packed_vis) {
+    const uint inst_id = packed_vis & 0x00FFFFFFu;
+    const uint inst_flags = instances[inst_id].flags;
+    const uint mesh_id = instances[inst_id].mesh_id;
+    const uint model_uid = meshes_hot[mesh_id].model_uid;
+    const uint inv_dol_rank = 31u - ((inst_flags >> 8u) & 31u);
+    const uint inv_model_uid = (~model_uid) & 0x07FFFFFFu;
+    return (inv_dol_rank << 27u) | inv_model_uid;
+}
 
 void EmitSortedDraw(uint out_slot, uint packed_vis) {
     const uint inst_id = packed_vis & 0x00FFFFFFu;
@@ -107,7 +124,7 @@ void main() {
         return;
     }
 
-    const uint n = min(draw_counts[bucket], pc.max_draws_per_bucket);
+    const uint n = min(draw_counts[pc.draw_count_base + bucket], pc.max_draws_per_bucket);
     if (n == 0u) {
         return;
     }
@@ -129,15 +146,31 @@ void main() {
     }
 
     if (lid < pow2) {
-        s_pairs[lid] = (lid < sort_n) ? sort_pairs[base + lid] : uvec2(0xFFFFFFFFu, 0u);
+        if (lid < sort_n) {
+            const uvec2 p = sort_pairs[base + lid];
+            s_pairs[lid] = p;
+            s_tie[lid] = ComputeTieKey(p.y);
+        } else {
+            s_pairs[lid] = uvec2(0xFFFFFFFFu, 0xFFFFFFFFu);
+            s_tie[lid] = 0xFFFFFFFFu;
+        }
     }
     const uint lid2 = lid + 256u;
     if (lid2 < pow2) {
-        s_pairs[lid2] = (lid2 < sort_n) ? sort_pairs[base + lid2] : uvec2(0xFFFFFFFFu, 0u);
+        if (lid2 < sort_n) {
+            const uvec2 p2 = sort_pairs[base + lid2];
+            s_pairs[lid2] = p2;
+            s_tie[lid2] = ComputeTieKey(p2.y);
+        } else {
+            s_pairs[lid2] = uvec2(0xFFFFFFFFu, 0xFFFFFFFFu);
+            s_tie[lid2] = 0xFFFFFFFFu;
+        }
     }
     barrier();
 
-    // Standard iterative power-of-2 bitonic sort (ascending by `.x` = closest-AABB dist^2).
+    // Standard iterative power-of-2 bitonic sort with strict total order `(dist_key, tie_key, inst_id)`.
+    // Eliminates non-deterministic `atomicAdd` GPU warp ordering on bit-identical `d2` ties
+    // (coplanar duplicate map pieces and camera-inside-AABB `d2 == 0` overlaps).
     // All loop bounds (`pow2`, `k`, `j`, `half_n`) are workgroup-uniform so `barrier()` stays
     // strictly in uniform control flow across all 256 threads.
     const uint half_n = pow2 >> 1u;
@@ -150,9 +183,19 @@ void main() {
                 const bool ascending = ((i & k) == 0u);
                 const uvec2 a = s_pairs[i];
                 const uvec2 b = s_pairs[ixj];
-                if (ascending ? (a.x > b.x) : (a.x < b.x)) {
+                const uint ta = s_tie[i];
+                const uint tb = s_tie[ixj];
+                const uint ia = a.y & 0x00FFFFFFu;
+                const uint ib = b.y & 0x00FFFFFFu;
+                const bool gt = (a.x > b.x) ||
+                                (a.x == b.x && ((ta > tb) || (ta == tb && ia > ib)));
+                const bool lt = (a.x < b.x) ||
+                                (a.x == b.x && ((ta < tb) || (ta == tb && ia < ib)));
+                if (ascending ? gt : lt) {
                     s_pairs[i] = b;
                     s_pairs[ixj] = a;
+                    s_tie[i] = tb;
+                    s_tie[ixj] = ta;
                 }
             }
             barrier();

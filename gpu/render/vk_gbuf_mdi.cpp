@@ -53,8 +53,9 @@ static_assert(sizeof(GbufCullPushConstants) == 28u);
 struct GbufSortPushConstants {
     u32 max_draws_per_bucket;
     u32 num_buckets;
+    u32 draw_count_base;
 };
-static_assert(sizeof(GbufSortPushConstants) == 8u);
+static_assert(sizeof(GbufSortPushConstants) == 12u);
 
 constexpr u64 kBisectPinsSlotBytes = static_cast<u64>(kMaxGbufMdiPinnedDraws) * 2u * sizeof(u32);
 static_assert(kBisectPinsSlotBytes == 512u);
@@ -2388,6 +2389,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         const GbufSortPushConstants pc_sort{
             .max_draws_per_bucket = ring.max_draws_per_bucket,
             .num_buckets = kNumGbufMdiBuckets,
+            .draw_count_base = 0u,
         };
         scheduler.RecordCrumb({.name = "GbufMdi:SortP1"}, [=](vk::CommandBuffer cmdbuf) {
             const std::array<vk::DescriptorBufferInfo, 6> sort_bufs{{
@@ -2902,22 +2904,97 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                         cmdbuf.dispatchIndirect(ring.draw_count_buf,
                                                 kGbufMdiOffP2DispX * sizeof(u32));
 
-                        const vk::MemoryBarrier2 p2_to_draw{
-                            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-                            .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
-                                            vk::PipelineStageFlagBits2::eVertexShader |
-                                            vk::PipelineStageFlagBits2::eFragmentShader |
-                                            (need_rb_copy ? vk::PipelineStageFlagBits2::eTransfer
-                                                          : vk::PipelineStageFlagBits2{}),
-                            .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
-                                             vk::AccessFlagBits2::eShaderStorageRead |
-                                             (need_rb_copy ? vk::AccessFlagBits2::eTransferRead
-                                                           : vk::AccessFlagBits2{}),
-                        };
+                        const std::array<vk::BufferMemoryBarrier2, 2> cull2_to_sort2{{
+                            {
+                                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
+                                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .buffer = ring.sort_pairs_buf,
+                                .offset = 0u,
+                                .size = VK_WHOLE_SIZE,
+                            },
+                            {
+                                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                                vk::PipelineStageFlagBits2::eDrawIndirect |
+                                                (need_rb_copy ? vk::PipelineStageFlagBits2::eTransfer
+                                                              : vk::PipelineStageFlagBits2{}),
+                                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
+                                                 vk::AccessFlagBits2::eIndirectCommandRead |
+                                                 (need_rb_copy ? vk::AccessFlagBits2::eTransferRead
+                                                               : vk::AccessFlagBits2{}),
+                                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .buffer = ring.draw_count_buf,
+                                .offset = 0u,
+                                .size = VK_WHOLE_SIZE,
+                            },
+                        }};
                         cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-                            .memoryBarrierCount = 1u,
-                            .pMemoryBarriers = &p2_to_draw,
+                            .bufferMemoryBarrierCount = static_cast<u32>(cull2_to_sort2.size()),
+                            .pBufferMemoryBarriers = cull2_to_sort2.data(),
+                        });
+
+                        const GbufSortPushConstants pc_sort_p2{
+                            .max_draws_per_bucket = ring.max_draws_per_bucket,
+                            .num_buckets = kNumGbufMdiBuckets,
+                            .draw_count_base = kGbufMdiOffP2Draws,
+                        };
+                        const std::array<vk::DescriptorBufferInfo, 6> sort2_bufs{{
+                            {mesh_hot_buf, 0u, VK_WHOLE_SIZE},
+                            {inst_buf, 0u, VK_WHOLE_SIZE},
+                            {ring.draw_count_buf, 0u, VK_WHOLE_SIZE},
+                            {ring.sort_pairs_buf, 0u, VK_WHOLE_SIZE},
+                            {ring.indirect_cmd_buf, 0u, VK_WHOLE_SIZE},
+                            {ring.visible_inst_buf, 0u, VK_WHOLE_SIZE},
+                        }};
+                        std::array<vk::WriteDescriptorSet, 6> sort2_writes{};
+                        for (u32 i = 0u; i < 6u; ++i) {
+                            sort2_writes[i] = {
+                                .dstBinding = i,
+                                .descriptorCount = 1u,
+                                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                                .pBufferInfo = &sort2_bufs[i],
+                            };
+                        }
+                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, sort_pipe);
+                        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, sort_layout, 0u,
+                                                    sort2_writes);
+                        cmdbuf.pushConstants(sort_layout, vk::ShaderStageFlagBits::eCompute, 0u,
+                                             sizeof(pc_sort_p2), &pc_sort_p2);
+                        cmdbuf.dispatch(kNumGbufMdiBuckets, 1u, 1u);
+
+                        const std::array<vk::BufferMemoryBarrier2, 2> p2_to_draw{{
+                            {
+                                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                                .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect,
+                                .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead,
+                                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .buffer = ring.indirect_cmd_buf,
+                                .offset = 0u,
+                                .size = VK_WHOLE_SIZE,
+                            },
+                            {
+                                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                                .dstStageMask = vk::PipelineStageFlagBits2::eVertexShader,
+                                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
+                                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .buffer = ring.visible_inst_buf,
+                                .offset = 0u,
+                                .size = VK_WHOLE_SIZE,
+                            },
+                        }};
+                        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                            .bufferMemoryBarrierCount = static_cast<u32>(p2_to_draw.size()),
+                            .pBufferMemoryBarriers = p2_to_draw.data(),
                         });
 
                         if (need_rb_copy) {

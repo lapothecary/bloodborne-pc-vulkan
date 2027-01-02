@@ -1222,7 +1222,9 @@ void StaticMeshRegistry::UpdateEntityNoRealDolFlag(u32 eslot, BindlessRegistry* 
         return;
     }
     const auto& ec = cpu_entity_gbuf_cold_[eslot];
-    auto classify_slot = [bindless](u16 slot) noexcept -> int {
+    auto classify_slot = [bindless](u16 slot, u32& out_w, u32& out_h) noexcept -> int {
+        out_w = 0u;
+        out_h = 0u;
         // -1 = unresolved/pending, 0 = 1x1 placeholder/default white, 1 = real baked >1x1 DOL
         if (slot == 0xFFFFu) {
             return -1;
@@ -1234,26 +1236,34 @@ void StaticMeshRegistry::UpdateEntityNoRealDolFlag(u32 eslot, BindlessRegistry* 
         if (m.live == 0u || m.is_gpu_rt != 0u) {
             return -1;
         }
+        out_w = m.width;
+        out_h = m.height;
         return (m.width > 1u && m.height > 1u) ? 1 : 0;
     };
-    const int s1 = classify_slot(ec.dol1_slot);
-    const int s2 = classify_slot(ec.dol2_slot);
+    u32 w1 = 0u, h1 = 0u, w2 = 0u, h2 = 0u;
+    const int s1 = classify_slot(ec.dol1_slot, w1, h1);
+    const int s2 = classify_slot(ec.dol2_slot, w2, h2);
     int desired = -1; // -1 = preserve existing CPU 1 flag while pending
+    u32 dol_rank = 0u;
     if (s1 == 0 || s2 == 0) {
         desired = 1; // Explicit 1x1 placeholder / default white DOL -> set kInstFlagNoRealDol
+        dol_rank = 0u;
     } else if (s1 == 1 && s2 == 1) {
         desired = 0; // Both DOL1 & DOL2 confirmed real >1x1 lightmaps -> clear kInstFlagNoRealDol
+        dol_rank = ComputeGbufDolAreaRank(w1, h1);
     }
     if (desired < 0) {
         return;
     }
+    const u32 rank_bits = (dol_rank << kInstFlagDolRankShift) & kInstFlagDolRankMask;
     for (const u32 cid : insts) {
         if (cid >= cpu_instances_.size()) {
             continue;
         }
         const u32 old_flags = cpu_instances_[cid].flags;
+        const u32 cleared = old_flags & ~(kInstFlagNoRealDol | kInstFlagDolRankMask);
         const u32 new_flags =
-            (desired != 0) ? (old_flags | kInstFlagNoRealDol) : (old_flags & ~kInstFlagNoRealDol);
+            ((desired != 0) ? (cleared | kInstFlagNoRealDol) : cleared) | rank_bits;
         if (new_flags != old_flags) {
             cpu_instances_[cid].flags = new_flags;
             dirty_inst_pages_.MarkElement(cid);
