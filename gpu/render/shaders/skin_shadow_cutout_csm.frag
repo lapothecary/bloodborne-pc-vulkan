@@ -5,6 +5,7 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_demote_to_helper_invocation : require
 #extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
 
 precision highp float;
 precision highp int;
@@ -36,28 +37,45 @@ layout(location = 0) in vec2 in_uv0;
 layout(location = 1) in float in_linear_depth;
 layout(location = 2) flat in uint in_mat_id;
 
-vec4 sample_mat(uint tex_slot, uint samp_idx, vec2 uv) {
+vec4 sample_mat_grad(uint tex_slot, uint samp_idx, vec2 uv, vec2 ddx, vec2 ddy, bool u_group) {
     const uint safe_slot = (tex_slot < 16384u) ? tex_slot : 0u;
-    if (subgroupAll(samp_idx == 0u)) {
-        return texture(
-            sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)], g_bindless_samplers[0]),
-            uv);
+    if (u_group) {
+        const uint ut = subgroupBroadcastFirst(safe_slot);
+        const uint us = subgroupBroadcastFirst(samp_idx) & 3u;
+        if (us == 0u) {
+            return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[0]), uv, ddx, ddy);
+        }
+        if (us == 1u) {
+            return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[1]), uv, ddx, ddy);
+        }
+        if (us == 2u) {
+            return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[2]), uv, ddx, ddy);
+        }
+        return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[3]), uv, ddx, ddy);
     }
-    return texture(
+    if (subgroupAll(samp_idx == 0u)) {
+        return textureGrad(
+            sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)], g_bindless_samplers[0]),
+            uv, ddx, ddy);
+    }
+    return textureGrad(
         sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
                   g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
-        uv);
+        uv, ddx, ddy);
 }
 
 void main() {
-    const uint mat_idx = in_mat_id;
+    // Compute quad derivatives strictly BEFORE any subgroup ops or demote (#105).
+    const vec2 ddx_uv0 = dFdx(in_uv0);
+    const vec2 ddy_uv0 = dFdy(in_uv0);
+    const bool u_mat = subgroupAllEqual(in_mat_id);
+    const uint mat_idx = u_mat ? subgroupBroadcastFirst(in_mat_id) : in_mat_id;
     const uint diff0_slot = materials[mat_idx].tex_slots_p[0] & 0xFFFFu;
     const uint samp_base = materials[mat_idx].sampler_slots_p[0] & 0xFFFFu;
     const vec2 uv_s = materials[mat_idx].uv_scale01.xy;
 
-    // 100% uniform control flow strictly BEFORE `demote; return;`: full-rate implicit `texture()`.
     const vec2 uv = fma(in_uv0, uv_s, (vec2(1.0) - uv_s) * 0.5);
-    const float alpha = sample_mat(diff0_slot, samp_base, uv).w;
+    const float alpha = sample_mat_grad(diff0_slot, samp_base, uv, ddx_uv0 * uv_s, ddy_uv0 * uv_s, u_mat).w;
 
     const float thresh = materials[mat_idx].alpha_cutoff;
     const float bias = materials[mat_idx].extra_params.w;

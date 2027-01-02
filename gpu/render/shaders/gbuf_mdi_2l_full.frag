@@ -50,7 +50,7 @@ layout(set = 0, binding = 5, std140) uniform GbufMdiFrameUbo {
     vec4 eye_xyz_pad;
     vec4 gparam_lm;            // {lm_spec_pow_min, lm_dir_bias, lm_spec_pow_exp, lm_intensity_scale}
     vec4 default_lm_tint_spec; // {def_tint.rgb, global_spec_scale}
-    vec4 screen_size_pad;      // {w, h, mip_lod_bias, 0}
+    vec4 screen_size_pad;      // {w, h, mip_lod_bias, exp2(mip_lod_bias)}
 } frame_ubo;
 
 // Set 1 intentionally unbound/reserved for Character Motion Vectors 16 B UBO.
@@ -103,61 +103,74 @@ vec2 xform_uv(vec2 s, vec2 uv) {
     return fma(uv, s, (vec2(1.0) - s) * 0.5);
 }
 
-vec4 sample_mat(uint tex_slot, uint samp_idx, vec2 uv, float bias, bool u_group) {
+vec4 sample_mat_grad(uint tex_slot, uint samp_idx, vec2 uv, vec2 ddx, vec2 ddy, bool u_group) {
     const uint safe_slot = (tex_slot < 16384u) ? tex_slot : 0u;
     if (u_group) {
         const uint ut = subgroupBroadcastFirst(safe_slot);
         const uint us = subgroupBroadcastFirst(samp_idx) & 3u;
         if (us == 0u) {
-            return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[0]), uv, bias);
+            return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[0]), uv, ddx, ddy);
         }
         if (us == 1u) {
-            return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[1]), uv, bias);
+            return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[1]), uv, ddx, ddy);
         }
         if (us == 2u) {
-            return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[2]), uv, bias);
+            return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[2]), uv, ddx, ddy);
         }
-        return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[3]), uv, bias);
+        return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[3]), uv, ddx, ddy);
     }
     if (subgroupAll(samp_idx == 0u)) {
-        return texture(
+        return textureGrad(
             sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)], g_bindless_samplers[0]),
-            uv, bias);
+            uv, ddx, ddy);
     }
-    return texture(
+    return textureGrad(
         sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
                   g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
-        uv, bias);
+        uv, ddx, ddy);
 }
 
-vec4 sample_lm(uint tex_slot, uint samp_idx, vec2 uv, bool u_group) {
+vec4 sample_lm_grad(uint tex_slot, uint samp_idx, vec2 uv, vec2 ddx, vec2 ddy, bool u_group) {
     const uint safe_slot = (tex_slot < 16384u) ? tex_slot : 2u;
     if (u_group) {
         const uint ut = subgroupBroadcastFirst(safe_slot);
         const uint us = subgroupBroadcastFirst(samp_idx) & 3u;
         if (us == 1u) {
-            return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[1]), uv);
+            return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[1]), uv, ddx, ddy);
         }
         if (us == 0u) {
-            return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[0]), uv);
+            return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[0]), uv, ddx, ddy);
         }
         if (us == 2u) {
-            return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[2]), uv);
+            return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[2]), uv, ddx, ddy);
         }
-        return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[3]), uv);
+        return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[3]), uv, ddx, ddy);
     }
     if (subgroupAll(samp_idx == 1u)) {
-        return texture(
+        return textureGrad(
             sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)], g_bindless_samplers[1]),
-            uv);
+            uv, ddx, ddy);
     }
-    return texture(
+    return textureGrad(
         sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
                   g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
-        uv);
+        uv, ddx, ddy);
 }
 
 void main() {
+    // Compute ALL quad derivatives in 100% uniform control flow strictly BEFORE any subgroup ops (#105).
+    const vec2 uv0 = in_uv0_lm.xy;
+    const vec2 uv_lm = in_uv0_lm.zw;
+    const float lod_scale = (frame_ubo.screen_size_pad.w > 0.0) ? frame_ubo.screen_size_pad.w : 1.0;
+    const vec2 ddx_uv0 = dFdx(uv0) * lod_scale;
+    const vec2 ddy_uv0 = dFdy(uv0) * lod_scale;
+    const vec2 ddx_uv1 = dFdx(in_uv1) * lod_scale;
+    const vec2 ddy_uv1 = dFdy(in_uv1) * lod_scale;
+    const vec2 ddx_mask = dFdx(in_uv_mask) * lod_scale;
+    const vec2 ddy_mask = dFdy(in_uv_mask) * lod_scale;
+    const vec2 ddx_lm = dFdx(uv_lm);
+    const vec2 ddy_lm = dFdy(uv_lm);
+
     const bool u_mat = subgroupAllEqual(in_mat_ent.x);
     const bool u_ent = subgroupAllEqual(in_mat_ent.y);
     const bool u_mat_ent = u_mat && u_ent;
@@ -185,18 +198,18 @@ void main() {
     const uint samp_l2 = mat_sampler_slot(mat_idx, 1u);
     const uint samp_lm = mat_sampler_slot(mat_idx, 3u);
 
-    const vec2 uv0 = in_uv0_lm.xy;
-    const vec2 uv_lm = in_uv0_lm.zw;
-    const float mip_bias = frame_ubo.screen_size_pad.z;
     const vec4 uv_scale01 = materials[mat_idx].uv_scale01;
     const vec4 uv_scale23 = materials[mat_idx].uv_scale23;
     const vec4 extra_params = materials[mat_idx].extra_params;
     const vec2 uv_diff1 = xform_uv(uv_scale01.zw, in_uv1);
+    const vec2 ddx_diff1 = ddx_uv1 * uv_scale01.zw;
+    const vec2 ddy_diff1 = ddy_uv1 * uv_scale01.zw;
 
     // Stage 1: Blend Mask smoothstep + Dual Normal Maps -> Dual TBN -> N
     // (exact parity with `ps_dbb222eb.frag:99-126`)
     const vec2 uv_mask_x = xform_uv(uv_scale23.zw, in_uv_mask);
-    const mediump float tex_mask_x = sample_mat(mask_slot, samp_l2, uv_mask_x, mip_bias, u_mat).x;
+    const mediump float tex_mask_x = sample_mat_grad(
+        mask_slot, samp_l2, uv_mask_x, ddx_mask * uv_scale23.zw, ddy_mask * uv_scale23.zw, u_mat).x;
     const mediump float mask_val = extra_params.y * tex_mask_x + extra_params.z;
     const mediump float mask_t = clamp(
         (0.0 < mask_val) ? (mask_val * in_color.w + in_color.w)
@@ -205,8 +218,9 @@ void main() {
     const mediump float blend_w = (mask_t * mask_t) * (3.0 - 2.0 * mask_t);
 
     const vec2 uv_norm0 = xform_uv(uv_scale23.xy, uv0);
-    const vec4 tex_n0 = sample_mat(norm0_slot, samp_base, uv_norm0, mip_bias, u_mat);
-    const vec4 tex_n1 = sample_mat(norm1_slot, samp_l2, uv_diff1, mip_bias, u_mat);
+    const vec4 tex_n0 = sample_mat_grad(
+        norm0_slot, samp_base, uv_norm0, ddx_uv0 * uv_scale23.xy, ddy_uv0 * uv_scale23.xy, u_mat);
+    const vec4 tex_n1 = sample_mat_grad(norm1_slot, samp_l2, uv_diff1, ddx_diff1, ddy_diff1, u_mat);
 
     const vec3 n_unit = safe_norm(in_normal);
     const vec3 N_vert = gl_FrontFacing ? n_unit : -n_unit;
@@ -229,13 +243,16 @@ void main() {
 
     // Stage 2: Lightmap direction (`dol2_slot`) + 2-Layer Gloss (`ps_dbb222eb.frag:130-163`)
     const vec2 uv_diff0 = xform_uv(uv_scale01.xy, uv0);
+    const vec2 ddx_diff0 = ddx_uv0 * uv_scale01.xy;
+    const vec2 ddy_diff0 = ddy_uv0 * uv_scale01.xy;
     vec4 tex_lm_dir = vec4(0.0);
-    if (!subgroupAll(dol2_slot == 2u)) {
-        const vec4 raw_dol2 = sample_lm(dol2_slot, samp_lm, uv_lm, u_mat_ent);
-        tex_lm_dir = (dol2_slot != 2u) ? raw_dol2 : vec4(0.0);
+    if (dol2_slot != 2u) {
+        tex_lm_dir = sample_lm_grad(dol2_slot, samp_lm, uv_lm, ddx_lm, ddy_lm, u_mat_ent);
     }
-    const mediump float tex_rgh0_x = sample_mat(shin0_slot, samp_base, uv_diff0, mip_bias, u_mat).x;
-    const mediump float tex_rgh1_x = sample_mat(shin1_slot, samp_l2, uv_diff1, mip_bias, u_mat).x;
+    const mediump float tex_rgh0_x =
+        sample_mat_grad(shin0_slot, samp_base, uv_diff0, ddx_diff0, ddy_diff0, u_mat).x;
+    const mediump float tex_rgh1_x =
+        sample_mat_grad(shin1_slot, samp_l2, uv_diff1, ddx_diff1, ddy_diff1, u_mat).x;
     const vec4 spec_rough = materials[mat_idx].spec_rough_params;
     const mediump float gloss_scale = spec_rough.w;
     const mediump float gloss = (blend_w * (tex_rgh1_x - tex_rgh0_x) + tex_rgh0_x) * gloss_scale;
@@ -266,14 +283,17 @@ void main() {
     // Stage 3: Lightmap color + AO (`dol1_slot`) + 2-Layer Specular (per-layer mono expansion!)
     // + 2-Layer Albedo -> 6-MRT export (`ps_dbb222eb.frag:166-198`)
     mediump vec4 tex_lm_col = vec4(0.0, 0.0, 0.0, 1.0);
-    if (!subgroupAll(dol1_slot == 2u)) {
-        const mediump vec4 raw_dol1 = sample_lm(dol1_slot, samp_lm, uv_lm, u_mat_ent);
-        tex_lm_col = (dol1_slot != 2u) ? raw_dol1 : vec4(0.0, 0.0, 0.0, 1.0);
+    if (dol1_slot != 2u) {
+        tex_lm_col = sample_lm_grad(dol1_slot, samp_lm, uv_lm, ddx_lm, ddy_lm, u_mat_ent);
     }
-    const mediump vec3 tex_spec0 = sample_mat(spec0_slot, samp_base, uv_diff0, mip_bias, u_mat).rgb;
-    const mediump vec3 tex_spec1 = sample_mat(spec1_slot, samp_l2, uv_diff1, mip_bias, u_mat).rgb;
-    const mediump vec4 tex_alb0 = sample_mat(diff0_slot, samp_base, uv_diff0, mip_bias, u_mat);
-    const mediump vec4 tex_alb1 = sample_mat(diff1_slot, samp_l2, uv_diff1, mip_bias, u_mat);
+    const mediump vec3 tex_spec0 =
+        sample_mat_grad(spec0_slot, samp_base, uv_diff0, ddx_diff0, ddy_diff0, u_mat).rgb;
+    const mediump vec3 tex_spec1 =
+        sample_mat_grad(spec1_slot, samp_l2, uv_diff1, ddx_diff1, ddy_diff1, u_mat).rgb;
+    const mediump vec4 tex_alb0 =
+        sample_mat_grad(diff0_slot, samp_base, uv_diff0, ddx_diff0, ddy_diff0, u_mat);
+    const mediump vec4 tex_alb1 =
+        sample_mat_grad(diff1_slot, samp_l2, uv_diff1, ddx_diff1, ddy_diff1, u_mat);
 
     const bool mono0 = (tex_spec0.z == 0.0) && (tex_spec0.y == 0.0);
     const bool mono1 = (tex_spec1.z == 0.0) && (tex_spec1.y == 0.0);

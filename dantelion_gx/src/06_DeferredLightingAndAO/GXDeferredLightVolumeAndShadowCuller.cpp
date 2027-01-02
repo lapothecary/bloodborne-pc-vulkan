@@ -5501,6 +5501,7 @@ static inline const uint8_t* resolveLocalShadowFaceEntry(uint32_t viewIdx, uint3
 struct LocalShadowPassFilter {
     bool filterLocalBit0 = false;
     bool skipLanternCarrier = false;
+    bool isPlayerLantern = false;
     bool hasCarrierPos = false;
     bool hasTsInfo = false;
     bool catMasksReady = false;
@@ -5559,6 +5560,7 @@ static inline void initLocalShadowPassFilter(const uint8_t* visBytes, uint64_t v
         if (gx_csm::IsHandLanternShadowFace(out.tsInfo.flags, out.lightPos,
                                             out.tsInfo.player_lantern_pos)) {
             out.skipLanternCarrier = true;
+            out.isPlayerLantern = true;
             out.hasCarrierPos = (out.tsInfo.flags & gx_csm::kLocalShadowFlagHasPlayerPos) != 0u;
             out.carrierPos[0] = out.tsInfo.player_pos[0];
             out.carrierPos[1] = out.tsInfo.player_pos[1];
@@ -5599,8 +5601,16 @@ static inline bool isCarrierSelfCasterForHandLantern(
         return false;
     }
     const uint64_t entAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(entity));
-    // 2. Exact pointer match against this lantern carrier's root SprjFD4ModelDispEntity*.
+    // 2. Exact pointer match against this lantern carrier's root SprjFD4ModelDispEntity*
+    //    AND (for the local player) all 24 equipped weapon/attire SprjFD4ModelDispEntity* slots
+    //    so long weapons (Tonitrus, Amygdalan Arm, Hunter Axe, etc.) never cast shadows into
+    //    the hip Hand Lantern cubemap even when extended > 0.55 m from player center (#33).
     if (filter.carrierDispEntity != 0ULL && entAddr == filter.carrierDispEntity) {
+        return true;
+    }
+    if (filter.isPlayerLantern &&
+        gx_csm::MatchesExtraCarrierDispEntity(entAddr, filter.tsInfo.player_extra_disp_entities,
+                                              filter.tsInfo.player_extra_disp_count)) {
         return true;
     }
     // 3. Never skip Map or Obj (walls, tables, books, doors, pillars, bottles).

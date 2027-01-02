@@ -7547,10 +7547,12 @@ VkGpuSkinningPass::PreparedGbufMdi VkGpuSkinningPass::PrepareGbufMdi(
     const u32 h = render_targets.height;
     ubo.screen_lod_mv[0] = static_cast<float>(w) * 0.5f;
     ubo.screen_lod_mv[1] = -static_cast<float>(h) * 0.5f; // GCN Y-flipped viewport
-    // Raw `mip_lod_bias` (`0.0f` at native, negative when DLSS/FSR/XeSS is active) for
-    // full-rate implicit `texture(..., uv, bias)` (B3-3).
-    ubo.screen_lod_mv[2] = render_targets.mip_lod_bias;
-    ubo.screen_lod_mv[3] = 0.0f;
+    // Raw `mip_lod_bias` in `.z` and `exp2(mip_lod_bias)` gradient scale in `.w` (`1.0f` at
+    // native, `< 1.0f` when DLSS/FSR/XeSS is active) for uniform-CF `textureGrad` (#105).
+    const float mip_bias = render_targets.mip_lod_bias;
+    ubo.screen_lod_mv[2] = mip_bias;
+    ubo.screen_lod_mv[3] =
+        (std::isfinite(mip_bias) && mip_bias != 0.0f) ? std::exp2(mip_bias) : 1.0f;
     std::memcpy(gslot.ubo_buf->mapped_data.data(), &ubo, sizeof(ubo));
     gslot.ubo_buf->Flush(0u, sizeof(ubo));
 

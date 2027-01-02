@@ -827,6 +827,7 @@ inline uint32_t LocalShadowStaticEpoch() noexcept {
 }
 
 inline constexpr uint32_t kMaxNpcLanternCarriers = 4u;
+inline constexpr uint32_t kMaxPlayerLanternExtraDispEntities = 24u;
 
 struct NpcLanternCarrier {
     float lantern_pos[3];
@@ -847,8 +848,11 @@ struct LocalShadowTimeSliceInfo {
     uint32_t npc_lantern_count; // 0..kMaxNpcLanternCarriers active waist-lantern NPCs
     uint64_t player_disp_entity; // SprjFD4ModelDispEntity* of local PlayerIns (0 if unavailable)
     NpcLanternCarrier npc_lanterns[kMaxNpcLanternCarriers];
+    uint32_t player_extra_disp_count; // 0..kMaxPlayerLanternExtraDispEntities equipped weapons/attire (#33)
+    uint32_t player_extra_disp_pad;
+    uint64_t player_extra_disp_entities[kMaxPlayerLanternExtraDispEntities];
 };
-static_assert(sizeof(LocalShadowTimeSliceInfo) == 184, "LocalShadowTimeSliceInfo is 184 B");
+static_assert(sizeof(LocalShadowTimeSliceInfo) == 384, "LocalShadowTimeSliceInfo is 384 B");
 static_assert(offsetof(LocalShadowTimeSliceInfo, player_torch_pos) == 12,
               "LocalShadowTimeSliceInfo player_torch_pos offset");
 static_assert(offsetof(LocalShadowTimeSliceInfo, stride) == 24,
@@ -863,6 +867,10 @@ static_assert(offsetof(LocalShadowTimeSliceInfo, player_disp_entity) == 48,
               "LocalShadowTimeSliceInfo player_disp_entity offset");
 static_assert(offsetof(LocalShadowTimeSliceInfo, npc_lanterns) == 56,
               "LocalShadowTimeSliceInfo npc_lanterns offset");
+static_assert(offsetof(LocalShadowTimeSliceInfo, player_extra_disp_count) == 184,
+              "LocalShadowTimeSliceInfo player_extra_disp_count offset");
+static_assert(offsetof(LocalShadowTimeSliceInfo, player_extra_disp_entities) == 192,
+              "LocalShadowTimeSliceInfo player_extra_disp_entities offset");
 
 inline void GetLocalShadowTimeSliceInfo(LocalShadowTimeSliceInfo& out) noexcept {
     if (bb_direct_vk_local_shadow_timeslice_info) {

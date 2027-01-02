@@ -91,6 +91,7 @@ std::uint64_t GetMutedLightKeysEpoch() noexcept;
 std::size_t SnapshotMutedLightKeys(std::uint64_t* out, std::size_t cap) noexcept;
 
 inline constexpr std::uint32_t kMaxNpcLanternCarriers = 4u;
+inline constexpr std::uint32_t kMaxPlayerLanternExtraDispEntities = 24u;
 
 struct NpcLanternCarrier {
     float lantern_pos[3]{0.0f, 0.0f, 0.0f};
@@ -100,7 +101,7 @@ struct NpcLanternCarrier {
 
 /// Lock-free snapshot published every frame by `PreShadowLoopHook` for staggered ~60 Hz
 /// local shadow time-slicing (only distant lights > 4.5 m from the Hunter, never player torch)
-/// and waist-mounted Hand Lantern self-shadow exclusion (local player + nearby NPC carriers).
+/// and waist-mounted Hand Lantern self-shadow exclusion (local player + equipped weapons + NPCs).
 struct LocalShadowTimeSliceInfo {
     float player_pos[3]{0.0f, 0.0f, 0.0f};
     float player_torch_pos[3]{0.0f, 0.0f, 0.0f};
@@ -110,6 +111,9 @@ struct LocalShadowTimeSliceInfo {
     std::uint32_t npc_lantern_count = 0u; // 0..kMaxNpcLanternCarriers active waist-lantern NPCs
     std::uint64_t player_disp_entity = 0ull; // SprjFD4ModelDispEntity* of local PlayerIns (0 if unavailable)
     NpcLanternCarrier npc_lanterns[kMaxNpcLanternCarriers]{};
+    std::uint32_t player_extra_disp_count = 0u; // 0..kMaxPlayerLanternExtraDispEntities equipped weapons/attire (#33)
+    std::uint32_t player_extra_disp_pad = 0u;
+    std::uint64_t player_extra_disp_entities[kMaxPlayerLanternExtraDispEntities]{};
 };
 void GetLocalShadowTimeSliceInfo(LocalShadowTimeSliceInfo& out) noexcept;
 

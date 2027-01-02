@@ -991,33 +991,75 @@ bool ReadLocalPlayerPhysicsPosForHooks(float& out_x, float& out_y, float& out_z,
     return true;
 }
 
-/// Reads the local PlayerIns root `SprjFD4ModelDispEntity*` (vtable `0x053a0820`):
-/// `WorldChrMan (*(u64*)(ImageBase + 0x0553E878)) -> +0x60 (PlayerIns) -> +0x48 (ChrModelHolder)
-///  -> +0x18 (SprjFD4ModelDispEntity*)` (verified at `0x18f3ec0` in CUSA03173 v1.09 `eboot.bin`).
-u64 ReadLocalPlayerDispEntityForHooks() noexcept {
+/// Reads the local PlayerIns primary `SprjFD4ModelDispEntity*` (`PlayerIns +0x48 -> +0x18`)
+/// and all 24 equipped weapon/attire `SprjFD4ModelDispEntity*` slots (`PlayerIns +0x4D0`
+/// `EquipModelHolder` -> `+0x08` primary and `+0x28..+0xE0` 24 slots, verified at `0x18f87ba..0x18f886b`)
+/// for Enhanced Hand Lantern self-shadow exclusion (#33).
+void ReadLocalPlayerModelEntitiesForHooks(LocalPlayerModelEntities& out) noexcept {
+    out = {};
     constexpr u64 kWorldChrManPtr = 0x0553E878ull;
+    constexpr u64 kPlayerEquipHolderOff = 0x04D0ull;
+    constexpr std::size_t kPlayerEquipSlotCount = 24u;
     constexpr u64 kVtblSprjModelDispEntity = 0x053a0820ull;
+    const u64 disp_vtbl = ImageBase + kVtblSprjModelDispEntity;
+
     const u64 chr_man = *reinterpret_cast<const volatile u64*>(ImageBase + kWorldChrManPtr);
     if (!IsReadableGuestRange(chr_man, 0x68u)) {
-        return 0ull;
+        return;
     }
     const u64 player = *reinterpret_cast<const volatile u64*>(chr_man + 0x60u);
-    if (!IsReadableGuestRange(player, 0x50u)) {
-        return 0ull;
+    if (!IsReadableGuestRange(player, 0x4D8u)) {
+        return;
     }
-    const u64 model_holder = *reinterpret_cast<const volatile u64*>(player + 0x48u);
-    if (!IsReadableGuestRange(model_holder, 0x20u)) {
-        return 0ull;
+
+    auto add_chr_model = [&](u64 chr_model, bool is_primary) noexcept {
+        if (chr_model < 0x10000ull || !IsReadableGuestRange(chr_model, 0x20u)) {
+            return;
+        }
+        // ChrModelIns +0x18 -> SprjFD4ModelDispEntity* (vtable 0x053a0820)
+        const u64 disp_ent = *reinterpret_cast<const volatile u64*>(chr_model + 0x18u);
+        if (!IsReadableGuestRange(disp_ent, 0x220u)) {
+            return;
+        }
+        if (*reinterpret_cast<const volatile u64*>(disp_ent) != disp_vtbl) {
+            return;
+        }
+        if (is_primary && out.primary_disp_entity == 0ull) {
+            out.primary_disp_entity = disp_ent;
+            return;
+        }
+        if (disp_ent == out.primary_disp_entity) {
+            return;
+        }
+        for (u32 i = 0u; i < out.extra_disp_count; ++i) {
+            if (out.extra_disp_entities[i] == disp_ent) {
+                return;
+            }
+        }
+        if (out.extra_disp_count < out.extra_disp_entities.size()) {
+            out.extra_disp_entities[out.extra_disp_count++] = disp_ent;
+        }
+    };
+
+    const u64 primary_model = *reinterpret_cast<const volatile u64*>(player + 0x48u);
+    add_chr_model(primary_model, /*is_primary=*/true);
+
+    const u64 equip_holder = *reinterpret_cast<const volatile u64*>(player + kPlayerEquipHolderOff);
+    if (equip_holder >= 0x10000ull && IsReadableGuestRange(equip_holder, 0xE8u)) {
+        const u64 holder_primary = *reinterpret_cast<const volatile u64*>(equip_holder + 0x08u);
+        add_chr_model(holder_primary, /*is_primary=*/out.primary_disp_entity == 0ull);
+        for (std::size_t slot = 0u; slot < kPlayerEquipSlotCount; ++slot) {
+            const u64 slot_model =
+                *reinterpret_cast<const volatile u64*>(equip_holder + 0x28u + slot * sizeof(u64));
+            add_chr_model(slot_model, /*is_primary=*/false);
+        }
     }
-    const u64 disp_ent = *reinterpret_cast<const volatile u64*>(model_holder + 0x18u);
-    if (!IsReadableGuestRange(disp_ent, 0x220u)) {
-        return 0ull;
-    }
-    const u64 vtbl = *reinterpret_cast<const volatile u64*>(disp_ent);
-    if (vtbl != (ImageBase + kVtblSprjModelDispEntity)) {
-        return 0ull;
-    }
-    return disp_ent;
+}
+
+u64 ReadLocalPlayerDispEntityForHooks() noexcept {
+    LocalPlayerModelEntities models{};
+    ReadLocalPlayerModelEntitiesForHooks(models);
+    return models.primary_disp_entity;
 }
 
 

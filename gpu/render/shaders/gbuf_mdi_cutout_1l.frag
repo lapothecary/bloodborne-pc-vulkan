@@ -52,7 +52,7 @@ layout(set = 0, binding = 5, std140) uniform GbufMdiFrameUbo {
     vec4 eye_xyz_pad;
     vec4 gparam_lm;            // {lm_spec_pow_min, lm_dir_bias, lm_spec_pow_exp, lm_intensity_scale}
     vec4 default_lm_tint_spec; // {def_tint.rgb, global_spec_scale}
-    vec4 screen_size_pad;      // {w, h, mip_lod_bias, 0}
+    vec4 screen_size_pad;      // {w, h, mip_lod_bias, exp2(mip_lod_bias)}
 } frame_ubo;
 
 // Set 1 intentionally unbound/reserved for Character Motion Vectors 16 B UBO.
@@ -102,63 +102,72 @@ vec2 xform_uv(vec2 s, vec2 uv) {
     return fma(uv, s, (vec2(1.0) - s) * 0.5);
 }
 
-vec4 sample_mat(uint tex_slot, uint samp_idx, vec2 uv, float bias, bool u_group) {
+vec4 sample_mat_grad(uint tex_slot, uint samp_idx, vec2 uv, vec2 ddx, vec2 ddy, bool u_group) {
     const uint safe_slot = (tex_slot < 16384u) ? tex_slot : 0u;
     if (u_group) {
         const uint ut = subgroupBroadcastFirst(safe_slot);
         const uint us = subgroupBroadcastFirst(samp_idx) & 3u;
         if (us == 0u) {
-            return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[0]), uv, bias);
+            return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[0]), uv, ddx, ddy);
         }
         if (us == 1u) {
-            return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[1]), uv, bias);
+            return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[1]), uv, ddx, ddy);
         }
         if (us == 2u) {
-            return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[2]), uv, bias);
+            return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[2]), uv, ddx, ddy);
         }
-        return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[3]), uv, bias);
+        return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[3]), uv, ddx, ddy);
     }
     if (subgroupAll(samp_idx == 0u)) {
-        return texture(
+        return textureGrad(
             sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)], g_bindless_samplers[0]),
-            uv, bias);
+            uv, ddx, ddy);
     }
-    return texture(
+    return textureGrad(
         sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
                   g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
-        uv, bias);
+        uv, ddx, ddy);
 }
 
-vec4 sample_lm(uint tex_slot, uint samp_idx, vec2 uv, bool u_group) {
+vec4 sample_lm_grad(uint tex_slot, uint samp_idx, vec2 uv, vec2 ddx, vec2 ddy, bool u_group) {
     const uint safe_slot = (tex_slot < 16384u) ? tex_slot : 2u;
     if (u_group) {
         const uint ut = subgroupBroadcastFirst(safe_slot);
         const uint us = subgroupBroadcastFirst(samp_idx) & 3u;
         if (us == 1u) {
-            return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[1]), uv);
+            return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[1]), uv, ddx, ddy);
         }
         if (us == 0u) {
-            return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[0]), uv);
+            return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[0]), uv, ddx, ddy);
         }
         if (us == 2u) {
-            return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[2]), uv);
+            return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[2]), uv, ddx, ddy);
         }
-        return texture(sampler2D(g_bindless_textures[ut], g_bindless_samplers[3]), uv);
+        return textureGrad(sampler2D(g_bindless_textures[ut], g_bindless_samplers[3]), uv, ddx, ddy);
     }
     if (subgroupAll(samp_idx == 1u)) {
-        return texture(
+        return textureGrad(
             sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)], g_bindless_samplers[1]),
-            uv);
+            uv, ddx, ddy);
     }
-    return texture(
+    return textureGrad(
         sampler2D(g_bindless_textures[nonuniformEXT(safe_slot)],
                   g_bindless_samplers[nonuniformEXT(samp_idx & 3u)]),
-        uv);
+        uv, ddx, ddy);
 }
 
 void main() {
-    // Evaluate subgroup uniformity BEFORE `demote` / dead-quad early return so any surviving
-    // subset of lanes still shares one identical material/entity (safe for `subgroupBroadcastFirst`).
+    // Compute ALL quad derivatives in 100% uniform control flow strictly BEFORE subgroup ops or demote (#105).
+    const vec2 uv0 = in_uv0_lm.xy;
+    const vec2 uv_lm = in_uv0_lm.zw;
+    const float lod_scale = (frame_ubo.screen_size_pad.w > 0.0) ? frame_ubo.screen_size_pad.w : 1.0;
+    const vec2 ddx_uv0 = dFdx(uv0) * lod_scale;
+    const vec2 ddy_uv0 = dFdy(uv0) * lod_scale;
+    const vec2 ddx_lm = dFdx(uv_lm);
+    const vec2 ddy_lm = dFdy(uv_lm);
+
+    // Evaluate subgroup uniformity BEFORE `demote; return;` so any surviving subset of lanes still
+    // shares one identical material/entity (safe for `subgroupBroadcastFirst`).
     const bool u_mat = subgroupAllEqual(in_mat_ent.x);
     const bool u_ent = subgroupAllEqual(in_mat_ent.y);
     const bool u_mat_ent = u_mat && u_ent;
@@ -167,18 +176,18 @@ void main() {
     const uint ent_slot = ent_word & 0xFFFFu;
     const uint live_mat_id = (ent_word >> 16u) & 0xFFu;
 
-    const vec2 uv0 = in_uv0_lm.xy;
-    const vec2 uv_lm = in_uv0_lm.zw;
-    const float mip_bias = frame_ubo.screen_size_pad.z;
-    const vec2 uv_diff0 = xform_uv(materials[mat_idx].uv_scale01.xy, uv0);
+    const vec2 uv_s_diff0 = materials[mat_idx].uv_scale01.xy;
+    const vec2 uv_diff0 = xform_uv(uv_s_diff0, uv0);
+    const vec2 ddx_diff0 = ddx_uv0 * uv_s_diff0;
+    const vec2 ddy_diff0 = ddy_uv0 * uv_s_diff0;
 
     const uint diff0_slot = mat_tex_slot(mat_idx, 0u);
     const uint samp_base = mat_sampler_slot(mat_idx, 0u);
 
-    // Stage 0: Early Alpha-Cutout + PS4 4x4 Bayer Dither + `demote` 2x2 quad-helper guard
-    // (1:1 parity with `ps_1c3953c6_gbuf.frag:93-112`: dead 2x2 quads skip all 5 remaining fetches,
-    // while live edge quads keep helper lanes alive through all implicit `texture()` calls).
-    const mediump vec4 tex5 = sample_mat(diff0_slot, samp_base, uv_diff0, mip_bias, u_mat);
+    // Stage 0: Early Alpha-Cutout + PS4 4x4 Bayer Dither (explicit `textureGrad` means alpha-failed
+    // pixels can `demote; return;` immediately without holding helper lanes alive for 5 fetches).
+    const mediump vec4 tex5 =
+        sample_mat_grad(diff0_slot, samp_base, uv_diff0, ddx_diff0, ddy_diff0, u_mat);
     const mediump float alpha_raw = tex5.w * in_color.w;
     const mediump float alpha_val = alpha_raw * entity_cold[ent_slot].inst_alpha;
     const float alpha_ref = materials[mat_idx].alpha_cutoff;
@@ -194,13 +203,8 @@ void main() {
         const float dither_a = kBayer4x4[(px.y << 2) | px.x] - 0.5;
         alpha_cmp += dither_scale * dither_a;
     }
-    const bool alpha_fail = (alpha_val == 0.0) || (alpha_ref > alpha_cmp);
-    if (alpha_fail) {
+    if ((alpha_val == 0.0) || (alpha_ref > alpha_cmp)) {
         demote;
-    }
-    const float keep = (alpha_fail || helperInvocationEXT()) ? 0.0 : 1.0;
-    const float row_alive = float((keep + abs(dFdxFine(keep))) > 0.0);
-    if ((row_alive + abs(dFdyFine(row_alive))) == 0.0) {
         return;
     }
 
@@ -214,27 +218,22 @@ void main() {
     if (dol2_slot == 0xFFFFu) dol2_slot = mat_tex_slot(mat_idx, 11u);
     const uint samp_lm = mat_sampler_slot(mat_idx, 3u);
 
-    // Issue all remaining implicit `texture()` fetches while 2x2 quad helpers are intact,
-    // keeping DOL1/DOL2 inside subgroup-uniform control flow (never inside non-uniform ternaries).
-    const vec2 uv_norm0 = xform_uv(materials[mat_idx].uv_scale23.xy, uv0);
-    const vec4 tex0 = sample_mat(norm0_slot, samp_base, uv_norm0, mip_bias, u_mat);
+    const vec2 uv_s_norm0 = materials[mat_idx].uv_scale23.xy;
+    const vec2 uv_norm0 = xform_uv(uv_s_norm0, uv0);
+    const vec4 tex0 = sample_mat_grad(
+        norm0_slot, samp_base, uv_norm0, ddx_uv0 * uv_s_norm0, ddy_uv0 * uv_s_norm0, u_mat);
     vec4 tex1 = vec4(0.0);
-    if (!subgroupAll(dol2_slot == 2u)) {
-        const vec4 raw_dol2 = sample_lm(dol2_slot, samp_lm, uv_lm, u_mat_ent);
-        tex1 = (dol2_slot != 2u) ? raw_dol2 : vec4(0.0);
+    if (dol2_slot != 2u) {
+        tex1 = sample_lm_grad(dol2_slot, samp_lm, uv_lm, ddx_lm, ddy_lm, u_mat_ent);
     }
     mediump vec4 tex2 = vec4(0.0, 0.0, 0.0, 1.0);
-    if (!subgroupAll(dol1_slot == 2u)) {
-        const mediump vec4 raw_dol1 = sample_lm(dol1_slot, samp_lm, uv_lm, u_mat_ent);
-        tex2 = (dol1_slot != 2u) ? raw_dol1 : vec4(0.0, 0.0, 0.0, 1.0);
+    if (dol1_slot != 2u) {
+        tex2 = sample_lm_grad(dol1_slot, samp_lm, uv_lm, ddx_lm, ddy_lm, u_mat_ent);
     }
-    const mediump float tex3_x = sample_mat(shin0_slot, samp_base, uv_diff0, mip_bias, u_mat).x;
-    const mediump vec3 tex4_rgb = sample_mat(spec0_slot, samp_base, uv_diff0, mip_bias, u_mat).rgb;
-
-    // All implicit derivatives done — demoted lanes in edge quads exit early before TBN/BRDF ALU.
-    if (keep == 0.0) {
-        return;
-    }
+    const mediump float tex3_x =
+        sample_mat_grad(shin0_slot, samp_base, uv_diff0, ddx_diff0, ddy_diff0, u_mat).x;
+    const mediump vec3 tex4_rgb =
+        sample_mat_grad(spec0_slot, samp_base, uv_diff0, ddx_diff0, ddy_diff0, u_mat).rgb;
 
     // Stage 1: Normal map -> TBN -> N (exact parity with ps_1c3953c6_gbuf.frag:102-119)
     const vec3 n_unit = safe_norm(in_normal);

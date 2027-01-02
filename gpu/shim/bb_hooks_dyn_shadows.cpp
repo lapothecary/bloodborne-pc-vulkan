@@ -1850,7 +1850,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
 
     int promoted_this_frame = 0;
     int fadeout_this_frame = 0;
-    u64 local_player_disp_ent = 0ull;
+    LocalPlayerModelEntities local_player_models{};
     bool queried_player_disp_ent = false;
     std::array<NearbyNpcLanternCandidate, 64> nearby_npcs{};
     size_t nearby_npc_count = 0u;
@@ -1970,13 +1970,18 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         if (c.is_hand_lantern) {
             if (lantern_skip_enabled) {
                 if (!queried_player_disp_ent) {
-                    local_player_disp_ent = ReadLocalPlayerDispEntityForHooks();
+                    ReadLocalPlayerModelEntitiesForHooks(local_player_models);
                     queried_player_disp_ent = true;
                 }
                 ts_pub.player_lantern_pos[0] = s.smooth_pos[0];
                 ts_pub.player_lantern_pos[1] = s.smooth_pos[1];
                 ts_pub.player_lantern_pos[2] = s.smooth_pos[2];
-                ts_pub.player_disp_entity = local_player_disp_ent;
+                ts_pub.player_disp_entity = local_player_models.primary_disp_entity;
+                ts_pub.player_extra_disp_count = local_player_models.extra_disp_count;
+                for (u32 ei = 0u; ei < local_player_models.extra_disp_count; ++ei) {
+                    ts_pub.player_extra_disp_entities[ei] =
+                        local_player_models.extra_disp_entities[ei];
+                }
                 ts_pub.flags |= BbDynShadow::kLocalShadowFlagHasPlayerLantern;
             }
         } else if (c.is_player_held) {
