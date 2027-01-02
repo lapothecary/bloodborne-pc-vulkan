@@ -106,7 +106,7 @@ inline constexpr std::uint64_t DcxDflt_ChunkImm   = 0x262603dull;
 //   MenuMan::Update 0x01769318, StageFlow open  0x01940d30 / close 0x019290a9).
 inline constexpr std::uint64_t MenuManPtr              = 0x05562878ull; // MenuMan* singleton
 inline constexpr std::uint64_t NowLoadingOpenFlag      = 0x0556286bull; // uint8_t (1 open, 0 closed)
-inline constexpr std::uint64_t MenuMan_LoadingStateOff = 0x804ull;      // uint32_t: 0=off, 1=opening, 2=shown, 3=closing
+inline constexpr std::uint64_t MenuMan_LoadingStateOff = 0x804ull;      // uint32_t: 0=off, 1=opening, 2=shown, 3=closed (stays 3 in gameplay; see BbWorldState)
 inline constexpr std::uint64_t MenuMan_MinTimerOff     = 0x17c0ull;     // float: 5.0s artificial item-lore floor on death/warp
 // StageFlow (0x01938b59): `cmp byte [r12+0xe4], 0; je +10; vmovss xmm0, [0x49280c8 (12.0f)]`
 // stores 12.0f into StageFlow+0x278 (blocks NowLoadingClose in sub_193a3e0 @ 0x0193a581 for 12s).
